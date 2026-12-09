@@ -4,13 +4,16 @@
 //! Persistent implementation of a Vortex table provider.
 mod access_plan;
 mod cache;
+mod conjunct_evaluator;
 mod write_observer;
+pub use cache::CachedVortexMetadata;
 pub use cache::synthetic_object_meta;
 mod deferred_projection;
 mod format;
 mod key_blocks;
 pub mod metrics;
 mod opener;
+mod proven_true;
 #[cfg(test)]
 mod pushdown_differential;
 mod reader;
@@ -21,8 +24,8 @@ mod stream;
 mod upload;
 
 pub use access_plan::{
-    VortexAccessPlan, VortexAccessPlanProvider, VortexRuntimeAccessPlanProvider, exclude_by_index,
-    include_by_index,
+    VortexAccessPlan, VortexAccessPlanProvider, VortexConjunctEvaluator,
+    VortexRuntimeAccessPlanProvider, exclude_by_index, include_by_index,
 };
 pub use format::DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES;
 pub use format::ProjectionPushdown;
@@ -36,6 +39,7 @@ pub use format::column_stats;
 pub use format::file_with_footer_bounds_for_pruning;
 pub use format::footer_statistics;
 pub use format::singleton_distinct_count;
+pub use proven_true::CONJUNCTS_PROVEN_TRUE_METRIC;
 pub use segment_cache::{
     install_process_segment_cache, process_segment_cache_capacity_bytes,
     register_segment_cache_metrics,

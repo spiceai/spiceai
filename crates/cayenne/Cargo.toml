@@ -34,6 +34,8 @@ datafusion-common = { workspace = true }
 datafusion-datasource = { workspace = true }
 datafusion-execution = { workspace = true }
 datafusion-expr = { workspace = true }
+# The JSON functions the key-column rewrite recognizes by identity (json_shred).
+datafusion-functions-json = { workspace = true }
 # `DecimalAverager`: the maintained decimal AVG serves DataFusion's own
 # sum/count -> decimal quotient, so parity with a base-table re-scan is
 # structural rather than a re-implementation kept in sync by hand.
@@ -53,6 +55,8 @@ im = "15.1"
 object_store = { workspace = true }
 object-store-cache = { path = "../object-store-cache" }
 parking_lot = { workspace = true }
+rayon = { workspace = true }
+zstd = "0.13.5"
 roaring = { workspace = true }
 runtime-datafusion = { path = "../runtime-datafusion" }
 runtime-request-context = { path = "../runtime-request-context" }
@@ -63,6 +67,7 @@ serde = { workspace = true }
 telemetry = { path = "../telemetry" }
 tokio-rusqlite = { workspace = true }
 serde_json = { workspace = true }
+jiter = { workspace = true }
 snafu = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "fs"] }
 tokio-util = { workspace = true }
@@ -181,6 +186,18 @@ loom = { workspace = true }
 [[bench]]
 harness = false
 name = "in_list_query_e2e"
+
+[[bench]]
+harness = false
+name = "json_shred_store"
+
+[[bench]]
+harness = false
+name = "json_key_value_functions"
+
+[[bench]]
+harness = false
+name = "json_key_logs_queries"
 
 [[bench]]
 harness = false

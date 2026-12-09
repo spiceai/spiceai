@@ -135,6 +135,7 @@ opentelemetry-proto-json = { package = "opentelemetry-proto", version = "0.33.1"
 ] }
 opentelemetry_sdk.workspace = true
 otel-arrow = { path = "../otel-arrow" }
+otlp-logs-decode = { path = "../otlp-logs-decode" }
 package = { path = "../package" }
 parking_lot.workspace = true
 paste.workspace = true

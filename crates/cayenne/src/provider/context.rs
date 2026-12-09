@@ -71,6 +71,12 @@ pub struct CayenneContext {
     /// of spiceai/spiceai#11818. A child that cannot take the slot writes Vortex
     /// files instead, which is what every overwrite did before inlining existed.
     overwrite_inline_admission: Arc<Semaphore>,
+    /// The rows of this table's data files where expensive filter conjuncts
+    /// that queries repeat are TRUE (see [`super::predicate_cache`]).
+    predicate_cache: Arc<super::predicate_cache::PredicateCache>,
+    /// The partial aggregate states of this table's data files that repeated
+    /// aggregate queries reuse (see [`super::file_aggregate_cache`]).
+    file_aggregate_cache: Arc<super::file_aggregate_cache::FileAggregateCache>,
     /// Shared `RuntimeEnv` from the main Spice runtime.
     ///
     /// Cayenne uses this `RuntimeEnv` for all internal `SessionContext`
@@ -328,6 +334,8 @@ impl CayenneContext {
             session_config: util::session_state::session_config(),
             upload_semaphore: Arc::new(Semaphore::new(config.upload_concurrency.max(1))),
             overwrite_inline_admission: Arc::new(Semaphore::new(1)),
+            predicate_cache: Arc::default(),
+            file_aggregate_cache: Arc::default(),
             runtime_env,
             live_actuators,
             ingest_stats: Arc::new(IngestStats::new()),
@@ -417,23 +425,32 @@ impl CayenneContext {
 
     /// Build a write-only `VortexFormat` for the cold (datalake) tier whose
     /// file-rolling target is `cold_target_file_size_mb` rather than the warm
-    /// `target_vortex_file_size_mb`.
+    /// `target_vortex_file_size_mb`, and whose files store `stored_columns`, the
+    /// write's JSON key and answer columns (see
+    /// `delta_encoding::with_stored_json_columns`).
     #[must_use]
-    pub(crate) fn cold_write_format(
+    pub(crate) fn cold_write_format<'a>(
         &self,
         cold_target_file_size_mb: usize,
         shard: Option<WriteShardConfig>,
+        stored_columns: impl IntoIterator<Item = &'a str>,
     ) -> Arc<VortexFormat> {
         let mut options = Self::vortex_table_options(&self.config);
         options.target_file_size_mb = cold_target_file_size_mb;
         // Write-only format: it never scans, so drop the read-path cache size and
         // avoid building a private `SharedSegmentCache` per promotion.
         options.segment_cache_size_bytes = None;
+        let strategy = super::delta_encoding::write_strategy_for(
+            super::delta_encoding::FULL_LEVEL,
+            &self.config.compression_strategy,
+            stored_columns,
+        )
+        .unwrap_or_else(|| {
+            super::delta_encoding::full_strategy_builder_for(&self.config.compression_strategy)
+        });
         let format =
             VortexFormat::new_with_options(super::delta_encoding::write_session(), options)
-                .with_write_strategy(super::delta_encoding::full_strategy_builder_for(
-                    &self.config.compression_strategy,
-                ));
+                .with_write_strategy(strategy);
         let format = match shard {
             Some(config) => format.with_write_shard(config),
             None => format,
@@ -447,6 +464,18 @@ impl CayenneContext {
     #[must_use]
     pub fn file_format(&self) -> &Arc<VortexFormat> {
         &self.vortex_format
+    }
+
+    /// This table's predicate cache.
+    pub(crate) fn predicate_cache(&self) -> &Arc<super::predicate_cache::PredicateCache> {
+        &self.predicate_cache
+    }
+
+    /// This table's per-file aggregate cache.
+    pub(crate) fn file_aggregate_cache(
+        &self,
+    ) -> &Arc<super::file_aggregate_cache::FileAggregateCache> {
+        &self.file_aggregate_cache
     }
 
     /// Get the Vortex configuration.
@@ -1352,7 +1381,7 @@ mod tests {
 
         // Datalake: the cold format rolls at the cold target size, independent of the warm size;
         // previously this file size was silently 256 (the warm size).
-        let cold = context.cold_write_format(config.cold_target_file_size_mb, None);
+        let cold = context.cold_write_format(config.cold_target_file_size_mb, None, []);
         assert_eq!(
             cold.options().target_file_size_mb,
             1024,

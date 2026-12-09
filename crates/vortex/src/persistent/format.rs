@@ -541,6 +541,54 @@ impl VortexFormat {
         &self.opts
     }
 
+    /// The footer of the Vortex file `object`: the one `DataFusion`'s file
+    /// metadata cache in `runtime_env` holds for it when that entry is valid for
+    /// `object`, else read from the file in `store`. A footer read here is not
+    /// put in the cache: the caller reads a fact from it, and whether a scan
+    /// keeps a footer is the scan's own decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be opened.
+    pub async fn file_footer(
+        &self,
+        runtime_env: &RuntimeEnv,
+        store: &Arc<dyn ObjectStore>,
+        object: &ObjectMeta,
+    ) -> DFResult<Footer> {
+        if let Some(entry) = runtime_env
+            .cache_manager
+            .get_file_metadata_cache()
+            .get(&object.location)
+            && entry.is_valid_for(object)
+            && let Some(cached) = entry
+                .file_metadata
+                .as_any()
+                .downcast_ref::<CachedVortexMetadata>()
+        {
+            return Ok(cached.footer().clone());
+        }
+        let reader = Arc::new(ObjectStoreReadAt::new(
+            Arc::clone(store),
+            object.location.clone(),
+            self.session.handle(),
+        ));
+        let file = self
+            .session
+            .open_options()
+            .with_initial_read_size(self.opts.footer_initial_read_size_bytes)
+            .with_file_size(object.size)
+            .open_read(reader)
+            .await
+            .map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "Failed to open Vortex file {}: {e}",
+                    object.location
+                ))
+            })?;
+        Ok(file.footer().clone())
+    }
+
     /// Invalidates every cached artifact Vortex holds for the exact object-store
     /// paths — this format's decoded segments and the file footers in
     /// `DataFusion`'s shared
@@ -1221,7 +1269,7 @@ pub fn file_with_footer_bounds_for_pruning(file: &PartitionedFile) -> Partitione
 /// payload. Decimal bounds also use the column's Arrow storage width: Vortex
 /// chooses their width from precision, independently of the Arrow field's width.
 /// A value that cannot carry the column's type is reported as no bound.
-fn stat_bound_to_df(
+pub(crate) fn stat_bound_to_df(
     stat: Stat,
     value: stats::Precision<VortexScalarValue>,
     stats_dtype: &DType,

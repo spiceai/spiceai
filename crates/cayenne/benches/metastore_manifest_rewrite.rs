@@ -224,6 +224,7 @@ async fn fixture(tables: usize, files: usize, file_stats: usize) -> Fixture {
                 file_size_bytes: 1 << 20,
                 num_rows: 8_192,
                 statistics_blob: blob(1_536, i as u8),
+                dictionary_columns: None,
             })
             .collect();
         for s in &stats {

@@ -99,6 +99,7 @@ async fn plant(catalog: &dyn MetadataCatalog, table_id: &str) {
             file_size_bytes: 100,
             num_rows: 1,
             statistics_blob: vec![4, 5, 6],
+            dictionary_columns: None,
         })
         .await
         .expect("plant stale file statistics");

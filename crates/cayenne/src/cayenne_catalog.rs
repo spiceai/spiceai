@@ -22,14 +22,14 @@ use super::catalog::{
 };
 use super::metadata::{
     ColdTierFile, CompressionStrategy, CreateTableOptions, DeleteFile, DeletionType,
-    IndexRunRecord, InlinedData, InlinedDataStats, InlinedDelete, PartitionMetadata,
-    PkConflictDetection, SettingsChangeAction, SnapshotFile, SnapshotFileStatistics, TableMetadata,
-    TableStatistics, TableStorageStats, VortexConfig,
+    DictionaryColumn, IndexRunRecord, InlinedData, InlinedDataStats, InlinedDelete,
+    PartitionMetadata, PkConflictDetection, SettingsChangeAction, SnapshotFile,
+    SnapshotFileStatistics, TableMetadata, TableStatistics, TableStorageStats, VortexConfig,
 };
 use super::metastore::sqlite::{SqliteMetastore, is_memory_db_path};
 use super::metastore::{
     ExecuteParams, MetastoreBackend, MetastoreGetValue, MetastoreRow, MetastoreTransaction,
-    MetastoreValue, QueryParams, QueryRowParams,
+    MetastoreValue, QueryParams, QueryRowParams, TransactionStepError,
 };
 use arrow_tools::map_entries::conforming_schema;
 use async_trait::async_trait;
@@ -185,6 +185,15 @@ impl MetastoreImpl {
     pub(crate) async fn execute_transaction_batch_helper(&self, sql: &str) -> CatalogResult<()> {
         self.note_query();
         self.backend.execute_transaction_batch(sql).await
+    }
+
+    /// Helper to run statements as one transaction in one trip to the writer
+    pub(crate) async fn execute_in_transaction_helper(
+        &self,
+        statements: Arc<[ExecuteParams<'static>]>,
+    ) -> Result<(), TransactionStepError> {
+        self.note_query();
+        self.backend.execute_in_transaction(statements).await
     }
 
     /// Helper to query multiple rows from metastore
@@ -773,6 +782,37 @@ impl CayenneCatalog {
         })
     }
 
+    /// Delete the rows of `table_id` whose `inlined_id` is one of `inlined_ids`
+    /// in the inline table `delete_sql` names, inside `txn`, with `delete_sql`
+    /// binding the table id as `?1` and one id as `?2`. One prepared statement
+    /// runs for every id ([`MetastoreTransaction::execute_many`]) rather than a
+    /// statement per id: a transaction holds the metastore's write lock while
+    /// its statements are sent one at a time, and an inline flush removes every
+    /// entry it captured, typically dozens.
+    async fn delete_inlined_ids_in_txn(
+        txn: &dyn MetastoreTransaction,
+        delete_sql: &str,
+        table_id: &str,
+        inlined_ids: &[String],
+    ) -> CatalogResult<()> {
+        if inlined_ids.is_empty() {
+            return Ok(());
+        }
+        txn.execute_many(
+            delete_sql,
+            inlined_ids
+                .iter()
+                .map(|inlined_id| {
+                    vec![
+                        MetastoreValue::Text(table_id.to_string()),
+                        MetastoreValue::Text(inlined_id.clone()),
+                    ]
+                })
+                .collect(),
+        )
+        .await
+    }
+
     /// The statements of one [`MetadataCatalog::commit_inlined_mutation`]
     /// attempt: rewrite `updated_data`, delete `deleted_inlined_ids`, and insert
     /// `data` stamped with `assigned_sequence`.
@@ -786,11 +826,7 @@ impl CayenneCatalog {
     ) -> CatalogResult<()> {
         for updated in updated_data {
             txn.execute(ExecuteParams {
-                sql: r"
-                UPDATE cayenne_inlined_data
-                SET data_ipc = ?1, record_count = ?2
-                WHERE table_id = ?3 AND inlined_id = ?4
-                ",
+                sql: UPDATE_INLINED_DATA_SQL,
                 params: vec![
                     MetastoreValue::Blob(updated.data_ipc.clone()),
                     MetastoreValue::Integer(updated.record_count),
@@ -805,20 +841,17 @@ impl CayenneCatalog {
             })?;
         }
 
-        for inlined_id in deleted_inlined_ids {
-            txn.execute(ExecuteParams {
-                sql: "DELETE FROM cayenne_inlined_data WHERE table_id = ?1 AND inlined_id = ?2",
-                params: vec![
-                    MetastoreValue::Text(table_id.to_string()),
-                    MetastoreValue::Text(inlined_id.clone()),
-                ],
-            })
-            .await
-            .map_err(|e| CatalogError::InvalidOperation {
-                message: "Failed to execute inline mutation transaction".to_string(),
-                source: Box::new(e),
-            })?;
-        }
+        Self::delete_inlined_ids_in_txn(
+            txn,
+            DELETE_INLINED_DATA_BY_ID_SQL,
+            table_id,
+            deleted_inlined_ids,
+        )
+        .await
+        .map_err(|e| CatalogError::InvalidOperation {
+            message: "Failed to execute inline mutation transaction".to_string(),
+            source: Box::new(e),
+        })?;
 
         for data_entry in data {
             // Lever B2: stamp the caller-allocated sequence directly, replacing
@@ -835,6 +868,41 @@ impl CayenneCatalog {
                 })?;
         }
         Ok(())
+    }
+
+    /// [`Self::apply_inlined_mutation_in_txn`]'s statements, in its order, for
+    /// [`MetastoreBackend::execute_in_transaction`]: built once, taking the
+    /// payloads by value, so every attempt binds the same rows against the
+    /// unchanged pre-state without copying them.
+    fn inlined_mutation_statements(
+        table_id: &str,
+        updated_data: Vec<InlinedData>,
+        deleted_inlined_ids: Vec<String>,
+        data: Vec<InlinedData>,
+        assigned_sequence: i64,
+    ) -> Arc<[ExecuteParams<'static>]> {
+        let updates = updated_data.into_iter().map(|updated| ExecuteParams {
+            sql: UPDATE_INLINED_DATA_SQL,
+            params: vec![
+                MetastoreValue::Blob(updated.data_ipc),
+                MetastoreValue::Integer(updated.record_count),
+                MetastoreValue::Text(table_id.to_string()),
+                MetastoreValue::Text(updated.inlined_id),
+            ],
+        });
+        let deletes = deleted_inlined_ids
+            .into_iter()
+            .map(|inlined_id| ExecuteParams {
+                sql: DELETE_INLINED_DATA_BY_ID_SQL,
+                params: vec![
+                    MetastoreValue::Text(table_id.to_string()),
+                    MetastoreValue::Text(inlined_id),
+                ],
+            });
+        let inserts = data
+            .into_iter()
+            .map(|data_entry| inlined_data_insert(data_entry, table_id, assigned_sequence).1);
+        updates.chain(deletes).chain(inserts).collect()
     }
 
     /// Apply a compaction commit's catalog mutations inside the caller's
@@ -3388,16 +3456,13 @@ impl MetadataCatalog for CayenneCatalog {
             })
             .await?;
         }
-        for inlined_id in &deleted_inlined_ids {
-            txn.execute(ExecuteParams {
-                sql: "DELETE FROM cayenne_inlined_data WHERE table_id = ?1 AND inlined_id = ?2",
-                params: vec![
-                    MetastoreValue::Text(table_id.to_string()),
-                    MetastoreValue::Text(inlined_id.clone()),
-                ],
-            })
-            .await?;
-        }
+        Self::delete_inlined_ids_in_txn(
+            txn.as_ref(),
+            DELETE_INLINED_DATA_BY_ID_SQL,
+            table_id,
+            &deleted_inlined_ids,
+        )
+        .await?;
         txn.commit().await
     }
 
@@ -3460,9 +3525,16 @@ impl MetadataCatalog for CayenneCatalog {
                         tx.as_ref(),
                         table_id,
                         &[],
-                        &[],
+                        &commit.removed_inlined_ids,
                         &commit.inline_data,
                         commit.sequence_number,
+                    )
+                    .await?;
+                    Self::delete_inlined_ids_in_txn(
+                        tx.as_ref(),
+                        DELETE_INLINED_DELETE_BY_ID_SQL,
+                        table_id,
+                        &commit.removed_inlined_delete_ids,
                     )
                     .await?;
                     for chunk in commit.pure_delete_files.chunks(32_000 / 10) {
@@ -4648,6 +4720,7 @@ impl MetadataCatalog for CayenneCatalog {
                     MetastoreValue::Integer(stats.file_size_bytes),
                     MetastoreValue::Integer(stats.num_rows),
                     MetastoreValue::Blob(stats.statistics_blob.clone()),
+                    dictionary_columns_value(stats.dictionary_columns.as_deref())?,
                 ],
             })
             .await
@@ -4664,7 +4737,8 @@ impl MetadataCatalog for CayenneCatalog {
             .query_helper(
                 QueryParams {
                     sql: r"
-                    SELECT table_id, snapshot_id, file_path, file_size_bytes, num_rows, statistics_blob
+                    SELECT table_id, snapshot_id, file_path, file_size_bytes, num_rows, statistics_blob,
+                        dictionary_columns
                     FROM cayenne_snapshot_file_statistics
                     WHERE table_id = ?1 AND snapshot_id = ?2 AND file_path = ?3
                     ",
@@ -4682,6 +4756,11 @@ impl MetadataCatalog for CayenneCatalog {
                         file_size_bytes: row.get_i64(3)?,
                         num_rows: row.get_i64(4)?,
                         statistics_blob: row.get_blob(5)?,
+                        dictionary_columns: row
+                            .get_optional_string(6)?
+                            .as_deref()
+                            .map(parse_dictionary_columns)
+                            .transpose()?,
                     })
                 },
             )
@@ -5807,51 +5886,47 @@ impl MetadataCatalog for CayenneCatalog {
             });
         }
 
+        // No counter mutation here: sequences come from the provider's
+        // in-memory `SeqAllocator`, whose reserve-ahead refill keeps the
+        // database high-water at or ahead of them, so the appended row is
+        // stamped directly from `assigned_sequence` (a bound parameter) instead
+        // of bumping and reading back the counter.
+        //
+        // The statements run as one transaction in one trip to the writer, and
+        // a retry sends the same shared statements again. A transaction that
+        // never began is not retried: its turn on the writer already waited the
+        // busy timeout.
+        let statements = Self::inlined_mutation_statements(
+            table_id,
+            updated_data,
+            deleted_inlined_ids,
+            data,
+            assigned_sequence,
+        );
         for attempt in 1..=max_attempts {
-            let tx = self.metastore.begin_transaction().await.map_err(|e| {
-                CatalogError::InvalidOperation {
-                    message: "Failed to begin inline mutation transaction".to_string(),
-                    source: Box::new(e),
-                }
-            })?;
-
-            // Lever B2: NO counter mutation here. Allocation moved to the
-            // in-memory `SeqAllocator` on the provider; the DB high-water is kept
-            // at-or-ahead by the allocator's reserve-ahead refill, so the
-            // appended row is stamped directly from `assigned_sequence`
-            // (a bound parameter) instead of bumping + reading back the counter.
-            let applied = Self::apply_inlined_mutation_in_txn(
-                &*tx,
-                table_id,
-                &updated_data,
-                &deleted_inlined_ids,
-                &data,
-                assigned_sequence,
-            )
-            .await;
-            if let Err(e) = applied {
-                if is_retryable_write_conflict(&e)
-                    && end_conflicted_attempt(tx, attempt, max_attempts, "commit inline mutation")
-                        .await
-                {
-                    continue;
-                }
-                return Err(e);
-            }
-
-            match tx.commit().await {
+            match self
+                .metastore
+                .execute_in_transaction_helper(Arc::clone(&statements))
+                .await
+            {
                 Ok(()) => return Ok(appended_sequence),
-                Err(e) if attempt < max_attempts && is_retryable_write_conflict(&e) => {
-                    let delay = retry_backoff_delay(attempt);
-                    tracing::debug!(
+                Err(TransactionStepError::Begin(e)) => {
+                    return Err(CatalogError::InvalidOperation {
+                        message: "Failed to begin inline mutation transaction".to_string(),
+                        source: Box::new(e),
+                    });
+                }
+                Err(TransactionStepError::Apply(e))
+                    if attempt < max_attempts && is_retryable_write_conflict(&e) =>
+                {
+                    sleep_before_metastore_write_retry(
                         attempt,
                         max_attempts,
-                        ?delay,
-                        "Retrying inline mutation transaction after commit conflict"
-                    );
-                    tokio::time::sleep(delay).await;
+                        "commit inline mutation",
+                    )
+                    .await;
                 }
-                Err(e) => {
+                Err(TransactionStepError::Apply(e)) => {
                     return Err(CatalogError::InvalidOperation {
                         message: "Failed to commit inline mutation transaction".to_string(),
                         source: Box::new(e),
@@ -6640,9 +6715,22 @@ fn insert_record_table_id_blob_literal(table_id: &str) -> String {
     hex
 }
 
+/// Rewrites one inline entry of a table: `?1` its payload, `?2` its row count,
+/// `?3` the table id, `?4` its id.
+const UPDATE_INLINED_DATA_SQL: &str = "UPDATE cayenne_inlined_data SET data_ipc = ?1, record_count = ?2 \
+     WHERE table_id = ?3 AND inlined_id = ?4";
+
 /// The one statement that inserts a `cayenne_snapshot_file` manifest row, bound by
 /// [`snapshot_file_params`]. Every manifest write path shares it so the column list
 /// and parameter order cannot drift between them.
+/// Deletes one inline entry of a table: `?1` the table id, `?2` the entry's id.
+const DELETE_INLINED_DATA_BY_ID_SQL: &str =
+    "DELETE FROM cayenne_inlined_data WHERE table_id = ?1 AND inlined_id = ?2";
+
+/// Deletes one inline tombstone of a table: `?1` the table id, `?2` its id.
+const DELETE_INLINED_DELETE_BY_ID_SQL: &str =
+    "DELETE FROM cayenne_inlined_delete WHERE table_id = ?1 AND inlined_id = ?2";
+
 const SNAPSHOT_FILE_INSERT_SQL: &str = "INSERT INTO cayenne_snapshot_file \
      (table_id, snapshot_id, file_path, row_count, file_size_bytes, min_sequence, max_sequence, digest) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
@@ -6701,11 +6789,31 @@ const TABLE_STATISTICS_UPSERT_SQL: &str = "INSERT INTO cayenne_table_statistics 
 
 /// Upsert of one file's `cayenne_snapshot_file_statistics` row.
 const SNAPSHOT_FILE_STATISTICS_UPSERT_SQL: &str = "INSERT INTO cayenne_snapshot_file_statistics \
-     (table_id, snapshot_id, file_path, file_size_bytes, num_rows, statistics_blob) \
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+     (table_id, snapshot_id, file_path, file_size_bytes, num_rows, statistics_blob, dictionary_columns) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
      ON CONFLICT(table_id, snapshot_id, file_path) DO UPDATE SET \
      file_size_bytes = excluded.file_size_bytes, num_rows = excluded.num_rows, \
-     statistics_blob = excluded.statistics_blob";
+     statistics_blob = excluded.statistics_blob, dictionary_columns = excluded.dictionary_columns";
+
+/// A file's dictionary columns as `cayenne_snapshot_file_statistics` stores them:
+/// a JSON array, or `NULL` when they were not recorded.
+fn dictionary_columns_value(columns: Option<&[DictionaryColumn]>) -> CatalogResult<MetastoreValue> {
+    let Some(columns) = columns else {
+        return Ok(MetastoreValue::Null);
+    };
+    serde_json::to_string(columns)
+        .map(MetastoreValue::Text)
+        .map_err(|e| CatalogError::Database {
+            message: format!("Failed to serialize a data file's dictionary columns: {e}"),
+        })
+}
+
+/// The dictionary columns a `cayenne_snapshot_file_statistics` row stores as JSON.
+fn parse_dictionary_columns(json: &str) -> CatalogResult<Vec<DictionaryColumn>> {
+    serde_json::from_str(json).map_err(|e| CatalogError::Database {
+        message: format!("Failed to deserialize a data file's dictionary columns: {e}"),
+    })
+}
 
 /// Upsert form of [`SNAPSHOT_FILE_INSERT_SQL`], bound by [`snapshot_file_params`].
 const SNAPSHOT_FILE_UPSERT_SQL: &str = "INSERT INTO cayenne_snapshot_file \
@@ -7869,20 +7977,26 @@ mod tests {
             vec![manifest_row(&second)]
         );
 
-        let stats = |file_size_bytes, num_rows, blob: &[u8]| SnapshotFileStatistics {
-            table_id: table_id.clone(),
-            snapshot_id: snapshot_id.clone(),
-            file_path: "a.vortex".to_string(),
-            file_size_bytes,
-            num_rows,
-            statistics_blob: blob.to_vec(),
-        };
+        let stats =
+            |file_size_bytes, num_rows, blob: &[u8], dictionary_columns| SnapshotFileStatistics {
+                table_id: table_id.clone(),
+                snapshot_id: snapshot_id.clone(),
+                file_path: "a.vortex".to_string(),
+                file_size_bytes,
+                num_rows,
+                statistics_blob: blob.to_vec(),
+                dictionary_columns,
+            };
+        let service = vec![DictionaryColumn {
+            name: "service".to_string(),
+            max_values: 8,
+        }];
         catalog
-            .upsert_snapshot_file_statistics(&stats(1, 2, &[1, 2, 3]))
+            .upsert_snapshot_file_statistics(&stats(1, 2, &[1, 2, 3], Some(service)))
             .await
             .expect("first file stats upsert");
         catalog
-            .upsert_snapshot_file_statistics(&stats(10, 20, &[9]))
+            .upsert_snapshot_file_statistics(&stats(10, 20, &[9], None))
             .await
             .expect("second file stats upsert");
         let stored = catalog
@@ -7894,9 +8008,10 @@ mod tests {
             (
                 stored.file_size_bytes,
                 stored.num_rows,
-                stored.statistics_blob
+                stored.statistics_blob,
+                stored.dictionary_columns
             ),
-            (10, 20, vec![9])
+            (10, 20, vec![9], None)
         );
 
         catalog
@@ -8498,6 +8613,7 @@ mod tests {
                 file_size_bytes: 100,
                 num_rows: 10,
                 statistics_blob: vec![4, 5, 6],
+                dictionary_columns: None,
             })
             .await
             .expect("seed snapshot file stats");
@@ -11558,6 +11674,7 @@ mod tests {
             file_size_bytes: 100,
             num_rows: 10,
             statistics_blob: vec![1, 2, 3],
+            dictionary_columns: None,
         };
 
         for (snapshot_id, path, seq) in [
@@ -11746,6 +11863,7 @@ mod tests {
             file_size_bytes: 100,
             num_rows: 10,
             statistics_blob: vec![],
+            dictionary_columns: None,
         };
 
         for (snapshot_id, path, seq) in [
@@ -11871,6 +11989,7 @@ mod tests {
             file_size_bytes: 100,
             num_rows: 10,
             statistics_blob: vec![1, 2, 3],
+            dictionary_columns: None,
         };
 
         catalog
@@ -12031,6 +12150,82 @@ mod tests {
                 .expect("Failed to get inlined deletes after clear")
                 .is_empty()
         );
+
+        let db_path = test_db.strip_prefix("sqlite://").unwrap_or(&test_db);
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_file(format!("{db_path}-shm"));
+        let _ = std::fs::remove_file(format!("{db_path}-wal"));
+    }
+
+    /// An inline flush removes every entry it captured in one mutation. Remove
+    /// more entries than one batched call carries (1,024) and check the rows
+    /// left are exactly the ones not named, so the batch's chunk boundary
+    /// neither skips an id nor removes a neighbour.
+    #[tokio::test]
+    async fn test_inline_mutation_deletes_exactly_the_named_entries_across_statement_chunks() {
+        const ENTRIES: usize = 2_000;
+        const REMOVED: usize = 1_500;
+        let (_table_root, base_path) = test_table_root();
+        let test_db = format!(
+            "sqlite://./.test_inline_mutation_chunks_{}.db",
+            uuid::Uuid::now_v7()
+        );
+        let catalog = CayenneCatalog::new(&test_db).expect("Failed to create catalog");
+        catalog.init().await.expect("Failed to initialize catalog");
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]));
+        let table_id = catalog
+            .create_table(CreateTableOptions {
+                table_name: "inline_mutation_chunks".to_string(),
+                schema,
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: base_path.clone(),
+                partition_column: None,
+                vortex_config: crate::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("Failed to create table");
+        let entry_id = |i: usize| format!("entry-{i:05}");
+        let entries = (0..ENTRIES)
+            .map(|i| InlinedData {
+                inlined_id: entry_id(i),
+                table_id: table_id.clone(),
+                partition_key: None,
+                data_ipc: vec![1, 2, 3],
+                record_count: 1,
+                sequence_number: 0,
+                created_at: String::new(),
+            })
+            .collect();
+        catalog
+            .commit_inlined_mutation(&table_id, Vec::new(), Vec::new(), entries, 1)
+            .await
+            .expect("Failed to add the inline entries");
+
+        catalog
+            .commit_inlined_mutation(
+                &table_id,
+                Vec::new(),
+                (0..REMOVED).map(entry_id).collect(),
+                Vec::new(),
+                2,
+            )
+            .await
+            .expect("Failed to remove the inline entries");
+
+        let mut left: Vec<String> = catalog
+            .get_inlined_data(&table_id)
+            .await
+            .expect("Failed to read the inline entries")
+            .into_iter()
+            .map(|entry| entry.inlined_id)
+            .collect();
+        left.sort_unstable();
+        assert_eq!(left, (REMOVED..ENTRIES).map(entry_id).collect::<Vec<_>>());
 
         let db_path = test_db.strip_prefix("sqlite://").unwrap_or(&test_db);
         let _ = std::fs::remove_file(db_path);

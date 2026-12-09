@@ -1432,6 +1432,149 @@ async fn same_size_damage_is_detected_on_reopen(
     Ok(())
 }
 
+#[test]
+fn test_same_size_damage_in_inline_flushed_file_detected_on_reopen() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::Sqlite,
+        test_same_size_damage_in_inline_flushed_file_detected_on_reopen_impl,
+    )
+}
+
+/// The file an inline flush publishes into a table without a primary key is
+/// named, with its digest, before the flush returns, as an append's files are.
+/// Post-write maintenance is held here and never runs, as after a crash right
+/// after the flush, so only the flush can have named the file; its same-size
+/// damage is then still found when the table reopens.
+async fn test_same_size_damage_in_inline_flushed_file_detected_on_reopen_impl(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const TABLE: &str = "same_size_inline_flush";
+    // No `integrity_checksums`: the default a spicepod without
+    // `cayenne_integrity_checksums` gets. Inlining is on, at its defaults.
+    let vortex_config = cayenne::metadata::VortexConfig {
+        compaction_background_interval_ms: 0,
+        ..Default::default()
+    };
+    assert!(!vortex_config.integrity_checksums);
+    let (table, ctx) = setup_table_with_context(&fixture, TABLE, vortex_config.clone()).await;
+    table.flush_pending_maintenance().await?;
+    let hold = table
+        .hold_post_write_maintenance()
+        .expect("no maintenance pass is scheduled after the drain");
+
+    let rows = 500;
+    common::insert_batch(&table, large_batch(0, rows)).await?;
+    let meta = table.metadata();
+    assert_eq!(
+        fixture
+            .catalog
+            .get_inlined_data_count(&meta.table_id)
+            .await?,
+        rows,
+        "precondition: the append's rows are inlined"
+    );
+    table.checkpoint_inlined_data().await?;
+    assert_eq!(
+        fixture
+            .catalog
+            .get_inlined_data_count(&meta.table_id)
+            .await?,
+        0,
+        "precondition: the flush moved the inline rows to a file"
+    );
+    let truth: i64 = (0..rows).sum();
+    let batches = ctx
+        .sql(&format!("SELECT SUM(id) FROM {TABLE}"))
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("SUM(id) is Int64")
+            .value(0),
+        truth,
+        "the flushed rows are read from the file"
+    );
+
+    let current_snapshot = fixture.catalog.get_table(TABLE).await?.current_snapshot_id;
+    let files = fixture
+        .catalog
+        .get_snapshot_files(&meta.table_id, &current_snapshot)
+        .await?;
+    assert_eq!(
+        files.len(),
+        1,
+        "the flush names its one file before it returns: {files:?}"
+    );
+    let flushed = &files[0];
+    let digest = flushed.digest.as_deref().unwrap_or_else(|| {
+        panic!(
+            "the flushed file {} is named without a digest",
+            flushed.file_path
+        )
+    });
+    assert!(digest.starts_with("xxh3-128:"), "{digest}");
+
+    // Damage the file as the field repro does: XOR 4 KiB a third of the way
+    // in, keeping the size.
+    let stored = fixture
+        .data_store
+        .snapshot_data_files(
+            fixture.catalog.as_ref(),
+            &meta.table_id,
+            &meta.path,
+            std::slice::from_ref(&flushed.snapshot_id),
+        )
+        .await?;
+    let vortex_file = stored
+        .iter()
+        .find(|file| file.name() == flushed.file_path)
+        .expect("the flushed file is stored");
+    let mut bytes = fixture.data_store.read(&vortex_file.path).await?.to_vec();
+    let size = bytes.len();
+    let start = size / 3;
+    let end = (start + 4096).min(size);
+    for byte in &mut bytes[start..end] {
+        *byte ^= 0xFF;
+    }
+    fixture
+        .data_store
+        .write(&vortex_file.path, bytes.into())
+        .await?;
+    drop(ctx);
+    drop(table);
+    drop(hold);
+
+    let error = fixture
+        .catalog
+        .create_table(CreateTableOptions {
+            table_name: TABLE.to_string(),
+            schema: test_schema(),
+            primary_key: vec![],
+            on_conflict: None,
+            base_path: fixture.data_store.base_path(TABLE),
+            partition_column: None,
+            vortex_config: cayenne::metadata::VortexConfig {
+                settings_change: cayenne::metadata::SettingsChangeAction::Rebuild,
+                ..vortex_config
+            },
+        })
+        .await
+        .expect_err("a reloadable table with a damaged data file is rebuilt, not served");
+    let cayenne::CatalogError::StoredDataFilesRequireRebuild { damage, .. } = &error else {
+        panic!("expected StoredDataFilesRequireRebuild, got {error:?}");
+    };
+    assert!(
+        damage.contains("do not match the content digest recorded when they were written")
+            && damage.ends_with(flushed.file_path.as_str()),
+        "{damage}"
+    );
+    Ok(())
+}
+
 // ============================================================================
 // Test 18: Writer with pending staging WAL while inline compaction runs.
 // This exercises the mutation writer + compaction interaction under the

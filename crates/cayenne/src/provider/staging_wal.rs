@@ -63,12 +63,13 @@ use super::table::{CayenneTableProvider, PreparedAppendSnapshotPublish};
 use super::uncommitted_files::DiscardedFinalKeyWrite;
 use crate::metadata::SnapshotFile;
 use crate::metastore::MetastoreTransaction;
-use crate::provider::Error;
+use crate::provider::{Error, InternalSnafu};
 use arrow::record_batch::RecordBatch;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectStorePath;
+use snafu::ensure;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -1325,6 +1326,14 @@ pub(crate) struct StagingWal {
     pub staged_files: Vec<String>,
     /// ISO-8601 timestamp when this WAL entry was created.
     pub created_at: String,
+    /// The inline entries whose rows the staged files hold, when they are an
+    /// inline flush's file. Such an append commits with the metastore
+    /// transaction that removes these entries, not with the move: recovery
+    /// moves the files only when none of the entries remains, and discards
+    /// them while all of them do. Empty for every other append, and then left
+    /// out of the record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaces_inlined: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
@@ -1333,6 +1342,14 @@ pub(crate) enum StagingWalTargetKind {
     #[default]
     CurrentSnapshot,
     ProtectedSnapshot,
+}
+
+/// One child of a local table's `_staging/`, as recovery sees it.
+#[derive(Debug)]
+struct LocalStagingEntry {
+    /// `_staging/<name>`, the id a live writer registers under.
+    staging_snapshot_id: String,
+    is_dir: bool,
 }
 
 #[derive(Debug)]
@@ -1732,19 +1749,108 @@ impl CayenneTableProvider {
         target_snapshot: &str,
         target_kind: StagingWalTargetKind,
     ) -> Result<()> {
+        self.write_staging_wal_replacing(
+            staging_snapshot_id,
+            target_snapshot,
+            target_kind,
+            &[],
+            None,
+        )
+        .await
+    }
+
+    /// Write the staging WAL of an inline flush's file, which `replaces_inlined`
+    /// names the inline entries of (see [`StagingWal::replaces_inlined`]).
+    ///
+    /// `encoded_files` are the data files the flush's encode left in its staging
+    /// directory: the WAL is refused unless it lists exactly those, so the
+    /// commit that removes the entries never follows a file that went missing.
+    pub(crate) async fn write_inline_flush_staging_wal(
+        &self,
+        staging_snapshot_id: &str,
+        target_snapshot: &str,
+        replaces_inlined: &[String],
+        encoded_files: &[String],
+    ) -> Result<()> {
+        let mut expected = encoded_files.to_vec();
+        expected.sort_unstable();
+        ensure!(
+            !expected.is_empty(),
+            InternalSnafu {
+                table: self.table_name().to_string(),
+                message: "An inline flush staged no data file for its rows, so it was not published; the rows stay inline".to_string(),
+            }
+        );
+        self.write_staging_wal_replacing(
+            staging_snapshot_id,
+            target_snapshot,
+            StagingWalTargetKind::CurrentSnapshot,
+            replaces_inlined,
+            Some(&expected),
+        )
+        .await
+    }
+
+    async fn write_staging_wal_replacing(
+        &self,
+        staging_snapshot_id: &str,
+        target_snapshot: &str,
+        target_kind: StagingWalTargetKind,
+        replaces_inlined: &[String],
+        expected_files: Option<&[String]>,
+    ) -> Result<()> {
         // An append at its final keys commits by naming its files in one
         // record, so there is no move for a staging WAL to make recoverable.
         if self.is_final_key_write(staging_snapshot_id) {
             return Ok(());
         }
         if self.data_in_store() {
-            self.write_staging_wal_s3(staging_snapshot_id, target_snapshot, target_kind)
-                .await?;
+            self.write_staging_wal_s3(
+                staging_snapshot_id,
+                target_snapshot,
+                target_kind,
+                replaces_inlined,
+                expected_files,
+            )
+            .await?;
         } else {
-            self.write_staging_wal_local(staging_snapshot_id, target_snapshot, target_kind)
-                .await?;
+            self.write_staging_wal_local(
+                staging_snapshot_id,
+                target_snapshot,
+                target_kind,
+                replaces_inlined,
+                expected_files,
+            )
+            .await?;
         }
         self.staging_wal_present().store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Refuse a staging WAL whose staged data files are not exactly `expected`,
+    /// when the writer says what it staged.
+    fn ensure_staged_files_are(
+        &self,
+        staging_snapshot_id: &str,
+        staged_files: &[String],
+        expected: Option<&[String]>,
+    ) -> Result<()> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        let mut staged = staged_files.to_vec();
+        staged.sort_unstable();
+        ensure!(
+            staged.as_slice() == expected,
+            InternalSnafu {
+                table: self.table_name().to_string(),
+                message: format!(
+                    "The staging directory '{staging_snapshot_id}' holds {} data file(s), not the {} its write staged, so the write was not published",
+                    staged.len(),
+                    expected.len()
+                ),
+            }
+        );
         Ok(())
     }
 
@@ -1754,6 +1860,8 @@ impl CayenneTableProvider {
         staging_snapshot_id: &str,
         target_snapshot: &str,
         target_kind: StagingWalTargetKind,
+        replaces_inlined: &[String],
+        expected_files: Option<&[String]>,
     ) -> Result<()> {
         let staging_dir =
             Self::snapshot_dir_path(self.table_path(), self.table_id(), staging_snapshot_id);
@@ -1771,12 +1879,14 @@ impl CayenneTableProvider {
             }
         }
 
+        self.ensure_staged_files_are(staging_snapshot_id, &staged_files, expected_files)?;
         let wal = StagingWal {
             table_name: self.table_name().to_string(),
             target_snapshot: target_snapshot.to_string(),
             target_kind,
             staged_files,
             created_at: chrono::Utc::now().to_rfc3339(),
+            replaces_inlined: replaces_inlined.to_vec(),
         };
 
         let wal_path = staging_dir.join(STAGING_WAL_FILENAME);
@@ -1792,8 +1902,12 @@ impl CayenneTableProvider {
         })?;
         // With integrity checksums enabled, wrap the JSON payload in a checksum
         // envelope so a corrupt/torn record is detected on recovery instead of
-        // parsed as garbage. Off → byte-identical legacy pure-JSON.
-        let record_bytes: Vec<u8> = if self.integrity_checksums() {
+        // parsed as garbage. Off → byte-identical legacy pure-JSON. An inline
+        // flush's WAL is never framed: recovery discards a framed record that
+        // fails its checksum, as an uncommitted append, but such a flush may
+        // have committed before its move. Unframed, a corrupt record does not
+        // parse, and recovery refuses instead.
+        let record_bytes: Vec<u8> = if self.integrity_checksums() && replaces_inlined.is_empty() {
             super::wal_checksum::frame(content.as_bytes())
         } else {
             content.into_bytes()
@@ -1858,6 +1972,8 @@ impl CayenneTableProvider {
         staging_snapshot_id: &str,
         target_snapshot: &str,
         target_kind: StagingWalTargetKind,
+        replaces_inlined: &[String],
+        expected_files: Option<&[String]>,
     ) -> Result<()> {
         let config = self.require_object_store()?;
 
@@ -1899,12 +2015,14 @@ impl CayenneTableProvider {
                 .collect()
         };
 
+        self.ensure_staged_files_are(staging_snapshot_id, &staged_files, expected_files)?;
         let wal = StagingWal {
             table_name: self.table_name().to_string(),
             target_snapshot: target_snapshot.to_string(),
             target_kind,
             staged_files,
             created_at: chrono::Utc::now().to_rfc3339(),
+            replaces_inlined: replaces_inlined.to_vec(),
         };
 
         // Compact serialization: see `write_staging_wal_local` for the
@@ -1915,8 +2033,9 @@ impl CayenneTableProvider {
             message: format!("Failed to serialize staging WAL: {e}"),
         })?;
         // See `write_staging_wal_local`: frame with a checksum envelope when
-        // integrity checksums are enabled, else write byte-identical legacy JSON.
-        let record_bytes: Vec<u8> = if self.integrity_checksums() {
+        // integrity checksums are enabled, else write byte-identical legacy JSON,
+        // and never frame an inline flush's WAL.
+        let record_bytes: Vec<u8> = if self.integrity_checksums() && replaces_inlined.is_empty() {
             super::wal_checksum::frame(content.as_bytes())
         } else {
             content.into_bytes()
@@ -2101,23 +2220,12 @@ impl CayenneTableProvider {
     /// after a successful move fails.
     pub(crate) async fn ensure_no_incomplete_write(&self) -> Result<()> {
         self.ensure_publication_outcome_known()?;
+        let local = !self.data_in_store();
         if !self.staging_wal_present().load(Ordering::Acquire)
             && !self.staging_may_have_files().load(Ordering::Acquire)
+            && (!local || self.local_staging_entries().await?.is_empty())
         {
-            if self.data_in_store() {
-                return Ok(());
-            }
-
-            let staging_root =
-                Self::snapshot_dir_path(self.table_path(), self.table_id(), STAGING_DIR_NAME);
-            let mut entries = match tokio::fs::read_dir(&staging_root).await {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(Error::IoError { source: e }),
-            };
-            if entries.next_entry().await?.is_none() {
-                return Ok(());
-            }
+            return Ok(());
         }
 
         // Exclude the pipelined staged-commit finalize while recovering. The
@@ -2134,6 +2242,26 @@ impl CayenneTableProvider {
         // publish order `write_lock → visibility_lock`; the finalize task
         // never takes `write_lock`, so no inversion exists.
         let _visibility = self.visibility_lock_arc().lock_owned().await;
+
+        // A local table whose `_staging/` holds only the directories of live
+        // writers in this process (a staged append, an inline flush, or a delete
+        // left for its record's commit) has nothing to recover: the pass below
+        // would skip each of those WALs and remove no entry. Its flags are then
+        // corrected as the pass's tail corrects them, from one listing instead
+        // of a read of every live writer's WAL and a second listing.
+        if local {
+            let entries = self.local_staging_entries().await?;
+            if entries.iter().all(|entry| {
+                entry.is_dir && self.staging_append_is_inflight(&entry.staging_snapshot_id)
+            }) {
+                if !self.has_inflight_staging_appends() {
+                    self.staging_may_have_files()
+                        .store(!entries.is_empty(), Ordering::Release);
+                    self.staging_wal_present().store(false, Ordering::Release);
+                }
+                return Ok(());
+            }
+        }
 
         let mut located_wals = self.read_staging_wals().await?;
         // Sort by the staging snapshot id rather than `wal.created_at`. The
@@ -2212,6 +2340,47 @@ impl CayenneTableProvider {
                         );
                         break;
                     }
+                }
+            }
+
+            // An inline flush's file commits with the metastore transaction that
+            // removes the inline entries it holds, not with its move: discard it
+            // while every entry is still inline, finish its move once none is.
+            let recovering_inline_flush = !wal.replaces_inlined.is_empty();
+            if recovering_inline_flush {
+                let present: std::collections::HashSet<String> = self
+                    .metadata_catalog()
+                    .get_inlined_data(self.table_id())
+                    .await?
+                    .into_iter()
+                    .map(|entry| entry.inlined_id)
+                    .collect();
+                let remaining = wal
+                    .replaces_inlined
+                    .iter()
+                    .filter(|id| present.contains(*id))
+                    .count();
+                if remaining == wal.replaces_inlined.len() {
+                    tracing::debug!(
+                        table = table_name.as_str(),
+                        staging_snapshot_id = staging_snapshot_id.as_str(),
+                        "Discarding an inline flush's staged file: the flush never committed, so its rows are still inline"
+                    );
+                    self.clear_staging_snapshot_dir(&staging_snapshot_id)
+                        .await?;
+                    continue;
+                }
+                if remaining != 0 {
+                    return Err(Error::IncompleteWrite {
+                        table: table_name,
+                        message: format!(
+                            "A previous inline flush of {} file(s) to '{}' (started at {}) was interrupted, and {remaining} of the {} inline entries it replaces are still in the metastore, so whether it committed cannot be decided. Automated recovery refused to avoid losing or duplicating rows. Manual resolution is required. The WAL file is located at '{wal_location}'.{extra}",
+                            wal.staged_files.len(),
+                            wal.target_snapshot,
+                            wal.created_at,
+                            wal.replaces_inlined.len(),
+                        ),
+                    });
                 }
             }
 
@@ -2576,11 +2745,23 @@ impl CayenneTableProvider {
                 "Incomplete staged append detected — attempting automated recovery"
             );
 
+            // A committed inline flush's rows are no longer inline, so its files
+            // must become visible together with the inline view's rebuild: under
+            // the listing fence, so no scan reads the rows twice or not at all.
+            let inline_flush_fence = if recovering_inline_flush {
+                Some(self.lock_listing_fence_write_owned().await)
+            } else {
+                None
+            };
             match self
                 .move_staged_files_to_snapshot(&staging_snapshot_id, &wal.target_snapshot)
                 .await
             {
                 Ok(()) => {
+                    if inline_flush_fence.is_some() {
+                        self.publish_recovered_inline_flush_under_held_fence()
+                            .await?;
+                    }
                     if let Err(e) = self.remove_staging_wal_for(&staging_snapshot_id).await {
                         tracing::error!(
                             table = table_name.as_str(),
@@ -2680,6 +2861,41 @@ impl CayenneTableProvider {
     pub async fn recover_incomplete_writes(&self) -> Result<()> {
         let _write_guard = self.write_lock_arc().lock_owned().await;
         self.ensure_no_incomplete_write().await
+    }
+
+    /// The children of a local table's `_staging/` (none when it does not
+    /// exist), listed in one blocking call: the pre-write gate lists it on
+    /// every write, and each `tokio::fs` step is a trip of its own to the
+    /// blocking pool. An entry whose type cannot be read is listed as a file,
+    /// which sends recovery down its full pass.
+    async fn local_staging_entries(&self) -> Result<Vec<LocalStagingEntry>> {
+        let staging_root =
+            Self::snapshot_dir_path(self.table_path(), self.table_id(), STAGING_DIR_NAME);
+        tokio::task::spawn_blocking(move || {
+            let entries = match std::fs::read_dir(&staging_root) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(e),
+            };
+            entries
+                .map(|entry| {
+                    let entry = entry?;
+                    Ok(LocalStagingEntry {
+                        staging_snapshot_id: format!(
+                            "{STAGING_DIR_NAME}/{}",
+                            entry.file_name().to_string_lossy()
+                        ),
+                        is_dir: entry.file_type().is_ok_and(|t| t.is_dir()),
+                    })
+                })
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .await
+        .map_err(|join_error| Error::Internal {
+            table: self.table_name().to_string(),
+            message: format!("Failed to list the table's staging directory: {join_error}"),
+        })?
+        .map_err(|source| Error::IoError { source })
     }
 
     async fn read_staging_wals(&self) -> Result<Vec<LocatedStagingWal>> {

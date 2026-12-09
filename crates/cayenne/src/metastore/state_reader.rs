@@ -26,8 +26,8 @@ limitations under the License.
 use crate::{
     catalog::{CatalogError, CatalogResult},
     metadata::{
-        ColdTierFile, DeleteFile, DeletionType, IndexRunRecord, InlinedData, InlinedDataStats,
-        InlinedDelete, PartitionMetadata, RecordedFileStatistics, SnapshotFile,
+        ColdTierFile, DeleteFile, DeletionType, DictionaryColumn, IndexRunRecord, InlinedData,
+        InlinedDataStats, InlinedDelete, PartitionMetadata, RecordedFileStatistics, SnapshotFile,
         SnapshotFileStatistics, TableMetadata, TableStatistics, TableStorageStats,
     },
 };
@@ -335,6 +335,16 @@ impl DatasetStateReader {
                         .ok_or_else(|| invalid("file statistics have no blob"))?,
                 )
                 .await?,
+            dictionary_columns: s.dictionary_columns.as_ref().map(|recorded| {
+                recorded
+                    .columns
+                    .iter()
+                    .map(|column| DictionaryColumn {
+                        name: column.name.clone(),
+                        max_values: column.max_values,
+                    })
+                    .collect()
+            }),
         }))
     }
     pub(crate) fn get_all_snapshot_files(&self, table_id: &str) -> Vec<SnapshotFile> {

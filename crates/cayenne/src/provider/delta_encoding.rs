@@ -44,7 +44,7 @@ limitations under the License.
 //! |---|---|
 //! | 0 | `Uncompressed` only (canonical arrays; zero search, zero transform) |
 //! | 1 | `Sparse` only (near-free detection; constant detection is built into the cascade as of Vortex 0.79) |
-//! | 2 | string `Zstd` only — the `auto` light level (one entropy pass over the string residual; numerics stay canonical until compaction) |
+//! | 2 | string `Zstd` only — the `auto` light level (one entropy pass over the string residual; numerics stay canonical until compaction); a write's top-level string columns whose first values repeat take the stored JSON columns' set: a dictionary, its codes run-end encoded or bit-packed |
 //! | 3 | rich light: dictionaries + cheap numeric schemes (`For`, `BitPacking`, `ZigZag`, `RunEnd`, `Sequence`) + `Zstd` |
 //! | 4–6 | full default **minus FSST** (skips symbol-table training, keeps the rest) |
 //! | 7–10 | full default `BtrBlocks` cascade (today's behavior; upper levels reserved) |
@@ -55,14 +55,34 @@ limitations under the License.
 //! `7` is the explicit opt-out (byte-for-byte the pre-feature behavior).
 //! Maintenance writes ([`WriteClass::Maintenance`]) always use the full default
 //! regardless of the configured level.
+//!
+//! ## Stored JSON key columns
+//!
+//! The key text and answer columns a file stores for a JSON column
+//! (`json_shred::StoredJsonKeys`) are encoded with one fixed scheme set on every
+//! write, delta or maintenance, whatever the level: see
+//! [`with_stored_json_columns`]. Only the table's own columns follow the levels
+//! above.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+
+use arrow::array::{ArrayRef, AsArray, RecordBatch};
+use arrow::datatypes::DataType;
 
 use vortex::VortexSessionDefault;
+use vortex::array::arrays::{VarBin, VarBinView};
+use vortex::array::builders::dict::{DictConstraints, dict_encode_with_constraints};
+use vortex::array::{ExecutionCtx, IntoArray};
+use vortex::dtype::{DType, FieldPath};
+use vortex::error::VortexResult;
 use vortex::file::WriteStrategyBuilder;
+use vortex::layout::LayoutStrategy;
+use vortex::layout::layouts::compressed::CompressorPlugin;
 use vortex::utils::aliases::hash_set::HashSet;
 use vortex_btrblocks::schemes::{binary, float, integer, string};
-use vortex_btrblocks::{BtrBlocksCompressorBuilder, CompressionSessionExt, SchemeExt, SchemeId};
+use vortex_btrblocks::{
+    BtrBlocksCompressor, BtrBlocksCompressorBuilder, CompressionSessionExt, SchemeExt, SchemeId,
+};
 use vortex_session::VortexSession;
 
 /// The session every Cayenne write uses, built once: the default encodings,
@@ -128,6 +148,285 @@ use crate::metadata::{
     CompressionStrategy, DELTA_ENCODING_FULL_LEVEL, DELTA_ENCODING_MAX_LEVEL, DeltaEncoding,
 };
 
+/// The schemes every stored JSON key and answer column is compressed with.
+///
+/// These columns hold the values of a JSON column's frequent keys: mostly
+/// few-valued strings (paths, pod names, methods, status codes as text) and
+/// small integers, a dozen or more columns per JSON column. A dictionary, or
+/// frame of reference and bit packing, captures most of their size without the
+/// full cascade's search: FSST and `OnPair` symbol training on a sample of every
+/// string column and on every dictionary's values, and a trial of every integer
+/// and float scheme. The set is the same on every write, so an append and a
+/// compaction encode these columns alike.
+///
+/// - Strings: a dictionary when the values repeat; its values, and a column
+///   whose values do not repeat, Zstd-compressed (frames of 8,192 values) when
+///   that is smaller. No FSST or `OnPair`.
+/// - Integers (`json_get_int` answers, a dictionary's codes): a dictionary when
+///   few values repeat, as status codes do, run-end when values come in runs,
+///   otherwise frame of reference and bit packing. The writer tries a dictionary
+///   for a whole column (its first chunk decides), never per chunk.
+///
+/// Whether a string column is a dictionary does not follow from these schemes'
+/// sizes: [`FewValuesDictionaryProbe`] makes every string column whose first
+/// chunk holds few distinct values a dictionary. Run-end still matters for a
+/// dictionary's codes: a logs table's resource attributes (a pod's name, its
+/// service) repeat on every record of an export, so a block holds a few long
+/// runs of a few values, which run-end codes store in a few bytes.
+/// - Floats (`json_get_float` answers): ALP, which turns the decimal numbers a
+///   JSON document spells into integers, then packs those.
+/// - Booleans (`json_get_bool` answers): canonical, a bit per value.
+///
+/// A constant column is a constant whatever the set (the cascade detects it
+/// first). The schemes keep the session's registration order, which breaks
+/// ties between schemes that compress equally.
+fn stored_json_column_schemes() -> BtrBlocksCompressorBuilder {
+    builder_with_schemes(&[
+        integer::FoRScheme::v1().id(),
+        integer::BitPackingScheme::v1().id(),
+        integer::IntDictScheme.id(),
+        integer::RunEndScheme.id(),
+        float::ALPScheme.id(),
+        string::StringDictScheme.id(),
+        string::ZstdScheme.id(),
+    ])
+}
+
+/// The layout strategy every stored JSON key and answer column is written with
+/// ([`stored_json_column_schemes`], with the table columns' data block cap).
+/// Built once: a strategy holds no state of its own, so every column of every
+/// write shares it, as a file's columns share the table columns' strategy.
+static STORED_JSON_COLUMN_STRATEGY: LazyLock<Arc<dyn LayoutStrategy>> = LazyLock::new(|| {
+    write_strategy(stored_json_column_schemes())
+        .with_probe_compressor(FewValuesDictionaryProbe {
+            schemes: stored_json_column_schemes().build(),
+        })
+        .build()
+});
+
+/// The most bytes of values one dictionary of a stored string column's first
+/// chunk may hold for [`FewValuesDictionaryProbe`] to call the column one of few
+/// values: the Vortex dictionary layout's own bound on a dictionary's values.
+const PROBE_DICTIONARY_MAX_BYTES: usize = 1 << 20;
+
+/// Decides which stored string columns the Vortex writer stores as dictionary
+/// layouts: every column whose first chunk holds at most one distinct value per
+/// [`REPEATS_PER_VALUE`] values, whatever another encoding would save.
+///
+/// The writer's dictionary layout probes a column's first chunk with this
+/// compressor and keeps the dictionary layout for the whole column only when the
+/// result is a dictionary; otherwise it writes the column with the scheme set as
+/// it is. Left to the scheme set, the choice follows size alone. For values that
+/// come in long runs, Zstd frames of the strings can be smaller than a
+/// dictionary even with run-end codes (five short node names over 30,000 rows),
+/// and a first chunk of one value compresses to a constant, not a dictionary.
+/// Either way the whole column became Zstd frames, which a scan decompresses in
+/// full for any row it reads and cannot return as an Arrow dictionary, so a
+/// `GROUP BY` of the answer grouped on expanded strings. A stored column exists
+/// to make reads cheap, so a column of few values is always a dictionary; a
+/// column of many values (an id, a message) is probed by the scheme set as
+/// before and stays Zstd frames.
+///
+/// The answer is a dictionary encoding of the first chunk, which the writer
+/// only inspects for its kind: the layout encodes every chunk itself. Integer
+/// columns keep the scheme set's own choice, which tries a dictionary of its
+/// own (`IntDictScheme`).
+struct FewValuesDictionaryProbe {
+    schemes: BtrBlocksCompressor,
+}
+
+impl FewValuesDictionaryProbe {
+    /// `chunk` as a dictionary when it is a canonical string or binary array of
+    /// at most one distinct value per [`REPEATS_PER_VALUE`] values, else `None`.
+    fn few_values_dictionary(
+        chunk: &vortex::array::ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<vortex::array::ArrayRef>> {
+        if !matches!(chunk.dtype(), DType::Utf8(_) | DType::Binary(_))
+            || !(chunk.is::<VarBinView>() || chunk.is::<VarBin>())
+        {
+            return Ok(None);
+        }
+        let constraints = DictConstraints {
+            max_bytes: PROBE_DICTIONARY_MAX_BYTES,
+            max_len: (chunk.len() / REPEATS_PER_VALUE).max(1),
+        };
+        // A constrained encoder stops at the first value past either bound, so a
+        // column of many values costs this check a prefix of its first chunk.
+        let dictionary = dict_encode_with_constraints(chunk, &constraints, ctx)?;
+        Ok((dictionary.len() == chunk.len()).then(|| dictionary.into_array()))
+    }
+}
+
+impl CompressorPlugin for FewValuesDictionaryProbe {
+    fn compress_chunk(
+        &self,
+        chunk: &vortex::array::ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<vortex::array::ArrayRef> {
+        match Self::few_values_dictionary(chunk, ctx)? {
+            Some(dictionary) => Ok(dictionary),
+            None => self.schemes.compress_chunk(chunk, ctx),
+        }
+    }
+
+    /// Each chunk is decided on its own: the probe's answer is a property of the
+    /// chunk's values, not an encoding search a group of chunks could share, and
+    /// the writer probes only one chunk.
+    fn compress_chunks(
+        &self,
+        chunks: &[vortex::array::ArrayRef],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Vec<vortex::array::ArrayRef>> {
+        chunks
+            .iter()
+            .map(|chunk| self.compress_chunk(chunk, ctx))
+            .collect()
+    }
+}
+
+/// `strategy`, writing each of `columns` (the names of a write's stored JSON key
+/// and answer columns, and of its string columns at the light level; top-level
+/// fields of its files) with the stored columns' own scheme set
+/// ([`stored_json_column_schemes`]) and every other column as `strategy` does.
+///
+/// Every write that stores key columns names them before its first file opens
+/// (`CayenneTableProvider::sample_stored_json_keys`), so the policy is set per
+/// write, by name, through [`WriteStrategyBuilder::with_field_writer`].
+pub(crate) fn with_stored_json_columns<'a>(
+    strategy: WriteStrategyBuilder,
+    columns: impl IntoIterator<Item = &'a str>,
+) -> WriteStrategyBuilder {
+    columns.into_iter().fold(strategy, |strategy, column| {
+        strategy.with_field_writer(
+            FieldPath::from_name(column),
+            Arc::clone(&STORED_JSON_COLUMN_STRATEGY),
+        )
+    })
+}
+
+/// The write strategy for a write at `level` whose files store `stored_columns`
+/// (none for a write without stored JSON key columns), or `None` when the
+/// session's own strategy, the table's full tier, is exactly it.
+#[must_use]
+pub fn write_strategy_for<'a>(
+    level: u8,
+    compression: &CompressionStrategy,
+    stored_columns: impl IntoIterator<Item = &'a str>,
+) -> Option<WriteStrategyBuilder> {
+    write_strategy_for_columns(level, compression, stored_columns, [])
+}
+
+/// [`write_strategy_for`] for a write whose top-level string columns of few
+/// values are `string_columns` ([`repeating_string_columns`]). At
+/// [`AUTO_LIGHT_LEVEL`] each of them is written with the stored columns' scheme
+/// set ([`stored_json_column_schemes`]): a dictionary when its first chunk holds
+/// few values ([`FewValuesDictionaryProbe`]), its codes run-end encoded or
+/// bit-packed, otherwise Zstd. The level's own set, Zstd alone, would store
+/// a column of few values as Zstd frames of its strings, which a scan expands
+/// row by row; as a dictionary the column is smaller and a scan can hand it
+/// over as an Arrow dictionary (`JsonKeyColumn::table_column_dictionary`). The
+/// other levels keep their own string schemes: below it a level asks for less
+/// work than a dictionary, and above it every level already tries one.
+#[must_use]
+pub fn write_strategy_for_columns<'a>(
+    level: u8,
+    compression: &CompressionStrategy,
+    stored_columns: impl IntoIterator<Item = &'a str>,
+    string_columns: impl IntoIterator<Item = &'a str>,
+) -> Option<WriteStrategyBuilder> {
+    let mut columns = stored_columns
+        .into_iter()
+        .chain(
+            string_columns
+                .into_iter()
+                .filter(|_| level == AUTO_LIGHT_LEVEL),
+        )
+        .peekable();
+    let strategy = strategy_builder_for_level(level);
+    if columns.peek().is_none() {
+        return strategy;
+    }
+    let strategy = strategy.unwrap_or_else(|| full_strategy_builder_for(compression));
+    Some(with_stored_json_columns(strategy, columns))
+}
+
+/// Rows of a write's head [`repeating_string_columns`] reads per column.
+const REPEAT_SAMPLE_ROWS: usize = 4_096;
+
+/// How many sampled values a string column needs per distinct value to count as
+/// one of few values ([`repeating_string_columns`]).
+const REPEATS_PER_VALUE: usize = 8;
+
+/// The top-level string columns of `head`, the first batches of a write, whose
+/// values repeat: among the first [`REPEAT_SAMPLE_ROWS`] non-NULL values, at
+/// least [`REPEATS_PER_VALUE`] per distinct value. At [`AUTO_LIGHT_LEVEL`] these
+/// are written as dictionaries ([`write_strategy_for_columns`]); every other
+/// string column keeps the level's Zstd.
+///
+/// A column whose values seldom repeat — a JSON document, a log message, an
+/// identifier — would not be stored as a dictionary anyway, and trying one
+/// costs the write a dictionary estimate on its first chunk. Counting stops
+/// at the first distinct value past the bound, so such a column costs this
+/// check a few hundred hashes. A column with no non-NULL value in the head is
+/// left to the level's own schemes.
+#[must_use]
+pub(crate) fn repeating_string_columns(head: &[RecordBatch]) -> Vec<String> {
+    let Some(schema) = head.first().map(RecordBatch::schema) else {
+        return Vec::new();
+    };
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(index, field)| {
+            matches!(
+                field.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) && values_repeat(head.iter().map(|batch| batch.column(*index)))
+        })
+        .map(|(_, field)| field.name().clone())
+        .collect()
+}
+
+/// Whether the first [`REPEAT_SAMPLE_ROWS`] non-NULL values of `columns`, string
+/// arrays in order, hold at most one distinct value per [`REPEATS_PER_VALUE`].
+fn values_repeat<'a>(columns: impl Iterator<Item = &'a ArrayRef>) -> bool {
+    let bound = REPEAT_SAMPLE_ROWS / REPEATS_PER_VALUE;
+    let mut distinct: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+    let mut sampled = 0_usize;
+    for column in columns {
+        let values: Box<dyn Iterator<Item = Option<&[u8]>>> = match column.data_type() {
+            DataType::Utf8 => Box::new(
+                column
+                    .as_string::<i32>()
+                    .iter()
+                    .map(|v| v.map(str::as_bytes)),
+            ),
+            DataType::LargeUtf8 => Box::new(
+                column
+                    .as_string::<i64>()
+                    .iter()
+                    .map(|v| v.map(str::as_bytes)),
+            ),
+            DataType::Utf8View => {
+                Box::new(column.as_string_view().iter().map(|v| v.map(str::as_bytes)))
+            }
+            _ => return false,
+        };
+        for value in values.flatten() {
+            if sampled == REPEAT_SAMPLE_ROWS {
+                break;
+            }
+            sampled += 1;
+            if distinct.insert(value) && distinct.len() > bound {
+                return false;
+            }
+        }
+    }
+    sampled > 0 && distinct.len() * REPEATS_PER_VALUE <= sampled
+}
+
 /// Map the table's [`CompressionStrategy`] to the FULL-tier write strategy —
 /// the session-level strategy the base `VortexFormat` carries, used by
 /// maintenance writes and by delta writes that resolve to a full level.
@@ -136,7 +435,8 @@ use crate::metadata::{
 /// [`DATA_BLOCK_MAX_BYTES`] applied. `Zstd` extends the default search with the
 /// Zstd string schemes (which the default deliberately excludes); the cascade then
 /// picks them per column when they win.
-pub(crate) fn full_strategy_builder_for(strategy: &CompressionStrategy) -> WriteStrategyBuilder {
+#[must_use]
+pub fn full_strategy_builder_for(strategy: &CompressionStrategy) -> WriteStrategyBuilder {
     write_strategy(full_compressor_for(strategy))
 }
 
@@ -261,7 +561,7 @@ impl WritePolicy {
 /// Level used for every [`WriteClass::Maintenance`] write: the full default
 /// `BtrBlocks` cascade. Aliases the metadata constant so the config default
 /// and the mapping boundary can't drift apart.
-pub(crate) const FULL_LEVEL: u8 = DELTA_ENCODING_FULL_LEVEL;
+pub const FULL_LEVEL: u8 = DELTA_ENCODING_FULL_LEVEL;
 
 /// Level chosen by `auto` for every delta write: string `Zstd` only. A single
 /// entropy-coding pass over the string residual captures most of the
@@ -275,7 +575,7 @@ pub(crate) const FULL_LEVEL: u8 = DELTA_ENCODING_FULL_LEVEL;
 /// this path; the full cascade is reserved for the durable
 /// [`WriteClass::Maintenance`] artifacts whose encoding quality pays for scan
 /// throughput.
-pub(crate) const AUTO_LIGHT_LEVEL: u8 = 2;
+pub const AUTO_LIGHT_LEVEL: u8 = 2;
 
 /// Resolve the effective encoding level for one snapshot write.
 ///
@@ -325,7 +625,11 @@ pub fn strategy_builder_for_level(level: u8) -> Option<WriteStrategyBuilder> {
             float::NullDominatedSparseScheme.id(),
             string::NullDominatedSparseScheme.id(),
         ]),
-        // 2 (the `auto` light level): string Zstd only. One entropy-coding
+        // 2 (the `auto` light level): string Zstd only, though a write's
+        // top-level string columns of few values take the stored columns'
+        // scheme set, a dictionary (`write_strategy_for_columns`,
+        // `repeating_string_columns`).
+        // One entropy-coding
         // pass over the string residual captures most of the transient-file
         // byte win at light-path encode cost — measured on the 417k-row
         // round-trip harness (release): zstd-only 103.1 MB vs Sparse+Dict
@@ -363,6 +667,103 @@ pub fn strategy_builder_for_level(level: u8) -> Option<WriteStrategyBuilder> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A head of `rows` rows: `few` cycles through 8 services with a NULL in
+    /// every 10th row, `view` is the same as views, `unique` never repeats, a
+    /// `document` is near-unique JSON, `nulls` is all NULL and `id` is no string.
+    fn head(rows: usize) -> Vec<RecordBatch> {
+        use arrow::array::{Int64Array, StringArray, StringViewArray};
+        use arrow::datatypes::{Field, Schema};
+
+        let services = [
+            "checkout", "cart", "payments", "catalog", "search", "auth", "shipping", "",
+        ];
+        let few: Vec<Option<&str>> = (0..rows)
+            .map(|row| (row % 10 != 9).then_some(services[row % services.len()]))
+            .collect();
+        let unique: Vec<String> = (0..rows).map(|row| format!("message {row}")).collect();
+        let documents: Vec<String> = (0..rows)
+            .map(|row| format!(r#"{{"id":{row},"path":"/api/v1/items/{}"}}"#, row % 3))
+            .collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("few", DataType::Utf8, true),
+            Field::new("view", DataType::Utf8View, true),
+            Field::new("unique", DataType::LargeUtf8, true),
+            Field::new("document", DataType::Utf8, true),
+            Field::new("nulls", DataType::Utf8, true),
+        ]));
+        let rows_i64 = i64::try_from(rows).expect("rows fit");
+        let batch = |range: std::ops::Range<usize>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(
+                        Int64Array::from_iter_values(0..rows_i64).slice(range.start, range.len()),
+                    ),
+                    Arc::new(StringArray::from(few[range.clone()].to_vec())),
+                    Arc::new(StringViewArray::from(few[range.clone()].to_vec())),
+                    Arc::new(arrow::array::LargeStringArray::from_iter_values(
+                        unique[range.clone()].iter(),
+                    )),
+                    Arc::new(StringArray::from_iter_values(
+                        documents[range.clone()].iter(),
+                    )),
+                    Arc::new(StringArray::from(vec![None::<&str>; range.len()])),
+                ],
+            )
+            .expect("a batch")
+        };
+        // Two batches, so the sample reads across them.
+        vec![batch(0..rows / 2), batch(rows / 2..rows)]
+    }
+
+    /// A string column whose head values repeat is written as a dictionary at
+    /// the light level; one whose values seldom repeat (a message, a JSON
+    /// document), an all-NULL one and a non-string one are not.
+    #[test]
+    fn repeating_string_columns_are_those_of_few_values() {
+        assert_eq!(
+            repeating_string_columns(&head(10_000)),
+            vec!["few".to_string(), "view".to_string()]
+        );
+        // A head of fewer rows than the sample decides from what it has.
+        assert_eq!(
+            repeating_string_columns(&head(80)),
+            vec!["few".to_string(), "view".to_string()]
+        );
+        assert_eq!(repeating_string_columns(&[]), Vec::<String>::new());
+    }
+
+    /// A column just within one distinct value per [`REPEATS_PER_VALUE`]
+    /// sampled values repeats; one value more and it does not.
+    #[test]
+    fn repeating_is_bounded_by_values_per_sampled_row() {
+        use arrow::array::StringArray;
+        use arrow::datatypes::{Field, Schema};
+
+        let column = |distinct: usize| {
+            let values: Vec<String> = (0..REPEAT_SAMPLE_ROWS)
+                .map(|row| format!("v{}", row % distinct))
+                .collect();
+            vec![
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)])),
+                    vec![Arc::new(StringArray::from_iter_values(values.iter()))],
+                )
+                .expect("a batch"),
+            ]
+        };
+        let bound = REPEAT_SAMPLE_ROWS / REPEATS_PER_VALUE;
+        assert_eq!(
+            repeating_string_columns(&column(bound)),
+            vec!["s".to_string()]
+        );
+        assert_eq!(
+            repeating_string_columns(&column(bound + 1)),
+            Vec::<String>::new()
+        );
+    }
 
     #[test]
     fn parse_accepts_auto_and_levels() {

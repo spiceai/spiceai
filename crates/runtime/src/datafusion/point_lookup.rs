@@ -108,6 +108,7 @@ pub(crate) const SKIPPABLE_RULES: &[&str] = &[
     "CayenneDynamicFilterSharing",
     "CayenneMaintainedAggregateRewriter",
     "CayenneStatsAggregateRewriter",
+    "CayenneFileAggregateCacheRewriter",
     "CayenneAntiJoinSortMergeRewriter",
 ];
 

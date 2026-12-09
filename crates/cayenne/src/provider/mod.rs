@@ -88,10 +88,13 @@ pub(crate) mod deletion_strategy;
 pub(crate) mod deletion_yield;
 pub mod delta_encoding;
 pub(crate) mod fadvise_tier;
+pub(crate) mod file_aggregate_cache;
+pub(crate) mod file_aggregate_exec;
 pub(crate) mod file_digest;
 pub(crate) mod file_pruning;
 mod first_load_pk;
 pub(crate) mod fsync_tier;
+pub(crate) mod inline_flush;
 pub(crate) mod inlined_cache;
 pub(crate) mod key_conflicts;
 pub(crate) mod lookup_index;
@@ -112,7 +115,9 @@ pub(crate) mod pk_deletion_mode;
 pub(crate) mod pk_index;
 pub(crate) mod pk_keyset_budget;
 pub(crate) mod pk_validation;
+pub(crate) mod predicate_cache;
 pub(crate) mod predicate_stats;
+pub mod prepared_append;
 pub(crate) mod protected_merge_claims;
 pub(crate) mod query_admission;
 pub(crate) mod retention;
@@ -126,7 +131,9 @@ pub(crate) mod staged_upsert;
 pub(crate) mod staging_wal;
 pub(crate) mod streaming;
 pub(crate) mod structural_version;
+pub(crate) mod sweep_follow_up;
 pub(crate) mod table;
+pub(crate) mod time_slice;
 pub(crate) mod transaction;
 pub(crate) mod tuning;
 #[cfg(test)]
@@ -150,6 +157,7 @@ pub use compaction::{
     set_compaction_runtime_env, set_compaction_runtime_handle,
 };
 pub use context::CayenneContext;
+pub use inline_flush::{InlineFlushHold, InlineFlushStep};
 pub use mem_tier::SlotAdvancer;
 pub use mem_tier_budget::{
     clear_global_mem_tier_pool_account, global_mem_tier_pool_account_bytes, global_mem_tier_total,
@@ -3192,6 +3200,7 @@ mod tests {
                 file_size_bytes: 100,
                 num_rows: 1,
                 statistics_blob: vec![4, 5, 6],
+                dictionary_columns: None,
             })
             .await
             .expect("seed snapshot file stats");

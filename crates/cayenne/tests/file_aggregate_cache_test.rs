@@ -1,0 +1,1045 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! The per-file aggregate cache answers a repeated sliding-window aggregate
+//! from the partial states of files it aggregated before, and must return
+//! exactly what aggregating every row returns.
+//!
+//! The statements are a logs dashboard's: counts by severity, by time bucket,
+//! by service, by JSON attribute, a `LIKE` search, and a 99th percentile, each
+//! over a window `TIMESTAMP '<now>' - INTERVAL '15 minutes'` (the dashboard's
+//! `now()`, fixed so the oracle sees the same window). Beside them, statements
+//! that put every other function the cache admits through the same sequence:
+//! `sum`, `min`, `max`, `bool_and`, `bool_or` and `approx_distinct` (exact),
+//! `avg`, `stddev`, `var` and their population forms (within a relative 1e-9,
+//! since floating-point sums round with the order states are merged in) and
+//! `approx_median` (an estimate, within 20 ms); a group whose values are all
+//! NULL; and a filter no row passes, so every file's state is an empty one. Every answer is compared
+//! with the same SQL over a plain `DataFusion` `MemTable` holding the same rows:
+//! an oracle that shares neither the Vortex scan, the stored JSON key columns,
+//! nor the cache. Rows compare exactly and in order (each `ORDER BY` names a
+//! tie-breaker so a `LIMIT` keeps the same rows); the 99th percentile, which
+//! `approx_percentile_cont` estimates from digests merged in an order that
+//! depends on how rows are split, compares within 20 ms, 2% of the 1..=1000 ms
+//! range of the durations.
+//!
+//! The table's cache counters prove each phase took states from the cache and
+//! filled it, so a test cannot pass by running every query unchanged.
+
+use crate::common;
+
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock};
+
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray, TimestampNanosecondArray};
+use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit};
+use arrow::util::display::array_value_to_string;
+use cayenne::json_shred::CayenneJsonKeyRewrite;
+use cayenne::metadata::{CreateTableOptions, VortexConfig};
+use cayenne::optimizer_rules::CayenneFileAggregateCacheRewriter;
+use cayenne::{CayenneTableProvider, MetadataCatalog};
+use common::{BackendType, TestFixture};
+use datafusion::datasource::{MemTable, TableProvider};
+use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::logical_expr::{Accumulator, Volatility, create_udaf};
+use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
+use datafusion::scalar::ScalarValue;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// 2026-01-01T00:00:00Z, the start of the first file's rows.
+const T0_SECONDS: i64 = 1_767_225_600;
+const NANOS_PER_SECOND: i64 = 1_000_000_000;
+/// Rows per file: one every 500 ms over five minutes.
+const FILE_ROWS: i64 = 600;
+const ROW_INTERVAL_NANOS: i64 = 500_000_000;
+/// Rows are 250 ms into their slot, so no row lies on a whole-minute window
+/// edge and a file's first row is strictly inside a window starting at its
+/// slot's minute.
+const ROW_OFFSET_NANOS: i64 = 250_000_000;
+
+/// The statements, with `{now}` the window's end.
+const STATEMENTS: &[(&str, &str)] = &[
+    (
+        "errors_5m",
+        "SELECT count(*) AS n FROM otel_logs WHERE severity_text = 'ERROR' \
+         AND timestamp > TIMESTAMP '{now}' - INTERVAL '5 minutes'",
+    ),
+    (
+        "warnings_15m",
+        "SELECT count(*) AS n FROM otel_logs WHERE severity_text = 'WARN' \
+         AND timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes'",
+    ),
+    (
+        "buckets",
+        "SELECT date_bin(INTERVAL '10 seconds', timestamp) AS bucket, count(*) AS n \
+         FROM otel_logs WHERE timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes' \
+         GROUP BY 1 ORDER BY 1",
+    ),
+    (
+        "services",
+        "SELECT service_name, count(*) AS n FROM otel_logs \
+         WHERE timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes' \
+         GROUP BY 1 ORDER BY n DESC, service_name NULLS FIRST LIMIT 10",
+    ),
+    (
+        "paths",
+        "SELECT json_get_str(attributes, 'url.path') AS path, \
+         json_get_int(attributes, 'http.response.status_code') AS status, count(*) AS n \
+         FROM otel_logs WHERE timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes' \
+         GROUP BY 1, 2 ORDER BY n DESC, path NULLS FIRST, status NULLS FIRST LIMIT 20",
+    ),
+    (
+        "error_pods",
+        "SELECT json_get_str(resource_attributes, 'k8s.pod.name') AS pod, count(*) AS n \
+         FROM otel_logs WHERE severity_text = 'ERROR' \
+         AND timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes' \
+         GROUP BY 1 ORDER BY n DESC, pod NULLS FIRST LIMIT 10",
+    ),
+    (
+        "timeouts",
+        "SELECT count(*) AS n FROM otel_logs WHERE body LIKE '%timeout%' \
+         AND timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes'",
+    ),
+    (
+        "p99",
+        "SELECT service_name, approx_percentile_cont(0.99) WITHIN GROUP \
+         (ORDER BY json_get_int(attributes, 'duration_ms')) AS p99_ms \
+         FROM otel_logs WHERE timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes' \
+         GROUP BY 1 ORDER BY p99_ms DESC",
+    ),
+    (
+        "durations",
+        "SELECT service_name, count(d) AS n, sum(d) AS total, min(d) AS lo, max(d) AS hi, \
+         bool_and(d > 1) AS all_over_1, bool_or(d > 999) AS any_over_999, \
+         approx_distinct(d) AS distinct_d \
+         FROM (SELECT service_name, json_get_int(attributes, 'duration_ms') AS d FROM otel_logs \
+         WHERE timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes') \
+         GROUP BY 1 ORDER BY service_name NULLS FIRST",
+    ),
+    (
+        "moments",
+        "SELECT service_name, avg(d) AS mean, stddev(d) AS sd, stddev_pop(d) AS sd_pop, \
+         var(d) AS v, var_pop(d) AS v_pop, approx_median(d) AS median \
+         FROM (SELECT service_name, json_get_int(attributes, 'duration_ms') AS d FROM otel_logs \
+         WHERE timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes') \
+         GROUP BY 1 ORDER BY service_name NULLS FIRST",
+    ),
+    (
+        "nulls",
+        "SELECT severity_text, count(*) AS n, count(m) AS n_values, sum(m) AS total, \
+         min(m) AS lo, max(m) AS hi, avg(m) AS mean, bool_or(m > 0) AS any_positive \
+         FROM (SELECT severity_text, CASE WHEN severity_text = 'ERROR' THEN NULL \
+         ELSE json_get_int(attributes, 'duration_ms') END AS m FROM otel_logs \
+         WHERE timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes') \
+         GROUP BY 1 ORDER BY severity_text NULLS FIRST",
+    ),
+    (
+        "empty",
+        "SELECT count(*) AS n, count(d) AS n_values, sum(d) AS total, min(d) AS lo, \
+         max(d) AS hi, avg(d) AS mean, bool_and(d > 0) AS all_positive, \
+         approx_distinct(d) AS distinct_d \
+         FROM (SELECT json_get_int(attributes, 'duration_ms') AS d FROM otel_logs \
+         WHERE body LIKE '%no such text%' \
+         AND timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes')",
+    ),
+];
+
+/// The statement whose answer is an estimate, compared within a tolerance.
+const ESTIMATED: &str = "p99";
+
+/// How far the estimated 99th percentile may differ from the oracle's.
+const P99_TOLERANCE_MS: f64 = 20.0;
+
+/// How one column of an answer is compared with the oracle's.
+#[derive(Debug, Clone, Copy)]
+enum Tolerance {
+    /// The same rendered value.
+    Exact,
+    /// Both NULL, or numbers within this fraction of the oracle's.
+    Relative(f64),
+    /// Both NULL, or numbers within this distance of the oracle's.
+    Absolute(f64),
+}
+
+/// The statements compared column by column within a tolerance, with each
+/// column's tolerance: the service exactly, the floating-point moments within
+/// a relative 1e-9, the estimated median like the 99th percentile.
+const TOLERANT: &[(&str, &[Tolerance])] = &[(
+    "moments",
+    &[
+        Tolerance::Exact,
+        Tolerance::Relative(1e-9),
+        Tolerance::Relative(1e-9),
+        Tolerance::Relative(1e-9),
+        Tolerance::Relative(1e-9),
+        Tolerance::Relative(1e-9),
+        Tolerance::Absolute(P99_TOLERANCE_MS),
+    ],
+)];
+
+/// The statements whose answers hold a zero by design (a group of NULL values,
+/// a filter no row passes), exempt from the check that an answer holds no zero
+/// count; each still has to return rows, and the cache counters still have to
+/// show its files were filled and answered.
+const ZERO_BY_DESIGN: &[&str] = &["nulls", "empty"];
+
+/// The statements whose 15-minute window holds whole files to cache.
+const FIFTEEN_MINUTE_STATEMENTS: u64 = 11;
+
+fn schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(
+            "timestamp",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("severity_text", DataType::Utf8, true),
+        Field::new("service_name", DataType::Utf8, true),
+        Field::new("body", DataType::Utf8, true),
+        Field::new("attributes", DataType::Utf8, true),
+        Field::new("resource_attributes", DataType::Utf8, true),
+    ]))
+}
+
+/// `TIMESTAMP` literal text for `minutes` and `seconds` after `T0`.
+fn at(minutes: i64, seconds: i64) -> String {
+    let total = minutes * 60 + seconds;
+    format!("2026-01-01 00:{:02}:{:02}", total / 60, total % 60)
+}
+
+fn nanos(minutes: i64) -> i64 {
+    (T0_SECONDS + minutes * 60) * NANOS_PER_SECOND
+}
+
+/// Rows `ids`, deterministic in the id: row `i` is at `T0 + i * 500 ms + 250 ms`,
+/// so rows `600 k .. 600 (k + 1)` span minutes `5 k .. 5 (k + 1)`.
+fn rows(ids: std::ops::Range<i64>) -> TestResult<RecordBatch> {
+    const SERVICES: [&str; 5] = ["checkout", "cart", "auth", "search", "payments"];
+    const PATHS: [&str; 4] = ["/api/cart", "/api/pay", "/login", "/search"];
+    const STATUSES: [i64; 6] = [200, 200, 200, 404, 500, 503];
+    let ids: Vec<i64> = ids.collect();
+    let index = |value: i64, len: usize| usize::try_from(value).unwrap_or(0) % len;
+    let timestamps: Vec<i64> = ids
+        .iter()
+        .map(|id| T0_SECONDS * NANOS_PER_SECOND + id * ROW_INTERVAL_NANOS + ROW_OFFSET_NANOS)
+        .collect();
+    let severity: Vec<Option<&str>> = ids
+        .iter()
+        .map(|id| match id % 7 {
+            0 => Some("ERROR"),
+            1 => Some("WARN"),
+            2 => Some("DEBUG"),
+            6 if id % 5 == 0 => None,
+            _ => Some("INFO"),
+        })
+        .collect();
+    let service: Vec<Option<&str>> = ids
+        .iter()
+        .map(|id| (id % 37 != 0).then(|| SERVICES[index(id * 3 + id / 11, SERVICES.len())]))
+        .collect();
+    let body: Vec<Option<String>> = ids
+        .iter()
+        .map(|id| match id % 9 {
+            0 => Some(format!("request timeout after {}ms", id % 1000)),
+            4 if id % 2 == 0 => None,
+            _ => Some(format!("ok {id}")),
+        })
+        .collect();
+    let attributes: Vec<Option<String>> = ids
+        .iter()
+        .map(|id| {
+            if id % 29 == 0 {
+                return None;
+            }
+            let duration = (id * 37) % 1000 + 1;
+            let status = STATUSES[index(*id, STATUSES.len())];
+            Some(if id % 11 == 0 {
+                format!(r#"{{"http.response.status_code":{status},"duration_ms":{duration}}}"#)
+            } else {
+                let path = PATHS[index(id / 3, PATHS.len())];
+                format!(
+                    r#"{{"url.path":"{path}","http.response.status_code":{status},"duration_ms":{duration}}}"#
+                )
+            })
+        })
+        .collect();
+    let resource_attributes: Vec<Option<String>> = ids
+        .iter()
+        .map(|id| {
+            (id % 17 != 0).then(|| {
+                format!(
+                    r#"{{"k8s.pod.name":"pod-{}","service.name":"svc"}}"#,
+                    (id * 7) % 13
+                )
+            })
+        })
+        .collect();
+    Ok(RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(TimestampNanosecondArray::from(timestamps).with_timezone("UTC")),
+            Arc::new(StringArray::from(severity)),
+            Arc::new(StringArray::from(service)),
+            Arc::new(StringArray::from(body)),
+            Arc::new(StringArray::from(attributes)),
+            Arc::new(StringArray::from(resource_attributes)),
+        ],
+    )?)
+}
+
+/// The rows of five-minute file `k`.
+fn file_rows(k: i64) -> TestResult<RecordBatch> {
+    rows(k * FILE_ROWS..(k + 1) * FILE_ROWS)
+}
+
+/// The runtime the table is created with and the session queries it with, as
+/// `spiced` shares one between Cayenne and its queries.
+fn shared_runtime_env() -> Arc<RuntimeEnv> {
+    static RUNTIME_ENV: LazyLock<Arc<RuntimeEnv>> =
+        LazyLock::new(|| Arc::new(RuntimeEnv::default()));
+    Arc::clone(&RUNTIME_ENV)
+}
+
+/// A session as the runtime builds one for Cayenne: the JSON functions, the
+/// JSON key rewrite, and the per-file aggregate cache rule; or, for the
+/// oracle, only the JSON functions.
+fn session(cayenne: bool) -> TestResult<SessionContext> {
+    let mut builder = SessionStateBuilder::new()
+        .with_config(SessionConfig::new().with_target_partitions(4))
+        .with_runtime_env(shared_runtime_env())
+        .with_default_features();
+    if cayenne {
+        builder = builder
+            .with_optimizer_rule(Arc::new(CayenneJsonKeyRewrite::new()))
+            .with_physical_optimizer_rule(Arc::new(CayenneFileAggregateCacheRewriter::new()));
+    }
+    let mut state = builder.build();
+    datafusion_functions_json::register_all(&mut state)?;
+    Ok(SessionContext::new_with_state(state))
+}
+
+/// Every row rendered as `a|b|…`, in the answer's order.
+async fn rendered(ctx: &SessionContext, sql: &str) -> TestResult<Vec<Vec<String>>> {
+    let batches = ctx.sql(sql).await?.collect().await?;
+    let mut rows = Vec::new();
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            let mut values = Vec::with_capacity(batch.num_columns());
+            for column in batch.columns() {
+                values.push(if column.is_null(row) {
+                    "NULL".to_string()
+                } else {
+                    array_value_to_string(column, row)?
+                });
+            }
+            rows.push(values);
+        }
+    }
+    Ok(rows)
+}
+
+/// The Cayenne table, the session over it, and the rows an oracle holds.
+struct Fixture {
+    table: Arc<CayenneTableProvider>,
+    ctx: SessionContext,
+    oracle_rows: Vec<RecordBatch>,
+}
+
+impl Fixture {
+    async fn new(fixture: &TestFixture) -> TestResult<Self> {
+        Self::with_config(
+            fixture,
+            VortexConfig {
+                // A 600-row insert writes a file of its own; a
+                // 40-row insert stays inline, the in-memory rows a
+                // run always reads.
+                inline_max_rows: 100,
+                compaction_background_interval_ms: 0,
+                compaction_trigger_files: 1000,
+                dynamic_tuning: false,
+                ..VortexConfig::default()
+            },
+        )
+        .await
+    }
+
+    async fn with_config(fixture: &TestFixture, vortex_config: VortexConfig) -> TestResult<Self> {
+        let name = "otel_logs";
+        let table = Arc::new(
+            fixture
+                .data_store
+                .create(
+                    Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                    shared_runtime_env(),
+                    CreateTableOptions {
+                        table_name: name.to_string(),
+                        schema: schema(),
+                        primary_key: vec![],
+                        on_conflict: None,
+                        base_path: fixture.data_store.base_path(name),
+                        partition_column: None,
+                        vortex_config,
+                    },
+                )
+                .await?,
+        );
+        // As the accelerator does: without the evictor, the last scan's cached view
+        // keeps its snapshot directory from the sweep for as long as the table lives.
+        table.init_scan_view_cache();
+        let ctx = session(true)?;
+        ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+        Ok(Self {
+            table,
+            ctx,
+            oracle_rows: Vec::new(),
+        })
+    }
+
+    async fn insert(&mut self, batch: RecordBatch) -> TestResult {
+        common::insert_batch(self.table.as_ref(), batch.clone()).await?;
+        self.oracle_rows.push(batch);
+        Ok(())
+    }
+
+    /// Deletes the DEBUG rows after minute `after`, from the table and the
+    /// oracle.
+    async fn delete_debug_after(&mut self, after: i64) -> TestResult {
+        let bound = ScalarValue::TimestampNanosecond(Some(nanos(after)), Some("UTC".into()));
+        let predicate = col("severity_text")
+            .eq(lit("DEBUG"))
+            .and(col("timestamp").gt(lit(bound)));
+        let plan = self
+            .table
+            .delete_from(&self.ctx.state(), vec![predicate])
+            .await?;
+        datafusion::physical_plan::collect(plan, self.ctx.task_ctx()).await?;
+        let oracle = self.oracle()?;
+        self.oracle_rows = oracle
+            .sql(&format!(
+                "SELECT * FROM otel_logs WHERE (severity_text = 'DEBUG' \
+                 AND timestamp > TIMESTAMP '{}') IS NOT TRUE",
+                at(after, 0)
+            ))
+            .await?
+            .collect()
+            .await?;
+        Ok(())
+    }
+
+    fn oracle(&self) -> TestResult<SessionContext> {
+        let ctx = session(false)?;
+        let table = MemTable::try_new(schema(), vec![self.oracle_rows.clone()])?;
+        ctx.register_table("otel_logs", Arc::new(table))?;
+        Ok(ctx)
+    }
+
+    /// Requires every 15-minute statement's plan to wrap its partial aggregate
+    /// in the node that serves it from the cache. (The five-minute window
+    /// holds no file yet, so the optimizer answers it without a scan.)
+    async fn assert_wrapped(&self, now: &str) -> TestResult {
+        for (name, statement) in STATEMENTS.iter().filter(|(name, _)| *name != "errors_5m") {
+            let sql = statement.replace("{now}", now);
+            let plan = rendered(&self.ctx, &format!("EXPLAIN {sql}"))
+                .await?
+                .into_iter()
+                .map(|row| row.join(" | "))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !plan.contains("CayenneFileAggregateExec") {
+                return Err(format!(
+                    "{name}: the partial aggregate is not served by the per-file aggregate cache:\n{plan}"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs every statement over the window ending at `now` and compares each
+    /// answer with the oracle's. Returns the cache counters' change over the
+    /// fifteen-minute statements, the ones with whole files in their window.
+    async fn run(&self, now: &str, label: &str) -> TestResult<Phase> {
+        let oracle = self.oracle()?;
+        let mut fifteen = Phase::default();
+        for (name, statement) in STATEMENTS {
+            let sql = statement.replace("{now}", now);
+            let before = self.table.file_aggregate_cache_counters();
+            let actual = rendered(&self.ctx, &sql).await?;
+            let after = self.table.file_aggregate_cache_counters();
+            let expected = rendered(&oracle, &sql).await?;
+            // The five-minute window holds no row until the fifth file lands;
+            // every other statement must find rows.
+            let vacuous = expected.is_empty()
+                || (!ZERO_BY_DESIGN.contains(name)
+                    && expected.iter().any(|row| row.iter().any(|v| v == "0")));
+            if vacuous && *name != "errors_5m" {
+                return Err(format!(
+                    "{label}: {name} over the window ending {now} must find rows, so the comparison is not vacuous; the oracle answered {expected:?}"
+                )
+                .into());
+            }
+            if *name == ESTIMATED {
+                compare_estimates(label, name, &actual, &expected)?;
+            } else if let Some((_, tolerances)) = TOLERANT.iter().find(|(n, _)| n == name) {
+                compare_within(label, name, tolerances, &actual, &expected)?;
+            } else if actual != expected {
+                let plan = rendered(&self.ctx, &format!("EXPLAIN {sql}")).await?;
+                return Err(format!(
+                    "{label}: {name} over the window ending {now} answered\n{actual:?}\nbut the oracle answered\n{expected:?}\nplan: {plan:?}"
+                )
+                .into());
+            }
+            if *name != "errors_5m" {
+                fifteen.runs += after.runs - before.runs;
+                fifteen.hits += after.hits - before.hits;
+                fifteen.fills += after.fills - before.fills;
+                fifteen.inserts += after.inserts - before.inserts;
+                fifteen.unproven_files += after.unproven_files - before.unproven_files;
+                fifteen.fresh_files += after.fresh_files - before.fresh_files;
+                fifteen.statements.push(format!(
+                    "{name}: hits {} fills {} fresh {} unproven {}",
+                    after.hits - before.hits,
+                    after.fills - before.fills,
+                    after.fresh_files - before.fresh_files,
+                    after.unproven_files - before.unproven_files
+                ));
+            }
+        }
+        Ok(fifteen)
+    }
+}
+
+/// How the 15-minute statements of one run used the cache, in all and each.
+#[derive(Debug, Default)]
+struct Phase {
+    runs: u64,
+    hits: u64,
+    fills: u64,
+    inserts: u64,
+    unproven_files: u64,
+    fresh_files: u64,
+    statements: Vec<String>,
+}
+
+/// The estimated percentile per service: the same services, each within
+/// [`P99_TOLERANCE_MS`] of the oracle's estimate.
+fn compare_estimates(
+    label: &str,
+    name: &str,
+    actual: &[Vec<String>],
+    expected: &[Vec<String>],
+) -> TestResult {
+    let by_service = |rows: &[Vec<String>]| -> TestResult<Vec<(String, f64)>> {
+        let mut values = rows
+            .iter()
+            .map(|row| match row.as_slice() {
+                [service, value] => Ok((service.clone(), value.parse::<f64>()?)),
+                other => Err(format!("unexpected row {other:?}").into()),
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+        values.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(values)
+    };
+    let actual = by_service(actual)?;
+    let expected = by_service(expected)?;
+    let services =
+        |values: &[(String, f64)]| values.iter().map(|v| v.0.clone()).collect::<Vec<_>>();
+    if services(&actual) != services(&expected) {
+        return Err(format!(
+            "{label}: {name} answered services {actual:?}, the oracle {expected:?}"
+        )
+        .into());
+    }
+    for ((service, value), (_, oracle)) in actual.iter().zip(&expected) {
+        if (value - oracle).abs() > P99_TOLERANCE_MS {
+            return Err(format!(
+                "{label}: {name} estimated {value} for service {service}, the oracle {oracle}: more than {P99_TOLERANCE_MS} apart"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Each row of `actual` against the same row of `expected`, each column within
+/// its [`Tolerance`].
+fn compare_within(
+    label: &str,
+    name: &str,
+    tolerances: &[Tolerance],
+    actual: &[Vec<String>],
+    expected: &[Vec<String>],
+) -> TestResult {
+    if actual.len() != expected.len() {
+        return Err(format!(
+            "{label}: {name} answered {} rows, the oracle {}: {actual:?} vs {expected:?}",
+            actual.len(),
+            expected.len()
+        )
+        .into());
+    }
+    for (row, (got, want)) in actual.iter().zip(expected).enumerate() {
+        if got.len() != tolerances.len() || want.len() != tolerances.len() {
+            return Err(format!(
+                "{label}: {name} row {row} has {} columns, the oracle's {}, the tolerances {}",
+                got.len(),
+                want.len(),
+                tolerances.len()
+            )
+            .into());
+        }
+        for ((value, oracle), tolerance) in got.iter().zip(want).zip(tolerances) {
+            let close = match tolerance {
+                Tolerance::Exact => value == oracle,
+                _ if value == "NULL" || oracle == "NULL" => value == oracle,
+                Tolerance::Relative(fraction) => {
+                    let (value, oracle) = (value.parse::<f64>()?, oracle.parse::<f64>()?);
+                    (value - oracle).abs() <= fraction * oracle.abs()
+                }
+                Tolerance::Absolute(distance) => {
+                    (value.parse::<f64>()? - oracle.parse::<f64>()?).abs() <= *distance
+                }
+            };
+            if !close {
+                return Err(format!(
+                    "{label}: {name} row {row} answered {got:?}, the oracle {want:?}: {value} and {oracle} differ beyond {tolerance:?}"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The sequence a dashboard drives: two runs (the second admits and fills),
+/// new files, compaction, a window that cuts a file, and position deletes;
+/// every answer exact.
+async fn sliding_window_aggregates_match_the_oracle(fixture: TestFixture) -> TestResult {
+    let mut table = Fixture::new(&fixture).await?;
+    for k in 0..4 {
+        table.insert(file_rows(k)?).await?;
+    }
+
+    // Window (10:00, 25:00]: files 2 and 3 lie inside, 0 and 1 outside.
+    let window_a = at(25, 0);
+    table.assert_wrapped(&window_a).await?;
+    let first = table.run(&window_a, "first run").await?;
+    assert_eq!(
+        (first.runs, first.hits, first.fills),
+        (FIFTEEN_MINUTE_STATEMENTS, 0, 0),
+        "every 15-minute statement consults the cache, and a shape's first run caches nothing: {first:?}"
+    );
+    let second = table.run(&window_a, "second run").await?;
+    assert_eq!(second.hits, 0, "nothing was cached before: {second:?}");
+    assert_eq!(
+        second.fills,
+        2 * FIFTEEN_MINUTE_STATEMENTS,
+        "the second run fills files 2 and 3 for every 15-minute statement: {second:?}"
+    );
+    assert_eq!(
+        second.inserts, second.fills,
+        "every fill is kept: {second:?}"
+    );
+
+    // A new file inside the window, and in-memory rows.
+    table.insert(file_rows(4)?).await?;
+    table.insert(rows(2880..2920)?).await?;
+    let third = table.run(&window_a, "after new files").await?;
+    assert_eq!(
+        third.hits,
+        2 * FIFTEEN_MINUTE_STATEMENTS,
+        "files 2 and 3 are answered from the cache: {third:?}"
+    );
+    assert_eq!(
+        third.fills, FIFTEEN_MINUTE_STATEMENTS,
+        "only the new file 4 is filled: {third:?}"
+    );
+
+    // Compaction rewrites every file under new names; its output spans the
+    // window's edge, so nothing is cached and every answer is still exact.
+    assert!(
+        table.table.force_full_compaction().await?,
+        "precondition: the compaction must commit"
+    );
+    table.table.drain_in_flight_maintenance().await?;
+    let compacted = table.run(&window_a, "after compaction").await?;
+    assert_eq!(
+        compacted.hits, 0,
+        "compaction left no file cached: {compacted:?}"
+    );
+
+    // Window (27:30, 42:30]: the compacted file lies outside, file 5 is cut by
+    // the window's edge, file 6 lies inside.
+    table.insert(file_rows(5)?).await?;
+    table.insert(file_rows(6)?).await?;
+    let window_c = at(42, 30);
+    let edge_fill = table.run(&window_c, "window cuts a file, filling").await?;
+    let edge_hit = table.run(&window_c, "window cuts a file").await?;
+    assert_eq!(
+        edge_hit.hits, FIFTEEN_MINUTE_STATEMENTS,
+        "file 6 is answered from the cache: fill run {edge_fill:?}, hit run {edge_hit:?}"
+    );
+    assert!(
+        edge_hit.unproven_files >= FIFTEEN_MINUTE_STATEMENTS,
+        "file 5, cut by the window's edge, is read by every run: {edge_hit:?}"
+    );
+
+    // Position deletes in files 5 and 6: file 6's entry no longer matches its
+    // deleted rows, so it is filled again under its new deletions.
+    table.delete_debug_after(31).await?;
+    let deleted_fill = table.run(&window_c, "after deletes, filling").await?;
+    assert_eq!(
+        deleted_fill.hits, 0,
+        "a file whose deleted rows changed is not answered from its old entry: {deleted_fill:?}"
+    );
+    let deleted_hit = table.run(&window_c, "after deletes").await?;
+    assert_eq!(
+        deleted_hit.hits, FIFTEEN_MINUTE_STATEMENTS,
+        "file 6 is answered from its entry under the new deletions: {deleted_hit:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn sliding_window_aggregates_match_the_oracle_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::Sqlite,
+        sliding_window_aggregates_match_the_oracle,
+    )
+}
+
+#[test]
+fn sliding_window_aggregates_match_the_oracle_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::ObjectNative,
+        sliding_window_aggregates_match_the_oracle,
+    )
+}
+
+/// A `sum` over `Int64` built with [`create_udaf`], so a test can register it
+/// under the built-in's name with a volatility of its choosing.
+#[derive(Debug, Default)]
+struct Int64Sum(Option<i64>);
+
+impl Accumulator for Int64Sum {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> datafusion::error::Result<()> {
+        if let Some(sum) = values
+            .first()
+            .and_then(|values| arrow::compute::sum(values.as_primitive::<Int64Type>()))
+        {
+            self.0 = Some(self.0.unwrap_or(0) + sum);
+        }
+        Ok(())
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> datafusion::error::Result<()> {
+        self.update_batch(states)
+    }
+
+    fn state(&mut self) -> datafusion::error::Result<Vec<ScalarValue>> {
+        Ok(vec![ScalarValue::Int64(self.0)])
+    }
+
+    fn evaluate(&mut self) -> datafusion::error::Result<ScalarValue> {
+        Ok(ScalarValue::Int64(self.0))
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self)
+    }
+}
+
+/// An aggregate that declares repeated evaluation may change its result is
+/// never answered from the cache: its partial aggregate is left unwrapped,
+/// while the same aggregate declared immutable is wrapped.
+async fn a_volatile_aggregate_is_not_cached(fixture: TestFixture) -> TestResult {
+    let mut table = Fixture::new(&fixture).await?;
+    for k in 0..4 {
+        table.insert(file_rows(k)?).await?;
+    }
+    let sql = format!(
+        "EXPLAIN SELECT service_name, sum(d) AS total \
+         FROM (SELECT service_name, json_get_int(attributes, 'duration_ms') AS d FROM otel_logs \
+         WHERE timestamp > TIMESTAMP '{}' - INTERVAL '15 minutes') GROUP BY 1",
+        at(25, 0)
+    );
+    for (volatility, wrapped) in [(Volatility::Immutable, true), (Volatility::Volatile, false)] {
+        table.ctx.register_udaf(create_udaf(
+            "sum",
+            vec![DataType::Int64],
+            Arc::new(DataType::Int64),
+            volatility,
+            Arc::new(|_| Ok(Box::new(Int64Sum::default()))),
+            Arc::new(vec![DataType::Int64]),
+        ));
+        let plan = rendered(&table.ctx, &sql)
+            .await?
+            .into_iter()
+            .map(|row| row.join(" | "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if plan.contains("CayenneFileAggregateExec") != wrapped {
+            return Err(format!(
+                "a {volatility:?} sum must {}be served by the per-file aggregate cache:\n{plan}",
+                if wrapped { "" } else { "not " }
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_volatile_aggregate_is_not_cached_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, a_volatile_aggregate_is_not_cached)
+}
+
+/// Rows `ids` as [`rows`] makes them, each `body` but the timeouts given 32
+/// hexadecimal digits of noise, so a file's size follows its row count rather
+/// than how well its values compress.
+fn noisy_rows(ids: std::ops::Range<i64>) -> TestResult<RecordBatch> {
+    let batch = rows(ids.clone())?;
+    let body: StringArray = batch
+        .column(3)
+        .as_string::<i32>()
+        .iter()
+        .zip(ids)
+        .map(|(body, id)| {
+            body.map(|body| {
+                if body.contains("timeout") {
+                    return body.to_string();
+                }
+                let u = id.cast_unsigned();
+                format!(
+                    "{body} {:016x}{:016x}",
+                    u.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                    u.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                )
+            })
+        })
+        .collect();
+    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+    columns[3] = Arc::new(body);
+    Ok(RecordBatch::try_new(schema(), columns)?)
+}
+
+/// Paths of the `.vortex` files under `dir`, at any depth, with their link
+/// counts.
+#[cfg(unix)]
+fn vortex_links(dir: &std::path::Path) -> TestResult<Vec<(std::path::PathBuf, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "vortex") {
+                let links = std::fs::metadata(&path)?.nlink();
+                found.push((path, links));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The statements of the carried-files check: the window holds every row, so
+/// every file is cacheable. The first two are aggregates the per-file
+/// aggregate cache answers; the third selects rows, so only the predicate
+/// cache's positions serve it.
+const CARRY_STATEMENTS: &[&str] = &[
+    "SELECT count(*) AS n FROM otel_logs WHERE body LIKE '%timeout%' \
+     AND timestamp > TIMESTAMP '2025-12-31 00:00:00'",
+    "SELECT service_name, count(*) AS n FROM otel_logs \
+     WHERE timestamp > TIMESTAMP '2025-12-31 00:00:00' \
+     GROUP BY 1 ORDER BY n DESC, service_name NULLS FIRST",
+    "SELECT timestamp, service_name FROM otel_logs WHERE body LIKE '%timeout%' \
+     ORDER BY timestamp, service_name NULLS FIRST",
+];
+
+/// The aggregates among [`CARRY_STATEMENTS`].
+const CARRY_AGGREGATES: u64 = 2;
+
+impl Fixture {
+    /// Runs [`CARRY_STATEMENTS`] and compares each answer with the oracle's.
+    async fn run_carry_statements(&self, label: &str) -> TestResult {
+        let oracle = self.oracle()?;
+        for sql in CARRY_STATEMENTS {
+            let actual = rendered(&self.ctx, sql).await?;
+            let expected = rendered(&oracle, sql).await?;
+            if expected.is_empty() {
+                return Err(format!("{label}: the oracle found no rows for {sql}").into());
+            }
+            if actual != expected {
+                return Err(format!(
+                    "{label}: {sql} answered\n{actual:?}\nbut the oracle answered\n{expected:?}"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn cached_file_names(&self) -> HashSet<String> {
+        self.table
+            .file_aggregate_cache_entries()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+}
+
+/// A subset compaction rewrites the small files and hard-links the others,
+/// unchanged, into the new snapshot's directory; the sweep of the retired
+/// directory then unlinks their old names. They are the same files, so the
+/// next run must still answer them from the per-file aggregate cache and the
+/// predicate cache, and compute only the file the compaction wrote.
+#[cfg(unix)]
+async fn a_subset_compaction_keeps_the_cache_entries_of_the_files_it_carries(
+    fixture: TestFixture,
+) -> TestResult {
+    let mut table = Fixture::with_config(
+        &fixture,
+        VortexConfig {
+            // Small below 256 KiB, settled from 1 MiB: an 8,000-row file sits
+            // between them, so a compaction of the small files leaves it out.
+            target_vortex_file_size_mb: 1,
+            compaction_trigger_files: 4,
+            compaction_max_files_per_pick: 4,
+            inline_max_rows: 100,
+            compaction_background_interval_ms: 0,
+            dynamic_tuning: false,
+            ..VortexConfig::default()
+        },
+    )
+    .await?;
+    for k in 0..3 {
+        table
+            .insert(noisy_rows(k * 8_000..(k + 1) * 8_000)?)
+            .await?;
+    }
+    table.table.drain_in_flight_maintenance().await?;
+    let table_dir = std::path::PathBuf::from(fixture.data_store.base_path("otel_logs"));
+    let sizes: Vec<u64> = vortex_links(&table_dir)?
+        .iter()
+        .map(|(path, _)| std::fs::metadata(path).map(|m| m.len()))
+        .collect::<Result<_, _>>()?;
+    assert!(
+        sizes.len() == 3
+            && sizes
+                .iter()
+                .all(|&size| (256 * 1024..1024 * 1024).contains(&size)),
+        "precondition: three files between the small and settled sizes, so no compaction picks them: {sizes:?}"
+    );
+
+    // The second run admits and fills; the third is answered from the caches.
+    for run in ["first", "second", "third"] {
+        table.run_carry_statements(run).await?;
+    }
+    let cached = table.cached_file_names();
+    assert_eq!(
+        cached.len(),
+        3,
+        "precondition: all three files cached: {cached:?}"
+    );
+
+    // Four small files: a compaction of the small tier, which leaves the
+    // three larger files as they are.
+    for k in 0..4 {
+        let start = 24_000 + k * 2_000;
+        table.insert(noisy_rows(start..start + 2_000)?).await?;
+    }
+    for _ in 0..20 {
+        if table.table.last_small_file_compact_path() == cayenne::LastSmallFileCompactPath::Subset {
+            break;
+        }
+        table.table.maybe_compact_small_files().await?;
+    }
+    table.table.drain_in_flight_maintenance().await?;
+    assert_eq!(
+        table.table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::Subset,
+        "precondition: a subset compaction ran"
+    );
+    let linked = vortex_links(&table_dir)?
+        .into_iter()
+        .filter(|(_, links)| *links >= 2)
+        .count();
+    assert!(
+        linked >= 2,
+        "precondition: the compaction hard-linked the files it left unchanged ({linked} names with a second link)"
+    );
+    // The compaction scheduled the sweep of the directory it retired; that sweep
+    // defers a directory inside the cleanup grace and comes back after it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let still_linked = loop {
+        let still_linked: Vec<_> = vortex_links(&table_dir)?
+            .into_iter()
+            .filter(|(_, links)| *links >= 2)
+            .collect();
+        if still_linked.is_empty() || std::time::Instant::now() >= deadline {
+            break still_linked;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert!(
+        still_linked.is_empty(),
+        "precondition: within 60 s the sweep unlinked the retired directory's names: {still_linked:?}"
+    );
+    table.table.drain_in_flight_maintenance().await?;
+
+    let aggregates = table.table.file_aggregate_cache_counters();
+    let positions = table.table.predicate_cache_counters();
+    table.run_carry_statements("after the sweep").await?;
+    let aggregates = (table.table.file_aggregate_cache_counters(), aggregates);
+    let positions = (table.table.predicate_cache_counters(), positions);
+    let now = table.cached_file_names();
+    let carried = now.intersection(&cached).count();
+    let written = u64::try_from(now.difference(&cached).count())?;
+    assert!(
+        written >= 1,
+        "precondition: the compaction's output is cached too: before {cached:?}, after {now:?}"
+    );
+    // Each aggregate answers the three carried files from the cache and computes
+    // only the files the compaction wrote; no file's filter is evaluated again,
+    // since the carried files keep their positions and the compaction recorded
+    // its output's.
+    assert_eq!(
+        (
+            carried,
+            aggregates.0.hits - aggregates.1.hits,
+            aggregates.0.fills - aggregates.1.fills,
+            positions.0.fills - positions.1.fills,
+        ),
+        (3, 3 * CARRY_AGGREGATES, written * CARRY_AGGREGATES, 0),
+        "(carried files, aggregate hits, aggregate fills, filter fills) on the run after the sweep: \
+         aggregates {aggregates:?}, positions {positions:?}, before {cached:?}, after {now:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_subset_compaction_keeps_the_cache_entries_of_the_files_it_carries_sqlite() -> Result<(), String>
+{
+    common::run_with_backend_blocking(
+        BackendType::Sqlite,
+        a_subset_compaction_keeps_the_cache_entries_of_the_files_it_carries,
+    )
+}

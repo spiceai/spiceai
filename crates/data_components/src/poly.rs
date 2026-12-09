@@ -134,9 +134,10 @@ impl TableLayer for PolyTableProvider {
     }
 
     /// A read/write split around an accelerator: `below` is the writer side,
-    /// which is what composition runs against. Only the write walk steps through
-    /// — reads of an accelerated dataset reach the accelerator through the
-    /// accelerated table, not by peeling this layer.
+    /// which is what composition runs against. The write walk steps through, and
+    /// so does the passthrough walk when both sides are one table — reads of an
+    /// accelerated dataset reach the accelerator through the accelerated table,
+    /// not by peeling this layer.
     fn route<'a>(
         &'a self,
         walk: LayerWalk,
@@ -146,6 +147,12 @@ impl TableLayer for PolyTableProvider {
         // for this layer without anyone deciding what it should say.
         match walk {
             LayerWalk::Write => Some(below),
+            // A scan of this layer is a scan of `below` with schema metadata
+            // added. When the federated side is the same table, filter pushdown
+            // answers from it too, so serving `below` in this layer's place
+            // returns what this layer would. The Cayenne accelerator builds its
+            // split that way, around one table.
+            LayerWalk::Passthrough => Arc::ptr_eq(&self.write, &self.fed).then_some(below),
             // Reads of an accelerated dataset reach the accelerator through the
             // accelerated table, not by peeling this split, so every other walk
             // stops here rather than landing on one arbitrary side.
@@ -153,8 +160,7 @@ impl TableLayer for PolyTableProvider {
             | LayerWalk::CdcDetection
             | LayerWalk::Source
             | LayerWalk::RetentionDelete
-            | LayerWalk::Index
-            | LayerWalk::Passthrough => None,
+            | LayerWalk::Index => None,
         }
     }
 

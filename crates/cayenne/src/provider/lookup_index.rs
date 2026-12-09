@@ -104,7 +104,7 @@ use datafusion_physical_expr::expressions::{
 use datafusion_physical_expr::utils::split_conjunction;
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use futures::StreamExt;
-use key_index::tiered::{Candidate, IndexRun, IndexView, RunBuilder, TieredIndex};
+use key_index::tiered::{Candidate, IndexRun, IndexView, Prefilled, RunBuilder, TieredIndex};
 use key_index::{KeyEncoder, KeyField};
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use parking_lot::Mutex;
@@ -116,7 +116,8 @@ use vortex::dtype::Nullability;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex_datafusion::{
-    VortexAccessPlan, VortexAccessPlanProvider, VortexRuntimeAccessPlanProvider, include_by_index,
+    VortexAccessPlan, VortexAccessPlanProvider, VortexConjunctEvaluator,
+    VortexRuntimeAccessPlanProvider, include_by_index,
 };
 use vortex_session::VortexSession;
 
@@ -1206,6 +1207,7 @@ impl VortexRuntimeAccessPlanProvider for DynamicLookupAccessPlanProvider {
         &self,
         file: &PartitionedFile,
         predicate: Option<&Arc<dyn PhysicalExpr>>,
+        _evaluator: &Arc<dyn VortexConjunctEvaluator>,
     ) -> Option<Arc<VortexAccessPlan>> {
         let selection = self.resolve(predicate).await?;
         let path: &str = file.object_meta.location.as_ref();
@@ -1817,6 +1819,17 @@ impl LookupIndexState {
         let rows = runs.first().map_or(0, IndexRun::len);
         let files = runs.first().map_or(0, |run| run.files().len());
         let added: usize = runs.iter().map(IndexRun::heap_bytes).sum();
+        // The runs' keys go into each key's filter before `publish_lock` is
+        // taken: a compaction's run covers millions of keys, and inserting them
+        // under the lock held every other write's publication, and every scan
+        // that reconciles under the listing fence, for as long.
+        let prefilled: Vec<Prefilled> = self
+            .shapes
+            .load()
+            .iter()
+            .zip(&runs)
+            .map(|(shape, run)| shape.index.prefill(std::slice::from_ref(run)))
+            .collect();
         {
             let publishing = self.publish_lock.lock();
             if !self.charge(self.run_bytes().saturating_add(added)) {
@@ -1824,10 +1837,12 @@ impl LookupIndexState {
                 self.report_refusal();
                 return false;
             }
-            for (shape, run) in self.shapes.load().iter().zip(runs) {
+            for ((shape, run), prefilled) in self.shapes.load().iter().zip(runs).zip(&prefilled) {
                 match live {
-                    Some(live) => shape.index.publish_visible(vec![run], live),
-                    None => shape.index.publish(vec![run], &[]),
+                    Some(live) => shape
+                        .index
+                        .publish_visible_prefilled(vec![run], live, prefilled),
+                    None => shape.index.publish_prefilled(vec![run], &[], prefilled),
                 }
             }
             // A run over files that already left the set was dropped, as is a
@@ -5132,8 +5147,9 @@ mod tests {
         let column = Arc::new(Column::new("tenant", 0)) as Arc<dyn PhysicalExpr>;
         let predicate = completed_dynamic_filter(&column, &[1]);
         let file = |name: &str| PartitionedFile::new(path(name).to_string(), 1);
+        let evaluator = crate::provider::predicate_cache::tests::no_evaluator();
         let covered = provider
-            .runtime_access_plan_for_file(&file("a.vortex"), Some(&predicate))
+            .runtime_access_plan_for_file(&file("a.vortex"), Some(&predicate), &evaluator)
             .await
             .expect("a covered file is selected");
         assert_eq!(
@@ -5145,7 +5161,7 @@ mod tests {
         );
         assert!(
             provider
-                .runtime_access_plan_for_file(&file("b.vortex"), Some(&predicate))
+                .runtime_access_plan_for_file(&file("b.vortex"), Some(&predicate), &evaluator)
                 .await
                 .is_none(),
             "an uncovered file is read as planned"
