@@ -27,17 +27,24 @@ limitations under the License.
 //! A `partition_by: [bucket(4, id)]` Cayenne acceleration runs the same queries, so a
 //! union of partitions, and a filter on `id` pruned to one partition, answer the same as
 //! one unpartitioned table in the oracles.
+//!
+//! Each configuration then sees its source change: rows deleted, rows updated (some moved
+//! to another `name` group, some `d` rows to another region) and rows inserted. After a
+//! full refresh the queries run again on every client against oracles loaded with the
+//! changed rows, so an acceleration that kept a stale row, lost an untouched one, or
+//! served a cached answer from before the refresh fails.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::RecordBatch;
+use arrow::array::{Int64Array, RecordBatch, StringArray};
+use datafusion::common::TableReference;
 use runtime::Runtime;
 
 use super::{
-    compare, make_dim, make_fact, micro_queries, standalone_duckdb, standalone_sqlite,
-    write_parquet,
+    compare, dim_schema, fact_schema, make_dim, make_fact, micro_queries, standalone_duckdb,
+    standalone_sqlite, write_parquet,
 };
 use crate::configure_test_datafusion;
 use crate::utils::{
@@ -118,8 +125,11 @@ fn spicepod(engine: &str, storage: Storage, layout: Layout, dir: &std::path::Pat
         )
         .expect("writing to a String cannot fail");
     }
+    // SQL results age out on their TTL rather than on a refresh, so with the results cache
+    // on, a query repeated right after the refresh can answer from before it. Off, every
+    // query on every client runs against the acceleration.
     format!(
-        "version: v1\nkind: Spicepod\nname: surfaces_{engine}_{mode}{partitioned}\ndatasets:\n{datasets}",
+        "version: v1\nkind: Spicepod\nname: surfaces_{engine}_{mode}{partitioned}\nruntime:\n  caching:\n    sql_results:\n      enabled: false\ndatasets:\n{datasets}",
         mode = storage.label(),
         partitioned = if layout == Layout::Unpartitioned {
             ""
@@ -133,15 +143,81 @@ fn row_count(batches: &[RecordBatch]) -> usize {
     batches.iter().map(RecordBatch::num_rows).sum()
 }
 
+/// `make_fact(FACT_ROWS, 64)` after the source changed: ids 44..=60 and 1000..=1199 are
+/// deleted, every id divisible by 7 gets a new value and moves to a `group_moved_*` name,
+/// and ids `FACT_ROWS..FACT_ROWS + 256` are inserted. Every micro query answers
+/// differently over these rows than over the originals.
+fn make_fact_changed() -> RecordBatch {
+    let deleted = |id: i64| (44..=60).contains(&id) || (1000..=1199).contains(&id);
+    let mut ids = Vec::new();
+    let mut names = Vec::new();
+    let mut values = Vec::new();
+    for id in (0..FACT_ROWS as i64).filter(|id| !deleted(*id)) {
+        ids.push(id);
+        if id % 7 == 0 {
+            names.push(format!("group_moved_{}", id % 5));
+            values.push(-3 * id);
+        } else {
+            names.push(format!("group_{}", id % 64));
+            values.push(id * 100);
+        }
+    }
+    for id in FACT_ROWS as i64..FACT_ROWS as i64 + 256 {
+        ids.push(id);
+        names.push(format!("group_{}", id % 64));
+        values.push(id * 100 + 7);
+    }
+    RecordBatch::try_new(
+        fact_schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(names)),
+            Arc::new(Int64Array::from(values)),
+        ],
+    )
+    .expect("changed fact")
+}
+
+/// `make_dim(DIM_ROWS)` after the source changed: every id divisible by 3 moves to the
+/// region `MEA`, and id 0 is deleted.
+fn make_dim_changed() -> RecordBatch {
+    let base = make_dim(DIM_ROWS);
+    let regions = base
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("region is Utf8");
+    let mut ids = Vec::new();
+    let mut changed = Vec::new();
+    for id in 1..DIM_ROWS as i64 {
+        ids.push(id);
+        changed.push(if id % 3 == 0 {
+            "MEA"
+        } else {
+            regions.value(usize::try_from(id).expect("id fits usize"))
+        });
+    }
+    RecordBatch::try_new(
+        dim_schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(changed)),
+        ],
+    )
+    .expect("changed dim")
+}
+
 /// Loads `engine` in `storage` from a Spicepod, deletes the source files, starts the HTTP
 /// and Flight servers, and compares every micro query on every client with both standalone
-/// oracles.
+/// oracles. Then changes the source, refreshes both datasets, and compares again against
+/// oracles holding the changed rows.
 async fn surfaces_match_standalone_oracles(engine: &str, storage: Storage, layout: Layout) {
     let subject = match layout {
         Layout::Unpartitioned => format!("{engine}[{}]", storage.label()),
         Layout::BucketById => format!("{engine}[{}, {}]", storage.label(), layout.label()),
     };
     let tables = [("t", make_fact(FACT_ROWS, 64)), ("d", make_dim(DIM_ROWS))];
+    let changed = [("t", make_fact_changed()), ("d", make_dim_changed())];
     let dir = tempfile::tempdir().expect("temp dir");
     for (name, batch) in &tables {
         write_parquet(&dir.path().join(format!("{name}.parquet")), batch);
@@ -154,6 +230,22 @@ async fn surfaces_match_standalone_oracles(engine: &str, storage: Storage, layou
 
     let (_sqlite_dir, sqlite) = standalone_sqlite::load_standalone_sqlite(&tables);
     let (_duckdb_dir, duckdb) = standalone_duckdb::load_standalone_duckdb(&tables);
+    let (_sqlite_changed_dir, sqlite_changed) = standalone_sqlite::load_standalone_sqlite(&changed);
+    let (_duckdb_changed_dir, duckdb_changed) = standalone_duckdb::load_standalone_duckdb(&changed);
+
+    // Every query must answer differently after the change, so a refresh that changed
+    // nothing, or an answer cached from before it, cannot pass.
+    for q in micro_queries() {
+        let before = standalone_duckdb::standalone_query(&duckdb, &q.sql)
+            .unwrap_or_else(|e| panic!("duckdb sql {}: {e}", q.name));
+        let after = standalone_duckdb::standalone_query(&duckdb_changed, &q.sql)
+            .unwrap_or_else(|e| panic!("duckdb sql {}: {e}", q.name));
+        assert!(
+            !compare(&q, &after, &before).starts_with("PASS"),
+            "{} answers the same before and after the source change, so it cannot tell a stale acceleration from a refreshed one",
+            q.name
+        );
+    }
 
     register_test_connectors().await;
     configure_test_datafusion();
@@ -173,10 +265,7 @@ async fn surfaces_match_standalone_oracles(engine: &str, storage: Storage, layou
     runtime_ready_check(&rt).await;
 
     // From here on only the acceleration holds the rows.
-    for (name, _) in &tables {
-        std::fs::remove_file(dir.path().join(format!("{name}.parquet")))
-            .unwrap_or_else(|e| panic!("remove {name}.parquet: {e}"));
-    }
+    remove_sources(dir.path());
 
     let clients = SqlClients::start(&rt)
         .await
@@ -189,17 +278,76 @@ async fn surfaces_match_standalone_oracles(engine: &str, storage: Storage, layou
         assert_bucket_partitions(&rt).await;
     }
 
+    let mut fails =
+        compare_every_surface(&format!("{subject}/loaded"), &clients, &duckdb, &sqlite).await;
+
+    // The source changes, and a full refresh loads the change.
+    for (name, batch) in &changed {
+        write_parquet(&dir.path().join(format!("{name}.parquet")), batch);
+    }
+    for (name, _) in &changed {
+        let notifier = rt
+            .datafusion()
+            .refresh_table(&TableReference::bare(*name), None)
+            .await
+            .unwrap_or_else(|e| panic!("refresh {name}: {e}"))
+            .unwrap_or_else(|| panic!("refresh {name} must return a completion notifier"));
+        tokio::time::timeout(Duration::from_mins(2), notifier.wait())
+            .await
+            .unwrap_or_else(|_| panic!("the refresh of {name} must finish within 2 minutes"));
+    }
+    remove_sources(dir.path());
+
+    if engine == "cayenne" {
+        assert_cayenne_storage(&rt, storage).await;
+    }
+    if layout == Layout::BucketById {
+        assert_bucket_partitions(&rt).await;
+    }
+
+    fails.extend(
+        compare_every_surface(
+            &format!("{subject}/refreshed"),
+            &clients,
+            &duckdb_changed,
+            &sqlite_changed,
+        )
+        .await,
+    );
+    assert!(
+        fails.is_empty(),
+        "Spice {subject} acceleration vs standalone oracles failures: {fails:#?}"
+    );
+}
+
+/// Deletes the `t` and `d` source files, so a query that read the source instead of the
+/// acceleration fails rather than passing on the source's rows.
+fn remove_sources(dir: &std::path::Path) {
+    for name in ["t", "d"] {
+        std::fs::remove_file(dir.join(format!("{name}.parquet")))
+            .unwrap_or_else(|e| panic!("remove {name}.parquet: {e}"));
+    }
+}
+
+/// Runs every micro query on every client and compares each answer with both standalone
+/// oracles, returning one line per disagreement, failed query, or empty answer.
+async fn compare_every_surface(
+    subject: &str,
+    clients: &SqlClients,
+    duckdb: &duckdb_oracle::Connection,
+    sqlite: &rusqlite::Connection,
+) -> Vec<String> {
     let mut fails = Vec::new();
     for q in micro_queries() {
         let oracles = [
             (
                 "standalone-duckdb",
-                standalone_duckdb::standalone_query(&duckdb, &q.sql)
+                standalone_duckdb::standalone_query(duckdb, &q.sql)
                     .unwrap_or_else(|e| panic!("duckdb sql {}: {e}", q.name)),
             ),
             (
                 "standalone-sqlite",
-                standalone_sqlite::standalone_query(&sqlite, &q.sql)
+                standalone_sqlite::standalone_query(sqlite, &q.sql)
                     .unwrap_or_else(|e| panic!("sqlite sql {}: {e}", q.name)),
             ),
         ];
@@ -240,10 +388,7 @@ async fn surfaces_match_standalone_oracles(engine: &str, storage: Storage, layou
             }
         }
     }
-    assert!(
-        fails.is_empty(),
-        "Spice {subject} acceleration vs standalone oracles failures: {fails:#?}"
-    );
+    fails
 }
 
 /// Fails unless a scan of `t` reads Cayenne in `storage`: a memory-mode acceleration scans
