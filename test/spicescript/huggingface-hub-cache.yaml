@@ -1,0 +1,173 @@
+name: huggingface-hub-cache
+duration: 70s
+tags: [long]
+description: >
+  Every Hugging Face component downloads into the standard Hugging Face cache
+  under `HF_HOME` (`hub/models--<owner>--<name>/snapshots/<revision>/`): a
+  `huggingface:` embedding model, a `model2vec:` model, a `huggingface:`
+  reranker, a `huggingface:` safetensors chat model, and a tokenizer that an
+  embedding names in `files:`. An embedding model with no `pooling` param uses
+  the pooling of its `1_Pooling/config.json` (mean, for all-MiniLM-L6-v2), so
+  its vector matches the one Sentence Transformers gives; `pooling: cls` gives
+  another. After a restart with the Hub unreachable, every component loads from
+  the cache and answers as before.
+
+sources:
+  api: { kind: mock-http }
+
+variants:
+  hub:
+    env: { HF_HOME: '${instance.dir}/hf' }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: huggingface-hub-cache
+  embeddings:
+    - from: huggingface:huggingface.co/sentence-transformers/all-MiniLM-L6-v2:1110a243fdf4706b3f48f1d95db1a4f5529b4d41
+      name: minilm
+    - from: huggingface:huggingface.co/sentence-transformers/all-MiniLM-L6-v2:1110a243fdf4706b3f48f1d95db1a4f5529b4d41
+      name: minilm_cls
+      params: { pooling: cls }
+    - from: model2vec:minishlab/potion-base-2M
+      name: potion
+    # A remote embedding model that chunks with a tokenizer from the Hub.
+    - from: openai:text-embedding-3-small
+      name: tok
+      params:
+        endpoint: ${sources.api.url}/v1
+        openai_api_key: test
+      files:
+        - path: https://huggingface.co/BAAI/bge-small-en-v1.5/blob/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/tokenizer.json
+          type: tokenizer
+  rerankers:
+    - from: huggingface:huggingface.co/cross-encoder/ms-marco-MiniLM-L-6-v2:233902d25c440f23af6f7d6e94d2946bac0bee0a
+      name: ranker
+  models:
+    - from: huggingface:huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct:12fd25f77366fa6b3b4b768ec3050bf629380bac
+      name: smol
+
+steps:
+  # `tok`'s load checks its endpoint with one input.
+  - source-exec:
+      api:
+        - |
+          path: /v1/embeddings
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"object":"list","data":[{"object":"embedding","index":0,"embedding":[1.0,0.0]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":1,"total_tokens":1}}'
+  - start: { ready-timeout: 600s }
+
+  - assert-files:
+      contains:
+        - hf/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/config.json
+        - hf/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/tokenizer.json
+        - hf/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/model.safetensors
+        - hf/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/1_Pooling/config.json
+        - hf/hub/models--minishlab--potion-base-2M/snapshots/
+        - hf/hub/models--BAAI--bge-small-en-v1.5/snapshots/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/tokenizer.json
+        - hf/hub/models--cross-encoder--ms-marco-MiniLM-L-6-v2/snapshots/233902d25c440f23af6f7d6e94d2946bac0bee0a/config.json
+        - hf/hub/models--HuggingFaceTB--SmolLM2-135M-Instruct/snapshots/12fd25f77366fa6b3b4b768ec3050bf629380bac/model.safetensors
+
+  # The first values Sentence Transformers 5 gives for this text (normalized, as the model's
+  # pipeline does): with the model's mean pooling, and with CLS pooling.
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "minilm", "input": "Spice runs SQL and search."}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/embedding/0, above: -0.0345, below: -0.0335 }
+        - { pointer: /data/0/embedding/1, above: -0.0652, below: -0.0642 }
+        - { pointer: /data/0/embedding/2, above: -0.0988, below: -0.0978 }
+    capture: { minilm0: /data/0/embedding/0 }
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "minilm_cls", "input": "Spice runs SQL and search."}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/embedding/0, above: -0.0330, below: -0.0320 }
+        - { pointer: /data/0/embedding/1, above: -0.0425, below: -0.0415 }
+        - { pointer: /data/0/embedding/2, above: -0.0410, below: -0.0400 }
+    capture: { cls0: /data/0/embedding/0 }
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "potion", "input": "Spice runs SQL and search."}'
+    expect: { status: 200 }
+    capture: { potion0: /data/0/embedding/0 }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "smol", "messages": [{"role": "user", "content": "Say hello."}], "temperature": 0, "max_tokens": 8}'
+    expect: { status: 200 }
+    capture: { smol: /choices/0/message/content }
+
+  # The Hub unreachable (each component's `hf_endpoint` is a closed port; a start's patch cannot
+  # set `HF_HUB_OFFLINE`, as an instance's environment is fixed): every component loads from the
+  # cache, and answers as before.
+  - restart:
+      ready-timeout: 600s
+      patch:
+        spicepod:
+          embeddings:
+            - from: huggingface:huggingface.co/sentence-transformers/all-MiniLM-L6-v2:1110a243fdf4706b3f48f1d95db1a4f5529b4d41
+              name: minilm
+              params: { hf_endpoint: 'http://127.0.0.1:1' }
+            - from: huggingface:huggingface.co/sentence-transformers/all-MiniLM-L6-v2:1110a243fdf4706b3f48f1d95db1a4f5529b4d41
+              name: minilm_cls
+              params: { pooling: cls, hf_endpoint: 'http://127.0.0.1:1' }
+            - from: model2vec:minishlab/potion-base-2M
+              name: potion
+              params: { hf_endpoint: 'http://127.0.0.1:1' }
+          rerankers:
+            - from: huggingface:huggingface.co/cross-encoder/ms-marco-MiniLM-L-6-v2:233902d25c440f23af6f7d6e94d2946bac0bee0a
+              name: ranker
+              params: { hf_endpoint: 'http://127.0.0.1:1' }
+          models:
+            - from: huggingface:huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct:12fd25f77366fa6b3b4b768ec3050bf629380bac
+              name: smol
+              params: { hf_endpoint: 'http://127.0.0.1:1' }
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "minilm", "input": "Spice runs SQL and search."}'
+    expect:
+      status: 200
+      # The first value of the vector it gave online, as JSON text.
+      body-contains: '"embedding":[${captured.minilm0},'
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "minilm_cls", "input": "Spice runs SQL and search."}'
+    expect:
+      status: 200
+      # The first value of the vector it gave online, as JSON text.
+      body-contains: '"embedding":[${captured.cls0},'
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "potion", "input": "Spice runs SQL and search."}'
+    expect:
+      status: 200
+      # The first value of the vector it gave online, as JSON text.
+      body-contains: '"embedding":[${captured.potion0},'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "smol", "messages": [{"role": "user", "content": "Say hello."}], "temperature": 0, "max_tokens": 8}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: '${captured.smol}' }

@@ -1,0 +1,90 @@
+name: chat-client-disconnect
+duration: 73s
+tags: [long]
+description: >
+  A chat completion stops when its client disconnects. A client closes its
+  connection 2 s into a long generation by a local GGUF model (streamed and not
+  streamed) and into a request to a remote model that has not answered yet.
+  Each request is recorded in `runtime.task_history` as cancelled, and the
+  local model is free at once: a short question that follows answers within
+  20 s, which it could not do behind two 8192-token generations. A client in a
+  container sends the requests, as the harness's own HTTP client cannot close
+  a connection early.
+
+sources:
+  api: { kind: mock-http }
+  client:
+    kind: docker
+    image: docker.io/library/python:3.12-slim
+    host-network: true
+    command: [sleep, infinity]
+    ready: 'true'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: chat-client-disconnect
+  models:
+    - from: huggingface:huggingface.co/unsloth/Qwen3-0.6B-GGUF:50968a4468ef4233ed78cd7c3de230dd1d61a56b
+      name: qwen3
+    - from: openai:gpt-4o-mini
+      name: slow
+      params:
+        endpoint: ${sources.api.url}/v1
+        openai_api_key: test
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          method: POST
+          delay-ms: 60000
+          headers: { content-type: application/json }
+          body: '{"id":"late","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"late"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - source-exec:
+      # `chat.py <url> <model> <stream> <seconds> <reasoning_effort> <max_tokens>` posts a chat
+      # request and closes the connection after <seconds>, or prints the answer if it comes first.
+      client: |
+        cat > /tmp/chat.py <<'EOF'
+        import http.client, json, socket, sys, time
+        url, model, stream, seconds, effort, max_tokens = sys.argv[1:7]
+        host, port = url.split("//")[1].split(":")
+        body = {"model": model, "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}],
+                "temperature": 0, "stream": stream == "true", "reasoning_effort": effort, "max_tokens": int(max_tokens)}
+        connection = http.client.HTTPConnection(host, int(port), timeout=float(seconds))
+        deadline = time.monotonic() + float(seconds)
+        try:
+            connection.request("POST", "/v1/chat/completions", json.dumps(body), {"content-type": "application/json"})
+            response = connection.getresponse()
+            while time.monotonic() < deadline:
+                chunk = response.read1(4096) if body["stream"] else response.read()
+                if not chunk:
+                    break
+                if not body["stream"]:
+                    print(json.loads(chunk)["choices"][0]["message"]["content"])
+                    break
+            else:
+                print("closed")
+        except (socket.timeout, TimeoutError):
+            print("closed")
+        connection.sock and connection.sock.close()
+        EOF
+  - start: { ready-timeout: 600s }
+
+  - source-query: { client: 'python /tmp/chat.py http://${instance.host_from_container}:${instance.http_port} qwen3 true 2 high 8192' }
+    expect: { rows: [[closed]] }
+  - source-query: { client: 'python /tmp/chat.py http://${instance.host_from_container}:${instance.http_port} qwen3 false 2 high 8192' }
+    expect: { rows: [[closed]] }
+  - source-query: { client: 'python /tmp/chat.py http://${instance.host_from_container}:${instance.http_port} slow false 2 none 16' }
+    expect: { rows: [[closed]] }
+
+  - query: >-
+      SELECT count(*) AS n FROM runtime.task_history
+      WHERE task = 'ai_chat' AND error_message LIKE '%Chat request cancelled%'
+    expect: { rows: [['3']] }
+    eventually: 10s
+
+  # The local model's slot is free: a short answer comes within 20 s.
+  - source-query: { client: 'python /tmp/chat.py http://${instance.host_from_container}:${instance.http_port} qwen3 false 20 none 16' }
+    expect: { rows: [['144']] }

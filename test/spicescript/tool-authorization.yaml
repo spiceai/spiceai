@@ -1,5 +1,5 @@
 name: tool-authorization
-duration: 57s
+duration: 54s
 tags: [long]
 description: >
   Who may call a tool is decided the same way on every path that runs one. A
@@ -18,11 +18,23 @@ description: >
   (chat completions, `ai()`) runs read-write tools for a caller without
   credentials only on a listener bound to loopback, where it is the local
   operator: on `0.0.0.0`, or through a proxy (`X-Forwarded-For`), such a caller
-  is refused them. A mock model asks for each tool call; a stdio MCP server
-  reports every call it receives to a mock HTTP endpoint.
+  is refused them. The built-in `sql` tool writes only for a read-write key, or
+  for the local operator on loopback; on loopback with no `runtime.auth`,
+  spiced warns at startup that the writable dataset can be changed. A legacy
+  MCP session (`Mcp-Session-Id`) answers only the key that created it: to any
+  other key it is an unknown session. A mock model asks for each tool call; a
+  stdio MCP server reports every call it receives to a mock HTTP endpoint.
 
 sources:
   api: { kind: mock-http }
+  # A client for what the harness's HTTP step cannot do: read the `Mcp-Session-Id` response
+  # header and reuse it.
+  client:
+    kind: docker
+    image: docker.io/library/python:3.12-slim
+    host-network: true
+    command: [sleep, infinity]
+    ready: 'true'
 
 # Where `spiced` listens decides what a caller without credentials may do (the phase without
 # `runtime.auth`), so the variants answer differently there.
@@ -43,6 +55,11 @@ spicepod:
     - from: memory:store
       name: llm_memory
       access: read_write
+    # Data the `sql` tool could change.
+    - from: sink:notes
+      name: notes
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file }
   tools:
     # An MCP server with one tool, `send_alert`, that POSTs its arguments to the mock's `/alert`,
     # so the mock counts the calls that reached the server.
@@ -96,6 +113,13 @@ spicepod:
         endpoint: ${sources.api.url}/v1
         openai_api_key: test
         tools: memory, probe, docs
+    # A model with the built-in `sql` tool only.
+    - name: sql-user
+      from: openai:gpt-4o-mini
+      params:
+        endpoint: ${sources.api.url}/v1
+        openai_api_key: test
+        tools: sql
     # A model whose only tool can write.
     - name: writes-only
       from: openai:gpt-4o-mini
@@ -193,6 +217,72 @@ steps:
       GROUP BY task ORDER BY task
     expect: { rows: [['tool_use::probe__send_alert', '3'], ['tool_use::store_memory', '2']] }
     eventually: 30s
+
+  # The `sql` tool runs a write only for a read-write key: a read-only key's INSERT is refused
+  # and changes nothing.
+  - flight-put:
+      dataset: notes
+      columns: [{ id: Int64 }, { text: Utf8 }]
+      rows: [[1, first]]
+  - http: { method: POST, path: /v1/tools/sql, api-key: reader-key, headers: { content-type: application/json }, body: '{"query": "INSERT INTO notes VALUES (2, ''reader'')"}' }
+    expect: { status: 500, body-contains: 'Insert Into operations are not allowed in read-only SQL context' }
+  - query: SELECT count(*) AS n FROM notes
+    expect: { rows: [['1']] }
+  - http: { method: POST, path: /v1/tools/sql, headers: { content-type: application/json }, body: '{"query": "INSERT INTO notes VALUES (3, ''writer'')"}' }
+    expect: { status: 200 }
+  - query: SELECT id, text FROM notes
+    expect: { rows: [['1', first], ['3', writer]] }
+
+  # --- A legacy MCP session answers only the key that created it -----------------------------
+
+  # `mcp.py <url>` opens a legacy session (protocol 2025-06-18) with the read-write key, sends
+  # each kind of session request with the read-only key, then with the read-only key and a
+  # session id no session has, and then with the read-write key. It prints the status of each,
+  # and whether the read-only key's answer is the same as for the unknown session.
+  - source-exec:
+      client: |
+        cat > /tmp/mcp.py <<'EOF'
+        import json, sys, urllib.request, urllib.error
+        url = sys.argv[1] + "/v1/mcp"
+        def send(method, key, session=None, body=None):
+            headers = {"x-api-key": key, "accept": "application/json, text/event-stream", "content-type": "application/json"}
+            if session:
+                headers["mcp-session-id"] = session
+            data = json.dumps(body).encode() if body is not None else None
+            request = urllib.request.Request(url, data=data, method=method, headers=headers)
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    text = response.read() if method != "GET" else b""
+                    return response.status, response.headers.get("mcp-session-id"), text
+            except urllib.error.HTTPError as error:
+                return error.code, None, error.read()
+        status, session, _ = send("POST", "writer-key", body={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "spicescript", "version": "0"}}})
+        print("initialize", status, "session" if session else "no-session")
+        send("POST", "writer-key", session, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        requests = [
+            ("list", "POST", {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            ("cancel", "POST", {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}),
+            ("stream", "GET", None),
+            ("delete", "DELETE", None),
+        ]
+        for name, method, body in requests:
+            other = send(method, "reader-key", session, body)
+            unknown = send(method, "reader-key", "00000000-0000-0000-0000-000000000000", body)
+            print("reader", name, other[0], "same" if (other[0], other[2]) == (unknown[0], unknown[2]) else "different")
+        status, _, text = send("POST", "writer-key", session, {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
+        print("writer list", status, "tools" if b"probe__send_alert" in text else "no-tools")
+        print("writer delete", send("DELETE", "writer-key", session)[0])
+        EOF
+  - source-query: { client: 'python /tmp/mcp.py http://${instance.host_from_container}:${instance.http_port}' }
+    expect:
+      rows:
+        - [initialize 200 session]
+        - [reader list 404 same]
+        - [reader cancel 404 same]
+        - [reader stream 404 same]
+        - [reader delete 404 same]
+        - [writer list 200 tools]
+        - [writer delete 204]
 
   # --- What a caller is offered, and the MCP tools declared read-only -------------------------
 
@@ -347,6 +437,37 @@ steps:
           method: POST
           headers: { content-type: application/json }
           body: '{"id":"done","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+
+  # With no `runtime.auth` on loopback, spiced warns once at startup that any local process can
+  # change `notes`. (On `0.0.0.0` such callers are read-only, so there is nothing to warn of.)
+  - assert-log:
+      count:
+        "WARN .*`runtime\\.auth` is not configured, so .* can modify .*dataset 'notes' \\(`access: read_write`\\)": 1
+    only: loopback
+
+  # A model's `sql` tool call with no credentials.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          method: POST
+          times: 1
+          headers: { content-type: application/json }
+          body: '{"id":"insert","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_insert","type":"function","function":{"name":"sql","arguments":"{\"query\":\"INSERT INTO notes VALUES (4, ''anonymous'')\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - http: { method: POST, path: /v1/chat/completions, api-key: none, headers: { content-type: application/json }, body: '{"model": "sql-user", "messages": [{"role": "user", "content": "Add a note."}]}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: done }
+  # On loopback the caller is the local operator, so the tool writes; on `0.0.0.0` it does not.
+  - query: SELECT id, text FROM notes
+    api-key: none
+    expect: { rows: [['1', first], ['3', writer], ['4', anonymous]] }
+    only: loopback
+  - query: SELECT id, text FROM notes
+    api-key: none
+    expect: { rows: [['1', first], ['3', writer]] }
+    only: every-interface
 
   # The tool routes still refuse anonymous callers outright.
   - http: { method: POST, path: /v1/tools/store_memory, api-key: none, headers: { content-type: application/json }, body: '{"thoughts": ["direct"]}' }
