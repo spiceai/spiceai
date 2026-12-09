@@ -20,7 +20,6 @@ limitations under the License.
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Schema};
-use data_components::flight::SearchScore;
 use datafusion::catalog::TableProvider;
 use prost::Message;
 use runtime_proto::{TextSearchArgs, UdtfArgs, VectorSearchArgs, udtf_args::Args};
@@ -35,26 +34,17 @@ pub fn delegated_search(
     source: &UdtfSource,
 ) -> Option<Arc<dyn TableProvider>> {
     let (UdtfSource::VectorSearch { table, .. } | UdtfSource::TextSearch { table, .. }) = source;
-    data_components::flight::delegated_search(provider, table, score(source), |remote| {
+    data_components::flight::delegated_search(provider, table, include_score(source), |remote| {
         encode(source, remote)
     })
 }
 
-/// The score column the result of `source` ends with, as the upstream's
-/// `vector_search` and `text_search` declare it. A call includes scores unless
-/// it says otherwise, as the table functions do.
-fn score(source: &UdtfSource) -> SearchScore {
-    match source {
-        UdtfSource::VectorSearch {
-            include_score: None | Some(true),
-            ..
-        } => SearchScore::Nullable,
-        UdtfSource::TextSearch {
-            include_score: None | Some(true),
-            ..
-        } => SearchScore::NonNull,
-        UdtfSource::VectorSearch { .. } | UdtfSource::TextSearch { .. } => SearchScore::Excluded,
-    }
+/// Whether the result of `source` carries a score column. Defaults to `true`,
+/// as the table functions do.
+fn include_score(source: &UdtfSource) -> bool {
+    let (UdtfSource::VectorSearch { include_score, .. }
+    | UdtfSource::TextSearch { include_score, .. }) = source;
+    include_score.unwrap_or(true)
 }
 
 /// `source` as the upstream receives it: the same call, against the upstream's
@@ -157,7 +147,7 @@ mod tests {
             include_score: None,
             distance_metric: Some("l2".to_string()),
         };
-        assert_eq!(score(&vector), SearchScore::Nullable);
+        assert!(include_score(&vector));
         assert_eq!(
             UdtfArgs::decode(encode(&vector, "\"Remote\".docs").as_slice())
                 .expect("a vector call decodes"),
@@ -179,7 +169,7 @@ mod tests {
             limit: None,
             include_score: Some(false),
         };
-        assert_eq!(score(&text), SearchScore::Excluded);
+        assert!(!include_score(&text));
         assert_eq!(
             UdtfArgs::decode(encode(&text, "docs").as_slice()).expect("a text call decodes"),
             UdtfArgs {
