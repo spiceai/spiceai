@@ -1547,10 +1547,22 @@ async fn test_same_size_damage_in_inline_flushed_file_detected_on_reopen_impl(
         0,
         "the flushed file's digest was taken as it was written, not by reading it back"
     );
+    // The digest named for the healthy file is the digest of its stored bytes,
+    // so the reopen below refuses the damage, not a digest wrong from the start.
+    let mut bytes = fixture.data_store.read(&flushed.path).await?.to_vec();
+    let healthy = format!("xxh3-128:{:032x}", hash_index::hash_key_128(&bytes));
+    let named_digest = named
+        .iter()
+        .find(|file| file.file_path == flushed_name)
+        .and_then(|file| file.digest.as_deref());
+    assert_eq!(
+        named_digest,
+        Some(healthy.as_str()),
+        "the flush names {flushed_name} with the digest of its stored bytes; named: {named:?}"
+    );
 
     // Damage the file as the field repro does: XOR 4 KiB a third of the way
     // in, keeping the size.
-    let mut bytes = fixture.data_store.read(&flushed.path).await?.to_vec();
     let size = bytes.len();
     let start = size / 3;
     let end = (start + 4096).min(size);
