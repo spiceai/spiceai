@@ -945,10 +945,9 @@ async fn search_writes_each_primary_key_in_key_column_order() -> Result<(), anyh
 
     let dir = tempfile::tempdir()?;
     let csv = dir.path().join("docs.csv");
-    let mut rows = String::from("id,question,answer\n");
-    for i in 0..ROWS {
-        rows.push_str(&format!("{i},q{i},common answer {i}\n"));
-    }
+    let rows: String = std::iter::once("id,question,answer\n".to_string())
+        .chain((0..ROWS).map(|i| format!("{i},q{i},common answer {i}\n")))
+        .collect();
     std::fs::write(&csv, rows)?;
     let mut dataset =
         spicepod::component::dataset::Dataset::new(format!("file://{}", csv.display()), "docs");
