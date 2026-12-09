@@ -1,5 +1,5 @@
 name: cayenne-update-partition-column
-duration: 16s
+duration: 15s
 description: >
   Partitioned Cayenne on the SQLite metastore, which keeps a child table per
   key, refuses SQL UPDATEs that change partition columns, with or without a
@@ -29,20 +29,23 @@ variants:
   partitioned: { when: { key: primary-key }, datasets: { ev: { acceleration: { primary_key: id, partition_by: [region] } } } }
   plain-keyless: { when: { key: none }, datasets: {} }
   partitioned-keyless: { when: { key: none }, datasets: { ev: { acceleration: { partition_by: [region] } } } }
+  # One table whose files record their key. No write is inlined, so every
+  # moved row lands in a file tagged with its new key, and a query that
+  # filters on the new value finds it only if the tag is right.
   object-native-partitioned:
     when: { key: primary-key }
     spicepod:
       runtime:
         params: { cayenne_vnext: enabled }
         state: { location: 'file://${instance.dir}/state/' }
-    datasets: { ev: { acceleration: { primary_key: id, partition_by: [region] } } }
+    datasets: { ev: { acceleration: { primary_key: id, partition_by: [region], params: { cayenne_inline_max_rows: '0' } } } }
   object-native-partitioned-keyless:
     when: { key: none }
     spicepod:
       runtime:
         params: { cayenne_vnext: enabled }
         state: { location: 'file://${instance.dir}/state/' }
-    datasets: { ev: { acceleration: { partition_by: [region] } } }
+    datasets: { ev: { acceleration: { partition_by: [region], params: { cayenne_inline_max_rows: '0' } } } }
 
 spicepod:
   version: v1
