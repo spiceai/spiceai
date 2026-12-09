@@ -340,6 +340,93 @@ inherits = "dev"
         )
         self.assertFalse((self.root / "target").exists())
 
+    # The skip summary as pr.yml's `Inspect developer sign-off` step reads it,
+    # from what GitHub keeps of the description: its first 140 characters.
+    ATTESTATION_SKIP = re.compile(r"no Rust changes vs (\S+(?: or \S+)*) \(lint/test skipped\)")
+
+    def pull_request_into(self, base, base_change=("docs/release.md", "Release notes.\n")):
+        """A docs-only change on `change`, in an open pull request into `base`."""
+        self.run_ok("git", "checkout", "-q", "trunk")
+        self.run_ok("git", "checkout", "-q", "-b", base)
+        self.write(*base_change)
+        self.commit()
+        self.run_ok("git", "checkout", "-q", "-B", "change")
+        self.write("docs/example.md", "Documentation only.\n")
+        self.commit()
+        head = self.run_ok("git", "rev-parse", "HEAD")
+        self.write("pulls.json", json.dumps([{
+            "state": "open", "head": {"sha": head},
+            "base": {"ref": base, "repo": {"full_name": "audit/fixture"}},
+        }]))
+        return head
+
+    def test_attest_keeps_a_long_skip_summary_whole(self):
+        # A long `via` and base branch would push the summary past GitHub's
+        # 140-character cut, which Attestation reads as a skip it cannot accept
+        # on every sign-off of the commit. The attribution gives way instead.
+        base = "release/2.4-long-term-support-for-enterprise"
+        summary = f"no Rust changes vs trunk or {base} (lint/test skipped)"
+        self.write("verdict", f"sha={'a' * 40}\nverdict=success\nelapsed=12\ndescription={summary}\nmessage=\n")
+        result = self.signoff(command="cmd_attest", args=(
+            str(self.root / "verdict"), "--via", "a-very-long-batch-runner-name-01", "--note", "run r1"))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        description = (self.root / "description").read_text().rstrip("\n")
+        self.assertLessEqual(len(description), 140, description)
+        self.assertEqual(description, f"Signed off by audit — {summary}")
+        named = self.ATTESTATION_SKIP.search(description[:140])
+        self.assertIsNotNone(named, description)
+        self.assertEqual(named.group(1).split(" or "), ["trunk", base])
+
+    def test_signoff_cuts_a_long_note_before_the_skip_summary(self):
+        self.pull_request_into("release/1.0")
+        note = "checked on the shared batch runner after the nightly rebuild " * 2
+        result = self.signoff(args=("--note", note.strip()))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        description = (self.root / "description").read_text().rstrip("\n")
+        self.assertLessEqual(len(description), 140, description)
+        kept = re.fullmatch(r"Signed off by audit — no Rust changes vs trunk or release/1\.0 "
+                            r"\(lint/test skipped\) in \d+s — (.+)", description)
+        self.assertIsNotNone(kept, description)
+        # Cut at a word, never inside one.
+        self.assertTrue(note.startswith(kept.group(1) + " "), description)
+        self.assertEqual(self.ATTESTATION_SKIP.search(description[:140]).group(1), "trunk or release/1.0")
+
+    def test_base_too_long_to_name_runs_the_rust_checks(self):
+        # A skip whose summary alone passes the cap cannot be read by Attestation
+        # at all, so the sign-off runs the checks rather than post it.
+        base = "release/" + "long-lived-maintenance-" * 4 + "branch"
+        self.assertGreater(len(f"no Rust changes vs trunk or {base} (lint/test skipped)"), 140)
+        self.pull_request_into(base)
+        result = self.signoff()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("would not fit GitHub's 140-character description", result.stdout)
+        self.assertRegex((self.root / "description").read_text().strip(),
+                         r"^Signed off by audit — lint\+test passed in \d+s$")
+        self.assertTrue((self.root / "target/probe").exists(), result.stdout)
+
+    def test_missing_target_on_a_release_base_names_the_backport(self):
+        # The gate's targets come from trunk's sign-off script: merging a release
+        # branch that lacks one does not bring it in.
+        self.pull_request_into("release/1.0")
+        self.write("Makefile", (self.root / "Makefile").read_text()
+                   .replace(".PHONY: lint-rust nextest verify-cli\n", ".PHONY: lint-rust nextest\n")
+                   .replace("verify-cli:\n\t@echo fixture verification completed\n", ""))
+        self.write("crates/probe/src/lib.rs", "#[test] fn right_rows() { assert_eq!(1, 1); }\n")
+        self.commit()
+        head = self.run_ok("git", "rev-parse", "HEAD")
+        self.write("pulls.json", json.dumps([{
+            "state": "open", "head": {"sha": head},
+            "base": {"ref": "release/1.0", "repo": {"full_name": "audit/fixture"}},
+        }]))
+        result = self.signoff()
+        self.assert_rejected(result)
+        self.assertIn("This branch's Makefile has no rule for: verify-cli", result.stdout)
+        self.assertIn("Merge release/1.0 into the branch to pick the target up, or, if release/1.0 lacks it "
+                      "too, backport it there from trunk first, then sign off again.", result.stdout)
+        self.assertRegex((self.root / "description").read_text().strip(),
+                         r"^Gate make target missing after \d+s — checks did not run, merge release/1\.0 in, "
+                         r"or backport the target to it from trunk \(triggered by audit\)$")
+
     def test_verify_reports_failure_without_a_status(self):
         self.write("crates/probe/src/lib.rs", "#[test] fn wrong_rows() { assert_eq!(2, 1); }\n")
         self.commit()

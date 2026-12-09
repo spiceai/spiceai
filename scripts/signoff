@@ -355,6 +355,28 @@ is_gated_base_branch() {
   [[ "$1" == "trunk" || "$1" =~ ^(release-|release/|feature-)[0-9A-Za-z._-]+$ ]]
 }
 
+# How a branch whose Makefile lacks a gate target picks it up, worded for the
+# status (`short`), the step summary (`summary`) or the log (`sentence`). The
+# gate's targets come from trunk's sign-off script, so a pull request into
+# another branch may find that branch lacks the target too; merging it then
+# does not help, and the target has to reach it from trunk first.
+missing_target_remedy() {
+  local base="$LINT_BASE_BRANCH"
+  if [[ "$base" == "trunk" ]]; then
+    case "$1" in
+      short) printf 'merge trunk in' ;;
+      summary) printf 'Merge `trunk` into the branch and sign off again.' ;;
+      *) printf 'Merge trunk into the branch to pick the target up, then sign off again.' ;;
+    esac
+    return 0
+  fi
+  case "$1" in
+    short) printf 'merge %s in, or backport the target to it from trunk' "$base" ;;
+    summary) printf 'Merge `%s` into the branch, or, if `%s` lacks the target too, backport it there from `trunk` first, and sign off again.' "$base" "$base" ;;
+    *) printf 'Merge %s into the branch to pick the target up, or, if %s lacks it too, backport it there from trunk first, then sign off again.' "$base" "$base" ;;
+  esac
+}
+
 # Set LINT_BASE_BRANCH to the base of the open pull request whose head is the
 # commit being signed off, when that base is a gated branch. A pull request into
 # a release branch is diffed against the release branch: against trunk, its diff
@@ -800,6 +822,47 @@ failure_status_desc() {
     esac
   fi
   printf '%s%s' "$message" "$suffix"
+}
+
+# A success verdict that fits the cap with its check summary whole.
+# Attestation reads the base branches a skipped sign-off compared against from
+# that summary (pr.yml, `Inspect developer sign-off`), and a summary cut short
+# fails it on every sign-off of the commit, so the summary is the one part never
+# cut. What gives way first is the note (cut at a word, or dropped), then the
+# elapsed time, then the `via` attribution, then the signer's name. run_checks
+# never writes a summary longer than the cap. Counted in the same units as the
+# slice in post_commit_status, as failure_status_desc is.
+success_status_desc() {
+  local user="$1" via="$2" summary="$3" elapsed="$4" note="$5"
+  local signed="Signed off by ${user}${via}"
+  local core="${signed} — ${summary} in ${elapsed}s"
+  if ((${#core} <= STATUS_DESC_MAX_CHARS)); then
+    if [[ -n "$note" ]]; then
+      local budget=$((STATUS_DESC_MAX_CHARS - ${#core} - 3))
+      if ((budget <= 0)); then
+        note=""
+      elif ((${#note} > budget)); then
+        note="${note:0:budget}"
+        # A word boundary, never a slice inside a multi-byte character (see
+        # failure_status_desc); a note with no space left in it is dropped.
+        case "$note" in
+          *" "*) note="${note% *}" ;;
+          *) note="" ;;
+        esac
+      fi
+      [[ -z "$note" ]] || core+=" — ${note}"
+    fi
+    printf '%s' "$core"
+    return 0
+  fi
+  local candidate
+  for candidate in "${signed} — ${summary}" "Signed off by ${user} — ${summary}"; do
+    if ((${#candidate} <= STATUS_DESC_MAX_CHARS)); then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  printf '%s' "$summary"
 }
 
 # Post a commit status for STATUS_CONTEXT. Used for pending/failure on remote
@@ -1648,9 +1711,9 @@ describe_check_failure() {
       # like a lint denial sends the author to read a 14k-line log to discover
       # that nothing was wrong with the diff (#12813). The remedy belongs in the
       # description itself, which is all most readers see.
-      SIGNOFF_FAILURE_STATUS_DESC="$(failure_status_desc "Gate make target missing after ${elapsed}s — checks did not run, merge ${LINT_BASE_BRANCH} in" "$user")"
-      SIGNOFF_FAILURE_SUMMARY="### Sign-off"$'\n'"**Could not run** after ${elapsed}s — this branch's \`Makefile\` has no rule for a target the gate invokes, so **the checks did not run and the branch was not evaluated**. Nothing here is a statement about the code. Merge \`${LINT_BASE_BRANCH}\` into the branch and sign off again."$'\n'
-      SIGNOFF_FAILURE_MESSAGE="sign-off could not run: this branch's Makefile has no rule for a target the gate invokes (the checks did not run) — merge ${LINT_BASE_BRANCH} in and sign off again"
+      SIGNOFF_FAILURE_STATUS_DESC="$(failure_status_desc "Gate make target missing after ${elapsed}s — checks did not run, $(missing_target_remedy short)" "$user")"
+      SIGNOFF_FAILURE_SUMMARY="### Sign-off"$'\n'"**Could not run** after ${elapsed}s — this branch's \`Makefile\` has no rule for a target the gate invokes, so **the checks did not run and the branch was not evaluated**. Nothing here is a statement about the code. $(missing_target_remedy summary)"$'\n'
+      SIGNOFF_FAILURE_MESSAGE="sign-off could not run: this branch's Makefile has no rule for a target the gate invokes (the checks did not run) — $(missing_target_remedy short) and sign off again"
       ;;
     stale-lockfile)
       # Same shape as missing-target: the runner is fine, the code was never
@@ -1787,7 +1850,8 @@ preflight_make_targets() {
   fi
 
   local list="${missing[*]}"
-  local remedy="Merge ${LINT_BASE_BRANCH} into the branch to pick the target up, then sign off again."
+  local remedy
+  remedy=$(missing_target_remedy sentence)
   info "${NO} This branch's Makefile has no rule for: ${list}"
   info "  The sign-off gate runs these targets out of the branch's own Makefile, so the run would"
   info "  build for hours and then die on the first missing one. The branch was not evaluated."
@@ -2110,15 +2174,20 @@ run_checks() {
       skip_text+="${skip_text:+ or }${skip_base}"
       skip_markdown+="${skip_markdown:+ or }\`${skip_base}\`"
     done
-    info "No Rust-affecting files changed vs ${skip_text} — skipping Rust lint, build, and unit tests"
-    # Name the pattern rather than a subset of what it matches: the two drift apart
-    # every time a path is added to the gate.
-    append_step_summary "### Rust checks"$'\n'"Skipped (nothing in the branch diff vs ${skip_markdown} matches \`RUST_AFFECTING_PATH_PATTERN\` in \`scripts/signoff\`)."$'\n'
     # The status names the bases, so Attestation can tell when the pull request's
     # base has since moved to one this skip never compared against (a retarget).
-    # pr.yml's `Inspect developer sign-off` step parses this wording.
-    SIGNOFF_CHECK_SUMMARY="no Rust changes vs ${skip_text} (lint/test skipped)"
-    return 0
+    # pr.yml's `Inspect developer sign-off` step parses this wording, and reads a
+    # summary it cannot see whole as no skip it can accept.
+    local skip_summary="no Rust changes vs ${skip_text} (lint/test skipped)"
+    if ((${#skip_summary} <= STATUS_DESC_MAX_CHARS)); then
+      info "No Rust-affecting files changed vs ${skip_text} — skipping Rust lint, build, and unit tests"
+      # Name the pattern rather than a subset of what it matches: the two drift apart
+      # every time a path is added to the gate.
+      append_step_summary "### Rust checks"$'\n'"Skipped (nothing in the branch diff vs ${skip_markdown} matches \`RUST_AFFECTING_PATH_PATTERN\` in \`scripts/signoff\`)."$'\n'
+      SIGNOFF_CHECK_SUMMARY="$skip_summary"
+      return 0
+    fi
+    info "No Rust-affecting files changed vs ${skip_text}, but a status naming those branches would not fit GitHub's ${STATUS_DESC_MAX_CHARS}-character description, so Attestation could not accept the skip — running the Rust checks instead"
   fi
 
   # The preflights all sit after the Rust-changes skip for the same reason: a
@@ -2434,8 +2503,7 @@ cmd_signoff() {
       fail "$SIGNOFF_FAILURE_MESSAGE"
     fi
     elapsed=$(( $(date +%s) - start ))
-    description="Signed off by ${user}${via} — ${SIGNOFF_CHECK_SUMMARY} in ${elapsed}s"
-    [[ -n "$note" ]] && description+=" — ${note}"
+    description=$(success_status_desc "$user" "$via" "$SIGNOFF_CHECK_SUMMARY" "$elapsed" "$note")
   elif [[ -n "$note" ]]; then
     # The note says where the checks ran instead, e.g. scripts/signoff-batch.
     description="Signed off by ${user}${via} — ${note}"
@@ -2611,8 +2679,8 @@ cmd_attest() {
   case "$verdict" in
     success)
       [[ -n "$description" ]] || description="lint+test passed"
-      local status_desc="Signed off by ${user} via ${via} — ${description} in ${elapsed}s"
-      [[ -z "$note" ]] || status_desc+=" — ${note}"
+      local status_desc
+      status_desc=$(success_status_desc "$user" " via ${via}" "$description" "$elapsed" "$note")
       post_commit_status "$repo" "$sha" success "$status_desc" \
         || fail "failed to post the sign-off status (do you have write access to ${repo}?)"
       echo "${OK} Signed off on ${sha:0:12} — ${status_desc}"

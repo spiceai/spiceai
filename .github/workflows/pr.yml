@@ -418,7 +418,10 @@ jobs:
             // of them: after a retarget the diff Attestation's own no-Rust check reads
             // is against a branch the sign-off never compared, and reaching this step
             // means that check did not fast-track the pull request. A sign-off that ran
-            // the Rust checks checked the whole tree, so its base does not matter.
+            // the Rust checks checked the whole tree, so its base does not matter. Nor
+            // does one that attests without running them here (`scripts/signoff
+            // --no-verify`, with or without `--note`): that is the honor-system path in
+            // docs/dev/ci_signoff.md, where the signer vouches for the commit itself.
             // Returns the bases a skipped sign-off names, [] when its status says it
             // skipped but cannot be read (a truncated description), or null when the
             // checks ran.
