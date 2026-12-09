@@ -38,7 +38,7 @@ use app::App;
 use axum::{extract::State, routing::patch};
 use http::{
     HeaderValue,
-    header::{ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_REQUEST_HEADERS, HeaderName},
+    header::{ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_REQUEST_HEADERS, AGE, HeaderName},
 };
 use opentelemetry::KeyValue;
 #[cfg(feature = "mcp")]
@@ -850,6 +850,7 @@ async fn track_metrics(
             let response = next.run(req).await;
             let (mut parts, body) = response.into_parts();
             runtime_request_context::attach_trace_id(&mut parts.headers, &request_context);
+            runtime_request_context::attach_instance_id(&mut parts.headers);
             let body = axum::body::Body::new(util::cancel_guard_body::CancelGuardBody::new(
                 body,
                 cancel_guard,
@@ -1223,6 +1224,8 @@ fn cors_rules(cors: CorsLayer) -> CorsLayer {
         HeaderName::from_static("mcp-session-id"),
         HeaderName::from_static("mcp-protocol-version"),
         SERVER_TIMING,
+        AGE,
+        HeaderName::from_static(runtime_request_context::SPICE_INSTANCE_ID_HEADER),
     ])
 }
 

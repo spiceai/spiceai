@@ -385,6 +385,11 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
         .as_deref()
         .map(|text| instance.sql(text))
         .transpose()?;
+    let expect_headers = step
+        .expect_headers
+        .iter()
+        .map(|(name, value)| Ok((name.clone(), instance.sql(value)?)))
+        .collect::<Result<Vec<_>>>()?;
     let instance_ref = &*instance;
     let outcome = loop {
         let result = async {
@@ -411,7 +416,7 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
             {
                 problems.push(format!("status {status}, expected {expected}"));
             }
-            for (name, value) in &step.expect_headers {
+            for (name, value) in &expect_headers {
                 let seen: Vec<&str> = got
                     .iter()
                     .filter(|(k, _)| k == name)

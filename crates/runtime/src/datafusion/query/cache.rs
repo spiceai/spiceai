@@ -1252,8 +1252,12 @@ impl Query {
                 .results_cache_hit(true)
         });
 
+        // The `Age` header: measured from the instant `item_ttl` counts from.
+        let age =
+            std::time::Instant::now().saturating_duration_since(cached_result.read_started_at);
         Served::Hit {
-            result: QueryResult::from_cached_raw(records, cached_result.schema.arc(), cache_status),
+            result: QueryResult::from_cached_raw(records, cached_result.schema.arc(), cache_status)
+                .with_cache_age(Some(age)),
             tracker,
         }
     }

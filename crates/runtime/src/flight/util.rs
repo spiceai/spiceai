@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 use bytes::Bytes;
-use cache::result::CacheStatus;
+use cache::result::{CacheOutcome, CacheStatus};
 use tonic::{
     Response,
     metadata::{Ascii, MetadataValue},
@@ -40,15 +40,20 @@ pub(crate) fn trace_id_app_metadata(trace_id: &str) -> Bytes {
 
 pub fn attach_cache_metadata<T>(
     response: &mut Response<T>,
-    results_cache_status: CacheStatus,
+    cache: CacheOutcome,
     context: &RequestContext,
 ) {
+    let results_cache_status = cache.status;
     if let Some(val) = status_to_x_cache_value(results_cache_status) {
         response.metadata_mut().insert("x-cache", val);
     }
 
     if let Some(val) = status_to_results_cache_value(results_cache_status) {
         response.metadata_mut().insert("results-cache-status", val);
+    }
+
+    if let Some(val) = age_metadata_value(cache) {
+        response.metadata_mut().insert("age", val);
     }
 
     // Add Cache-Control response metadata with stale-while-revalidate if configured
@@ -109,6 +114,11 @@ fn status_to_results_cache_value(
     }
 }
 
+/// The `age` metadata of a result served from the cache: whole seconds.
+fn age_metadata_value(cache: CacheOutcome) -> Option<MetadataValue<Ascii>> {
+    cache.age_header_secs().map(MetadataValue::from)
+}
+
 pub(crate) async fn set_flightsql_protocol() {
     let request_context = RequestContext::current(AsyncMarker::new().await);
     request_context.update_protocol(Protocol::FlightSQL);
@@ -132,5 +142,24 @@ mod tests {
                 .expect("ascii"),
             "HIT"
         );
+    }
+
+    #[test]
+    fn age_metadata_is_whole_seconds_on_hit_and_stale_only() {
+        let age = |status, millis| {
+            age_metadata_value(CacheOutcome {
+                status,
+                age: Some(std::time::Duration::from_millis(millis)),
+            })
+            .map(|value| value.to_str().expect("ascii").to_string())
+        };
+        assert_eq!(age(CacheStatus::CacheHit, 742_900).as_deref(), Some("742"));
+        assert_eq!(
+            age(CacheStatus::CacheStaleWhileRevalidate, 1_500).as_deref(),
+            Some("1")
+        );
+        assert_eq!(age(CacheStatus::CacheMiss, 1_500), None);
+        assert_eq!(age(CacheStatus::CacheBypass, 1_500), None);
+        assert_eq!(age(CacheStatus::CacheDisabled, 1_500), None);
     }
 }

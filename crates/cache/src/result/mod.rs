@@ -70,3 +70,87 @@ impl CacheStatus {
         }
     }
 }
+
+/// What the results cache did for one response: its [`CacheStatus`] and, for a
+/// result it served, how long before the serve the query that produced the
+/// result started (the instant `item_ttl` counts from).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheOutcome {
+    pub status: CacheStatus,
+    pub age: Option<std::time::Duration>,
+}
+
+impl CacheOutcome {
+    /// The `Age` response header in whole seconds, rounded down: sent only
+    /// when the result came from the cache (`HIT` or `STALE`).
+    #[must_use]
+    pub fn age_header_secs(self) -> Option<u64> {
+        match self.status {
+            CacheStatus::CacheHit | CacheStatus::CacheStaleWhileRevalidate => {
+                self.age.map(|age| age.as_secs())
+            }
+            CacheStatus::CacheDisabled | CacheStatus::CacheBypass | CacheStatus::CacheMiss => None,
+        }
+    }
+}
+
+impl From<CacheStatus> for CacheOutcome {
+    fn from(status: CacheStatus) -> Self {
+        Self { status, age: None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{CacheOutcome, CacheStatus};
+
+    fn age_secs(status: CacheStatus, age: Option<Duration>) -> Option<u64> {
+        CacheOutcome { status, age }.age_header_secs()
+    }
+
+    #[test]
+    fn age_is_sent_in_whole_seconds_rounded_down_for_hit_and_stale() {
+        for status in [
+            CacheStatus::CacheHit,
+            CacheStatus::CacheStaleWhileRevalidate,
+        ] {
+            assert_eq!(
+                age_secs(status, Some(Duration::ZERO)),
+                Some(0),
+                "{status:?}"
+            );
+            assert_eq!(
+                age_secs(status, Some(Duration::from_millis(999))),
+                Some(0),
+                "{status:?}"
+            );
+            assert_eq!(
+                age_secs(status, Some(Duration::from_millis(1_000))),
+                Some(1),
+                "{status:?}"
+            );
+            assert_eq!(
+                age_secs(status, Some(Duration::from_millis(742_999))),
+                Some(742),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn age_is_not_sent_unless_the_result_came_from_the_cache() {
+        let age = Some(Duration::from_secs(5));
+        for status in [
+            CacheStatus::CacheMiss,
+            CacheStatus::CacheBypass,
+            CacheStatus::CacheDisabled,
+        ] {
+            assert_eq!(age_secs(status, age), None, "{status:?}");
+        }
+        // A hit that carries no age (none is known) sends none rather than 0.
+        assert_eq!(age_secs(CacheStatus::CacheHit, None), None);
+        assert_eq!(CacheOutcome::from(CacheStatus::CacheHit).age, None);
+    }
+}

@@ -1353,10 +1353,10 @@ impl Query {
                     .map(|query_result| {
                         // Hop the assembled serve stream onto this runtime.
                         // Cancellation and the tracker wrap that same stream.
-                        let cache_status = query_result.cache_status;
+                        let cache_outcome = query_result.cache_outcome();
                         let physical_plan = query_result.physical_plan();
                         (
-                            (cache_status, physical_plan),
+                            (cache_outcome, physical_plan),
                             query_result.into_record_batch_stream(),
                         )
                     })
@@ -1372,9 +1372,10 @@ impl Query {
             },
         })?;
 
-        let ((cache_status, physical_plan), stream) = managed_stream.into_parts();
+        let ((cache_outcome, physical_plan), stream) = managed_stream.into_parts();
 
-        let query_result = QueryResult::new(stream, cache_status);
+        let query_result =
+            QueryResult::new(stream, cache_outcome.status).with_cache_age(cache_outcome.age);
         Ok(match physical_plan {
             Some(physical_plan) => query_result.with_physical_plan(physical_plan),
             None => query_result,

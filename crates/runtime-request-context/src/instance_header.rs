@@ -1,0 +1,102 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! The instance that served a response, named on every HTTP and Arrow Flight
+//! response so a caller behind a load balancer can tell which replica answered.
+
+use std::sync::LazyLock;
+
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
+
+/// Response header naming the instance that served the request: its
+/// [`util::instance_id::instance_id`] (the pod name on Kubernetes).
+pub const SPICE_INSTANCE_ID_HEADER: &str = "spice-instance-id";
+
+/// Built once: the identity does not change while the process runs.
+static INSTANCE_ID_HEADER_VALUE: LazyLock<Option<HeaderValue>> =
+    LazyLock::new(|| instance_id_header_value(util::instance_id::instance_id()));
+
+/// The header value for `instance_id`, or `None`, after one warning, when it
+/// cannot be sent as a header value.
+fn instance_id_header_value(instance_id: &str) -> Option<HeaderValue> {
+    // `from_str` also takes non-ASCII bytes, which gRPC ASCII metadata and
+    // `HeaderValue::to_str` reject, so the value must also read back as text.
+    match HeaderValue::from_str(instance_id) {
+        Ok(value) if value.to_str().is_ok() => Some(value),
+        _ => {
+            tracing::warn!("{}", invalid_instance_id_message(instance_id));
+            None
+        }
+    }
+}
+
+fn invalid_instance_id_message(instance_id: &str) -> String {
+    format!(
+        "Failed to name this instance in the `Spice-Instance-Id` response header, so responses do not say which instance served them. Cause: the instance ID '{}' is not a valid HTTP header value. Set `{}` to printable ASCII characters (for example the pod name).",
+        instance_id.escape_debug(),
+        util::instance_id::SPICE_INSTANCE_ID
+    )
+}
+
+/// Names this instance on a response, under [`SPICE_INSTANCE_ID_HEADER`].
+///
+/// Called by each protocol's request-context middleware next to
+/// [`crate::attach_trace_id`], so failures carry it too.
+pub fn attach_instance_id(headers: &mut HeaderMap) {
+    if let Some(value) = INSTANCE_ID_HEADER_VALUE.as_ref() {
+        headers.insert(
+            HeaderName::from_static(SPICE_INSTANCE_ID_HEADER),
+            value.clone(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_instance_id_is_sent_as_it_is() {
+        let value = instance_id_header_value("spiceai-7d9c5b6f4-x2kqp").expect("a valid value");
+        assert_eq!(value.to_str().expect("ascii"), "spiceai-7d9c5b6f4-x2kqp");
+    }
+
+    #[test]
+    fn an_instance_id_that_is_not_a_header_value_is_not_sent() {
+        assert!(instance_id_header_value("pod\n1").is_none());
+        assert!(instance_id_header_value("pöd-1").is_none());
+    }
+
+    #[test]
+    fn the_warning_names_the_value_and_the_fix() {
+        assert_eq!(
+            invalid_instance_id_message("pod\n1"),
+            "Failed to name this instance in the `Spice-Instance-Id` response header, so responses do not say which instance served them. Cause: the instance ID 'pod\\n1' is not a valid HTTP header value. Set `SPICE_INSTANCE_ID` to printable ASCII characters (for example the pod name)."
+        );
+    }
+
+    #[test]
+    fn attach_names_this_instance() {
+        let mut headers = HeaderMap::new();
+        attach_instance_id(&mut headers);
+        assert_eq!(
+            headers
+                .get(SPICE_INSTANCE_ID_HEADER)
+                .map(|value| value.to_str().expect("ascii")),
+            Some(util::instance_id::instance_id())
+        );
+    }
+}

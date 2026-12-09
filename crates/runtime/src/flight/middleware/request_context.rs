@@ -180,6 +180,7 @@ where
                     // turned a handler's `Status` into a response — so failures carry
                     // the id too.
                     runtime_request_context::attach_trace_id(&mut parts.headers, &request_context);
+                    runtime_request_context::attach_instance_id(&mut parts.headers);
                     let body = util::cancel_guard_body::CancelGuardBody::new(body, cancel_guard);
                     // The trailers frame comes after the stream ends, so this is
                     // where a query `DoGet` can report its server time.

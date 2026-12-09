@@ -76,7 +76,7 @@ use axum::{
 use axum_extra::TypedHeader;
 use bytes::Bytes;
 use cache::result::{
-    CacheStatus,
+    CacheOutcome, CacheStatus,
     query::{QueryResult, QueryResultSource, SendableCachedRawStream},
 };
 use csv::Writer;
@@ -89,7 +89,7 @@ use datafusion::execution::{
 use headers_accept::Accept;
 use http::{
     HeaderValue,
-    header::{CACHE_CONTROL, CONTENT_TYPE},
+    header::{AGE, CACHE_CONTROL, CONTENT_TYPE},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -295,16 +295,13 @@ async fn query_result_to_http_response(
     format: ResponseMimeType,
     memory_pool: Arc<dyn MemoryPool>,
 ) -> Response {
+    let cache = query_res.cache_outcome();
     match query_res.into_source() {
-        QueryResultSource::CachedRaw {
-            data,
-            schema,
-            cache_status,
-        } => {
-            query_raw_stream_to_http_response(data, schema, cache_status, format, memory_pool).await
+        QueryResultSource::CachedRaw { data, schema, .. } => {
+            query_raw_stream_to_http_response(data, schema, cache, format, memory_pool).await
         }
-        QueryResultSource::Stream { data, cache_status } => {
-            query_stream_to_http_response(data, cache_status, format, memory_pool).await
+        QueryResultSource::Stream { data, .. } => {
+            query_stream_to_http_response(data, cache, format, memory_pool).await
         }
     }
 }
@@ -315,13 +312,13 @@ async fn query_result_to_http_response(
 /// [`streamed_encoder`] for the responses that buffer.
 async fn query_stream_to_http_response(
     mut data_stream: SendableRecordBatchStream,
-    cache_status: CacheStatus,
+    cache: CacheOutcome,
     format: ResponseMimeType,
     memory_pool: Arc<dyn MemoryPool>,
 ) -> Response {
     // Streamability is a schema property, so decide it before pulling any batch.
     let Some(encoder) = streamed_encoder(format, &data_stream.schema()) else {
-        return buffered_sql_response(data_stream, cache_status, format, &memory_pool).await;
+        return buffered_sql_response(data_stream, cache, format, &memory_pool).await;
     };
 
     // Pull the first batch eagerly so the common immediate-execution error still
@@ -334,7 +331,7 @@ async fn query_stream_to_http_response(
         None => None,
     };
 
-    let headers = response_headers(format, cache_status).await;
+    let headers = response_headers(format, cache).await;
     let account = EgressAccount::register(&memory_pool, "http_egress");
     let body = Body::from_stream(sql_body_from_batches(first, data_stream, encoder, account));
     streamed_response(headers, body)
@@ -357,8 +354,8 @@ async fn transaction_to_http_response(
         Ok(outcome) => match outcome.result {
             // Return the final statement's result (for the canonical gate+write
             // shape, the write's row-count summary).
-            Some((batches, cache_status)) => {
-                render_reserved(batches, outcome.reservation, cache_status, format).await
+            Some((batches, cache)) => {
+                render_reserved(batches, outcome.reservation, cache, format).await
             }
             None => (StatusCode::OK, "COMMIT").into_response(),
         },
@@ -521,7 +518,7 @@ fn sql_error_response(message: String, kind: SqlErrorKind) -> Response {
 /// fails the query with 503.
 async fn buffered_sql_response<S, B>(
     data_stream: S,
-    cache_status: CacheStatus,
+    cache: CacheOutcome,
     format: ResponseMimeType,
     memory_pool: &Arc<dyn MemoryPool>,
 ) -> Response
@@ -530,7 +527,7 @@ where
     B: Borrow<RecordBatch> + Send,
 {
     match collect_buffered(data_stream, format, memory_pool).await {
-        Ok((data, reservation)) => render_reserved(data, reservation, cache_status, format).await,
+        Ok((data, reservation)) => render_reserved(data, reservation, cache, format).await,
         Err(CollectError::Refused(e)) => too_large_to_buffer_response(&e),
         Err(CollectError::Stream(e)) => {
             sql_error_response(e.to_string(), SqlErrorKind::of_datafusion_error(&e))
@@ -574,10 +571,10 @@ fn rendered_bytes(format: ResponseMimeType, data: &[RecordBatch]) -> usize {
 async fn render_reserved(
     data: Vec<RecordBatch>,
     reservation: MemoryReservation,
-    cache_status: CacheStatus,
+    cache: CacheOutcome,
     format: ResponseMimeType,
 ) -> Response {
-    let response = to_http_response(data, cache_status, format, ResponseMetadata::empty())
+    let response = to_http_response(data, cache, format, ResponseMetadata::empty())
         .await
         .into_response();
     drop(reservation);
@@ -670,12 +667,12 @@ impl std::fmt::Write for CellExtent {
 async fn query_raw_stream_to_http_response(
     mut data_stream: SendableCachedRawStream,
     schema: SchemaRef,
-    cache_status: CacheStatus,
+    cache: CacheOutcome,
     format: ResponseMimeType,
     memory_pool: Arc<dyn MemoryPool>,
 ) -> Response {
     let Some(encoder) = streamed_encoder(format, &schema) else {
-        return buffered_sql_response(data_stream, cache_status, format, &memory_pool).await;
+        return buffered_sql_response(data_stream, cache, format, &memory_pool).await;
     };
 
     let first = match data_stream.next().await {
@@ -686,7 +683,7 @@ async fn query_raw_stream_to_http_response(
         None => None,
     };
 
-    let headers = response_headers(format, cache_status).await;
+    let headers = response_headers(format, cache).await;
     let account = EgressAccount::register(&memory_pool, "http_egress");
     let body = Body::from_stream(sql_body_from_batches(first, data_stream, encoder, account));
     streamed_response(headers, body)
@@ -861,7 +858,7 @@ where
 // Converts a buffered query result to an HTTP response.
 pub async fn to_http_response(
     data: Vec<RecordBatch>,
-    cache_status: CacheStatus,
+    cache: CacheOutcome,
     format: ResponseMimeType,
     meta: ResponseMetadata,
 ) -> (StatusCode, HeaderMap, String) {
@@ -885,17 +882,13 @@ pub async fn to_http_response(
         }
     };
 
-    (
-        StatusCode::OK,
-        response_headers(format, cache_status).await,
-        body,
-    )
+    (StatusCode::OK, response_headers(format, cache).await, body)
 }
 
 /// Builds the content-type + cache-metadata headers for a query response. These
-/// are computable before the body since `cache_status` is known once the query
+/// are computable before the body since the cache outcome is known once the query
 /// starts producing rows, so they can precede a streamed body.
-async fn response_headers(format: ResponseMimeType, cache_status: CacheStatus) -> HeaderMap {
+async fn response_headers(format: ResponseMimeType, cache: CacheOutcome) -> HeaderMap {
     let mut headers = HeaderMap::new();
     let request_context = RequestContext::current(AsyncMarker::new().await);
 
@@ -905,7 +898,7 @@ async fn response_headers(format: ResponseMimeType, cache_status: CacheStatus) -
 
     attach_cache_headers(
         &mut headers,
-        cache_status,
+        cache,
         request_context.client_supplied_cache_key().is_some(),
         &request_context,
     );
@@ -915,16 +908,21 @@ async fn response_headers(format: ResponseMimeType, cache_status: CacheStatus) -
 
 fn attach_cache_headers(
     headers: &mut HeaderMap,
-    results_cache_status: CacheStatus,
+    cache: CacheOutcome,
     user_key_specified: bool,
     request_context: &RequestContext,
 ) {
+    let results_cache_status = cache.status;
     if let Some(val) = status_to_x_cache_value(results_cache_status) {
         headers.insert("X-Cache", val);
     }
 
     if let Some(val) = results_cache_status.to_header_string() {
         headers.insert("Results-Cache-Status", HeaderValue::from_static(val));
+    }
+
+    if let Some(age) = cache.age_header_secs() {
+        headers.insert(AGE, HeaderValue::from(age));
     }
 
     // Surface the cache scope so callers can tell whether a MISS came
@@ -1738,7 +1736,8 @@ mod tests {
                 )))),
             ));
             let response =
-                query_stream_to_http_response(data, CacheStatus::CacheMiss, format, pool).await;
+                query_stream_to_http_response(data, CacheStatus::CacheMiss.into(), format, pool)
+                    .await;
             assert_eq!(response.status(), StatusCode::OK);
             assert!(
                 response.body().size_hint().exact().is_none(),
@@ -1789,7 +1788,8 @@ mod tests {
                 futures::stream::iter(std::iter::once(Ok::<_, DataFusionError>(batch.clone()))),
             ));
             let response =
-                query_stream_to_http_response(data, CacheStatus::CacheMiss, format, pool).await;
+                query_stream_to_http_response(data, CacheStatus::CacheMiss.into(), format, pool)
+                    .await;
             let streamed = axum::body::to_bytes(response.into_body(), 64 * 1024)
                 .await
                 .expect("streamed body");
@@ -1838,7 +1838,7 @@ mod tests {
 
         let response = query_stream_to_http_response(
             data,
-            CacheStatus::CacheMiss,
+            CacheStatus::CacheMiss.into(),
             ResponseMimeType::Csv,
             pool,
         )
@@ -2023,7 +2023,7 @@ mod tests {
             }
             let (expected_status, _, expected_body) = to_http_response(
                 batches.clone(),
-                CacheStatus::CacheHit,
+                CacheStatus::CacheHit.into(),
                 format,
                 ResponseMetadata::empty(),
             )
@@ -2098,9 +2098,9 @@ mod tests {
         }
     }
 
-    /// A cached result served over HTTP keeps the streamed JSON framing. Sending
-    /// a small complete hit as a `Content-Length` body is an HTTP contract
-    /// change and needs an Enhancement.
+    /// A cached result served over HTTP keeps the streamed JSON framing, and says
+    /// how old it is with `Age`. Sending a small complete hit as a
+    /// `Content-Length` body is an HTTP contract change and needs an Enhancement.
     #[tokio::test]
     async fn a_served_hit_is_streamed_over_http() {
         use cache::{Caching, QueryResultsCacheProvider, SimpleCache};
@@ -2176,8 +2176,17 @@ mod tests {
                 .map(str::to_string)
         };
 
+        let age = |response: &Response| {
+            response
+                .headers()
+                .get(AGE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        };
+
         let miss = respond().await;
         assert_eq!(cache_status(&miss).as_deref(), Some("MISS"));
+        assert_eq!(age(&miss), None, "a miss was not served from the cache");
         miss.into_body()
             .collect()
             .await
@@ -2185,6 +2194,8 @@ mod tests {
 
         let hit = respond().await;
         assert_eq!(cache_status(&hit).as_deref(), Some("HIT"));
+        // Served at once, well inside `item_ttl`: under a second old.
+        assert_eq!(age(&hit).as_deref(), Some("0"));
         assert!(
             hit.body().size_hint().exact().is_none(),
             "a cache hit must keep the streamed JSON framing, not a Content-Length body"
