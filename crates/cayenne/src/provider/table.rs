@@ -82570,7 +82570,16 @@ mod tests {
                 .build()
                 .expect("a runtime env with a finite pool"),
         );
-        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+        // The final read charges this pool for each batch it decodes at once,
+        // and the default partition count, like the decodes per partition,
+        // grows with the host's cores: at 32 partitions the read alone fills
+        // the 64 MiB pool. Four partitions bound that fan-out, so the read's
+        // charge no longer grows with the host and stays well under the pool
+        // sized for the ceiling the test checks.
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(4),
+            runtime,
+        );
         let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
         let permit = Arc::clone(&semaphore)
             .acquire_owned()
