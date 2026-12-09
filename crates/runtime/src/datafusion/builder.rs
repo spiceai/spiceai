@@ -3019,9 +3019,15 @@ mod tests {
                     .register(pool)
             })
             .collect();
-        while sorters.iter_mut().fold(false, |grew, sorter| {
-            sorter.try_grow(1024 * 1024).is_ok() || grew
-        }) {}
+        loop {
+            let mut grew = false;
+            for sorter in &mut sorters {
+                grew |= sorter.try_grow(1024 * 1024).is_ok();
+            }
+            if !grew {
+                break;
+            }
+        }
         assert!(
             pool.reserved() < pool_size,
             "spillable sorters must not fill the compaction pool"
