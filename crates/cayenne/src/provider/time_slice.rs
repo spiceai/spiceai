@@ -37,6 +37,12 @@ limitations under the License.
 //! least. Slicing every scan evenly instead made a medium query share every long
 //! query's turns and wait as long as they ran. It changes when batches are
 //! produced, never which batches or in what order.
+//!
+//! A scan yields only while another query is running or waiting for a worker
+//! ([`runtime_datafusion::query_cancel_registry::active_query_count`] above one).
+//! A query running alone has no one to give its worker to, and every yield costs
+//! it: the task goes behind its own partitions' work and may resume on another
+//! core.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -60,9 +66,11 @@ pub(crate) const SLICE: Duration = Duration::from_millis(2);
 pub(crate) const GRACE: Duration = Duration::from_millis(64);
 
 /// A [`SendableRecordBatchStream`] that yields its worker every [`SLICE`] once it
-/// has run for [`GRACE`].
+/// has run for [`GRACE`], while another query is running or waiting.
 pub(crate) struct TimeSliced {
     inner: SendableRecordBatchStream,
+    /// Whether another query may take the worker if this scan yields it.
+    contended: fn() -> bool,
     /// When the task last resumed after this stream yielded or waited; `None`
     /// until the next poll starts a slice.
     slice_start: Option<Instant>,
@@ -72,10 +80,22 @@ pub(crate) struct TimeSliced {
     yielding: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
+/// Whether a query other than the caller's is running or waiting for a worker.
+fn other_queries_active() -> bool {
+    runtime_datafusion::query_cancel_registry::active_query_count() > 1
+}
+
 impl TimeSliced {
     pub(crate) fn new(inner: SendableRecordBatchStream) -> Self {
+        Self::with_contention(inner, other_queries_active)
+    }
+
+    /// A stream that, at the end of each slice past its grace, yields only when
+    /// `contended` returns true.
+    fn with_contention(inner: SendableRecordBatchStream, contended: fn() -> bool) -> Self {
         Self {
             inner,
+            contended,
             slice_start: None,
             ran: Duration::ZERO,
             yielding: None,
@@ -101,12 +121,17 @@ impl Stream for TimeSliced {
                     && this.ran + now.duration_since(start) >= GRACE =>
             {
                 this.ran += now.duration_since(start);
-                this.slice_start = None;
-                let mut yielding: Pin<Box<dyn Future<Output = ()> + Send>> =
-                    Box::pin(tokio::task::yield_now());
-                if yielding.as_mut().poll(cx).is_pending() {
-                    this.yielding = Some(yielding);
-                    return Poll::Pending;
+                if (this.contended)() {
+                    this.slice_start = None;
+                    let mut yielding: Pin<Box<dyn Future<Output = ()> + Send>> =
+                        Box::pin(tokio::task::yield_now());
+                    if yielding.as_mut().poll(cx).is_pending() {
+                        this.yielding = Some(yielding);
+                        return Poll::Pending;
+                    }
+                } else {
+                    // Nothing else to run: keep the worker for another slice.
+                    this.slice_start = Some(now);
                 }
             }
             Some(_) => {}
@@ -187,7 +212,8 @@ mod tests {
         let produced = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&produced);
         let scan = tokio::spawn(async move {
-            let mut stream = TimeSliced::new(busy_stream(200, Duration::from_millis(1)));
+            let mut stream =
+                TimeSliced::with_contention(busy_stream(200, Duration::from_millis(1)), || true);
             while let Some(b) = stream.next().await {
                 b.expect("batch");
                 counter.fetch_add(1, Ordering::Relaxed);
@@ -217,7 +243,8 @@ mod tests {
         let produced = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&produced);
         let scan = tokio::spawn(async move {
-            let mut stream = TimeSliced::new(busy_stream(30, Duration::from_millis(1)));
+            let mut stream =
+                TimeSliced::with_contention(busy_stream(30, Duration::from_millis(1)), || true);
             while let Some(b) = stream.next().await {
                 b.expect("batch");
                 counter.fetch_add(1, Ordering::Relaxed);
@@ -231,6 +258,30 @@ mod tests {
         let seen_by_short = short.await.expect("short task");
         scan.await.expect("scan");
         assert_eq!(seen_by_short, 30, "the scan yielded within its grace");
+    }
+
+    /// With no other query running, a long scan keeps its worker past its grace
+    /// to the end, as without the wrapper: there is no one to give it to.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_long_scan_with_no_other_query_keeps_its_worker() {
+        let produced = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&produced);
+        let scan = tokio::spawn(async move {
+            let mut stream =
+                TimeSliced::with_contention(busy_stream(200, Duration::from_millis(1)), || false);
+            while let Some(b) = stream.next().await {
+                b.expect("batch");
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        tokio::task::yield_now().await;
+        let short = tokio::spawn({
+            let produced = Arc::clone(&produced);
+            async move { produced.load(Ordering::Relaxed) }
+        });
+        let seen_by_short = short.await.expect("short task");
+        scan.await.expect("scan");
+        assert_eq!(seen_by_short, 200, "the scan yielded with no other query");
     }
 
     /// The same scan without the wrapper keeps the worker until it is done, which
