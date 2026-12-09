@@ -154,6 +154,17 @@ impl SearchQueryProvider {
         self
     }
 
+    /// The table the `text_search` or `vector_search` call that built this provider
+    /// searches, or `None` for a provider no table function built.
+    #[must_use]
+    pub fn searched_table(&self) -> Option<TableReference> {
+        let (UdtfSource::TextSearch { table, .. } | UdtfSource::VectorSearch { table, .. }) =
+            self.udtf_source.as_ref()?;
+        // `table` is the call's table reference as displayed, unquoted, so its
+        // parts keep their case.
+        Some(TableReference::parse_str_normalized(table, true))
+    }
+
     /// Sets the UDTF source for distributed serialization.
     #[must_use]
     pub fn with_udtf_source(mut self, source: UdtfSource) -> Self {

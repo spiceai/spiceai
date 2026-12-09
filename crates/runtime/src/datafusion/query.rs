@@ -67,6 +67,7 @@ pub mod builder;
 pub use builder::QueryBuilder;
 mod cache;
 mod cache_warming;
+mod search_dependencies;
 mod warmup_plan;
 pub(crate) use cache_warming::{
     ResultsCacheWarmer, build_results_cache_warmer, default_warmup_store_path,
@@ -1725,8 +1726,15 @@ impl Query {
                     });
                 }
 
-                let datasets = Arc::new(input_tables);
-                tracker = tracker.map(|t| t.datasets(Arc::clone(&datasets)));
+                // The tables a search table function reads are recorded for the
+                // results cache (see `search_dependencies`), and reported as datasets.
+                let datasets =
+                    search_dependencies::with_searched_tables(&plan, &Arc::new(input_tables));
+                tracker = tracker.map(|t| {
+                    t.datasets(search_dependencies::without_search_function_dependencies(
+                        Arc::clone(&datasets),
+                    ))
+                });
 
                 // Start the timer for the query execution
                 tracker = tracker.map(|mut t| {
