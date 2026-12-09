@@ -1534,13 +1534,25 @@ mod data_path {
             .await
             .expect("the new writer writes");
         assert_eq!(count(&successor.ctx, "orders").await.expect("count"), 1500);
-        assert_eq!(
-            count(&placed.ctx, "orders")
+        // A replica serves a commit within its view lag; the margin is room
+        // for the query that sees it.
+        let acknowledged = std::time::Instant::now();
+        let bound = cayenne::CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG
+            + std::time::Duration::from_secs(2);
+        loop {
+            let rows = count(&placed.ctx, "orders")
                 .await
-                .expect("the fenced instance reads"),
-            1500,
-            "the fenced instance follows the new writer's commits"
-        );
+                .expect("the fenced instance reads");
+            if rows == 1500 {
+                break;
+            }
+            assert_eq!(rows, 1000, "the fenced instance serves committed rows only");
+            assert!(
+                acknowledged.elapsed() < bound,
+                "the fenced instance follows the new writer's commits within {bound:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     /// Arms the dataset's head so the next commit lands with its response lost

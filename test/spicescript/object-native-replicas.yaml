@@ -12,9 +12,10 @@ description: >
   reports which instance writes a dataset, and a replica reports how far
   behind the writer it is. A replica query that runs longer than the data-file
   retention while the writer compacts and reclaims the files it captured stops
-  with an error rather than read them, and a replica query whose read of the
-  dataset head the location does not answer fails rather than answer from an
-  unconfirmed state. A graceful shutdown
+  with an error rather than read them, and a replica query whose view is
+  older than its one-second lag, and whose read of the dataset head the
+  location does not answer, fails rather than answer from an unconfirmed
+  state. A graceful shutdown
   hands its datasets over without a lease's lapse of ingest, and an instance
   that loses the state location but keeps its source stops consuming at once,
   so the instances taking over resume within a lease of the takeover. When a
@@ -289,8 +290,8 @@ steps:
     eventually: 60s
     only: b
 
-  # A query on B plans its scan of `orders` from a head confirmed when it
-  # starts, then waits a minute for `slow` before it reads a file. Meanwhile A
+  # A query on B plans its scan of `orders` from a head confirmed within a
+  # second of its start, then waits a minute for `slow` before it reads a file. Meanwhile A
   # applies a change every second, compacts the files B's scan captured and,
   # 20 seconds later, deletes them. B's scan stops at the retention with an
   # error naming it, rather than read a deleted file.
@@ -313,13 +314,15 @@ steps:
     eventually: 60s
     only: b
 
-  # While the location does not answer, a query on B fails rather than answer
-  # from a state it cannot confirm, and answers again once the location is
-  # back.
+  # While the location does not answer, a query on B fails once its view is
+  # older than its one-second lag rather than answer from a state it cannot
+  # confirm, and answers again once the location is back. A query within the
+  # lag of B's last refresh is served by that view, so this retries.
   - pause-source: lake
     only: b
   - query: SELECT count(*) AS n FROM orders
-    expect-error: "did not respond, so the query fails rather than return results that may miss acknowledged writes. Retry once the location responds."
+    expect-error: "did not respond, so the query fails rather than return results more than 1 second behind the writer. Retry once the location responds."
+    eventually: 30s
     only: b
   - unpause-source: lake
     only: b

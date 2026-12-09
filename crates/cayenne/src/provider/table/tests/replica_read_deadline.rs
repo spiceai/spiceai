@@ -84,6 +84,9 @@ async fn writer_and_replica() -> (SessionContext, SessionContext, Arc<CayenneTab
         table.serves_from_writer(),
         "precondition: the replica serves the writer's commits"
     );
+    // These tests exercise the head confirmation itself, so every query makes
+    // one unless a test sets a lag.
+    table.set_replica_view_lag(Duration::ZERO);
     replica
         .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register the replica's table");
@@ -367,6 +370,8 @@ async fn a_writer_scan_of_a_view_limited_during_a_lapse_is_not_limited() {
 #[tokio::test]
 async fn a_lapsed_writer_taken_over_serves_the_new_writers_commit() {
     let (bucket, data_url, lapsed, table) = writer().await;
+    // Each query during the lapse confirms the head rather than reuse a view.
+    table.set_replica_view_lag(Duration::ZERO);
     assert_eq!(
         run(&lapsed, &plan_scan(&lapsed).await)
             .await
@@ -545,6 +550,8 @@ async fn queries_queued_behind_an_unanswered_confirmation_share_its_failure() {
             .await
             .expect("open the replica's table"),
     );
+    // Every query confirms the head, so the queries below each need a read.
+    table.set_replica_view_lag(Duration::ZERO);
     replica
         .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register the replica's table");
@@ -574,7 +581,7 @@ async fn queries_queued_behind_an_unanswered_confirmation_share_its_failure() {
 
     let deadline = crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
     let expected_cause = format!(
-        "did not respond, so the query fails rather than return results that may miss acknowledged writes. Retry once the location responds. Cause: no answer within {}",
+        "did not respond, so the query fails rather than return results more than 1 second behind the writer. Retry once the location responds. Cause: no answer within {}",
         crate::metastore_layout::describe_duration(deadline)
     );
     let elapsed: Vec<Duration> = outcomes.iter().map(|(_, elapsed)| *elapsed).collect();

@@ -7,7 +7,7 @@ description: >
   INSERT) or a push-CDC request (`POST /v1/datasets/{name}/cdc`) sent to the instance that does not
   write its dataset is refused before it changes anything, with an error that
   names the instance that does. The same writes sent to that instance succeed,
-  and every instance then serves them. Answers are checked against the same
+  and every instance serves them within a second. Answers are checked against the same
   writes made to PostgreSQL model tables.
 
 sources:
@@ -181,10 +181,14 @@ steps:
     only: a
   - source-exec: { src: "INSERT INTO events_model VALUES (1, 'one')" }
     only: a
+  # A replica serves a write within its one-second view lag; 5 s bounds that
+  # with room for the query itself.
   - query: SELECT k, v FROM aa1
     oracle-sql: SELECT k, v FROM aa1_model
+    eventually: 5s
   - query: SELECT id, v FROM events
     oracle-sql: SELECT id, v FROM events_model
+    eventually: 5s
 
   # The transaction refused on A commits on B. Read on B only: a replica's read
   # right after an UPDATE can serve two rows for its key (#17121), and that

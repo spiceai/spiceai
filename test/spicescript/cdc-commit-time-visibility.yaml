@@ -4,9 +4,9 @@ description: >
   A CDC row is visible only once it is committed to the state location, on the
   writer as on a replica. Two instances run the same Spicepod against one state
   location and one Postgres source, with Cayenne's default settings. Once the
-  writer answers with a change, the replica answers with it too on its next
-  query, and still does right after the writer is killed, before it takes the
-  dataset over; after the takeover it serves every row once, including a
+  writer answers with a change, the replica answers with it too within its
+  one-second view lag, and still does right after the writer is killed, before
+  it takes the dataset over; after the takeover it serves every row once, including a
   stream of small transactions that share commits, across a restart. A dataset that
   sets `cayenne_cdc_durability` loads with a warning that the parameter no
   longer applies. Every answer is checked against the source.
@@ -95,8 +95,8 @@ steps:
     eventually: 60s
 
   # A applies a change (no delete, which would commit at once). Once A answers
-  # with it, the change is committed, so B's next query answers with it too,
-  # with no wait.
+  # with it, the change is committed, so B answers with it too once its view is
+  # past the one-second lag: 5 s bounds that with room for the query itself.
   - source-exec:
       src: |
         INSERT INTO orders SELECT i, 'N', i FROM generate_series(1001, 1100) AS i;
@@ -108,15 +108,17 @@ steps:
     eventually: 60s
     only: a
   - query: SELECT o_status, count(*) AS n, sum(o_v) AS s FROM orders GROUP BY o_status ORDER BY o_status
+    eventually: 5s
     only: b
   - query: SELECT r_id, r_name FROM regions ORDER BY r_id
     eventually: 60s
     only: a
   - query: SELECT r_id, r_name FROM regions ORDER BY r_id
+    eventually: 5s
     only: b
 
   # Another change, then A dies right after answering with it. B, still a
-  # replica, serves every row A served: none disappears.
+  # replica, serves every row A served within its lag: none disappears.
   - source-exec:
       src: |
         INSERT INTO orders SELECT i, 'M', i FROM generate_series(1101, 1200) AS i;
@@ -128,6 +130,7 @@ steps:
   - kill-spiced: {}
     only: a
   - query: SELECT o_status, count(*) AS n, sum(o_v) AS s FROM orders GROUP BY o_status ORDER BY o_status
+    eventually: 5s
     only: b
 
   # B takes over from the last commit and serves every row once.

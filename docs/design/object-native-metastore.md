@@ -74,13 +74,16 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   against the exact state it follows.
 - **Every read sees a consistent snapshot** of committed state, and a node's
   view only moves forward.
-- **A replica's query sees every commit acknowledged before it started.** It
-  serves a state confirmed by a conditional GET of the head sent after the
-  query arrived, shared with the queries around it. A query whose GET has not
-  returned within S of its send fails with an error rather than answer from a
-  state it could not confirm, so while the destination is unreachable replicas
-  fail queries instead of serving old state (model: `reads-linearizable`,
-  `reads-bounded`). A query that runs past the retention T may find a file
+- **A replica's query sees every commit acknowledged at least 1 s before it
+  started.** It serves a state confirmed by a conditional GET of the head sent
+  at most 1 s (the replica's view lag) before the query arrived, or else sent
+  after it arrived and shared with the queries around it, so a replica reads
+  the head about once a second rather than once per round of queries. A query
+  with no such state whose GET has not returned within S of its send fails
+  with an error rather than answer from a state it could not confirm, so while
+  the destination is unreachable replicas fail queries once their state is
+  older than the lag, instead of serving old state (model:
+  `reads-linearizable` and `reads-bounded`, which model a zero lag). A query that runs past the retention T may find a file
   reclaimed and fails with an error, never other rows (model:
   `dataset-query-expiry*`).
 - **On the node that writes, a catalog read waits for an unknown commit

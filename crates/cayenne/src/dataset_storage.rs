@@ -200,7 +200,10 @@ impl std::error::Error for DataFileError {}
 #[must_use]
 pub fn location_unreachable_message(dataset: &str, location: &str, cause: &str) -> String {
     format!(
-        "Failed to query dataset '{dataset}' (cayenne): the shared state location '{location}' did not respond, so the query fails rather than return results that may miss acknowledged writes. Retry once the location responds. Cause: {cause}"
+        "Failed to query dataset '{dataset}' (cayenne): the shared state location '{location}' did not respond, so the query fails rather than return results more than {} behind the writer. Retry once the location responds. Cause: {cause}",
+        crate::metastore_layout::describe_duration(
+            crate::CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG
+        )
     )
 }
 
@@ -1017,7 +1020,7 @@ mod tests {
                 cause: "no answer within 10 seconds".to_string(),
             }
             .to_string(),
-            "Failed to query dataset 'orders' (cayenne): the shared state location 's3://bucket/state' did not respond, so the query fails rather than return results that may miss acknowledged writes. Retry once the location responds. Cause: no answer within 10 seconds"
+            "Failed to query dataset 'orders' (cayenne): the shared state location 's3://bucket/state' did not respond, so the query fails rather than return results more than 1 second behind the writer. Retry once the location responds. Cause: no answer within 10 seconds"
         );
         assert_eq!(
             QueryReadError::OutlivedFiles {

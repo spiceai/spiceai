@@ -267,6 +267,33 @@ fn expected(ids: impl Iterator<Item = i64>) -> (i64, i64) {
     ids.fold((0, 0), |(count, sum), id| (count + 1, sum + id * 10))
 }
 
+/// How long past the replica's view lag a commit may take to show there: room
+/// for the query that sees it to run.
+const LAG_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Instance {
+    /// Query until the answer is `after`, within the default view lag of the
+    /// moment `after` was acknowledged plus [`LAG_MARGIN`]; until then every
+    /// answer is `before`, never anything else.
+    async fn serves_within_lag(&self, before: (i64, i64), after: (i64, i64), what: &str) {
+        let acknowledged = std::time::Instant::now();
+        let bound = CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG + LAG_MARGIN;
+        loop {
+            let answer = self.count_and_sum().await;
+            if answer == after {
+                return;
+            }
+            assert_eq!(answer, before, "{what}: a stale answer is the previous one");
+            assert!(
+                acknowledged.elapsed() < bound,
+                "{what}: still {answer:?} {:?} after the commit (bound {bound:?})",
+                acknowledged.elapsed()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+}
+
 /// How the scenario's table keeps its rows.
 #[derive(Clone, Copy, Debug)]
 struct Shape {
@@ -277,8 +304,9 @@ struct Shape {
 }
 
 /// A writes, B opens the same location as a replica and serves A's rows, A
-/// keeps writing and deleting, and every query B starts after A's change was
-/// acknowledged returns it. B sends no write to the location, and refuses one.
+/// keeps writing and deleting, and B returns each change within its view lag
+/// of the change's acknowledgement. B sends no write to the location, and
+/// refuses one.
 async fn writer_and_replica(shape: Shape) {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let replica_requests = Arc::new(FaultStore::new(Arc::clone(&objects)));
@@ -340,21 +368,23 @@ async fn writer_and_replica(shape: Shape) {
         .await
         .expect("A keeps writing after B opened");
     assert_eq!(a.count_and_sum().await, expected(1..=200), "{shape:?}: A");
-    assert_eq!(
-        b.count_and_sum().await,
+    b.serves_within_lag(
+        expected(1..=100),
         expected(1..=200),
-        "{shape:?}: a query B starts after A's insert was acknowledged returns it"
-    );
+        &format!("{shape:?}: B after A's insert"),
+    )
+    .await;
 
     a.run(&format!("DELETE FROM {TABLE} WHERE id <= 50"))
         .await
         .expect("A deletes 1..=50");
     assert_eq!(a.count_and_sum().await, expected(51..=200), "{shape:?}: A");
-    assert_eq!(
-        b.count_and_sum().await,
+    b.serves_within_lag(
+        expected(1..=200),
         expected(51..=200),
-        "{shape:?}: a query B starts after A's delete was acknowledged leaves those rows out"
-    );
+        &format!("{shape:?}: B after A's delete"),
+    )
+    .await;
 
     let refused = b
         .insert(1_000, 1_000)
@@ -459,6 +489,9 @@ async fn concurrent_replica_queries_share_one_head_read_sent_after_they_start() 
         .open(TABLE)
         .await
         .expect("open the table on B");
+    // The sharing of head reads among queries is what this tests, so every
+    // round of queries confirms the head.
+    table.set_replica_view_lag(std::time::Duration::ZERO);
     b.register(table);
     let b = Arc::new(b);
     assert_eq!(b.count_and_sum().await, expected(1..=100), "B before");
@@ -665,15 +698,62 @@ async fn a_replica_refreshes_its_view_in_the_background_while_queried() {
     assert_eq!(head_polls(&requests, before), 0, "and reads nothing itself");
 }
 
-/// A replica is strict by default, whatever view lag the table allows its
-/// writer: a query serves every commit acknowledged before it started.
+/// By default a replica serves its view for a second rather than read the
+/// dataset head for every query: a run of queries right after a commit reads
+/// the head at most once, and the commit shows within the lag. This holds
+/// whatever view lag the table allows its writer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replica_serves_every_commit_acknowledged_before_a_query_by_default() {
+async fn a_replica_serves_a_view_up_to_the_default_lag_old() {
+    const QUERIES: usize = 20;
     for reuse in [
         ScanViewReuse::UntilInvalidated,
         ScanViewReuse::WithinLag(std::time::Duration::from_secs(3_600)),
     ] {
         let (a, b, _table, requests) = writer_and_replica_with(reuse, None).await;
+        assert_eq!(
+            b.count_and_sum().await,
+            expected(1..=100),
+            "{reuse:?}: B before"
+        );
+        a.insert(101, 200).await.expect("A writes 101..=200");
+        let from = requests.log().len();
+        let started = std::time::Instant::now();
+        for _ in 0..QUERIES {
+            let answer = b.count_and_sum().await;
+            assert!(
+                answer == expected(1..=100) || answer == expected(1..=200),
+                "{reuse:?}: B serves the view before or after A's commit, not {answer:?}"
+            );
+        }
+        // The view's lag runs out at most once per lag the run lasts, and
+        // once more for the lag already running when it started. The lag is
+        // the one-second default decided for replicas (#17042).
+        let polls = head_polls(&requests, from);
+        let lags = started.elapsed().as_millis() / 1_000;
+        assert!(
+            polls <= 1 + usize::try_from(lags).expect("lags fit in usize"),
+            "{reuse:?}: {QUERIES} queries in {:?} read the head {polls} times",
+            started.elapsed()
+        );
+        b.serves_within_lag(
+            expected(1..=100),
+            expected(1..=200),
+            &format!("{reuse:?}: B after A's commit"),
+        )
+        .await;
+    }
+}
+
+/// A replica with a zero view lag is strict: a query serves every commit
+/// acknowledged before it started, after one read of the head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_with_no_lag_serves_every_commit_acknowledged_before_a_query() {
+    for reuse in [
+        ScanViewReuse::UntilInvalidated,
+        ScanViewReuse::WithinLag(std::time::Duration::from_secs(3_600)),
+    ] {
+        let (a, b, _table, requests) =
+            writer_and_replica_with(reuse, Some(std::time::Duration::ZERO)).await;
         assert_eq!(
             b.count_and_sum().await,
             expected(1..=100),

@@ -3142,9 +3142,10 @@ pub struct CayenneTableProvider {
     /// `write_lock`. Shared across all clones for the same table.
     failed_head_confirmation:
         Arc<parking_lot::Mutex<Option<(Instant, crate::dataset_storage::QueryReadError)>>>,
-    /// How long a replica's scan view serves queries, in nanoseconds: zero
-    /// (strict) unless set ([`Self::set_replica_view_lag`]). Shared across all
-    /// clones for the same table.
+    /// How long a replica's scan view serves queries, in nanoseconds:
+    /// [`Self::DEFAULT_REPLICA_VIEW_LAG`] unless set
+    /// ([`Self::set_replica_view_lag`]). Shared across all clones for the same
+    /// table.
     replica_view_lag_ns: Arc<AtomicU64>,
     /// When the writer prepared the oldest commit this table has read but does
     /// not serve yet, as Unix milliseconds on the writer's clock; `u64::MAX`
@@ -13472,7 +13473,9 @@ impl CayenneTableProvider {
             last_query_ns: Arc::new(AtomicU64::new(u64::MAX)),
             loaded_revision: Arc::new(AtomicU64::new(u64::MAX)),
             failed_head_confirmation: Arc::new(parking_lot::Mutex::new(None)),
-            replica_view_lag_ns: Arc::new(AtomicU64::new(0)),
+            replica_view_lag_ns: Arc::new(AtomicU64::new(
+                u64::try_from(Self::DEFAULT_REPLICA_VIEW_LAG.as_nanos()).unwrap_or(u64::MAX),
+            )),
             oldest_unserved_commit_ms: Arc::new(AtomicU64::new(u64::MAX)),
             object_store_config,
             dataset_storage,
@@ -37776,15 +37779,23 @@ impl CayenneTableProvider {
     }
 
     /// How long a replica's scan view serves queries before a query confirms
-    /// the head again. Zero by default: every query serves at least each commit
-    /// acknowledged before it started, waiting for the first view whose head
-    /// read was sent after it arrived and sharing it with the queries around it.
+    /// the head again, by default. A store round trip per round of queries
+    /// cannot serve point-lookup load on S3 (10-30 ms a read); a second keeps a
+    /// replica within about a second of the writer.
+    pub const DEFAULT_REPLICA_VIEW_LAG: Duration = Duration::from_secs(1);
+
+    /// How long a replica's scan view serves queries before a query confirms
+    /// the head again: a query serves every commit acknowledged at least this
+    /// long before it started. Zero (tests only) makes every query wait for the
+    /// first view whose head read was sent after it arrived, shared with the
+    /// queries around it.
     fn replica_view_lag(&self) -> Duration {
         Duration::from_nanos(self.replica_view_lag_ns.load(Ordering::Relaxed))
     }
 
-    /// Let a replica's queries serve a scan view up to `lag` old, rather than
-    /// confirm the head for each round of queries.
+    /// Let a replica's queries serve a scan view up to `lag` old instead of
+    /// [`Self::DEFAULT_REPLICA_VIEW_LAG`]; zero confirms the head for each
+    /// round of queries.
     #[doc(hidden)]
     pub fn set_replica_view_lag(&self, lag: Duration) {
         self.replica_view_lag_ns.store(
