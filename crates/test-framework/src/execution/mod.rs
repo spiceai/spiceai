@@ -432,7 +432,7 @@ impl QueryExecutor for DistributedExecutor {
         // Step 3: Fetch total row count from the full query response.
         // `/results` returns a ChunkResponse with per-chunk counts; the manifest
         // (with `total_row_count`) lives on the query-level response at
-        // `GET /v1/queries/{id}`. See `runtime/src/http/v1/queries.rs::QueryResponse`.
+        // `GET /v1/queries/{id}`. See `runtime-http/src/v1/queries.rs::QueryResponse`.
         let query_url = format!("{queries_url}/{query_id}");
         let query_response = self.client.get(&query_url).send().await?;
 

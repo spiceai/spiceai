@@ -30,7 +30,7 @@ use crate::index::{SearchIndex, VectorIndex, primary_key_projection};
 
 use super::{
     COMPOUND_WRITE_COMPLETE_FAILURE_IS_FATAL, COMPOUND_WRITE_START_FAILURE_IS_FATAL,
-    CompoundReadMode, Error, compound_delete_by_keys, compound_delete_by_predicate,
+    CompoundReadMode, Error, ReplicaMode, compound_delete_by_keys, compound_delete_by_predicate,
     compound_delete_group_remainder, compound_group_pruning, compound_on_write_complete,
     compound_on_write_start, compound_required_columns, compound_resolve_delete_keys,
     compound_truncate, compound_write, fallback::fallback_on_empty_plan, validate_compatibility,
@@ -48,6 +48,7 @@ pub struct CompoundVectorIndex {
     primary: Arc<dyn VectorIndex>,
     secondary: Arc<dyn VectorIndex>,
     read_mode: CompoundReadMode,
+    replica: ReplicaMode,
 }
 
 impl CompoundVectorIndex {
@@ -67,7 +68,12 @@ impl CompoundVectorIndex {
             &(Arc::clone(&primary) as Arc<dyn SearchIndex>),
             &(Arc::clone(&secondary) as Arc<dyn SearchIndex>),
         )?;
-        Ok(Self::from_validated(primary, secondary, read_mode))
+        Ok(Self::from_validated(
+            primary,
+            secondary,
+            read_mode,
+            ReplicaMode::default(),
+        ))
     }
 
     /// Construct without re-validating compatibility. Callers must have already run
@@ -77,11 +83,13 @@ impl CompoundVectorIndex {
         primary: Arc<dyn VectorIndex>,
         secondary: Arc<dyn VectorIndex>,
         read_mode: CompoundReadMode,
+        replica: ReplicaMode,
     ) -> Self {
         Self {
             primary,
             secondary,
             read_mode,
+            replica,
         }
     }
 
@@ -172,10 +180,16 @@ impl Index for CompoundVectorIndex {
     }
 
     async fn on_write_start(&self, window: WriteWindow) -> Result<(), DataFusionError> {
+        if let Some(tier) = self.replica.tier(&self.primary, &self.secondary) {
+            return tier.on_write_start(window).await;
+        }
         compound_on_write_start(self.primary.as_ref(), self.secondary.as_ref(), window).await
     }
 
     async fn on_write_failed(&self) -> Result<(), DataFusionError> {
+        if let Some(tier) = self.replica.tier(&self.primary, &self.secondary) {
+            return tier.on_write_failed().await;
+        }
         // Drive both to completion — a failure on one index must not skip the other's
         // cleanup — then surface the primary's error first.
         let (primary_result, secondary_result) = futures::join!(
@@ -186,14 +200,23 @@ impl Index for CompoundVectorIndex {
     }
 
     async fn on_write_complete(&self) -> Result<(), DataFusionError> {
+        if let Some(tier) = self.replica.tier(&self.primary, &self.secondary) {
+            return tier.on_write_complete().await;
+        }
         compound_on_write_complete(self.primary.as_ref(), self.secondary.as_ref()).await
     }
 
     async fn truncate(&self) -> DataFusionResult<()> {
+        if let Some(tier) = self.replica.tier(&self.primary, &self.secondary) {
+            return tier.truncate().await;
+        }
         compound_truncate(self.primary.as_ref(), self.secondary.as_ref()).await
     }
 
     async fn delete_by_keys(&self, keys: RecordBatch) -> DataFusionResult<()> {
+        if let Some(tier) = self.replica.tier(&self.primary, &self.secondary) {
+            return tier.delete_by_keys(keys).await;
+        }
         compound_delete_by_keys(self.primary.as_ref(), self.secondary.as_ref(), keys).await
     }
 
@@ -202,6 +225,9 @@ impl Index for CompoundVectorIndex {
         group_columns: &[String],
         members: RecordBatch,
     ) -> DataFusionResult<()> {
+        if let Some(tier) = self.replica.tier(&self.primary, &self.secondary) {
+            return tier.delete_group_remainder(group_columns, members).await;
+        }
         compound_delete_group_remainder(
             self.primary.as_ref(),
             self.secondary.as_ref(),
@@ -226,6 +252,9 @@ impl Index for CompoundVectorIndex {
         session: &dyn Session,
         filters: Vec<Expr>,
     ) -> DataFusionResult<()> {
+        if let Some(tier) = self.replica.tier(&self.primary, &self.secondary) {
+            return tier.delete_by_predicate(table, session, filters).await;
+        }
         compound_delete_by_predicate(
             self.primary.as_ref(),
             self.secondary.as_ref(),
@@ -260,6 +289,17 @@ impl Index for CompoundVectorIndex {
         self.primary.requires_rebuild() || self.secondary.requires_rebuild()
     }
 
+    fn follows_committed_accelerator(&self) -> bool {
+        self.primary.follows_committed_accelerator()
+            || self.secondary.follows_committed_accelerator()
+    }
+
+    fn replica_has_no_stream(&self) {
+        self.replica.enable();
+        self.primary.replica_has_no_stream();
+        self.secondary.replica_has_no_stream();
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -279,6 +319,9 @@ impl SearchIndex for CompoundVectorIndex {
         &self,
         record: RecordBatch,
     ) -> Result<RecordBatch, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(tier) = self.replica.tier(&self.primary, &self.secondary) {
+            return tier.write(record).await;
+        }
         compound_write(self.primary.as_ref(), self.secondary.as_ref(), record).await
     }
 

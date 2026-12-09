@@ -112,12 +112,17 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
 
     async fn create_table(&self, options: CreateTableOptions) -> CatalogResult<String> {
-        let _ddl = self.ddl.lock().await;
-        if let Some(folder) = self.folder_named_by(&options.table_name, &options.base_path) {
-            // A create that names a folder whose deletion is pending keeps it.
-            self.dropping.lock().remove(&folder);
-        }
-        self.create_dataset(options).await
+        let name = options.table_name.clone();
+        let id = {
+            let _ddl = self.ddl.lock().await;
+            if let Some(folder) = self.folder_named_by(&options.table_name, &options.base_path) {
+                // A create that names a folder whose deletion is pending keeps it.
+                self.dropping.lock().remove(&folder);
+            }
+            self.create_dataset(options).await?
+        };
+        self.settle_writer(&name).await;
+        Ok(id)
     }
 
     async fn drop_table(&self, table_name: &str) -> CatalogResult<bool> {
@@ -628,9 +633,13 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .remove_snapshot_files(table_id, snapshot_id, file_names)
             .await
     }
-    async fn verify_existing_stored_data_files(&self, table_name: &str) -> CatalogResult<()> {
+    async fn verify_existing_stored_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
         self.for_name(table_name)
-            .verify_existing_stored_data_files(table_name)
+            .verify_existing_stored_data_files(table_name, verify_digests)
             .await
     }
     async fn clear_snapshot_files(&self, table_id: &str) -> CatalogResult<()> {

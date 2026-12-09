@@ -1,5 +1,5 @@
 name: cluster-partitioned-acceleration
-duration: 60s
+duration: 50s
 description: >
   On a scheduler with two executors, two Cayenne file accelerations
   partitioned by `bucket(4, id)` are spread across both executors and answer

@@ -547,7 +547,8 @@ pub async fn run(
         .with_metrics_server_opt(args.metrics, prometheus_registry.clone())
         .with_runtime_config(args.runtime.clone())
         .with_rate_limits(rate_limits)
-        .with_io_runtime(Handle::current());
+        .with_io_runtime(Handle::current())
+        .with_http_api(Arc::new(runtime_http::SpiceHttpApi));
 
     // Create MetricsReader for cluster mode to enable on-demand OTLP metrics collection
     let metrics_reader = if is_cluster_mode {
@@ -1014,14 +1015,15 @@ pub async fn run(
         (false, ClientAuthMode::Request)
     ) {
         tracing::warn!(
-            "Insecure configuration: `client_auth: request` is set without `runtime.auth`. \
-             Client certificates are optional in this mode and no other authentication is \
-             configured, so a client that presents no certificate reaches the API \
-             unauthenticated — including write/DDL/DML endpoints. Use `client_auth: required` \
-             to reject certificate-less clients, or configure `runtime.auth`."
+            "`client_auth: request` is set without `runtime.auth`, so a client that presents no certificate is served as a caller without credentials: read-only on a listener beyond loopback, and the local operator on a loopback-only listener. Use `client_auth: required` to refuse clients without a certificate, or configure `runtime.auth`. See https://spiceai.org/docs/api/auth"
         );
     }
-    if let Some(app) = app.as_ref()
+    // A request without credentials writes only as the local operator, on a loopback-only
+    // listener, so the warning applies only when there is one.
+    let loopback_only_listener = util::net::is_loopback_addr(&args.runtime.http_bind_address)
+        || util::net::is_loopback_addr(&args.runtime.flight_bind_address);
+    if loopback_only_listener
+        && let Some(app) = app.as_ref()
         && let Some(warning) =
             endpoint_auth.unauthenticated_writes_warning(app, client_auth_mode.into_spicepod())
     {
@@ -1055,7 +1057,9 @@ pub async fn run(
     {
         tracing::info!(
             "{}",
-            runtime::http_no_authentication_message(&args.runtime.http_bind_address.to_string())
+            runtime_http::host_policy::no_authentication_message(
+                &args.runtime.http_bind_address.to_string()
+            )
         );
     }
 

@@ -192,7 +192,12 @@ impl ScriptResult {
         let status = |f: &Failure| match verdict {
             None => LedgerStatus::Recorded,
             Some(v) if v.new.iter().any(|n| ledger::same_check(n, f)) => LedgerStatus::New,
-            Some(v) if v.changed.iter().any(|(n, _)| ledger::same_check(n, f)) => {
+            Some(v)
+                if v.changed.iter().any(|(n, _)| ledger::same_check(n, f))
+                    || v.unexplained
+                        .iter()
+                        .any(|(n, _, _)| ledger::same_check(n, f)) =>
+            {
                 LedgerStatus::Changed
             }
             Some(_) => LedgerStatus::Expected,

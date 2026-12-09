@@ -1,0 +1,406 @@
+/*
+Copyright 2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// Fixed reference targets where each sub-score equals 100 pts (no upper ceiling).
+pub const REF_INGEST_ROWS_PER_SEC: f64 = 100_000.0;
+pub const REF_INGEST_ROWS_PER_SEC_PER_CORE: f64 = 10_000.0;
+pub const REF_INGEST_LATENCY_MS: f64 = 250.0;
+pub const REF_QUERY_GEOMEAN_MS: f64 = 200.0;
+pub const REF_FRESHNESS_LAG_MS: f64 = 1_000.0;
+pub const REF_S3_OPS_PER_1M_ROWS: f64 = 500.0;
+
+pub const WEIGHT_INGEST_THROUGHPUT: f64 = 0.30;
+pub const WEIGHT_INGEST_LATENCY: f64 = 0.20;
+pub const WEIGHT_QUERY_SEARCH: f64 = 0.25;
+pub const WEIGHT_FRESHNESS: f64 = 0.15;
+pub const WEIGHT_S3_EFFICIENCY: f64 = 0.10;
+
+pub const MAX_ALLOWED_ERROR_RATE_PCT: f64 = 1.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LatencySummary {
+    pub count: usize,
+    pub min_ms: f64,
+    pub p50_ms: f64,
+    /// Statistically populated only when `count >= 1000`.
+    pub p99_ms: Option<f64>,
+    /// Statistically populated only when `count >= 10_000`.
+    pub p999_ms: Option<f64>,
+    pub max_ms: f64,
+}
+
+impl LatencySummary {
+    #[must_use]
+    pub fn from_durations(samples: &[Duration]) -> Self {
+        if samples.is_empty() {
+            return Self {
+                count: 0,
+                min_ms: 0.0,
+                p50_ms: 0.0,
+                p99_ms: None,
+                p999_ms: None,
+                max_ms: 0.0,
+            };
+        }
+        let mut sorted: Vec<f64> = samples.iter().map(|d| d.as_secs_f64() * 1000.0).collect();
+        sorted.sort_by(f64::total_cmp);
+        let n = sorted.len();
+        let pct = |p: f64| -> f64 {
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "sample counts are bounded in memory and p is in (0, 1)"
+            )]
+            let idx = ((p * (n as f64)).ceil() as usize)
+                .saturating_sub(1)
+                .min(n - 1);
+            sorted[idx]
+        };
+        Self {
+            count: n,
+            min_ms: sorted[0],
+            p50_ms: pct(0.50),
+            p99_ms: (n >= 1000).then(|| pct(0.99)),
+            p999_ms: (n >= 10_000).then(|| pct(0.999)),
+            max_ms: sorted[n - 1],
+        }
+    }
+
+    /// Primary headline tail latency: P99 when `count >= 1000`, otherwise `max`.
+    #[must_use]
+    pub fn headline_tail_ms(&self) -> f64 {
+        self.p99_ms.unwrap_or(self.max_ms)
+    }
+
+    #[must_use]
+    pub fn headline_tail_label(&self) -> &'static str {
+        if self.p99_ms.is_some() { "P99" } else { "max" }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoreBreakdown {
+    pub valid: bool,
+    pub invalid_reason: Option<String>,
+    pub overall_pts: f64,
+    /// Per-core efficiency score: same weighted geometric mean with throughput normalized per CPU core.
+    pub per_core_pts: f64,
+    pub total_cores: usize,
+    pub rows_per_sec_per_core: f64,
+    pub ingest_throughput_pts: f64,
+    pub ingest_per_core_pts: f64,
+    pub ingest_latency_pts: f64,
+    pub query_search_pts: f64,
+    pub query_geomean_ms: f64,
+    pub freshness_pts: f64,
+    pub s3_efficiency_pts: f64,
+}
+
+impl ScoreBreakdown {
+    #[must_use]
+    pub fn compute(
+        ingest: &IngestMetrics,
+        freshness: &FreshnessMetrics,
+        queries: &[QueryMetric],
+        storage: &StorageMetrics,
+        correctness: &CorrectnessMetrics,
+        total_cores: usize,
+    ) -> Self {
+        let mut invalid_reasons = Vec::new();
+        if !correctness.all_nodes_match {
+            invalid_reasons.push("row count mismatch".to_string());
+        }
+        if ingest.acked_rows == 0 {
+            invalid_reasons.push("zero rows ingested".to_string());
+        }
+        if ingest.error_rate_pct >= MAX_ALLOWED_ERROR_RATE_PCT {
+            invalid_reasons.push(format!("error rate {:.2}% >= 1%", ingest.error_rate_pct));
+        }
+        if queries.iter().any(|q| q.post_ingest.count == 0) {
+            invalid_reasons.push("query suite incomplete".to_string());
+        }
+
+        let cores = total_cores.max(1);
+        #[expect(clippy::cast_precision_loss, reason = "core count fits in f64")]
+        let rows_per_sec_per_core = ingest.sustained_rows_per_sec / cores as f64;
+
+        let ingest_throughput_pts =
+            100.0 * (ingest.sustained_rows_per_sec / REF_INGEST_ROWS_PER_SEC).max(0.001);
+        let ingest_per_core_pts =
+            100.0 * (rows_per_sec_per_core / REF_INGEST_ROWS_PER_SEC_PER_CORE).max(0.001);
+
+        let export_tail = ingest.export_latency.headline_tail_ms().max(0.1);
+        let ingest_latency_pts = 100.0 * (REF_INGEST_LATENCY_MS / export_tail);
+
+        let query_tails: Vec<f64> = queries
+            .iter()
+            .filter(|q| q.post_ingest.count > 0)
+            .map(|q| q.post_ingest.headline_tail_ms().max(0.1))
+            .collect();
+        let query_geomean_ms = if query_tails.is_empty() {
+            0.0
+        } else {
+            #[expect(clippy::cast_precision_loss, reason = "small query count")]
+            let mean_ln =
+                query_tails.iter().map(|v| v.ln()).sum::<f64>() / query_tails.len() as f64;
+            mean_ln.exp()
+        };
+        let query_search_pts = if query_geomean_ms > 0.0 {
+            100.0 * (REF_QUERY_GEOMEAN_MS / query_geomean_ms)
+        } else {
+            0.1
+        };
+
+        let freshness_pts = if freshness.probe_latency.count > 0 {
+            let lag = freshness.probe_latency.headline_tail_ms().max(1.0);
+            100.0 * (REF_FRESHNESS_LAG_MS / lag)
+        } else {
+            // If probes were disabled or none completed, penalize conservatively.
+            10.0
+        };
+
+        let s3_efficiency_pts = if storage.ops_per_1m_rows > 0.0 {
+            100.0 * (REF_S3_OPS_PER_1M_ROWS / storage.ops_per_1m_rows.max(1.0))
+        } else {
+            // Local filesystem backend has no S3 proxy ops; keep neutral 100 pts.
+            100.0
+        };
+
+        let shared_tail = (ingest_latency_pts / 100.0).powf(WEIGHT_INGEST_LATENCY)
+            * (query_search_pts / 100.0).powf(WEIGHT_QUERY_SEARCH)
+            * (freshness_pts / 100.0).powf(WEIGHT_FRESHNESS)
+            * (s3_efficiency_pts / 100.0).powf(WEIGHT_S3_EFFICIENCY)
+            * 100.0;
+
+        let overall_pts =
+            (ingest_throughput_pts / 100.0).powf(WEIGHT_INGEST_THROUGHPUT) * shared_tail;
+        let per_core_pts =
+            (ingest_per_core_pts / 100.0).powf(WEIGHT_INGEST_THROUGHPUT) * shared_tail;
+
+        let valid = invalid_reasons.is_empty();
+        let invalid_reason = (!valid).then(|| invalid_reasons.join("; "));
+
+        Self {
+            valid,
+            invalid_reason,
+            overall_pts,
+            per_core_pts,
+            total_cores: cores,
+            rows_per_sec_per_core,
+            ingest_throughput_pts,
+            ingest_per_core_pts,
+            ingest_latency_pts,
+            query_search_pts,
+            query_geomean_ms,
+            freshness_pts,
+            s3_efficiency_pts,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunMetadata {
+    pub run_id: String,
+    pub timestamp_utc: String,
+    pub label: String,
+    pub spiced_path: String,
+    pub spiced_version: String,
+    pub git_sha: Option<String>,
+    pub backend: String,
+    pub s3_latency: String,
+    pub nodes: usize,
+    pub write_mode: String,
+    pub writers: usize,
+    pub batch_size: usize,
+    pub duration_secs: u64,
+    pub services: usize,
+    pub seed: u64,
+    pub partition_by: Vec<String>,
+    pub cpu_per_node: Option<usize>,
+    pub total_cores: usize,
+    pub host_os: String,
+    pub host_cpus: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestMetrics {
+    pub elapsed_secs: f64,
+    pub acked_exports: u64,
+    pub failed_exports: u64,
+    pub acked_rows: u64,
+    pub probe_rows: u64,
+    pub raw_bytes: u64,
+    pub sustained_rows_per_sec: f64,
+    pub sustained_raw_mib_per_sec: f64,
+    pub error_rate_pct: f64,
+    pub export_latency: LatencySummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FreshnessMetrics {
+    pub probe_latency: LatencySummary,
+    pub timed_out_probes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryMetric {
+    pub id: String,
+    pub name: String,
+    pub sql: String,
+    pub during_ingest: LatencySummary,
+    pub post_ingest: LatencySummary,
+    pub post_ingest_rows: Option<u64>,
+    pub files_scanned: Option<usize>,
+    pub failures: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageMetrics {
+    pub tracked_s3: bool,
+    pub put_ops: u64,
+    pub get_ops: u64,
+    pub head_ops: u64,
+    pub delete_ops: u64,
+    pub list_ops: u64,
+    pub conflicts_412: u64,
+    pub ops_per_1m_rows: f64,
+    pub puts_per_1m_rows: f64,
+    /// Estimated AWS S3 Standard API cost (USD) per 1 TB of raw ingested logs
+    /// ($0.005 / 1k PUT/POST/LIST, $0.0004 / 1k GET/HEAD).
+    pub est_s3_usd_per_tb: Option<f64>,
+    pub live_data_files: usize,
+    pub median_file_bytes: u64,
+    pub total_vortex_bytes: u64,
+    pub storage_ratio: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeCorrectness {
+    pub node_id: String,
+    pub observed_rows: Option<u64>,
+    pub matches_expected: bool,
+    pub peak_rss_mib: f64,
+    #[serde(default)]
+    pub avg_cpu_cores: f64,
+    pub is_writer: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorrectnessMetrics {
+    pub expected_rows: u64,
+    pub all_nodes_match: bool,
+    pub failover_gap_secs: Option<f64>,
+    pub nodes: Vec<NodeCorrectness>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchResult {
+    pub metadata: RunMetadata,
+    pub score: ScoreBreakdown,
+    pub ingest: IngestMetrics,
+    pub freshness: FreshnessMetrics,
+    pub queries: Vec<QueryMetric>,
+    pub fts_status: String,
+    pub storage: StorageMetrics,
+    pub correctness: CorrectnessMetrics,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geomean_at_reference_equals_100() {
+        let ingest = IngestMetrics {
+            elapsed_secs: 30.0,
+            acked_exports: 3000,
+            failed_exports: 0,
+            acked_rows: 3_000_000,
+            probe_rows: 0,
+            raw_bytes: 600_000_000,
+            sustained_rows_per_sec: REF_INGEST_ROWS_PER_SEC,
+            sustained_raw_mib_per_sec: 20.0,
+            error_rate_pct: 0.0,
+            export_latency: LatencySummary {
+                count: 3000,
+                min_ms: 100.0,
+                p50_ms: 150.0,
+                p99_ms: Some(REF_INGEST_LATENCY_MS),
+                p999_ms: None,
+                max_ms: 300.0,
+            },
+        };
+        let freshness = FreshnessMetrics {
+            probe_latency: LatencySummary {
+                count: 25,
+                min_ms: 200.0,
+                p50_ms: 500.0,
+                p99_ms: None,
+                p999_ms: None,
+                max_ms: REF_FRESHNESS_LAG_MS,
+            },
+            timed_out_probes: 0,
+        };
+        let queries = vec![QueryMetric {
+            id: "Q1".into(),
+            name: "test".into(),
+            sql: "SELECT 1".into(),
+            during_ingest: LatencySummary::from_durations(&[]),
+            post_ingest: LatencySummary {
+                count: 20,
+                min_ms: 100.0,
+                p50_ms: 150.0,
+                p99_ms: None,
+                p999_ms: None,
+                max_ms: REF_QUERY_GEOMEAN_MS,
+            },
+            post_ingest_rows: Some(1),
+            files_scanned: Some(1),
+            failures: 0,
+        }];
+        let storage = StorageMetrics {
+            tracked_s3: true,
+            put_ops: 1000,
+            get_ops: 300,
+            head_ops: 200,
+            delete_ops: 0,
+            list_ops: 0,
+            conflicts_412: 0,
+            ops_per_1m_rows: REF_S3_OPS_PER_1M_ROWS,
+            puts_per_1m_rows: 333.0,
+            est_s3_usd_per_tb: Some(6.0),
+            live_data_files: 10,
+            median_file_bytes: 1_000_000,
+            total_vortex_bytes: 10_000_000,
+            storage_ratio: Some(0.3),
+        };
+        let correctness = CorrectnessMetrics {
+            expected_rows: 3_000_000,
+            all_nodes_match: true,
+            failover_gap_secs: None,
+            nodes: vec![],
+        };
+        let score =
+            ScoreBreakdown::compute(&ingest, &freshness, &queries, &storage, &correctness, 10);
+        assert!(score.valid);
+        assert!((score.overall_pts - 100.0).abs() < 1e-6);
+        assert!((score.per_core_pts - 100.0).abs() < 1e-6);
+    }
+}

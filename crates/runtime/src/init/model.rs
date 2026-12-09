@@ -105,7 +105,7 @@ fn with_redirect_cause(name: &str, source: Option<&ModelSource>, err: Error) -> 
 }
 
 impl Runtime {
-    pub(crate) async fn load_models(self: Arc<Self>) {
+    pub async fn load_models(self: Arc<Self>) {
         let app_lock = self.app.read().await;
 
         // Load tools before loading models.
@@ -181,7 +181,7 @@ impl Runtime {
         tracing::info!(
             "Loading model [{}] from {}...",
             m.name,
-            crate::http::v1::redact_source_credentials(&m.from)
+            redact::redact_source_credentials(&m.from)
         );
 
         // TODO: Have downstream code using model parameters to accept `Hashmap<String, Value>`.

@@ -76,8 +76,6 @@ use futures::{
     future::{join_all, try_join_all},
 };
 use governor::RateLimiter;
-#[cfg(feature = "openapi")]
-pub use http::get_api_doc;
 use llms::rerank::RerankerModelStore;
 use model::{EmbeddingModelStore, LLMChatCompletionsModelStore};
 
@@ -107,22 +105,18 @@ pub mod config;
 pub mod dataaccelerator;
 pub mod dataconnector;
 pub mod datafusion;
+pub mod dataset_info;
 pub mod datasets_health_monitor;
 pub(crate) mod drasi;
 pub use runtime_acceleration::dataupdate;
-pub(crate) mod egress;
+pub mod egress;
 pub mod embeddings;
 pub mod executor_table;
 pub mod extension;
 pub use runtime_table::federated;
 pub mod flight;
-mod http;
-pub use http::host_policy::no_authentication_message as http_no_authentication_message;
-pub use http::v1::datasets::dataset_infos_with_status;
-
-pub mod http_types {
-    pub use crate::http::v1::queries::SubmitQueryRequest;
-}
+pub mod http_server;
+pub mod otlp_receiver;
 
 mod init;
 #[doc(hidden)]
@@ -160,7 +154,7 @@ pub(crate) mod secrets {
     pub use runtime_secrets::*;
 }
 pub mod cluster;
-mod server_timing;
+pub mod server_timing;
 pub mod spice_metrics;
 // The status tracker lives in `runtime-status`. Aliased so `runtime::status::…`
 // (used by tests, `spiced` and grouped `crate::{status, …}` imports) still resolves.
@@ -170,9 +164,9 @@ pub mod task_history;
 pub mod token_providers;
 pub mod tools;
 mod tracing_util;
-mod udtfs;
+pub mod udtfs;
 mod view;
-mod worker;
+pub mod worker;
 
 pub type PartitionAssignments =
     HashMap<ResolvedTableReference, Vec<::datafusion::logical_expr::Expr>>;
@@ -181,7 +175,12 @@ pub type SharedPartitionAssignments = Arc<RwLock<PartitionAssignments>>;
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(display("Unable to start HTTP server: {source}"))]
-    UnableToStartHttpServer { source: http::Error },
+    UnableToStartHttpServer { source: http_server::Error },
+
+    #[snafu(display(
+        "Failed to start the HTTP server: no HTTP API was configured. Build the runtime with `RuntimeBuilder::with_http_api`. Report a bug on GitHub: https://github.com/spiceai/spiceai/issues"
+    ))]
+    HttpApiNotConfigured,
 
     #[snafu(display(
         "Task execution failed: {source} Report a bug on GitHub: https://github.com/spiceai/spiceai/issues"
@@ -350,6 +349,18 @@ pub enum Error {
         runtime_component::vector_engine::removed_vector_engine_message()
     ))]
     ViewVectorEngineRemoved { view_name: String },
+
+    /// A dataset reads only acceleration snapshots (`refresh_mode: snapshot` or
+    /// `file_format: snapshot`), which are disabled. Only that dataset fails to load.
+    #[snafu(display(
+        "Failed to load dataset '{}': {}",
+        dataset.escape_debug(),
+        runtime_acceleration::snapshot::disabled::snapshot_only_dataset_message(setting)
+    ))]
+    DatasetReadsOnlySnapshots {
+        dataset: String,
+        setting: &'static str,
+    },
 
     /// A dataset's acceleration sets an engine removed in v2.5. Only that dataset fails to
     /// load: Spice never switches it to Cayenne on its own.
@@ -806,6 +817,11 @@ pub struct Runtime {
     /// The dataset loads still retrying, so a Spicepod change can stop the load
     /// of a configuration it replaces or removes.
     dataset_loads: Arc<init::dataset_loads::DatasetLoads>,
+    /// The datasets a catalog synthesized for its tables (catalog-level
+    /// acceleration), by name. They are not in the Spicepod, so a reload that
+    /// looks a dataset up by name (a change of writer) finds them here.
+    synthesized_datasets:
+        Arc<parking_lot::RwLock<HashMap<TableReference, Arc<crate::component::dataset::Dataset>>>>,
     /// The model loads in progress, so a Spicepod change can stop the load of a
     /// configuration it replaces or removes.
     model_loads: Arc<init::model::LoadTasks>,
@@ -832,6 +848,9 @@ pub struct Runtime {
     /// fetched from the scheduler; for all other modes it is set before
     /// the runtime starts.
     telemetry_config: Option<Arc<tokio::sync::SetOnce<TelemetryConfig>>>,
+
+    /// The HTTP API [`Runtime::start_servers`] serves. See [`http_server::HttpApi`].
+    http_api: Option<Arc<dyn http_server::HttpApi>>,
 
     /// The engines found to have created the snapshots of datasets that read snapshots
     /// (`file_format: snapshot`), which building those datasets needs.
@@ -903,6 +922,33 @@ impl Runtime {
     #[must_use]
     pub fn embeds(&self) -> Arc<RwLock<EmbeddingModelStore>> {
         Arc::clone(&self.embeds)
+    }
+
+    #[must_use]
+    pub fn workers(&self) -> WorkerRegistry {
+        Arc::clone(&self.workers)
+    }
+
+    #[must_use]
+    pub fn tools(&self) -> Arc<RwLock<HashMap<String, Tooling>>> {
+        Arc::clone(&self.tools)
+    }
+
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn mcp_schemas(&self) -> Arc<runtime_tools::mcp::server::McpSchemaSnapshot> {
+        Arc::clone(&self.mcp_schemas)
+    }
+
+    /// The address the metrics endpoint listens on, when one is configured.
+    #[must_use]
+    pub fn metrics_endpoint(&self) -> Option<SocketAddr> {
+        self.metrics_endpoint
+    }
+
+    #[must_use]
+    pub fn search_primary_keys(&self) -> runtime_search::search_engine::ExplicitPrimaryKeys {
+        self.search_primary_keys.clone()
     }
 
     #[must_use]
@@ -1654,6 +1700,20 @@ impl Runtime {
         }
     }
 
+    /// The shared slot [`Self::set_job_executor`] fills, for servers that start before the
+    /// scheduler installs its executor and so must resolve it per request.
+    ///
+    /// `None` when this runtime is not a cluster scheduler.
+    #[must_use]
+    pub(crate) fn job_executor_handle(
+        &self,
+    ) -> Option<Arc<tokio::sync::RwLock<Option<Arc<jobs::JobExecutor>>>>> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Scheduler { job_executor, .. }) => Some(Arc::clone(job_executor)),
+            None | Some(DistributedNode::Executor { .. }) => None,
+        }
+    }
+
     /// Sets the job executor for async SQL queries.
     pub async fn set_job_executor(&self, executor: Arc<jobs::JobExecutor>) {
         match self.distributed.as_ref() {
@@ -1754,14 +1814,12 @@ impl Runtime {
         tls_config: Option<Arc<TlsConfig>>,
         endpoint_auth: EndpointAuth,
     ) -> Result<()> {
-        // A request with no principal may call read-write tools only when the runtime
-        // authenticates no caller, as it may then write through `/v1/sql`.
-        ::tools::set_runtime_authenticates_callers(
-            endpoint_auth.http_auth.is_some()
-                || !matches!(
-                    endpoint_auth.identity_source,
-                    runtime_auth::IdentitySource::Anonymous
-                ),
+        // Fail before any server starts when there is no HTTP API to serve. A cluster
+        // executor serves only `/health`, which needs none.
+        ensure!(
+            self.http_api.is_some()
+                || self.df.cluster_config.effective_role() == Some(ClusterRole::Executor),
+            HttpApiNotConfiguredSnafu
         );
 
         // Executors: mark cluster status Initializing before any await so a
@@ -1947,7 +2005,7 @@ impl Runtime {
                 .start_runtime_task(
                     HTTP_SERVER,
                     Some(http_shutdown.clone()),
-                    http::start_health_only(config.http_bind_address, Some(http_shutdown))
+                    http_server::start_health_only(config.http_bind_address, Some(http_shutdown))
                         .map_err(Error::from),
                 )
                 .await;
@@ -1963,28 +2021,25 @@ impl Runtime {
         }
 
         // Start Http server
-        let cloned_tls_config = tls_config.clone();
-        let cloned_config = config.clone();
-        let auth = endpoint_auth.http_auth.clone();
-        let identity_source = endpoint_auth.identity_source;
-        let self_ref = Arc::clone(&self);
+        let http_api = self.http_api.clone().context(HttpApiNotConfiguredSnafu)?;
         let http_shutdown = CancellationToken::new();
+        let http_options = http_server::HttpServeOptions {
+            bind_address: config.http_bind_address,
+            config: Arc::new(config.clone()),
+            tls_config: tls_config.clone(),
+            auth_provider: endpoint_auth.http_auth.clone(),
+            identity_source: endpoint_auth.identity_source,
+            shutdown_signal: Some(http_shutdown.clone()),
+        };
+        let self_ref = Arc::clone(&self);
 
         let http_future = self
-            .start_runtime_task(
-                HTTP_SERVER,
-                Some(http_shutdown.clone()),
-                http::start(
-                    cloned_config.http_bind_address,
-                    self_ref,
-                    cloned_config.into(),
-                    cloned_tls_config,
-                    auth,
-                    identity_source,
-                    Some(http_shutdown),
-                )
-                .map_err(Error::from),
-            )
+            .start_runtime_task(HTTP_SERVER, Some(http_shutdown), async move {
+                http_api
+                    .serve(self_ref, http_options)
+                    .await
+                    .map_err(Error::from)
+            })
             .await;
 
         // Start Metrics server
@@ -2428,6 +2483,8 @@ impl Runtime {
         }
 
         self.status.mark_shutdown();
+        // The catalogs' datasets hold the runtime; nothing reloads them now.
+        self.synthesized_datasets.write().clear();
 
         let shutdown_timeout: Duration = self.read_app().await.and_then(|app| {
             app.runtime.shutdown_timeout().unwrap_or_else(|err| {
@@ -2450,7 +2507,9 @@ impl Runtime {
         // Stop new Cayenne compaction-runtime passes as soon as shutdown begins.
         // In-flight passes remain counted and are drained below before the
         // dedicated compaction runtime itself can be dropped.
-        cayenne::begin_compaction_shutdown();
+        if let Some(engine) = &self.df.accelerator_engine {
+            engine.begin_shutdown();
+        }
 
         let start_time = Instant::now();
 
@@ -2515,20 +2574,23 @@ impl Runtime {
         // Clean up DataFusion first as there could be datasets loading and accessing registries below.
         self.df.shutdown().await;
 
-        let in_flight = cayenne::in_flight_compaction_tasks();
-        if in_flight > 0 {
-            let compaction_timeout = CAYENNE_COMPACTION_SHUTDOWN_TIMEOUT;
-            tracing::debug!(
-                in_flight,
-                ?compaction_timeout,
-                "Waiting for in-flight Cayenne compaction passes before dropping compaction runtime"
-            );
-            if !cayenne::drain_compaction_tasks(compaction_timeout).await {
-                tracing::warn!(
-                    remaining = cayenne::in_flight_compaction_tasks(),
+        if let Some(engine) = &self.df.accelerator_engine {
+            let in_flight = engine.in_flight_tasks();
+            if in_flight > 0 {
+                let compaction_timeout = CAYENNE_COMPACTION_SHUTDOWN_TIMEOUT;
+                tracing::debug!(
+                    in_flight,
                     ?compaction_timeout,
-                    "Timed out waiting for Cayenne compaction passes during shutdown"
+                    "Waiting for in-flight Cayenne compaction passes before dropping compaction runtime"
                 );
+                let outcome = engine.drain(compaction_timeout).await;
+                if !outcome.drained {
+                    tracing::warn!(
+                        remaining = outcome.remaining,
+                        ?compaction_timeout,
+                        "Timed out waiting for Cayenne compaction passes during shutdown"
+                    );
+                }
             }
         }
 
@@ -2604,7 +2666,7 @@ impl Runtime {
     /// Tools from default catalogs are also loaded individually, so the default catalogs must be ignored.
     ///
     /// For tools from catalog, the name is prefixed with the catalog name. e.g. `catalog_name/tool_name`.
-    fn list_all_tools(self: &Arc<Self>) -> impl Stream<Item = Arc<dyn SpiceModelTool>> {
+    pub fn list_all_tools(self: &Arc<Self>) -> impl Stream<Item = Arc<dyn SpiceModelTool>> {
         let default_catalogs = default_available_catalogs(self);
         let stream_self = Arc::clone(self);
         stream! {
@@ -2666,8 +2728,8 @@ pub(crate) fn make_spice_data_sub_directory(directory: &[String]) -> Result<Path
     Ok(base_folder)
 }
 
-impl From<http::Error> for Error {
-    fn from(err: http::Error) -> Self {
+impl From<http_server::Error> for Error {
+    fn from(err: http_server::Error) -> Self {
         Error::UnableToStartHttpServer { source: err }
     }
 }

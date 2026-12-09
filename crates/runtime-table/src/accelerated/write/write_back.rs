@@ -73,7 +73,7 @@ use crate::accelerated::refresh::Refresher;
 /// than accepted under a durability guarantee that would not hold.
 fn request_in_transaction(context: &TaskContext) -> bool {
     resolve_request_context(context, false)
-        .is_some_and(|rc| rc.extension::<cayenne::CayenneTransaction>().is_some())
+        .is_some_and(|rc| data_accelerator_api::has_engine_transaction(&rc))
 }
 
 /// The error a write-back dataset returns for a write that is not in a
@@ -112,8 +112,15 @@ pub(crate) fn insert_write_back(
             )
         })?
         .clone();
+    // Refuse before the input is read: the accelerator write that would refuse
+    // it runs only once the whole input is in memory.
+    let shared_target = super::dual_write::extract_cayenne_write_target(&accelerator);
+    if let Some(target) = &shared_target {
+        target.ensure_writes_allowed()?;
+    }
     let sink = Arc::new(WriteBackDataSink {
         dataset_name: dataset_name.to_string(),
+        shared_target,
         accelerator,
         refresher,
         overwrite,
@@ -125,6 +132,9 @@ pub(crate) fn insert_write_back(
 
 struct WriteBackDataSink {
     dataset_name: String,
+    /// The Cayenne table under the accelerator, which refuses writes while
+    /// another instance writes the dataset.
+    shared_target: Option<super::CayenneWriteTarget>,
     accelerator: Arc<dyn TableProvider>,
     refresher: Arc<Refresher>,
     overwrite: InsertOp,
@@ -165,6 +175,11 @@ impl DataSink for WriteBackDataSink {
         // `request_in_transaction`).
         if !request_in_transaction(context) {
             return Err(write_requires_transaction(&self.dataset_name, "write to"));
+        }
+        // Checked again before the input is read: another instance may have
+        // taken the dataset over since planning.
+        if let Some(target) = &self.shared_target {
+            target.ensure_writes_allowed()?;
         }
 
         // Drain the input stream, counting as it goes: the caller is owed the

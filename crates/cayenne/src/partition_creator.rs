@@ -258,6 +258,14 @@ impl CayennePartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for CayennePartitionCreator {
+    fn dataset_name(&self) -> &str {
+        &self.table_name
+    }
+
+    fn primary_key(&self) -> &[String] {
+        &self.primary_key
+    }
+
     /// Cayenne owns its partition storage, so a partitioned Cayenne table can be
     /// written to directly — but only the accelerator asks for that, via
     /// [`Self::with_direct_partition_writes`]. A table created through
@@ -430,7 +438,10 @@ impl PartitionCreator for CayennePartitionCreator {
             // `open` does not go through `create_table`, so the child's stored
             // data files are checked here, as a table that is not rebuilt.
             self.catalog
-                .verify_existing_stored_data_files(cayenne_table.table_name())
+                .verify_existing_stored_data_files(
+                    cayenne_table.table_name(),
+                    self.vortex_config.verifies_data_file_digests(),
+                )
                 .await
                 .map_err(|error| creator::Error::InferringPartitions {
                     source: Box::new(error),

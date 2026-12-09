@@ -37,8 +37,8 @@ use tonic::transport::Channel;
 use super::Result;
 use crate::{
     cluster::partition::{
-        MissingPartitionKeysSnafu, PartitionAllocationRequestSnafu,
-        PartitionExpressionDeserializationSnafu, service::PartitionService,
+        PartitionAllocationRequestSnafu, PartitionExpressionDeserializationSnafu,
+        service::PartitionService,
     },
     datafusion::DataFusion,
 };
@@ -73,6 +73,10 @@ pub async fn initialize_partition_metadata(
             .seed_table(&table, &partitioning, df.as_ref())
             .await
         {
+            if e.is_dataset_not_loaded() {
+                tracing::debug!(table = %table, error = %e, "Partition metadata not initialized");
+                continue;
+            }
             tracing::warn!(
                 table = %table,
                 error = %e,
@@ -84,36 +88,31 @@ pub async fn initialize_partition_metadata(
     Ok(())
 }
 
-/// Verify that all accelerated datasets and views have at least one `partition_by`
-/// key configured, which is required for cluster partition assignment.
-pub fn validate_partition_keys(app: &App) -> Result<()> {
-    for ds in &app.datasets {
-        if ds
-            .acceleration
-            .as_ref()
-            .is_some_and(|acc| acc.partition_by.is_empty())
-        {
-            return MissingPartitionKeysSnafu {
-                component_type: "dataset",
-                name: ds.name.clone(),
-            }
-            .fail();
-        }
-    }
-    for view in &app.views {
-        if view
-            .acceleration
-            .as_ref()
-            .is_some_and(|acc| acc.partition_by.is_empty())
-        {
-            return MissingPartitionKeysSnafu {
-                component_type: "view",
-                name: view.name.clone(),
-            }
-            .fail();
-        }
-    }
-    Ok(())
+/// Names of enabled accelerated datasets and views that have no `partition_by` keys.
+///
+/// Only accelerations with `partition_by` are partition-sharded across executors
+/// (see [`accelerated_tables`]). Each executor loads an enabled acceleration
+/// without it whole, and the scheduler, which loads none of it, reads it from one
+/// executor for each query over `/v1/sql` and Flight SQL; the async queries API
+/// rejects it. A disabled acceleration is not an acceleration at all. Neither is
+/// an error, so scheduler startup does not gate on them.
+#[must_use]
+pub fn unpartitioned_accelerated_components(app: &App) -> Vec<String> {
+    let datasets = app
+        .datasets
+        .iter()
+        .filter(|ds| is_local_acceleration(ds.acceleration.as_ref()))
+        .map(|ds| ds.name.clone());
+    let views = app
+        .views
+        .iter()
+        .filter(|view| is_local_acceleration(view.acceleration.as_ref()))
+        .map(|view| view.name.clone());
+    datasets.chain(views).collect()
+}
+
+fn is_local_acceleration(acc: Option<&spicepod::acceleration::Acceleration>) -> bool {
+    acc.is_some_and(|acc| acc.enabled && acc.partition_by.is_empty())
 }
 
 /// Returns the first accelerated, partitioned table from `app` that isn't
@@ -125,20 +124,52 @@ pub fn validate_partition_keys(app: &App) -> Result<()> {
 /// — e.g. `allocate_initial_partitions` and `PartitionAssignmentTask::
 /// run_assignment_cycle`. During the scheduler's own `load_datasets()`
 /// startup window the answer is `Some(table)`; the caller should defer.
+///
+/// A dataset that failed to load (see [`dataset_failed_to_load`]) is not
+/// waited for: it registers nothing until it loads, and waiting would keep
+/// every other dataset's partitions unassigned. Each assignment cycle
+/// discovers its partitions once it has loaded.
 pub async fn first_unready_accelerated_table(
     app: &Arc<App>,
     df: &dyn QueryEngine,
+    status: &crate::status::RuntimeStatus,
 ) -> Option<TableReference> {
     // Collect without holding any external lock — the caller is expected to
     // pass an already-snapshotted `Arc<App>` so we don't hold an async
     // RwLock guard across the get_table awaits.
     let table_refs: Vec<TableReference> = accelerated_tables(app).into_keys().collect();
     for table_ref in table_refs {
-        if df.get_table(&table_ref).await.is_none() {
+        if df.get_table(&table_ref).await.is_none()
+            && !dataset_failed_to_load(status, df, &table_ref).await
+        {
             return Some(table_ref);
         }
     }
     None
+}
+
+/// Whether `table`'s dataset failed to load: its status is `Error` and no
+/// table is registered for it, for example a configuration the accelerator
+/// refuses. Such a dataset's partitions can be neither loaded by an executor
+/// nor encoded by the scheduler: the readiness gate does not wait for it,
+/// discovery gives it no partitions, and initial allocation leaves out any it
+/// was assigned before it failed.
+///
+/// `Error` alone is not enough: a dataset that loaded can report `Error` while
+/// its table stays registered and serves queries (a failed refresh, a schema
+/// change it could not apply, a change feed it could not decode). Its
+/// partitions are assigned, discovered and allocated as usual. A dataset that
+/// has not registered yet and has not failed is still loading, which the
+/// readiness gate waits for.
+pub async fn dataset_failed_to_load(
+    status: &crate::status::RuntimeStatus,
+    df: &dyn QueryEngine,
+    table: &TableReference,
+) -> bool {
+    matches!(
+        status.get_dataset_status(table),
+        Some(crate::status::ComponentStatus::Error(_))
+    ) && df.get_table(table).await.is_none()
 }
 
 /// Helper to find all tables with acceleration partitioning configured, along with their partitioning columns.
@@ -210,4 +241,95 @@ pub async fn executor_request_initial_partitions(
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use app::AppBuilder;
+    use spicepod::{
+        acceleration::Acceleration,
+        component::{dataset::Dataset, view::View},
+    };
+
+    use super::*;
+
+    fn partitioned() -> Acceleration {
+        Acceleration {
+            enabled: true,
+            partition_by: vec![PartitionedBy {
+                name: "expr0".to_string(),
+                expression: "bucket(4, id)".to_string(),
+            }],
+            ..Acceleration::default()
+        }
+    }
+
+    fn unpartitioned(enabled: bool) -> Acceleration {
+        Acceleration {
+            enabled,
+            ..Acceleration::default()
+        }
+    }
+
+    fn dataset(name: &str, acc: Option<Acceleration>) -> Dataset {
+        let mut ds = Dataset::new("memory:data", name);
+        ds.acceleration = acc;
+        ds
+    }
+
+    #[test]
+    fn scheduler_start_accepts_unpartitioned_accelerated_dataset() {
+        let app = AppBuilder::new("t")
+            .with_dataset(dataset("orders", Some(unpartitioned(true))))
+            .with_dataset(dataset("orders_fed", None))
+            .build();
+        assert_eq!(unpartitioned_accelerated_components(&app), vec!["orders"]);
+        assert!(accelerated_tables(&Arc::new(app)).is_empty());
+    }
+
+    #[test]
+    fn scheduler_start_accepts_unpartitioned_accelerated_view() {
+        let app = AppBuilder::new("t")
+            .with_view(View::new("v".to_string()).with_acceleration(unpartitioned(true)))
+            .build();
+        assert_eq!(unpartitioned_accelerated_components(&app), vec!["v"]);
+    }
+
+    #[test]
+    fn scheduler_start_ignores_disabled_acceleration() {
+        let app = AppBuilder::new("t")
+            .with_dataset(dataset("orders", Some(unpartitioned(false))))
+            .with_view(View::new("v".to_string()).with_acceleration(unpartitioned(false)))
+            .build();
+        assert_eq!(
+            unpartitioned_accelerated_components(&app),
+            Vec::<&str>::new()
+        );
+        assert!(accelerated_tables(&Arc::new(app)).is_empty());
+    }
+
+    #[test]
+    fn only_enabled_partitioned_acceleration_is_distributed() {
+        let app = Arc::new(
+            AppBuilder::new("t")
+                .with_dataset(dataset("sharded", Some(partitioned())))
+                .with_dataset(dataset("local", Some(unpartitioned(true))))
+                .with_dataset(dataset("off", Some(unpartitioned(false))))
+                .with_dataset(dataset("plain", None))
+                .with_view(View::new("sharded_view".to_string()).with_acceleration(partitioned()))
+                .with_view(
+                    View::new("local_view".to_string()).with_acceleration(unpartitioned(true)),
+                )
+                .build(),
+        );
+        let mut local = unpartitioned_accelerated_components(&app);
+        local.sort();
+        assert_eq!(local, vec!["local", "local_view"]);
+        let mut names: Vec<String> = accelerated_tables(&app)
+            .keys()
+            .map(ToString::to_string)
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["sharded", "sharded_view"]);
+    }
 }
