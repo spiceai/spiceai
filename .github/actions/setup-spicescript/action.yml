@@ -84,7 +84,10 @@ runs:
     - name: Install the AWS CLI
       shell: bash
       run: |
-        command -v unzip >/dev/null || { bash "$GITHUB_ACTION_PATH/../../scripts/apt_get_update.sh" && sudo apt-get install -y unzip; }
+        if ! command -v unzip >/dev/null; then
+          bash "$GITHUB_ACTION_PATH/../../scripts/apt_get_update.sh"
+          sudo apt-get install -y unzip
+        fi
         if ! command -v aws >/dev/null; then
           curl -fsSL -o "$RUNNER_TEMP/awscliv2.zip" https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
           unzip -q "$RUNNER_TEMP/awscliv2.zip" -d "$RUNNER_TEMP"
