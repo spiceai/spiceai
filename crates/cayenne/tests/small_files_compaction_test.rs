@@ -1184,16 +1184,22 @@ async fn link_or_copy_snapshot_files_hardlinks_locally(
     Ok(())
 }
 
-test_with_backends!(sorted_table_still_compacts_via_full_rewrite);
-async fn sorted_table_still_compacts_via_full_rewrite(
+test_with_backends!(sorted_table_compacts_via_sorted_subset_rewrite);
+/// A table with spicepod sort columns compacts its small files through the subset
+/// rewrite, which sorts what it merges: every file of the compacted snapshot is in
+/// `id` order, and the table keeps every row.
+///
+/// Each write is in `id` order, but the writes arrive in descending `id` order, so
+/// a merge that concatenated its input files without sorting would write a file
+/// out of order. A file the merge did not read is one write, sorted either way, so
+/// the test also requires a file that holds more than one write.
+async fn sorted_table_compacts_via_sorted_subset_rewrite(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Sort columns disable subset eligibility (pure gate); full rewrite must
-    // still preserve rows.
     let schema = pk_schema();
-    let (table, ctx, _table_id) = build_table(
+    let (table, ctx, table_id) = build_table(
         &fixture,
-        "sorted_full_rewrite",
+        "sorted_subset_rewrite",
         Arc::clone(&schema),
         None,
         aggressive_sorted_compaction_config(),
@@ -1202,30 +1208,156 @@ async fn sorted_table_still_compacts_via_full_rewrite(
 
     let batch_rows: i64 = 1500;
     let batches = 12_i64;
-    for batch_idx in 0..batches {
-        common::insert_batch(
-            &table,
-            make_batch(&schema, batch_idx * batch_rows, batch_rows),
-        )
-        .await?;
+    for batch_idx in (0..batches).rev() {
+        let ids: Vec<i64> = (batch_idx * batch_rows..(batch_idx + 1) * batch_rows).collect();
+        common::insert_batch(&table, make_batch_from_ids(&schema, ids)).await?;
     }
 
-    let Some((_snap, files)) = wait_until_current_snapshot_compacts(
+    let Some((snapshot_id, files)) = wait_until_current_snapshot_compacts(
         &table,
         &fixture,
-        "sorted_full_rewrite",
+        "sorted_subset_rewrite",
         usize::try_from(batches).expect("fits"),
     )
     .await?
     else {
-        panic!("sorted table must still compact via full rewrite");
+        panic!("sorted table must compact");
     };
     assert!(files < usize::try_from(batches).expect("fits"));
     assert_eq!(
-        count_rows(&ctx, "sorted_full_rewrite").await,
+        table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::Subset,
+        "a table with spicepod sort columns compacts small files without the full rewrite"
+    );
+
+    let file_ids = snapshot_file_ids(&fixture.data_path, &table_id, &snapshot_id).await?;
+    assert_eq!(
+        file_ids.len(),
+        files,
+        "read every file of the compacted snapshot"
+    );
+    for (index, ids) in file_ids.iter().enumerate() {
+        assert!(
+            ids.is_sorted(),
+            "file {index} of {} is not in `id` order: {:?}..",
+            file_ids.len(),
+            &ids[..ids.len().min(8)]
+        );
+    }
+    assert!(
+        file_ids
+            .iter()
+            .any(|ids| ids.len() > usize::try_from(batch_rows).expect("fits")),
+        "some file merges more than one write: {:?}",
+        file_ids.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    let mut all: Vec<i64> = file_ids.into_iter().flatten().collect();
+    all.sort_unstable();
+    assert_eq!(
+        all,
+        (0..batch_rows * batches).collect::<Vec<_>>(),
+        "the compacted files hold every id exactly once"
+    );
+    assert_eq!(
+        count_rows(&ctx, "sorted_subset_rewrite").await,
         batch_rows * batches
     );
+
+    // The pass writes its files as sorted runs, as each write's own files are,
+    // so an `ORDER BY` on the sort column merges the files instead of sorting.
+    let df = ctx
+        .sql("SELECT id FROM sorted_subset_rewrite ORDER BY id")
+        .await?;
+    let physical = df.clone().create_physical_plan().await?;
+    let shown = datafusion::physical_plan::displayable(physical.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        shown.contains("SortPreservingMergeExec") && !shown.contains("SortExec:"),
+        "an ORDER BY after a sorted subset rewrite merges the files' runs:\n{shown}"
+    );
+    let ordered: Vec<i64> = df
+        .collect()
+        .await?
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id column")
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(
+        ordered,
+        (0..batch_rows * batches).collect::<Vec<_>>(),
+        "the ORDER BY returns every inserted id in order"
+    );
     Ok(())
+}
+
+/// The `id` column of each data file in snapshot `snapshot_id` of table
+/// `table_id`, in the order the file stores its rows, read straight from the
+/// file rather than through the table.
+async fn snapshot_file_ids(
+    data_path: &Path,
+    table_id: &str,
+    snapshot_id: &str,
+) -> Result<Vec<Vec<i64>>, Box<dyn std::error::Error>> {
+    use datafusion::datasource::listing::{
+        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+    };
+    use datafusion::prelude::SessionConfig;
+    use vortex::VortexSessionDefault;
+
+    let snapshot_dir = data_path.join(table_id).join(snapshot_id);
+    let mut paths = Vec::new();
+    let mut entries = tokio::fs::read_dir(&snapshot_dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.ends_with(".vortex") && !name.starts_with('.') {
+            paths.push(entry.path());
+        }
+    }
+    paths.sort();
+
+    let mut file_ids = Vec::with_capacity(paths.len());
+    for path in paths {
+        // One partition, so the file's rows come back in the order it stores them.
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+        let format = Arc::new(vortex_datafusion::VortexFormat::new(
+            vortex_session::VortexSession::default(),
+        ));
+        let url = ListingTableUrl::parse(path.to_str().ok_or("snapshot path is not UTF-8")?)?;
+        let config = ListingTableConfig::new(url)
+            .with_listing_options(ListingOptions::new(format).with_file_extension(".vortex"))
+            .infer_schema(&ctx.state())
+            .await?;
+        ctx.register_table("f", Arc::new(ListingTable::try_new(config)?))?;
+        let ids: Vec<i64> = ctx
+            .sql("SELECT id FROM f")
+            .await?
+            .collect()
+            .await?
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        file_ids.push(ids);
+    }
+    Ok(file_ids)
 }
 
 // --- Warm-subset + key-delete MoR (this PR) -----------------------------------

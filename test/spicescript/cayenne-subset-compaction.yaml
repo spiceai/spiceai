@@ -1,0 +1,110 @@
+name: cayenne-subset-compaction
+duration: 4s
+description: >
+  Small-file compaction of a Cayenne file-mode table with no primary key merges
+  only the files it picks, also when the table has `cayenne_sort_columns`: a
+  sorted table commits current-snapshot subset passes and no full rewrite. Every
+  query matches PostgreSQL holding the same rows, before and after a restart.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-subset-compaction
+  datasets:
+    # Merges small files (four of them) and is sorted by `id`.
+    - from: postgres:public.sorted_src
+      name: sorted_ev
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        params:
+          cayenne_sort_columns: id
+          cayenne_compaction_trigger_files: '4'
+          cayenne_compaction_max_files_per_pick: '4'
+    # The same without sort columns.
+    - from: postgres:public.unsorted_src
+      name: unsorted_ev
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        params:
+          cayenne_compaction_trigger_files: '4'
+          cayenne_compaction_max_files_per_pick: '4'
+
+defaults:
+  expect: { oracle: src }
+
+# Each write is 3,000 rows, over the 1,024-row inline limit, so each is a file.
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE sorted_src (id bigint, v bigint);
+        CREATE TABLE unsorted_src (id bigint, v bigint);
+  - start: {}
+  - mark-metrics: start
+
+  # Six writes, in descending `id` order, to each table.
+  - spice-exec: "INSERT INTO sorted_ev SELECT CAST(${i} * -3000 + 18000 + value AS BIGINT) AS id, CAST(value AS BIGINT) AS v FROM generate_series(1, 3000)"
+    times: 6
+  - spice-exec: "INSERT INTO unsorted_ev SELECT CAST(${i} * -3000 + 18000 + value AS BIGINT) AS id, CAST(value AS BIGINT) AS v FROM generate_series(1, 3000)"
+    times: 6
+  - source-exec:
+      src: |
+        INSERT INTO sorted_src SELECT k * -3000 + 18000 + g, g
+          FROM generate_series(1, 6) k, generate_series(1, 3000) g;
+        INSERT INTO unsorted_src SELECT * FROM sorted_src;
+
+  # The sorted table merges its small files with the subset pass, never the full rewrite.
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: sorted_ev, kind: subset_current, outcome: committed }
+      above: 0
+      timeout: 60s
+  # The unsorted table commits subset passes too.
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: unsorted_ev, kind: subset_current, outcome: committed }
+      above: 0
+      timeout: 60s
+
+  # The sorted table took the full rewrite at no point.
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: sorted_ev, kind: full, outcome: committed }
+      increased-at-most: 0
+      since: start
+  - assert-log: { lacks: ['falling back to full snapshot rewrite', 'Subset small-file rewrite failed'] }
+
+  # Every row stays.
+  - query: SELECT id, v FROM sorted_ev
+    oracle-sql: SELECT id, v FROM sorted_src
+  - query: SELECT id, v FROM unsorted_ev
+    oracle-sql: SELECT id, v FROM unsorted_src
+
+  # The same from the files alone after a restart; the start-up refresh is
+  # skipped, since each acceleration exists.
+  - restart:
+      patch:
+        datasets:
+          '*':
+            acceleration:
+              refresh_on_startup: auto
+  - query: SELECT id, v FROM sorted_ev
+    oracle-sql: SELECT id, v FROM sorted_src
+  - query: SELECT count(*) AS n, min(id) AS lo, max(id) AS hi FROM sorted_ev
+    oracle-sql: SELECT count(*) AS n, min(id) AS lo, max(id) AS hi FROM sorted_src
+  - query: SELECT id, v FROM unsorted_ev
+    oracle-sql: SELECT id, v FROM unsorted_src
