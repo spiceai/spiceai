@@ -455,8 +455,9 @@ packages=$(changed_workspace_packages HEAD)
 printf 'base=%s\\npackages=%s\\n' "$LINT_BASE_BRANCH" "$packages"
 '''
 
-        def pull(base, sha=head, state="open"):
-            return {"state": state, "head": {"sha": sha}, "base": {"ref": base}}
+        def pull(base, sha=head, state="open", repo="audit/fixture"):
+            return {"state": state, "head": {"sha": sha},
+                    "base": {"ref": base, "repo": {"full_name": repo}}}
 
         both = ["alpha", "beta"]
         cases = (
@@ -468,6 +469,7 @@ printf 'base=%s\\npackages=%s\\n' "$LINT_BASE_BRANCH" "$packages"
             ("bases disagree", [pull("release/1.0"), pull("trunk")], "trunk", both),
             ("older head", [pull("release/1.0", sha="0" * 40)], "trunk", both),
             ("closed pull request", [pull("release/1.0", state="closed")], "trunk", both),
+            ("another repository", [pull("release/1.0", repo="other/fork")], "trunk", both),
         )
         for name, pulls, base, packages in cases:
             with self.subTest(name):

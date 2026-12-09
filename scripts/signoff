@@ -368,8 +368,9 @@ resolve_lint_base_branch() {
   command -v gh >/dev/null 2>&1 || return 0
   # repo_slug exits on failure; the command substitution confines that exit.
   repo=$(repo_slug 2>/dev/null) || return 0
+  [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || return 0
   bases=$(gh api "repos/${repo}/commits/${sha}/pulls" \
-    --jq "[.[] | select(.state == \"open\" and .head.sha == \"${sha}\") | .base.ref] | unique | join(\" \")" \
+    --jq "[.[] | select(.state == \"open\" and .head.sha == \"${sha}\" and .base.repo.full_name == \"${repo}\") | .base.ref] | unique | join(\" \")" \
     2>/dev/null) || { debug "could not look up the pull request for ${sha:0:12} — diffing against trunk"; return 0; }
   read -ra base_list <<<"$bases"
   if (( ${#base_list[@]} == 0 )); then
