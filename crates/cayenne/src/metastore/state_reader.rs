@@ -27,8 +27,8 @@ use crate::{
     catalog::{CatalogError, CatalogResult},
     metadata::{
         ColdTierFile, DeleteFile, DeletionType, IndexRunRecord, InlinedData, InlinedDataStats,
-        InlinedDelete, PartitionMetadata, RecordedFileStatistics, SnapshotFile,
-        SnapshotFileStatistics, TableMetadata, TableStatistics, TableStorageStats,
+        InlinedDelete, PartitionMetadata, PartitionSpecField, RecordedFileStatistics, SnapshotFile,
+        SnapshotFileStatistics, TableMetadata, TableStatistics, TableStorageStats, VortexConfig,
     },
 };
 use cayenne_metastore_actions::{DatasetState, ObjRef, TableState};
@@ -213,13 +213,24 @@ impl DatasetStateReader {
                 .map_err(invalid)?,
             current_snapshot_id: t.current_snapshot_id.clone(),
             partition_column: t.partition_column.clone(),
-            vortex_config: t
-                .vortex_config_json
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .map_err(invalid)?
-                .unwrap_or_default(),
+            vortex_config: VortexConfig {
+                partition_spec: t.partition_spec.as_deref().map(|fields| {
+                    fields
+                        .iter()
+                        .map(|field| PartitionSpecField {
+                            name: field.name.clone(),
+                            expression: field.expression.clone(),
+                            column: field.column.clone(),
+                        })
+                        .collect()
+                }),
+                ..t.vortex_config_json
+                    .as_deref()
+                    .map(serde_json::from_str::<VortexConfig>)
+                    .transpose()
+                    .map_err(invalid)?
+                    .unwrap_or_default()
+            },
             current_sequence_number: t.seq,
         })
     }
@@ -355,6 +366,7 @@ impl DatasetStateReader {
                     blob: recorded.blob.clone(),
                     schema: recorded.schema,
                 }),
+                partition_values: f.partition.as_ref().map(|p| p.values.clone()),
             })
             .collect()
     }

@@ -30,7 +30,10 @@ limitations under the License.
 //! as well ([`UncommittedFiles::begin_final_key_write`]). Its files are held
 //! under the write's own key, not under that snapshot, so another writer that
 //! records the snapshot's files from this record never commits them: only the
-//! append's own commit names them.
+//! append's own commit names them. An append whose files are where every
+//! snapshot's files are may commit into a snapshot a compaction rewrite
+//! published in place of the one it began in, since a rewrite keeps that
+//! snapshot's rows ([`FinalKeyTarget::FollowsRewrites`]).
 //!
 //! Deletion vectors a write puts in the dataset's store are held by name
 //! ([`UncommittedFiles::hold_deletion_files`]) from before their upload until
@@ -51,8 +54,10 @@ limitations under the License.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow::array::RecordBatch;
+use datafusion::scalar::ScalarValue;
 use parking_lot::Mutex;
 use vortex::file::Footer;
 use vortex::session::VortexSession;
@@ -72,15 +77,73 @@ pub(crate) struct UncommittedFiles {
     deletion_files: Mutex<HashSet<String>>,
 }
 
+/// The snapshots an append writing at its final keys may commit into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FinalKeyTarget {
+    /// The snapshot whose directory it writes into, and no other: a pass that
+    /// replaces that snapshot while the write is open leaves the write's files
+    /// outside the table, so it must wait for the write
+    /// ([`UncommittedFiles::has_pinned_final_key_write_into`]). An append whose
+    /// publish records the snapshot it commits into somewhere else, such as a
+    /// cross-partition append's log, is begun so.
+    Pinned,
+    /// That snapshot, or one a compaction rewrite published in its place while
+    /// the write was open. A rewrite keeps the rows the append was written
+    /// against, and on a table whose snapshots share one directory the append's
+    /// files are already where the rewrite's snapshot names its files, so a
+    /// pass that rewrites the snapshot need not wait for the write. Any other
+    /// replacement (an overwrite, an append that publishes a new snapshot, a
+    /// reload from the catalog) pins the write to the snapshot it began in, and
+    /// its commit conflicts.
+    FollowsRewrites,
+}
+
+/// The snapshot lineage of the table that began a write which may follow
+/// rewrites ([`FinalKeyTarget::FollowsRewrites`]), as it read when the write
+/// began. The write publishes through that table, so only that table's
+/// rewrites publish snapshots it may commit into. The stamp therefore names
+/// the table's counter as well as its value: a provider opened over the same
+/// pins, which shares this record but keeps a counter of its own, never takes
+/// the write for one that may follow its rewrites, whatever its counter reads.
+/// See `CayenneTableProvider::final_key_write_may_follow`.
+#[derive(Debug, Clone)]
+pub(crate) struct SnapshotLineageStamp {
+    counter: Arc<AtomicU64>,
+    value: u64,
+}
+
+impl SnapshotLineageStamp {
+    /// The value `counter` reads now.
+    pub(crate) fn read(counter: &Arc<AtomicU64>) -> Self {
+        Self {
+            counter: Arc::clone(counter),
+            value: counter.load(Ordering::Acquire),
+        }
+    }
+
+    /// Whether `counter` is the counter stamped.
+    fn is_of(&self, counter: &Arc<AtomicU64>) -> bool {
+        Arc::ptr_eq(&self.counter, counter)
+    }
+
+    /// Whether `counter` is the counter stamped and still reads the value
+    /// stamped.
+    fn is_current_in(&self, counter: &Arc<AtomicU64>) -> bool {
+        self.is_of(counter) && self.value == counter.load(Ordering::Acquire)
+    }
+}
+
 /// One append writing its files at their final keys in `directory`.
 #[derive(Debug)]
 struct FinalKeyWrite {
-    /// The snapshot directory the files are written into.
+    /// The snapshot directory the files are written into: the snapshot that was
+    /// current when the write began, or the new snapshot it creates.
     directory: String,
-    /// The table's snapshot lineage when the write began against the current
-    /// snapshot, or `None` when it began against another snapshot: see
-    /// `CayenneTableProvider::final_key_write_may_follow`.
-    lineage: Option<u64>,
+    /// The snapshot lineage of the table that began the write, for a write that
+    /// may follow a rewrite of the snapshot it writes into
+    /// ([`FinalKeyTarget::FollowsRewrites`]); `None` for a write pinned to that
+    /// snapshot.
+    lineage: Option<SnapshotLineageStamp>,
     files: BTreeMap<String, HeldFile>,
     /// The commit naming the files was accepted: discarding the write must
     /// not delete them.
@@ -91,8 +154,19 @@ struct FinalKeyWrite {
 #[derive(Debug)]
 struct HeldFile {
     size: u64,
-    /// The footer statistics its writer computed, for its commit to record.
-    statistics: Option<RecordedFileStatistics>,
+    record: WrittenFileRecord,
+}
+
+/// What the writer of a data file learned about it while writing it, for the
+/// commit that names the file to record.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WrittenFileRecord {
+    /// The footer statistics its writer computed.
+    pub(crate) statistics: Option<RecordedFileStatistics>,
+    /// The encoded partition key every row of the file has, when the write split
+    /// its rows by the table's partition spec; `None` when the file may hold
+    /// rows of any key.
+    pub(crate) partition_values: Option<Vec<String>>,
 }
 
 /// What discarding a write at final keys leaves to delete.
@@ -109,18 +183,64 @@ pub(crate) enum DiscardedFinalKeyWrite {
     },
 }
 
+/// Ends a write at final keys whose owner stops without committing or
+/// discarding it, above all an append whose future is dropped mid-upload.
+///
+/// A begun write pinned to the snapshot it writes into blocks every compaction
+/// of that snapshot ([`UncommittedFiles::has_pinned_final_key_write_into`])
+/// until it ends, so one that never ends would stop that snapshot's compaction
+/// for the life of the process.
+/// Dropped armed, the guard discards the write and deletes nothing: the write may
+/// have committed, and a file no commit names is the orphan sweep's to reclaim.
+/// A write that already ended is unknown to the registry by then, so dropping
+/// the guard after it changes nothing. [`Self::disarm`] hands the write to an
+/// owner that ends it on every path, such as a prepared staged append.
+#[derive(Debug)]
+pub(crate) struct FinalKeyWriteGuard {
+    files: Arc<UncommittedFiles>,
+    write_key: String,
+    armed: bool,
+}
+
+impl FinalKeyWriteGuard {
+    /// Begins the write `write_key` into `directory` at the snapshot lineage
+    /// `lineage` in `files` ([`UncommittedFiles::begin_final_key_write`]) and
+    /// guards it.
+    pub(crate) fn begin(
+        files: Arc<UncommittedFiles>,
+        write_key: &str,
+        directory: &str,
+        lineage: Option<SnapshotLineageStamp>,
+    ) -> Self {
+        files.begin_final_key_write(write_key, directory, lineage);
+        Self {
+            files,
+            write_key: write_key.to_string(),
+            armed: true,
+        }
+    }
+
+    /// Hands the write to an owner that ends it on every path.
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FinalKeyWriteGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            // Nothing is deleted, whatever the write's state (see the type's doc).
+            let _ended = self.files.discard_final_key_write(&self.write_key);
+        }
+    }
+}
+
 impl UncommittedFiles {
-    /// Records `name` (`size` bytes, with the footer `statistics` its writer
-    /// computed) as written into `snapshot_id`, or into the write at final keys
-    /// whose key `snapshot_id` is.
-    pub(crate) fn note(
-        &self,
-        snapshot_id: &str,
-        name: &str,
-        size: u64,
-        statistics: Option<RecordedFileStatistics>,
-    ) {
-        let held = HeldFile { size, statistics };
+    /// Records `name` (`size` bytes, with what its writer learned about it) as
+    /// written into `snapshot_id`, or into the write at final keys whose key
+    /// `snapshot_id` is.
+    pub(crate) fn note(&self, snapshot_id: &str, name: &str, size: u64, record: WrittenFileRecord) {
+        let held = HeldFile { size, record };
         if let Some(write) = self.final_key_writes.lock().get_mut(snapshot_id) {
             write.files.insert(name.to_string(), held);
             return;
@@ -132,22 +252,20 @@ impl UncommittedFiles {
             .insert(name.to_string(), held);
     }
 
-    /// The footer statistics the writer of `name`, a data file still held,
-    /// computed. A data file's name is unique to the write that made it.
-    pub(crate) fn statistics(&self, name: &str) -> Option<RecordedFileStatistics> {
+    /// What the writer of `name`, a data file still held, learned about it. A
+    /// data file's name is unique to the write that made it.
+    pub(crate) fn written_record(&self, name: &str) -> Option<WrittenFileRecord> {
         let found = self
             .by_snapshot
             .lock()
             .values()
-            .find_map(|files| files.get(name).map(|held| held.statistics.clone()));
-        found
-            .or_else(|| {
-                self.final_key_writes
-                    .lock()
-                    .values()
-                    .find_map(|write| write.files.get(name).map(|held| held.statistics.clone()))
-            })
-            .flatten()
+            .find_map(|files| files.get(name).map(|held| held.record.clone()));
+        found.or_else(|| {
+            self.final_key_writes
+                .lock()
+                .values()
+                .find_map(|write| write.files.get(name).map(|held| held.record.clone()))
+        })
     }
 
     /// The files written into `snapshot_id`, or by the write at final keys whose
@@ -188,13 +306,14 @@ impl UncommittedFiles {
     /// Starts the write `write_key`, which puts its files at their final keys in
     /// `directory`'s directory: from now on the files it closes are held under
     /// `write_key` (see [`Self::note`]) until it commits or is discarded.
-    /// `lineage` is the table's snapshot lineage when `directory` was the
-    /// current snapshot, `None` otherwise.
+    /// `lineage` is the snapshot lineage of the table that began the write, as
+    /// it read then, for a write that may follow a rewrite of `directory`
+    /// ([`FinalKeyTarget::FollowsRewrites`]), and `None` for one pinned to it.
     pub(crate) fn begin_final_key_write(
         &self,
         write_key: &str,
         directory: &str,
-        lineage: Option<u64>,
+        lineage: Option<SnapshotLineageStamp>,
     ) {
         self.final_key_writes.lock().insert(
             write_key.to_string(),
@@ -207,6 +326,48 @@ impl UncommittedFiles {
         );
     }
 
+    /// Whether a write at final keys that a pass replacing the snapshot
+    /// `snapshot` must wait for has begun and not yet ended, as the table whose
+    /// snapshot lineage is `lineage` sees it. That is a write into `snapshot`'s
+    /// directory that can commit into that snapshot only: one begun pinned to
+    /// it ([`FinalKeyTarget::Pinned`]), or one this table began to follow its
+    /// rewrites at an earlier value of `lineage`, because a replacement other
+    /// than a rewrite landed since. It is also every write another table began
+    /// to follow that table's rewrites, whatever its directory: such a write,
+    /// which a table opened over the other's pins sees, commits through the
+    /// table that began it, into the snapshot that table serves as current,
+    /// which may be `snapshot` after a rewrite this table never saw. A pass
+    /// that replaced the snapshot under any of them would leave the write's
+    /// files outside the table. A write that may still follow this table's
+    /// rewrites ([`Self::final_key_write_follows`]) is not counted: it commits
+    /// into the pass's snapshot.
+    pub(crate) fn has_pinned_final_key_write_into(
+        &self,
+        snapshot: &str,
+        lineage: &Arc<AtomicU64>,
+    ) -> bool {
+        self.final_key_writes
+            .lock()
+            .values()
+            .any(|write| match &write.lineage {
+                None => write.directory == snapshot,
+                Some(stamp) if stamp.is_of(lineage) => {
+                    write.directory == snapshot && !stamp.is_current_in(lineage)
+                }
+                Some(_) => true,
+            })
+    }
+
+    /// Whether any write that puts its files at their final keys in
+    /// `directory`'s directory has begun and not yet ended, pinned or not.
+    #[cfg(test)]
+    pub(crate) fn has_final_key_write_into(&self, directory: &str) -> bool {
+        self.final_key_writes
+            .lock()
+            .values()
+            .any(|write| write.directory == directory)
+    }
+
     /// The snapshot directory the write `write_key` puts its files in, when it
     /// writes at final keys.
     pub(crate) fn final_key_directory(&self, write_key: &str) -> Option<String> {
@@ -216,13 +377,36 @@ impl UncommittedFiles {
             .map(|write| write.directory.clone())
     }
 
-    /// The table's snapshot lineage the write `write_key` began at, when it
-    /// began against the current snapshot.
-    pub(crate) fn final_key_lineage(&self, write_key: &str) -> Option<u64> {
+    /// Whether the write `write_key` is open, began to follow rewrites of the
+    /// snapshot it writes into ([`FinalKeyTarget::FollowsRewrites`]) on the
+    /// table whose snapshot lineage is `lineage`, and that lineage reads now
+    /// what it read then.
+    pub(crate) fn final_key_write_follows(
+        &self,
+        write_key: &str,
+        lineage: &Arc<AtomicU64>,
+    ) -> bool {
         self.final_key_writes
             .lock()
             .get(write_key)
-            .and_then(|write| write.lineage)
+            .and_then(|write| write.lineage.as_ref())
+            .is_some_and(|stamp| stamp.is_current_in(lineage))
+    }
+
+    /// Whether the write `write_key` is open, began to follow rewrites
+    /// ([`FinalKeyTarget::FollowsRewrites`]) on the table whose snapshot
+    /// lineage is `lineage`, and that lineage has moved since: a replacement
+    /// other than a rewrite stranded it.
+    pub(crate) fn final_key_write_stranded(
+        &self,
+        write_key: &str,
+        lineage: &Arc<AtomicU64>,
+    ) -> bool {
+        self.final_key_writes
+            .lock()
+            .get(write_key)
+            .and_then(|write| write.lineage.as_ref())
+            .is_some_and(|stamp| stamp.is_of(lineage) && !stamp.is_current_in(lineage))
     }
 
     /// The commit naming the files of the write `write_key` was accepted.
@@ -343,6 +527,13 @@ pub(crate) struct UncommittedFilesObserver {
     /// The session the write's format converts types with, as its scans do.
     pub(crate) session: VortexSession,
     pub(crate) schema: Arc<LiveSchema>,
+    /// The table's partition key, which encodes the key a file reports.
+    pub(crate) partition_key: Option<Arc<super::partition_key::PartitionKey>>,
+    /// The table's name, for the warning a file recorded without its key logs.
+    pub(crate) table_name: String,
+    /// Files of this write recorded without their key; the first logs a
+    /// warning, the rest only count toward it.
+    pub(crate) unkeyed_files: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for UncommittedFilesObserver {
@@ -354,6 +545,38 @@ impl std::fmt::Debug for UncommittedFilesObserver {
 }
 
 impl UncommittedFilesObserver {
+    /// `key`, as the write reported it for the file at `file_path`, in the
+    /// encoding the manifest records. `None` for a table without a partition
+    /// key, and for a file of a partitioned table whose key the write did not
+    /// report (one too large to report,
+    /// [`vortex_datafusion::MAX_REPORTED_PARTITION_KEY_BYTES`]) or that has no
+    /// encoding: the file is then recorded untagged, which every scan reads
+    /// whatever its filter, so its rows are never skipped.
+    fn encode_partition_values(
+        &self,
+        file_path: &object_store::path::Path,
+        key: Option<&[ScalarValue]>,
+    ) -> Option<Vec<String>> {
+        let partition_key = self.partition_key.as_ref()?;
+        let encoded = key.and_then(|key| partition_key.encode(key));
+        if encoded.is_none() {
+            let earlier = self
+                .unkeyed_files
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // The key's values are the user's data, so neither message logs them.
+            if earlier == 0 {
+                tracing::warn!("{}", unkeyed_file_message(&self.table_name, file_path));
+            } else {
+                tracing::debug!(
+                    table = self.table_name.as_str(),
+                    file = %file_path,
+                    "Recorded another data file without its partition key"
+                );
+            }
+        }
+        encoded
+    }
+
     /// The statistics a scan infers from `footer`, before it applies deletions.
     /// `None` when they cannot be computed: the file's scans then read its
     /// footer.
@@ -390,6 +613,19 @@ impl UncommittedFilesObserver {
     }
 }
 
+/// The warning for a data file of `table` recorded without its partition key.
+fn unkeyed_file_message(table: &str, file_path: &object_store::path::Path) -> String {
+    let limit = vortex_datafusion::MAX_REPORTED_PARTITION_KEY_BYTES;
+    format!(
+        "Cayenne table '{table}' recorded data file '{file_path}' without its partition key, because the file's \
+         key value does not convert to the type of its `partition_by` expression or holds more than {limit} bytes. \
+         Queries still return every row, but read this file whatever their partition filter, and compaction does \
+         not merge it. To keep pruning, make each `partition_by` expression return its declared type, in at most \
+         {limit} bytes, for every row, for example `bucket(16, column)` over a long column: \
+         https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
 impl VortexWriteObserver for UncommittedFilesObserver {
     fn batch_written(
         &self,
@@ -399,10 +635,19 @@ impl VortexWriteObserver for UncommittedFilesObserver {
     ) {
     }
 
-    fn file_written(&self, file_path: &object_store::path::Path, size: u64, footer: &Footer) {
+    fn file_written(
+        &self,
+        file_path: &object_store::path::Path,
+        size: u64,
+        footer: &Footer,
+        partition: Option<&[ScalarValue]>,
+    ) {
         if let Some(name) = file_path.filename() {
-            let statistics = self.recorded_statistics(file_path, footer);
-            self.files.note(&self.snapshot_id, name, size, statistics);
+            let record = WrittenFileRecord {
+                statistics: self.recorded_statistics(file_path, footer),
+                partition_values: self.encode_partition_values(file_path, partition),
+            };
+            self.files.note(&self.snapshot_id, name, size, record);
         }
     }
 }
@@ -414,9 +659,9 @@ mod tests {
     #[test]
     fn a_closed_file_is_held_under_its_snapshot_until_forgotten() {
         let files = Arc::new(UncommittedFiles::default());
-        files.note("s1", "w_00001.vortex", 20, None);
-        files.note("s1", "w_00000.vortex", 10, None);
-        files.note("s2", "c.vortex", 5, None);
+        files.note("s1", "w_00001.vortex", 20, WrittenFileRecord::default());
+        files.note("s1", "w_00000.vortex", 10, WrittenFileRecord::default());
+        files.note("s2", "c.vortex", 5, WrittenFileRecord::default());
         assert_eq!(
             files.files("s1"),
             vec![
@@ -441,9 +686,14 @@ mod tests {
     #[test]
     fn a_final_key_write_is_held_apart_from_the_snapshot_it_writes_into() {
         let files = Arc::new(UncommittedFiles::default());
-        files.note("cur", "flush.vortex", 1, None);
+        files.note("cur", "flush.vortex", 1, WrittenFileRecord::default());
         files.begin_final_key_write("_staging/w1", "cur", None);
-        files.note("_staging/w1", "w1_00000.vortex", 7, None);
+        files.note(
+            "_staging/w1",
+            "w1_00000.vortex",
+            7,
+            WrittenFileRecord::default(),
+        );
         assert_eq!(files.files("cur"), vec![("flush.vortex".to_string(), 1)]);
         assert_eq!(
             files.files("_staging/w1"),
@@ -471,7 +721,12 @@ mod tests {
         assert!(files.held().is_empty());
 
         files.begin_final_key_write("_staging/w2", "cur", None);
-        files.note("_staging/w2", "w2_00000.vortex", 3, None);
+        files.note(
+            "_staging/w2",
+            "w2_00000.vortex",
+            3,
+            WrittenFileRecord::default(),
+        );
         files.mark_final_key_write_committed("_staging/w2");
         assert_eq!(
             files.discard_final_key_write("_staging/w2"),
@@ -483,6 +738,45 @@ mod tests {
         );
     }
 
+    /// A pass that replaces a snapshot is held off by a write that can commit
+    /// into that snapshot only (one begun pinned, or one begun to follow
+    /// rewrites at a lineage the table has left), and by every write another
+    /// table began to follow its own rewrites, whatever snapshot it writes
+    /// into, even while both tables' lineages read the same. One that may still
+    /// follow the table's rewrites does not, until it ends.
+    #[test]
+    fn only_a_final_key_write_that_cannot_follow_holds_off_its_snapshot() {
+        let files = UncommittedFiles::default();
+        let lineage = Arc::new(AtomicU64::new(7));
+        let other_table = Arc::new(AtomicU64::new(7));
+        files.begin_final_key_write(
+            "_staging/f",
+            "cur",
+            Some(SnapshotLineageStamp::read(&lineage)),
+        );
+        assert!(!files.has_pinned_final_key_write_into("cur", &lineage));
+        assert!(files.final_key_write_follows("_staging/f", &lineage));
+        assert!(!files.final_key_write_stranded("_staging/f", &lineage));
+        assert!(files.has_pinned_final_key_write_into("cur", &other_table));
+        assert!(!files.final_key_write_stranded("_staging/f", &other_table));
+        assert!(!files.final_key_write_follows("_staging/f", &other_table));
+        assert!(files.has_pinned_final_key_write_into("other", &other_table));
+        files.begin_final_key_write("_staging/p", "cur", None);
+        assert!(files.has_pinned_final_key_write_into("cur", &lineage));
+        assert!(!files.has_pinned_final_key_write_into("other", &lineage));
+        assert!(!files.final_key_write_follows("_staging/p", &lineage));
+        files.end_final_key_write("_staging/p");
+        assert!(!files.has_pinned_final_key_write_into("cur", &lineage));
+        assert!(!files.final_key_write_stranded("_staging/p", &lineage));
+        lineage.fetch_add(1, Ordering::Release);
+        assert!(files.has_pinned_final_key_write_into("cur", &lineage));
+        assert!(!files.final_key_write_follows("_staging/f", &lineage));
+        assert!(files.final_key_write_stranded("_staging/f", &lineage));
+        files.end_final_key_write("_staging/f");
+        assert!(!files.has_pinned_final_key_write_into("cur", &lineage));
+        assert!(!files.final_key_write_follows("_staging/f", &lineage));
+    }
+
     #[test]
     fn deletion_files_are_held_until_released() {
         let files = UncommittedFiles::default();
@@ -491,6 +785,25 @@ mod tests {
         assert_eq!(
             files.held_deletion_files(),
             HashSet::from(["delete_b.arrow".to_string()])
+        );
+    }
+
+    /// The warning names the table and the file, says what a query still gets,
+    /// and how to keep pruning; it carries none of the key's values.
+    #[test]
+    fn a_file_recorded_without_its_key_warns_with_the_table_and_the_fix() {
+        assert_eq!(
+            unkeyed_file_message(
+                "events",
+                &object_store::path::Path::from("data/01b0_00000.vortex")
+            ),
+            "Cayenne table 'events' recorded data file 'data/01b0_00000.vortex' without its partition key, \
+             because the file's key value does not convert to the type of its `partition_by` expression or \
+             holds more than 1024 bytes. Queries still return every row, but read this file whatever their \
+             partition filter, and compaction does not merge it. To keep pruning, make each `partition_by` \
+             expression return its declared type, in at most 1024 bytes, for every row, for example \
+             `bucket(16, column)` over a long column: \
+             https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 }
