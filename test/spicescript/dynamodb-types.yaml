@@ -5,7 +5,8 @@ description: >
   Every DynamoDB attribute type through the connector against LocalStack:
   scalars, NULLs, string, number and binary sets, heterogeneous lists, maps
   unnested one level deep, ISO-8601 strings read as timestamps and dates,
-  and whole items folded into one JSON column. A table with a hash and a
+  and whole items folded into one JSON column. A number that does not fit
+  the type inferred from a sample fails the query instead of reading as NULL. A table with a hash and a
   range key, read federated and accelerated into Cayenne, with filters on
   keys, NULLs, nested fields and timestamps.
 
@@ -45,6 +46,18 @@ spicepod:
         - name: id
         - name: data_json
           metadata: { json_object: '*' }
+    # Types are inferred from the first two items only. One partition key
+    # makes a scan return the items in sort-key order, so the sample is the
+    # items with sk 1 and 2.
+    - from: dynamodb:nf_${sources.ddb.namespace}
+      name: nf
+      params:
+        dynamodb_aws_region: us-east-1
+        dynamodb_aws_auth: key
+        dynamodb_aws_access_key_id: test
+        dynamodb_aws_secret_access_key: test
+        endpoint_url: http://127.0.0.1:${sources.ddb.port.4566}
+        schema_infer_max_records: '2'
 
 defaults:
   cluster-partition-by: { t: id }
@@ -88,11 +101,44 @@ steps:
                 'col_map_fully_unnested': {'M': {}}, 'col_map_partially_unnested': {'M': {}}}
         item.update({k: {'NULL': True} for k in nulls})
         c.put_item(TableName=name, Item=item)
+        nf = 'nf_${sources.ddb.namespace}'
+        c.create_table(TableName=nf,
+            KeySchema=[{'AttributeName': 'pk', 'KeyType': 'HASH'}, {'AttributeName': 'sk', 'KeyType': 'RANGE'}],
+            AttributeDefinitions=[{'AttributeName': 'pk', 'AttributeType': 'S'}, {'AttributeName': 'sk', 'AttributeType': 'N'}],
+            BillingMode='PAY_PER_REQUEST')
+        c.get_waiter('table_exists').wait(TableName=nf)
+        for sk, n, big, ns in [('1', '1', '100000000000000000000', ['1', '2.5']), ('2', '2', '3', ['4']),
+                               ('3', '5.5', '4', ['5']), ('4', '100000000000000000000', '5', ['6'])]:
+            c.put_item(TableName=nf, Item={'pk': {'S': 'a'}, 'sk': {'N': sk}, 'n': {'N': n}, 'big': {'N': big}, 'ns': {'NS': ns}})
         PY
   - start: {}
   - query: SELECT count(*) AS n FROM t
     expect: { rows: [['2']] }
     eventually: 60s
+
+  # A number is an arbitrary-precision decimal, so a sample of whole numbers
+  # does not make a column integral: Int64 only when every sampled number
+  # fits it (every member of a set), else Float64. A later number that does
+  # not fit fails the query, naming the attribute and the value; it is never
+  # read as NULL.
+  - query: >-
+      SELECT column_name, data_type FROM information_schema.columns
+      WHERE table_name = 'nf' ORDER BY column_name
+    expect:
+      rows:
+        - [big, Float64]
+        - [n, Int64]
+        - [ns, List(Float64)]
+        - [pk, Utf8]
+        - [sk, Int64]
+  - query: SELECT sk, n FROM nf ORDER BY sk
+    expect-error: "attribute 'n' has the number"
+  - query: SELECT n FROM nf WHERE sk = 3
+    expect-error: "attribute 'n' has the number 5.5, which does not fit its column type Int64"
+  - query: SELECT n FROM nf WHERE sk = 4
+    expect-error: "attribute 'n' has the number 100000000000000000000, which does not fit its column type Int64"
+  - query: SELECT sk, n, big, array_sort(ns) AS ns FROM nf WHERE sk <= 2 ORDER BY sk
+    expect: { rows: [['1', '1', '100000000000000000000.0', '[1.0, 2.5]'], ['2', '2', '3.0', '[4.0]']] }
 
   # The types inferred from the items, with each map unnested one level.
   - query: >-

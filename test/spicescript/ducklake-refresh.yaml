@@ -1,5 +1,5 @@
 name: ducklake-refresh
-duration: 24s
+duration: 42s
 tags: [long]
 description: >
   A DuckLake table answers through Spice like DuckDB reading the same lake:
@@ -7,7 +7,8 @@ description: >
   bulk load and after small inserts, deletes and updates (which DuckLake may
   keep in its catalog rather than in data files). Rows inserted through Spice
   reach the lake, and the accelerations keep serving while the lake's catalog
-  is down.
+  is down. Six DuckLake datasets and a DuckLake catalog that install and
+  load the DuckDB extensions at once all load, start after start.
 
 sources:
   lake: { kind: ducklake }
@@ -18,7 +19,9 @@ variants:
   cayenne:
     datasets: { orders: { acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full } } }
   # `cayenne` with the prototype object-native Cayenne metastore.
-  cayenne-object-native: { datasets: { orders: { acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full } } }, spicepod: { runtime: { params: { cayenne_vnext: enabled } } } }
+  cayenne-object-native:
+    datasets: { orders: { acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full } } }
+    spicepod: { runtime: { params: { cayenne_vnext: enabled } } }
 
 spicepod:
   version: v1
@@ -28,6 +31,15 @@ spicepod:
     - from: ducklake:main.orders
       name: orders
       params: ${sources.lake.params}
+    # Five more DuckLake datasets and a DuckLake catalog: each loads the
+    # DuckDB extensions on its own connection, at the same time.
+    - { from: 'ducklake:main.orders', name: o2, params: '${sources.lake.params}' }
+    - { from: 'ducklake:main.orders', name: o3, params: '${sources.lake.params}' }
+    - { from: 'ducklake:main.orders', name: o4, params: '${sources.lake.params}' }
+    - { from: 'ducklake:main.orders', name: o5, params: '${sources.lake.params}' }
+    - { from: 'ducklake:main.orders', name: o6, params: '${sources.lake.params}' }
+  catalogs:
+    - { from: ducklake, name: lk, params: '${sources.lake.params}' }
 
 defaults:
   expect: { oracle: lake }
@@ -103,3 +115,62 @@ steps:
   - start-source: lake
   - query: SELECT * FROM orders
     eventually: 60s
+
+  # A cold start of the instance, three times: six datasets and the catalog
+  # install and load the DuckDB extensions at once, serialized under one
+  # lock, so none deletes another's extension files. (The extension
+  # directory is the user's: with an empty one, the harness's DuckDB library
+  # cannot autoload `icu`, which the connection needs first.)
+  - stop: {}
+  - wipe-instance-dir: {}
+  - start: {}
+  - query: SELECT count(*) AS n, sum(total) AS t FROM orders
+    eventually: 60s
+  - query: SELECT count(*) AS n, sum(total) AS t FROM o2
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - query: SELECT count(*) AS n, sum(total) AS t FROM o3
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - query: SELECT count(*) AS n, sum(total) AS t FROM o4
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - query: SELECT count(*) AS n, sum(total) AS t FROM o5
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - query: SELECT count(*) AS n, sum(total) AS t FROM o6
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - query: SELECT count(*) AS n, sum(total) AS t FROM lk.main.orders
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - stop: {}
+  - wipe-instance-dir: {}
+  - start: {}
+  - query: SELECT count(*) AS n, sum(total) AS t FROM orders
+    eventually: 60s
+  - query: SELECT count(*) AS n, sum(total) AS t FROM o2
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - query: SELECT count(*) AS n, sum(total) AS t FROM o3
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - query: SELECT count(*) AS n, sum(total) AS t FROM o4
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - query: SELECT count(*) AS n, sum(total) AS t FROM o5
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - query: SELECT count(*) AS n, sum(total) AS t FROM o6
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - query: SELECT count(*) AS n, sum(total) AS t FROM lk.main.orders
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - stop: {}
+  - wipe-instance-dir: {}
+  - start: {}
+  - query: SELECT count(*) AS n, sum(total) AS t FROM orders
+    eventually: 60s
+  - query: SELECT count(*) AS n, sum(total) AS t FROM o2
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - query: SELECT count(*) AS n, sum(total) AS t FROM o3
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - query: SELECT count(*) AS n, sum(total) AS t FROM o4
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - query: SELECT count(*) AS n, sum(total) AS t FROM o5
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - query: SELECT count(*) AS n, sum(total) AS t FROM o6
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - query: SELECT count(*) AS n, sum(total) AS t FROM lk.main.orders
+    oracle-sql: SELECT count(*) AS n, sum(total) AS t FROM orders
+  - assert-log:
+      lacks: ['Could not remove file', 'could not be loaded', 'Extension .* not found', 'install ducklake', 'load ducklake']

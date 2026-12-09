@@ -1,0 +1,67 @@
+name: iceberg-catalog-partial-load
+duration: 25s
+description: >
+  An Iceberg REST catalog with one table whose metadata file is gone still
+  registers at startup: the runtime is ready, the other table answers like
+  DuckDB reading it, and the broken table is left out with a warning that
+  names it and its cause.
+
+sources:
+  ice: { kind: iceberg }
+  # An S3 client beside the catalog's store, to delete one table's metadata.
+  s3:
+    kind: docker
+    image: python:3.12-slim
+    host-network: true
+    command: [sleep, infinity]
+    ready: python -c 'import boto3' 2>/dev/null || pip install -q --disable-pip-version-check boto3==1.40.0
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: iceberg-catalog-partial-load
+  catalogs:
+    - from: 'iceberg:${sources.ice.catalog}/v1/namespaces'
+      name: ice
+      include: ['${sources.ice.namespace}.*']
+      params: ${sources.ice.params}
+
+defaults:
+  expect: { oracle: ice }
+
+steps:
+  - source-exec:
+      ice: |
+        CREATE TABLE a (id BIGINT, v VARCHAR);
+        INSERT INTO a VALUES (1, 'one'), (2, 'two'), (3, NULL);
+        CREATE TABLE b (id BIGINT, v VARCHAR);
+        INSERT INTO b VALUES (10, 'ten');
+  # Delete every metadata file of `b`, so the catalog lists it but cannot
+  # load it.
+  - source-exec:
+      s3: |
+        python - <<'PY'
+        import boto3, re
+        endpoint = '${sources.ice.params.iceberg_s3_endpoint}'.replace('127.0.0.1', '${sources.s3.host_from_container}')
+        s3 = boto3.client('s3', endpoint_url=endpoint, region_name='us-east-1',
+                          aws_access_key_id='${sources.ice.params.iceberg_s3_access_key_id}',
+                          aws_secret_access_key='${sources.ice.params.iceberg_s3_secret_access_key}')
+        ns = '${sources.ice.namespace}'
+        keys = [o['Key'] for page in s3.get_paginator('list_objects_v2').paginate(Bucket='warehouse')
+                for o in page.get('Contents', [])]
+        gone = [k for k in keys if re.search(r'(^|/)' + ns + r'/b[^/]*/metadata/[^/]*\.metadata\.json$', k)]
+        assert gone, f'no metadata file of b among {keys}'
+        for k in gone:
+            s3.delete_object(Bucket='warehouse', Key=k)
+        print('deleted', gone)
+        PY
+  # The catalog registers, so the runtime becomes ready.
+  - start: {}
+  - query: SELECT * FROM ice.${sources.ice.namespace}.a
+    oracle-sql: SELECT * FROM a
+  - query: SELECT count(*) AS n FROM ice.${sources.ice.namespace}.b
+    expect-error: not found
+  - assert-log:
+      contains: ["Cannot load Iceberg table '[^']*\\bb', skipping it: .+"]
+  - http: { path: /v1/catalogs }
+    expect: { status: 200, body-contains: '"ice"' }

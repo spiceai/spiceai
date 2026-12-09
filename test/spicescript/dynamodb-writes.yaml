@@ -2,7 +2,9 @@ name: dynamodb-writes
 duration: 18s
 description: >
   DynamoDB through Spice: INSERT (several types) and DELETE (by key, by a
-  composite key tuple) write to the table, as a scan of it shows; and tables
+  composite key tuple) write to the table, as a scan of it shows; DELETE and
+  UPDATE change only the items their whole WHERE selects, as PostgreSQL does
+  with the same rows, and refuse a condition that does not name the key; and tables
   whose schema is not known at startup — missing, empty, declared, or
   without streams until later — register and load once they can, federated
   and through DynamoDB Streams into Cayenne. (Declared columns over a table
@@ -16,6 +18,8 @@ sources:
     ports: [4566]
     env: { SERVICES: dynamodb, AWS_DEFAULT_REGION: us-east-1 }
     ready: awslocal dynamodb list-tables
+  # The same rows as the `dml` tables, with the same DML applied: the oracle.
+  ref: { kind: postgres }
 
 # The spicepod as written, and the same with the prototype object-native
 # Cayenne metastore (`runtime.params.cayenne_vnext`) in place of SQLite.
@@ -39,6 +43,24 @@ spicepod:
       access: read_write
     - from: dynamodb:pairs_${sources.ddb.namespace}
       name: pairs
+      params:
+        dynamodb_aws_region: us-east-1
+        dynamodb_aws_auth: key
+        dynamodb_aws_access_key_id: test
+        dynamodb_aws_secret_access_key: test
+        endpoint_url: http://127.0.0.1:${sources.ddb.port.4566}
+      access: read_write
+    - from: dynamodb:dml_${sources.ddb.namespace}
+      name: dml
+      params:
+        dynamodb_aws_region: us-east-1
+        dynamodb_aws_auth: key
+        dynamodb_aws_access_key_id: test
+        dynamodb_aws_secret_access_key: test
+        endpoint_url: http://127.0.0.1:${sources.ddb.port.4566}
+      access: read_write
+    - from: dynamodb:dml2_${sources.ddb.namespace}
+      name: dml2
       params:
         dynamodb_aws_region: us-east-1
         dynamodb_aws_auth: key
@@ -146,11 +168,24 @@ steps:
         for pk, sk, v in [('a', '1', 'alpha-one'), ('a', '2', 'alpha-two'), ('b', '1', 'beta-one'), ('b', '2', 'beta-two')]:
             d.Table('pairs_' + N).put_item(Item={'pk': pk, 'sk': sk, 'v': v})
         make('emptyt', [('id', 'HASH')])
+        d.create_table(TableName='dml_' + N, KeySchema=[{'AttributeName': 'id', 'KeyType': 'HASH'}],
+            AttributeDefinitions=[{'AttributeName': 'id', 'AttributeType': 'N'}], BillingMode='PAY_PER_REQUEST').wait_until_exists()
+        for i in range(1, 9):
+            d.Table('dml_' + N).put_item(Item={'id': i, 's': 'x' if i % 2 else 'w', 'n': i * 10})
+        make('dml2', [('pk', 'HASH'), ('sk', 'RANGE')])
+        for pk, sk, v in [('a', '1', 'a1'), ('a', '2', 'a2'), ('b', '1', 'b1'), ('b', '2', 'b2')]:
+            d.Table('dml2_' + N).put_item(Item={'pk': pk, 'sk': sk, 'v': v})
         make('nostream', [('id', 'HASH')])
         make('declempty', [('id', 'HASH')])
         make('sempty', [('id', 'HASH')], stream=True)
         make('sdempty', [('id', 'HASH')], stream=True)
         PY
+  - source-exec:
+      ref: |
+        CREATE TABLE dml (id bigint PRIMARY KEY, s text, n bigint);
+        INSERT INTO dml SELECT i, CASE WHEN i % 2 = 1 THEN 'x' ELSE 'w' END, i * 10 FROM generate_series(1, 8) AS i;
+        CREATE TABLE dml2 (pk text, sk text, v text, PRIMARY KEY (pk, sk));
+        INSERT INTO dml2 VALUES ('a', '1', 'a1'), ('a', '2', 'a2'), ('b', '1', 'b1'), ('b', '2', 'b2');
   - start: { ready: false }
 
   # Writes reach the table.
@@ -182,6 +217,54 @@ steps:
   - spice-exec: DELETE FROM pairs WHERE (pk, sk) IN (('a', '1'), ('b', '2'))
   - query: SELECT pk, sk, v FROM pairs
     expect: { rows: [[a, '2', alpha-two], [b, '1', beta-one]] }
+
+  # DELETE and UPDATE change only the items the whole WHERE selects: the
+  # conditions intersect (AND, and the list of conditions) or unite (OR) as
+  # key sets. Each statement also runs on `ref`, and a scan of the table must
+  # then equal `ref`.
+  - query: SELECT id, s, n FROM dml
+    expect: { oracle: ref }
+    eventually: 30s
+  - spice-exec: DELETE FROM dml WHERE id IN (1, 2, 3) AND id = 3
+  - source-exec: { ref: "DELETE FROM dml WHERE id IN (1, 2, 3) AND id = 3" }
+  - query: SELECT id, s, n FROM dml
+    expect: { oracle: ref }
+  # Conditions that contradict each other select no item.
+  - spice-exec: DELETE FROM dml WHERE id IN (1, 2) AND id = 4
+  - source-exec: { ref: "DELETE FROM dml WHERE id IN (1, 2) AND id = 4" }
+  - query: SELECT id, s, n FROM dml
+    expect: { oracle: ref }
+  - spice-exec: UPDATE dml SET s = 'y' WHERE id IN (4, 5) OR id = 6
+  - source-exec: { ref: "UPDATE dml SET s = 'y' WHERE id IN (4, 5) OR id = 6" }
+  - query: SELECT id, s, n FROM dml
+    expect: { oracle: ref }
+  # An UPDATE of a key that does not exist creates no item.
+  - spice-exec: UPDATE dml SET s = 'y' WHERE id = 99
+  - source-exec: { ref: "UPDATE dml SET s = 'y' WHERE id = 99" }
+  - query: SELECT id, s, n FROM dml
+    expect: { oracle: ref }
+  - query: SELECT count(*) AS n FROM dml WHERE id = 99
+    expect: { rows: [['0']] }
+  # A condition that does not name the key is refused, and changes nothing.
+  - spice-exec: DELETE FROM dml WHERE s = 'x' AND n > 5
+    expect-error: true
+  - spice-exec: UPDATE dml SET s = 'z' WHERE id IN (1, 2) AND n < 30
+    expect-error: true
+  - query: SELECT id, s, n FROM dml
+    expect: { oracle: ref }
+  # A table with a sort key: `pk = .. AND sk = ..` and `sk IN (..)` name whole
+  # keys; the missing key (b, 3) is not created.
+  - spice-exec: DELETE FROM dml2 WHERE pk = 'a' AND sk = '1'
+  - source-exec: { ref: "DELETE FROM dml2 WHERE pk = 'a' AND sk = '1'" }
+  - spice-exec: UPDATE dml2 SET v = 'z' WHERE pk = 'b' AND sk IN ('1', '3')
+  - source-exec: { ref: "UPDATE dml2 SET v = 'z' WHERE pk = 'b' AND sk IN ('1', '3')" }
+  - query: SELECT pk, sk, v FROM dml2
+    expect: { oracle: ref }
+  # Only the partition key of a table with a sort key is refused.
+  - spice-exec: DELETE FROM dml2 WHERE pk = 'b'
+    expect-error: true
+  - query: SELECT pk, sk, v FROM dml2
+    expect: { oracle: ref }
 
   # Tables whose schema arrives later.
   # Declared columns over an existing empty table register at once (a missing
