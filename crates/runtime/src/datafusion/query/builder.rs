@@ -238,6 +238,7 @@ impl QueryBuilder {
         let tracker = self.emit_tracker.then(|| QueryTracker {
             accelerator_engine: self.df.accelerator_engine.clone(),
             task_history_enabled: self.df.task_history_enabled,
+            task_spans_exported: self.df.task_spans_exported,
             log_errors: self.df.query_error_logging,
             captured_output_enabled: self.df.task_history_captured_output,
             schema: None,

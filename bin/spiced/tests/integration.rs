@@ -41,6 +41,7 @@ mod odbc_driver_path;
 #[cfg(unix)]
 mod open_file_limit;
 mod otel_logs;
+mod otel_traces;
 
 /// Fails the calling test unless it runs in a process of its own.
 ///

@@ -6230,6 +6230,7 @@ mod tests {
         let tracker = QueryTracker {
             accelerator_engine: None,
             task_history_enabled: false,
+            task_spans_exported: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: false,
             schema: None,
@@ -6292,6 +6293,7 @@ mod tests {
         let tracker = QueryTracker {
             accelerator_engine: None,
             task_history_enabled: false,
+            task_spans_exported: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: false,
             schema: None,
@@ -6361,6 +6363,7 @@ mod tests {
         let tracker = QueryTracker {
             accelerator_engine: None,
             task_history_enabled: false,
+            task_spans_exported: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: false,
             schema: None,
@@ -6495,6 +6498,7 @@ mod tests {
         let tracker = QueryTracker {
             accelerator_engine: None,
             task_history_enabled: true,
+            task_spans_exported: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: true,
             schema: None,

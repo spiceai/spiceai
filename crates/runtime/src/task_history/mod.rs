@@ -42,6 +42,7 @@ use crate::accelerated::{AcceleratedTable, Retention};
 pub mod correlation;
 pub mod federated;
 pub mod otel_exporter;
+pub mod otlp_export;
 
 pub const DEFAULT_TASK_HISTORY_TABLE: &str = "task_history";
 /// Internal table name for the local (non-federated) task history table.

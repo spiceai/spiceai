@@ -29,6 +29,7 @@ opentelemetry-proto = { version = "0.32", default-features = false, features = [
     "gen-tonic-messages",
     "gen-tonic",
     "metrics",
+    "trace",
 ] }
 telemetry = { path = "../telemetry" }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

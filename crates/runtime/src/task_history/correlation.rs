@@ -296,7 +296,7 @@ fn join_propagated_trace(task_span: &Span, request_context: &RequestContext) {
         tracing::warn!("Ignoring malformed propagated trace id '{propagated}'");
         return;
     };
-    join_trace(task_span, trace_id, TRACE_JOIN_ANCHOR);
+    join_trace(task_span, trace_id, TRACE_JOIN_ANCHOR, false);
 }
 
 /// Puts `task_span` in the trace the client pinned, as a child of the
@@ -326,8 +326,10 @@ fn join_pinned_trace(task_span: &Span, request_context: &RequestContext, pinned:
     else {
         return;
     };
-    let parent = same_trace_parent_span(request_context, pinned).unwrap_or(TRACE_JOIN_ANCHOR);
-    join_trace(task_span, trace_id, parent);
+    let caller = same_trace_parent(request_context, pinned);
+    let parent = caller.map_or(TRACE_JOIN_ANCHOR, |caller| caller.span_id);
+    let unsampled = caller.is_some_and(|caller| !caller.trace_flags.is_sampled());
+    join_trace(task_span, trace_id, parent, unsampled);
 }
 
 /// Whether no span enclosing `task_span` records a `task_history` row.
@@ -346,15 +348,35 @@ fn is_task_root(task_span: &Span) -> bool {
         .unwrap_or(false)
 }
 
-/// Makes `task_span` a child of span `parent` in trace `trace_id`.
-fn join_trace(task_span: &Span, trace_id: TraceId, parent: SpanId) {
+/// The `tracestate` entry that marks a trace its caller did not sample; see
+/// [`is_caller_unsampled`].
+const CALLER_UNSAMPLED: (&str, &str) = ("spice", "unsampled");
+
+/// Whether the caller's `traceparent` did not sample the trace of the span with
+/// `span_context`, so its spans are left out of the OTLP traces export.
+///
+/// The mark is set on the remote parent of the request's first task, and every
+/// span of that trace inherits it from its parent.
+#[must_use]
+pub fn is_caller_unsampled(span_context: &SpanContext) -> bool {
+    span_context.trace_state().get(CALLER_UNSAMPLED.0) == Some(CALLER_UNSAMPLED.1)
+}
+
+/// Makes `task_span` a child of span `parent` in trace `trace_id`, marked
+/// [`is_caller_unsampled`] when `unsampled`.
+fn join_trace(task_span: &Span, trace_id: TraceId, parent: SpanId, unsampled: bool) {
+    let trace_state = if unsampled {
+        TraceState::from_key_value([CALLER_UNSAMPLED]).unwrap_or_default()
+    } else {
+        TraceState::default()
+    };
     let parent = Context::new().with_remote_span_context(SpanContext::new(
         trace_id,
         parent,
         // Whatever the caller's flags say: an unsampled task writes no row.
         TraceFlags::SAMPLED,
         true,
-        TraceState::default(),
+        trace_state,
     ));
 
     // The other errors are expected whenever there is no row to place: with
@@ -381,11 +403,19 @@ pub fn same_trace_parent_span(
     request_context: &RequestContext,
     trace_id: &str,
 ) -> Option<opentelemetry::trace::SpanId> {
+    same_trace_parent(request_context, trace_id).map(|trace_parent| trace_parent.span_id)
+}
+
+/// The caller's `traceparent`, when it belongs to `trace_id`; see
+/// [`same_trace_parent_span`].
+fn same_trace_parent<'a>(
+    request_context: &'a RequestContext,
+    trace_id: &str,
+) -> Option<&'a runtime_request_context::TraceParent> {
     request_context
         .trace_parent()
         .as_ref()
         .filter(|trace_parent| trace_parent.trace_id.to_string() == trace_id)
-        .map(|trace_parent| trace_parent.span_id)
 }
 
 /// The trace id for a task, given the `task_history` span recording it, from
@@ -516,6 +546,95 @@ mod tests {
             assert_eq!(child.span_context.trace_id(), root.span_context.trace_id());
             assert_eq!(child.parent_span_id, root.span_context.span_id());
             assert_eq!(root.parent_span_id, root_parent);
+        }
+    }
+
+    /// A caller's unsampled `traceparent` marks every span of the request's
+    /// trace — the root task and the tasks it starts, numbered by
+    /// `tracing-opentelemetry` — while they stay sampled, so task history still
+    /// records them. A sampled caller, or one whose `traceparent` names another
+    /// trace than the pinned one, marks nothing.
+    #[test]
+    fn an_unsampled_caller_marks_every_span_of_its_trace() {
+        use opentelemetry::trace::TracerProvider;
+        use opentelemetry_sdk::{
+            error::OTelSdkResult,
+            trace::{SdkTracerProvider, SpanData, SpanExporter},
+        };
+        use runtime_request_context::TraceParent;
+        use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
+
+        #[derive(Debug)]
+        struct Capture(Arc<std::sync::Mutex<Vec<SpanData>>>);
+
+        impl SpanExporter for Capture {
+            fn export(
+                &self,
+                batch: Vec<SpanData>,
+            ) -> impl std::future::Future<Output = OTelSdkResult> {
+                self.0.lock().expect("capture lock").extend(batch);
+                std::future::ready(Ok(()))
+            }
+        }
+
+        let caller = SpanId::from_hex("b7ad6b7169203331").expect("valid parent id");
+        for (traceparent_trace, flags, marked) in [
+            (PINNED, TraceFlags::default(), true),
+            (PINNED, TraceFlags::SAMPLED, false),
+            (PROPAGATED, TraceFlags::default(), false),
+        ] {
+            let spans = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let provider = SdkTracerProvider::builder()
+                .with_simple_exporter(Capture(Arc::clone(&spans)))
+                .build();
+            let subscriber = tracing_subscriber::registry().with(
+                tracing_opentelemetry::layer()
+                    .with_tracer(provider.tracer("unsampled-test"))
+                    .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                        metadata.target() == "task_history"
+                    })),
+            );
+            let request = RequestContextBuilder::new(Protocol::Http)
+                .with_client_trace_id(Some(Arc::from(PINNED)))
+                .with_trace_parent(Some(TraceParent {
+                    trace_id: TraceId::from_hex(traceparent_trace).expect("valid trace id"),
+                    span_id: caller,
+                    trace_flags: flags,
+                }))
+                .build();
+
+            tracing::subscriber::with_default(subscriber, || {
+                let root = tracing::info_span!(target: "task_history", "root");
+                let trace = begin_task_trace(&root, &request);
+                let _trace = trace.enter();
+                let _root = root.enter();
+                let child = tracing::info_span!(target: "task_history", "child");
+                let _child = child.enter();
+                let grandchild = tracing::info_span!(target: "task_history", "grandchild");
+                drop(grandchild);
+            });
+            provider.force_flush().expect("flush captured spans");
+            let spans = spans.lock().expect("capture lock");
+            let mut seen: Vec<(&str, bool, bool)> = spans
+                .iter()
+                .map(|span| {
+                    (
+                        span.name.as_ref(),
+                        is_caller_unsampled(&span.span_context),
+                        span.span_context.is_sampled(),
+                    )
+                })
+                .collect();
+            seen.sort_unstable();
+            assert_eq!(
+                seen,
+                vec![
+                    ("child", marked, true),
+                    ("grandchild", marked, true),
+                    ("root", marked, true),
+                ],
+                "traceparent {traceparent_trace} with flags {flags:?}"
+            );
         }
     }
 

@@ -1678,6 +1678,8 @@ pub struct DataFusion {
     // Permits in `query_admission_semaphore`; `None` when admission is unbounded.
     query_admission_limit: Option<usize>,
     pub(crate) task_history_enabled: bool,
+    /// Task spans are exported over OTLP; see `QueryTracker::task_spans_exported`.
+    pub(crate) task_spans_exported: bool,
     /// Which failed queries are logged; `runtime.query.log_errors`.
     pub(crate) query_error_logging: QueryErrorLogging,
     /// Whether a query's output preview is recorded: task history is enabled and the

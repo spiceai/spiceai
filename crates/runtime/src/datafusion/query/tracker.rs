@@ -36,6 +36,10 @@ pub(crate) struct QueryTracker {
     /// Metrics are recorded either way; when `false` the tracker skips only the
     /// work that table consumes: the events and the captured-output preview.
     pub(crate) task_history_enabled: bool,
+    /// Whether task spans are exported over OTLP (`traces` in
+    /// `runtime.telemetry.otel_exporter.signals`): the spans carry the query's
+    /// labels even when the task-history table is off.
+    pub(crate) task_spans_exported: bool,
     /// Which failures are logged above `debug`; `runtime.query.log_errors`.
     pub(crate) log_errors: QueryErrorLogging,
     /// Whether this query's output preview is recorded anywhere. When it is not, the
@@ -194,7 +198,7 @@ impl QueryTracker {
             }
         }
 
-        if self.task_history_enabled {
+        if self.task_history_enabled || self.task_spans_exported {
             trace_query(request_context, &self, captured_output, &datasets_label);
         }
     }
@@ -344,6 +348,7 @@ mod tests {
         let tracker = QueryTracker {
             accelerator_engine: None,
             task_history_enabled: false,
+            task_spans_exported: false,
             log_errors,
             captured_output_enabled: false,
             schema: None,

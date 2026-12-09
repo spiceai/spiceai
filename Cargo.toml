@@ -392,6 +392,7 @@ opentelemetry-http = { version = "0.32", default-features = false, features = ["
 opentelemetry-otlp = { version = "0.32", default-features = false, features = [
     "logs",
     "metrics",
+    "trace",
     "grpc-tonic",
     "http-proto",
     "reqwest-client",

@@ -119,6 +119,7 @@ pub struct DataFusionBuilder {
     query_admission_semaphore: Option<Arc<Semaphore>>,
     query_admission_limit: Option<usize>,
     task_history_enabled: bool,
+    task_spans_exported: bool,
     query_error_logging: QueryErrorLogging,
     output_preview: OutputPreview,
     caching: Option<Arc<Caching>>,
@@ -258,6 +259,7 @@ impl DataFusionBuilder {
             query_admission_semaphore: None,
             query_admission_limit: None,
             task_history_enabled: true,
+            task_spans_exported: false,
             query_error_logging: QueryErrorLogging::default(),
             output_preview: OutputPreview::Build,
             caching: None,
@@ -289,6 +291,14 @@ impl DataFusionBuilder {
     #[must_use]
     pub fn with_task_history(mut self, task_history: bool) -> Self {
         self.task_history_enabled = task_history;
+        self
+    }
+
+    /// Whether task spans are exported over OTLP, which needs each query's labels
+    /// whether or not the task-history table is on.
+    #[must_use]
+    pub fn with_task_spans_exported(mut self, exported: bool) -> Self {
+        self.task_spans_exported = exported;
         self
     }
 
@@ -1225,6 +1235,7 @@ impl DataFusionBuilder {
             query_admission_semaphore: self.query_admission_semaphore,
             query_admission_limit: self.query_admission_limit,
             task_history_enabled: self.task_history_enabled,
+            task_spans_exported: self.task_spans_exported,
             query_error_logging: self.query_error_logging,
             task_history_captured_output: self.output_preview == OutputPreview::Build,
             temp_directory: self.temp_directory.clone(),

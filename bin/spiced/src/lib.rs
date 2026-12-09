@@ -153,6 +153,7 @@ pub use spiced_args::{Args, ClientAuthMode, EnrollmentKeyArg, try_parse_from as 
 #[path = "tracing.rs"]
 mod spiced_tracing;
 pub use spiced_tracing::otel_logs;
+use spiced_tracing::otel_traces;
 mod tls;
 
 /// Registers the connector *aliases* — secondary names that reuse an existing connector's
@@ -635,6 +636,14 @@ pub async fn run(
     let otel_logs_config = telemetry_config.get().and_then(otel_logs_exporter).cloned();
     let otel_logs_sink =
         (is_executor || otel_logs_config.is_some()).then(otel_logs::LogsSink::default);
+    // `traces` in `signals` sends each task span to the same endpoint; an
+    // executor arms it from the scheduler's settings, as for logs.
+    let otel_traces_config = telemetry_config
+        .get()
+        .and_then(otel_traces_exporter)
+        .cloned();
+    let otel_traces_sink =
+        (is_executor || otel_traces_config.is_some()).then(otel_traces::TracesSink::default);
 
     spiced_tracing::init_tracing(
         app.as_ref(),
@@ -648,13 +657,26 @@ pub async fn run(
         ),
         cloud_connect_configured,
         args.service_log_dir.as_deref(),
-        otel_logs_sink.clone(),
+        spiced_tracing::OtelSinks {
+            logs: otel_logs_sink.clone(),
+            traces: otel_traces_sink.clone(),
+        },
     )
     .await
     .context(UnableToInitializeTracingSnafu)?;
 
     if let (Some(sink), Some(exporter)) = (&otel_logs_sink, &otel_logs_config) {
         start_otel_logs(
+            rt.secrets(),
+            sink,
+            exporter,
+            telemetry_config.get().map(|c| &c.properties),
+        )
+        .await;
+    }
+
+    if let (Some(sink), Some(exporter)) = (&otel_traces_sink, &otel_traces_config) {
+        start_otel_traces(
             rt.secrets(),
             sink,
             exporter,
@@ -943,15 +965,25 @@ pub async fn run(
 
     let rt = Arc::new(rt);
 
-    if is_executor && let Some(sink) = otel_logs_sink {
+    if is_executor && (otel_logs_sink.is_some() || otel_traces_sink.is_some()) {
         let telemetry_config = Arc::clone(&telemetry_config);
         let secrets = rt.secrets();
         tokio::spawn(async move {
             // Set once the executor has joined the cluster and bound the
             // scheduler's secrets, which header templates resolve through.
             let config = telemetry_config.wait().await;
-            if let Some(exporter) = otel_logs_exporter(config) {
-                start_otel_logs(secrets, &sink, exporter, Some(&config.properties)).await;
+            if let (Some(sink), Some(exporter)) = (&otel_logs_sink, otel_logs_exporter(config)) {
+                start_otel_logs(
+                    Arc::clone(&secrets),
+                    sink,
+                    exporter,
+                    Some(&config.properties),
+                )
+                .await;
+            }
+            if let (Some(sink), Some(exporter)) = (&otel_traces_sink, otel_traces_exporter(config))
+            {
+                start_otel_traces(secrets, sink, exporter, Some(&config.properties)).await;
             }
         });
     }
@@ -1596,6 +1628,14 @@ fn otel_logs_exporter(config: &TelemetryConfig) -> Option<&OtelExporterConfig> {
         .filter(|exporter| exporter.enabled && exporter.exports(OtelSignal::Logs))
 }
 
+/// The exporter that sends task spans, when `signals` includes `traces`.
+fn otel_traces_exporter(config: &TelemetryConfig) -> Option<&OtelExporterConfig> {
+    config
+        .otel_exporter
+        .as_ref()
+        .filter(|exporter| exporter.enabled && exporter.exports(OtelSignal::Traces))
+}
+
 /// `config.headers` with their secret templates resolved, ready to send.
 async fn resolve_otel_headers(
     secrets: Arc<tokio::sync::RwLock<runtime_secrets::Secrets>>,
@@ -1656,6 +1696,33 @@ async fn start_otel_logs(
             );
         }
         Err(e) => tracing::error!("Failed to initialize OTEL logs exporter: {e}"),
+    }
+}
+
+/// Starts exporting task spans to `exporter.endpoint` and reports the outcome.
+///
+/// A failure is logged and leaves trace export off: the runtime starts either
+/// way, as it does when the logs exporter cannot start.
+async fn start_otel_traces(
+    secrets: Arc<tokio::sync::RwLock<runtime_secrets::Secrets>>,
+    sink: &otel_traces::TracesSink,
+    exporter: &OtelExporterConfig,
+    properties: Option<&HashMap<String, String>>,
+) {
+    let headers = resolve_otel_headers(secrets, exporter).await;
+    let resource = exporter_resource(telemetry_properties(properties));
+    match otel_traces::start(sink, exporter, headers, &resource) {
+        Ok(()) => {
+            let protocol = if exporter.is_http() { "http" } else { "grpc" };
+            tracing::info!(
+                endpoint = %redact::redact_url_credentials(&exporter.endpoint),
+                protocol = protocol,
+                "OTEL traces exporter enabled"
+            );
+        }
+        Err(e) => tracing::error!(
+            "Failed to initialize the OTEL traces exporter, so no spans are exported. Cause: {e}"
+        ),
     }
 }
 

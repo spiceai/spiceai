@@ -425,6 +425,15 @@ impl RuntimeBuilder {
         let dataset_parallelism = spicepod_rt.dataset_load_parallelism;
 
         let task_history = spicepod_rt.task_history.enabled;
+        let task_spans_exported =
+            spicepod_rt
+                .telemetry
+                .otel_exporter
+                .as_ref()
+                .is_some_and(|exporter| {
+                    exporter.enabled
+                        && exporter.exports(spicepod::component::runtime::OtelSignal::Traces)
+                });
         let output_preview = task_history_output_preview(&spicepod_rt.task_history);
 
         let runtime_ready_state = spicepod_rt.ready_state;
@@ -719,6 +728,7 @@ impl RuntimeBuilder {
         .temp_directory(query.temp_directory)
         .spill_compression(query.spill_compression)
         .with_task_history(task_history)
+        .with_task_spans_exported(task_spans_exported)
         .with_query_error_logging(query.log_errors)
         .with_output_preview(output_preview)
         .with_caching(caching)

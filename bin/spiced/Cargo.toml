@@ -124,13 +124,15 @@ rcgen = { version = "0.14", features = ["x509-parser"] }
 # ever sees one through `runtime`.
 runtime-request-context = { path = "../../crates/runtime-request-context" }
 tempfile.workspace = true
-# The OTLP log export tests serve a real OTLP endpoint for `spiced` to send to:
-# the logs and metrics services over gRPC, and `/v1/logs` over HTTP.
+# The OTLP log and trace export tests serve a real OTLP endpoint for `spiced`
+# to send to: the logs, metrics and traces services over gRPC, and `/v1/logs`
+# and `/v1/traces` over HTTP.
 axum.workspace = true
 opentelemetry-proto = { version = "0.32", default-features = false, features = [
     "gen-tonic",
     "logs",
     "metrics",
+    "trace",
 ] }
 prost.workspace = true
 tokio-stream.workspace = true

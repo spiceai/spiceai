@@ -669,7 +669,7 @@ struct Received {
     token: Option<String>,
 }
 
-fn typed(value: Option<&Value>) -> String {
+pub(crate) fn typed(value: Option<&Value>) -> String {
     match value {
         Some(Value::StringValue(s)) => format!("string:{s}"),
         Some(Value::IntValue(i)) => format!("int:{i}"),
@@ -679,7 +679,7 @@ fn typed(value: Option<&Value>) -> String {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes
         .iter()
@@ -885,7 +885,7 @@ fn serve_http(rt: &tokio::runtime::Runtime, inbox: Inbox) -> SocketAddr {
     address
 }
 
-fn unused_local_addr() -> SocketAddr {
+pub(crate) fn unused_local_addr() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
     listener.local_addr().expect("read ephemeral address")
 }
@@ -894,7 +894,7 @@ fn unused_local_addr() -> SocketAddr {
 /// failing test cannot leave a runtime holding its ports and its instance
 /// directory for the next one.
 /// A running `spiced`, with the directory [`spiced_in`] keeps its output in.
-struct Spiced {
+pub(crate) struct Spiced {
     child: Child,
     dir: PathBuf,
 }
@@ -903,7 +903,7 @@ impl Spiced {
     /// Whether `spiced` is still running (or the status or signal it ended
     /// with), then its stdout and stderr: what a failure message needs to say
     /// why `spiced` sent nothing.
-    fn report(&mut self) -> String {
+    pub(crate) fn report(&mut self) -> String {
         let state = match self.child.try_wait() {
             Ok(Some(status)) => format!("exited: {status}"),
             Ok(None) => "still running".to_string(),
@@ -935,7 +935,7 @@ const STDERR_LOG: &str = "spiced.stderr.log";
 ///
 /// It runs in `dir`, which is also its instance directory: two runtimes in one
 /// directory refuse to start, and tests run side by side.
-fn spiced_in(dir: &Path, http: SocketAddr) -> Command {
+pub(crate) fn spiced_in(dir: &Path, http: SocketAddr) -> Command {
     let log = |name: &str| std::fs::File::create(dir.join(name)).expect("create a log file");
     let mut command = Command::new(env!("CARGO_BIN_EXE_spiced"));
     command
@@ -952,7 +952,7 @@ fn start_spiced(dir: &Path, http: SocketAddr) -> Spiced {
     spawn(&mut spiced_in(dir, http))
 }
 
-fn spawn(command: &mut Command) -> Spiced {
+pub(crate) fn spawn(command: &mut Command) -> Spiced {
     let dir = command
         .get_current_dir()
         .expect("spiced_in sets the working directory")
@@ -995,7 +995,7 @@ fn terminate(spiced: &mut Spiced) -> std::process::ExitStatus {
 
 /// A default-feature `spiced` is large; cold loading on a busy macOS builder can
 /// take tens of seconds.
-const STARTUP: Duration = Duration::from_mins(2);
+pub(crate) const STARTUP: Duration = Duration::from_mins(2);
 
 /// gRPC end to end: a running runtime's records, a failed query correlated
 /// with its `runtime.task_history` row, and the records of a graceful

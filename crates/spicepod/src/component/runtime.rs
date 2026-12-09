@@ -428,6 +428,8 @@ pub enum OtelSignal {
     Metrics,
     /// The runtime's log records, as printed to stdout.
     Logs,
+    /// A span for every task `runtime.task_history` records.
+    Traces,
 }
 
 /// Metrics only: what `otel_exporter` sent before it could send anything else,
@@ -470,7 +472,7 @@ pub enum OtelTemporality {
     LowMemory,
 }
 
-/// Configuration for pushing metrics and logs to an OpenTelemetry collector.
+/// Configuration for pushing metrics, logs, and traces to an OpenTelemetry collector.
 ///
 /// The protocol is inferred from the endpoint:
 /// - **HTTP**: When endpoint has `http://` or `https://` scheme, or contains `/v1/metrics`
@@ -504,11 +506,11 @@ pub enum OtelTemporality {
 ///   endpoint: "http://localhost:4318/v1/metrics"
 /// ```
 ///
-/// Metrics and logs:
+/// Metrics, logs, and traces:
 /// ```yaml
 /// otel_exporter:
 ///   endpoint: "otel-collector:4317"
-///   signals: [metrics, logs]
+///   signals: [metrics, logs, traces]
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -550,7 +552,7 @@ pub struct OtelExporterConfig {
     #[serde(default)]
     pub temporality: OtelTemporality,
 
-    /// What the exporter sends to `endpoint`: `metrics`, `logs`, or both.
+    /// What the exporter sends to `endpoint`: any of `metrics`, `logs`, and `traces`.
     ///
     /// Defaults to `[metrics]`. `endpoint` and `headers` apply to every signal;
     /// `push_interval`, `temporality`, and `metrics` apply to metrics only.
@@ -599,9 +601,20 @@ impl OtelExporterConfig {
     /// `endpoint` is treated as the base URL the OTLP exporter specification
     /// describes, and `/v1/logs` is appended to it. A trailing `/v1/metrics` —
     /// the form this exporter has always accepted for metrics — is removed
-    /// first, so one endpoint serves both signals. A query string is kept.
+    /// first, so one endpoint serves every signal. A query string is kept.
     #[must_use]
     pub fn logs_http_endpoint(&self) -> String {
+        self.signal_http_endpoint("/v1/logs")
+    }
+
+    /// The OTLP/HTTP URL that spans are sent to: `endpoint` as a base URL with
+    /// `/v1/traces` appended, by the same rules as [`Self::logs_http_endpoint`].
+    #[must_use]
+    pub fn traces_http_endpoint(&self) -> String {
+        self.signal_http_endpoint("/v1/traces")
+    }
+
+    fn signal_http_endpoint(&self, signal_path: &str) -> String {
         let endpoint = self.endpoint.as_str();
         let (base, query) = endpoint
             .find(['?', '#'])
@@ -611,7 +624,7 @@ impl OtelExporterConfig {
             .strip_suffix("/v1/metrics")
             .unwrap_or(base)
             .trim_end_matches('/');
-        format!("{base}/v1/logs{query}")
+        format!("{base}{signal_path}{query}")
     }
 
     /// Returns the endpoint formatted for gRPC use.
@@ -3667,10 +3680,12 @@ datasets:
 
     #[test]
     fn test_otel_exporter_signals_parsing() {
-        for (raw, metrics, logs) in [
-            ("[metrics, logs]", true, true),
-            ("[logs]", false, true),
-            ("[metrics]", true, false),
+        for (raw, metrics, logs, traces) in [
+            ("[metrics, logs]", true, true, false),
+            ("[logs]", false, true, false),
+            ("[metrics]", true, false, false),
+            ("[traces]", false, false, true),
+            ("[metrics, logs, traces]", true, true, true),
         ] {
             let config = otel_exporter_from(&format!(
                 "
@@ -3687,6 +3702,7 @@ datasets:
                 "signals={raw}"
             );
             assert_eq!(config.exports(OtelSignal::Logs), logs, "signals={raw}");
+            assert_eq!(config.exports(OtelSignal::Traces), traces, "signals={raw}");
         }
     }
 
@@ -3714,13 +3730,13 @@ datasets:
             telemetry:
                 otel_exporter:
                     endpoint: otel-collector
-                    signals: [metrics, traces]
+                    signals: [metrics, tracez]
         ",
         )
         .expect_err("a signal the exporter cannot send must be rejected");
         assert_eq!(
             err,
-            "unknown variant `traces`, expected `metrics` or `logs`"
+            "unknown variant `tracez`, expected one of `metrics`, `logs`, `traces`"
         );
     }
 
@@ -3765,6 +3781,41 @@ datasets:
                 signals: vec![OtelSignal::Logs],
             };
             assert_eq!(config.logs_http_endpoint(), expected, "endpoint={endpoint}");
+        }
+    }
+
+    /// The three rows of the traces endpoint table in the reviewed specification.
+    #[test]
+    fn test_otel_exporter_traces_endpoint() {
+        for (endpoint, http, expected) in [
+            ("otel-collector:4317", false, "http://otel-collector:4317"),
+            (
+                "http://otel-collector:4318",
+                true,
+                "http://otel-collector:4318/v1/traces",
+            ),
+            (
+                "http://otel-collector:4318/v1/metrics",
+                true,
+                "http://otel-collector:4318/v1/traces",
+            ),
+        ] {
+            let config = OtelExporterConfig {
+                enabled: true,
+                endpoint: endpoint.to_string(),
+                push_interval: "60s".to_string(),
+                metrics: vec![],
+                headers: HashMap::new(),
+                temporality: OtelTemporality::default(),
+                signals: vec![OtelSignal::Traces],
+            };
+            assert_eq!(config.is_http(), http, "endpoint={endpoint}");
+            let actual = if http {
+                config.traces_http_endpoint()
+            } else {
+                config.grpc_endpoint()
+            };
+            assert_eq!(actual, expected, "endpoint={endpoint}");
         }
     }
 

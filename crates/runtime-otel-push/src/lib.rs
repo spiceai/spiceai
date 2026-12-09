@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! OTEL push exporter for metrics and logs.
+//! OTEL push exporter for metrics, logs, and traces.
 //!
-//! This module provides functionality to push runtime metrics and log records to an
+//! This module provides functionality to push runtime metrics, log records, and spans to an
 //! OTEL collector using either gRPC or HTTP protocols. The protocol is inferred from
 //! the endpoint:
 //! - Endpoints with `http://` or `https://` scheme use HTTP protocol
@@ -39,7 +39,8 @@ use std::{
 
 use opentelemetry::logs::Severity;
 use opentelemetry_otlp::{
-    LogExporter, MetricExporter, Protocol, WithExportConfig, WithHttpConfig, WithTonicConfig,
+    LogExporter, MetricExporter, Protocol, SpanExporter, WithExportConfig, WithHttpConfig,
+    WithTonicConfig,
 };
 use opentelemetry_sdk::{
     Resource,
@@ -50,6 +51,7 @@ use opentelemetry_sdk::{
         periodic_reader_with_async_runtime::PeriodicReader,
     },
     runtime::Tokio,
+    trace::{SpanData, SpanExporter as SdkSpanExporter},
 };
 use parking_lot::Mutex;
 use reqwest::Client;
@@ -164,6 +166,9 @@ pub enum Error {
 
     #[snafu(display("Failed to create OTEL logs exporter: {message}"))]
     LogExporterCreationFailed { message: String },
+
+    #[snafu(display("Failed to create OTEL traces exporter: {message}"))]
+    SpanExporterCreationFailed { message: String },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -423,10 +428,7 @@ pub fn create_otel_log_exporter(
 #[derive(Debug)]
 pub struct ReportingLogExporter<E> {
     inner: E,
-    endpoint: String,
-    /// Records not delivered since the current outage began; `None` while the
-    /// endpoint is accepting records.
-    outage: Mutex<Option<u64>>,
+    reporter: OutageReporter,
 }
 
 impl<E> ReportingLogExporter<E> {
@@ -434,35 +436,75 @@ impl<E> ReportingLogExporter<E> {
     pub fn new(inner: E, endpoint: String) -> Self {
         Self {
             inner,
+            reporter: OutageReporter::new(ExportedSignal::Logs, endpoint),
+        }
+    }
+}
+
+/// The signal an [`OutageReporter`] reports on, which picks its messages.
+#[derive(Debug, Clone, Copy)]
+enum ExportedSignal {
+    Logs,
+    Traces,
+}
+
+/// Reports an endpoint's outages on stdout: once when exports start failing,
+/// and once, with the count of items lost, when they succeed again.
+#[derive(Debug)]
+struct OutageReporter {
+    signal: ExportedSignal,
+    endpoint: String,
+    /// Items not delivered since the current outage began; `None` while the
+    /// endpoint is accepting them.
+    outage: Mutex<Option<u64>>,
+}
+
+impl OutageReporter {
+    fn new(signal: ExportedSignal, endpoint: String) -> Self {
+        Self {
+            signal,
             endpoint,
             outage: Mutex::new(None),
         }
     }
 
-    fn observe(&self, result: &OTelSdkResult, records: u64) {
+    /// Starts reporting on an export of `items`, as a failure if it is dropped
+    /// before it finishes.
+    fn start(&self, items: usize) -> PendingExport<'_> {
+        PendingExport {
+            reporter: self,
+            items: Some(u64::try_from(items).unwrap_or(u64::MAX)),
+        }
+    }
+
+    fn observe(&self, result: &OTelSdkResult, items: u64) {
         let mut outage = self.outage.lock();
         match (result, *outage) {
             (Ok(()), None) | (Err(OTelSdkError::AlreadyShutdown), _) => {}
             (Ok(()), Some(undelivered)) => {
                 *outage = None;
                 drop(outage);
-                tracing::info!(
-                    target: DIAGNOSTICS_TARGET,
-                    "{}",
-                    log_export_recovered_message(&self.endpoint, undelivered)
-                );
+                let message = match self.signal {
+                    ExportedSignal::Logs => {
+                        log_export_recovered_message(&self.endpoint, undelivered)
+                    }
+                    ExportedSignal::Traces => {
+                        span_export_recovered_message(&self.endpoint, undelivered)
+                    }
+                };
+                tracing::info!(target: DIAGNOSTICS_TARGET, "{message}");
             }
             (Err(err), None) => {
-                *outage = Some(records);
+                *outage = Some(items);
                 drop(outage);
-                tracing::warn!(
-                    target: DIAGNOSTICS_TARGET,
-                    "{}",
-                    log_export_failed_message(&self.endpoint, err)
-                );
+                let message = match self.signal {
+                    ExportedSignal::Logs => log_export_failed_message(&self.endpoint, err),
+                    ExportedSignal::Traces => span_export_failed_message(&self.endpoint, err),
+                };
+                tracing::warn!(target: DIAGNOSTICS_TARGET, "{message}");
             }
             (Err(_), Some(undelivered)) => {
-                *outage = Some(undelivered.saturating_add(records));
+                *outage = Some(undelivered.saturating_add(items));
             }
         }
     }
@@ -470,28 +512,29 @@ impl<E> ReportingLogExporter<E> {
 
 /// An export in flight, reported as a failure if it is dropped before it
 /// finishes: the batch processor drops an export that outlives its export
-/// timeout (`OTEL_BLRP_EXPORT_TIMEOUT`), and those records are lost too.
-struct PendingExport<'a, E> {
-    exporter: &'a ReportingLogExporter<E>,
-    records: Option<u64>,
+/// timeout (`OTEL_BLRP_EXPORT_TIMEOUT`, `OTEL_BSP_EXPORT_TIMEOUT`), and those
+/// items are lost too.
+struct PendingExport<'a> {
+    reporter: &'a OutageReporter,
+    items: Option<u64>,
 }
 
-impl<E> PendingExport<'_, E> {
+impl PendingExport<'_> {
     fn finish(mut self, result: &OTelSdkResult) {
-        if let Some(records) = self.records.take() {
-            self.exporter.observe(result, records);
+        if let Some(items) = self.items.take() {
+            self.reporter.observe(result, items);
         }
     }
 }
 
-impl<E> Drop for PendingExport<'_, E> {
+impl Drop for PendingExport<'_> {
     fn drop(&mut self) {
-        if let Some(records) = self.records.take() {
-            self.exporter.observe(
+        if let Some(items) = self.items.take() {
+            self.reporter.observe(
                 &Err(OTelSdkError::InternalFailure(
                     "the export did not finish within the export timeout".to_string(),
                 )),
-                records,
+                items,
             );
         }
     }
@@ -502,10 +545,7 @@ impl<E: SdkLogExporter> SdkLogExporter for ReportingLogExporter<E> {
         &self,
         batch: LogBatch<'_>,
     ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
-        let pending = PendingExport {
-            exporter: self,
-            records: Some(u64::try_from(batch.iter().count()).unwrap_or(u64::MAX)),
-        };
+        let pending = self.reporter.start(batch.iter().count());
         let export = self.inner.export(batch);
         async move {
             let result = export.await;
@@ -529,6 +569,146 @@ impl<E: SdkLogExporter> SdkLogExporter for ReportingLogExporter<E> {
     fn set_resource(&mut self, resource: &Resource) {
         self.inner.set_resource(resource);
     }
+}
+
+/// Creates the exporter that sends spans to `config.endpoint`.
+///
+/// gRPC endpoints receive them on the OTLP traces service at the same address.
+/// HTTP endpoints receive them at [`OtelExporterConfig::traces_http_endpoint`].
+/// Spans are sent under `resource`, whatever resource the tracer provider has,
+/// and a failing endpoint is reported once per outage; see
+/// [`ReportingSpanExporter`].
+///
+/// `resolved_headers` must already have secret templates resolved, as for
+/// [`create_otel_periodic_reader`].
+///
+/// # Errors
+///
+/// Returns an error if a header cannot be sent or the exporter cannot be built.
+#[expect(
+    clippy::implicit_hasher,
+    reason = "public API accepts the standard HashMap; callers pass std::collections::HashMap<String, String>"
+)]
+pub fn create_otel_span_exporter(
+    config: &OtelExporterConfig,
+    resolved_headers: HashMap<String, String>,
+    resource: &Resource,
+) -> Result<OtlpTraceExporter> {
+    let exporter = if config.is_http() {
+        let mut builder = SpanExporter::builder()
+            .with_http()
+            .with_http_client(
+                otlp_http_client()
+                    .map_err(|message| Error::SpanExporterCreationFailed { message })?,
+            )
+            .with_endpoint(config.traces_http_endpoint())
+            .with_protocol(Protocol::HttpBinary);
+        if !resolved_headers.is_empty() {
+            builder = builder.with_headers(resolved_headers);
+        }
+        builder.build()
+    } else {
+        let mut builder = SpanExporter::builder()
+            .with_tonic()
+            .with_endpoint(config.grpc_endpoint())
+            .with_protocol(Protocol::Grpc);
+        if !resolved_headers.is_empty() {
+            builder = builder.with_metadata(
+                grpc_metadata(&resolved_headers)
+                    .map_err(|message| Error::SpanExporterCreationFailed { message })?,
+            );
+        }
+        builder.build()
+    }
+    .map_err(|e| Error::SpanExporterCreationFailed {
+        message: e.to_string(),
+    })?;
+
+    Ok(ReportingSpanExporter::new(
+        exporter,
+        config.endpoint.clone(),
+        resource,
+    ))
+}
+
+/// The exporter [`create_otel_span_exporter`] creates.
+pub type OtlpTraceExporter = ReportingSpanExporter<SpanExporter>;
+
+/// A span exporter that sends every span under one resource of its own, and
+/// tells the operator, on stdout, when its endpoint stops accepting spans and
+/// when it recovers — once per outage, as [`ReportingLogExporter`] does.
+#[derive(Debug)]
+pub struct ReportingSpanExporter<E> {
+    inner: E,
+    reporter: OutageReporter,
+}
+
+impl<E: SdkSpanExporter> ReportingSpanExporter<E> {
+    /// Wraps `inner`, which sends every span under `resource`, naming
+    /// `endpoint` in what it reports.
+    pub fn new(mut inner: E, endpoint: String, resource: &Resource) -> Self {
+        inner.set_resource(resource);
+        Self {
+            inner,
+            reporter: OutageReporter::new(ExportedSignal::Traces, endpoint),
+        }
+    }
+}
+
+impl<E: SdkSpanExporter> SdkSpanExporter for ReportingSpanExporter<E> {
+    fn export(
+        &self,
+        batch: Vec<SpanData>,
+    ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+        let pending = self.reporter.start(batch.len());
+        let export = self.inner.export(batch);
+        async move {
+            let result = export.await;
+            pending.finish(&result);
+            result
+        }
+    }
+
+    fn shutdown_with_timeout(&self, timeout: std::time::Duration) -> OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+
+    fn shutdown(&self) -> OTelSdkResult {
+        self.inner.shutdown()
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush()
+    }
+
+    /// Ignores the tracer provider's resource: spans carry the resource exported
+    /// logs and metrics carry, given to [`Self::new`], so a backend can join them.
+    fn set_resource(&mut self, _resource: &Resource) {}
+}
+
+/// What an operator reads when span export to `endpoint` starts failing.
+#[must_use]
+pub fn span_export_failed_message(endpoint: &str, cause: &OTelSdkError) -> String {
+    let endpoint = redact::redact_url_credentials(endpoint);
+    let cause = redact::redact_message_credentials(&util::single_line(&cause.to_string()));
+    format!(
+        "Failed to export traces to the OpenTelemetry endpoint '{endpoint}', so spans are dropped until it recovers. Check that the endpoint is reachable and accepts OTLP traces. Cause: {cause}. See: {OTEL_EXPORTER_DOCS_URL}"
+    )
+}
+
+/// What an operator reads when span export to `endpoint` works again after
+/// `undelivered` spans were not delivered.
+#[must_use]
+pub fn span_export_recovered_message(endpoint: &str, undelivered: u64) -> String {
+    let endpoint = redact::redact_url_credentials(endpoint);
+    let spans = if undelivered == 1 {
+        "1 span was".to_string()
+    } else {
+        format!("{undelivered} spans were")
+    };
+    format!(
+        "Trace export to the OpenTelemetry endpoint '{endpoint}' recovered; {spans} not delivered while it was failing."
+    )
 }
 
 /// What an operator reads when log export to `endpoint` starts failing.
@@ -1156,7 +1336,7 @@ mod tests {
             )]
         );
         assert_eq!(
-            *hanging.outage.lock(),
+            *hanging.reporter.outage.lock(),
             Some(1),
             "the dropped record is counted"
         );
@@ -1188,6 +1368,282 @@ mod tests {
         assert_eq!(
             log_export_recovered_message(endpoint, 3),
             "Log export to the OpenTelemetry endpoint 'http://otel-collector:4318/v1/logs?api_key=***' recovered; 3 log records were not delivered while it was failing."
+        );
+    }
+
+    fn trace_config(endpoint: String) -> OtelExporterConfig {
+        OtelExporterConfig {
+            signals: vec![OtelSignal::Traces],
+            ..log_config(endpoint)
+        }
+    }
+
+    fn one_span() -> SpanData {
+        use opentelemetry::trace::{
+            SpanContext, SpanId, SpanKind, TraceFlags, TraceId, TraceState,
+        };
+        SpanData {
+            span_context: SpanContext::new(
+                TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").expect("valid trace id"),
+                SpanId::from_hex("00f067aa0ba902b7").expect("valid span id"),
+                TraceFlags::SAMPLED,
+                false,
+                TraceState::default(),
+            ),
+            parent_span_id: SpanId::INVALID,
+            parent_span_is_remote: false,
+            span_kind: SpanKind::Server,
+            name: "sql_query".into(),
+            start_time: std::time::SystemTime::UNIX_EPOCH,
+            end_time: std::time::SystemTime::UNIX_EPOCH,
+            attributes: vec![],
+            dropped_attributes_count: 0,
+            events: opentelemetry_sdk::trace::SpanEvents::default(),
+            links: opentelemetry_sdk::trace::SpanLinks::default(),
+            status: opentelemetry::trace::Status::Unset,
+            instrumentation_scope: opentelemetry::InstrumentationScope::builder("task_history")
+                .build(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_otel_span_exporter_http_sends_to_v1_traces_with_headers() {
+        let (collector, mut requests) = serve_http_collector().await;
+
+        for endpoint in [
+            format!("{collector}/v1/metrics"),
+            collector.clone(),
+            format!("{collector}/"),
+        ] {
+            let exporter = create_otel_span_exporter(
+                &trace_config(endpoint.clone()),
+                HashMap::from([("DD-API-KEY".to_string(), "test-key".to_string())]),
+                &Resource::builder_empty().build(),
+            )
+            .unwrap_or_else(|e| panic!("HTTP span exporter for {endpoint} should build: {e}"));
+            exporter
+                .export(vec![one_span()])
+                .await
+                .unwrap_or_else(|e| panic!("export to {endpoint} should succeed: {e:?}"));
+
+            let (path, received) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("the collector should receive the export to {endpoint}")
+                    })
+                    .expect("the test collector is still running");
+            assert_eq!(path, "/v1/traces", "{endpoint}");
+            assert_eq!(
+                header(&received, "dd-api-key"),
+                Some("test-key"),
+                "{endpoint}"
+            );
+        }
+    }
+
+    /// An OTLP/gRPC traces collector that forwards every request it receives.
+    struct TracesCapture(
+        tokio::sync::mpsc::UnboundedSender<(
+            tonic::metadata::MetadataMap,
+            opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest,
+        )>,
+    );
+
+    #[tonic::async_trait]
+    impl opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::TraceService
+        for TracesCapture
+    {
+        async fn export(
+            &self,
+            request: tonic::Request<
+                opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest,
+            >,
+        ) -> std::result::Result<
+            tonic::Response<
+                opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse,
+            >,
+            tonic::Status,
+        > {
+            let metadata = request.metadata().clone();
+            self.0.send((metadata, request.into_inner())).ok();
+            Ok(tonic::Response::new(
+                opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse::default(),
+            ))
+        }
+    }
+
+    /// Spans go to the OTLP traces service with the configured metadata, under
+    /// the resource the exporter was created with — not the one the tracer
+    /// provider sets, which names the app rather than the pod.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_create_otel_span_exporter_grpc_sends_spans_under_its_own_resource() {
+        use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::TraceServiceServer;
+        use opentelemetry_proto::tonic::common::v1::any_value::Value;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the test collector");
+        let address = listener
+            .local_addr()
+            .expect("the test collector has an address");
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(TraceServiceServer::new(TracesCapture(sender)))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .expect("the test collector serves");
+        });
+
+        let mut exporter = create_otel_span_exporter(
+            &trace_config(address.to_string()),
+            HashMap::from([("api-key".to_string(), "test-key".to_string())]),
+            &Resource::builder_empty()
+                .with_attribute(opentelemetry::KeyValue::new("k8s.pod.name", "pod-a"))
+                .build(),
+        )
+        .expect("gRPC span exporter should build");
+        // What `SdkTracerProvider` does with its own resource.
+        exporter.set_resource(
+            &Resource::builder_empty()
+                .with_service_name("my-app")
+                .build(),
+        );
+        exporter
+            .export(vec![one_span()])
+            .await
+            .expect("the export should reach the test collector");
+
+        let (metadata, request) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
+                .await
+                .expect("the collector should receive the export")
+                .expect("the test collector is still running");
+        assert_eq!(
+            metadata.get("api-key").and_then(|v| v.to_str().ok()),
+            Some("test-key")
+        );
+        let resources: Vec<Vec<(String, String)>> = request
+            .resource_spans
+            .iter()
+            .map(|resource_spans| {
+                resource_spans
+                    .resource
+                    .iter()
+                    .flat_map(|resource| &resource.attributes)
+                    .map(|kv| {
+                        let value = match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
+                            Some(Value::StringValue(value)) => value.clone(),
+                            other => format!("{other:?}"),
+                        };
+                        (kv.key.clone(), value)
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            resources,
+            vec![vec![("k8s.pod.name".to_string(), "pod-a".to_string())]]
+        );
+        let names: Vec<&str> = request
+            .resource_spans
+            .iter()
+            .flat_map(|resource| &resource.scope_spans)
+            .flat_map(|scope| &scope.spans)
+            .map(|span| span.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["sql_query"]);
+    }
+
+    /// A span exporter that answers each export with the next scripted result.
+    #[derive(Debug)]
+    struct ScriptedSpanExporter(Mutex<std::collections::VecDeque<OTelSdkResult>>);
+
+    impl SdkSpanExporter for ScriptedSpanExporter {
+        fn export(
+            &self,
+            _batch: Vec<SpanData>,
+        ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+            let result = self
+                .0
+                .lock()
+                .pop_front()
+                .expect("the test scripted a result for every export");
+            async move { result }
+        }
+    }
+
+    /// A failing traces endpoint is reported once when the outage starts and
+    /// once when it ends, with the spans lost in between counted.
+    #[test]
+    fn test_reporting_span_exporter_reports_each_outage_once() {
+        let failure = || {
+            Err(OTelSdkError::InternalFailure(
+                "transport error: connection refused".to_string(),
+            ))
+        };
+        let exporter = ReportingSpanExporter::new(
+            ScriptedSpanExporter(Mutex::new(
+                [failure(), failure(), Ok(()), Ok(()), failure(), Ok(())].into(),
+            )),
+            "otel-collector:4317".to_string(),
+            &Resource::builder_empty().build(),
+        );
+
+        let lines = lines_logged_by(|| {
+            for spans in [2, 3, 1, 1, 1, 1] {
+                let _ = futures::executor::block_on(
+                    exporter.export((0..spans).map(|_| one_span()).collect()),
+                );
+            }
+        });
+
+        let failed = span_export_failed_message(
+            "otel-collector:4317",
+            &OTelSdkError::InternalFailure("transport error: connection refused".to_string()),
+        );
+        assert_eq!(
+            lines,
+            vec![
+                format!(" WARN runtime_otel_push: {failed}"),
+                " INFO runtime_otel_push: Trace export to the OpenTelemetry endpoint 'otel-collector:4317' recovered; 5 spans were not delivered while it was failing.".to_string(),
+                format!(" WARN runtime_otel_push: {failed}"),
+                " INFO runtime_otel_push: Trace export to the OpenTelemetry endpoint 'otel-collector:4317' recovered; 1 span was not delivered while it was failing.".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_span_export_messages() {
+        assert_eq!(
+            span_export_failed_message(
+                "otel-collector:4317",
+                &OTelSdkError::InternalFailure("transport error".to_string()),
+            ),
+            "Failed to export traces to the OpenTelemetry endpoint 'otel-collector:4317', so spans are dropped until it recovers. Check that the endpoint is reachable and accepts OTLP traces. Cause: Operation failed: transport error. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimetelemetryotel_exporter"
+        );
+        assert_eq!(
+            span_export_recovered_message("otel-collector:4317", 12),
+            "Trace export to the OpenTelemetry endpoint 'otel-collector:4317' recovered; 12 spans were not delivered while it was failing."
+        );
+    }
+
+    #[test]
+    fn test_span_export_messages_leave_out_endpoint_credentials() {
+        let endpoint = "http://alice:hunter2@otel-collector:4318/v1/traces?api_key=abc123";
+        assert_eq!(
+            span_export_failed_message(
+                endpoint,
+                &OTelSdkError::InternalFailure(
+                    "HTTP export to http://alice:hunter2@otel-collector:4318 failed".to_string()
+                ),
+            ),
+            "Failed to export traces to the OpenTelemetry endpoint 'http://otel-collector:4318/v1/traces?api_key=***', so spans are dropped until it recovers. Check that the endpoint is reachable and accepts OTLP traces. Cause: Operation failed: HTTP export to http://otel-collector:4318 failed. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimetelemetryotel_exporter"
+        );
+        assert_eq!(
+            span_export_recovered_message(endpoint, 3),
+            "Trace export to the OpenTelemetry endpoint 'http://otel-collector:4318/v1/traces?api_key=***' recovered; 3 spans were not delivered while it was failing."
         );
     }
 
