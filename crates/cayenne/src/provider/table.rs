@@ -5682,12 +5682,20 @@ const fn append_only_merge_bytes(tiers: &super::compaction::CompactionTiers) -> 
 ///
 /// Returns `true` only when all of:
 /// - not position-delete (position tombstones are file-path scoped),
-/// - no sort columns (subset hardlinks would break global sort attestation),
+/// - no whole-table layout to keep (`needs_whole_table_layout`: `cayenne_cluster_by`,
+///   or sort columns schema inference supplied, whose order the full rewrite
+///   chooses from observed filters at rewrite time),
 /// - no protected snapshots (those are leveled by the protected-subset path;
 ///   folding them is the full rewrite's job),
 /// - candidate has at least 2 paths (a meaningful merge) and is a proper subset
 ///   (the write-amplification win over the full rewrite), unless
 ///   `append_only`.
+///
+/// Sort columns from the spicepod do not close the gate: the subset pass sorts
+/// its candidate by them, so each file it writes is sorted. No snapshot it
+/// produces is attested as globally sorted (`current_sorted_snapshot`), because
+/// its flip clears the attestation, so no scan advertises an order the carried
+/// files do not share.
 ///
 /// `append_only` is a table with no primary key that holds no position deletes.
 /// Its subset commit carries the files appended during the encode and holds
@@ -5697,13 +5705,13 @@ const fn append_only_merge_bytes(tiers: &super::compaction::CompactionTiers) -> 
 #[must_use]
 const fn subset_rewrite_eligibility(
     is_position_delete: bool,
-    has_sort_columns: bool,
+    needs_whole_table_layout: bool,
     protected_snapshot_count: usize,
     candidate_paths: usize,
     total_current_files: usize,
     append_only: bool,
 ) -> bool {
-    if is_position_delete || has_sort_columns || protected_snapshot_count > 0 {
+    if is_position_delete || needs_whole_table_layout || protected_snapshot_count > 0 {
         return false;
     }
     candidate_paths >= 2 && (candidate_paths < total_current_files || append_only)
@@ -21332,6 +21340,46 @@ impl CayenneTableProvider {
         )
     }
 
+    /// Whether the table's layout is kept by rewriting it whole: `cluster_by`, or sort
+    /// columns the spicepod did not set.
+    fn subset_rewrite_needs_whole_table_layout(&self) -> bool {
+        self.context.has_cluster_by()
+            || (self.context.has_sort_columns() && !self.context.sort_columns_are_authoritative())
+    }
+
+    /// The spicepod's sort columns, which the subset rewrite orders its merged rows
+    /// by, or `None` when the table has none. The subset gate
+    /// ([`Self::can_subset_rewrite_current_small_files`]) admits sort columns only
+    /// from the spicepod; inferred ones and `cayenne_cluster_by` take the full rewrite.
+    fn subset_rewrite_sort_columns(&self) -> Option<Vec<String>> {
+        self.context
+            .sort_columns_are_authoritative()
+            .then(|| self.context.sort_columns().to_vec())
+    }
+
+    /// The subset rewrite's merged rows as written: `merged` ordered by
+    /// `sort_columns` into one partition, when given.
+    ///
+    /// The picked files' sorted runs are merged rather than sorted (see
+    /// [`super::sorted_runs::merge_sorted_runs`]). Each output file is a sorted
+    /// run, and the files one pass writes do not overlap each other, but no order
+    /// holds across them and the files the pass carries, so the pass
+    /// never attests the snapshot as globally sorted; a scan still reads each run
+    /// in order (see [`SortedScanOrdering::Runs`]).
+    fn subset_rewrite_output_plan(
+        &self,
+        merged: Arc<dyn ExecutionPlan>,
+        sort_columns: Option<&[String]>,
+        task_ctx: &datafusion_execution::TaskContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        match sort_columns {
+            Some(columns) => {
+                self.order_rewrite_plan(merged, &RewriteOrder::Sorted(columns.to_vec()), task_ctx)
+            }
+            None => Ok(merged),
+        }
+    }
+
     fn can_subset_rewrite_current_small_files(
         &self,
         candidate: &CompactionCandidate<&str>,
@@ -21346,7 +21394,7 @@ impl CayenneTableProvider {
                 && self.has_rows_hidden_from_file_statistics());
         subset_rewrite_eligibility(
             file_scoped_tombstones,
-            self.context.has_sort_columns() || self.context.has_cluster_by(),
+            self.subset_rewrite_needs_whole_table_layout(),
             self.protected_snapshots.load().len(),
             candidate.paths.len(),
             files.len(),
@@ -21427,10 +21475,47 @@ impl CayenneTableProvider {
         //    and re-encode into the destination alongside the hardlinked files.
         let ctx = self.create_compaction_session_context();
         let state = ctx.state();
-        let plan = match self
-            .create_snapshot_scan_plan(&state, &staging_snapshot_id, None, &[], None)
+        // A table with spicepod sort columns writes its files as sorted runs, so
+        // the scan reads each picked run in order where the files attest it, and
+        // the output plan merges them instead of sorting them.
+        let sort_columns = self.subset_rewrite_sort_columns();
+        let scan_ordering = match sort_columns
+            .as_ref()
+            .and_then(|_| self.sorted_file_order(&self.table_schema()))
+        {
+            Some(order) => SortedScanOrdering::Runs {
+                order,
+                max_partitions: super::sorted_runs::MAX_REWRITE_SORTED_RUNS,
+            },
+            None => SortedScanOrdering::None,
+        };
+        let planned = match self
+            .capture_snapshot_files_under_fence(&staging_snapshot_id)
             .await
         {
+            Ok(captured) => {
+                self.create_snapshot_scan_plan_with_config(
+                    &state,
+                    &staging_snapshot_id,
+                    None,
+                    &[],
+                    None,
+                    state.config(),
+                    scan_ordering,
+                    None,
+                    self.table_schema(),
+                    false,
+                    Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
+                    Some(&captured),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+            }
+            Err(source) => Err(source),
+        };
+        let plan = match planned {
             Ok(p) => p,
             Err(source) => {
                 cleanup_all.await;
@@ -21446,8 +21531,20 @@ impl CayenneTableProvider {
                 return Err(Error::DataFusion { source });
             }
         };
-        let stream = match datafusion_physical_plan::execute_stream(with_deletes, state.task_ctx())
-        {
+        // The merged rows are put in the spicepod's sort order, so each file this
+        // pass writes is a sorted run.
+        let to_write = match self.subset_rewrite_output_plan(
+            with_deletes,
+            sort_columns.as_deref(),
+            &state.task_ctx(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                cleanup_all.await;
+                return Err(e);
+            }
+        };
+        let stream = match datafusion_physical_plan::execute_stream(to_write, state.task_ctx()) {
             Ok(s) => s,
             Err(source) => {
                 cleanup_all.await;
@@ -21462,25 +21559,32 @@ impl CayenneTableProvider {
         // Its merge encodes on one writer, as the full rewrite does. A fan-out merge of files
         // that each filled a writer's first roll — the common shape once a table has been
         // compacted — emits as many such files as it read, so the tier it merged qualifies
-        // again at once; one writer's files grow past it.
-        let (target_partitions, estimated_bytes, write_policy) = if append_only {
-            (
-                1,
-                None,
-                super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL,
-            )
-        } else {
-            let (target_partitions, estimated_bytes) = subset_merge_write_shape(
-                false,
-                state.config().target_partitions(),
-                candidate.total_bytes,
-            );
-            (
-                target_partitions,
-                estimated_bytes,
-                super::delta_encoding::WritePolicy::MAINTENANCE,
-            )
-        };
+        // again at once; one writer's files grow past it. A sorted merge also encodes on one
+        // writer, which keeps the sorted stream in order across the files it rolls.
+        let (target_partitions, estimated_bytes, write_policy) =
+            if append_only || sort_columns.is_some() {
+                let policy = super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL;
+                // One ordered stream written serially: each file holds a slice of
+                // it in the sort columns' order, which the writer checks before
+                // the file records it.
+                let policy = if sort_columns.is_some() {
+                    policy.with_sorted_input()
+                } else {
+                    policy
+                };
+                (1, None, policy)
+            } else {
+                let (target_partitions, estimated_bytes) = subset_merge_write_shape(
+                    false,
+                    state.config().target_partitions(),
+                    candidate.total_bytes,
+                );
+                (
+                    target_partitions,
+                    estimated_bytes,
+                    super::delta_encoding::WritePolicy::MAINTENANCE,
+                )
+            };
         let write_result = self
             .write_to_snapshot(
                 stream,
@@ -44859,14 +44963,14 @@ mod tests {
     /// the current-snapshot small-file subset rewrite (P1-1).
     #[test]
     fn subset_rewrite_eligibility_covers_all_gate_branches() {
-        // Happy path: key-delete, unsorted, no protected, proper subset ≥2.
+        // Happy path: key-delete, no whole-table layout, no protected, proper subset ≥2.
         assert!(subset_rewrite_eligibility(false, false, 0, 4, 10, false));
         // Minimum candidate size (exactly 2) with one unpicked file.
         assert!(subset_rewrite_eligibility(false, false, 0, 2, 3, false));
 
         // Position-delete tables must full-rewrite.
         assert!(!subset_rewrite_eligibility(true, false, 0, 4, 10, false));
-        // Sort columns need a full ordered rewrite.
+        // `cayenne_cluster_by` and inferred sort columns need the whole-table rewrite.
         assert!(!subset_rewrite_eligibility(false, true, 0, 4, 10, false));
         // Protected snapshots are leveled by the protected-subset path.
         assert!(!subset_rewrite_eligibility(false, false, 1, 4, 10, false));
