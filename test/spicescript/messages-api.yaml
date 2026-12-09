@@ -1,0 +1,249 @@
+name: messages-api
+duration: 10s
+description: >
+  Spice serves the Anthropic Messages API on `/v1/messages` and
+  `/v1/messages/count_tokens`. An `anthropic:` model serves it natively: the
+  request reaches Anthropic with the Spicepod's system prompt first, and the
+  reply comes back in Messages shape, streamed or not. Another chat model
+  serves it by translation through chat completions: a completion that calls a
+  tool stops with `tool_use`, and a tool with `defer_loading` is offered to the
+  model only once a `tool_reference` in a tool result names it, after the
+  tools that were never deferred. On `/v1/chat/completions`, an Anthropic model
+  takes OpenAI's default of parallel tool calls, gives each streamed tool call
+  its own index, and counts the streamed usage once. It honors the client's
+  `max_tokens` when `max_completion_tokens` is unset, applies a model default
+  limit only to a request that sets neither, and sends a `developer` message
+  to Anthropic as system text. A mock server stands in for both providers.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: messages-api
+  models:
+    - from: anthropic:claude-sonnet-4-6
+      name: claude
+      params:
+        endpoint: '${sources.api.url}/v1'
+        anthropic_api_key: test
+        system_prompt: SPICEPOD-SYSTEM
+    - from: anthropic:claude-sonnet-4-6
+      name: claude_capped
+      params:
+        endpoint: '${sources.api.url}/capped/v1'
+        anthropic_api_key: test
+        anthropic_max_completion_tokens: 4096
+    - from: openai:gpt-4o-mini
+      name: gpt
+      params:
+        endpoint: '${sources.api.url}/v1'
+        openai_api_key: test
+
+steps:
+  # A later route for a path answers first, so each step that needs another answer adds it.
+  - source-exec:
+      api:
+        - &messages-json |
+          path: /v1/messages
+          headers: { content-type: application/json }
+          body: '{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"native-answer"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":2}}'
+        - |
+          path: /capped/v1/messages
+          headers: { content-type: application/json }
+          body: '{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"capped-answer"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":2}}'
+        - |
+          path: /v1/messages/count_tokens
+          headers: { content-type: application/json }
+          body: '{"input_tokens":17}'
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - start: {}
+
+  # Native: the reply is the provider's, in Messages shape; the request carries the Spicepod's
+  # system prompt.
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json, anthropic-version: '2023-06-01' }
+      body: '{"model": "claude", "max_tokens": 64, "messages": [{"role": "user", "content": "Say hello."}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /type, equals: message }
+        - { pointer: /content/0/type, equals: text }
+        - { pointer: /content/0/text, equals: native-answer }
+        - { pointer: /stop_reason, equals: end_turn }
+  - source-query: { api: json /v1/messages /system last }
+    expect: { rows: [['["SPICEPOD-SYSTEM"]']] }
+
+  # Native and streamed: two tool calls, each its own block, and the stop reason.
+  - source-exec:
+      api:
+        - &messages-two-tools |+
+          path: /v1/messages
+          headers: { content-type: text/event-stream }
+          body: |+
+            event: message_start
+            data: {"type":"message_start","message":{"id":"msg_2","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":25,"output_tokens":1}}}
+
+            event: content_block_start
+            data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_A","name":"weather","input":{}}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"city\": \"Paris\"}"}}
+
+            event: content_block_stop
+            data: {"type":"content_block_stop","index":0}
+
+            event: content_block_start
+            data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_B","name":"time","input":{}}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"zone\": \"CET\"}"}}
+
+            event: content_block_stop
+            data: {"type":"content_block_stop","index":1}
+
+            event: message_delta
+            data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":25,"output_tokens":30}}
+
+            event: message_stop
+            data: {"type":"message_stop"}
+
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json, anthropic-version: '2023-06-01' }
+      body: '{"model": "claude", "max_tokens": 64, "stream": true, "messages": [{"role": "user", "content": "Weather and time in Paris?"}], "tools": [{"name": "weather", "description": "Weather of a city", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}, {"name": "time", "description": "Time in a zone", "input_schema": {"type": "object", "properties": {"zone": {"type": "string"}}}}]}'
+    expect:
+      status: 200
+      body-matches:
+        - '(?s)"type":"tool_use","id":"toolu_A","name":"weather".*"type":"tool_use","id":"toolu_B","name":"time"'
+        - '"stop_reason":"tool_use"'
+
+  # count_tokens answers with the provider's count, and counts the Spicepod's system prompt too.
+  - http:
+      method: POST
+      path: /v1/messages/count_tokens
+      headers: { content-type: application/json, anthropic-version: '2023-06-01' }
+      body: '{"model": "claude", "messages": [{"role": "user", "content": "Count me."}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /input_tokens, equals: 17 }
+  - source-query: { api: json /v1/messages/count_tokens /system last }
+    expect: { rows: [['["SPICEPOD-SYSTEM"]']] }
+
+  # Translated: a completion that calls a tool stops with `tool_use`. The deferred `lookup` is not
+  # offered yet.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c2","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"echo","arguments":"{\"text\": \"hi\"}"}}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":5,"total_tokens":10}}'
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json, anthropic-version: '2023-06-01' }
+      body: '{"model": "gpt", "max_tokens": 64, "messages": [{"role": "user", "content": "Echo hi."}], "tools": [{"name": "lookup", "description": "Look a word up", "defer_loading": true, "input_schema": {"type": "object", "properties": {"word": {"type": "string"}}}}, {"name": "echo", "description": "Echo text", "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}}}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /stop_reason, equals: tool_use }
+        - { pointer: /content/0/type, equals: tool_use }
+        - { pointer: /content/0/name, equals: echo }
+        - { pointer: /content/0/input/text, equals: hi }
+  - source-query: { api: json /v1/chat/completions /tools/*/function/name last }
+    expect: { rows: [['["echo"]']] }
+
+  # A `tool_reference` to `lookup` in a tool result loads it: offered after `echo`.
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json, anthropic-version: '2023-06-01' }
+      body: '{"model": "gpt", "max_tokens": 64, "messages": [{"role": "user", "content": "Find the lookup tool."}, {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_S", "name": "echo", "input": {"text": "lookup"}}]}, {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_S", "content": [{"type": "tool_reference", "tool_name": "lookup"}]}]}], "tools": [{"name": "lookup", "description": "Look a word up", "defer_loading": true, "input_schema": {"type": "object", "properties": {"word": {"type": "string"}}}}, {"name": "echo", "description": "Echo text", "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}}}]}'
+    expect:
+      status: 200
+  - source-query: { api: json /v1/chat/completions /tools/*/function/name last }
+    expect: { rows: [['["echo","lookup"]']] }
+
+  # Chat completions on an Anthropic model, streamed, with two tools and no
+  # `parallel_tool_calls`: OpenAI's default (parallel calls) reaches Anthropic, so no
+  # `disable_parallel_tool_use: true`; each call has its own index; the usage, which each
+  # Anthropic event reports in total, is counted once.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude", "stream": true, "stream_options": {"include_usage": true}, "messages": [{"role": "user", "content": "Weather and time in Paris?"}], "tools": [{"type": "function", "function": {"name": "weather", "description": "Weather of a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}, {"type": "function", "function": {"name": "time", "description": "Time in a zone", "parameters": {"type": "object", "properties": {"zone": {"type": "string"}}}}}]}'
+    expect:
+      status: 200
+      body-matches:
+        - '"tool_calls":\[\{"index":0,"id":"toolu_A"'
+        - '"tool_calls":\[\{"index":1,"id":"toolu_B"'
+        - '"prompt_tokens":25,'
+      body-lacks: ['"prompt_tokens":50', '"index":0,"id":"toolu_B"']
+  - source-query: { api: json /v1/messages /tool_choice/disable_parallel_tool_use last }
+    expect: { rows: [['[]']] }
+
+  # The client's output limit reaches Anthropic: `max_tokens` alone, and `max_completion_tokens`
+  # over `max_tokens`.
+  - source-exec: { api: [*messages-json] }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude", "max_tokens": 77, "messages": [{"role": "user", "content": "Say hello."}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: native-answer }
+  - source-query: { api: json /v1/messages /max_tokens last }
+    expect: { rows: [['[77]']] }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude", "max_tokens": 77, "max_completion_tokens": 55, "messages": [{"role": "user", "content": "Say hello."}]}'
+    expect: { status: 200 }
+  - source-query: { api: json /v1/messages /max_tokens last }
+    expect: { rows: [['[55]']] }
+
+  # A model's default limit applies only to a request that sets none.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude_capped", "max_tokens": 77, "messages": [{"role": "user", "content": "Say hello."}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: capped-answer }
+  - source-query: { api: json /capped/v1/messages /max_tokens last }
+    expect: { rows: [['[77]']] }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude_capped", "messages": [{"role": "user", "content": "Say hello."}]}'
+    expect: { status: 200 }
+  - source-query: { api: json /capped/v1/messages /max_tokens last }
+    expect: { rows: [['[4096]']] }
+
+  # A `developer` message is system text, beside the `system` message.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude", "messages": [{"role": "developer", "content": "Answer in French."}, {"role": "system", "content": "Be brief."}, {"role": "user", "content": "Say hello."}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: native-answer }
+  - source-query: { api: json /v1/messages /system last }
+    expect: { rows: [['["SPICEPOD-SYSTEM\nAnswer in French.\nBe brief."]']] }

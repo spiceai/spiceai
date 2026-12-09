@@ -1,0 +1,111 @@
+name: llama-cpp-qwen3
+duration: 10s
+tags: [long]
+description: >
+  A local GGUF chat model on the llama.cpp engine. An encoder-decoder GGUF
+  (flan-t5-small) is refused while it loads, with the unsupported-architecture
+  error, and `spiced` serves the other model. A streamed answer from Qwen3,
+  which reasons, sends its reasoning in `delta.reasoning_content` chunks before
+  the answer's `content` chunks. A user message of two text parts reaches the
+  model as both parts, in order, as llama-server renders it. A second request
+  that starts with the same long system prompt reads that prefix from the KV
+  cache (`cached_tokens` above 0). Four clients that ask different questions
+  at once each get their own right answer.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: llama-cpp-qwen3
+  models:
+    - from: huggingface:huggingface.co/unsloth/Qwen3-0.6B-GGUF:50968a4468ef4233ed78cd7c3de230dd1d61a56b
+      name: qwen3
+      params:
+        # Requests that set no `reasoning_effort` answer at once, so the answers are short.
+        openai_reasoning_effort: none
+        openai_temperature: 0
+    # flan-t5-small at a pinned revision. The GGUF has no chat template, so the model names one.
+    - from: huggingface:huggingface.co/cyanic-selkie/flan-t5-small-Q8_0-GGUF:4a3fbcbbf5a0f7b2d97790ae1c987b098d64cd54
+      name: t5
+      files:
+        - path: flan-t5-small-q8_0.gguf
+      params:
+        chat_template: '{% for m in messages %}{{ m.content }}{% endfor %}'
+
+steps:
+  # `t5` fails, so `/v1/ready` stays 503: wait for the HTTP port only, then for each load.
+  - start: { ready: false, ready-timeout: 600s }
+  - assert-log:
+      contains:
+        - "Architecture 't5' in flan-t5-small-q8_0\\.gguf is not supported by this Spice release\\. Upgrade Spice, or use a GGUF of a supported architecture"
+        - "Model \\[qwen3\\] deployed, ready for inferencing"
+    eventually: 600s
+  - http: { path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/id, equals: qwen3 }
+        - { pointer: /data/0/status, equals: Ready }
+        - { pointer: /data/1/id, equals: t5 }
+        - { pointer: /data/1/status, equals: Error }
+
+  # Streamed with reasoning on: reasoning deltas first, then the answer.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "stream": true, "temperature": 0, "reasoning_effort": "high", "max_tokens": 2048, "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}]}'
+    expect:
+      status: 200
+      body-matches: '(?s)"reasoning_content":"[^"]+".*"content":"[^"]+"'
+      body-lacks: '(?s)"content":"[^"]+".*"reasoning_content":"[^"]+"'
+
+  # A message of two text parts: the question and the instruction both reach the model.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "temperature": 0, "reasoning_effort": "none", "max_tokens": 16, "messages": [{"role": "user", "content": [{"type": "text", "text": "What is 12 times 12?"}, {"type": "text", "text": "Reply with only the number."}]}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: '144' }
+
+  # The same long system prompt twice: the second request reads it from the KV cache.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "max_tokens": 8, "messages": [{"role": "system", "content": "You are a careful assistant for a warehouse inventory team. Answer every question with one short sentence. Use metric units. Never guess a number you were not given. When a question asks for a count, give the count alone. When a question asks for a name, give the name alone. Do not add greetings, apologies or explanations. Keep answers in plain text, with no lists and no formatting. If a question is unclear, answer with the single word unclear."}, {"role": "user", "content": "What is 2 plus 2?"}]}'
+    expect: { status: 200 }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "max_tokens": 8, "messages": [{"role": "system", "content": "You are a careful assistant for a warehouse inventory team. Answer every question with one short sentence. Use metric units. Never guess a number you were not given. When a question asks for a count, give the count alone. When a question asks for a name, give the name alone. Do not add greetings, apologies or explanations. Keep answers in plain text, with no lists and no formatting. If a question is unclear, answer with the single word unclear."}, {"role": "user", "content": "What is 3 plus 3?"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /usage/prompt_tokens_details/cached_tokens, above: 0 }
+
+  # Four clients, four different questions at once: each answer is the one the question gets
+  # alone, first asked one at a time here.
+  - query: &q144 "SELECT ai('What is 12 times 12? Reply with only the number.', 'qwen3') AS a"
+    id: q144
+    expect: { rows: [['144']] }
+  - query: &q56 "SELECT ai('What is 7 times 8? Reply with only the number.', 'qwen3') AS a"
+    id: q56
+    expect: { rows: [['7 × 8 = 56.']] }
+  - query: &q19 "SELECT ai('What is 9 plus 10? Reply with only the number.', 'qwen3') AS a"
+    id: q19
+    expect: {}
+  - query: &q99 "SELECT ai('What is 100 minus 1? Reply with only the number.', 'qwen3') AS a"
+    id: q99
+    expect: {}
+  - load:
+      clients: 4
+      count: 16
+      queries:
+        - { sql: *q144, expect: { same-as: q144 } }
+        - { sql: *q56, expect: { same-as: q56 } }
+        - { sql: *q19, expect: { same-as: q19 } }
+        - { sql: *q99, expect: { same-as: q99 } }

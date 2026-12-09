@@ -1,0 +1,88 @@
+name: bedrock-converse-reasoning
+duration: 10s
+description: >
+  A Bedrock model's reasoning stays out of its answer: a Converse reply with a
+  `reasoningContent` block and a `text` block answers with only the text in
+  `message.content` and the reasoning in `message.reasoning_content`, so a
+  decision on that model reads one JSON answer, not two. `reasoning_effort`
+  reaches Bedrock in the shape each model family takes: adaptive thinking with
+  `output_config.effort` for Claude Sonnet 4.6, and
+  `reasoningConfig.maxReasoningEffort` for Amazon Nova 2 Lite. A mock server
+  stands in for Bedrock Runtime, reached through the AWS SDK's
+  `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`.
+
+sources:
+  api: { kind: mock-http }
+
+variants:
+  mock:
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: '${sources.api.url}'
+      AWS_ACCESS_KEY_ID: AKIDEXAMPLETEST
+      AWS_SECRET_ACCESS_KEY: test-secret
+      AWS_REGION: us-east-1
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: bedrock-converse-reasoning
+  models:
+    - from: bedrock:us.anthropic.claude-sonnet-4-6
+      name: claude
+      params: { aws_access_key_id: AKIDEXAMPLETEST, aws_secret_access_key: test-secret, aws_region: us-east-1 }
+    - from: bedrock:amazon.nova-2-lite-v1
+      name: nova
+      params: { aws_access_key_id: AKIDEXAMPLETEST, aws_secret_access_key: test-secret, aws_region: us-east-1 }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /model/us.anthropic.claude-sonnet-4-6/converse
+          headers: { content-type: application/json }
+          body: '{"output":{"message":{"role":"assistant","content":[{"reasoningContent":{"reasoningText":{"text":"First draft: {\"answers\": {\"q000\": 0.2}}","signature":"SIG-BEDROCK"}}},{"text":"{\"answers\": {\"q000\": 0.9}}"}]}},"stopReason":"end_turn","usage":{"inputTokens":3,"outputTokens":5,"totalTokens":8},"metrics":{"latencyMs":10}}'
+        - |
+          path: /model/amazon.nova-2-lite-v1/converse
+          headers: { content-type: application/json }
+          body: '{"output":{"message":{"role":"assistant","content":[{"reasoningContent":{"reasoningText":{"text":"First draft: {\"answers\": {\"q000\": 0.2}}"}}},{"text":"{\"answers\": {\"q000\": 0.9}}"}]}},"stopReason":"end_turn","usage":{"inputTokens":3,"outputTokens":5,"totalTokens":8},"metrics":{"latencyMs":10}}'
+  - start: {}
+
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude", "reasoning_effort": "high", "messages": [{"role": "user", "content": "Is the item damaged?"}]}'
+    expect:
+      status: 200
+      body-lacks: SIG-BEDROCK
+      json:
+        - { pointer: /choices/0/message/content, equals: '{"answers": {"q000": 0.9}}' }
+        - { pointer: /choices/0/message/reasoning_content, equals: 'First draft: {"answers": {"q000": 0.2}}' }
+  - source-query: { api: json /model/us.anthropic.claude-sonnet-4-6/converse /additionalModelRequestFields last }
+    expect: { rows: [['[{"output_config":{"effort":"high"},"thinking":{"type":"adaptive"}}]']] }
+
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "nova", "reasoning_effort": "high", "messages": [{"role": "user", "content": "Is the item damaged?"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: '{"answers": {"q000": 0.9}}' }
+        - { pointer: /choices/0/message/reasoning_content, equals: 'First draft: {"answers": {"q000": 0.2}}' }
+  - source-query: { api: json /model/amazon.nova-2-lite-v1/converse /additionalModelRequestFields last }
+    expect: { rows: [['[{"reasoningConfig":{"maxReasoningEffort":"high","type":"enabled"}}]']] }
+
+  # A decision reads the one answer in the text, not the draft in the reasoning.
+  - http:
+      method: POST
+      path: /v1/decisions
+      headers: { content-type: application/json }
+      body: '{"model": "claude", "input": "The package arrived with a broken screen.", "questions": [{"type": "predicate", "name": "damaged", "instructions": "Is the item damaged?"}]}'
+    expect:
+      status: 200
+      body-lacks: more than one JSON object
+      json:
+        - { pointer: /answers/0/name, equals: damaged }
+        - { pointer: /answers/0/probability, equals: 0.9 }
