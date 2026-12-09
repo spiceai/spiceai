@@ -1,7 +1,7 @@
 {
   "version": "2.2.0",
   "summary": {
-    "title": "Threat Model for Spice.ai OSS v2.0.0",
+    "title": "Threat Model for Spice.ai OSS v2.5.0",
     "owner": "Phillip LeBlanc",
     "description": "Spice.ai is a portable, open-source runtime for fast, last-mile SQL query, search, and AI inference.",
     "id": 0
@@ -121,7 +121,7 @@
             "data": {
               "type": "tm.Process",
               "name": "Spice Runtime",
-              "description": "Rust daemon exposing SQL, Flight, OpenAI-compatible, MCP, and Iceberg APIs with embedded accelerators. v2.0 adds DDL support (CREATE/DROP TABLE) for Iceberg and Cayenne catalogs, expanded DML (INSERT/UPDATE/DELETE) across Cayenne, Snowflake, Postgres, and DynamoDB plus DuckLake INSERT on read_write catalogs, async query materialization to object storage, distributed ingestion, URL Tables (opt-in SSRF surface), SMB/NFS/Sharepoint data connectors, acceleration snapshot management API, public-listener mTLS for HTTP and Flight (`runtime.tls.client_auth_mode` none/request/required) deriving `IdentitySource` as Channel/RuntimeAuth/Anonymous from the combination of mTLS and `runtime.auth`, and on-disk TLS cert hot-reload across all TLS endpoints. External authentication is `runtime.auth` API key and/or public mTLS; internal cluster authentication is mTLS.",
+              "description": "Rust daemon exposing SQL, Flight/FlightSQL (including client-supplied Substrait plans), OTLP ingest, OpenAI-, Anthropic-, and Gemini-compatible model APIs, MCP, and Iceberg discovery APIs, with Cayenne as the only accelerator (DuckDB, SQLite, Turso, PostgreSQL, and Arrow acceleration engines removed in v2.5; acceleration snapshots disabled). Without runtime.auth, requests without credentials are the full-access local operator on a loopback-only listener and read-only elsewhere. Runs as server, sidecar (Substrait federation to an upstream Spice), scheduler, or executor. Optional Spice Cloud Connect outbound control-plane stream. Serves local GGUF models through llama.cpp. External authentication is runtime.auth API key and/or public mTLS; internal cluster authentication is mTLS.",
               "outOfScope": false,
               "reasonOutOfScope": "",
               "hasOpenThreats": true,
@@ -163,7 +163,7 @@
                   "severity": "Medium",
                   "type": "Information disclosure",
                   "description": "Metadata about connected data sources is leaked through error messages, revealing sensitive infrastructure details.",
-                  "mitigation": "Review code where logs are emitted to ensure that potential sensitive information (i.e. credentials encoded in headers) is not leaked via error messages. Token redaction in debug/error output has been implemented. The /v1/spicepods endpoint returns summaries instead of full configuration to avoid leaking connection details.",
+                  "mitigation": "Review code where logs are emitted to ensure that potential sensitive information (i.e. credentials encoded in headers) is not leaked via error messages. Token redaction in debug/error output has been implemented. The /v1/spicepods endpoint returns summaries instead of full configuration to avoid leaking connection details.\n\nv2.5 update: 'DataFusion error sanitization' is no longer counted; crates/util/src/lib.rs::sanitize_datafusion_error_message only strips DataFusion's bug-report suffix. HTTP connector passwords are sent in an Authorization header and kept out of errors (v2.4.1). Unresolved ${secrets:...} references fail the dataset (v2.4.3).",
                   "modelType": "STRIDE",
                   "new": false,
                   "number": 12,
@@ -176,7 +176,7 @@
                   "severity": "Medium",
                   "type": "Elevation of privilege",
                   "description": "A user exploits a vulnerability in the SQL parser to execute arbitrary code (ACE) on the Spice runtime.",
-                  "mitigation": "Queries that would allow modifying the state of the runtime are rejected at the parsing layer. v2.0 introduces DDL (CREATE TABLE / DROP TABLE) for Iceberg and Cayenne catalogs only; DDL is validated against an allowlist of permitted catalogs and operations. SQL identifier quoting is enforced across all connectors to prevent injection via table/column names. Prepared statements with parameterized queries are used for federated execution.",
+                  "mitigation": "Queries that would allow modifying the state of the runtime are rejected at the parsing layer. v2.0 introduces DDL (CREATE TABLE / DROP TABLE) for Iceberg and Cayenne catalogs only; DDL is validated against an allowlist of permitted catalogs and operations. SQL identifier quoting is enforced across all connectors to prevent injection via table/column names. Prepared statements with parameterized queries are used for federated execution.\n\nv2.5 update: SQL nesting and expansion limits (crates/runtime-query-engine/src/sql_depth_guard.rs). Code-executing and RPC-calling UDFs require a read-write principal (crates/runtime/src/datafusion/udf.rs::is_code_executing_function). The built-in sql tool runs read-only unless the calling principal can write (crates/runtime-tools/src/builtin/sql.rs); there is no allow_writes() opt-in. The function deny list now governs federation pushdown (crates/runtime-udfs-api/src/lib.rs::FunctionSupport::denied_names).",
                   "modelType": "STRIDE",
                   "new": false,
                   "number": 14,
@@ -189,7 +189,7 @@
                   "severity": "Medium",
                   "type": "Denial of service",
                   "description": "If an attacker is able to send a payload to a Spice endpoint that is compressed, and the decompression of that payload causes Spice to run out of memory due to the payload itself having a very large/potentially unbounded size - then it could cause a denial of service. (i.e. Zipbomb)",
-                  "mitigation": "- No known Gzip attack vector and the HTTP endpoints only accept Gzip compression\n- For connecting to data sources, we rely on object_store's implementation which should protect against this.",
+                  "mitigation": "- No known Gzip attack vector and the HTTP endpoints only accept Gzip compression\n- For connecting to data sources, we rely on object_store's implementation which should protect against this.\n\nv2.5 update: OTLP gzip bodies capped at 128 MiB inflated (crates/runtime/src/otlp_receiver.rs::MAX_DECOMPRESSED_BODY_BYTES); remote response bodies bounded by size or query memory reservation with a compression-ratio check (crates/http-body-limit); HTTP request bodies capped at 128 MiB (crates/runtime-http/src/routes.rs::DEFAULT_REQUEST_BODY_LIMIT).",
                   "modelType": "STRIDE",
                   "new": false,
                   "number": 18,
@@ -241,7 +241,7 @@
                   "severity": "High",
                   "type": "Elevation of privilege",
                   "description": "HTTP/Arrow Flight/OpenAI-compatible/MCP/Iceberg APIs accept requests without built-in authentication or rate limits by default. Exposure of these endpoints beyond a trusted network allows attackers to run arbitrary queries or inference, modify runtime state, or exfiltrate data.",
-                  "mitigation": "Configure runtime.auth (API key) and/or runtime.tls.client_auth_mode=required, restrict bind addresses/firewall rules, optionally terminate behind an upstream API gateway, and apply per-endpoint rate limiting before exposing services to untrusted clients.",
+                  "mitigation": "Configure runtime.auth (API key) and/or runtime.tls.client_auth_mode=required, restrict bind addresses/firewall rules, optionally terminate behind an upstream API gateway, and apply per-endpoint rate limiting before exposing services to untrusted clients.\n\nv2.5 update: without runtime.auth, anonymous requests are full access only on loopback-only listeners and read-only elsewhere (crates/runtime-auth/src/anonymous.rs); data-changing HTTP routes require write access (crates/runtime-http/src/v1/mod.rs::require_write_access); Host/Origin policy against DNS rebinding (crates/runtime-http/src/host_policy.rs); ClusterConnectionGate refuses cluster RPCs without mTLS or the insecure flag; ClusterService also carries GetDdlCatchup.",
                   "modelType": "STRIDE",
                   "new": false,
                   "number": 23,
@@ -254,7 +254,7 @@
                   "severity": "Medium",
                   "type": "Information disclosure",
                   "description": "Verbose traces, query logs, or model prompt/response bodies may include secrets or PII that are exported to OTEL/metrics backends without redaction.",
-                  "mitigation": "Default to minimal logging, scrub sensitive fields before emission, isolate telemetry destinations, and apply retention policies/PII filtering in observability pipelines.",
+                  "mitigation": "Default to minimal logging, scrub sensitive fields before emission, isolate telemetry destinations, and apply retention policies/PII filtering in observability pipelines.\n\nv2.5 correction: anonymous telemetry cannot be disabled by configuration in OSS builds (bin/spiced/src/lib.rs::TELEMETRY_DISABLED_SETTING_IGNORED_MESSAGE); only a build without the anonymous_telemetry feature removes it. /v1/messages prompts are captured in task_history like chat prompts.",
                   "modelType": "STRIDE",
                   "new": false,
                   "number": 28,
@@ -282,7 +282,7 @@
                   "description": "v2.0 introduces CREATE TABLE and DROP TABLE DDL via FlightSQL and /v1/sql for Iceberg and Cayenne catalogs. An unauthenticated caller could create tables to exhaust storage, drop critical tables to cause data loss, or create tables pointing to attacker-controlled locations.",
                   "mitigation": "DDL is gated by catalog access mode (only catalogs with access: read_write_create accept DDL) and backend capability (currently Iceberg and Cayenne). Deploy behind authentication (API key, mTLS). Use storage-level IAM to restrict object creation. Monitor for unexpected DDL operations via task history and tracing. Consider an approval workflow or tighter access-mode policy for production environments.",
                   "modelType": "STRIDE",
-                  "new": true,
+                  "new": false,
                   "number": 31,
                   "score": ""
                 },
@@ -293,14 +293,14 @@
                   "severity": "High",
                   "type": "Tampering",
                   "description": "In v2.0, distributed ingestion allows executor nodes to write data to accelerated tables (including Cayenne). A compromised or rogue executor could inject malicious data, corrupt accelerated tables, or overwrite legitimate data during distributed ingestion.",
-                  "mitigation": "Restrict executor registration to trusted nodes via allowlisting. Run cluster communication over private networks or with mTLS. Validate ingested data schemas before commit. Use Cayenne's WAL-based staged writes to detect and roll back partial/corrupt ingestions. Monitor for data anomalies post-ingestion.",
+                  "mitigation": "Restrict executor registration to trusted nodes via allowlisting. Run cluster communication over private networks or with mTLS. Validate ingested data schemas before commit. Use Cayenne's WAL-based staged writes to detect and roll back partial/corrupt ingestions. Monitor for data anomalies post-ingestion.\n\nv2.5 note: object-native Cayenne is not used in cluster mode; cluster schedulers and executors keep the SQLite metastore (crates/accelerators/accelerator-cayenne/src/metastore.rs::metastore_type_for).",
                   "modelType": "STRIDE",
-                  "new": true,
+                  "new": false,
                   "number": 33,
                   "score": ""
                 },
                 {
-                  "id": "f8c2b6d7-0ed4-4abf-e189-3dc456a7b920",
+                  "id": "70b59bf7-9987-454d-a40d-e026a4723a7d",
                   "title": "GCS credential exposure via data connector",
                   "status": "Open",
                   "severity": "Medium",
@@ -308,7 +308,7 @@
                   "description": "The GCS data connector (Alpha) requires Google Cloud credentials for bucket access. Service account keys or application default credentials could be leaked through error messages, verbose logging, or Spicepod configuration stored in version control.",
                   "mitigation": "Use Workload Identity Federation instead of long-lived service account keys. Store credentials in runtime-secrets, not in Spicepod YAML. Review error handling to ensure credential material is not logged. Apply least-privilege IAM roles scoped to specific buckets/prefixes.",
                   "modelType": "STRIDE",
-                  "new": true,
+                  "new": false,
                   "number": 36,
                   "score": ""
                 },
@@ -317,11 +317,11 @@
                   "title": "Search filter/column injection into planner",
                   "status": "Open",
                   "severity": "Medium",
-                  "type": "DoS / Tampering",
+                  "type": "Denial of service",
                   "description": "Search request fields such as where_cond, keywords, and additional_columns flow into planning and can cause filter bypass, planning errors, or DoS if not validated.",
-                  "mitigation": "Validate and quote identifiers; constrain filters and columns; sanitize planner errors.",
+                  "mitigation": "Validate and quote identifiers; constrain filters and columns; sanitize planner errors.\n\nv2.5 update: /v1/search where conditions are covered by the SQL expression-depth limit, and keywords are capped at 512 (crates/search/src/pipeline.rs::MAX_SEARCH_KEYWORDS).",
                   "modelType": "STRIDE",
-                  "new": true,
+                  "new": false,
                   "number": 53,
                   "score": ""
                 },
@@ -334,7 +334,7 @@
                   "description": "User-controlled Databricks auth headers can confuse principal identity across Databricks-backed datasets if not scoped carefully.",
                   "mitigation": "Keep passthrough narrow and connector-specific; avoid generic credential forwarding; document scope.",
                   "modelType": "STRIDE",
-                  "new": true,
+                  "new": false,
                   "number": 58,
                   "score": ""
                 },
@@ -343,11 +343,11 @@
                   "title": "Protocol auth drift: API key enforced on HTTP but not consistently mounted on Flight/FlightSQL/gRPC/internal services",
                   "status": "Open",
                   "severity": "High",
-                  "type": "Spoofing / Elevation of privilege",
+                  "type": "Spoofing",
                   "description": "runtime.auth API-key middleware may be enforced on one protocol but missing on another (HTTP, Flight/FlightSQL, or gRPC). Equivalent drift can occur with public mTLS if client-auth enforcement isn't consistent across listeners.",
-                  "mitigation": "Verify middleware mounting on all exposed protocols; keep cluster mTLS separate from external auth; integration-test API-key and mTLS gating across HTTP, Flight, and FlightSQL.",
+                  "mitigation": "Verify middleware mounting on all exposed protocols; keep cluster mTLS separate from external auth; integration-test API-key and mTLS gating across HTTP, Flight, and FlightSQL.\n\nv2.5 update: anonymous access is applied per listener on HTTP and Flight (AnonymousAccessLayer); OTLP gRPC exports check write access (crates/runtime/src/auth/write_access.rs::ensure_otlp_grpc_write_access); Flight sessions are created after authentication and bound to their principal; TLS handshakes have a 10-second deadline (crates/runtime-tls/src/lib.rs::TLS_HANDSHAKE_TIMEOUT); Substrait plans pass the same read-only validator as SQL.",
                   "modelType": "STRIDE",
-                  "new": true,
+                  "new": false,
                   "number": 59,
                   "score": ""
                 },
@@ -360,7 +360,7 @@
                   "description": "runtime.auth API keys and verified-cert principal data (MtlsPrincipal / ChannelIdentity values such as the cert subject/SAN) can leak via logs, error messages, telemetry exporters, the task_history table, or unintended connector forwarding.",
                   "mitigation": "Redact X-API-Key and Flight-basic-auth credentials in logs; avoid logging full cert chains/subjects at non-debug levels; scrub task_history captured_context for sensitive material; review OTEL push headers for embedded secrets.",
                   "modelType": "STRIDE",
-                  "new": true,
+                  "new": false,
                   "number": 69,
                   "score": ""
                 },
@@ -371,10 +371,127 @@
                   "severity": "Medium",
                   "type": "Spoofing",
                   "description": "runtime.tls.client_auth_mode=request configures the public HTTP and Flight listeners to request a client certificate but still accept connections without one. The process-wide IdentitySource is derived from the combination of runtime.auth and the mTLS mode: when runtime.auth is configured, the cert is recorded only as a ChannelIdentity for audit and the principal still comes from the API key (RuntimeAuth); when runtime.auth is unset and mTLS is request or required, the verified cert is promoted to MtlsPrincipal (Channel). In request mode, anonymous callers continue to reach handlers regardless. An operator may believe mTLS is enforced when only opportunistic client auth is in effect.",
-                  "mitigation": "Use client_auth_mode=required for production mTLS enforcement; reserve request mode for migration/audit windows and pair it with logging that surfaces no-cert vs cert-bearing requests. Validation rejects request/required without a CA and rejects none with a CA, so configuration cannot silently downgrade to no client auth.",
+                  "mitigation": "Use client_auth_mode=required for production mTLS enforcement; reserve request mode for migration/audit windows and pair it with logging that surfaces no-cert vs cert-bearing requests. Validation rejects request/required without a CA and rejects none with a CA, so configuration cannot silently downgrade to no client auth.\n\nv2.5 update: client_auth: request without runtime.auth logs a startup warning (bin/spiced/src/lib.rs); an anonymous request on a non-loopback listener is read-only (see #76).",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 75,
+                  "score": ""
+                },
+                {
+                  "id": "14b78bda-23e4-499f-85c0-b2436bca2b5a",
+                  "title": "Without runtime.auth, any co-located process on loopback is the full-access local operator",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Elevation of privilege",
+                  "description": "With runtime.auth unset, a request without credentials on a loopback-only listener, and with no forwarding header, is served as the local operator with read_write access. Every container in a Kubernetes pod, an application sidecar, or any local user shares that loopback interface.",
+                  "mitigation": "Implemented: full access only on loopback-only listeners (crates/runtime-auth/src/anonymous.rs::AnonymousAccess::of_listener), not for requests with Forwarded/X-Forwarded-For/X-Real-IP/Via (is_forwarded); read-only elsewhere; Host/Origin policy (crates/runtime-http/src/host_policy.rs::check_request_origin); /v1/tools and /v1/mcp still require runtime.auth.\n\nResidual: co-located code is trusted as the operator; a local reverse proxy that adds no forwarding header makes remote callers the operator. Configure runtime.auth wherever untrusted code shares the host or pod.",
                   "modelType": "STRIDE",
                   "new": true,
-                  "number": 75,
+                  "number": 76,
+                  "score": ""
+                },
+                {
+                  "id": "d2634d8f-3ee8-4e2f-9688-fc0d2492baa0",
+                  "title": "OTLP ingest appends rows to, and adds columns to, any writable dataset named like a metric",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Tampering",
+                  "description": "OTLP metric exports write each metric to a writable dataset whose bare name equals the client-supplied metric name, in addition to otlp_metrics sink datasets, and can add attribute columns when the dataset's on_schema_change allows it.",
+                  "mitigation": "Implemented: write access required on HTTP (require_write_access) and gRPC (ensure_otlp_grpc_write_access); target must be writable (crates/runtime/src/opentelemetry.rs::Service::try_write_metric).\n\nResidual: a second write path into writable datasets for write-capable callers that bypasses SQL-level review (unverified, code inspection only).",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 80,
+                  "score": ""
+                },
+                {
+                  "id": "3bc6e33a-743c-43e0-9351-60ab2db3cf12",
+                  "title": "OTLP ingest exhausts storage or memory (no rate limit, no cardinality cap)",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Denial of service",
+                  "description": "OTLP logs and metrics are appended to Cayenne sink datasets. Exports are not rate limited, and there is no cap on distinct series or attribute columns.",
+                  "mitigation": "Implemented: 128 MiB request bodies, 128 MiB inflated gzip, 4M decoded values, 4 concurrent decodes (crates/runtime/src/otlp_receiver.rs), per-batch caps (opentelemetry_store.rs, opentelemetry_logs.rs).\n\nResidual: no rate limit on OTLP over HTTP or gRPC (the Flight write limit covers DoPut only); no retention unless acceleration.retention_period is set.",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 81,
+                  "score": ""
+                },
+                {
+                  "id": "763ab298-8535-45f6-ad78-d363266136e3",
+                  "title": "Results cache serves one caller's results to another, or a client-supplied Spice-Cache-Key serves stale or wrong results",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Information disclosure",
+                  "description": "Cached query results could be served across principals, and a client-supplied Spice-Cache-Key could be used to collide with or pin cached entries.",
+                  "mitigation": "Implemented: per-principal cache namespaces (crates/runtime-request-context/src/context.rs::namespace); client keys scoped by a hash of the Authorization header and mixed with the query key (scoped_client_supplied_cache_key, crates/cache/src/key.rs::CacheKey::ClientSupplied); Vary headers (crates/runtime-http/src/v1/mod.rs::attach_cache_headers).\n\nResidual: anonymous callers and the loopback operator share the Public namespace by design; a client-key hit skips plan-volatility checks, so non-deterministic queries can be served older results within the caller's own namespace.",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 82,
+                  "score": ""
+                },
+                {
+                  "id": "f1a88f0f-cd62-424e-bae7-767fd258afb6",
+                  "title": "Client-supplied Substrait plans bypass the SQL-text parser's nesting and expansion limits",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Denial of service",
+                  "description": "Flight SQL accepts CommandStatementSubstraitPlan on every runtime role. The v2.4.2 SQL nesting, CTE-expansion, and grouping-set limits run on SQL text and were not found on the Substrait path.",
+                  "mitigation": "Implemented: empty plans and type-variation extensions rejected (crates/runtime/src/flight/flightsql/statement_substrait_plan.rs); gRPC decode limit (runtime.flight.max_message_size, default 100 MiB); read-only validator for read-only callers; tables and functions resolve exactly as for SQL.\n\nResidual: no Spice-level depth or expansion limit on Substrait plans (unverified, code inspection only).",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 83,
+                  "score": ""
+                },
+                {
+                  "id": "6d9323ae-71ba-411d-8dfb-f43b82a91061",
+                  "title": "Sidecar's upstream API key, and query results, exposed on a plaintext http:// upstream link",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Information disclosure",
+                  "description": "A sidecar (spiced --role sidecar) holds an API key for an upstream Spice runtime and sends Substrait plans and receives results over Flight. http:// endpoints are accepted as plaintext.",
+                  "mitigation": "Implemented: grpc:// refused (crates/runtime/src/dataconnector/spiceai.rs::ensure_supported_endpoint_scheme); TLS and mTLS client parameters available; inline client keys are secret parameters; sidecars refuse DDL (sidecar_ddl_error) and cold-tier object-storage settings.\n\nResidual: plaintext http:// upstream is allowed; a compromised application pod exposes the sidecar's upstream credential.",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 84,
+                  "score": ""
+                },
+                {
+                  "id": "e32c890c-92ec-4f5b-ac2d-6a73ee7be4c6",
+                  "title": "Malicious GGUF model file or chat template exploits native parsing or template rendering",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Tampering",
+                  "description": "llama.cpp parses GGUF weight files in C/C++ through FFI, and Spice renders the Jinja chat template a model file carries. Weights come from the Hugging Face Hub or any local path in the Spicepod.",
+                  "mitigation": "Implemented: Hub downloads checked against Hub-reported SHA-256/SHA-1 (crates/huggingface-hub/src/download.rs); token sent only to the Hub origin and marked sensitive (crates/huggingface-hub/src/client.rs); redirect SSRF checks; pickle formats refused (crates/llms/src/chat/mod.rs::reject_unsafe_weight_formats); context and concurrency caps (crates/llms-llamacpp/src/lib.rs); distributed llama.cpp RPC requires --allow-insecure-connections.\n\nResidual: native parsing outside Rust memory safety; unpinned revisions can change between starts; no execution budget found for template rendering (unverified, code inspection only). Treat model files as code.",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 86,
+                  "score": ""
+                },
+                {
+                  "id": "b051cc69-f8b0-417c-a041-d7a1ddcd4f63",
+                  "title": "PostgreSQL CDC: Spice holds REPLICATION privilege, creates durable slots and publications, and trusts a persisted LSN position",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Tampering",
+                  "description": "PostgreSQL CDC creates durable logical replication slots and publications on the source, bulk-loads under REPEATABLE READ, and persists an applied-LSN watermark with the acceleration.",
+                  "mitigation": "Implemented: slot names validated (crates/data_components/src/postgres_replication/config.rs::validate_replication_slot_name); inconsistent recorded positions force a rebuild (crates/data_components/src/postgres_replication/mod.rs::rebuild_cause); resume from the server's confirmed flush LSN.\n\nResidual: the source credential needs REPLICATION and publication rights; abandoned or stalled slots retain WAL on the source; a recorded LSN altered within the slot's valid window passes the checks (unverified, code inspection only).",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 87,
+                  "score": ""
+                },
+                {
+                  "id": "d938a44b-d81f-4722-8a39-afa27f137c66",
+                  "title": "Spice Cloud Connect control plane, or a stolen enrollment identity, delivers Spicepod changes and secrets",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Spoofing",
+                  "description": "An enrolled runtime (spiced --token) keeps an outbound mTLS control-plane stream through which the control plane can deploy Spicepod changes and deliver secrets.",
+                  "mitigation": "Implemented: off unless enrolled (crates/runtime-cloud-connect/src/lib.rs); mutual TLS with a control-plane CA; enrollment key Debug redacted (crates/spiced-args).\n\nResidual: the control plane is part of the root of trust for enrolled runtimes; protection of identity and delivered-secret material on disk is not modeled here and needs review under the encryption review policy.",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 88,
                   "score": ""
                 }
               ]
@@ -453,94 +570,6 @@
             "connector": "smooth",
             "data": {
               "type": "tm.Flow",
-              "name": "",
-              "description": "",
-              "outOfScope": false,
-              "reasonOutOfScope": "",
-              "hasOpenThreats": false,
-              "isBidirectional": true,
-              "isEncrypted": false,
-              "isPublicNetwork": false,
-              "protocol": "In-memory Arrow",
-              "threats": []
-            },
-            "id": "25b3a98a-0e28-4d2b-bf74-bede05ce95eb",
-            "labels": [
-              ""
-            ],
-            "source": {
-              "cell": "910108ef-e112-4d35-869a-55bae2e7e631"
-            },
-            "target": {
-              "cell": "f32481b0-efee-44f0-991f-ad091abceba2"
-            },
-            "vertices": [
-              {
-                "x": 390,
-                "y": 330
-              }
-            ]
-          },
-          {
-            "shape": "flow",
-            "attrs": {
-              "line": {
-                "stroke": "#333333",
-                "targetMarker": {
-                  "name": "block"
-                },
-                "sourceMarker": {
-                  "name": "block"
-                },
-                "strokeDasharray": null
-              }
-            },
-            "width": 200,
-            "height": 100,
-            "zIndex": 10,
-            "connector": "smooth",
-            "data": {
-              "type": "tm.Flow",
-              "name": "Data Flow",
-              "description": "",
-              "outOfScope": false,
-              "reasonOutOfScope": "",
-              "hasOpenThreats": false,
-              "isBidirectional": true,
-              "isEncrypted": false,
-              "isPublicNetwork": false,
-              "protocol": "",
-              "threats": []
-            },
-            "id": "fb051e3e-9e0f-4158-87c4-610a8435286e",
-            "source": {
-              "cell": "f32481b0-efee-44f0-991f-ad091abceba2"
-            },
-            "target": {
-              "cell": "03fb0ac1-ff87-46cc-8c51-f75357f8d350"
-            },
-            "vertices": []
-          },
-          {
-            "shape": "flow",
-            "attrs": {
-              "line": {
-                "stroke": "#333333",
-                "targetMarker": {
-                  "name": "block"
-                },
-                "sourceMarker": {
-                  "name": "block"
-                },
-                "strokeDasharray": null
-              }
-            },
-            "width": 200,
-            "height": 100,
-            "zIndex": 10,
-            "connector": "smooth",
-            "data": {
-              "type": "tm.Flow",
               "name": "Data Flow",
               "description": "",
               "outOfScope": false,
@@ -559,46 +588,6 @@
             },
             "target": {
               "cell": "03fb0ac1-ff87-46cc-8c51-f75357f8d350"
-            }
-          },
-          {
-            "shape": "flow",
-            "attrs": {
-              "line": {
-                "stroke": "#333333",
-                "targetMarker": {
-                  "name": "block"
-                },
-                "sourceMarker": {
-                  "name": "block"
-                },
-                "strokeDasharray": null
-              }
-            },
-            "width": 200,
-            "height": 100,
-            "zIndex": 10,
-            "connector": "smooth",
-            "data": {
-              "type": "tm.Flow",
-              "name": "Data Flow",
-              "description": "",
-              "outOfScope": false,
-              "reasonOutOfScope": "",
-              "hasOpenThreats": false,
-              "isBidirectional": true,
-              "isEncrypted": false,
-              "isPublicNetwork": false,
-              "protocol": "",
-              "threats": []
-            },
-            "id": "fa7ba349-b32b-4435-bf04-62dc4c148cd9",
-            "source": {
-              "x": 459,
-              "y": 330
-            },
-            "target": {
-              "cell": "81367a19-0ccf-4772-b2fe-55f1232cd67f"
             }
           },
           {
@@ -749,10 +738,23 @@
                   "severity": "Medium",
                   "type": "Information disclosure",
                   "description": "Hosted model and embedding providers are called with API keys. A compromised runtime, verbose logs, or replay of this channel can expose keys or allow attackers to trigger costly inference at scale.",
-                  "mitigation": "Store provider keys in runtime-secrets, avoid logging headers/bodies, enforce egress allowlists and rate limits, and rotate provider credentials regularly.",
+                  "mitigation": "Store provider keys in runtime-secrets, avoid logging headers/bodies, enforce egress allowlists and rate limits, and rotate provider credentials regularly.\n\nv2.5 update: surface extended to /v1/messages, /v1/messages/count_tokens, /v1beta/models, and /v1/decisions (see #85); /v1/predict routes removed.",
                   "modelType": "STRIDE",
                   "new": false,
                   "number": 25,
+                  "score": ""
+                },
+                {
+                  "id": "6d314bf1-7fa4-40ae-9098-93ae987e863a",
+                  "title": "/v1/messages and /v1beta/models extend the model surface: anonymous model spend and server-side tool execution",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Elevation of privilege",
+                  "description": "The Anthropic- and Gemini-compatible routes sit on the same router as chat completions without require_auth_configured. With runtime.auth unset, a read-only anonymous caller can invoke models and drive read-only Spice tools; prompts are captured in task_history.",
+                  "mitigation": "Implemented: same auth chain as /v1/chat/completions; sql tool read-only for callers without write access; tool_recursion_limit (default 10); 128 MiB body limit; stored task-history text capped at 1 MiB (crates/runtime/src/task_history/mod.rs::MAX_STORED_TEXT_BYTES).\n\nResidual: no runtime.auth requirement and no per-caller rate limit; anthropic-beta headers forwarded on native pass-through.",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 85,
                   "score": ""
                 }
               ]
@@ -763,45 +765,6 @@
             },
             "target": {
               "cell": "7e3894d9-f316-4f7b-bcec-7be3d95b34c1"
-            }
-          },
-          {
-            "shape": "flow",
-            "attrs": {
-              "line": {
-                "stroke": "#333333",
-                "targetMarker": {
-                  "name": "block"
-                },
-                "sourceMarker": {
-                  "name": "block"
-                },
-                "strokeDasharray": null
-              }
-            },
-            "width": 200,
-            "height": 100,
-            "zIndex": 10,
-            "connector": "smooth",
-            "data": {
-              "type": "tm.Flow",
-              "name": "Snapshot Download",
-              "description": "",
-              "outOfScope": false,
-              "reasonOutOfScope": "",
-              "hasOpenThreats": true,
-              "isBidirectional": false,
-              "isEncrypted": true,
-              "isPublicNetwork": true,
-              "protocol": "HTTPS/S3",
-              "threats": []
-            },
-            "id": "4de5fd32-1f5b-40d2-8c79-5f64f0338a2c",
-            "source": {
-              "cell": "27af5e68-7bba-4d32-8b5d-f073f73ff9f2"
-            },
-            "target": {
-              "cell": "910108ef-e112-4d35-869a-55bae2e7e631"
             }
           },
           {
@@ -825,7 +788,7 @@
             "data": {
               "type": "tm.Flow",
               "name": "Cluster Control Plane",
-              "description": "gRPC communication between the Spice runtime and the Ballista scheduler, and between scheduler and executors. Network connections are executor-initiated (executor connects to scheduler); the gRPC stream itself is bidirectional. Scheduler\u2192executor messages carry privileged commands (UpdatePartitions, CancelTasks, PollNow); executor\u2192scheduler messages carry Heartbeat (every 10s) and metrics. Includes SchedulerGrpcServer (Ballista task dispatch) and ClusterService (GetAppDefinition, ExpandSecret, GetSchedulers, GetTaskHistory, GetMetrics, ControlStream, AllocateInitialPartitions RPCs per crates/runtime-proto/proto/spice.proto). Previously, GetAppDefinition and ExpandSecret were Flight Actions on the public port (50051); they are now served only on the internal mTLS-protected port (50052).",
+              "description": "gRPC communication between the Spice runtime and the Ballista scheduler, and between scheduler and executors. Network connections are executor-initiated (executor connects to scheduler); the gRPC stream itself is bidirectional. Scheduler→executor messages carry privileged commands (UpdatePartitions, CancelTasks, PollNow); executor→scheduler messages carry Heartbeat (every 10s) and metrics. Includes SchedulerGrpcServer (Ballista task dispatch) and ClusterService (GetAppDefinition, ExpandSecret, GetSchedulers, GetTaskHistory, GetMetrics, ControlStream, AllocateInitialPartitions RPCs per crates/runtime-proto/proto/spice.proto). Previously, GetAppDefinition and ExpandSecret were Flight Actions on the public port (50051); they are now served only on the internal mTLS-protected port (50052).",
               "outOfScope": false,
               "reasonOutOfScope": "",
               "hasOpenThreats": true,
@@ -853,10 +816,10 @@
                   "status": "Open",
                   "severity": "High",
                   "type": "Tampering",
-                  "description": "The bidirectional gRPC control stream carries privileged scheduler\u2192executor commands (UpdatePartitions reassigns data ownership, CancelTasks aborts query execution, PollNow triggers immediate task polling) and executor\u2192scheduler messages (Heartbeat every 10s for session liveness, periodic metrics reports). Without mTLS, an attacker could inject control-stream messages to reassign partitions to attacker-controlled nodes, cancel legitimate queries, or spoof heartbeats/metrics to keep stale sessions alive or poison scheduler state.",
+                  "description": "The bidirectional gRPC control stream carries privileged scheduler→executor commands (UpdatePartitions reassigns data ownership, CancelTasks aborts query execution, PollNow triggers immediate task polling) and executor→scheduler messages (Heartbeat every 10s for session liveness, periodic metrics reports). Without mTLS, an attacker could inject control-stream messages to reassign partitions to attacker-controlled nodes, cancel legitimate queries, or spoof heartbeats/metrics to keep stale sessions alive or poison scheduler state.",
                   "mitigation": "Enable built-in mTLS to authenticate both sides of the control stream. Deploy control-stream endpoints on the internal port (50052) not reachable from external networks. Monitor for unexpected control-stream commands via cluster observability. Implement command-level validation and rate limiting on the scheduler side.",
                   "modelType": "STRIDE",
-                  "new": true,
+                  "new": false,
                   "number": 41,
                   "score": ""
                 }
@@ -913,47 +876,6 @@
           },
           {
             "position": {
-              "x": 300,
-              "y": 370
-            },
-            "size": {
-              "width": 100,
-              "height": 60
-            },
-            "attrs": {
-              "text": {
-                "text": "Embedded \nDuckDB"
-              },
-              "topLine": {
-                "strokeWidth": 1.5,
-                "strokeDasharray": null
-              },
-              "bottomLine": {
-                "strokeWidth": 1.5,
-                "strokeDasharray": null
-              }
-            },
-            "visible": true,
-            "shape": "store",
-            "zIndex": 13,
-            "id": "f32481b0-efee-44f0-991f-ad091abceba2",
-            "data": {
-              "type": "tm.Store",
-              "name": "Embedded \nDuckDB",
-              "description": "",
-              "outOfScope": false,
-              "reasonOutOfScope": "",
-              "hasOpenThreats": false,
-              "isALog": false,
-              "isEncrypted": false,
-              "isSigned": false,
-              "storesCredentials": false,
-              "storesInventory": true,
-              "threats": []
-            }
-          },
-          {
-            "position": {
               "x": 46.99999999999993,
               "y": 270.0000000000001
             },
@@ -988,47 +910,6 @@
           },
           {
             "position": {
-              "x": 410,
-              "y": 370
-            },
-            "size": {
-              "width": 120,
-              "height": 60
-            },
-            "attrs": {
-              "text": {
-                "text": "Embedded SQLite"
-              },
-              "topLine": {
-                "strokeWidth": 1.5,
-                "strokeDasharray": null
-              },
-              "bottomLine": {
-                "strokeWidth": 1.5,
-                "strokeDasharray": null
-              }
-            },
-            "visible": true,
-            "shape": "store",
-            "zIndex": 15,
-            "id": "81367a19-0ccf-4772-b2fe-55f1232cd67f",
-            "data": {
-              "type": "tm.Store",
-              "name": "Embedded SQLite",
-              "description": "",
-              "outOfScope": false,
-              "reasonOutOfScope": "",
-              "hasOpenThreats": false,
-              "isALog": false,
-              "isEncrypted": false,
-              "isSigned": false,
-              "storesCredentials": false,
-              "storesInventory": false,
-              "threats": []
-            }
-          },
-          {
-            "position": {
               "x": 430,
               "y": 460
             },
@@ -1038,7 +919,7 @@
             },
             "attrs": {
               "text": {
-                "text": "Cayenne Accelerator\n(Vortex + SQLite)"
+                "text": "Cayenne Accelerator (Vortex; SQLite or object-native metastore)"
               },
               "topLine": {
                 "strokeWidth": 1.5,
@@ -1055,8 +936,8 @@
             "id": "5c1a6f0c-3b1b-4b8c-bc2d-0c05345d52a6",
             "data": {
               "type": "tm.Store",
-              "name": "Cayenne Accelerator (Vortex + SQLite)",
-              "description": "Multi-file acceleration format combining Vortex columnar data and SQLite metadata. v2.0 RC adds staged WAL writes, DDL support, and distributed ingestion.",
+              "name": "Cayenne Accelerator (Vortex; SQLite or object-native metastore)",
+              "description": "Cayenne, the only acceleration engine in v2.5. Metastore is local SQLite by default; with runtime.params.cayenne_vnext: enabled (outside cluster mode) the catalog, WALs, checkpoints, leases, and Vortex data files live in runtime.state.location (see Object Storage).",
               "outOfScope": false,
               "reasonOutOfScope": "",
               "hasOpenThreats": false,
@@ -1163,7 +1044,7 @@
             },
             "attrs": {
               "text": {
-                "text": "Acceleration Snapshots / Object Storage"
+                "text": "Object Storage (state location, async results)"
               },
               "topLine": {
                 "strokeWidth": 1.5,
@@ -1180,8 +1061,8 @@
             "id": "27af5e68-7bba-4d32-8b5d-f073f73ff9f2",
             "data": {
               "type": "tm.Store",
-              "name": "Acceleration Snapshots / Object Storage",
-              "description": "Remote S3/GCS/object storage (or local file://) for snapshot bootstrap, Cayenne/Vortex artifacts, async query results (jobs/{job_id}/chunk_N.arrow with 12h default TTL), DuckLake data files, scheduler registry records (schedulers/{scheduler_id}.json), cluster metadata (metadata/cluster.json), job state (jobs/{job_id}.json), and partition metadata (accelerations/partitions/{table}.json). Uses ETag-based optimistic concurrency control (OCC) for state coordination.",
+              "name": "Object Storage (state location, async results)",
+              "description": "Remote S3/GCS/Azure object storage (or local file://) holding: object-native Cayenne state under <location>/cayenne/v1/ (catalog head and WAL, per-dataset head/WAL/checkpoints/data files/leases, transaction intents) when cayenne_vnext is enabled; async query results (jobs/{job_id}/chunk_N.arrow with 12h default TTL); DuckLake data files; cluster state (scheduler registry, cluster metadata, job state, partition metadata). All coordination uses conditional writes (If-None-Match / If-Match) through object_store_occ. Spice does not encrypt or sign these objects; confidentiality and integrity at rest rest on bucket IAM and bucket encryption.",
               "outOfScope": false,
               "reasonOutOfScope": "",
               "hasOpenThreats": true,
@@ -1190,7 +1071,47 @@
               "isSigned": false,
               "storesCredentials": false,
               "storesInventory": true,
-              "threats": []
+              "threats": [
+                {
+                  "id": "c79831a2-7716-4e48-bf9f-734f67fa6672",
+                  "title": "Tampering with object-native Cayenne state in the bucket changes query results or destroys accelerated data",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "description": "Under cayenne_vnext, the state prefix holds the authoritative catalog, WALs, checkpoints, and data files. An identity with write access to the prefix can rewrite them, recompute the unkeyed BLAKE3 digests, delete objects, or corrupt the dataset registry.",
+                  "mitigation": "Implemented: dataset-scoped store refuses keys outside the dataset prefix (crates/cayenne/src/dataset_storage.rs::DatasetScopedStore); BLAKE3 digests on metastore blobs and WAL (crates/cayenne/src/metastore/state_reader.rs); unknown actions or features refuse the dataset; fenced head commits.\n\nResidual: digests detect corruption, not tampering; no check found that a recorded table path stays inside the location; registry corruption could lead the unnamed-folder reclaim to delete legitimate folders (unverified, code inspection only). Integrity rests on bucket IAM; restrict write access to the writer and enable versioning or object lock.",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 77,
+                  "score": ""
+                },
+                {
+                  "id": "442fa51f-ddda-412d-b7c3-4652ebb0bd3c",
+                  "title": "Accelerated data and its disk cache readable at rest by anyone with read access to the state prefix or host",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Information disclosure",
+                  "description": "Spice applies no encryption at rest to object-native Cayenne state and exposes no server-side-encryption parameter for the state location. Every replica needs read access to the whole prefix.",
+                  "mitigation": "Implemented: S3 builder Debug redacts key, secret, and session token (crates/aws-sdk-credential-bridge/src/object_store_builder.rs); disk cache directory 0700 and files 0600 (crates/object-store-cache/src/util.rs).\n\nResidual: confidentiality depends on bucket policy and default bucket encryption; allow_http permits plaintext to S3-compatible endpoints.",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 78,
+                  "score": ""
+                },
+                {
+                  "id": "3d81f2ec-48e8-41dd-9171-4f887251ed84",
+                  "title": "Split-brain or lost commits when the state store does not enforce conditional writes, or a stale writer is not fenced",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Tampering",
+                  "description": "Object-native Cayenne relies on create-if-absent and compare-and-swap writes and on lease-generation fencing at the head for single-writer safety.",
+                  "mitigation": "Implemented: conditional_put never downgrades to an unconditional write (crates/object_store_occ/src/conditional.rs); startup refuses stores that ignore conditional writes when runtime.state is set (crates/runtime-state-location/src/check.rs::check_location); head CAS fences stale lease generations (crates/object_store_occ/src/headlog/mod.rs).\n\nResidual: the default .spice/data location is not probed; no guard found making Cayenne's store wait for the probe (unverified, code inspection only); the local-directory lock is advisory and copy/rename/multipart bypass it.",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 79,
+                  "score": ""
+                }
+              ]
             }
           },
           {
@@ -1229,7 +1150,7 @@
               "privilegeLevel": "",
               "threats": [
                 {
-                  "id": "f1a2b3c4-d5e6-7890-abcd-ef1234567891",
+                  "id": "87ab2ab9-34e7-4d93-992a-41496103514f",
                   "title": "Secret forwarding interception via ExpandSecret RPC",
                   "status": "Open",
                   "severity": "High",
@@ -1237,7 +1158,7 @@
                   "description": "The scheduler serves secret values to executors via the ExpandSecret gRPC RPC on the internal port (50052). Secrets are transmitted in cleartext within the gRPC payload. Without mTLS, an attacker with network access could intercept ExpandSecret responses to capture data source credentials, API keys, and other secrets held in the scheduler's secret store.",
                   "mitigation": "Enable built-in mTLS for cluster communication (required by default; opt-out only via --allow-insecure-connections). Restrict network access to port 50052. Apply least-privilege secret scoping so executors only receive secrets required for their assigned partitions. Rotate secrets regularly. Monitor ExpandSecret call patterns for anomalies.",
                   "modelType": "STRIDE",
-                  "new": true,
+                  "new": false,
                   "number": 40,
                   "score": ""
                 }
@@ -1280,7 +1201,7 @@
               "privilegeLevel": "",
               "threats": [
                 {
-                  "id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+                  "id": "87cb04ee-699d-4fc7-ab95-4bd16b5aebf9",
                   "title": "Executor data exfiltration via distributed ingestion",
                   "status": "Open",
                   "severity": "High",
@@ -1288,7 +1209,7 @@
                   "description": "v2.0 executors now perform distributed ingestion, reading from data sources and writing to accelerated tables. A compromised executor could exfiltrate source data during ingestion, or redirect writes to an attacker-controlled destination.",
                   "mitigation": "Restrict executor network egress to only required data sources and object storage. Use IAM roles/instance profiles scoped to specific resources. Audit executor activity via cluster observability metrics. Run executors in isolated network segments.",
                   "modelType": "STRIDE",
-                  "new": true,
+                  "new": false,
                   "number": 37,
                   "score": ""
                 },
@@ -1301,7 +1222,7 @@
                   "description": "During distributed query execution, intermediate shuffle data (partial query results exchanged between executors) is held in executor memory, local disk, or object storage in Arrow IPC or Vortex format. A compromised executor or an attacker with access to the executor's filesystem or object storage prefix could read sensitive intermediate results that would not otherwise be accessible.",
                   "mitigation": "Enable mTLS for all inter-executor data exchange (Flight shuffle). Use encrypted local storage for shuffle spill files. Apply short TTLs and automatic cleanup for shuffle artifacts in object storage. Restrict executor filesystem access and object storage prefixes with least-privilege IAM.",
                   "modelType": "STRIDE",
-                  "new": true,
+                  "new": false,
                   "number": 43,
                   "score": ""
                 }
@@ -1504,13 +1425,52 @@
             "target": {
               "cell": "27af5e68-7bba-4d32-8b5d-f073f73ff9f2"
             }
+          },
+          {
+            "shape": "flow",
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "targetMarker": {
+                  "name": "block"
+                },
+                "sourceMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            },
+            "width": 200,
+            "height": 100,
+            "zIndex": 10,
+            "connector": "smooth",
+            "data": {
+              "type": "tm.Flow",
+              "name": "Cayenne State (conditional writes)",
+              "description": "Object-native Cayenne catalog, WAL, checkpoints, leases, and data files (cayenne_vnext). HTTPS to S3; allow_http permits plaintext to S3-compatible endpoints; file:// locations are local.",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "isBidirectional": true,
+              "isEncrypted": true,
+              "isPublicNetwork": true,
+              "protocol": "HTTPS/S3",
+              "threats": []
+            },
+            "id": "654a64e9-ca2d-4c68-8e45-6a8620a3ea68",
+            "source": {
+              "cell": "910108ef-e112-4d35-869a-55bae2e7e631"
+            },
+            "target": {
+              "cell": "27af5e68-7bba-4d32-8b5d-f073f73ff9f2"
+            }
           }
         ],
-        "description": "Models the components involved in federated query, acceleration, LLM inference, DDL operations, async query execution, and distributed execution for the Spice runtime v2.0."
+        "description": "Models the components involved in federated query, Cayenne acceleration (including object-native state in object storage), LLM inference (hosted and local), OTLP ingest, DDL operations, async query execution, and distributed execution for the Spice runtime v2.5."
       }
     ],
     "diagramTop": 2,
     "reviewer": "Spice AI Engineering Team",
-    "threatTop": 75
+    "threatTop": 88
   }
 }
