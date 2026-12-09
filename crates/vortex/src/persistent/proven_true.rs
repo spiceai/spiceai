@@ -743,6 +743,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::similar_names,
+        reason = "the dictionary types are named by their key types, which differ by a letter"
+    )]
     fn accepted_casts_are_total_and_keep_order() {
         let ns_utc = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
         let us_utc = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
