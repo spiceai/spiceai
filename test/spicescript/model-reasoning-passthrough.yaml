@@ -1,5 +1,5 @@
 name: model-reasoning-passthrough
-duration: 10s
+duration: 1s
 description: >
   A chat model's reasoning reaches the client as `reasoning_content`, under
   that one name, from an OpenAI-compatible upstream that names it `reasoning`

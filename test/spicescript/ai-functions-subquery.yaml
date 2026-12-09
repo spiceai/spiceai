@@ -1,5 +1,5 @@
 name: ai-functions-subquery
-duration: 10s
+duration: 3s
 description: >
   A required constant of an AI function (the labels of `ai_classify`, the
   condition of `ai_if`) can be an uncorrelated scalar subquery: Spice computes

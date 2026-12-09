@@ -1,5 +1,5 @@
 name: bedrock-converse-reasoning
-duration: 10s
+duration: 1s
 description: >
   A Bedrock model's reasoning stays out of its answer: a Converse reply with a
   `reasoningContent` block and a `text` block answers with only the text in

@@ -1,5 +1,5 @@
 name: model-load-retry
-duration: 10s
+duration: 7s
 description: >
   A model that the provider refuses at load is loaded again in the background
   until the provider accepts it, so `/v1/ready` becomes 200 without a restart.

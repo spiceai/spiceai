@@ -1,5 +1,5 @@
 name: model-response-bounds
-duration: 10s
+duration: 2s
 description: >
   Spice reads at most 256 MiB from a hosted model endpoint: a non-streamed
   answer larger than that once decoded is refused, and a stream ends with an

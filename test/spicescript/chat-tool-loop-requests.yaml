@@ -1,5 +1,5 @@
 name: chat-tool-loop-requests
-duration: 10s
+duration: 1s
 description: >
   The requests Spice's tool loop sends to a chat model. A Spicepod
   `tool_choice: required` default forces a call on the first round only; the

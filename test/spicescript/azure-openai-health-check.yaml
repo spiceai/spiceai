@@ -1,5 +1,5 @@
 name: azure-openai-health-check
-duration: 10s
+duration: 1s
 description: >
   The health check an Azure OpenAI model sends at load limits its reply with
   the parameter its `api-version` accepts: `max_completion_tokens` from

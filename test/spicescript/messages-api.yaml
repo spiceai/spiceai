@@ -1,5 +1,5 @@
 name: messages-api
-duration: 10s
+duration: 1s
 description: >
   Spice serves the Anthropic Messages API on `/v1/messages` and
   `/v1/messages/count_tokens`. An `anthropic:` model serves it natively: the

@@ -1,5 +1,5 @@
 name: llama-cpp-qwen3
-duration: 10s
+duration: 7s
 tags: [long]
 description: >
   A local GGUF chat model on the llama.cpp engine. An encoder-decoder GGUF
