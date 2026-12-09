@@ -1076,8 +1076,11 @@ impl ExecutionPlan for SubstraitExec {
         if let Some(request) = runtime_request_context::resolve_request_context(&context, false) {
             propagated_trace_id = request.settled_trace_id().cloned();
             if let Some(parent) = request.trace_parent() {
+                // Sent as sampled (`01`), as the Flight SQL connector sends it
+                // (`crate::flightsql::trace_parent_from_task_context`).
+                let parent = format!("00-{}-{}-01", parent.trace_id, parent.span_id);
                 client = client
-                    .with_trace_header(TRACEPARENT_HEADER, &parent.to_string())
+                    .with_trace_header(TRACEPARENT_HEADER, &parent)
                     .map_err(|error| DataFusionError::External(Box::new(error)))?;
             }
             if let Some(trace_id) = request.client_trace_id() {

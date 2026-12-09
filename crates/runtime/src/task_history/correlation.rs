@@ -420,7 +420,6 @@ mod tests {
                 builder = builder.with_trace_parent(Some(TraceParent {
                     trace_id: pinned,
                     span_id: caller,
-                    trace_flags: TraceFlags::SAMPLED,
                 }));
             }
             let request = builder.build();

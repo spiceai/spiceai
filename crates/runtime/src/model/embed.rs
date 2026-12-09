@@ -225,11 +225,10 @@ pub async fn try_to_embedding(
             from: "model2vec".to_string(),
         }),
         EmbeddingPrefix::SpiceAi => {
-            let typed = embedding_params::spiceai::SpiceAiEmbeddingParams::try_from_params_with_secret_sources(
+            let typed = embedding_params::spiceai::SpiceAiEmbeddingParams::try_from_params(
                 &component_name,
                 params,
                 &secrets,
-                &secret_sources,
             )
             .await
             .map_err(params_err)?;
