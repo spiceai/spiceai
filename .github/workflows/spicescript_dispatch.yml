@@ -199,6 +199,9 @@ jobs:
         with:
           username: ${{ vars.DOCKERHUB_ORGANIZATION }}
 
+      - name: Configure apt mirrors
+        uses: $/.github/actions/configure-apt
+
       - name: Install the AWS CLI
         run: |
           command -v unzip >/dev/null || { sudo apt-get update && sudo apt-get install -y unzip; }

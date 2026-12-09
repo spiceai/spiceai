@@ -3,6 +3,9 @@ description: Install the independent SQLite CLI oracle and pinned SQLite ADBC dr
 runs:
   using: composite
   steps:
+    - name: Configure apt mirrors
+      uses: $/.github/actions/configure-apt
+
     - name: Install SQLite CLI and ADBC driver
       shell: bash
       run: |
