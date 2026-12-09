@@ -16,6 +16,7 @@ mod pushdown_differential;
 mod reader;
 mod segment_cache;
 mod sink;
+mod sorted_file;
 mod source;
 mod stream;
 mod upload;
@@ -40,6 +41,7 @@ pub use segment_cache::{
     install_process_segment_cache, process_segment_cache_capacity_bytes,
     register_segment_cache_metrics,
 };
+pub use sorted_file::{SortedColumn, SortedFileOrder};
 pub use source::VortexSource;
 pub use upload::FileUpload;
 pub use write_observer::VortexWriteObserver;
@@ -1552,6 +1554,88 @@ mod tests {
             "a null element leaves a text list selecting its other three"
         );
 
+        Ok(())
+    }
+
+    /// A write in a sorted order records the order in its files' footers only for rows in that
+    /// order. Rows out of order, within a batch or across two, fail the write, and none of its
+    /// files is left behind to be read as sorted.
+    #[tokio::test]
+    async fn a_sorted_write_attests_only_rows_in_order() -> anyhow::Result<()> {
+        use std::sync::Arc;
+
+        use datafusion::arrow::array::{Int64Array, RecordBatch};
+        use datafusion::arrow::compute::SortOptions;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::dataframe::DataFrameWriteOptions;
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use futures::TryStreamExt;
+        use object_store::path::Path;
+
+        use crate::{SortedColumn, SortedFileOrder, VortexFormat};
+
+        let ctx = TestSessionContext::default();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let order = SortedFileOrder::new(vec![SortedColumn {
+            name: "id".to_string(),
+            options: SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        }])
+        .expect("an order over one column");
+        let format =
+            Arc::new(VortexFormat::new(VortexSession::default()).with_sorted_files(order.clone()));
+
+        let cases: [(&str, Vec<Vec<i64>>, bool); 3] = [
+            ("in_order", vec![vec![1, 2, 2], vec![3, 5]], true),
+            ("within_a_batch", vec![vec![1, 3, 2, 5]], false),
+            ("across_batches", vec![vec![1, 2], vec![0, 3]], false),
+        ];
+        for (name, batches, in_order) in cases {
+            let config =
+                ListingTableConfig::new(ListingTableUrl::parse(format!("file:///{name}/"))?)
+                    .with_listing_options(ListingOptions::new(Arc::clone(&format)
+                        as Arc<dyn datafusion::datasource::file_format::FileFormat>))
+                    .with_schema(Arc::clone(&schema));
+            ctx.session
+                .register_table(name, Arc::new(ListingTable::try_new(config)?))?;
+            let batches = batches
+                .into_iter()
+                .map(|ids| {
+                    RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let written = ctx
+                .session
+                .read_batches(batches)?
+                .write_table(name, DataFrameWriteOptions::new())
+                .await;
+            let files: Vec<_> = ctx
+                .store
+                .list(Some(&Path::from(name)))
+                .try_collect()
+                .await?;
+            if in_order {
+                written?;
+                assert!(!files.is_empty(), "{name}: the write left no file");
+                assert!(
+                    format
+                        .files_attest_sorted(&ctx.session.state(), &ctx.store, files, &order)
+                        .await?,
+                    "{name}: rows in order are attested"
+                );
+            } else {
+                let error = written.expect_err("rows out of order fail the write");
+                assert!(
+                    error.to_string().contains("Failed to write a sorted file"),
+                    "{name}: {error}"
+                );
+                assert!(files.is_empty(), "{name}: the failed write left {files:?}");
+            }
+        }
         Ok(())
     }
 }

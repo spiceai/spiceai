@@ -162,6 +162,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
 use tokio::task;
 use vortex_datafusion::FileUpload;
+
+use super::sorted_runs::SortedScanOrdering;
 use vortex_datafusion::VortexFormat;
 use vortex_datafusion::VortexSource;
 use vortex_datafusion::WriteShardConfig;
@@ -203,6 +205,7 @@ pub(super) const OBJECT_STORE_MOVE_CONCURRENCY: usize = 16;
 /// drain before giving up. A Stage-B finalize normally completes within
 /// milliseconds; the timeout only guards against a wedged background task.
 const STAGED_WRITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How many times a seq-prefix bake splices its off-fence deletion-index prune
 /// over the live index and tries to swap it in, before splicing under the fence
 /// instead ([`CayenneTableProvider::prune_deletion_index_after_bake`]). A lost
@@ -1444,6 +1447,38 @@ impl CapturedSnapshotFiles {
             self.listing_epoch,
             Arc::new(files),
             Arc::clone(&self.positions),
+        )
+    }
+
+    /// `staged`, links of this capture's files under the same file names in another
+    /// directory, as a [`Self::subset`] whose position deletes are keyed by the links'
+    /// locations, where a scan of them looks the vectors up.
+    fn restaged_as(&self, staged: Vec<PartitionedFile>) -> Self {
+        let positions = if self.positions.is_empty() {
+            Arc::clone(&self.positions)
+        } else {
+            let by_name: HashMap<&str, &Arc<PositionDeletionVector>> = self
+                .positions
+                .iter()
+                .map(|(location, vector)| (file_name_of(location), vector))
+                .collect();
+            Arc::new(
+                staged
+                    .iter()
+                    .filter_map(|file| {
+                        let location = file.object_meta.location.to_string();
+                        by_name
+                            .get(file_name_of(&location))
+                            .map(|vector| (location.clone(), Arc::clone(vector)))
+                    })
+                    .collect(),
+            )
+        };
+        Self::subset(
+            self.dir_generation,
+            self.listing_epoch,
+            Arc::new(staged),
+            positions,
         )
     }
 }
@@ -3342,6 +3377,11 @@ pub struct CayenneTableProvider {
     /// never read. Consumed on first fire.
     #[cfg(test)]
     test_pre_rewrite_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after the small-file subset rewrite has captured the
+    /// files it picked and before its scan opens them, so a test can unlink one of
+    /// them in that window. Consumed on first fire.
+    #[cfg(test)]
+    test_subset_rewrite_pre_scan_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after a small-file pass has listed the current
     /// snapshot and before it picks, so a test can land a file the listing did
     /// not see. Consumed on first fire.
@@ -3860,6 +3900,13 @@ pub struct CayenneTableProvider {
     /// Reset to 0 after a compaction rewrite. Conservative: can only cause
     /// extra listings, never missed compactions.
     new_files_since_last_compaction: Arc<AtomicUsize>,
+    /// Set when a subset rewrite of a table with no primary key aborted because a
+    /// position delete landed during its encode. While it is set and the table holds
+    /// position deletes, the current-snapshot pass takes the full rewrite, which holds
+    /// writers off and so always lands; a table that deletes faster than one subset
+    /// encode would otherwise abort every pass. Cleared once no position delete is
+    /// pending. Shared across writer clones.
+    subset_rewrite_lost_to_delete: Arc<AtomicBool>,
     /// Last successful current-snapshot small-file compact path
     /// ([`LastSmallFileCompactPath`] as `u8`). Shared across writer clones so
     /// benches/tests can assert subset vs full after any compact entry point.
@@ -7188,34 +7235,62 @@ const fn append_only_merge_bytes(tiers: &super::compaction::CompactionTiers) -> 
     tiers.small_max_bytes / 4
 }
 
+/// The last segment of a `/`-separated path: a manifest may name a file by a path
+/// relative to the table, and a position deletion vector by its full location.
+fn file_name_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Whether every position deletion vector in `positions` names one of `files`, by the
+/// key a scan of them looks it up under.
+fn position_deletes_all_picked(positions: &PositionBitmap, files: &[PartitionedFile]) -> bool {
+    if positions.is_empty() {
+        return true;
+    }
+    let picked: std::collections::HashSet<String> = files
+        .iter()
+        .map(|file| file.object_meta.location.to_string())
+        .collect();
+    positions.keys().all(|location| picked.contains(location))
+}
+
 /// Pure gate for the current-snapshot small-file **subset** rewrite (hardlink
 /// unpicked + re-encode only the picker candidate). Extracted so every branch
 /// is unit-testable without spinning a full provider.
 ///
 /// Returns `true` only when all of:
 /// - not position-delete (position tombstones are file-path scoped),
-/// - no sort columns (subset hardlinks would break global sort attestation),
+/// - no whole-table layout to keep (`needs_whole_table_layout`: `cayenne_cluster_by`,
+///   or sort columns schema inference supplied, whose order the full rewrite
+///   chooses from observed filters at rewrite time),
 /// - no protected snapshots (those are leveled by the protected-subset path;
 ///   folding them is the full rewrite's job),
 /// - candidate has at least 2 paths (a meaningful merge) and is a proper subset
 ///   (the write-amplification win over the full rewrite), unless
 ///   `append_only`.
 ///
-/// `append_only` is a table with no primary key that holds no position deletes.
-/// Its subset commit carries the files appended during the encode and holds
+/// Sort columns from the spicepod do not close the gate: the subset pass sorts
+/// its candidate by them, so each file it writes is sorted. No snapshot it
+/// produces is attested as globally sorted (`current_sorted_snapshot`), because
+/// its flip clears the attestation, so no scan advertises an order the carried
+/// files do not share.
+///
+/// `append_only` is a table with no primary key, whose only deletes are position
+/// deletes; the caller closes the gate (`is_position_delete`) unless the candidate
+/// holds every file one names. Its subset commit carries the files appended during the encode and holds
 /// writers off only for the commit, while the full rewrite holds them off for
 /// the whole encode. So for such a table a candidate covering every current file
 /// still takes the subset rewrite: it is the full rewrite without the stall.
 #[must_use]
 const fn subset_rewrite_eligibility(
     is_position_delete: bool,
-    has_sort_columns: bool,
+    needs_whole_table_layout: bool,
     protected_snapshot_count: usize,
     candidate_paths: usize,
     total_current_files: usize,
     append_only: bool,
 ) -> bool {
-    if is_position_delete || has_sort_columns || protected_snapshot_count > 0 {
+    if is_position_delete || needs_whole_table_layout || protected_snapshot_count > 0 {
         return false;
     }
     candidate_paths >= 2 && (candidate_paths < total_current_files || append_only)
@@ -13416,6 +13491,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_subset_rewrite_pre_scan_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_after_small_file_list_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_rewrite_capture_probe: Arc::new(ParkingMutex::new(None)),
@@ -13595,6 +13672,7 @@ impl CayenneTableProvider {
                 ResourceStarvationTracker::new(POSITION_COMPACTION_SKIP_WARN_AFTER),
             )),
             new_files_since_last_compaction: Arc::new(AtomicUsize::new(0)),
+            subset_rewrite_lost_to_delete: Arc::new(AtomicBool::new(false)),
             last_small_file_compact_path: Arc::new(AtomicU8::new(
                 LastSmallFileCompactPath::None as u8,
             )),
@@ -14278,6 +14356,54 @@ impl CayenneTableProvider {
         .await
     }
 
+    /// Reserve the memory a delta write's sort needs, or return `None` when the
+    /// pool cannot grant it now: the delta is then written unsorted and records
+    /// no order, as a table without sort columns writes it, rather than failing
+    /// or waiting.
+    ///
+    /// The sort serves maintenance — it lets compaction and ordered scans merge
+    /// files instead of sorting them — so it draws on the compaction memory pool
+    /// where one is carved. Without one it draws on the query pool, holding its
+    /// reservation there for the length of the write. Holding the reservation
+    /// before reading a row means nothing else in the pool can starve the sort
+    /// partway through; it spills within the reservation, going past it only
+    /// to hold a batch wider than the reservation (see
+    /// [`util::stream_utils::ReservedSort`]). The write never waits for memory.
+    fn reserve_write_sort(&self) -> Result<Option<util::stream_utils::ReservedSort>> {
+        let task_ctx = SessionContext::new_with_config_rt(
+            util::session_state::session_config(),
+            super::compaction::compaction_runtime_env()
+                .unwrap_or_else(|| Arc::clone(self.context.runtime_env())),
+        )
+        .task_ctx();
+        let bytes = util::stream_utils::write_sort_bytes(&task_ctx);
+        let name = format!("CayenneWriteSort[{}]", self.table_metadata.table_name);
+        match util::stream_utils::ReservedSort::try_new(&task_ctx, name.as_str(), bytes) {
+            Ok(sort) => Ok(Some(sort)),
+            Err(DataFusionError::ResourcesExhausted(reason)) => {
+                tracing::debug!(
+                    table = self.table_metadata.table_name.as_str(),
+                    "Writing this delta unsorted, so it records no sort order: no memory for its sort. {reason}"
+                );
+                Ok(None)
+            }
+            Err(source) => Err(Error::DataFusion { source }),
+        }
+    }
+
+    /// The order this table's files are sorted runs in: the operator's
+    /// `cayenne_sort_columns` over `schema`, or `None` when the table has none,
+    /// or only an inferred sort key (see [`super::sorted_runs`]).
+    pub(crate) fn sorted_file_order(
+        &self,
+        schema: &arrow_schema::Schema,
+    ) -> Option<vortex_datafusion::SortedFileOrder> {
+        if !self.context.sort_columns_are_authoritative() {
+            return None;
+        }
+        super::sorted_runs::sorted_file_order(self.context.sort_columns(), schema)
+    }
+
     /// [`Self::write_to_snapshot`], range-partitioning the rows on a key instead
     /// of hashing it.
     ///
@@ -14372,6 +14498,7 @@ impl CayenneTableProvider {
             encode_budget,
             routing,
             max_shards,
+            sorted_input,
         } = policy;
         // A range plan routes on its key column, whatever the policy asked for.
         let routing = if range.is_some() {
@@ -14399,6 +14526,15 @@ impl CayenneTableProvider {
         // that needs no permit, and holding the process-global budget across it
         // would stall other tables' encodes for the duration.
         self.ensure_local_snapshot_dir(snapshot_id).await?;
+
+        // A delta of a table with `cayenne_sort_columns` is written sorted when
+        // its sort's memory can be reserved now (see
+        // [`Self::reserve_write_sort`]).
+        let is_delta = matches!(write_class, super::delta_encoding::WriteClass::Delta);
+        let write_sort = match self.sorted_file_order(&write_schema) {
+            Some(order) if is_delta => self.reserve_write_sort()?.map(|sort| (order, sort)),
+            _ => None,
+        };
 
         // Bound aggregate encode concurrency across all tables. Per-table
         // `cayenne_write_concurrency` is sized in isolation (a conservative unset
@@ -14543,6 +14679,42 @@ impl CayenneTableProvider {
             Arc::new(write_format.with_file_upload(FileUpload::SinglePutWhenSmall))
         } else {
             write_format
+        };
+        // A table with `cayenne_sort_columns` writes every delta as sorted runs:
+        // the write sorts its own rows, which are few, so compaction and an
+        // `ORDER BY` merge its files instead of sorting them again. A
+        // maintenance write is a sorted run only when its caller says its input
+        // is already in order. Either way the sink checks every row before the
+        // file records the order.
+        //
+        // The delta's sort memory was reserved above, before the encode
+        // permits (see [`Self::reserve_write_sort`]). When the pool couldn't
+        // spare it, the write goes out unsorted and records no order — the
+        // files a table without sorted runs writes — rather than failing the
+        // refresh: compaction sorts those rows later, and a scan over them
+        // sorts instead of merging. The sort runs on the rows as they will be written —
+        // cast to the table schema, missing columns filled — so the order it
+        // makes is the order the file records.
+        let (stream, write_format) = if let Some((order, sort)) = write_sort {
+            let cast_schema = Arc::clone(&write_schema);
+            let cast = RecordBatchStreamAdapter::new(
+                Arc::clone(&write_schema),
+                stream.map(move |batch| {
+                    arrow_tools::record_batch::try_cast_to(batch?, Arc::clone(&cast_schema))
+                        .map_err(|e| DataFusionError::External(Box::new(e)))
+                }),
+            );
+            let sorted = sort
+                .sort_stream(Box::pin(cast), self.context.sort_columns())
+                .map_err(|source| Error::DataFusion { source })?;
+            (sorted, Arc::new(write_format.with_sorted_files(order)))
+        } else if sorted_input
+            && !is_delta
+            && let Some(order) = self.sorted_file_order(&write_schema)
+        {
+            (stream, Arc::new(write_format.with_sorted_files(order)))
+        } else {
+            (stream, write_format)
         };
         let index_observer = self.lookup_index.as_ref().map(|state| {
             // A rewrite replaces files: it indexes every row before it is
@@ -16082,6 +16254,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::clone(&self.test_pre_rewrite_commit_hook),
             #[cfg(test)]
+            test_subset_rewrite_pre_scan_hook: Arc::clone(&self.test_subset_rewrite_pre_scan_hook),
+            #[cfg(test)]
             test_after_small_file_list_hook: Arc::clone(&self.test_after_small_file_list_hook),
             #[cfg(test)]
             test_rewrite_capture_probe: Arc::clone(&self.test_rewrite_capture_probe),
@@ -16173,6 +16347,7 @@ impl CayenneTableProvider {
             snapshot_scan_refs: Arc::clone(&self.snapshot_scan_refs),
             position_compaction_skip_streak: Arc::clone(&self.position_compaction_skip_streak),
             new_files_since_last_compaction: Arc::clone(&self.new_files_since_last_compaction),
+            subset_rewrite_lost_to_delete: Arc::clone(&self.subset_rewrite_lost_to_delete),
             last_small_file_compact_path: Arc::clone(&self.last_small_file_compact_path),
             current_dir_generation: Arc::clone(&self.current_dir_generation),
             snapshot_lineage: Arc::clone(&self.snapshot_lineage),
@@ -23629,10 +23804,17 @@ impl CayenneTableProvider {
         let task_ctx = ctx.task_ctx();
         let input = util::stream_utils::stream_plan(data);
         let ordered = self.order_rewrite_plan(input, &order, &task_ctx)?;
+        // One sorted stream written serially: each file holds a slice of it in
+        // the sort columns' order, which the writer checks and attests.
+        let write_policy = if matches!(order, RewriteOrder::Sorted(_)) {
+            rewrite_write_policy(true).with_sorted_input()
+        } else {
+            rewrite_write_policy(true)
+        };
         Ok((
             datafusion_physical_plan::execute_stream(ordered, task_ctx)?,
             1,
-            rewrite_write_policy(true),
+            write_policy,
         ))
     }
 
@@ -25011,6 +25193,7 @@ impl CayenneTableProvider {
             compaction_trigger_files: cfg.trigger_files,
         });
         let candidate = self.append_only_merge_set(candidate, &files, &cfg);
+        let candidate = self.with_position_deleted_files(candidate, &files);
 
         let total_bytes: u64 = files.iter().map(|(_, sz)| *sz).sum();
         let write_amp_x100 = subset_write_amp_x100(total_bytes, candidate.total_bytes);
@@ -25087,6 +25270,9 @@ impl CayenneTableProvider {
             .rewrite_current_snapshot_for_compaction_tracked(position_guards)
             .await?;
         if committed {
+            // It retired every position delete a lost subset rewrite waited on.
+            self.subset_rewrite_lost_to_delete
+                .store(false, Ordering::Release);
             self.record_small_file_compact_path(LastSmallFileCompactPath::Full);
         }
         Ok(committed)
@@ -25106,13 +25292,6 @@ impl CayenneTableProvider {
         LastSmallFileCompactPath::from_u8(self.last_small_file_compact_path.load(Ordering::Acquire))
     }
 
-    /// Whether the small-file candidate can be rewritten as a subset (hardlink
-    /// unpicked files) instead of a full-snapshot re-encode.
-    ///
-    /// Safe when: key-delete mode (position tables keep full rewrite), no
-    /// protected snapshots (those are leveled by the dedicated subset path;
-    /// folding them is the full rewrite's job), and the picker selected a
-    /// proper subset of current files (otherwise full rewrite is identical).
     /// Sample the current snapshot pointer and append fence, and pin that dir
     /// against the sweep.
     ///
@@ -25226,21 +25405,100 @@ impl CayenneTableProvider {
         )
     }
 
+    /// For a table with no primary key: `candidate` with every file of `files`
+    /// that a position deletion vector names added, so the rewrite drops the rows
+    /// they delete and retires every vector in its commit. Any other table's
+    /// candidate is returned as is.
+    fn with_position_deleted_files<'a>(
+        &self,
+        mut candidate: CompactionCandidate<&'a str>,
+        files: &'a [(String, u64)],
+    ) -> CompactionCandidate<&'a str> {
+        if !self.pk_deletion_strategy.is_position_based() {
+            return candidate;
+        }
+        let positions = self.pk_deletion_strategy.position_cache().load();
+        if positions.is_empty() {
+            return candidate;
+        }
+        let named: std::collections::HashSet<&str> = positions
+            .keys()
+            .map(String::as_str)
+            .map(file_name_of)
+            .collect();
+        let picked: std::collections::HashSet<&str> = candidate.paths.iter().copied().collect();
+        for (path, size) in files {
+            if named.contains(file_name_of(path)) && !picked.contains(path.as_str()) {
+                candidate.paths.push(path.as_str());
+                candidate.total_bytes = candidate.total_bytes.saturating_add(*size);
+            }
+        }
+        candidate
+    }
+
+    /// Whether a position deletion vector names a file `candidate` does not pick.
+    /// Matched by file name; the rewrite re-checks each vector against the exact
+    /// location of a picked file (`position_deletes_all_picked`).
+    fn position_deletes_outside(&self, candidate: &CompactionCandidate<&str>) -> bool {
+        let picked: std::collections::HashSet<&str> =
+            candidate.paths.iter().copied().map(file_name_of).collect();
+        self.pk_deletion_strategy
+            .position_cache()
+            .load()
+            .keys()
+            .any(|location| !picked.contains(file_name_of(location)))
+    }
+
+    /// Whether the table's position deletes close the subset rewrite whatever it
+    /// picks: a primary-key table that records them (or holds any), or a table with no
+    /// primary key whose last subset rewrite lost to a delete while one is pending
+    /// ([`Self::subset_rewrite_lost_to_delete`]).
+    fn subset_rewrite_closed_by_position_deletes(&self) -> bool {
+        if self.should_capture_positions() {
+            return true;
+        }
+        let holds_position_deletes = !self.pk_deletion_strategy.position_cache().load().is_empty();
+        if !self.pk_deletion_strategy.is_position_based() {
+            return holds_position_deletes;
+        }
+        if !holds_position_deletes {
+            self.subset_rewrite_lost_to_delete
+                .store(false, Ordering::Release);
+            return false;
+        }
+        self.subset_rewrite_lost_to_delete.load(Ordering::Acquire)
+    }
+
+    /// Whether the table's layout is kept by rewriting it whole: `cluster_by`, or sort
+    /// columns the spicepod did not set.
+    fn subset_rewrite_needs_whole_table_layout(&self) -> bool {
+        self.context.has_cluster_by()
+            || (self.context.has_sort_columns() && !self.context.sort_columns_are_authoritative())
+    }
+
+    /// Whether the small-file candidate can be rewritten as a subset (carrying the
+    /// unpicked files) instead of a full-snapshot re-encode: see
+    /// [`subset_rewrite_eligibility`] for the gate, and the comment below for
+    /// how position deletes close it.
     fn can_subset_rewrite_current_small_files(
         &self,
         candidate: &CompactionCandidate<&str>,
         files: &[(String, u64)],
     ) -> bool {
-        // A table with no primary key holds only file-scoped position deletes. While it
-        // holds none it is an append-only table, and the subset rewrite's commit re-checks
-        // that with writers held off (`rewrite_current_snapshot_small_file_subset`), so a
-        // delete that lands during the pass aborts it rather than being lost.
-        let file_scoped_tombstones = self.should_capture_positions()
+        // A table with no primary key holds only file-scoped position deletes. The pick
+        // takes in every file one names (`with_position_deleted_files`), so the rewrite
+        // drops the deleted rows and retires every vector; a vector naming a file outside
+        // the pick would be lost, so it closes the gate. The rewrite's commit re-checks
+        // the vectors with writers held off (`rewrite_current_snapshot_small_file_subset`),
+        // so a delete that lands during the pass aborts it rather than being lost.
+        // A table with a primary key keeps its key tombstones across the subset commit,
+        // which cannot retire its position deletes apart from them, so any closes the gate.
+        let file_scoped_tombstones = self.subset_rewrite_closed_by_position_deletes()
             || (self.pk_deletion_strategy.is_position_based()
-                && self.has_rows_hidden_from_file_statistics());
+                && self.position_deletes_outside(candidate));
         subset_rewrite_eligibility(
             file_scoped_tombstones,
-            self.context.has_sort_columns() || self.context.has_cluster_by(),
+            self.subset_rewrite_needs_whole_table_layout(),
             self.protected_snapshots.load().len(),
             candidate.paths.len(),
             files.len(),
@@ -25251,8 +25509,11 @@ impl CayenneTableProvider {
     /// Re-encode only the picker's small-file subset and carry the remaining
     /// settled current-snapshot files into a fresh snapshot (named in place in
     /// the object-native location, otherwise hard-linked locally or copied with
-    /// `CopyObject` on S3), then flip the current pointer. Leaves deletion
+    /// `CopyObject` on S3), then flip the current pointer. Leaves key deletion
     /// indexes intact (unpicked files may still need merge-on-read filtering).
+    /// A table with no primary key reads its position deletes from the files it
+    /// picked, which include every file one names, and retires them all with the
+    /// flip.
     ///
     /// Callers must hold `compaction_lock` and satisfy
     /// [`Self::can_subset_rewrite_current_small_files`]. Returns `Ok(false)` when
@@ -25279,6 +25540,13 @@ impl CayenneTableProvider {
         let pass_start = Instant::now();
 
         let picked: std::collections::HashSet<&str> = candidate.paths.iter().copied().collect();
+        // The picked files by bare file name, which is how a delete-file row's
+        // source path is matched against them (a flat table's paths carry a prefix).
+        let picked_names: std::collections::HashSet<&str> = candidate
+            .paths
+            .iter()
+            .map(|path| file_name_of(path))
+            .collect();
         let unpicked: Vec<&str> = files
             .iter()
             .map(|(path, _)| path.as_str())
@@ -25288,76 +25556,111 @@ impl CayenneTableProvider {
 
         let new_snapshot_id = uuid::Uuid::now_v7().to_string();
         let flat = self.data_in_object_native_location();
-        let staging_snapshot_id = (!flat).then(|| format!("subset-src-{new_snapshot_id}"));
         let is_s3 = self.data_in_store();
-        let (picked_files, mut carried) = if flat {
-            let (picked, carried) = self
-                .committed_rows_named(source_snapshot_id, &picked_list, &unpicked)
-                .await?;
-            (Some(picked), carried)
+        // The picked files are captured with the position deletes as they stood at
+        // the capture: the scan applies them, and the commit below aborts if any of
+        // the source snapshot's position deletes changed since.
+        let (source_picked, mut carried) = if flat {
+            self.committed_rows_named(source_snapshot_id, &picked_list, &unpicked)
+                .await?
         } else {
-            let staging = staging_snapshot_id.as_deref().unwrap_or_default();
-            if let Err(e) = self
-                .link_or_copy_snapshot_files(source_snapshot_id, staging, &picked_list)
-                .await
-            {
-                self.cleanup_failed_subset_snapshots(
-                    &new_snapshot_id,
-                    staging_snapshot_id.as_deref(),
-                )
-                .await;
-                return Err(e);
-            }
-            if let Err(e) = self
-                .link_or_copy_snapshot_files(source_snapshot_id, &new_snapshot_id, &unpicked)
-                .await
-            {
-                self.cleanup_failed_subset_snapshots(
-                    &new_snapshot_id,
-                    staging_snapshot_id.as_deref(),
-                )
-                .await;
-                return Err(e);
-            }
-            (None, Vec::new())
+            let Some(picked) = self
+                .snapshot_files_named(source_snapshot_id, &picked_list)
+                .await?
+            else {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    "Aborting subset small-file rewrite: a file it picked was removed before it was read"
+                );
+                return Ok(false);
+            };
+            (picked, Vec::new())
         };
+        // The position deletes the scan applies. Every vector must name a picked file:
+        // the commit retires them all, and the pass re-checks them with writers held.
+        let positions_at_capture = Arc::clone(&source_picked.positions);
+        if !position_deletes_all_picked(&positions_at_capture, &source_picked.files)
+            || (!positions_at_capture.is_empty() && !self.pk_deletion_strategy.is_position_based())
+        {
+            tracing::debug!(
+                target: "cayenne::compaction",
+                table = self.table_metadata.table_name.as_str(),
+                "Aborting subset small-file rewrite: a position delete names a file it did not pick"
+            );
+            return Ok(false);
+        }
+        let retires_position_deletes = !positions_at_capture.is_empty();
+        // A non-flat table reads the picked files through links in a staging
+        // directory, so a file-based retention delete that unlinks a source file
+        // during the encode cannot pull it out from under the scan. A flat table
+        // never unlinks a committed file while a snapshot names it.
+        let staging_snapshot_id = (!flat).then(|| format!("subset-src-{new_snapshot_id}"));
+        let picked_files = match &staging_snapshot_id {
+            None => source_picked,
+            Some(staging) => {
+                let staged = match self
+                    .stage_subset_files(
+                        source_snapshot_id,
+                        staging,
+                        &new_snapshot_id,
+                        &picked_list,
+                        &unpicked,
+                    )
+                    .await
+                {
+                    Ok(staged) => staged,
+                    Err(e) => {
+                        self.cleanup_failed_subset_snapshots(&new_snapshot_id, Some(staging))
+                            .await;
+                        return Err(e);
+                    }
+                };
+                source_picked.restaged_as(staged)
+            }
+        };
+        let scan_snapshot_id = staging_snapshot_id.as_deref().unwrap_or(source_snapshot_id);
+
+        #[cfg(test)]
+        self.run_test_subset_rewrite_pre_scan_hook().await;
 
         // 3. Scan the candidates alone with deletion filter and re-encode into
         //    the destination alongside the carried files.
         let ctx = self.create_compaction_session_context();
         let state = ctx.state();
-        let planned = match picked_files {
-            Some(picked_files) => {
-                self.create_snapshot_scan_plan_with_config(
-                    &state,
-                    source_snapshot_id,
-                    None,
-                    &[],
-                    None,
-                    state.config(),
-                    false,
-                    None,
-                    self.table_schema(),
-                    false,
-                    Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
-                    Some(&picked_files),
-                    None,
-                    None,
-                    None,
-                )
-                .await
-            }
-            None => {
-                self.create_snapshot_scan_plan(
-                    &state,
-                    staging_snapshot_id.as_deref().unwrap_or_default(),
-                    None,
-                    &[],
-                    None,
-                )
-                .await
-            }
+        // A table with spicepod sort columns writes its files as sorted runs, so
+        // the scan reads each picked run in order where the files attest it, and
+        // the output plan merges them instead of sorting them.
+        let sort_columns = self.subset_rewrite_sort_columns();
+        let scan_ordering = match sort_columns
+            .as_ref()
+            .and_then(|_| self.sorted_file_order(&self.table_schema()))
+        {
+            Some(order) => SortedScanOrdering::Runs {
+                order,
+                max_partitions: super::sorted_runs::MAX_REWRITE_SORTED_RUNS,
+            },
+            None => SortedScanOrdering::None,
         };
+        let planned = self
+            .create_snapshot_scan_plan_with_config(
+                &state,
+                scan_snapshot_id,
+                None,
+                &[],
+                None,
+                state.config(),
+                scan_ordering,
+                None,
+                self.table_schema(),
+                false,
+                Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
+                Some(&picked_files),
+                None,
+                None,
+                None,
+            )
+            .await;
         let plan = match planned {
             Ok(p) => p,
             Err(source) => {
@@ -25383,8 +25686,24 @@ impl CayenneTableProvider {
             }
         };
         let with_deletes_for_metrics = Arc::clone(&with_deletes);
-        let stream = match datafusion_physical_plan::execute_stream(with_deletes, state.task_ctx())
-        {
+        // The merged rows are put in the spicepod's sort order, so each file this
+        // pass writes is a sorted run.
+        let to_write = match self.subset_rewrite_output_plan(
+            with_deletes,
+            sort_columns.as_deref(),
+            &state.task_ctx(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                self.cleanup_failed_subset_snapshots(
+                    &new_snapshot_id,
+                    staging_snapshot_id.as_deref(),
+                )
+                .await;
+                return Err(e);
+            }
+        };
+        let stream = match datafusion_physical_plan::execute_stream(to_write, state.task_ctx()) {
             Ok(s) => s,
             Err(source) => {
                 self.cleanup_failed_subset_snapshots(
@@ -25396,32 +25715,40 @@ impl CayenneTableProvider {
             }
         };
 
-        // A table with no primary key holds no position deletes here (the caller admitted it
-        // only then), so it is append-only: the commit below carries the files appended during
-        // the encode instead of aborting on them.
+        // A table with no primary key changes its files only by appends and by position
+        // deletes, which name the files this pass picked and which the commit re-checks, so
+        // the commit below carries the files appended during the encode instead of aborting
+        // on them.
         let append_only = self.pk_deletion_strategy.is_position_based();
         // Its merge encodes on one writer, as the full rewrite does. A fan-out merge of files
         // that each filled a writer's first roll — the common shape once a table has been
         // compacted — emits as many such files as it read, so the tier it merged qualifies
-        // again at once; one writer's files grow past it.
-        let (target_partitions, estimated_bytes, write_policy) = if append_only {
-            (
-                1,
-                None,
-                super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL,
-            )
-        } else {
-            let (target_partitions, estimated_bytes) = subset_merge_write_shape(
-                false,
-                state.config().target_partitions(),
-                candidate.total_bytes,
-            );
-            (
-                target_partitions,
-                estimated_bytes,
-                super::delta_encoding::WritePolicy::MAINTENANCE,
-            )
-        };
+        // again at once; one writer's files grow past it. A sorted merge also encodes on one
+        // writer, which keeps the sorted stream in order across the files it rolls.
+        let (target_partitions, estimated_bytes, write_policy) =
+            if append_only || sort_columns.is_some() {
+                let policy = super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL;
+                // One ordered stream written serially: each file holds a slice of
+                // it in the sort columns' order, which the writer checks before
+                // the file records it.
+                let policy = if sort_columns.is_some() {
+                    policy.with_sorted_input()
+                } else {
+                    policy
+                };
+                (1, None, policy)
+            } else {
+                let (target_partitions, estimated_bytes) = subset_merge_write_shape(
+                    false,
+                    state.config().target_partitions(),
+                    candidate.total_bytes,
+                );
+                (
+                    target_partitions,
+                    estimated_bytes,
+                    super::delta_encoding::WritePolicy::MAINTENANCE,
+                )
+            };
         let write_result = self
             .write_to_snapshot(
                 stream,
@@ -25433,7 +25760,7 @@ impl CayenneTableProvider {
             )
             .await;
 
-        // Staging dir is no longer needed after the encode.
+        // The staging links are no longer needed after the encode.
         if let Some(staging) = &staging_snapshot_id {
             self.cleanup_failed_compaction_snapshot(staging).await;
         }
@@ -25460,14 +25787,21 @@ impl CayenneTableProvider {
         #[cfg(test)]
         self.run_test_pre_rewrite_commit_hook().await;
 
-        // 4. Atomic publish: generation fence + pointer flip. Do NOT clear
-        //    deletion caches — unpicked files may still need merge-on-read.
+        // 4. Atomic publish: generation fence + pointer flip. Key tombstones
+        //    stay — unpicked files may still need merge-on-read. Position
+        //    deletes, which name only picked files, are retired with the flip.
         //
         // An append-only table holds writers off from here through the flip, and reconciles
         // the source snapshot with what the pass listed (`hold_writers_and_carry_appends`).
         let (writer_guards, carried_files, generation_before) = if append_only {
             match self
-                .hold_writers_and_carry_appends(files, source_snapshot_id, &new_snapshot_id, is_s3)
+                .hold_writers_and_carry_appends(
+                    files,
+                    source_snapshot_id,
+                    &new_snapshot_id,
+                    is_s3,
+                    &positions_at_capture,
+                )
                 .await
             {
                 Ok(Some(carry)) => {
@@ -25557,6 +25891,57 @@ impl CayenneTableProvider {
             }
         };
 
+        // The vector rows the commit retires, read with writers held, so they are the
+        // rows it clears; their files are removed once it lands.
+        let retired_vectors = if retires_position_deletes {
+            match self
+                .catalog
+                .get_table_delete_files(&self.table_metadata.table_id)
+                .await
+            {
+                // The commit clears every delete-file row the catalog holds, so each
+                // must be a position delete of a file this pass rewrote. Whether the
+                // scan applied a row's positions rests on the in-memory vectors
+                // holding every recorded vector, which a failed load does not leave
+                // (it fails the table's load); this check only refuses a row for a
+                // file the pass did not rewrite.
+                Ok(rows)
+                    if rows.iter().all(|row| {
+                        row.source_data_file_path
+                            .as_deref()
+                            .is_some_and(|source| picked_names.contains(file_name_of(source)))
+                    }) =>
+                {
+                    rows
+                }
+                Ok(_) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = self.table_metadata.table_name.as_str(),
+                        "Aborting subset small-file rewrite: the catalog holds a delete it did not read"
+                    );
+                    // The next pass takes the full rewrite, which retires every delete.
+                    self.subset_rewrite_lost_to_delete
+                        .store(true, Ordering::Release);
+                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                        .await;
+                    return Ok(false);
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = self.table_metadata.table_name.as_str(),
+                        %error,
+                        "Aborting subset small-file rewrite: could not list the deletes it retires"
+                    );
+                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                        .await;
+                    return Ok(false);
+                }
+            }
+        } else {
+            Vec::new()
+        };
         {
             let listing_guard = self.listing_fence.write().await;
             let snapshot_id_now = self.get_current_snapshot_id();
@@ -25581,14 +25966,29 @@ impl CayenneTableProvider {
                 return Ok(false);
             }
 
-            if let Err(e) = self
-                .catalog
-                .set_current_snapshot(
-                    &self.table_metadata.table_id,
+            // A pass that applied position deletes retires every vector with the
+            // pointer flip: each named a file it re-encoded. It clears no protected
+            // snapshot (the subset rewrite runs only when there is none).
+            let committed = if retires_position_deletes {
+                self.commit_snapshot_rewrite_catalog(
                     source_snapshot_id,
                     &new_snapshot_id,
+                    &RewriteScope::AllTombstonesFoldedSnapshots {
+                        folded: std::collections::HashSet::new(),
+                    },
+                    None,
                 )
                 .await
+            } else {
+                self.catalog
+                    .set_current_snapshot(
+                        &self.table_metadata.table_id,
+                        source_snapshot_id,
+                        &new_snapshot_id,
+                    )
+                    .await
+            };
+            if let Err(e) = committed
                 && !self.compaction_commit_landed(&new_snapshot_id, &e).await?
             {
                 drop(listing_guard);
@@ -25615,7 +26015,10 @@ impl CayenneTableProvider {
 
             self.listing_table.store(new_listing_table);
             self.update_current_snapshot_id_after_rewrite(&new_snapshot_id);
-            // As for a subset merge of protected snapshots: the tombstones stay, and
+            if retires_position_deletes {
+                self.clear_tombstone_caches();
+            }
+            // As for a subset merge of protected snapshots: key tombstones stay, and
             // the reclaim that takes them out counts the rows they hid here.
             self.reclaim_yield_inputs
                 .record_rows_removed_before_reclaim(rows_deleted_by(&with_deletes_for_metrics));
@@ -25632,6 +26035,10 @@ impl CayenneTableProvider {
             drop(listing_guard);
         }
         drop(writer_guards);
+        if retires_position_deletes {
+            self.refresh_deletion_memory_accounting();
+            self.remove_dropped_deletion_vector_files(retired_vectors);
+        }
         // While a backlog remains, run the next pass now rather than at the next write or
         // background tick — but only after a pass that merged its picked files into fewer, so
         // a merge that cannot shrink its tier does not repeat back to back.
@@ -25702,10 +26109,36 @@ impl CayenneTableProvider {
         Ok(true)
     }
 
-    async fn cleanup_failed_subset_snapshots(&self, output: &str, staging: Option<&str>) {
-        self.cleanup_failed_compaction_snapshot(output).await;
-        if let Some(staging) = staging {
-            self.cleanup_failed_compaction_snapshot(staging).await;
+    /// The spicepod's sort columns, which the subset rewrite orders its merged rows
+    /// by, or `None` when the table has none. The subset gate
+    /// ([`Self::can_subset_rewrite_current_small_files`]) admits sort columns only
+    /// from the spicepod; inferred ones and `cayenne_cluster_by` take the full rewrite.
+    fn subset_rewrite_sort_columns(&self) -> Option<Vec<String>> {
+        self.context
+            .sort_columns_are_authoritative()
+            .then(|| self.context.sort_columns().to_vec())
+    }
+
+    /// The subset rewrite's merged rows as written: `merged` ordered by
+    /// `sort_columns` into one partition, when given.
+    ///
+    /// The picked files' sorted runs are merged rather than sorted (see
+    /// [`super::sorted_runs::merge_sorted_runs`]). Each output file is a sorted
+    /// run, and the files one pass writes do not overlap each other, but no order
+    /// holds across them and the files carried forward, which is why this pass
+    /// never attests the snapshot as globally sorted; a scan still reads each run
+    /// in order (see [`SortedScanOrdering::Runs`]).
+    fn subset_rewrite_output_plan(
+        &self,
+        merged: Arc<dyn ExecutionPlan>,
+        sort_columns: Option<&[String]>,
+        task_ctx: &datafusion_execution::TaskContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        match sort_columns {
+            Some(columns) => {
+                self.order_rewrite_plan(merged, &RewriteOrder::Sorted(columns.to_vec()), task_ctx)
+            }
+            None => Ok(merged),
         }
     }
 
@@ -25722,7 +26155,8 @@ impl CayenneTableProvider {
     ///   append is in flight, waiting them out first (they cannot publish while it holds the
     ///   lock); the pass aborts if they keep it from that within
     ///   [`STAGED_WRITE_DRAIN_TIMEOUT`];
-    /// - a position delete or a replacement that landed during the encode aborts the pass,
+    /// - a position delete or a replacement that landed during the encode aborts the pass
+    ///   (the position deletes must be the ones the encode applied, `positions_at_capture`),
     ///   and so does a listed file that is gone, which a file-unlinking retention delete
     ///   removes: the encode read the rows it held;
     /// - every file the source snapshot holds that `files` does not — an append, or an
@@ -25740,6 +26174,7 @@ impl CayenneTableProvider {
         source_snapshot_id: &str,
         new_snapshot_id: &str,
         is_s3: bool,
+        positions_at_capture: &Arc<PositionBitmap>,
     ) -> Result<Option<SubsetRewriteCarry>> {
         let table = self.table_metadata.table_name.as_str();
         let deadline = Instant::now() + STAGED_WRITE_DRAIN_TIMEOUT;
@@ -25767,9 +26202,16 @@ impl CayenneTableProvider {
             _write: write,
             _visibility: visibility,
         };
-        if self.has_rows_hidden_from_file_statistics()
-            || self.get_current_snapshot_id() != source_snapshot_id
-        {
+        let positions_now = self.pk_deletion_strategy.position_cache().load_full();
+        let positions_unchanged = Arc::ptr_eq(&positions_now, positions_at_capture)
+            || (positions_now.is_empty() && positions_at_capture.is_empty());
+        // Only a table with no primary key takes this arm, and position deletes are
+        // the only deletes it holds.
+        if !positions_unchanged {
+            self.subset_rewrite_lost_to_delete
+                .store(true, Ordering::Release);
+        }
+        if !positions_unchanged || self.get_current_snapshot_id() != source_snapshot_id {
             tracing::debug!(
                 target: "cayenne::compaction",
                 table,
@@ -25916,6 +26358,87 @@ impl CayenneTableProvider {
             ),
             unpicked_rows,
         ))
+    }
+
+    /// The named data files of `source_snapshot_id`, read where they are, as a
+    /// captured file set carrying the position deletes as they stood before the
+    /// listing. `None` when the snapshot no longer holds one of them: a file-based
+    /// retention delete unlinked it.
+    async fn snapshot_files_named(
+        &self,
+        source_snapshot_id: &str,
+        names: &[&str],
+    ) -> Result<Option<CapturedSnapshotFiles>> {
+        let dir_generation = self.current_dir_generation.load(Ordering::Acquire);
+        let listing_epoch = self.listing_cache_epoch.load(Ordering::Acquire);
+        let positions = self.pk_deletion_strategy.position_cache().load_full();
+        let ctx = self.create_compaction_session_context();
+        let state = ctx.state();
+        let listed = {
+            let _fence = self.listing_fence.read().await;
+            self.list_snapshot_dir_files(&state, source_snapshot_id)
+                .await
+                .map_err(|source| Error::DataFusion { source })?
+        };
+        let mut by_name: HashMap<&str, &PartitionedFile> = listed
+            .iter()
+            .filter_map(|file| {
+                file.object_meta
+                    .location
+                    .filename()
+                    .map(|name| (name, file))
+            })
+            .collect();
+        let Some(files) = names
+            .iter()
+            .map(|name| by_name.remove(*name).cloned())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        Ok(Some(CapturedSnapshotFiles::subset(
+            dir_generation,
+            listing_epoch,
+            Arc::new(files),
+            positions,
+        )))
+    }
+
+    /// Link the files a subset rewrite picked from `source_snapshot_id` into
+    /// `staging_snapshot_id` and the ones it carries into `new_snapshot_id`, and
+    /// return the staged links, in `picked` order. The caller removes both
+    /// directories on an error.
+    async fn stage_subset_files(
+        &self,
+        source_snapshot_id: &str,
+        staging_snapshot_id: &str,
+        new_snapshot_id: &str,
+        picked: &[&str],
+        unpicked: &[&str],
+    ) -> Result<Vec<PartitionedFile>> {
+        self.link_or_copy_snapshot_files(source_snapshot_id, staging_snapshot_id, picked)
+            .await?;
+        self.link_or_copy_snapshot_files(source_snapshot_id, new_snapshot_id, unpicked)
+            .await?;
+        let staged = self
+            .snapshot_files_named(staging_snapshot_id, picked)
+            .await?
+            .ok_or_else(|| Error::Internal {
+                table: self.table_name().to_string(),
+                message: format!(
+                    "staging snapshot '{staging_snapshot_id}' lacks a data file the compaction linked into it"
+                ),
+            })?;
+        Ok(Arc::unwrap_or_clone(staged.files))
+    }
+
+    /// Remove a failed subset rewrite's output snapshot and, when it staged its
+    /// inputs, the staging snapshot.
+    async fn cleanup_failed_subset_snapshots(&self, output: &str, staging: Option<&str>) {
+        self.cleanup_failed_compaction_snapshot(output).await;
+        if let Some(staging) = staging {
+            self.cleanup_failed_compaction_snapshot(staging).await;
+        }
     }
 
     /// Hard-link (local) or copy (S3 / cross-device) named basenames from
@@ -29981,7 +30504,6 @@ impl CayenneTableProvider {
     #[inline]
     #[expect(
         clippy::unused_async,
-        clippy::unused_async_trait_impl,
         reason = "release no-op stub mirrors the async debug-build signature so \
                   call sites `.await` it unconditionally"
     )]
@@ -30690,6 +31212,15 @@ impl CayenneTableProvider {
         } else {
             rewrite_write_policy(rewrite_is_sorted)
         };
+        // Output in the table's configured order is a sorted run: each file is
+        // a contiguous slice of one ordered stream.
+        let write_policy = if matches!(order, RewriteOrder::Sorted(_))
+            && rewrite_sort_columns == self.context.sort_columns()
+        {
+            write_policy.with_sorted_input()
+        } else {
+            write_policy
+        };
         let target_size_bytes = self.context.target_file_size_bytes();
         let write_result = self
             .write_to_snapshot(
@@ -31280,8 +31811,12 @@ impl CayenneTableProvider {
     /// takes the coalesced partitions — see `util::stream_utils::sort_plan`. A
     /// whole-table pass therefore uses every core of its runtime rather than
     /// the one draining the result where memory allows, which is what bounds
-    /// how long the rewrite of a position-delete table holds `write_lock`. The order equals a single sort of every row; only rows with
-    /// equal keys may land in a different relative order.
+    /// how long the rewrite of a position-delete table holds `write_lock`. A
+    /// lexicographic order merges the partitions already in it — the table's
+    /// sorted runs — and sorts only the rest (see
+    /// [`super::sorted_runs::merge_sorted_runs`]). The order equals a single
+    /// sort of every row; only rows with equal keys may land in a different
+    /// relative order.
     ///
     /// `task_ctx` must be the rewrite session's own: its memory pool is the
     /// bounded compaction/query pool the scan runs under, which is what makes
@@ -31295,9 +31830,11 @@ impl CayenneTableProvider {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         match order {
             RewriteOrder::Unordered => Ok(plan),
-            RewriteOrder::Sorted(sort_columns) => {
-                Ok(util::stream_utils::sort_plan(plan, sort_columns, task_ctx)?)
-            }
+            RewriteOrder::Sorted(sort_columns) => Ok(super::sorted_runs::merge_sorted_runs(
+                plan,
+                sort_columns,
+                task_ctx,
+            )?),
             RewriteOrder::Curve(indices) => {
                 let columns = plan.schema().fields().len();
                 // One set of bounds for every partition, so all keys share one
@@ -34982,7 +35519,7 @@ impl CayenneTableProvider {
             &[],
             None,
             state.config(),
-            false,
+            SortedScanOrdering::None,
             None,
             self.table_schema(),
             false,
@@ -37659,6 +38196,16 @@ impl CayenneTableProvider {
     #[cfg(test)]
     async fn run_test_pre_rewrite_commit_hook(&self) {
         let hook = self.test_pre_rewrite_commit_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only subset-rewrite pre-scan hook, if one is
+    /// installed. See [`Self::test_subset_rewrite_pre_scan_hook`].
+    #[cfg(test)]
+    async fn run_test_subset_rewrite_pre_scan_hook(&self) {
+        let hook = self.test_subset_rewrite_pre_scan_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }
@@ -41062,7 +41609,7 @@ impl CayenneTableProvider {
 
     /// Bound on capture retries across a live schema-evolution (odd/torn generation)
     /// or a write that advanced `scan_input_version` while the capture ran. Each
-    /// retry yields; exceeding this fails the scan loud rather than spinning.
+    /// structural overlap waits for the mutation to settle before another attempt.
     const MAX_STRUCTURAL_CAPTURE_RETRIES: u32 = 32;
 
     /// Tick period of the background [`Self::run_scan_view_evictor`] sweep.
@@ -41427,6 +41974,27 @@ impl CayenneTableProvider {
                 hook().await;
             }
         }
+        let mut attempts = 0;
+        loop {
+            if let Some(view) = self
+                .try_capture_scan_view(reuse, confirm_head, requested_at, &mut attempts)
+                .await?
+            {
+                return Ok(view);
+            }
+            self.structural_version.wait_until_stable().await;
+        }
+    }
+
+    /// Returns `None` when a structural mutation overlapped the capture. A
+    /// writer may need build admission, so the caller waits outside this scope.
+    async fn try_capture_scan_view(
+        &self,
+        reuse: ScanViewReuse,
+        confirm_head: bool,
+        requested_at: Instant,
+        attempts: &mut u32,
+    ) -> datafusion_common::Result<Option<Arc<ScanView>>> {
         // Wait without pinning a raw snapshot. A queued query captures the
         // current input after admission, and can reuse a view completed while
         // it waited when the ordinary version check permits it and, for
@@ -41474,7 +42042,7 @@ impl CayenneTableProvider {
             .lock_owned()
             .await;
         if let Some(view) = self.try_reuse_scan_view(reuse, requested_at) {
-            return Ok(view);
+            return Ok(Some(view));
         }
         // Stamped before the read is sent: the view holds at least every
         // commit the head named by then. The suspend-counting reading taken
@@ -41504,9 +42072,8 @@ impl CayenneTableProvider {
         // across a write that advanced `scan_input_version` while we captured.
         // Stamping the capture with a post-write version would make
         // `UntilInvalidated` serve the pre-write rows until the next write.
-        let mut attempts: u32 = 0;
         loop {
-            attempts += 1;
+            *attempts += 1;
             // Stamped BEFORE the capture, so it never postdates the state the
             // capture read: freshness checks compare it with when a scan asked,
             // and a stamp taken after the capture would let a write that
@@ -41537,18 +42104,15 @@ impl CayenneTableProvider {
                 Some((v0, Ok(raw))) => (v0, raw),
                 Some((_v0, Err(error))) => return Err(error),
                 None => {
-                    // A live schema-evolution was in flight or raced the capture. Yield
-                    // and re-capture at the settled generation (bounded — fail loud
-                    // rather than spin if it never settles).
-                    if attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
+                    // Return the build permit before waiting for the writer.
+                    if *attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
                         return Err(datafusion_common::DataFusionError::Execution(format!(
                             "Scan of table {} could not capture a stable scan view across \
                              {attempts} retries (persistent schema-evolution or write churn?)",
                             self.table_metadata.table_name
                         )));
                     }
-                    tokio::task::yield_now().await;
-                    continue;
+                    return Ok(None);
                 }
             };
 
@@ -41557,7 +42121,7 @@ impl CayenneTableProvider {
 
             let order_after = self.scan_input_version.load(Ordering::Acquire);
             if order_before != order_after {
-                if attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
+                if *attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
                     return Err(datafusion_common::DataFusionError::Execution(format!(
                         "Scan of table {} could not capture a stable scan view across \
                          {attempts} retries (persistent schema-evolution or write churn?)",
@@ -41582,7 +42146,7 @@ impl CayenneTableProvider {
             // Another scan may have published while we captured — serve it
             // without taking the in-flight mutex.
             if let Some(view) = self.scan_view_cache.serve_if_key(&key, order, captured_at) {
-                return Ok(current(view));
+                return Ok(Some(current(view)));
             }
 
             // Dedup or spawn under the in-flight lock; await AFTER releasing it.
@@ -41630,7 +42194,7 @@ impl CayenneTableProvider {
             };
 
             return match action {
-                ScanViewAction::Serve(view) => Ok(current(view)),
+                ScanViewAction::Serve(view) => Ok(Some(current(view))),
                 ScanViewAction::Await {
                     build,
                     key,
@@ -41654,7 +42218,7 @@ impl CayenneTableProvider {
                         captured_at,
                         Arc::clone(&view),
                     );
-                    Ok(current(view))
+                    Ok(Some(current(view)))
                 }
             };
         }
@@ -46991,7 +47555,7 @@ impl CayenneTableProvider {
                     scan.state.config(),
                     // Protected-snapshot scans are union branches, never the
                     // provably-sorted main branch -> no sorted ordering.
-                    false,
+                    SortedScanOrdering::None,
                     // Match the main file scan's view types so the union branches agree.
                     Some(Arc::clone(&scan.read_schema)),
                     Arc::clone(&scan.file_statistics_schema),
@@ -47184,7 +47748,7 @@ impl CayenneTableProvider {
             // never the provably-sorted main branch (so no sorted ordering), and
             // they read with the stored Utf8/Binary types (only the query path
             // requests view types).
-            false,
+            SortedScanOrdering::None,
             // Internal reads read the stored types (None -> Utf8/Binary).
             None,
             self.table_schema(),
@@ -47210,11 +47774,10 @@ impl CayenneTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
         scan_config: &SessionConfig,
-        // When true, advertise the sort-column `output_ordering` on the file
-        // branch — ONLY the main `scan()` path sets this, and only after proving
-        // the file set is globally sorted with no unsorted union branches. All
-        // other callers (protected-snapshot scans, internal reads) pass `false`.
-        allow_sorted_ordering: bool,
+        // Whether to advertise the sort-column `output_ordering` on the file
+        // branch, and on what proof: see [`SortedScanOrdering`]. Protected-snapshot
+        // scans and internal reads pass `SortedScanOrdering::None`.
+        sorted_ordering: SortedScanOrdering,
         // Reference schema the Vortex decode targets: `None` -> stored
         // Utf8/Binary (internal reads); the query path passes the view-typed read
         // schema so the scan output matches the advertised `TableProvider::schema()`.
@@ -47276,7 +47839,7 @@ impl CayenneTableProvider {
         // built from the SAME `parse_sort_entry` the writer used, so the advertised
         // direction/nulls placement is byte-identical to the physical order. If any
         // sort column is absent from the scan schema, advertise NOTHING.
-        if allow_sorted_ordering
+        if !matches!(sorted_ordering, SortedScanOrdering::None)
             && let Some(file_sort_order) =
                 Self::sort_columns_to_file_sort_order(self.context.sort_columns(), &scan_schema)
         {
@@ -47403,10 +47966,63 @@ impl CayenneTableProvider {
         // (`allow_sorted_ordering`); for every other scan it is empty and this is a
         // no-op identical to the prior behavior.
         let mut ordering_is_sound = false;
-        if state
-            .config_options()
-            .execution
-            .split_file_groups_by_statistics
+        if let SortedScanOrdering::Runs {
+            order,
+            max_partitions,
+        } = &sorted_ordering
+            // Regrouping files into runs would break the hash partitioning a
+            // partition-grouped scan declares on its partition columns.
+            && !grouped_by_partition
+            && let Some(first_output_ordering) = output_ordering.first()
+        {
+            // Every file is its own sorted run, so any grouping in which a
+            // partition reads its files in order is sound: one file to a
+            // partition always is, and files whose statistics do not overlap
+            // may share one.
+            let store = state.runtime_env().object_store(&table_url)?;
+            let attested = self
+                .context
+                .file_format()
+                .files_attest_sorted(
+                    state,
+                    &store,
+                    partitioned_file_lists
+                        .iter()
+                        .flat_map(FileGroup::iter)
+                        .map(|file| file.object_meta.clone())
+                        .collect(),
+                    order,
+                )
+                .await?;
+            if attested {
+                let groups = super::sorted_runs::group_sorted_runs(
+                    &scan_schema,
+                    &partitioned_file_lists,
+                    first_output_ordering,
+                    options.target_partitions,
+                );
+                // A merge reads every run at once and cannot spill, so the runs
+                // must also fit the memory the scan's pool has free.
+                let most_runs = (*max_partitions).max(options.target_partitions).min(
+                    util::stream_utils::max_merge_runs(state.runtime_env().memory_pool.as_ref()),
+                );
+                if groups.len() <= most_runs {
+                    partitioned_file_lists = groups;
+                    ordering_is_sound = true;
+                } else {
+                    tracing::debug!(
+                        table = %self.table_metadata.table_name,
+                        runs = groups.len(),
+                        max_partitions,
+                        "Sorted runs exceed the partitions an ordered scan may use; scanning unordered"
+                    );
+                }
+            }
+        } else if matches!(sorted_ordering, SortedScanOrdering::GlobalSnapshot)
+            && state
+                .config_options()
+                .execution
+                .split_file_groups_by_statistics
             && let Some(first_output_ordering) = output_ordering.first()
         {
             match FileScanConfig::split_groups_by_statistics_with_target_partitions(
@@ -49690,6 +50306,8 @@ impl CayenneTableProvider {
 fn conform_scan_to_planned_schema(
     plan: Arc<dyn ExecutionPlan>,
     planned: &SchemaRef,
+    provider: &CayenneTableProvider,
+    captured: &SchemaRef,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
     let input = plan.schema();
     let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> =
@@ -49701,9 +50319,64 @@ fn conform_scan_to_planned_schema(
                 field.name()
             ))
         })?;
+        // Arrow's checked integral casts reject overflow, but a checked cast
+        // from float to integer still silently discards a fractional part.
+        // Precision-reducing casts must never reshape a newly committed value.
+        let from = built.data_type();
+        let to = field.data_type();
+        let exact_type = from == to
+            || (from.is_integer() && to.is_integer())
+            || (!from.is_nested()
+                && !to.is_nested()
+                && arrow_tools::schema_evolution::is_widening_cast(from, to))
+            || matches!(
+                (from, to),
+                (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8View)
+                    | (
+                        DataType::Binary | DataType::LargeBinary,
+                        DataType::BinaryView
+                    )
+            );
+        let captured_field = captured.field_with_name(field.name())?;
+        let check_decimals = !exact_type && from.is_decimal() && to.is_decimal();
+        if (!exact_type && !check_decimals)
+            || (captured_field.is_nullable() && !field.is_nullable())
+        {
+            let origin = provider.weak_self.get().map(|weak| {
+                let erased: std::sync::Weak<dyn TableProvider> =
+                    std::sync::Weak::<CayenneTableProvider>::clone(weak);
+                erased
+            });
+            return Err(DataFusionError::External(Box::new(
+                runtime_datafusion::error::ScanSchemaChanged {
+                    table: provider.table_metadata.table_name.clone(),
+                    column: field.name().clone(),
+                    old_type: to.clone(),
+                    new_type: from.clone(),
+                    old_nullable: field.is_nullable(),
+                    new_nullable: captured_field.is_nullable(),
+                    planned: Arc::clone(planned),
+                    captured: Arc::new(arrow_schema::Schema::new(
+                        planned
+                            .fields()
+                            .iter()
+                            .map(|planned| captured.field_with_name(planned.name()).cloned())
+                            .collect::<std::result::Result<Vec<_>, _>>()?,
+                    )),
+                    origin,
+                },
+            )));
+        }
         let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-        let expr = if built.data_type() == field.data_type() {
+        let expr: Arc<dyn PhysicalExpr> = if built.data_type() == field.data_type() {
             column
+        } else if check_decimals {
+            Arc::new(super::exact_decimal_cast::ExactDecimalCast::new(
+                column,
+                to.clone(),
+                provider.table_metadata.table_name.clone(),
+                field.name().clone(),
+            ))
         } else {
             Arc::new(datafusion_physical_expr::expressions::CastExpr::new(
                 column,
@@ -50510,6 +51183,35 @@ impl CayenneTableProvider {
             && !mem_tier_any_rows
             && protected_map.is_empty()
             && inlined_batches.is_empty();
+        // Without that proof, the files may still each be a sorted run (see
+        // `sorted_runs`): then each partition advertises the order, and the
+        // branches of the union below that are not in it are the ones sorted. A
+        // selective scan reads too few rows for an order to pay for the footer
+        // reads that prove it.
+        // The global proof is consumed only by grouping files on their statistics,
+        // which the session may have turned off; the runs proof needs no setting.
+        let sorted_ordering = if allow_sorted_ordering
+            && state
+                .config_options()
+                .execution
+                .split_file_groups_by_statistics
+        {
+            SortedScanOrdering::GlobalSnapshot
+        } else if !is_pk_selective_scan
+            && let Some(order) = self.sorted_file_order(&file_statistics_schema)
+        {
+            SortedScanOrdering::Runs {
+                order,
+                // Only a query pushes tombstones; a rewrite merges more runs.
+                max_partitions: if push_tombstones {
+                    super::sorted_runs::MIN_QUERY_SORTED_RUNS
+                } else {
+                    super::sorted_runs::MAX_REWRITE_SORTED_RUNS
+                },
+            }
+        } else {
+            SortedScanOrdering::None
+        };
         // View-typed schema for the query scan output (string/binary -> view),
         // matching the advertised `TableProvider::schema()`. This is the schema
         // CAPTURED with the scan snapshot (above), threaded into every union branch
@@ -50540,7 +51242,7 @@ impl CayenneTableProvider {
                 scan_filters,
                 branch_limit,
                 scan_listing_config,
-                allow_sorted_ordering,
+                sorted_ordering,
                 Some(Arc::clone(&read_schema)),
                 Arc::clone(&file_statistics_schema),
                 is_pk_selective_scan,
@@ -50929,7 +51631,7 @@ impl TableProvider for CayenneTableProvider {
             Some(indices) => Arc::new(planned_schema.project(indices)?),
             None => planned_schema,
         };
-        conform_scan_to_planned_schema(plan, &planned)
+        conform_scan_to_planned_schema(plan, &planned, self, &captured_schema)
     }
 
     // Filter-pushdown exactness contract (read before changing the arms below):
@@ -54590,14 +55292,14 @@ mod tests {
     /// the current-snapshot small-file subset rewrite (P1-1).
     #[test]
     fn subset_rewrite_eligibility_covers_all_gate_branches() {
-        // Happy path: key-delete, unsorted, no protected, proper subset ≥2.
+        // Happy path: key-delete, no whole-table layout, no protected, proper subset ≥2.
         assert!(subset_rewrite_eligibility(false, false, 0, 4, 10, false));
         // Minimum candidate size (exactly 2) with one unpicked file.
         assert!(subset_rewrite_eligibility(false, false, 0, 2, 3, false));
 
         // Position-delete tables must full-rewrite.
         assert!(!subset_rewrite_eligibility(true, false, 0, 4, 10, false));
-        // Sort columns need a full ordered rewrite.
+        // `cayenne_cluster_by` and inferred sort columns need the whole-table rewrite.
         assert!(!subset_rewrite_eligibility(false, true, 0, 4, 10, false));
         // Protected snapshots are leveled by the protected-subset path.
         assert!(!subset_rewrite_eligibility(false, false, 1, 4, 10, false));
@@ -67224,6 +67926,76 @@ mod tests {
         assert_eq!(custom_writer, cores, "compaction-writer session");
     }
 
+    /// A delta whose stream lacks a nullable sort column is sorted as it is
+    /// written — the missing column filled with NULLs — so the file records the
+    /// order its rows are in, instead of failing the sink's order check.
+    #[tokio::test]
+    async fn a_delta_missing_a_sort_column_is_written_sorted() {
+        use arrow::array::Int64Array;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("k", DataType::Int64, true),
+        ]));
+        let ctx = SessionContext::new();
+        let (provider, _temp_dir) = create_cayenne_table_with_config(
+            "delta_missing_sort_column",
+            Arc::clone(&schema),
+            VortexConfig {
+                sort_columns: vec!["k".to_string(), "id".to_string()],
+                inline_max_rows: 0,
+                ..VortexConfig::default()
+            },
+            vec![],
+            ctx.runtime_env(),
+        )
+        .await;
+
+        let narrow = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&narrow),
+            vec![Arc::new(Int64Array::from(vec![5_i64, 1, 4, 2, 3]))],
+        )
+        .expect("batch");
+        let snapshot_id = provider.get_current_snapshot_id();
+        let (rows, _, _) = provider
+            .write_to_snapshot(
+                single_batch_stream(batch),
+                provider.target_file_size_bytes(),
+                &snapshot_id,
+                1,
+                None,
+                super::super::delta_encoding::WritePolicy::DELTA,
+            )
+            .await
+            .expect("the delta is sorted on the columns it is written with");
+        assert_eq!(rows, 5);
+
+        let plan = provider
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect("scan plan");
+        assert!(
+            plan.properties().output_ordering().is_some(),
+            "the delta's file records its order"
+        );
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("scan");
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+    }
+
     #[tokio::test]
     async fn test_declared_sort_order_does_not_serialize_an_unsorted_write() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
@@ -75617,24 +76389,21 @@ mod tests {
 
     /// [sound `output_ordering`] A snapshot freshly produced by the sorted compaction
     /// rewrite, with no unsorted union branches, advertises `output_ordering` by the
-    /// sort columns; a subsequent append delta-adds an UNSORTED file in place and
-    /// MUST clear the attestation so ordering is no longer advertised. Also locks the
-    /// bare-column `SortOptions` (ascending, NULLs-last) the writer sorted by.
+    /// sort columns. A subsequent append writes its rows as a sorted run of their
+    /// own, which overlaps the rewritten files: the scan keeps advertising the order
+    /// only per partition, a run to each, and an `ORDER BY` merges the runs rather
+    /// than sorting them, returning every row in order. Also locks the bare-column
+    /// `SortOptions` (ascending, NULLs-last) the writer sorted by.
     #[tokio::test]
-    async fn test_sorted_rewrite_advertises_output_ordering_then_append_clears_it() {
+    async fn test_sorted_rewrite_advertises_output_ordering_then_append_adds_a_run() {
         use arrow::array::Int64Array;
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("value", DataType::Int64, false),
         ]));
-        // Statistics-based file grouping must be on for the sorted file set to be
-        // grouped into a non-overlapping run (the soundness precondition).
-        let mut config = datafusion::prelude::SessionConfig::new();
-        config
-            .options_mut()
-            .execution
-            .split_file_groups_by_statistics = true;
-        let ctx = SessionContext::new_with_config(config);
+        // The session default, as `spiced` runs it: statistics-based file grouping
+        // is off, so the order is advertised from the files' own attestations.
+        let ctx = SessionContext::new();
         // `inline_max_rows: 0` forces writes to files (not the inline memtable), so
         // the rewrite actually sorts them and the inline-branch gate stays clear.
         let (provider, _tmp) = create_cayenne_table_with_config(
@@ -75692,9 +76461,83 @@ mod tests {
             .await
             .expect("scan plan after append");
         assert!(
-            plan_after.properties().output_ordering().is_none(),
-            "after an append delta-adds an unsorted file, output_ordering must NOT be advertised"
+            plan_after.properties().output_ordering().is_some(),
+            "the appended file is a sorted run, so each partition is still ordered"
         );
+        // Each partition is in order on its own; the two runs overlap ([1, 5] and
+        // [0, 9]), so no partition may read both.
+        let task_ctx = ctx.task_ctx();
+        let mut runs = Vec::new();
+        for partition in 0..plan_after
+            .properties()
+            .output_partitioning()
+            .partition_count()
+        {
+            let batches = datafusion::physical_plan::common::collect(
+                plan_after
+                    .execute(partition, Arc::clone(&task_ctx))
+                    .expect("execute partition"),
+            )
+            .await
+            .expect("collect partition");
+            let ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("id column")
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            assert!(
+                ids.is_sorted(),
+                "partition {partition} is out of order: {ids:?}"
+            );
+            if !ids.is_empty() {
+                runs.push(ids);
+            }
+        }
+        runs.sort();
+        assert_eq!(runs, vec![vec![0, 9], vec![1, 2, 3, 4, 5]]);
+
+        // An ORDER BY merges the runs instead of sorting them.
+        let provider = Arc::new(provider);
+        ctx.register_table("ordering_lifecycle", Arc::clone(&provider) as _)
+            .expect("register");
+        let df = ctx
+            .sql("SELECT id FROM ordering_lifecycle ORDER BY id")
+            .await
+            .expect("plan");
+        let physical = df
+            .clone()
+            .create_physical_plan()
+            .await
+            .expect("physical plan");
+        let shown = datafusion::physical_plan::displayable(physical.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(shown.contains("SortPreservingMergeExec"), "{shown}");
+        assert!(!shown.contains("SortExec:"), "{shown}");
+        let batches = df.collect().await.expect("collect");
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        // The oracle: every inserted id, sorted.
+        let mut expected = vec![5_i64, 1, 4, 2, 3, 0, 9];
+        expected.sort_unstable();
+        assert_eq!(ids, expected);
     }
 
     /// Retirement releases both of the caches a Vortex file occupies, in one
@@ -84088,6 +84931,249 @@ mod tests {
             .load(Ordering::Relaxed);
         assert!(carried > 0, "{case}: no build carried a segment forward");
         assert!(extended > 0, "{case}: no build extended a previous merge");
+    }
+
+    /// A reader binds the integer column, then the writer widens it and publishes
+    /// a fractional row before that reader captures its files and memory segments.
+    #[tokio::test]
+    async fn stale_scan_cannot_truncate_a_row_inserted_after_column_widening() {
+        use arrow::array::{Float64Array, Int64Array};
+        use datafusion_table_providers::util::column_reference::ColumnReference;
+
+        let ctx = SessionContext::new();
+        let schema = |kind| {
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("k", kind, true),
+            ]))
+        };
+        let narrow = schema(DataType::Int32);
+        let wide = schema(DataType::Float64);
+        let key = vec!["id".to_owned()];
+        let (provider, _catalog, _dir) = create_cdc_table_with_schema(
+            "w",
+            ctx.runtime_env(),
+            Arc::clone(&narrow),
+            key.clone(),
+            VortexConfig::default(),
+            OnConflict::Upsert(ColumnReference::new(key.clone())),
+        )
+        .await;
+        let provider = Arc::new(provider);
+        provider.init_scan_view_cache();
+        let (entered, at_admission) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        *provider.test_pre_scan_view_admission_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                entered.send(()).expect("report scan binding");
+                resume.await.expect("resume after the insert");
+            })
+        }));
+        let state = ctx.state();
+        let mut scan = Box::pin(provider.scan(&state, None, &[], None));
+        tokio::select! {
+            result = &mut scan => panic!("expected the scan to park before capture, got {result:?}"),
+            entered = tokio::time::timeout(Duration::from_secs(10), at_admission) => {
+                entered.expect("scan reaches admission").expect("binding signal");
+            }
+        }
+        let SchemaEvolution::Widening(plan) = classify(
+            &narrow,
+            &wide,
+            &EvolutionContext {
+                constraint_columns: &key,
+            },
+        ) else {
+            panic!("integer to double is a legal widening");
+        };
+        provider
+            .evolve_schema_live(&plan)
+            .await
+            .expect("publish wider schema");
+        let inserted = RecordBatch::try_new(
+            Arc::clone(&wide),
+            vec![
+                Arc::new(Int64Array::from(vec![4])),
+                Arc::new(Float64Array::from(vec![1.5])),
+            ],
+        )
+        .expect("fractional input");
+        provider
+            .write_cdc_append_stream(single_batch_stream(inserted), &ctx.task_ctx())
+            .await
+            .expect("stage id 4")
+            .finish()
+            .await
+            .expect("publish id 4");
+
+        release.send(()).expect("release narrow reader");
+        let captured_scan = tokio::time::timeout(Duration::from_secs(10), scan)
+            .await
+            .expect("stale scan returns");
+        let fresh = provider
+            .scan(&state, None, &[], None)
+            .await
+            .expect("plan from the wide schema");
+        assert_eq!(fresh.schema().fields(), wide.fields());
+        let batches = collect(fresh, ctx.task_ctx())
+            .await
+            .expect("scan after widening");
+        let rows = arrow::compute::concat_batches(&wide, &batches).expect("combine rows");
+        assert_eq!(
+            &rows,
+            &RecordBatch::try_new(
+                Arc::clone(&wide),
+                vec![
+                    Arc::new(Int64Array::from(vec![4])),
+                    Arc::new(Float64Array::from(vec![1.5])),
+                ]
+            )
+            .expect("expected committed row")
+        );
+        match captured_scan {
+            Ok(plan) => {
+                let schema = plan.schema();
+                let batches = collect(plan, ctx.task_ctx())
+                    .await
+                    .expect("execute stale plan");
+                let rows = arrow::util::pretty::pretty_format_batches(&batches)
+                    .expect("render returned rows");
+                panic!("scan of a newly widened column returned {schema:?} with rows\n{rows}");
+            }
+            Err(DataFusionError::External(error)) => {
+                let drift = error
+                    .downcast_ref::<runtime_datafusion::error::ScanSchemaChanged>()
+                    .expect("typed schema-change refusal");
+                assert_eq!(
+                    drift.to_string(),
+                    "Column 'k' of table 'w' changed from Int32 (nullable: true) to Float64 (nullable: true) during query planning. Plan the query again with the current schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                );
+                assert_eq!(drift.table, "w");
+                assert_eq!(drift.column, "k");
+                assert_eq!(drift.old_type, DataType::Int32);
+                assert_eq!(drift.new_type, DataType::Float64);
+                assert_eq!(drift.planned.fields(), narrow.fields());
+                assert_eq!(drift.captured.fields(), wide.fields());
+                let expected: Arc<dyn TableProvider> = provider;
+                assert!(Arc::ptr_eq(
+                    &expected,
+                    &drift
+                        .origin
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade)
+                        .expect("same provider")
+                ));
+            }
+            Err(error) => panic!("expected a typed schema-change refusal, got {error:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_capture_waits_for_live_schema_evolution_without_holding_admission() {
+        use arrow::array::AsArray;
+        use arrow::datatypes::Int64Type;
+
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_position_based_table_with_vortex_config(
+            "scan_during_evolution",
+            ctx.runtime_env(),
+            VortexConfig {
+                inline_max_rows: 0,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let provider = Arc::new(provider);
+        provider.init_scan_view_cache();
+        let schema = provider.table_schema();
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        provider
+            .flush_pending_maintenance()
+            .await
+            .expect("finish writing seed rows");
+        let mut fields = schema.fields().to_vec();
+        fields.push(Arc::new(Field::new("added", DataType::Int32, true)));
+        let evolved = Schema::new(fields);
+        let SchemaEvolution::Widening(plan) = classify(
+            &schema,
+            &evolved,
+            &EvolutionContext {
+                constraint_columns: &[],
+            },
+        ) else {
+            panic!("adding a nullable column must widen the schema");
+        };
+
+        // Park a real evolution during publication, after its structural guard
+        // has gone odd. A scan can run for any number of polls in this window.
+        let statistics = provider.table_statistics_persistence_lock.lock().await;
+        let (entered, at_fence) = tokio::sync::oneshot::channel();
+        *provider.test_schema_statistics_lock_probe.lock() =
+            Some((entered, Arc::new(AtomicBool::new(false))));
+        let writer = Arc::clone(&provider);
+        let evolution = tokio::spawn(async move { writer.evolve_schema_live(&plan).await });
+        tokio::time::timeout(Duration::from_secs(10), at_fence)
+            .await
+            .expect("evolution reaches publication")
+            .expect("writer at fence");
+
+        let mut scan =
+            Box::pin(provider.scan_view_at_current_input(ScanViewReuse::UntilInvalidated));
+        assert!(
+            futures::poll!(&mut scan).is_pending(),
+            "scan waits for the new schema"
+        );
+        let admission = provider
+            .scan_view_cache
+            .build_lock
+            .try_lock()
+            .expect("a scan waiting for a mutation must release build admission");
+        drop(admission);
+        drop(statistics);
+        evolution
+            .await
+            .expect("join evolution")
+            .expect("publish the new schema");
+        let view = tokio::time::timeout(Duration::from_secs(10), scan)
+            .await
+            .expect("publication wakes the scan")
+            .expect("capture a stable view");
+        assert_eq!(
+            view.structural_version,
+            provider.structural_version.current()
+        );
+        assert_eq!(provider.table_schema().as_ref(), &evolved);
+        let physical_plan = provider
+            .plan_scan_from_view(
+                &ctx.state(),
+                None,
+                &[],
+                None,
+                view,
+                ViewScanFor::Query {
+                    read_deadline: None,
+                },
+            )
+            .await
+            .expect("plan the captured view");
+        assert_eq!(physical_plan.schema().fields(), evolved.fields());
+        let batches = collect(physical_plan, ctx.task_ctx())
+            .await
+            .expect("read seed rows through the captured view");
+        let mut rows = Vec::new();
+        for batch in batches {
+            let ids = batch.column(0).as_primitive::<Int64Type>();
+            let values = batch.column(1).as_primitive::<Int64Type>();
+            assert_eq!(batch.column(2).null_count(), batch.num_rows());
+            rows.extend(ids.iter().zip(values.iter()));
+        }
+        rows.sort_unstable();
+        assert_eq!(rows, vec![(Some(1), Some(10)), (Some(2), Some(20))]);
     }
 
     /// [`ScanViewReuse::UntilInvalidated`] — the full/append path. A scan through

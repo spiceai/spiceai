@@ -82,6 +82,12 @@ pub enum CatalogError {
         message: String,
     },
 
+    /// A read must wait for background reconciliation of an unknown commit.
+    #[snafu(display("Invalid operation: {source}"))]
+    StateRecoveryPending {
+        source: util::retry_strategy::StateRecoveryError,
+    },
+
     /// A compaction's commit found the table on a snapshot other than the one
     /// the compaction was built from.
     #[snafu(display(

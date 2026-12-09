@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Prototype microbenchmark for the object-native metastore's open decision
-//! 3.4: what shifting a lost race's buffered `seq`s costs (option (a), "shift
-//! the buffer"), against a retry's GET plus CAS.
+//! Microbenchmark for the object-native metastore's open decision C6: what
+//! shifting a lost race's buffered `seq`s costs (option (a), "shift the
+//! buffer"), against a retry's GET plus CAS.
 //!
 //! A shift re-stamps every key the losing writer's window touched at a higher
 //! `seq`, in the structures that hold per-key `seq`s:

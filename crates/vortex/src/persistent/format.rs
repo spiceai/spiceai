@@ -85,6 +85,7 @@ use super::cache::cache_footer;
 use super::segment_cache;
 use super::segment_cache::SharedSegmentCache;
 use super::sink::{FileWriterConfig, ShardSpec, VortexSink};
+use super::sorted_file::SortedFileOrder;
 use super::source::VortexSource;
 use super::upload::FileUpload;
 use super::upload::StagingBudget;
@@ -95,6 +96,10 @@ use crate::convert::TryToDataFusion;
 /// How many bytes at the end of a file the first read of an open fetches: the
 /// postscript and, for most files, the footer.
 pub const DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
+
+/// Footers [`VortexFormat::files_attest_sorted`] reads at once when they are
+/// not cached.
+const SORTED_ATTESTATION_READ_CONCURRENCY: usize = 16;
 const DEFAULT_TARGET_FILE_SIZE_MB: usize = 128;
 
 /// Controls projection-expression pushdown into Vortex scans.
@@ -316,6 +321,7 @@ pub struct VortexFormat {
     write_observer: Option<Arc<dyn VortexWriteObserver>>,
     segment_cache: Option<Arc<SharedSegmentCache>>,
     write_shard: Option<WriteShardConfig>,
+    sorted_files: Option<SortedFileOrder>,
     write_strategy: Option<Arc<dyn LayoutStrategy>>,
     file_upload: FileUpload,
 }
@@ -530,6 +536,7 @@ impl VortexFormat {
             write_observer: None,
             segment_cache,
             write_shard: None,
+            sorted_files: None,
             write_strategy: None,
             file_upload: FileUpload::default(),
         }
@@ -715,6 +722,91 @@ impl VortexFormat {
         }
     }
 
+    /// Returns a format whose writes hold every file's rows in `order`: each
+    /// row is checked as it is written, a row out of order fails the write, and
+    /// each file's footer records the order (see
+    /// [`SortedFileOrder::attested_by`]). The write's input must already be in
+    /// `order`; splitting it across shard writers keeps each file's rows in it,
+    /// but a shard's run sort would not, so this format runs none.
+    #[must_use]
+    pub fn with_sorted_files(&self, order: SortedFileOrder) -> Self {
+        Self {
+            sorted_files: Some(order),
+            ..self.clone()
+        }
+    }
+
+    /// Whether every file in `files` attests, in its footer, that its rows are
+    /// in `order` (see [`SortedFileOrder::attested_by`]). Reads each footer from
+    /// the session's file metadata cache, opening and caching the ones it lacks,
+    /// up to [`SORTED_ATTESTATION_READ_CONCURRENCY`] at a time; returns on the
+    /// first file without the attestation. An empty `files` attests nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a footer that is not cached cannot be read.
+    pub async fn files_attest_sorted(
+        &self,
+        state: &dyn Session,
+        store: &Arc<dyn ObjectStore>,
+        files: Vec<ObjectMeta>,
+        order: &SortedFileOrder,
+    ) -> DFResult<bool> {
+        let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let mut any = false;
+        let mut checks = stream::iter(files.into_iter().map(|object| {
+            let store = Arc::clone(store);
+            let session = self.session.clone();
+            let footer_initial_read_size = self.opts.footer_initial_read_size_bytes;
+            let file_metadata_cache = Arc::clone(&file_metadata_cache);
+            let order = order.clone();
+            async move {
+                let cached = file_metadata_cache
+                    .get(&object.location)
+                    .filter(|entry| entry.is_valid_for(&object))
+                    .and_then(|entry| {
+                        entry
+                            .file_metadata
+                            .as_any()
+                            .downcast_ref::<CachedVortexMetadata>()
+                            .map(|m| order.attested_by(m.footer()))
+                    });
+                if let Some(attested) = cached {
+                    return Ok(attested);
+                }
+                let reader = Arc::new(ObjectStoreReadAt::new(
+                    store,
+                    object.location.clone(),
+                    session.handle(),
+                ));
+                let vxf = session
+                    .open_options()
+                    .with_initial_read_size(footer_initial_read_size)
+                    .with_file_size(object.size)
+                    .open_read(reader)
+                    .await
+                    .map_err(|e| {
+                        DataFusionError::Execution(format!(
+                            "Failed to open Vortex file {}: {e}",
+                            object.location
+                        ))
+                    })?;
+                let cached = Arc::new(CachedVortexMetadata::new(&vxf));
+                let attested = order.attested_by(cached.footer());
+                cache_footer(&file_metadata_cache, object, cached, "files_attest_sorted");
+                Ok::<_, DataFusionError>(attested)
+            }
+        }))
+        .buffer_unordered(SORTED_ATTESTATION_READ_CONCURRENCY);
+        while let Some(attested) = checks.next().await {
+            if !attested? {
+                return Ok(false);
+            }
+            any = true;
+        }
+        Ok(any)
+    }
+
     /// Returns a format whose writes use `strategy` in place of the writer's default layout
     /// strategy: how columns are compressed and how data blocks are sized. Scans are
     /// unaffected.
@@ -803,6 +895,16 @@ impl VortexFormat {
         self.write_shard.as_ref()
     }
 
+    /// The shard run sort, unless the write keeps its input's order: re-sorting
+    /// a shard by its key would break the order a sorted write attests.
+    fn shard_run_sort_bytes(&self, write_shard: &WriteShardConfig) -> Option<u64> {
+        if self.sorted_files.is_some() {
+            None
+        } else {
+            write_shard.run_sort_bytes
+        }
+    }
+
     /// Resolve the programmatic [`WriteShardConfig`] into a [`ShardSpec`] for
     /// the write schema. `None` / `write_concurrency <= 1` ⇒ `Single`; an empty
     /// key list ⇒ `RoundRobin`; otherwise `Hash` on the named columns. Unknown
@@ -853,14 +955,14 @@ impl VortexFormat {
                 hash_exprs: exprs,
                 bounds: bounds.clone(),
                 partitions,
-                run_sort_bytes: write_shard.run_sort_bytes,
+                run_sort_bytes: self.shard_run_sort_bytes(write_shard),
                 hash_fallback: write_shard.range_bounds_estimated,
             };
         }
         ShardSpec::Hash {
             exprs,
             partitions,
-            run_sort_bytes: write_shard.run_sort_bytes,
+            run_sort_bytes: self.shard_run_sort_bytes(write_shard),
         }
     }
 }
@@ -1137,6 +1239,7 @@ impl FileFormat for VortexFormat {
                 strategy: self.write_strategy.clone(),
                 upload: self.file_upload,
                 staging_budget: StagingBudget::default(),
+                sorted: self.sorted_files.clone(),
             },
             target_file_size,
             shard_spec,
