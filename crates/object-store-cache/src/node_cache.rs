@@ -2608,7 +2608,10 @@ impl Core {
             return Ok(Put::Refused);
         };
         // Admitted only under the ticket's current generation, which a later
-        // change of the path advances: the identity is this upload's alone.
+        // change of the path advances: the identity is this upload's alone. A
+        // put admitted just before the release may take it too: the bytes are
+        // the same upload's, the commit succeeded, and no read fill can be
+        // listed while the path was held.
         let committed = ticket.committed.get().filter(|_| !names_version(meta));
         match self.store.put(key, bytes, committed.unwrap_or(meta)).await {
             Ok(written) => {

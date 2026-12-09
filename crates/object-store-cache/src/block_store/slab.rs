@@ -2167,12 +2167,12 @@ impl BlockStore for SlabStore {
                     path: &*key.object().path,
                 }
             );
-            // The listed copy is of a version this write is proven to share
-            // (an e-tag or a version named on both sides, equal) and has this
-            // write's length: a read filled the block while an upload's copy
-            // was queued. The copy is kept: another would only supersede it at
-            // the cost of a synced tombstone. A copy not proven identical is
-            // replaced, never trusted.
+            // The object's recorded version is proven to be this write's (an
+            // e-tag or a version named on both sides, equal) and the listed
+            // copy has this write's length: a read filled the block while an
+            // upload's copy was queued. The copy is kept: another would only
+            // supersede it at the cost of a synced tombstone. The bytes
+            // themselves are not compared; any other case is replaced.
             if index
                 .get(&key.digest())
                 .is_some_and(|loc| loc.data_len as usize == bytes.len())
