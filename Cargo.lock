@@ -6784,6 +6784,7 @@ dependencies = [
  "arrow",
  "async-trait",
  "datafusion",
+ "futures",
  "spicepod",
 ]
 
