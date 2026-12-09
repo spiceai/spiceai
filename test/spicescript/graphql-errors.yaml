@@ -1,0 +1,115 @@
+name: graphql-errors
+duration: 9s
+description: >
+  A GraphQL dataset whose server answers HTTP 200 with an errors[] body that
+  does not point at the query (a bare timeout) is retried and loads, and so
+  is one whose gateway answers 502 with an HTML page once. A body that names
+  a refusal (type FORBIDDEN) or a missing resource (type NOT_FOUND) fails the
+  dataset after one request, also when an earlier entry is a bare timeout or
+  GitHub's generic internal-error message. The retries inside the budget are
+  logged at INFO by the GraphQL connector, not as warnings, and the gateway
+  line quotes the page title, not its stylesheet.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: graphql-errors
+  datasets:
+    - from: graphql:${sources.api.url}/transient
+      name: transient
+      params: { graphql_query: '{ items { id } }', json_pointer: /data/items }
+    - from: graphql:${sources.api.url}/gateway
+      name: gateway
+      params: { graphql_query: '{ items { id } }', json_pointer: /data/items }
+    - from: graphql:${sources.api.url}/forbidden
+      name: forbidden
+      params: { graphql_query: '{ items { id } }', json_pointer: /data/items }
+    - from: graphql:${sources.api.url}/github
+      name: github
+      params: { graphql_query: '{ items { id } }', json_pointer: /data/items }
+    - from: graphql:${sources.api.url}/notfound
+      name: notfound
+      params: { graphql_query: '{ items { id } }', json_pointer: /data/items }
+
+steps:
+  # Later routes for a path answer first, so each error route (with `times`) sits after
+  # the data route it falls back to.
+  - source-exec:
+      api:
+        - |
+          path: /transient
+          headers: { content-type: application/json }
+          body: '{"data": {"items": [{"id": 1}, {"id": 2}]}}'
+        - |
+          path: /transient
+          headers: { content-type: application/json }
+          times: 2
+          body: '{"data": null, "errors": [{"message": "timeout"}]}'
+        - |
+          path: /gateway
+          headers: { content-type: application/json }
+          body: '{"data": {"items": [{"id": 3}]}}'
+        - |
+          path: /gateway
+          status: 502
+          headers: { content-type: text/html }
+          times: 1
+          body: '<html><head><title>502 Bad Gateway</title><style>body { font-family: GatewayStyleCanary; }</style></head><body><h1>502 Bad Gateway</h1></body></html>'
+        - |
+          path: /forbidden
+          headers: { content-type: application/json }
+          body: '{"data": null, "errors": [{"message": "timeout"}, {"message": "access denied", "type": "FORBIDDEN"}]}'
+        - |
+          path: /github
+          headers: { content-type: application/json }
+          body: '{"data": null, "errors": [{"message": "Something went wrong while executing your query. Please include `ABCD:1234` when reporting this issue."}, {"message": "Resource not accessible by integration", "type": "FORBIDDEN"}]}'
+        - |
+          path: /notfound
+          headers: { content-type: application/json }
+          body: '{"data": null, "errors": [{"message": "no such repository", "type": "NOT_FOUND"}]}'
+  - start: { ready: false }
+
+  # Transient errors are retried until the server answers with data.
+  - assert-status: { dataset: transient, status: Ready }
+    eventually: 60s
+  - assert-status: { dataset: gateway, status: Ready }
+    eventually: 60s
+  - source-query: { api: count /transient }
+    expect: { rows: [['3']] }
+  - source-query: { api: count /gateway }
+    expect: { rows: [['2']] }
+  - query: SELECT id FROM transient
+    expect: { rows: [['1'], ['2']] }
+  - query: SELECT id FROM gateway
+    expect: { rows: [['3']] }
+
+  # A named refusal or missing resource is permanent: one request, no retry.
+  - assert-status: { dataset: forbidden, status: Error, message-contains: 'The API refused the request (FORBIDDEN)' }
+    eventually: 30s
+  - assert-status: { dataset: github, status: Error, message-contains: 'The API refused the request (FORBIDDEN)' }
+    eventually: 30s
+  - assert-status: { dataset: notfound, status: Error, message-contains: "invalid configuration. The API returned a 'NOT_FOUND' error" }
+    eventually: 30s
+  # Time for a retry to happen, if one were scheduled (the dataset retry loop's first
+  # backoff is about 1 s).
+  - sleep: 5s
+  - source-query: { api: count /forbidden }
+    expect: { rows: [['1']] }
+  - source-query: { api: count /github }
+    expect: { rows: [['1']] }
+  - source-query: { api: count /notfound }
+    expect: { rows: [['1']] }
+
+  # Retries inside the budget are INFO lines of the GraphQL connector, and no WARN line
+  # reports them. The gateway line quotes the HTML title only.
+  - assert-log:
+      contains:
+        - "INFO connector_graphql::graphql::client: Page fetch failed.*HTTP 502 Bad Gateway\\)\\. The page title was '502 Bad Gateway'"
+      count:
+        'INFO connector_graphql::graphql::client: Page fetch failed, will retry: Server returned an error: timeout': 2
+      lacks:
+        - 'WARN.*(Page fetch failed|will retry|Server returned an error)'
+        - GatewayStyleCanary

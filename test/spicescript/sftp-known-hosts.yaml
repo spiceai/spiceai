@@ -1,0 +1,110 @@
+name: sftp-known-hosts
+duration: 22s
+description: >
+  An SFTP dataset checks the server's host key against ~/.ssh/known_hosts of
+  the user that runs spiced before it sends the password. With a
+  `[host]:port` entry that holds the server's key, the dataset reads the CSV
+  file. With an entry that holds another key, or with no known_hosts file,
+  the dataset is in Error with a message that names the file, the fix and
+  the docs, and the server never receives a password from that user.
+
+sources:
+  # The server installs a fixed test host key (below) before sshd starts, so known_hosts
+  # can name it. Each variant logs in as its own user, so the sshd log tells them apart.
+  sftp:
+    kind: docker
+    image: docker.io/atmoz/sftp@sha256:0960390462a4441dbb63698d7c185b76a41ffcee7b78ff4adf275f3e66f9c475
+    ports: [22]
+    env:
+      SFTP_USERS: 'match:pw:1001:100:upload wrong:pw:1002:100:upload missing:pw:1003:100:upload'
+      # A throwaway Ed25519 key made for this test; it grants nothing.
+      HOST_KEY: |
+        -----BEGIN OPENSSH PRIVATE KEY-----
+        b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+        QyNTUxOQAAACDzAjsl0H2TtueeCKEAAtosqlwME5ktwqXrbHO23YdM8QAAAIhYFkoAWBZK
+        AAAAAAtzc2gtZWQyNTUxOQAAACDzAjsl0H2TtueeCKEAAtosqlwME5ktwqXrbHO23YdM8Q
+        AAAEBA0N59OfHFHvi10muSFw5FfKm4203FiauIZhsiWM1BFPMCOyXQfZO2554IoQAC2iyq
+        XAwTmS3Cpetsc7bdh0zxAAAAAAECAwQF
+        -----END OPENSSH PRIVATE KEY-----
+    # The image's entrypoint creates the users and runs this command instead of sshd.
+    command:
+      - bash
+      - -c
+      - >-
+        printf '%s' "$HOST_KEY" > /etc/ssh/ssh_host_ed25519_key &&
+        chmod 600 /etc/ssh/ssh_host_ed25519_key &&
+        exec /usr/sbin/sshd -D -E /var/log/sshd.log
+    ready: test -s /var/run/sshd.pid || pgrep -x sshd
+  home: { kind: files }
+
+variants:
+  match:
+    env: { HOME: '${sources.home.path}/home' }
+  missing:
+    env: { HOME: '${sources.home.path}/home' }
+  wrong:
+    env: { HOME: '${sources.home.path}/home' }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sftp-known-hosts
+  datasets:
+    - from: sftp://127.0.0.1/upload/t.csv
+      name: t
+      params:
+        file_format: csv
+        sftp_port: '${sources.sftp.port.22}'
+        sftp_user: '${variant.name}'
+        sftp_pass: pw
+
+defaults:
+  # The variants differ by design: one reads, two are refused.
+  compare-variants: false
+
+steps:
+  - source-exec:
+      sftp: "printf 'id,name\\n1,alpha\\n2,beta\\n' > /home/${variant.name}/upload/t.csv"
+  - source-exec:
+      home: |
+        home/.ssh/known_hosts: |
+          [127.0.0.1]:${sources.sftp.port.22} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPMCOyXQfZO2554IoQAC2iyqXAwTmS3Cpetsc7bdh0zx
+    only: match
+  - source-exec:
+      home: |
+        home/.ssh/known_hosts: |
+          [127.0.0.1]:${sources.sftp.port.22} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINxijMgTLAwdJNOkeMa1BSqG3Ccp4QOcuYQoCU6ddRmv
+    only: wrong
+  - start: { ready: false }
+
+  - query: SELECT id, name FROM t
+    expect: { rows: [['1', alpha], ['2', beta]] }
+    eventually: 60s
+    only: match
+  - assert-status:
+      dataset: t
+      status: Error
+      message-contains: '/home/.ssh/known_hosts, so the connection was refused before authentication'
+    eventually: 60s
+    only: wrong
+  - assert-status:
+      dataset: t
+      status: Error
+      message-contains: '/home/.ssh/known_hosts cannot be read'
+    eventually: 60s
+    only: missing
+  - assert-log:
+      contains: ['See: https://spiceai.org/docs/components/data-connectors/ftp#sftp-host-key-verification']
+    except: match
+  - assert-log:
+      contains: ['To add the server, run `ssh-keyscan -p [0-9]+ 127\.0\.0\.1 >> .*/home/\.ssh/known_hosts`']
+    only: missing
+
+  # The server saw the password of the matching user only.
+  - source-query: { sftp: "grep -q 'Accepted password for match ' /var/log/sshd.log && echo accepted" }
+    expect: { rows: [[accepted]] }
+    eventually: 10s
+    only: match
+  - source-query: { sftp: "grep -c 'password for ${variant.name} ' /var/log/sshd.log || true" }
+    expect: { rows: [['0']] }
+    except: match
