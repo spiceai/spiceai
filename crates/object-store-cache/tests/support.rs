@@ -59,8 +59,6 @@ pub(crate) struct FaultStore {
     pub(crate) inner: Arc<dyn BlockStore>,
     pub(crate) put_delay: Duration,
     pub(crate) gate_puts: AtomicBool,
-    /// With `gate_puts`: only puts naming no e-tag or version wait at the gate.
-    pub(crate) gate_unversioned_only: AtomicBool,
     pub(crate) put_started: Notify,
     pub(crate) release_puts: Notify,
     /// `put` calls made.
@@ -80,7 +78,6 @@ impl FaultStore {
             inner,
             put_delay: Duration::ZERO,
             gate_puts: AtomicBool::new(false),
-            gate_unversioned_only: AtomicBool::new(false),
             put_started: Notify::new(),
             release_puts: Notify::new(),
             puts_started: AtomicU64::new(0),
@@ -116,10 +113,7 @@ impl BlockStore for FaultStore {
         meta: &StoredMeta,
     ) -> object_store_cache::Result<bool> {
         self.puts_started.fetch_add(1, Ordering::SeqCst);
-        let versioned = meta.e_tag.is_some() || meta.version.is_some();
-        if self.gate_puts.load(Ordering::SeqCst)
-            && !(versioned && self.gate_unversioned_only.load(Ordering::SeqCst))
-        {
+        if self.gate_puts.load(Ordering::SeqCst) {
             let released = self.release_puts.notified();
             let mut released = std::pin::pin!(released);
             released.as_mut().enable();

@@ -427,6 +427,11 @@ impl DroppedReason {
     }
 }
 
+/// True when `meta` names an e-tag or a version, not only a size.
+fn names_version(meta: &StoredMeta) -> bool {
+    meta.e_tag.is_some() || meta.version.is_some()
+}
+
 /// What an entry write did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Put {
@@ -715,6 +720,7 @@ impl Hold {
         gate.generation += 1;
         ticket.generation.store(gate.generation, Ordering::SeqCst);
         ticket.owns_hold.store(false, Ordering::SeqCst);
+        let _ = ticket.committed.set(meta.clone());
         let store = &self.core.store;
         if store
             .object_info(&object.store, &object.path, object.block_size)
@@ -917,6 +923,11 @@ struct Ticket {
     /// Set while the ticket is an upload's that owns the hold of its path:
     /// its writes are admitted with that one hold held.
     owns_hold: AtomicBool,
+    /// Set once, for an upload's ticket, when the store has committed the
+    /// upload: its size and version. The ticket's blocks that name none (all
+    /// but the last) are written with it, so a copy a read filled meanwhile
+    /// is proven identical and kept.
+    committed: OnceLock<StoredMeta>,
 }
 
 impl Ticket {
@@ -1754,6 +1765,7 @@ impl NodeCache {
                 changes: gate.changes,
                 upload: true,
                 owns_hold: AtomicBool::new(true),
+                committed: OnceLock::new(),
             })
         };
         let object = object_key(ns, location, core.tuning.block_bytes);
@@ -2553,6 +2565,7 @@ impl Core {
             changes,
             upload: false,
             owns_hold: AtomicBool::new(false),
+            committed: OnceLock::new(),
         })
     }
 
@@ -2594,7 +2607,10 @@ impl Core {
         let Some(_putting) = self.begin_put(ticket) else {
             return Ok(Put::Refused);
         };
-        match self.store.put(key, bytes, meta).await {
+        // Admitted only under the ticket's current generation, which a later
+        // change of the path advances: the identity is this upload's alone.
+        let committed = ticket.committed.get().filter(|_| !names_version(meta));
+        match self.store.put(key, bytes, committed.unwrap_or(meta)).await {
             Ok(written) => {
                 let mut gates = self.gates.lock();
                 if let Some(gate) = gates.get_mut(&ticket.ns.name, &ticket.path)
@@ -3439,6 +3455,48 @@ mod tests {
             e_tag: Some(e_tag.to_string()),
             ..StoredMeta::NONE
         }
+    }
+
+    /// A late block of an upload, written after a read filled the block with
+    /// the store's e-tag, takes the upload's committed identity, proves the
+    /// same version and is skipped. With no committed identity it names no
+    /// version and replaces the copy.
+    #[tokio::test]
+    async fn late_upload_block_takes_the_committed_identity() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = NodeCache::open(NodeCacheConfig {
+            volume: Arc::new(crate::Space {
+                total: 1 << 40,
+                available: 1 << 40,
+            }),
+            ..NodeCacheConfig::new(tmp.path(), 1 << 30)
+        })
+        .await
+        .expect("open");
+        let core = &cache.core;
+        let ns = core.namespace("s3://bucket/");
+        let b = core.tuning.block_bytes;
+        let bytes = Bytes::from(vec![5u8; to_usize(b)]);
+        let mut outcomes = Vec::new();
+        for committed in [true, false] {
+            let path = Path::from(format!("t/late-{committed}.vortex"));
+            let object = object_key(&ns, &path, b);
+            // The read's fill of block 0, with the store's identity.
+            core.store
+                .put(&object.block(0), bytes.clone(), &meta("A"))
+                .await
+                .expect("read fill");
+            let ticket = core.enter(&ns, path.as_ref());
+            if committed {
+                ticket.committed.set(meta("A")).expect("commit");
+            }
+            outcomes.push(
+                core.put_entry(&ticket, &object.block(0), bytes.clone(), &StoredMeta::NONE)
+                    .await
+                    .expect("late block"),
+            );
+        }
+        assert_eq!(outcomes, [Put::Skipped, Put::Written]);
     }
 
     /// A write of a block already listed from a copy of the same version
