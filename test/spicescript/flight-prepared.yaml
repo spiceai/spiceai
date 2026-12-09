@@ -1,12 +1,14 @@
 name: flight-prepared
-duration: 6s
+duration: 10s
 description: >
   Flight SQL prepared statements bind their parameters as PostgreSQL binds
   the same values written into the SQL: `$n` and `?` placeholders, one and
   more than ten parameters, parameters in CASE and COALESCE, NULL, mixed
   types, the same statement run again with other values, over federated and
   Cayenne-accelerated tables; a missing value is refused naming the
-  placeholder.
+  placeholder. A parameter compared with a DECIMAL, a zoned timestamp or a
+  Date64 column takes the column's type, so a value with cents, a UTC offset
+  or a time of day matches its row.
 
 sources:
   src: { kind: postgres }
@@ -23,6 +25,10 @@ spicepod:
   name: flight-prepared
   datasets:
     - { from: 'postgres:public.t', name: t, params: '${sources.src.params}' }
+  views:
+    # Date64 keeps the time of day in milliseconds; no PostgreSQL type maps to it.
+    - name: t64
+      sql: SELECT id, arrow_cast(ts, 'Date64') AS d64 FROM t
 
 defaults:
   expect: { oracle: src }
@@ -31,8 +37,9 @@ defaults:
 steps:
   - source-exec:
       src: |
-        CREATE TABLE t (id int PRIMARY KEY, name text, score double precision, n bigint, d date);
-        INSERT INTO t SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE 'name ' || i END, i * 1.5, i * 1000, DATE '2024-01-01' + i FROM generate_series(1, 200) i;
+        CREATE TABLE t (id int PRIMARY KEY, name text, score double precision, n bigint, d date, amount numeric(10,2), ts timestamptz);
+        INSERT INTO t SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE 'name ' || i END, i * 1.5, i * 1000, DATE '2024-01-01' + i,
+          i * 0.5, TIMESTAMPTZ '2024-01-01 00:00:00+00' + i * INTERVAL '1 hour 30 minutes' FROM generate_series(1, 200) i;
   - start: {}
   - query: SELECT id, name FROM t WHERE id = $1
     parameters: [42]
@@ -74,3 +81,23 @@ steps:
   - query: SELECT id FROM t WHERE id = $1 AND n = $2
     parameters: [1]
     expect-error: No value found for placeholder with id $2
+  # The parameter takes the compared column's type, so it compares exactly
+  # (not as a float against a DECIMAL, not as a time with no zone, not cut
+  # to midnight as a DATE). Each finds its one row.
+  - query: SELECT id, amount FROM t WHERE amount = $1
+    parameters: [12.5]
+    oracle-sql: SELECT id, amount FROM t WHERE amount = 12.50
+    expect-empty: false
+  - query: SELECT id FROM t WHERE ts = $1
+    parameters: ['2024-01-02T15:30:00+02:00']
+    oracle-sql: SELECT id FROM t WHERE ts = TIMESTAMPTZ '2024-01-02 15:30:00+02:00'
+    expect-empty: false
+  - query: SELECT id FROM t64 WHERE d64 = $1
+    parameters: ['2024-01-02T13:30:00']
+    oracle-sql: SELECT id FROM t WHERE ts = TIMESTAMPTZ '2024-01-02 13:30:00+00'
+    expect-empty: false
+  # A Date64 at midnight is not equal to a parameter later that day.
+  - query: SELECT id FROM t64 WHERE d64 <> $1 AND id = 16
+    parameters: ['2024-01-02T13:30:00']
+    oracle-sql: SELECT id FROM t WHERE ts <> TIMESTAMPTZ '2024-01-02 13:30:00+00' AND id = 16
+    expect-empty: false

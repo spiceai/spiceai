@@ -1,4 +1,30 @@
 {
+  "flightsql-cayenne-schema-metadata": [
+    {
+      "run": "flightsql-cayenne-schema-metadata",
+      "who": "cayenne",
+      "key": "query: SELECT id, s FROM t WHERE id = 25",
+      "kind": "error",
+      "signature": "Spice rejected the query: FlightSql rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"s\", data_type: Utf8, nullable: true, metadata: {\"source_type\":\"text\"} }], metadata: {\"spice.accelerator\":",
+      "group": "sql-protocols"
+    },
+    {
+      "run": "flightsql-cayenne-schema-metadata",
+      "who": "cayenne",
+      "key": "query: SELECT id, amount FROM t WHERE amount = 12.50",
+      "kind": "error",
+      "signature": "Spice rejected the query: FlightSql rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"amount\", data_type: Decimal128(10, 2), nullable: true, metadata: {\"source_type\":\"numeric(10,2)\"} }], meta",
+      "group": "sql-protocols"
+    },
+    {
+      "run": "flightsql-cayenne-schema-metadata",
+      "who": "cayenne",
+      "key": "query: SELECT id, amount FROM t WHERE amount = $1",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"amount\", data_type: Decimal128(10, 2), nullable: true, metadata: {\"source_type\":\"numeric(10,2)\"} }], metadata: {\"spice.accelerator\":\"ca",
+      "group": "sql-protocols"
+    }
+  ],
   "operator-values": [
     {
       "run": "sql-operator-values-known",

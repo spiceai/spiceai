@@ -1,5 +1,5 @@
 name: memory-limit
-duration: 142s
+duration: 230s
 tags: [long]
 description: >
   Under a `runtime.query.memory_limit` (1 GiB) smaller than what the
@@ -7,13 +7,18 @@ description: >
   rows — sorts, high-cardinality aggregations, distinct counts, joins,
   window functions — answer as PostgreSQL does, spilling as needed; and
   federated, the same. (Smaller limits refuse spillable work:
-  known-failing/cayenne/memory-limit-spill.yaml.)
+  known-failing/cayenne/memory-limit-spill.yaml.) A sort over the output of a
+  grouped aggregate of a million groups also answers at 256 MiB: the sort is
+  charged once for the aggregate's output, not once per slice of it.
 
 sources:
   src: { kind: postgres }
 
 variants:
   cayenne: {}
+  # Only the sort over a grouped aggregate runs at this limit. One partition
+  # puts all million groups in one aggregate output batch.
+  cayenne-256mib: { spicepod: { runtime: { query: { memory_limit: 256MiB, target_partitions: 1 } } } }
   federated: { datasets: { '*': { acceleration: null } } }
   # The spicepod as written, with the prototype object-native Cayenne metastore.
   object-native: object-native
@@ -55,13 +60,26 @@ steps:
 
   # A sort of every row, kept small in the answer by a window over it.
   - query: SELECT id, s FROM big ORDER BY s DESC, id LIMIT 20
+    except: cayenne-256mib
   - query: SELECT s, id FROM (SELECT s, id, row_number() OVER (ORDER BY s, id) AS r FROM big) t WHERE r % 200000 = 0 ORDER BY r
+    except: cayenne-256mib
   # High-cardinality aggregation and distinct counts.
   - query: SELECT count(*) AS groups, sum(c) AS rows FROM (SELECT k, count(*) AS c FROM big GROUP BY k) t
+    except: cayenne-256mib
   - query: SELECT count(DISTINCT k) AS dk, count(DISTINCT s) AS ds FROM big
+    except: cayenne-256mib
   - query: SELECT g, count(DISTINCT k) AS dk, max(s) AS ms FROM big GROUP BY g ORDER BY g
+    except: cayenne-256mib
   # A join building on the large side.
   - query: SELECT count(*) AS n, count(DISTINCT d.label) AS labels FROM big b JOIN dim d ON b.k = d.id
+    except: cayenne-256mib
   - query: SELECT d.id, count(*) AS n FROM dim d JOIN big b ON b.k = d.id GROUP BY d.id ORDER BY n DESC, d.id LIMIT 10
+    except: cayenne-256mib
   # Windows partitioned over many groups.
   - query: SELECT g, max(rk) AS top FROM (SELECT g, rank() OVER (PARTITION BY g ORDER BY v DESC, id) AS rk FROM big) t GROUP BY g ORDER BY g
+    except: cayenne-256mib
+  # A sort over the output of a grouped aggregate with about a million groups.
+  # The aggregate emits its groups as one batch and hands it on in slices that
+  # share the batch's buffers; each slice is charged only for its own rows.
+  - query: SELECT k, count(*) AS n FROM big GROUP BY k ORDER BY n DESC, k LIMIT 100
+  - query: SELECT k, count(*) AS n FROM big GROUP BY k ORDER BY n DESC, k

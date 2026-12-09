@@ -1,0 +1,70 @@
+name: parquet-nan-stats
+duration: 2s
+description: >
+  Parquet statistics of a float column do not account for NaN: a row group
+  that holds NaN has no min/max, while its neighbours have the bounds of
+  their finite values. A `file:` Parquet dataset still answers as IEEE 754
+  total order says (NaN equals NaN and is above +inf, as DuckDB and
+  DataFusion order it): `max(f)` is NaN, and `f = 'NaN'`, `f > 'inf'` and a
+  TopK `ORDER BY f DESC LIMIT 1` each find the NaN rows, rather than
+  answering from the statistics or pruning what holds NaN. Federated and in
+  a Cayenne acceleration.
+
+sources:
+  src: { kind: duckdb }
+
+variants:
+  federated: {}
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: parquet-nan-stats
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    # One file per row set, so the file that holds NaN has min/max of its
+    # finite values only.
+    - from: 'file:${instance.dir}/nan/'
+      name: t
+      params: { file_format: parquet }
+    # One file of two row groups: finite values, then only NaN, whose row
+    # group has no min/max at all.
+    - from: 'file:${instance.dir}/groups.parquet'
+      name: g
+      params: { file_format: parquet }
+
+steps:
+  - source-exec:
+      src: |
+        -- Creates the directory, with its first file (data_0.parquet).
+        COPY (SELECT * FROM (VALUES (1, 1.0::DOUBLE), (2, 2.5::DOUBLE)) v(id, f)) TO '${instance.dir}/nan' (FORMAT parquet, PER_THREAD_OUTPUT true);
+        COPY (SELECT * FROM (VALUES (3, 'inf'::DOUBLE), (4, 3.0::DOUBLE)) v(id, f)) TO '${instance.dir}/nan/b.parquet' (FORMAT parquet);
+        COPY (SELECT * FROM (VALUES (5, 'NaN'::DOUBLE), (6, 0.5::DOUBLE)) v(id, f)) TO '${instance.dir}/nan/c.parquet' (FORMAT parquet);
+        SET threads = 1;
+        COPY (SELECT i AS id, CASE WHEN i <= 102400 THEN (i % 1000)::DOUBLE ELSE 'NaN'::DOUBLE END AS f FROM range(1, 204801) r(i) ORDER BY i)
+          TO '${instance.dir}/groups.parquet' (FORMAT parquet, ROW_GROUP_SIZE 102400);
+  # DuckDB writes no min/max for a column chunk that holds NaN, so the
+  # second row group has none and the first has the bounds of its finite
+  # values only.
+  - source-query:
+      src: SELECT row_group_id, row_group_num_rows, stats_max_value FROM parquet_metadata('${instance.dir}/groups.parquet') WHERE path_in_schema = 'f' ORDER BY row_group_id
+    expect: { rows: [['0', '102400', '999.0'], ['1', '102400', null]] }
+  - start: {}
+  - query: SELECT max(f) AS m FROM t
+    expect: { rows: [['NaN']] }
+  - query: SELECT id FROM t WHERE f = 'NaN'
+    expect: { rows: [['5']] }
+  - query: SELECT id FROM t WHERE f > 'inf'
+    expect: { rows: [['5']] }
+  - query: SELECT id, f FROM t ORDER BY f DESC LIMIT 1
+    expect: { rows: [['5', 'NaN']] }
+  - query: SELECT count(*) AS n FROM t WHERE f < 'inf'
+    expect: { rows: [['4']] }
+  - query: SELECT max(f) AS m FROM g
+    expect: { rows: [['NaN']] }
+  - query: SELECT count(*) AS n FROM g WHERE f = 'NaN'
+    expect: { rows: [['102400']] }
+  - query: SELECT f FROM g ORDER BY f DESC LIMIT 1
+    expect: { rows: [['NaN']] }
