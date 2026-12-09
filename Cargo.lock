@@ -3757,6 +3757,7 @@ version = "2.5.0-unstable"
 dependencies = [
  "blake3",
  "bytes",
+ "insta",
  "object_store 0.13.2",
  "snafu",
  "tantivy",
