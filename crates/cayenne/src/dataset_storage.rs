@@ -196,14 +196,27 @@ impl std::error::Error for DataFileError {}
 
 /// *Location unreachable* (#16245): a query that serves another instance's
 /// writes could not confirm the dataset head at `location`, the shared state
-/// location, because of `cause`.
+/// location, because of `cause`, and it had no view confirmed within `lag`,
+/// the replica's view lag, of its start.
 #[must_use]
-pub fn location_unreachable_message(dataset: &str, location: &str, cause: &str) -> String {
-    format!(
-        "Failed to query dataset '{dataset}' (cayenne): the shared state location '{location}' did not respond, so the query fails rather than return results more than {} behind the writer. Retry once the location responds. Cause: {cause}",
-        crate::metastore_layout::describe_duration(
-            crate::CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG
+pub fn location_unreachable_message(
+    dataset: &str,
+    location: &str,
+    lag: std::time::Duration,
+    cause: &str,
+) -> String {
+    let refused = if lag.is_zero() {
+        "results that may miss acknowledged writes".to_string()
+    } else if lag.subsec_nanos() == 0 {
+        format!(
+            "results more than {} behind the writer",
+            crate::metastore_layout::describe_duration(lag)
         )
+    } else {
+        format!("results more than {} ms behind the writer", lag.as_millis())
+    };
+    format!(
+        "Failed to query dataset '{dataset}' (cayenne): the shared state location '{location}' did not respond, so the query fails rather than return {refused}. Retry once the location responds. Cause: {cause}"
     )
 }
 
@@ -228,6 +241,8 @@ pub enum QueryReadError {
         dataset: String,
         /// The shared state location, without credentials.
         location: String,
+        /// The replica's view lag: how old a view its queries may serve.
+        lag: std::time::Duration,
         /// What the location answered, or that it did not answer in time.
         cause: String,
     },
@@ -247,8 +262,11 @@ impl Display for QueryReadError {
             Self::LocationUnreachable {
                 dataset,
                 location,
+                lag,
                 cause,
-            } => f.write_str(&location_unreachable_message(dataset, location, cause)),
+            } => f.write_str(&location_unreachable_message(
+                dataset, location, *lag, cause,
+            )),
             Self::OutlivedFiles { dataset, retention } => {
                 f.write_str(&query_outlived_files_message(dataset, *retention))
             }
@@ -1013,14 +1031,26 @@ mod tests {
 
     #[test]
     fn the_replica_read_texts_name_the_dataset_the_location_and_what_to_do() {
-        assert_eq!(
+        let unreachable = |lag: std::time::Duration| {
             QueryReadError::LocationUnreachable {
                 dataset: "orders".to_string(),
                 location: "s3://bucket/state".to_string(),
+                lag,
                 cause: "no answer within 10 seconds".to_string(),
             }
-            .to_string(),
+            .to_string()
+        };
+        assert_eq!(
+            unreachable(std::time::Duration::from_secs(1)),
             "Failed to query dataset 'orders' (cayenne): the shared state location 's3://bucket/state' did not respond, so the query fails rather than return results more than 1 second behind the writer. Retry once the location responds. Cause: no answer within 10 seconds"
+        );
+        assert_eq!(
+            unreachable(std::time::Duration::from_millis(1_500)),
+            "Failed to query dataset 'orders' (cayenne): the shared state location 's3://bucket/state' did not respond, so the query fails rather than return results more than 1500 ms behind the writer. Retry once the location responds. Cause: no answer within 10 seconds"
+        );
+        assert_eq!(
+            unreachable(std::time::Duration::ZERO),
+            "Failed to query dataset 'orders' (cayenne): the shared state location 's3://bucket/state' did not respond, so the query fails rather than return results that may miss acknowledged writes. Retry once the location responds. Cause: no answer within 10 seconds"
         );
         assert_eq!(
             QueryReadError::OutlivedFiles {

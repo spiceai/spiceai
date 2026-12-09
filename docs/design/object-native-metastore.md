@@ -77,15 +77,17 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
 - **A replica's query sees every commit acknowledged at least 1 s before it
   started.** It serves a state confirmed by a conditional GET of the head sent
   at most 1 s (the replica's view lag) before the query arrived, or else sent
-  after it arrived and shared with the queries around it, so a replica reads
-  the head about once a second rather than once per round of queries. A query
-  with no such state whose GET has not returned within S of its send fails
-  with an error rather than answer from a state it could not confirm, so while
-  the destination is unreachable replicas fail queries once their state is
-  older than the lag, instead of serving old state (model:
-  `reads-linearizable` and `reads-bounded`, which model a zero lag). A query that runs past the retention T may find a file
-  reclaimed and fails with an error, never other rows (model:
-  `dataset-query-expiry*`).
+  after it arrived and shared with the queries around it. A background
+  refresh confirms the head every half lag while the table is queried, so a
+  queried table costs each replica about two head reads a second, however
+  many queries it serves; the lag is measured on a clock that counts host
+  suspend. A query with no such state whose GET has not returned within S of
+  its send fails with an error rather than answer from a state it could not
+  confirm, so while the destination is unreachable replicas fail queries once
+  their state is older than the lag, instead of serving old state (model:
+  `reads-linearizable` and `reads-bounded`, which model a zero lag). A query
+  that runs past the retention T may find a file reclaimed and fails with an
+  error, never other rows (model: `dataset-query-expiry*`).
 - **On the node that writes, a catalog read waits for an unknown commit
   outcome.** While a dataset's log resolves a commit whose outcome is unknown,
   a read of its catalog state waits for the resolution, for up to a minute,

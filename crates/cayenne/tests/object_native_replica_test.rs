@@ -267,30 +267,25 @@ fn expected(ids: impl Iterator<Item = i64>) -> (i64, i64) {
     ids.fold((0, 0), |(count, sum), id| (count + 1, sum + id * 10))
 }
 
-/// How long past the replica's view lag a commit may take to show there: room
-/// for the query that sees it to run.
-const LAG_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
-
 impl Instance {
-    /// Query until the answer is `after`, within the default view lag of the
-    /// moment `after` was acknowledged plus [`LAG_MARGIN`]; until then every
-    /// answer is `before`, never anything else.
-    async fn serves_within_lag(&self, before: (i64, i64), after: (i64, i64), what: &str) {
-        let acknowledged = std::time::Instant::now();
-        let bound = CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG + LAG_MARGIN;
-        loop {
-            let answer = self.count_and_sum().await;
-            if answer == after {
-                return;
-            }
-            assert_eq!(answer, before, "{what}: a stale answer is the previous one");
-            assert!(
-                acknowledged.elapsed() < bound,
-                "{what}: still {answer:?} {:?} after the commit (bound {bound:?})",
-                acknowledged.elapsed()
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+    /// [`crate::common::serves_within_lag`] for `count_and_sum`, at the
+    /// default view lag.
+    async fn serves_within_lag(
+        &self,
+        acknowledged: std::time::Instant,
+        before: (i64, i64),
+        after: (i64, i64),
+        what: &str,
+    ) {
+        crate::common::serves_within_lag(
+            acknowledged,
+            CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG,
+            &before,
+            &after,
+            || self.count_and_sum(),
+            what,
+        )
+        .await;
     }
 }
 
@@ -367,8 +362,10 @@ async fn writer_and_replica(shape: Shape) {
     a.insert(101, 200)
         .await
         .expect("A keeps writing after B opened");
+    let acknowledged = std::time::Instant::now();
     assert_eq!(a.count_and_sum().await, expected(1..=200), "{shape:?}: A");
     b.serves_within_lag(
+        acknowledged,
         expected(1..=100),
         expected(1..=200),
         &format!("{shape:?}: B after A's insert"),
@@ -378,8 +375,10 @@ async fn writer_and_replica(shape: Shape) {
     a.run(&format!("DELETE FROM {TABLE} WHERE id <= 50"))
         .await
         .expect("A deletes 1..=50");
+    let acknowledged = std::time::Instant::now();
     assert_eq!(a.count_and_sum().await, expected(51..=200), "{shape:?}: A");
     b.serves_within_lag(
+        acknowledged,
         expected(1..=200),
         expected(51..=200),
         &format!("{shape:?}: B after A's delete"),
@@ -716,14 +715,24 @@ async fn a_replica_serves_a_view_up_to_the_default_lag_old() {
             "{reuse:?}: B before"
         );
         a.insert(101, 200).await.expect("A writes 101..=200");
+        let acknowledged = std::time::Instant::now();
         let from = requests.log().len();
         let started = std::time::Instant::now();
         for _ in 0..QUERIES {
+            let query_started = std::time::Instant::now();
             let answer = b.count_and_sum().await;
-            assert!(
-                answer == expected(1..=100) || answer == expected(1..=200),
-                "{reuse:?}: B serves the view before or after A's commit, not {answer:?}"
-            );
+            if query_started >= acknowledged + std::time::Duration::from_secs(1) {
+                assert_eq!(
+                    answer,
+                    expected(1..=200),
+                    "{reuse:?}: a query started a lag after A's commit returns it"
+                );
+            } else {
+                assert!(
+                    answer == expected(1..=100) || answer == expected(1..=200),
+                    "{reuse:?}: B serves the view before or after A's commit, not {answer:?}"
+                );
+            }
         }
         // The view's lag runs out at most once per lag the run lasts, and
         // once more for the lag already running when it started. The lag is
@@ -736,6 +745,7 @@ async fn a_replica_serves_a_view_up_to_the_default_lag_old() {
             started.elapsed()
         );
         b.serves_within_lag(
+            acknowledged,
             expected(1..=100),
             expected(1..=200),
             &format!("{reuse:?}: B after A's commit"),
@@ -914,6 +924,7 @@ async fn replica_adopts_committed_schema() {
             a.run("INSERT INTO orders VALUES (2, 3000000001, 'wide')")
                 .await
                 .unwrap_or_else(|error| panic!("wide row (live={live}, inline={inline}): {error}"));
+            let acknowledged = std::time::Instant::now();
             writer
                 .flush_pending_maintenance()
                 .await
@@ -924,29 +935,40 @@ async fn replica_adopts_committed_schema() {
                 "live={live}, inline={inline}"
             );
 
-            // This scan confirms the head using a column whose type did not change.
-            let ids = b
-                .ctx
-                .sql("SELECT id FROM orders ORDER BY id")
-                .await
-                .expect("plan confirmation")
-                .collect()
-                .await
-                .expect("confirm head");
-            let ids: Vec<i64> = ids
-                .iter()
-                .flat_map(|batch| {
-                    batch
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .expect("id")
-                        .values()
-                        .iter()
-                        .copied()
-                })
-                .collect();
-            assert_eq!(ids, vec![1, 2], "live={live}, inline={inline}");
+            // These scans read a column whose type did not change, so the
+            // replica answers them before and after it adopts the schema.
+            let ids = || async {
+                b.ctx
+                    .sql("SELECT id FROM orders ORDER BY id")
+                    .await
+                    .expect("plan confirmation")
+                    .collect()
+                    .await
+                    .expect("confirm head")
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .expect("id")
+                            .values()
+                            .iter()
+                            .copied()
+                            .collect::<Vec<i64>>()
+                    })
+                    .collect::<Vec<i64>>()
+            };
+            crate::common::serves_within_lag(
+                acknowledged,
+                CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG,
+                &vec![1],
+                &vec![1, 2],
+                ids,
+                &format!("live={live}, inline={inline}: the replica across the schema change"),
+            )
+            .await;
+
             assert_eq!(
                 replica
                     .schema()

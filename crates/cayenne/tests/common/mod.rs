@@ -1265,3 +1265,39 @@ pub fn percentile(samples: &[std::time::Duration], percentile: f64) -> std::time
     let rank = ((percentile / 100.0) * sorted.len() as f64).ceil() as usize;
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
+
+/// Query a replica with `query` until it has served `after`, a commit whose
+/// write returned at `acknowledged`: every query started at least `lag` after
+/// that returns `after` exactly, and an earlier one returns `before` or
+/// `after`, never anything else.
+pub async fn serves_within_lag<T, F, Fut>(
+    acknowledged: std::time::Instant,
+    lag: std::time::Duration,
+    before: &T,
+    after: &T,
+    mut query: F,
+    what: &str,
+) where
+    T: PartialEq + std::fmt::Debug,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    loop {
+        let started = std::time::Instant::now();
+        let answer = query().await;
+        if started >= acknowledged + lag {
+            assert_eq!(
+                &answer,
+                after,
+                "{what}: a query started {:?} after the commit returned (lag {lag:?})",
+                started - acknowledged
+            );
+            return;
+        }
+        assert!(
+            answer == *before || answer == *after,
+            "{what}: within the lag a query serves the state before or after the commit, not {answer:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}

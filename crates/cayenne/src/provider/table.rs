@@ -37883,6 +37883,7 @@ impl CayenneTableProvider {
                 dataset: self.table_metadata.table_name.clone(),
                 location: crate::metastore_layout::state_location_of(&self.table_metadata.path)
                     .unwrap_or_else(|| self.table_metadata.path.clone()),
+                lag: self.replica_view_lag(),
                 cause,
             },
         };
@@ -41411,6 +41412,26 @@ impl CayenneTableProvider {
         self.scan_view_confirming_head(reuse, false).await
     }
 
+    /// Whether `view` may serve, under `reuse`, a query that arrived at
+    /// `requested_at_boot_ns` on [`crate::boot_clock::now_ns`]: its files were
+    /// confirmed current within the lag before then. A clock that could not be
+    /// read, or a view never confirmed, counts as too old.
+    fn confirmed_within(
+        view: &ScanView,
+        reuse: ScanViewReuse,
+        requested_at_boot_ns: Option<u64>,
+    ) -> bool {
+        let ScanViewReuse::WithinLag(lag) = reuse else {
+            return true;
+        };
+        let confirmed = view.raw.scan_guard.current_at_boot_ns();
+        requested_at_boot_ns.is_some_and(|requested| {
+            confirmed != 0
+                && requested.saturating_sub(confirmed)
+                    <= u64::try_from(lag.as_nanos()).unwrap_or(u64::MAX)
+        })
+    }
+
     /// [`Self::scan_view_at_current_input`], and with `confirm_head` a view
     /// built on a miss first confirms the dataset head ([`Self::confirm_head`])
     /// and is stamped with the time that confirmation was sent, so a
@@ -41427,7 +41448,18 @@ impl CayenneTableProvider {
         confirm_head: bool,
     ) -> datafusion_common::Result<Arc<ScanView>> {
         let requested_at = Instant::now();
-        if let Some(view) = self.try_reuse_scan_view(reuse, requested_at) {
+        // `Instant` stops while the host is suspended on Linux and macOS, so a
+        // view reused across a suspend would look younger than it is: a view
+        // that serves another instance's writes is also judged on the boot
+        // clock, from when its files were last confirmed current.
+        let requested_at_boot_ns = confirm_head.then(crate::boot_clock::now_ns);
+        let fresh = |view: &ScanView| {
+            requested_at_boot_ns
+                .is_none_or(|requested| Self::confirmed_within(view, reuse, requested))
+        };
+        if let Some(view) = self.try_reuse_scan_view(reuse, requested_at)
+            && fresh(&view)
+        {
             return Ok(view);
         }
 
@@ -41484,7 +41516,9 @@ impl CayenneTableProvider {
         let build_permit = Arc::clone(&self.scan_view_cache.build_lock)
             .lock_owned()
             .await;
-        if let Some(view) = self.try_reuse_scan_view(reuse, requested_at) {
+        if let Some(view) = self.try_reuse_scan_view(reuse, requested_at)
+            && fresh(&view)
+        {
             return Ok(view);
         }
         // Stamped before the read is sent: the view holds at least every

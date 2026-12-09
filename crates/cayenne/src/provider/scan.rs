@@ -225,7 +225,7 @@ impl SnapshotScanRef {
         }
     }
 
-    fn current_at_boot_ns(&self) -> u64 {
+    pub(crate) fn current_at_boot_ns(&self) -> u64 {
         self.current_at_boot_ns.load(Ordering::Acquire)
     }
 }

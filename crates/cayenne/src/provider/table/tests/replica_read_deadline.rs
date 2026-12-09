@@ -362,6 +362,109 @@ async fn a_writer_scan_of_a_view_limited_during_a_lapse_is_not_limited() {
     );
 }
 
+/// A replica's view serves queries for its lag, measured on a clock that runs
+/// through host suspend: after a suspend longer than the lag, the next query
+/// confirms the head and serves the commit made before the suspend, rather
+/// than reuse a view `Instant` says is fresh.
+#[tokio::test]
+async fn a_replica_suspended_past_its_lag_confirms_the_head_again() {
+    let (writer, replica, table) = writer_and_replica().await;
+    // Shorter than the data-file retention, so a reused view's scan would
+    // still read its files after the suspend, and answer with old rows.
+    let lag = Duration::from_mins(10);
+    assert!(lag * 2 < crate::metastore_layout::data_file_retention());
+    table.set_replica_view_lag(lag);
+    assert_eq!(
+        plan_and_run(&replica)
+            .await
+            .expect("the replica's first query"),
+        ROWS
+    );
+    writer
+        .sql(&format!("DELETE FROM {TABLE} WHERE id <= {}", ROWS / 2))
+        .await
+        .expect("plan the writer's delete")
+        .collect()
+        .await
+        .expect("the writer's delete");
+    assert_eq!(
+        plan_and_run(&replica)
+            .await
+            .expect("a query within the lag"),
+        ROWS,
+        "precondition: within its lag the replica serves its view"
+    );
+
+    let _suspended = crate::boot_clock::test_clock::suspend_for(lag * 2);
+    assert_eq!(
+        plan_and_run(&replica)
+            .await
+            .expect("a query after the suspend"),
+        ROWS / 2,
+        "after a suspend longer than its lag, the replica served a view older than the lag"
+    );
+}
+
+/// [`a_lapsed_writer_taken_over_serves_the_new_writers_commit`] at the
+/// default view lag: every query the lapsed writer starts at least the lag
+/// after the new writer's commit returns it, and an earlier one returns
+/// either the rows before it or after it, never anything else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lapsed_writer_taken_over_serves_the_new_writers_commit_within_the_default_lag() {
+    let (bucket, data_url, lapsed, table) = writer().await;
+    table.table_writes.hold_until_boot_ns(0);
+    assert!(
+        table.serves_from_writer(),
+        "precondition: with its gate lapsed, the table serves from the head"
+    );
+    assert_eq!(
+        plan_and_run(&lapsed)
+            .await
+            .expect("the lapsed writer reads its rows before a takeover"),
+        ROWS
+    );
+
+    let next = SessionContext::new();
+    let next_catalog = open_catalog(&bucket, Access::Writer).await;
+    let next_table = Arc::new(
+        builder(&bucket, &data_url, next_catalog, &next)
+            .open(TABLE)
+            .await
+            .expect("open the new writer's table"),
+    );
+    next.register_table(TABLE, Arc::clone(&next_table) as Arc<dyn TableProvider>)
+        .expect("register the new writer's table");
+    next.sql(&format!("DELETE FROM {TABLE} WHERE id <= {}", ROWS / 2))
+        .await
+        .expect("plan the new writer's delete")
+        .collect()
+        .await
+        .expect("the new writer's delete");
+    let acknowledged = Instant::now();
+
+    let lag = CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG;
+    loop {
+        let started = Instant::now();
+        let rows = plan_and_run(&lapsed)
+            .await
+            .expect("the lapsed writer reads");
+        if started >= acknowledged + lag {
+            assert_eq!(
+                rows,
+                ROWS / 2,
+                "a query started {:?} after the takeover's commit returned",
+                started - acknowledged
+            );
+            break;
+        }
+        assert!(
+            rows == ROWS || rows == ROWS / 2,
+            "within the lag, the lapsed writer serves the rows before or after the commit, not {rows}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A writer whose gate lapses before a renewal may already have been taken
 /// over: another instance takes the lease and commits a delete. The lapsed writer's
 /// next query confirms the head against the location rather than its own
@@ -580,8 +683,9 @@ async fn queries_queued_behind_an_unanswered_confirmation_share_its_failure() {
     let outcomes = futures::future::join_all((0..QUERIES).map(|_| query())).await;
 
     let deadline = crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
+    // With no lag, a query serves only state confirmed after it arrived.
     let expected_cause = format!(
-        "did not respond, so the query fails rather than return results more than 1 second behind the writer. Retry once the location responds. Cause: no answer within {}",
+        "did not respond, so the query fails rather than return results that may miss acknowledged writes. Retry once the location responds. Cause: no answer within {}",
         crate::metastore_layout::describe_duration(deadline)
     );
     let elapsed: Vec<Duration> = outcomes.iter().map(|(_, elapsed)| *elapsed).collect();
