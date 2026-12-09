@@ -1298,6 +1298,125 @@ async fn sorted_table_compacts_via_sorted_subset_rewrite(
     Ok(())
 }
 
+test_with_backends!(subset_rewrite_retires_position_deletes);
+/// A table with no primary key that holds position deletes compacts small files
+/// with the subset rewrite: the pass also reads every file a deletion vector
+/// names, so its files drop the deleted rows, and its commit retires every
+/// vector. The deleted rows stay gone, from the table and from its files, and
+/// after a reopen.
+///
+/// The deletes land in one large write, whose files are too big for the small-file
+/// picker, so only the deletes bring them into the pass.
+async fn subset_rewrite_retires_position_deletes(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const NAME: &str = "subset_position_deletes";
+    let schema = pk_schema();
+    let (table, ctx, table_id) = build_table(
+        &fixture,
+        NAME,
+        Arc::clone(&schema),
+        None,
+        aggressive_compaction_config(),
+    )
+    .await;
+
+    let seed_rows: i64 = 200_000;
+    common::insert_batch(&table, make_batch(&schema, 0, seed_rows)).await?;
+    drain_in_flight_maintenance_bounded(&table, &fixture, NAME, "deleting").await?;
+    let seed_snapshot = fixture.catalog.get_table(NAME).await?.current_snapshot_id;
+    let seed_files = count_vortex_files(&fixture.data_path, &table_id, &seed_snapshot).await;
+    // Three ranges, at the start, the middle and the end of the seed write, so the
+    // deletes name more than one of its files.
+    let deleted = |id: i64| {
+        (0..1_000).contains(&id)
+            || (100_000..101_000).contains(&id)
+            || (199_000..200_000).contains(&id)
+    };
+    for (low, high) in [(0_i64, 1_000_i64), (100_000, 101_000), (199_000, 200_000)] {
+        let plan = table
+            .delete_from(
+                &ctx.state(),
+                vec![col("id").gt_eq(lit(low)).and(col("id").lt(lit(high)))],
+            )
+            .await?;
+        datafusion_physical_plan::collect(plan, ctx.task_ctx()).await?;
+    }
+    assert!(
+        !fixture
+            .catalog
+            .get_table_delete_files(&table_id)
+            .await?
+            .is_empty(),
+        "the delete records position deletion vectors"
+    );
+
+    let batch_rows: i64 = 1500;
+    let batches = 9_i64;
+    for batch_idx in 0..batches {
+        common::insert_batch(
+            &table,
+            make_batch(&schema, seed_rows + batch_idx * batch_rows, batch_rows),
+        )
+        .await?;
+    }
+    let written = seed_files + usize::try_from(batches).expect("fits");
+    let Some((snapshot_id, files)) =
+        wait_until_current_snapshot_compacts(&table, &fixture, NAME, written).await?
+    else {
+        panic!("the table must compact");
+    };
+    assert!(files < written);
+    assert_eq!(
+        table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::Subset,
+        "a table holding position deletes compacts small files without the full rewrite"
+    );
+    let left = fixture.catalog.get_table_delete_files(&table_id).await?;
+    assert!(
+        left.is_empty(),
+        "the commit retires every deletion vector: {left:?}"
+    );
+
+    let expected: Vec<i64> = (0..seed_rows + batch_rows * batches)
+        .filter(|id| !deleted(*id))
+        .collect();
+    let mut stored: Vec<i64> = snapshot_file_ids(&fixture.data_path, &table_id, &snapshot_id)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
+    stored.sort_unstable();
+    assert_eq!(
+        stored, expected,
+        "the files hold every kept row once and no deleted row"
+    );
+    let expected_rows = i64::try_from(expected.len()).expect("fits");
+    assert_eq!(count_rows(&ctx, NAME).await, expected_rows);
+
+    drop(table);
+    let reopen_ctx = SessionContext::new();
+    let reopened = Arc::new(
+        CayenneTableProviderBuilder::new(fixture.catalog.clone(), reopen_ctx.runtime_env())
+            .open(NAME)
+            .await?,
+    );
+    reopen_ctx.register_table(NAME, reopened as Arc<dyn TableProvider>)?;
+    assert_eq!(count_rows(&reopen_ctx, NAME).await, expected_rows);
+    assert_eq!(
+        count_rows_matching(
+            &reopen_ctx,
+            NAME,
+            "(id >= 0 AND id < 1000) OR (id >= 100000 AND id < 101000) \
+             OR (id >= 199000 AND id < 200000)"
+        )
+        .await,
+        0,
+        "no deleted row comes back after a reopen"
+    );
+    Ok(())
+}
+
 /// The `id` column of each data file in snapshot `snapshot_id` of table
 /// `table_id`, in the order the file stores its rows, read straight from the
 /// file rather than through the table.
