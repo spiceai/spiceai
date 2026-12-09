@@ -18345,6 +18345,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "util",
  "winver",
 ]
 
