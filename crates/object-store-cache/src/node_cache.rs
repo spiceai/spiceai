@@ -427,6 +427,16 @@ impl DroppedReason {
     }
 }
 
+/// What an entry write did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Put {
+    Written,
+    /// The block was already listed from a copy of the same version.
+    Skipped,
+    /// The object's version changed or the write was no longer admitted.
+    Refused,
+}
+
 /// What a cache error interrupted, as counted in [`NodeCacheStats`].
 #[derive(Debug, Clone, Copy)]
 enum ErrorOp {
@@ -2580,12 +2590,12 @@ impl Core {
         key: &BlockKey,
         bytes: Bytes,
         meta: &StoredMeta,
-    ) -> Result<bool> {
+    ) -> Result<Put> {
         let Some(_putting) = self.begin_put(ticket) else {
-            return Ok(false);
+            return Ok(Put::Refused);
         };
         match self.store.put(key, bytes, meta).await {
-            Ok(()) => {
+            Ok(written) => {
                 let mut gates = self.gates.lock();
                 if let Some(gate) = gates.get_mut(&ticket.ns.name, &ticket.path)
                     && let Some((generation, noted)) = gate.noted.take()
@@ -2594,9 +2604,9 @@ impl Core {
                 {
                     self.store.note_meta(key.object(), &noted);
                 }
-                Ok(true)
+                Ok(if written { Put::Written } else { Put::Skipped })
             }
-            Err(crate::Error::OtherVersion { .. }) => Ok(false),
+            Err(crate::Error::OtherVersion { .. }) => Ok(Put::Refused),
             Err(e) => Err(e),
         }
     }
@@ -2755,7 +2765,7 @@ impl Core {
         // short a time as possible.
         drop(admitted);
         match put {
-            Ok(true) => {
+            Ok(Put::Written) => {
                 add(&self.counters.fill_bytes, len);
                 if matches!(cause, WriteCause::Upload) {
                     add(&self.counters.written_through, len);
@@ -2763,7 +2773,10 @@ impl Core {
                     add(&self.counters.read_fill_bytes, len);
                 }
             }
-            Ok(false) => self.count_dropped(DroppedReason::Changed, len),
+            // The block was already listed from a copy of the same version:
+            // nothing was added to the cache.
+            Ok(Put::Skipped) => {}
+            Ok(Put::Refused) => self.count_dropped(DroppedReason::Changed, len),
             Err(e) => self.record_error(ErrorOp::Fill, e.to_string()),
         }
     }
@@ -3428,6 +3441,38 @@ mod tests {
         }
     }
 
+    /// A write of a block already listed from a copy of the same version
+    /// reports `Skipped`, which `write` does not count as bytes added.
+    #[tokio::test]
+    async fn entry_write_of_a_listed_block_of_the_same_version_is_skipped() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = NodeCache::open(NodeCacheConfig {
+            volume: Arc::new(crate::Space {
+                total: 1 << 40,
+                available: 1 << 40,
+            }),
+            ..NodeCacheConfig::new(tmp.path(), 1 << 30)
+        })
+        .await
+        .expect("open");
+        let core = &cache.core;
+        let ns = core.namespace("s3://bucket/");
+        let b = core.tuning.block_bytes;
+        let path = Path::from("t/skipped.vortex");
+        let object = object_key(&ns, &path, b);
+        let ticket = core.enter(&ns, path.as_ref());
+        let bytes = Bytes::from(vec![4u8; to_usize(b)]);
+        let mut outcomes = Vec::new();
+        for m in [meta("A"), meta("A"), StoredMeta::NONE] {
+            outcomes.push(
+                core.put_entry(&ticket, &object.block(0), bytes.clone(), &m)
+                    .await
+                    .expect("entry write"),
+            );
+        }
+        assert_eq!(outcomes, [Put::Written, Put::Skipped, Put::Written]);
+    }
+
     /// An entry write of another version than the object's resident blocks,
     /// or than its entries already written, is dropped: an object's blocks
     /// and its stored metadata are always of one version.
@@ -3464,6 +3509,7 @@ mod tests {
             core.put_entry(&ticket, &key, Bytes::from(vec![2u8; to_usize(b)]), &meta)
                 .await
                 .expect("entry write")
+                != Put::Refused
         };
         assert!(
             !put(Arc::clone(&ticket), object.block(1), meta("B")).await,
@@ -3583,10 +3629,11 @@ mod tests {
                         let ticket = core.enter(&ns, path.as_ref());
                         for i in 0..n {
                             let bytes = Bytes::from(vec![3u8; to_usize(b)]);
-                            assert!(
+                            assert_ne!(
                                 core.put_entry(&ticket, &object.block(i), bytes, &meta("R"))
                                     .await
-                                    .expect("refill write")
+                                    .expect("refill write"),
+                                Put::Refused
                             );
                         }
                     });
@@ -3624,10 +3671,11 @@ mod tests {
         let ticket = core.enter(&ns, path.as_ref());
         for i in 0..30 {
             let bytes = Bytes::from(vec![1u8; to_usize(b)]);
-            assert!(
+            assert_ne!(
                 core.put_entry(&ticket, &object.block(i), bytes, &meta("A"))
                     .await
-                    .expect("entry write")
+                    .expect("entry write"),
+                Put::Refused
             );
         }
         drop(ticket);

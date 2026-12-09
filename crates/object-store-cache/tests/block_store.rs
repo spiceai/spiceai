@@ -1417,7 +1417,7 @@ async fn failed_superseded_copy_tombstone_never_brings_the_copy_back() {
     // Slab 0 was dropped whole, the other block with it.
     assert_eq!(reopened.len(), 0);
     assert!(
-        matches!(superseded, Ok(())),
+        matches!(superseded, Ok(true)),
         "the older copy's slab was dropped, so the put is durable: {superseded:?}"
     );
 }
@@ -1527,15 +1527,63 @@ async fn same_version_put_of_a_listed_block_writes_no_second_copy() {
     ));
 }
 
-/// A put of a listed block that does not name the listed version replaces
-/// the copy (another version is refused outright): a copy not proven
-/// identical is never trusted.
-#[tokio::test]
-async fn put_of_a_listed_block_without_the_same_version_replaces_it() {
+fn versioned(version: &str) -> StoredMeta {
+    StoredMeta {
+        version: Some(version.to_string()),
+        ..StoredMeta::NONE
+    }
+}
+
+/// A put of a listed block replaces the copy, with a tombstone, unless it
+/// shares an e-tag or a version with the copy's object: a copy not proven
+/// identical is never trusted. Each case gets a fresh store; `first` fills
+/// the block, `second` writes different bytes (of `second_len` bytes) of it.
+async fn assert_replaced(first: &StoredMeta, second: &StoredMeta, second_len: usize, why: &str) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = open(tmp.path()).await;
     store
-        .put(&key(0), block(0, 100_000), &e_tag("A"))
+        .put(&key(0), block(0, 100_000), first)
+        .await
+        .expect("fill");
+    let newer = block(1, second_len);
+    let written = store
+        .put(&key(0), newer.clone(), second)
+        .await
+        .expect("second put");
+    assert!(written, "{why}: the put was skipped");
+    assert!(tombstone_bytes(tmp.path()) > 0, "{why}: old copy kept");
+    assert!(
+        same(store.get(&key(0)).await.expect("get").as_ref(), &newer),
+        "{why}: the old bytes are served"
+    );
+    assert_eq!(store.len(), 1, "{why}");
+}
+
+#[tokio::test]
+async fn put_of_a_listed_block_without_proof_of_the_same_version_replaces_it() {
+    // The cached object names an e-tag, the put a version: nothing compared.
+    assert_replaced(&e_tag("A"), &versioned("v1"), 100_000, "one-sided field").await;
+    // The put names no version.
+    assert_replaced(&e_tag("A"), &StoredMeta::NONE, 100_000, "no version").await;
+    // The cached object names a size only; the put adds an e-tag and size.
+    let sized = StoredMeta {
+        size: Some(1 << 30),
+        ..StoredMeta::NONE
+    };
+    let sized_tag = StoredMeta {
+        e_tag: Some("A".into()),
+        ..sized.clone()
+    };
+    assert_replaced(&sized, &sized_tag, 100_000, "cached side names a size only").await;
+    // Same version, other length: the cached copy is not this write's.
+    assert_replaced(&e_tag("A"), &e_tag("A"), 90_000, "other length").await;
+
+    // Another version of the object is refused, and the copy kept.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = open(tmp.path()).await;
+    let kept = block(0, 100_000);
+    store
+        .put(&key(0), kept.clone(), &e_tag("A"))
         .await
         .expect("fill");
     let refused = store.put(&key(0), block(3, 100_000), &e_tag("B")).await;
@@ -1544,32 +1592,35 @@ async fn put_of_a_listed_block_without_the_same_version_replaces_it() {
         "another version: {refused:?}"
     );
     assert_eq!(tombstone_bytes(tmp.path()), 0);
-    // No version named: replaced.
-    let newer = block(1, 100_000);
+    assert!(same(store.get(&key(0)).await.expect("get").as_ref(), &kept));
+}
+
+/// A skipped put still gives the object's record the fields it names: a
+/// later put of another version id is refused.
+#[tokio::test]
+async fn skipped_put_merges_its_metadata_into_the_object() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = open(tmp.path()).await;
+    let bytes = block(0, 100_000);
     store
-        .put(&key(0), newer.clone(), &StoredMeta::NONE)
+        .put(&key(0), bytes.clone(), &e_tag("A"))
         .await
-        .expect("put naming no version");
-    assert!(tombstone_bytes(tmp.path()) > 0, "the old copy was kept");
-    assert!(same(
-        store.get(&key(0)).await.expect("get").as_ref(),
-        &newer
-    ));
-    // Size only on both sides: replaced.
-    let sized = StoredMeta {
-        size: Some(1 << 30),
-        ..StoredMeta::NONE
+        .expect("fill");
+    let more = StoredMeta {
+        version: Some("v1".into()),
+        ..e_tag("A")
     };
-    let other = block(2, 100_000);
-    store
-        .put(&key(0), other.clone(), &sized)
+    let written = store
+        .put(&key(0), bytes.clone(), &more)
         .await
-        .expect("put naming a size");
-    assert!(same(
-        store.get(&key(0)).await.expect("get").as_ref(),
-        &other
-    ));
-    assert_eq!(store.len(), 1);
+        .expect("same version, more fields");
+    assert!(!written, "the put was written");
+    assert_eq!(tombstone_bytes(tmp.path()), 0);
+    let refused = store.put(&key(1), block(1, 1000), &versioned("v2")).await;
+    assert!(
+        matches!(refused, Err(object_store_cache::Error::OtherVersion { .. })),
+        "the merged version id v1 was not recorded: {refused:?}"
+    );
 }
 
 /// A put that names only some of the version fields keeps the object's
@@ -1728,7 +1779,7 @@ async fn racing_puts_of_two_versions_list_one() {
     let mut listed = Vec::new();
     for (i, joined) in results.into_iter().enumerate() {
         match joined.expect("put task") {
-            Ok(()) => listed.push(i as u64),
+            Ok(_) => listed.push(i as u64),
             Err(object_store_cache::Error::OtherVersion { .. }) => {}
             Err(e) => panic!("put {i}: {e}"),
         }
