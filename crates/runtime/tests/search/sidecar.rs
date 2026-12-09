@@ -228,6 +228,15 @@ async fn sidecar_delegates_search_to_the_upstream_index() -> anyhow::Result<()> 
                 );
                 let actual = rows(&sidecar, sql).await?;
                 assert_same_rows(&actual, &expected, sql)?;
+                // Names, types and nullability too: the sidecar plans the result
+                // the upstream returns, `vector_search`'s nullable `_score` included.
+                if let (Some(actual), Some(expected)) = (actual.first(), expected.first()) {
+                    assert_eq!(
+                        actual.schema().fields(),
+                        expected.schema().fields(),
+                        "{sql}"
+                    );
+                }
             }
 
             // A filter's subquery is answered by the sidecar's own catalog, never
@@ -263,6 +272,20 @@ async fn sidecar_delegates_search_to_the_upstream_index() -> anyhow::Result<()> 
             .to_string();
             assert!(explain.contains("SubstraitExec"), "{explain}");
             assert!(!explain.contains("FilterExec"), "{explain}");
+
+            // A `vector_search` score is NULL where the distance is undefined, so
+            // the sidecar asks the upstream for `_score IS NULL` rather than
+            // answering it with no rows.
+            let explain = pretty_format_batches(
+                &rows(
+                    &sidecar,
+                    "EXPLAIN SELECT id FROM vector_search(docs, 'snow') WHERE _score IS NULL",
+                )
+                .await?,
+            )?
+            .to_string();
+            assert!(explain.contains("SubstraitExec"), "{explain}");
+            assert!(!explain.contains("EmptyExec"), "{explain}");
 
             sidecar.shutdown().await;
             upstream.shutdown().await;

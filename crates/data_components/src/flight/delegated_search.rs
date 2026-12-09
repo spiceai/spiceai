@@ -58,6 +58,20 @@ pub const SEARCH_CALL_TYPE_URL: &str = "type.googleapis.com/spice.protobuf.UdtfA
 /// The score column a delegated search appends when its call includes scores.
 pub const SEARCH_SCORE_COLUMN: &str = "_score";
 
+/// The [`SEARCH_SCORE_COLUMN`] a delegated search's result ends with, declared
+/// as the upstream's table function declares it, so the sidecar plans the
+/// result the upstream returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchScore {
+    /// The call excludes scores (`include_score => false`).
+    Excluded,
+    /// A score that is never NULL (`text_search`).
+    NonNull,
+    /// A score that may be NULL (`vector_search`, whose distance is undefined
+    /// for a NaN component or a NULL element).
+    Nullable,
+}
+
 /// The leaf of a delegated search plan. Encoded as an `ExtensionLeafRel`;
 /// never executed locally.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -216,12 +230,12 @@ pub fn delegated_search_schema(provider: &dyn TableProvider) -> Option<SchemaRef
 /// Substrait (a sidecar's Spice dataset).
 ///
 /// `call` receives the upstream's name for the table and returns the encoded
-/// [`SEARCH_CALL_TYPE_URL`] message. `include_score` must match that call.
+/// [`SEARCH_CALL_TYPE_URL`] message. `score` must match that call.
 #[must_use]
 pub fn delegated_search(
     provider: &dyn TableProvider,
     dataset: &str,
-    include_score: bool,
+    score: SearchScore,
     call: impl FnOnce(&str) -> Vec<u8>,
 ) -> Option<Arc<dyn TableProvider>> {
     let table = delegating_table(provider)?;
@@ -230,8 +244,14 @@ pub fn delegated_search(
         MultiPartTableReference::Multi(_) => return None,
     };
     let mut schema = SchemaBuilder::from(table.schema.as_ref());
-    if include_score {
-        schema.push(Field::new(SEARCH_SCORE_COLUMN, DataType::Float64, false));
+    match score {
+        SearchScore::Excluded => {}
+        SearchScore::NonNull => {
+            schema.push(Field::new(SEARCH_SCORE_COLUMN, DataType::Float64, false));
+        }
+        SearchScore::Nullable => {
+            schema.push(Field::new(SEARCH_SCORE_COLUMN, DataType::Float64, true));
+        }
     }
     Some(Arc::new(DelegatedSearchTable {
         client: table.client.clone(),

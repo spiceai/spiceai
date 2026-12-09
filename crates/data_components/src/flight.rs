@@ -65,7 +65,8 @@ pub use substrait::{
 };
 
 pub use delegated_search::{
-    SEARCH_CALL_TYPE_URL, SEARCH_SCORE_COLUMN, delegated_search, delegated_search_schema,
+    SEARCH_CALL_TYPE_URL, SEARCH_SCORE_COLUMN, SearchScore, delegated_search,
+    delegated_search_schema,
 };
 pub mod write;
 
