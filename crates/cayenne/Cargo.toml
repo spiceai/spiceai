@@ -50,6 +50,7 @@ futures = { workspace = true }
 hash-index = { path = "../hash-index" }
 key-index = { path = "../key-index" }
 range-rescale = { path = "../range-rescale" }
+rayon.workspace = true
 im = "15.1"
 object_store = { workspace = true }
 object-store-cache = { path = "../object-store-cache" }

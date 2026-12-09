@@ -27,10 +27,344 @@ limitations under the License.
 //! Inline and memory-tier rows get persisted runs when a checkpoint writes
 //! their Vortex files.
 
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+use arrow::array::{Array, ArrayRef, LargeStringArray, RecordBatch, StringArray, StringViewArray};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use parking_lot::Mutex;
+
+use crate::provider::uncommitted_files::UncommittedFiles;
 use cayenne_text_search::{EncodedRun, FullTextColumn};
 use object_store::path::Path;
 
 use crate::metadata::IndexRunRecord;
+
+type EmitToken<'a> = dyn FnMut(&str, u64) -> Result<(), String> + 'a;
+type Analyzer = dyn Fn(&str, &mut EmitToken<'_>) -> Result<(), String> + Send + Sync;
+
+struct AnalyzedToken {
+    term: String,
+    position: u64,
+}
+
+/// Full-text indexing for one physical column, supplied by the table's caller.
+pub struct FullTextWrite {
+    column: String,
+    analyzer_id: String,
+    analyze: Arc<Analyzer>,
+}
+
+impl FullTextWrite {
+    /// Describe the indexed column and the analyzer used for every row.
+    ///
+    /// An analyzer emits each normalized term and its row-relative position.
+    /// It must stop and propagate an error from the emitter.
+    pub fn new(
+        column: String,
+        analyzer_id: String,
+        analyze: impl Fn(&str, &mut EmitToken<'_>) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            column,
+            analyzer_id,
+            analyze: Arc::new(analyze),
+        }
+    }
+
+    pub(crate) fn validate(
+        &self,
+        schema: &arrow_schema::Schema,
+    ) -> crate::catalog::CatalogResult<()> {
+        if self.analyzer_id.is_empty()
+            || !schema.field_with_name(&self.column).is_ok_and(|field| {
+                matches!(
+                    field.data_type(),
+                    arrow_schema::DataType::Utf8
+                        | arrow_schema::DataType::LargeUtf8
+                        | arrow_schema::DataType::Utf8View
+                )
+            })
+        {
+            return Err(crate::CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "Full-text indexing requires a UTF-8 column '{}' and an analyzer identity",
+                    self.column
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn column(&self) -> FullTextColumn<'_> {
+        FullTextColumn {
+            name: &self.column,
+            analyzer: &self.analyzer_id,
+        }
+    }
+
+    pub(crate) fn observer(
+        self: &Arc<Self>,
+        snapshot: String,
+        files: Arc<UncommittedFiles>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Arc<WriteObserver> {
+        Arc::new(WriteObserver {
+            config: Arc::clone(self),
+            snapshot,
+            files,
+            pool: Arc::clone(pool),
+            pending: Mutex::default(),
+        })
+    }
+}
+
+pub(crate) fn validate_storage(
+    catalog: &dyn crate::MetadataCatalog,
+    path: &str,
+    has_store: bool,
+    memory_mode: bool,
+) -> crate::catalog::CatalogResult<()> {
+    if !has_store
+        || !crate::metastore_layout::is_object_native_data_path(path)
+        || memory_mode
+        || !catalog
+            .as_any()
+            .is::<crate::metastore::object_native::ObjectNativeCatalog>()
+    {
+        return Err(crate::CatalogError::InvalidOperationNoSource {
+            message: "Full-text run writing requires object-native file storage".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) type Observed = Result<Arc<ObservedFile>, String>;
+
+struct PendingFile {
+    rows: u64,
+    arrays: Vec<ArrayRef>,
+    memory: MemoryReservation,
+}
+
+impl PendingFile {
+    fn new(pool: &Arc<dyn MemoryPool>) -> Self {
+        Self {
+            rows: 0,
+            arrays: Vec::new(),
+            memory: MemoryConsumer::new("CayenneFullTextWrite").register(pool),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ObservedFile {
+    arrays: Vec<ArrayRef>,
+    _memory: MemoryReservation,
+}
+
+pub(crate) struct WriteObserver {
+    config: Arc<FullTextWrite>,
+    snapshot: String,
+    files: Arc<UncommittedFiles>,
+    pool: Arc<dyn MemoryPool>,
+    pending: Mutex<HashMap<String, Result<PendingFile, String>>>,
+}
+
+impl fmt::Debug for WriteObserver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FullTextWriteObserver")
+            .field("snapshot", &self.snapshot)
+            .finish_non_exhaustive()
+    }
+}
+
+impl vortex_datafusion::VortexWriteObserver for WriteObserver {
+    fn batch_written(&self, path: &Path, first: u64, batch: &RecordBatch) {
+        let Some(name) = path.filename() else {
+            return;
+        };
+        let mut pending = self.pending.lock();
+        let capture = pending
+            .entry(name.to_owned())
+            .or_insert_with(|| Ok(PendingFile::new(&self.pool)));
+        let Ok(file) = capture else {
+            return;
+        };
+        if file.rows != first {
+            *capture = Err(format!("Invalid physical row offset for '{name}'"));
+            return;
+        }
+        let Some(column) = batch.column_by_name(&self.config.column) else {
+            *capture = Err(format!(
+                "Missing full-text column '{}' in '{name}'",
+                self.config.column
+            ));
+            return;
+        };
+        if let Err(error) = file.memory.try_grow(column.get_array_memory_size()) {
+            *capture = Err(error.to_string());
+            return;
+        }
+        let Some(rows) = file.rows.checked_add(batch.num_rows() as u64) else {
+            *capture = Err(format!("Physical row count overflow for '{name}'"));
+            return;
+        };
+        file.rows = rows;
+        file.arrays.push(Arc::clone(column));
+    }
+
+    fn file_written(&self, path: &Path, _size: u64, footer: &vortex::file::Footer) {
+        let Some(name) = path.filename() else {
+            return;
+        };
+        let captured = self
+            .pending
+            .lock()
+            .remove(name)
+            .unwrap_or_else(|| Ok(PendingFile::new(&self.pool)));
+        let captured = captured.and_then(|file| {
+            if file.rows != footer.row_count() {
+                return Err(format!(
+                    "Captured {} full-text rows for '{name}', expected {}",
+                    file.rows,
+                    footer.row_count()
+                ));
+            }
+            Ok(Arc::new(ObservedFile {
+                arrays: file.arrays,
+                _memory: file.memory,
+            }))
+        });
+        self.files.note_full_text(&self.snapshot, name, captured);
+    }
+}
+
+pub(crate) fn encode_observed(
+    config: &FullTextWrite,
+    files: &[(String, Arc<ObservedFile>)],
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<(EncodedRun, MemoryReservation), String> {
+    use cayenne_text_search::{IndexedFile, IndexedRow, Token, encode_run};
+
+    let memory = MemoryConsumer::new("CayenneFullTextRun").register(pool);
+    let mut analyzed = Vec::with_capacity(files.len());
+    for (_, file) in files {
+        let mut rows = Vec::new();
+        for array in &file.arrays {
+            for row in 0..array.len() {
+                let text = string_at(array, row)?;
+                // Account for the row, borrowed codec inputs, and index output.
+                memory.try_grow(256).map_err(|error| error.to_string())?;
+                let mut tokens = Vec::new();
+                if !text.is_empty() {
+                    (config.analyze)(text, &mut |term, position| {
+                        // Reserve before retaining a token. Include the codec's
+                        // dictionary entry, listing, positions and output.
+                        let retained =
+                            term.len()
+                                .checked_mul(2)
+                                .and_then(|n| n.checked_add(256))
+                                .ok_or_else(|| "Full-text run allocation overflow".to_owned())?;
+                        memory
+                            .try_grow(retained)
+                            .map_err(|error| error.to_string())?;
+                        tokens.push(AnalyzedToken {
+                            term: term.to_owned(),
+                            position,
+                        });
+                        Ok(())
+                    })?;
+                }
+                rows.push((text.len() as u64, tokens));
+            }
+        }
+        analyzed.push(rows);
+    }
+    let tokens: Vec<_> = analyzed
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .map(|(_, terms)| {
+                    terms
+                        .iter()
+                        .map(|token| Token {
+                            term: &token.term,
+                            position: token.position,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let rows: Vec<_> = analyzed
+        .iter()
+        .zip(&tokens)
+        .map(|(rows, tokens)| {
+            rows.iter()
+                .zip(tokens)
+                .map(|((byte_len, _), tokens)| IndexedRow {
+                    byte_len: *byte_len,
+                    tokens,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let inputs: Vec<_> = files
+        .iter()
+        .zip(&rows)
+        .map(|((name, _), rows)| IndexedFile { name, rows })
+        .collect();
+    let run = encode_run(&inputs).map_err(|error| error.to_string())?;
+    Ok((run, memory))
+}
+
+fn string_at(array: &ArrayRef, row: usize) -> Result<&str, String> {
+    if array.is_null(row) {
+        return Ok("");
+    }
+    let array = array.as_any();
+    if let Some(values) = array.downcast_ref::<StringViewArray>() {
+        return Ok(values.value(row));
+    }
+    if let Some(values) = array.downcast_ref::<StringArray>() {
+        return Ok(values.value(row));
+    }
+    if let Some(values) = array.downcast_ref::<LargeStringArray>() {
+        return Ok(values.value(row));
+    }
+    Err("Full-text index requires a UTF-8 column".to_owned())
+}
+
+pub(crate) async fn upload(
+    store: &Arc<dyn object_store::ObjectStore>,
+    path: &Path,
+    bytes: Vec<u8>,
+) -> object_store::Result<()> {
+    use object_store::{ObjectStoreExt, PutMode, PutOptions};
+
+    let bytes = bytes::Bytes::from(bytes);
+    match store
+        .put_opts(
+            path,
+            bytes.clone().into(),
+            PutOptions {
+                mode: PutMode::Create,
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(object_store::Error::AlreadyExists { .. })
+            if store.get(path).await?.bytes().await? == bytes =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
 
 /// Create the metastore record for an uploaded full-text run.
 #[must_use]
@@ -52,6 +386,11 @@ pub fn index_run_record(
 #[must_use]
 pub fn object_path(table_root: &Path, record: &IndexRunRecord) -> Path {
     cayenne_text_search::object_path(table_root, &record.index_key, &record.run_name)
+}
+
+/// Whether a metastore row belongs to the reserved full-text index namespace.
+pub(crate) fn owns_index_key(key: &str) -> bool {
+    key.starts_with("fts-")
 }
 
 #[cfg(test)]

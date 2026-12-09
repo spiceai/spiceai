@@ -677,6 +677,8 @@ pub struct MemTierDurableCommit {
     /// its manifest, so its files and the clear of the rows they hold commit
     /// together.
     pub manifest_files: Vec<SnapshotFile>,
+    /// Full-text run for the Vortex files written by this checkpoint.
+    pub full_text_run: Option<IndexRunRecord>,
 }
 
 /// One table's durable append publication. A slice is one atomic transaction.
@@ -706,6 +708,8 @@ pub struct CatalogPublication<'a> {
     /// The protected snapshot's data files, named in the same commit that makes
     /// it live. Empty when the writer names them in a commit of its own.
     pub files: &'a [SnapshotFile],
+    /// Full-text run covering the newly published data files.
+    pub full_text_run: Option<&'a IndexRunRecord>,
 }
 
 /// How the metastore changes of the current task commit.
@@ -981,6 +985,24 @@ pub struct FollowedCommits {
     /// when the caller serves every commit read (or this instance alone
     /// writes the metastore).
     pub oldest_unserved_ms: Option<u64>,
+}
+
+/// Files and full-text run for a replacement snapshot.
+#[derive(Clone, Copy)]
+pub struct OverwriteManifest<'a> {
+    /// Physical files in the new snapshot.
+    pub files: &'a [SnapshotFile],
+    /// The uploaded full-text run, when the table indexes text.
+    pub full_text_run: Option<&'a IndexRunRecord>,
+}
+
+impl<'a> From<&'a [SnapshotFile]> for OverwriteManifest<'a> {
+    fn from(files: &'a [SnapshotFile]) -> Self {
+        Self {
+            files,
+            full_text_run: None,
+        }
+    }
 }
 
 /// Trait for metadata catalog operations.
@@ -1558,7 +1580,7 @@ pub trait MetadataCatalog: Send + Sync {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<OverwriteManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()>;
 

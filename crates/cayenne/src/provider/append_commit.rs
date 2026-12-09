@@ -155,7 +155,16 @@ impl PreparedResolvedAppend {
             .await
             .map_err(Failure::discard)?;
         let reserved_delta = self.table.reserve_live_rows_delta();
-        commit_metadata(catalog, &mut prepared, &manifest).await?;
+        let full_text_run = self
+            .table
+            .stage_full_text_run(
+                &self.snapshot_id,
+                &self.snapshot_id,
+                &self.table.uncommitted_files().files(&self.snapshot_id),
+            )
+            .await
+            .map_err(Failure::discard)?;
+        commit_metadata(catalog, &mut prepared, &manifest, full_text_run.as_ref()).await?;
         self.table.uncommitted_files().forget(&self.snapshot_id);
 
         let cas_start = Instant::now();
@@ -204,6 +213,7 @@ async fn commit_metadata(
     catalog: &dyn MetadataCatalog,
     prepared: &mut PreparedOnConflictDeletionPublish,
     files: &[crate::metadata::SnapshotFile],
+    full_text_run: Option<&crate::metadata::IndexRunRecord>,
 ) -> std::result::Result<(), Failure> {
     for attempt in 1..=DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS {
         let publications: Vec<_> = prepared
@@ -211,6 +221,7 @@ async fn commit_metadata(
             .into_iter()
             .map(|mut publication| {
                 publication.files = files;
+                publication.full_text_run = full_text_run;
                 publication
             })
             .collect();

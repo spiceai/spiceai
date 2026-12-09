@@ -640,7 +640,7 @@ impl MetadataCatalog for Domain {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::OverwriteManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         validate_uuid("table_id", table_id)?;
@@ -650,8 +650,16 @@ impl MetadataCatalog for Domain {
                 "Overwrite statistics must belong to table '{table_id}'"
             )));
         }
-        let manifest = files
-            .map(|files| snapshot_manifest_action(table_id, new_snapshot_id, files, false))
+        let full_text_run = manifest.and_then(|manifest| manifest.full_text_run);
+        if manifest
+            .is_some_and(|manifest| manifest.full_text_run.is_some() && manifest.files.is_empty())
+        {
+            return Err(invalid("full-text run requires data files".to_owned()));
+        }
+        let manifest = manifest
+            .map(|manifest| {
+                snapshot_manifest_action(table_id, new_snapshot_id, manifest.files, false)
+            })
             .transpose()?;
         // Stored before taking the log's state, so the commit does not wait
         // for the uploads.
@@ -664,6 +672,9 @@ impl MetadataCatalog for Domain {
         // After the flip, so the record checks the new snapshot's files against
         // the files it retires.
         batch.extend(manifest);
+        if let Some(run) = full_text_run {
+            batch.push(super::publish::full_text_run_action(table_id, run)?);
+        }
         if let Some(data) = inlined {
             batch.push(actions::add_inlined(
                 table_id,
@@ -1167,6 +1178,7 @@ impl MetadataCatalog for Domain {
             table_statistics,
             keep_file_statistics_of,
             manifest_files,
+            full_text_run,
         } = commit;
         if !insert_pk_bytes.is_empty()
             && !reinsert_delete_files
@@ -1201,6 +1213,13 @@ impl MetadataCatalog for Domain {
                 "Mem-tier commit rows must belong to table '{table_id}'"
             )));
         }
+        if full_text_run.is_some() && manifest_files.is_empty() {
+            return Err(invalid("full-text run requires data files".to_owned()));
+        }
+        let run_action = full_text_run
+            .as_ref()
+            .map(|run| super::publish::full_text_run_action(&table_id, run))
+            .transpose()?;
         let mut inner = self.inner.take().await;
         let mut batch: Vec<Action> = inline_data
             .iter()
@@ -1215,6 +1234,7 @@ impl MetadataCatalog for Domain {
             .collect();
         let (_, deletes) = inner.delete_batch(&pure_delete_files)?;
         batch.extend(deletes);
+        batch.extend(run_action);
         let mut by_snapshot: Vec<(&str, Vec<SnapshotFile>)> = Vec::new();
         for file in &manifest_files {
             match by_snapshot
@@ -1514,6 +1534,42 @@ impl MetadataCatalog for Domain {
 }
 
 impl Domain {
+    pub(super) async fn publish_protected_with_full_text_run(
+        &self,
+        snapshot_id: &str,
+        sequence: i64,
+        files: &[SnapshotFile],
+        run: &IndexRunRecord,
+    ) -> CatalogResult<()> {
+        let manifest = snapshot_manifest_action(&run.table_id, snapshot_id, files, false)?;
+        self.inner
+            .take()
+            .await
+            .commit(vec![
+                actions::set_group(&run.table_id, snapshot_id, sequence),
+                manifest,
+                super::publish::full_text_run_action(&run.table_id, run)?,
+            ])
+            .await
+    }
+
+    pub(super) async fn append_with_full_text_run(
+        &self,
+        snapshot_id: &str,
+        files: &[SnapshotFile],
+        run: &IndexRunRecord,
+    ) -> CatalogResult<()> {
+        let manifest = snapshot_manifest_action(&run.table_id, snapshot_id, files, true)?;
+        self.inner
+            .take()
+            .await
+            .commit(vec![
+                manifest,
+                super::publish::full_text_run_action(&run.table_id, run)?,
+            ])
+            .await
+    }
+
     /// The names of the data files `table` names, live or retired or in any
     /// snapshot's manifest (a compaction records its new snapshot's manifest,
     /// and stops holding its files, before the snapshot goes live), and of the

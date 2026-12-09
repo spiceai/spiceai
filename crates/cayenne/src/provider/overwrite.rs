@@ -120,6 +120,7 @@ pub struct PreparedOverwrite {
     /// The new snapshot's manifest, for the commit to record; `None` when it is
     /// recorded already, or there is none.
     manifest: Option<Vec<SnapshotFile>>,
+    full_text_run: Option<crate::metadata::IndexRunRecord>,
     /// The statistics record [`Self::apply_owned_txn`] committed with the flip
     /// (`Some(None)`: the commit left the table with no record), for
     /// [`Self::finish`] to publish. Unset when the caller committed through
@@ -248,7 +249,12 @@ impl PreparedOverwrite {
                 &self.new_snapshot_id,
                 self.inlined.as_ref(),
                 &self.delete_files,
-                self.manifest.as_deref(),
+                self.manifest
+                    .as_deref()
+                    .map(|files| crate::catalog::OverwriteManifest {
+                        files,
+                        full_text_run: self.full_text_run.as_ref(),
+                    }),
                 table_statistics.as_ref(),
             )
             .await;
@@ -741,6 +747,7 @@ impl CayenneTableProvider {
                     delete_files: Vec::new(),
                     position_deletions: HashMap::new(),
                     manifest: None,
+                    full_text_run: None,
                     committed_statistics: OnceLock::new(),
                 });
             }
@@ -795,6 +802,11 @@ impl CayenneTableProvider {
         // only chance to establish that order — see `sort_overwrite_input`.
         let (data, target_partitions, write_policy) =
             self.sort_overwrite_input(data, target_partitions)?;
+
+        let write_policy = super::delta_encoding::WritePolicy {
+            observe_full_text: true,
+            ..write_policy
+        };
 
         // A first load has no rows of its own to cut split points from; it may
         // take them from the head of its input instead (`input_range_plan`).
@@ -997,6 +1009,20 @@ impl CayenneTableProvider {
             }
         };
 
+        let full_text_run = match self
+            .stage_full_text_run(
+                &new_snapshot_id,
+                &new_snapshot_id,
+                &self.uncommitted_files().files(&new_snapshot_id),
+            )
+            .await
+        {
+            Ok(run) => run,
+            Err(error) => {
+                self.abandon_overwrite_snapshot(&new_snapshot_id).await;
+                return Err(error);
+            }
+        };
         Ok(PreparedOverwrite {
             table: self.clone_for_write(),
             write_guard: Some(write_guard),
@@ -1009,6 +1035,7 @@ impl CayenneTableProvider {
             delete_files,
             position_deletions,
             manifest,
+            full_text_run,
             committed_statistics: OnceLock::new(),
         })
     }
@@ -1170,11 +1197,9 @@ impl CayenneTableProvider {
         // keeps to one encode stream, so it folds one file at a time: its
         // siblings fold alongside.
         let policy = WritePolicy {
-            class: write.write_policy.class,
             fan_out: EncodeFanOut::PerCaller,
-            encode_budget: write.write_policy.encode_budget,
             routing: ShardRouting::Key,
-            max_shards: write.write_policy.max_shards,
+            ..write.write_policy
         };
         let in_flight = if self.context().is_coupled_writer() {
             1

@@ -867,7 +867,14 @@ async fn commit_overwrite_with_manifest_records_it_with_the_flip() {
         &["new-a.vortex", "new-b.vortex", "new-c.vortex"],
     );
     catalog
-        .commit_overwrite(&table_id, &new_snapshot, None, &[], Some(&new_rows), None)
+        .commit_overwrite(
+            &table_id,
+            &new_snapshot,
+            None,
+            &[],
+            Some(new_rows.as_slice().into()),
+            None,
+        )
         .await
         .expect("commit_overwrite with a manifest");
 
@@ -890,7 +897,14 @@ async fn commit_overwrite_with_manifest_records_it_with_the_flip() {
     // An empty manifest is recorded too: the new snapshot names no file.
     let empty_snapshot = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_id, &empty_snapshot, None, &[], Some(&[]), None)
+        .commit_overwrite(
+            &table_id,
+            &empty_snapshot,
+            None,
+            &[],
+            Some([].as_slice().into()),
+            None,
+        )
         .await
         .expect("commit_overwrite with an empty manifest");
     let after = probe_state(&catalog, &table_id, "overwrite_manifest").await;
@@ -924,7 +938,14 @@ async fn commit_overwrite_failing_after_its_manifest_leaves_no_rows() {
     let bad_snapshot = "not-a-uuid";
     let new_rows = manifest_rows(&table_id, bad_snapshot, &["new-a.vortex", "new-b.vortex"]);
     let failed = catalog
-        .commit_overwrite(&table_id, bad_snapshot, None, &[], Some(&new_rows), None)
+        .commit_overwrite(
+            &table_id,
+            bad_snapshot,
+            None,
+            &[],
+            Some(new_rows.as_slice().into()),
+            None,
+        )
         .await;
     let error = failed.expect_err("the flip rejects a snapshot id that is not a UUID");
     assert!(

@@ -133,6 +133,7 @@ fn publication<'a>(table_id: &'a str, snapshot: &'a str, sequence: i64) -> Catal
         pending_durable_flips: &[],
         dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
         files: &[],
+        full_text_run: None,
     }
 }
 

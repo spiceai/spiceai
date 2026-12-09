@@ -2863,6 +2863,7 @@ impl PersistedRuns {
             .map_err(|e| format!("list persisted runs: {e}"))?;
         let mut existing: HashSet<(String, String)> = registered
             .into_iter()
+            .filter(|record| !crate::full_text_index::owns_index_key(&record.index_key))
             .map(|record| (record.index_key, record.run_name))
             .collect();
         for (key, view) in views {
@@ -3087,6 +3088,9 @@ impl PersistedRuns {
         // sweep must retain its file even when the run is not loaded.
         let mut kept: HashSet<object_store::path::Path> = HashSet::new();
         for record in registered {
+            if crate::full_text_index::owns_index_key(&record.index_key) {
+                continue;
+            }
             let path = self.path(&record.index_key, &record.run_name);
             let Some(slot) = self.keys.iter().position(|key| *key == record.index_key) else {
                 // Persisted for a key the table no longer has.

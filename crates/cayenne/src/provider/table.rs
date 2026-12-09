@@ -97,7 +97,7 @@ use arrow::array::{Array, ArrayRef, BinaryArray, BooleanArray, BooleanBufferBuil
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Fields, SchemaBuilder, SchemaRef};
 use hash_index::PrehashedBuildHasher;
-use snafu::ensure;
+use snafu::{OptionExt, ensure};
 
 use crate::row_converter::{RowConverter, SortField};
 use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, WideningPlan, classify};
@@ -1021,6 +1021,13 @@ impl CayenneCdcWrite {
                 prepared.snapshot_sequence,
             )
             .await;
+        let full_text_run = table
+            .stage_full_text_run(
+                publish.prepared_append.staging_snapshot_id(),
+                &prepared.target_snapshot_id,
+                &publish.prepared_append.final_key_files(),
+            )
+            .await?;
         let catalog = Arc::clone(table.catalog());
 
         if let Some(scope) = crate::catalog::same_record_scope_id()
@@ -1032,8 +1039,13 @@ impl CayenneCdcWrite {
             // record names.
             let record_seq = table.sequence_high_water().await;
             // Buffered; the scope's owner commits it.
-            if let Err(source) =
-                commit_one_record(catalog.as_ref(), &prepared, &manifest_rows).await
+            if let Err(source) = commit_one_record(
+                catalog.as_ref(),
+                &prepared,
+                &manifest_rows,
+                full_text_run.as_ref(),
+            )
+            .await
             {
                 prepared.retain_files_for_wal_recovery();
                 return Err(Error::Catalog { source });
@@ -1100,7 +1112,7 @@ impl CayenneCdcWrite {
         let table_name = table.table_name().to_string();
         tokio::spawn(async move {
             let commit_start = Instant::now();
-            let committed = match commit_one_record(catalog.as_ref(), &prepared, &manifest_rows)
+            let committed = match commit_one_record(catalog.as_ref(), &prepared, &manifest_rows, full_text_run.as_ref())
                 .await
             {
                 Ok(()) => {
@@ -1155,6 +1167,7 @@ async fn commit_one_record(
     catalog: &dyn MetadataCatalog,
     prepared: &PreparedOnConflictDeletionPublish,
     files: &[SnapshotFile],
+    full_text_run: Option<&crate::metadata::IndexRunRecord>,
 ) -> CatalogResult<()> {
     let Some(mut publication) = prepared.catalog_publication() else {
         return Err(CatalogError::InvalidOperationNoSource {
@@ -1163,6 +1176,7 @@ async fn commit_one_record(
         });
     };
     publication.files = files;
+    publication.full_text_run = full_text_run;
     catalog
         .commit_publications(std::slice::from_ref(&publication))
         .await
@@ -3447,6 +3461,7 @@ pub struct CayenneTableProvider {
     /// `indexes`. `None` when it declares none. Owned by the provider and its
     /// clones, so dropping the table drops the index and its reservation.
     lookup_index: Option<Arc<super::lookup_index::LookupIndexState>>,
+    full_text_write: Option<Arc<crate::full_text_index::FullTextWrite>>,
     /// Each protected snapshot's files, listed once for the secondary index's
     /// live set (see `lookup_index_protected_files`).
     lookup_index_protected_listings: Arc<ParkingMutex<HashMap<String, Arc<[String]>>>>,
@@ -4300,6 +4315,7 @@ pub struct CayenneTableProviderBuilder {
     secondary_indexes: Vec<Vec<String>>,
     automatic_index_columns: Vec<String>,
     index_persistence: IndexPersistence,
+    full_text_write: Option<Arc<crate::full_text_index::FullTextWrite>>,
     index_word_bits: Option<u32>,
     dataset_name: Option<Arc<str>>,
     snapshot_dir_pins: Option<SnapshotDirPins>,
@@ -4479,6 +4495,7 @@ struct CayenneTableProviderOpenOptions {
     secondary_indexes: Vec<Vec<String>>,
     automatic_index_columns: Vec<String>,
     index_persistence: IndexPersistence,
+    full_text_write: Option<Arc<crate::full_text_index::FullTextWrite>>,
     index_word_bits: Option<u32>,
     dataset_name: Option<Arc<str>>,
     snapshot_dir_pins: Option<SnapshotDirPins>,
@@ -4553,6 +4570,7 @@ impl CayenneTableProviderBuilder {
             secondary_indexes: Vec::new(),
             automatic_index_columns: Vec::new(),
             index_persistence: IndexPersistence::default(),
+            full_text_write: None,
             index_word_bits: None,
             dataset_name: None,
             snapshot_dir_pins: None,
@@ -4750,6 +4768,7 @@ impl CayenneTableProviderBuilder {
             secondary_indexes: self.secondary_indexes,
             automatic_index_columns: self.automatic_index_columns,
             index_persistence: self.index_persistence,
+            full_text_write: self.full_text_write,
             index_word_bits: self.index_word_bits,
             dataset_name: self.dataset_name,
             snapshot_dir_pins: self.snapshot_dir_pins,
@@ -4760,6 +4779,13 @@ impl CayenneTableProviderBuilder {
         CayenneTableProvider::new_internal(table_name, self.catalog, self.runtime_env, options)
             .await
             .map_err(Into::into)
+    }
+
+    /// Supply the full-text column and its analyzer for an object-native table.
+    #[must_use]
+    pub fn with_full_text_write(mut self, config: crate::full_text_index::FullTextWrite) -> Self {
+        self.full_text_write = Some(Arc::new(config));
+        self
     }
 
     /// Create a new table with the given options.
@@ -4777,6 +4803,15 @@ impl CayenneTableProviderBuilder {
             options.vortex_config.memory_mode,
             &self.automatic_index_columns,
         )?;
+        if let Some(index) = &self.full_text_write {
+            crate::full_text_index::validate_storage(
+                self.catalog.as_ref(),
+                &options.base_path,
+                self.object_store_config.is_some(),
+                options.vortex_config.memory_mode,
+            )?;
+            index.validate(&options.schema)?;
+        }
         // A create of a table the catalog holds opens it (a restart creates
         // every table again); an error reading it counts as a new table, which
         // only skips the orphan sweep at open.
@@ -4795,6 +4830,7 @@ impl CayenneTableProviderBuilder {
             secondary_indexes: self.secondary_indexes,
             automatic_index_columns: self.automatic_index_columns,
             index_persistence: self.index_persistence,
+            full_text_write: self.full_text_write,
             index_word_bits: self.index_word_bits,
             dataset_name: self.dataset_name,
             snapshot_dir_pins: self.snapshot_dir_pins,
@@ -5193,6 +5229,7 @@ struct CheckpointCommitExtras {
     keep_file_statistics_of: Option<String>,
     /// See [`MemTierDurableCommit::manifest_files`].
     manifest_files: Vec<SnapshotFile>,
+    full_text_run: Option<crate::metadata::IndexRunRecord>,
 }
 
 /// Outcome of a best-effort [`CayenneTableProvider::try_checkpoint_mem_tier`].
@@ -10482,6 +10519,16 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         files: &[(String, u64)],
     ) -> Result<()> {
+        self.record_files_with_full_text_run(snapshot_id, files, None)
+            .await
+    }
+
+    async fn record_files_with_full_text_run(
+        &self,
+        snapshot_id: &str,
+        files: &[(String, u64)],
+        run: Option<&crate::metadata::IndexRunRecord>,
+    ) -> Result<()> {
         if files.is_empty() {
             return Ok(());
         }
@@ -10513,10 +10560,115 @@ impl CayenneTableProvider {
                 recorded_statistics,
             });
         }
+        if let Some(run) = run {
+            let catalog = self
+                .catalog
+                .as_any()
+                .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+                .context(InternalSnafu {
+                    table: self.table_name().to_owned(),
+                    message: "Full-text run publication requires the object-native catalog"
+                        .to_owned(),
+                })?;
+            return catalog
+                .append_with_full_text_run(snapshot_id, &rows, run)
+                .await
+                .map_err(|source| Error::Catalog { source });
+        }
         self.catalog
             .upsert_snapshot_files(&rows)
             .await
             .map_err(|source| Error::Catalog { source })
+    }
+
+    /// Build the run over this publication's final file keys and upload it
+    /// before returning the record for the data commit.
+    pub(crate) async fn stage_full_text_run(
+        &self,
+        write_key: &str,
+        snapshot_id: &str,
+        files: &[(String, u64)],
+    ) -> Result<Option<crate::metadata::IndexRunRecord>> {
+        let Some(config) = &self.full_text_write else {
+            return Ok(None);
+        };
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let result = self
+            .stage_observed_full_text_run(config, write_key, snapshot_id, files)
+            .await;
+        if result.is_err() {
+            // Nothing has been published. Leave these files for orphan cleanup
+            // and keep a later checkpoint from picking up the failed attempt.
+            self.uncommitted_files
+                .drop_files(write_key, files.iter().map(|(name, _)| name.as_str()));
+        }
+        result.map(Some)
+    }
+
+    async fn stage_observed_full_text_run(
+        &self,
+        config: &Arc<crate::full_text_index::FullTextWrite>,
+        write_key: &str,
+        snapshot_id: &str,
+        files: &[(String, u64)],
+    ) -> Result<crate::metadata::IndexRunRecord> {
+        let table = self.table_name();
+        let inputs = files
+            .iter()
+            .map(|(name, _)| {
+                let captured = self
+                    .uncommitted_files
+                    .full_text(write_key, name)
+                    .ok_or_else(|| Error::Internal {
+                        table: table.to_owned(),
+                        message: format!("Missing full-text write observation for '{name}'"),
+                    })?
+                    .map_err(|message| Error::Internal {
+                        table: table.to_owned(),
+                        message,
+                    })?;
+                Ok((self.data_file_key(snapshot_id, name), captured))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let pool = Arc::clone(&self.context.runtime_env().memory_pool);
+        let worker_config = Arc::clone(config);
+        let (send, receive) = tokio::sync::oneshot::channel();
+        rayon::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::full_text_index::encode_observed(&worker_config, &inputs, &pool)
+            }))
+            .unwrap_or_else(|_| Err("Full-text index encoding task panicked".to_owned()));
+            let _ = send.send(result);
+        });
+        let (run, _run_memory) = receive
+            .await
+            .map_err(|error| Error::Internal {
+                table: table.to_owned(),
+                message: format!("Full-text index encoding task did not finish: {error}"),
+            })?
+            .map_err(|message| Error::Internal {
+                table: table.to_owned(),
+                message,
+            })?;
+        let record =
+            crate::full_text_index::index_run_record(self.table_id(), &config.column(), &run);
+        let url = ListingTableUrl::parse(Self::snapshot_dir_url(
+            self.data_root(),
+            self.table_id(),
+            snapshot_id,
+        ))?;
+        let store = self.context.runtime_env().object_store(&url)?;
+        let path = crate::full_text_index::object_path(url.prefix(), &record);
+        crate::full_text_index::upload(&store, &path, run.bytes)
+            .await
+            .map_err(|source| Error::ObjectStore {
+                operation: "write a full-text run",
+                table: table.to_owned(),
+                source,
+            })?;
+        Ok(record)
     }
 
     pub(super) fn require_object_store(&self) -> Result<&crate::metadata::ObjectStoreConfig> {
@@ -11956,8 +12108,20 @@ impl CayenneTableProvider {
             }
         );
         let files = self.uncommitted_files.files(write_key);
+        let index_run = match self
+            .stage_full_text_run(write_key, target_snapshot_id, &files)
+            .await
+        {
+            Ok(run) => run,
+            Err(error) => {
+                if let Err(cleanup) = self.clear_staging_snapshot_dir(write_key).await {
+                    tracing::debug!(table = self.table_name(), %cleanup, "Full-text write cleanup deferred to orphan collection");
+                }
+                return Err(error);
+            }
+        };
         if let Err(error) = self
-            .record_files_in_manifest(target_snapshot_id, &files)
+            .record_files_with_full_text_run(target_snapshot_id, &files, index_run.as_ref())
             .await
         {
             if !self.data_in_object_native_location() {
@@ -13024,6 +13188,7 @@ impl CayenneTableProvider {
             secondary_indexes,
             automatic_index_columns,
             index_persistence,
+            full_text_write,
             index_word_bits,
             dataset_name,
             snapshot_dir_pins,
@@ -13298,6 +13463,15 @@ impl CayenneTableProvider {
         // Shared with the lookup index, which invalidates cached scan views when
         // its published index changes.
         let scan_input_version = Arc::new(AtomicU64::new(0));
+        if let Some(index) = &full_text_write {
+            crate::full_text_index::validate_storage(
+                catalog.as_ref(),
+                &table_metadata.path,
+                dataset_storage.is_some(),
+                table_metadata.vortex_config.memory_mode,
+            )?;
+            index.validate(&table_metadata.schema)?;
+        }
         let (lookup_index, mem_tier_index) = if table_metadata.vortex_config.memory_mode {
             (
                 None,
@@ -13501,6 +13675,7 @@ impl CayenneTableProvider {
             cold_pk_existence: Arc::new(ParkingMutex::new(None)),
             table_memory,
             lookup_index,
+            full_text_write,
             lookup_index_protected_listings: Arc::default(),
             mem_tier_index,
             inline_checkpoint_scheduled: Arc::new(AtomicBool::new(false)),
@@ -14177,14 +14352,35 @@ impl CayenneTableProvider {
         let files = self
             .new_protected_snapshot_manifest(snapshot_id, sequence)
             .await?;
-        self.catalog
-            .set_snapshot_sequence(
-                &self.table_metadata.table_id,
+        let full_text_run = self
+            .stage_full_text_run(
                 snapshot_id,
-                sequence,
-                (!files.is_empty()).then_some(files.as_slice()),
+                snapshot_id,
+                &self.uncommitted_files.files(snapshot_id),
             )
             .await?;
+        if let Some(run) = full_text_run {
+            let catalog = self
+                .catalog
+                .as_any()
+                .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+                .ok_or_else(|| CatalogError::InvalidOperationNoSource {
+                    message: "Full-text run publication requires the object-native catalog"
+                        .to_owned(),
+                })?;
+            catalog
+                .publish_protected_with_full_text_run(snapshot_id, sequence, &files, &run)
+                .await?;
+        } else {
+            self.catalog
+                .set_snapshot_sequence(
+                    &self.table_metadata.table_id,
+                    snapshot_id,
+                    sequence,
+                    (!files.is_empty()).then_some(files.as_slice()),
+                )
+                .await?;
+        }
         self.uncommitted_files.forget(snapshot_id);
         Ok(())
     }
@@ -14371,6 +14567,7 @@ impl CayenneTableProvider {
             fan_out,
             encode_budget,
             routing,
+            observe_full_text,
             max_shards,
         } = policy;
         // A range plan routes on its key column, whatever the policy asked for.
@@ -14565,6 +14762,13 @@ impl CayenneTableProvider {
                     session: write_format.session().clone(),
                     schema: self.table_schema.load_full(),
                 },
+            ));
+        }
+        if observe_full_text && let Some(config) = &self.full_text_write {
+            observers.push(config.observer(
+                snapshot_id.to_owned(),
+                Arc::clone(&self.uncommitted_files),
+                &self.context.runtime_env().memory_pool,
             ));
         }
         let observer = match observers.len() {
@@ -16105,6 +16309,7 @@ impl CayenneTableProvider {
             cold_pk_existence: Arc::clone(&self.cold_pk_existence),
             table_memory: Arc::clone(&self.table_memory),
             lookup_index: self.lookup_index.as_ref().map(Arc::clone),
+            full_text_write: self.full_text_write.clone(),
             lookup_index_protected_listings: Arc::clone(&self.lookup_index_protected_listings),
             mem_tier_index: self.mem_tier_index.as_ref().map(Arc::clone),
             inline_checkpoint_scheduled: Arc::clone(&self.inline_checkpoint_scheduled),
@@ -22085,6 +22290,7 @@ impl CayenneTableProvider {
                 table_statistics: extras.table_statistics,
                 keep_file_statistics_of: extras.keep_file_statistics_of,
                 manifest_files: extras.manifest_files,
+                full_text_run: extras.full_text_run,
             })
             .await?;
 
@@ -43816,8 +44022,15 @@ impl CayenneTableProvider {
             // before its rows leave memory.
             if self.data_in_object_native_location() {
                 let written = self.uncommitted_files.files(&current_snapshot_id);
-                self.record_files_in_manifest(&current_snapshot_id, &written)
+                let full_text_run = self
+                    .stage_full_text_run(&current_snapshot_id, &current_snapshot_id, &written)
                     .await?;
+                self.record_files_with_full_text_run(
+                    &current_snapshot_id,
+                    &written,
+                    full_text_run.as_ref(),
+                )
+                .await?;
                 self.uncommitted_files.forget(&current_snapshot_id);
             }
             if clear_inlined {
@@ -43912,6 +44125,13 @@ impl CayenneTableProvider {
             let manifest_files = self
                 .new_protected_snapshot_manifest(&new_snapshot_id, sequence_number)
                 .await?;
+            let full_text_run = self
+                .stage_full_text_run(
+                    &new_snapshot_id,
+                    &new_snapshot_id,
+                    &self.uncommitted_files.files(&new_snapshot_id),
+                )
+                .await?;
 
             // The snapshot holds every row of the inline corpus and of a seal
             // shadow, both of which the source was acknowledged for when they
@@ -43968,6 +44188,7 @@ impl CayenneTableProvider {
                         table_statistics: table_statistics.clone(),
                         keep_file_statistics_of: Some(self.get_current_snapshot_id()),
                         manifest_files,
+                        full_text_run,
                     },
                 )
                 .await;
@@ -45790,9 +46011,20 @@ impl CayenneTableProvider {
             } else if flushed_into_current.is_empty() {
                 self.clear_inlined_metadata_after_checkpoint().await?;
             } else {
+                let full_text_run = self
+                    .stage_full_text_run(
+                        &current_snapshot_id,
+                        &current_snapshot_id,
+                        &flushed_into_current,
+                    )
+                    .await?;
                 let (recorded, deletes) = crate::catalog::with_same_record_commits(async {
-                    self.record_files_in_manifest(&current_snapshot_id, &flushed_into_current)
-                        .await?;
+                    self.record_files_with_full_text_run(
+                        &current_snapshot_id,
+                        &flushed_into_current,
+                        full_text_run.as_ref(),
+                    )
+                    .await?;
                     self.clear_inlined_metadata_after_checkpoint().await
                 })
                 .await;
@@ -45852,6 +46084,13 @@ impl CayenneTableProvider {
         let manifest_files = self
             .new_protected_snapshot_manifest(&new_snapshot_id, sequence_number)
             .await?;
+        let full_text_run = self
+            .stage_full_text_run(
+                &new_snapshot_id,
+                &new_snapshot_id,
+                &self.uncommitted_files.files(&new_snapshot_id),
+            )
+            .await?;
         let insert_records = self.flushed_pk_insert_records(flushed_pks, false).await?;
         self.catalog
             .commit_mem_tier_durable(MemTierDurableCommit {
@@ -45864,6 +46103,7 @@ impl CayenneTableProvider {
                 clear_inlined: true,
                 insert_records,
                 manifest_files,
+                full_text_run,
                 ..MemTierDurableCommit::default()
             })
             .await?;
