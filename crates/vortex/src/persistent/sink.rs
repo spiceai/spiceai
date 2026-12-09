@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use super::sorted_file::SortOrderVerifier;
+use super::sorted_file::SortedFileOrder;
 use super::write_observer::VortexWriteObserver;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
@@ -61,7 +63,9 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::arrow::ArrowSessionExt;
+use vortex::buffer::ByteBuffer;
 use vortex::dtype::DType;
+use vortex::error::vortex_err;
 use vortex::expr::stats::Stat;
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
@@ -615,6 +619,10 @@ pub(super) struct FileWriterConfig {
     /// The memory the staged small files of this write may hold until it
     /// publishes them.
     pub(super) staging_budget: StagingBudget,
+    /// When set, every file of the write must hold its rows in this order: the
+    /// writer checks each row and fails the write on one out of order, and
+    /// records the order in the file's footer (see [`super::sorted_file`]).
+    pub(super) sorted: Option<SortedFileOrder>,
 }
 
 impl FileWriterConfig {
@@ -628,8 +636,15 @@ impl FileWriterConfig {
             .session
             .write_options()
             .with_additional_file_statistics(Stat::Sum.aggregate_fn().into_iter().collect());
-        match &self.strategy {
+        let options = match &self.strategy {
             Some(strategy) => options.with_strategy(Arc::clone(strategy)),
+            None => options,
+        };
+        match &self.sorted {
+            Some(order) => options.with_metadata_segment(
+                order.metadata_key(),
+                ByteBuffer::from(order.describe().into_bytes()),
+            ),
             None => options,
         }
     }
@@ -2455,7 +2470,21 @@ fn start_file_writer(
                 .with_staging_budget(writer.staging_budget.clone());
 
         let array_session = writer.session.clone();
+        // A sorted write checks this file's rows as they pass to the encoder;
+        // the footer's attestation is written only when every row was checked.
+        let mut verifier: Option<SortOrderVerifier> = None;
+        let sorted = writer.sorted.clone();
         let stream = receiver.map(move |rb| {
+            if let Some(order) = &sorted {
+                let verifier = match &mut verifier {
+                    Some(verifier) => verifier,
+                    None => verifier.insert(
+                        SortOrderVerifier::try_new(order, &rb.schema())
+                            .map_err(|e| vortex_err!("{e}"))?,
+                    ),
+                };
+                verifier.check(&rb).map_err(|e| vortex_err!("{e}"))?;
+            }
             let schema = rb.schema();
             array_session.arrow().from_arrow_record_batch(rb, &schema)
         });
@@ -4290,6 +4319,7 @@ mod tests {
                 strategy: None,
                 upload,
                 staging_budget: super::StagingBudget::default(),
+                sorted: None,
             },
             store,
             dtype,
@@ -6054,6 +6084,7 @@ mod tests {
             max_open_files,
             max_buffered_bytes,
             observer,
+            None,
         )
         .await
     }
@@ -6071,6 +6102,7 @@ mod tests {
         max_open_files: usize,
         max_buffered_bytes: usize,
         observer: Option<Arc<dyn super::VortexWriteObserver>>,
+        sorted: Option<super::SortedFileOrder>,
     ) -> datafusion_common::Result<Vec<super::WrittenFile>> {
         let session = VortexSession::default();
         let dtype = super::writer_dtype(&session, &data.schema())?;
@@ -6082,6 +6114,7 @@ mod tests {
                 strategy: None,
                 upload: FileUpload::Multipart,
                 staging_budget: super::StagingBudget::default(),
+                sorted,
             },
             store,
             dtype,
@@ -7207,6 +7240,7 @@ mod tests {
             1,
             PARTITION_HOLD_BYTES,
             None,
+            None,
         )
         .await?;
         assert_eq!(files.len(), KEYS, "a file per key");
@@ -7405,6 +7439,228 @@ mod tests {
         Ok(())
     }
 
+    fn ts_ascending() -> super::SortedFileOrder {
+        super::SortedFileOrder::new(vec![crate::persistent::SortedColumn {
+            name: "ts".to_string(),
+            options: datafusion_common::arrow::compute::SortOptions::default(),
+        }])
+        .expect("one sort column")
+    }
+
+    /// `batches` as one stream in ascending `ts`, cut into batches of `rows`.
+    fn sorted_by_ts(schema: &SchemaRef, batches: &[RecordBatch], rows: usize) -> Vec<RecordBatch> {
+        let all = datafusion::arrow::compute::concat_batches(schema, batches).expect("concat");
+        let ts = all.column(schema.index_of("ts").expect("ts column"));
+        let order =
+            datafusion::arrow::compute::sort_to_indices(ts, None, None).expect("sort indices");
+        let sorted = datafusion::arrow::compute::take_record_batch(&all, &order).expect("take");
+        (0..sorted.num_rows())
+            .step_by(rows)
+            .map(|start| sorted.slice(start, rows.min(sorted.num_rows() - start)))
+            .collect()
+    }
+
+    /// A sorted write split by key, from a stream in the write's order whose keys
+    /// interleave, more keys than it keeps files open for and no rows held: every
+    /// file holds one key's rows in that order and records it, so a scan can read
+    /// each file as a sorted run.
+    #[tokio::test]
+    async fn a_sorted_partitioned_write_records_the_order_in_each_keys_files() -> anyhow::Result<()>
+    {
+        const SEED: i64 = 0x5EED_0005;
+        println!("seed {SEED:#x}");
+        let ctx = TestSessionContext::default();
+        let schema = tenant_hour_schema();
+        let batches = sorted_by_ts(&schema, &tenant_hour_batches(&schema, SEED, 4, 512), 256);
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let files = run_partitioned_write_in(
+            &pool,
+            ctx.store.clone(),
+            batches_to_stream(Arc::clone(&schema), batches),
+            None,
+            tenant_hour_exprs(&schema),
+            2,
+            0,
+            None,
+            Some(ts_ascending()),
+        )
+        .await?;
+
+        assert!(
+            files.len() > 15,
+            "closing keys to stay under two open files must split them, got {} files",
+            files.len()
+        );
+        let order = ts_ascending();
+        for file in &files {
+            assert!(
+                order.attested_by(file.summary.footer()),
+                "file {} does not record the write's order",
+                file.path
+            );
+        }
+        let mut payloads = Vec::new();
+        for file in &files {
+            let key = reported_key(file.partition.as_ref());
+            let batches = ctx
+                .session
+                .sql(&format!("SELECT tenant, ts, payload FROM '/{}'", file.path))
+                .await?
+                .collect()
+                .await?;
+            let mut last_ts = i64::MIN;
+            for batch in &batches {
+                let tenant = datafusion::arrow::compute::cast(batch.column(0), &DataType::Utf8)?;
+                let tenant = tenant
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::StringArray>()
+                    .expect("tenant column should be Utf8");
+                let ts = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("ts column should be Int64");
+                let payload = batch
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("payload column should be Int64");
+                for i in 0..batch.num_rows() {
+                    let row_key = (
+                        datafusion::arrow::array::Array::is_valid(tenant, i)
+                            .then(|| tenant.value(i).to_string()),
+                        ts.value(i) / 3600,
+                    );
+                    assert_eq!(
+                        row_key, key,
+                        "file {} holds a row of another key",
+                        file.path
+                    );
+                    assert!(
+                        ts.value(i) >= last_ts,
+                        "file {} holds ts {} after {last_ts}",
+                        file.path,
+                        ts.value(i)
+                    );
+                    last_ts = ts.value(i);
+                    payloads.push(payload.value(i));
+                }
+            }
+        }
+        payloads.sort_unstable();
+        assert_eq!(
+            payloads,
+            (0..4 * 512).collect::<Vec<i64>>(),
+            "every row exactly once"
+        );
+        Ok(())
+    }
+
+    /// A sorted write split by key fails, and leaves no file, when a key's rows
+    /// arrive out of the write's order: no file records an order its rows break.
+    #[tokio::test]
+    async fn a_sorted_partitioned_write_fails_when_a_keys_rows_break_the_order()
+    -> anyhow::Result<()> {
+        const SEED: i64 = 0x5EED_0006;
+        println!("seed {SEED:#x}");
+        let ctx = TestSessionContext::default();
+        let schema = tenant_hour_schema();
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let error = run_partitioned_write_in(
+            &pool,
+            ctx.store.clone(),
+            batches_to_stream(
+                Arc::clone(&schema),
+                tenant_hour_batches(&schema, SEED, 4, 512),
+            ),
+            None,
+            tenant_hour_exprs(&schema),
+            64,
+            PARTITION_HOLD_BYTES,
+            None,
+            Some(ts_ascending()),
+        )
+        .await
+        .err()
+        .expect("rows out of order fail a sorted write");
+        assert!(
+            error.to_string().contains("Failed to write a sorted file"),
+            "unexpected error: {error}"
+        );
+        let remaining = ctx
+            .store
+            .list(Some(&"table".into()))
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert!(
+            remaining.is_empty(),
+            "the failed write left {} file(s)",
+            remaining.len()
+        );
+        Ok(())
+    }
+
+    /// A sorted write split by key checks a key's file across the batches it
+    /// takes: two batches of one key, each in order, fail the write when the
+    /// second starts before the first ends, and leave no file.
+    #[tokio::test]
+    async fn a_sorted_partitioned_write_checks_a_keys_rows_across_batches() -> anyhow::Result<()> {
+        let ctx = TestSessionContext::default();
+        let schema = tenant_hour_schema();
+        let batch = |times: Vec<i64>, payloads: Vec<i64>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(datafusion::arrow::array::StringArray::from(vec![
+                        Some("t0");
+                        times.len()
+                    ])),
+                    Arc::new(Int64Array::from(times)),
+                    Arc::new(Int64Array::from(payloads)),
+                ],
+            )
+            .expect("one key's batch")
+        };
+        // One key (t0, hour 2): each batch ascends, the second starts at 7250,
+        // before the first's last row at 7300.
+        let batches = vec![
+            batch(vec![7200, 7300], vec![0, 1]),
+            batch(vec![7250, 7400], vec![2, 3]),
+        ];
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let error = run_partitioned_write_in(
+            &pool,
+            ctx.store.clone(),
+            batches_to_stream(Arc::clone(&schema), batches),
+            None,
+            tenant_hour_exprs(&schema),
+            4,
+            PARTITION_HOLD_BYTES,
+            None,
+            Some(ts_ascending()),
+        )
+        .await
+        .err()
+        .expect("a key's rows out of order across batches fail a sorted write");
+        assert!(
+            error.to_string().contains(
+                "the first row of a batch sorts before the last row of the batch before it"
+            ),
+            "unexpected error: {error}"
+        );
+        let remaining = ctx
+            .store
+            .list(Some(&"table".into()))
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert!(
+            remaining.is_empty(),
+            "the failed write left {} file(s)",
+            remaining.len()
+        );
+        Ok(())
+    }
+
     /// A partitioned write cannot target one exact file.
     #[tokio::test]
     async fn a_partitioned_write_to_a_single_file_is_refused() -> anyhow::Result<()> {
@@ -7420,6 +7676,7 @@ mod tests {
                 strategy: None,
                 upload: FileUpload::Multipart,
                 staging_budget: super::StagingBudget::default(),
+                sorted: None,
             },
             ctx.store.clone(),
             dtype,
@@ -7663,6 +7920,7 @@ mod tests {
                 strategy: None,
                 upload: FileUpload::Multipart,
                 staging_budget: super::StagingBudget::default(),
+                sorted: None,
             },
             store,
             dtype,

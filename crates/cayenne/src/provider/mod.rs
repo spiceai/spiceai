@@ -124,6 +124,7 @@ pub(crate) mod scan_file_statistics;
 #[cfg(test)]
 mod seq_shift_bench;
 pub(crate) mod sink;
+pub(crate) mod sorted_runs;
 pub(crate) mod staged_upsert;
 pub(crate) mod staging_wal;
 pub(crate) mod streaming;

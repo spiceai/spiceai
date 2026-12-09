@@ -111,9 +111,30 @@ enum Rows {
 }
 
 struct Table {
+    name: String,
     provider: CayenneTableProvider,
     bucket: Arc<dyn ObjectStore>,
     data_prefix: String,
+    data_url: String,
+    keys: i64,
+}
+
+fn partition_key(keys: i64) -> Vec<PartitionKeyField> {
+    vec![PartitionKeyField {
+        name: "slot".to_string(),
+        expression: format!("id % {keys}"),
+        expr: col("id") % datafusion::prelude::lit(keys),
+    }]
+}
+
+async fn open_catalog(bucket: &Arc<dyn ObjectStore>) -> ObjectNativeCatalog {
+    ObjectNativeCatalog::open_or_create_at(
+        Arc::clone(bucket),
+        ObjectStorePath::from(CATALOG_PREFIX),
+        LOCATION,
+    )
+    .await
+    .expect("open the object-native catalog")
 }
 
 /// The small files that qualify a pass on a table with no primary key
@@ -125,14 +146,20 @@ fn files_that_qualify(provider: &CayenneTableProvider) -> usize {
 
 /// A table keyed by `id % KEYS` in the object-native location.
 async fn keyed_table(name: &str, layout: Layout, keyed_rows: Rows) -> Table {
+    keyed_table_of(name, layout, keyed_rows, DeletionMode::Key, schema(), KEYS).await
+}
+
+/// A table of `schema` keyed by `id % keys` in the object-native location.
+async fn keyed_table_of(
+    name: &str,
+    layout: Layout,
+    keyed_rows: Rows,
+    deletion_mode: DeletionMode,
+    schema: SchemaRef,
+    keys: i64,
+) -> Table {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let native = ObjectNativeCatalog::open_or_create_at(
-        Arc::clone(&bucket),
-        ObjectStorePath::from(CATALOG_PREFIX),
-        LOCATION,
-    )
-    .await
-    .expect("open the object-native catalog");
+    let native = open_catalog(&bucket).await;
     native.init().await.expect("init the catalog");
     let data_prefix = format!(
         "{}/{}/data",
@@ -147,14 +174,10 @@ async fn keyed_table(name: &str, layout: Layout, keyed_rows: Rows) -> Table {
             url: url::Url::parse(&data_url).expect("data url"),
             store: Arc::clone(&bucket),
         })
-        .with_partition_key(vec![PartitionKeyField {
-            name: "slot".to_string(),
-            expression: format!("id % {KEYS}"),
-            expr: col("id") % datafusion::prelude::lit(KEYS),
-        }])
+        .with_partition_key(partition_key(keys))
         .create(CreateTableOptions {
             table_name: name.to_string(),
-            schema: schema(),
+            schema,
             primary_key: match keyed_rows {
                 Rows::AppendOnly => Vec::new(),
                 Rows::PrimaryKey => vec!["id".to_string()],
@@ -171,7 +194,7 @@ async fn keyed_table(name: &str, layout: Layout, keyed_rows: Rows) -> Table {
                     Layout::ClusteredByV => vec!["v".to_string()],
                     Layout::SortedByV | Layout::Unordered => Vec::new(),
                 },
-                deletion_mode: DeletionMode::Key,
+                deletion_mode,
                 inline_max_rows: 0,
                 inline_max_bytes: 0,
                 inline_max_buffer_bytes: 0,
@@ -183,13 +206,33 @@ async fn keyed_table(name: &str, layout: Layout, keyed_rows: Rows) -> Table {
         .await
         .expect("create the table");
     Table {
+        name: name.to_string(),
         provider,
         bucket,
         data_prefix,
+        data_url,
+        keys,
     }
 }
 
 impl Table {
+    /// The table as a new process opens it from the store alone, after this
+    /// one's maintenance has settled.
+    async fn reopen(&self) -> CayenneTableProvider {
+        self.provider.quiesce().await;
+        let catalog: Arc<dyn MetadataCatalog> = Arc::new(open_catalog(&self.bucket).await);
+        let ctx = SessionContext::new();
+        CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+            .with_object_store(ObjectStoreConfig {
+                url: url::Url::parse(&self.data_url).expect("data url"),
+                store: Arc::clone(&self.bucket),
+            })
+            .with_partition_key(partition_key(self.keys))
+            .open(&self.name)
+            .await
+            .expect("reopen the table")
+    }
+
     async fn files(&self) -> Vec<String> {
         self.provider
             .list_snapshot_files_with_sizes(&self.provider.get_current_snapshot_id())
@@ -417,6 +460,13 @@ async fn a_keyed_table_that_must_rewrite_whole_counts_only_the_files_that_can_me
     datafusion::physical_plan::collect(delete, ctx.task_ctx())
         .await
         .expect("run the delete");
+    // As after a subset pass that lost to a delete landing during its encode:
+    // while a deletion vector is pending, every small-file pass rewrites the
+    // table whole ([`CayenneTableProvider::subset_rewrite_closed_by_position_deletes`]).
+    table
+        .provider
+        .subset_rewrite_lost_to_delete
+        .store(true, Ordering::Release);
     let qualify = files_that_qualify(&table.provider);
     let keys = usize::try_from(KEYS).expect("key count");
     let before = table.files().await;
@@ -425,8 +475,9 @@ async fn a_keyed_table_that_must_rewrite_whole_counts_only_the_files_that_can_me
             before.len(),
             keys >= qualify,
             table.provider.has_rows_hidden_from_file_statistics(),
+            table.provider.small_file_pass_rewrites_whole_snapshot(),
         ),
-        (keys, true, true),
+        (keys, true, true, true),
         "premise: one file per key, enough to qualify a pass, and a delete scoped to a file, which only the full rewrite folds"
     );
 
@@ -462,5 +513,106 @@ async fn a_keyed_table_that_must_rewrite_whole_counts_only_the_files_that_can_me
         scan_sorted_ids(&table.provider).await,
         expected,
         "every row once, the deleted one gone"
+    );
+}
+
+/// A keyed table with no primary key holds position deletes the subset rewrite
+/// can retire: the pass merges the files of the key that holds two, takes in
+/// the file a deletion vector names though its key holds one file, drops the
+/// deleted row from it, and retires the vector with its commit. Every other
+/// key's file stays where it was, and a reopen reads the same rows with no
+/// vector left.
+#[tokio::test]
+async fn a_keyed_table_without_a_primary_key_retires_a_position_delete_with_its_subset_merge() {
+    let table = keyed_table(
+        "position_deletes_subset",
+        Layout::Unordered,
+        Rows::AppendOnly,
+    )
+    .await;
+    let first = every_key();
+    table.insert_and_settle(&first).await;
+    let ctx = SessionContext::new();
+    // Key 5 holds one file, which no merge would pick for its key.
+    let deleted = 5_i64;
+    let delete = table
+        .provider
+        .delete_from(
+            &ctx.state(),
+            vec![datafusion_expr::col("id").eq(datafusion_expr::lit(deleted))],
+        )
+        .await
+        .expect("plan the delete");
+    datafusion::physical_plan::collect(delete, ctx.task_ctx())
+        .await
+        .expect("run the delete");
+    let keys = usize::try_from(KEYS).expect("key count");
+    let before = table.files().await;
+    let vectors = table
+        .provider
+        .pk_deletion_strategy()
+        .position_cache()
+        .load()
+        .len();
+    assert_eq!(
+        (
+            before.len(),
+            vectors,
+            table.provider.small_file_pass_rewrites_whole_snapshot()
+        ),
+        (keys, 1, false),
+        "premise: one file per key, one deletion vector, and nothing that forces the full rewrite"
+    );
+
+    // Key 0 gains a second file.
+    let second = more_of(0..1, 50);
+    table.insert_and_settle(&second).await;
+    let after = table.files().await;
+    let kept = before.iter().filter(|name| after.contains(name)).count();
+    let written = after.iter().filter(|name| !before.contains(name)).count();
+    assert_eq!(
+        (
+            table.provider.last_small_file_compact_path(),
+            after.len(),
+            kept,
+            written,
+        ),
+        (LastSmallFileCompactPath::Subset, keys, keys - 2, 2),
+        "the pass merged key 0's two files, re-encoded key 5's file and left every other file: before {before:?}, after {after:?}"
+    );
+    assert!(
+        table
+            .provider
+            .pk_deletion_strategy()
+            .position_cache()
+            .load()
+            .is_empty(),
+        "the subset commit retired the vector"
+    );
+
+    // Expected rows come from the generated ids, never from the table.
+    let mut expected: Vec<i64> = first
+        .into_iter()
+        .chain(second)
+        .filter(|id| *id != deleted)
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(
+        scan_sorted_ids(&table.provider).await,
+        expected,
+        "every row once, the deleted one gone"
+    );
+    let reopened = table.reopen().await;
+    assert_eq!(
+        (
+            scan_sorted_ids(&reopened).await,
+            reopened
+                .pk_deletion_strategy()
+                .position_cache()
+                .load()
+                .len(),
+        ),
+        (expected, 0),
+        "the reopened table reads the same rows and holds no vector"
     );
 }
