@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use hash_index::StreamingHash128;
 use object_store::MultipartUpload;
 use object_store::ObjectStore;
 use object_store::PutMultipartOptions;
@@ -15,7 +16,6 @@ use object_store::PutOptions;
 use object_store::PutPayload;
 use object_store::path::Path;
 use tokio::task::JoinSet;
-use hash_index::StreamingHash128;
 use vortex::io::IoBuf;
 use vortex::io::VortexWrite;
 

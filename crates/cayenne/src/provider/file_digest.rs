@@ -156,7 +156,10 @@ impl WrittenDigests {
         if by_file.len() >= Self::PRUNE_ABOVE {
             by_file.retain(|_, (_, at)| now.duration_since(*at) < Self::MAX_AGE);
         }
-        by_file.insert((snapshot_id.to_string(), file_name.to_string()), (hash, now));
+        by_file.insert(
+            (snapshot_id.to_string(), file_name.to_string()),
+            (hash, now),
+        );
     }
 
     /// The digest the writer reported for `file_name` in `snapshot_id`,
@@ -213,7 +216,11 @@ mod tests {
         let bytes = b"a data file's bytes";
         let digests = WrittenDigests::default();
         digests.insert("s1", "f_00000.vortex", hash_key_128(bytes));
-        assert_eq!(digests.take("s2", "f_00000.vortex"), None, "another snapshot");
+        assert_eq!(
+            digests.take("s2", "f_00000.vortex"),
+            None,
+            "another snapshot"
+        );
         assert_eq!(
             digests.take("s1", "f_00000.vortex"),
             Some(compute(bytes)),
