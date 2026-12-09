@@ -2142,6 +2142,11 @@ fn read_separately(file: &File, run: &[PartPlan]) -> std::io::Result<Vec<PartRea
     Ok(out)
 }
 
+/// True when `meta` names an e-tag or a version, not only a size.
+fn names_version(meta: &StoredMeta) -> bool {
+    meta.e_tag.is_some() || meta.version.is_some()
+}
+
 #[async_trait]
 impl BlockStore for SlabStore {
     async fn put(&self, key: &BlockKey, bytes: Bytes, meta: &StoredMeta) -> Result<()> {
@@ -2155,14 +2160,34 @@ impl BlockStore for SlabStore {
             }
         );
         codec::check_entry(enc.len(), bytes.len())?;
-        // Checked again when the entry is listed: a put of another version
-        // may be listed while this one is written.
-        ensure!(
-            self.objects.lock().admits(key.object(), meta),
-            OtherVersionSnafu {
-                path: &*key.object().path,
+        {
+            // Index before objects, the order `complete` takes them in.
+            let index = self.index.read();
+            let mut objects = self.objects.lock();
+            // Checked again when the entry is listed: a put of another version
+            // may be listed while this one is written.
+            ensure!(
+                objects.admits(key.object(), meta),
+                OtherVersionSnafu {
+                    path: &*key.object().path,
+                }
+            );
+            // A copy known to be of this version is listed already (a read
+            // filled the block while an upload's copy was queued): the bytes
+            // match, and another copy would only supersede it at the cost of a
+            // synced tombstone. Identical only when both name an e-tag or a
+            // version: a size alone cannot prove it, and a copy we cannot
+            // prove identical is replaced, never trusted.
+            if index.contains_key(&key.digest())
+                && names_version(meta)
+                && objects
+                    .meta_of(key.object())
+                    .is_some_and(|m| names_version(&m) && m.same_version(meta))
+            {
+                objects.note_meta(key.object(), meta);
+                return Ok(());
             }
-        );
+        }
         let data_len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
         let meta_enc = meta.encode();
         // No await between reserving and handing the reservation to the

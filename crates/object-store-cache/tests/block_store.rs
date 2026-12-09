@@ -32,7 +32,8 @@ use object_store_cache::testing::{
 use tokio::sync::Notify;
 
 use crate::support::{
-    dat_bytes, data, find_once, flip_byte, reclaim_one, slab_dir, slab_files, slab_names,
+    dat_bytes, data, find_in_slabs, find_once, flip_byte, reclaim_one, slab_dir, slab_files,
+    slab_names,
 };
 
 const MIB: usize = 1 << 20;
@@ -1484,6 +1485,91 @@ async fn put_of_another_version_is_refused() {
         .await
         .expect("once removed, another version may be written");
     assert_eq!(store.len(), 2, "block 3 of B and the other object");
+}
+
+/// Bytes in the tombstone files of the slabs under `dir`.
+fn tombstone_bytes(dir: &Path) -> u64 {
+    slab_files(dir, "del").iter().map(|(_, len)| len).sum()
+}
+
+/// A block a read filled, then written again by an upload of the same
+/// version, stays one copy: no tombstone, no second copy on disk, and a
+/// reopened store serves the bytes.
+#[tokio::test]
+async fn same_version_put_of_a_listed_block_writes_no_second_copy() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = open(tmp.path()).await;
+    let bytes = block(0, 100_000);
+    store
+        .put(&key(0), bytes.clone(), &e_tag("A"))
+        .await
+        .expect("fill");
+    let before = dat_bytes(tmp.path());
+    store
+        .put(&key(0), bytes.clone(), &e_tag("A"))
+        .await
+        .expect("upload of the same version");
+    assert_eq!(store.len(), 1);
+    assert_eq!(tombstone_bytes(tmp.path()), 0, "a copy was superseded");
+    assert_eq!(dat_bytes(tmp.path()), before, "a second copy was written");
+    find_in_slabs(tmp.path(), &bytes[..64]);
+    assert!(same(
+        store.get(&key(0)).await.expect("get").as_ref(),
+        &bytes
+    ));
+    drop(store);
+
+    let store = open(tmp.path()).await;
+    assert_eq!(store.len(), 1);
+    assert!(same(
+        store.get(&key(0)).await.expect("get").as_ref(),
+        &bytes
+    ));
+}
+
+/// A put of a listed block that does not name the listed version replaces
+/// the copy (another version is refused outright): a copy not proven
+/// identical is never trusted.
+#[tokio::test]
+async fn put_of_a_listed_block_without_the_same_version_replaces_it() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = open(tmp.path()).await;
+    store
+        .put(&key(0), block(0, 100_000), &e_tag("A"))
+        .await
+        .expect("fill");
+    let refused = store.put(&key(0), block(3, 100_000), &e_tag("B")).await;
+    assert!(
+        matches!(refused, Err(object_store_cache::Error::OtherVersion { .. })),
+        "another version: {refused:?}"
+    );
+    assert_eq!(tombstone_bytes(tmp.path()), 0);
+    // No version named: replaced.
+    let newer = block(1, 100_000);
+    store
+        .put(&key(0), newer.clone(), &StoredMeta::NONE)
+        .await
+        .expect("put naming no version");
+    assert!(tombstone_bytes(tmp.path()) > 0, "the old copy was kept");
+    assert!(same(
+        store.get(&key(0)).await.expect("get").as_ref(),
+        &newer
+    ));
+    // Size only on both sides: replaced.
+    let sized = StoredMeta {
+        size: Some(1 << 30),
+        ..StoredMeta::NONE
+    };
+    let other = block(2, 100_000);
+    store
+        .put(&key(0), other.clone(), &sized)
+        .await
+        .expect("put naming a size");
+    assert!(same(
+        store.get(&key(0)).await.expect("get").as_ref(),
+        &other
+    ));
+    assert_eq!(store.len(), 1);
 }
 
 /// A put that names only some of the version fields keeps the object's
