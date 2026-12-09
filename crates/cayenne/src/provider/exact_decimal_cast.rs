@@ -229,11 +229,7 @@ mod tests {
     fn retained_decimal_requires_exact_positive_negative_and_null_values() {
         let captured = DataType::Decimal128(14, 4);
         let target = DataType::Decimal128(10, 2);
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "amount",
-            captured,
-            true,
-        )]));
+        let schema = Arc::new(Schema::new(vec![Field::new("amount", captured, true)]));
         let expression = ExactDecimalCast::new(
             Arc::new(Column::new("amount", 0)),
             target.clone(),
