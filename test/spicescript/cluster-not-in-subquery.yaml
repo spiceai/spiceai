@@ -1,5 +1,5 @@
 name: cluster-not-in-subquery
-duration: 18s
+duration: 29s
 description: >
   On a cluster, `NOT IN (subquery)` over nullable columns runs as a
   distributed `/v1/queries` job without a null-aware anti join. Ballista runs
@@ -10,11 +10,18 @@ description: >
   row, an empty subquery selects every row with NULL probes included, and
   otherwise a NULL probe is not selected. The plain anti join reads the
   subquery twice, so a subquery whose rows can differ between reads (a
-  volatile expression or a LIMIT) keeps the null-aware join.
+  volatile expression or a LIMIT) keeps the null-aware join. A nested loop
+  join that emits build rows (LEFT, FULL, anti) over the four-file probes
+  table, and a null-aware anti join under an aggregate, emit each of those
+  rows once, as DuckDB does.
 
 sources:
   lake: { kind: files }
   duck: { kind: duckdb }
+
+variants:
+  # One core per process gives each executor one task slot, so a stage's tasks run on both executors.
+  one-slot-executors: { env: { SPICE_CPU_CORES: '1' } }
 
 spicepod:
   version: v1
@@ -93,6 +100,26 @@ steps:
       WHERE id % 7 <> 0 AND k NOT IN (SELECT v FROM vals WHERE tag = 'x' AND v IS NOT NULL)
       GROUP BY grp
       ORDER BY grp
+
+  # A nested loop join with vals as its build side and the four-file probes table as its probe side:
+  # most vals rows match no probe, and each such row is emitted once, not once per probe task.
+  - query: SELECT count(*) AS n, count(p.id) AS matched FROM vals v LEFT JOIN probes p ON p.k > v.v + 1990
+  - query: SELECT count(v.v) AS from_vals, count(p.id) AS from_probes, count(*) AS n FROM vals v FULL JOIN probes p ON p.k > v.v + 1990
+  - query: SELECT count(*) AS n FROM vals v WHERE NOT EXISTS (SELECT 1 FROM probes p WHERE p.k > v.v + 1990)
+  # An order-dependent subquery keeps the null-aware anti join; under count(*) its probe side, the
+  # subquery grouped by id, still runs in one task, so each vals row is counted once.
+  - query: SELECT count(*) AS n FROM vals WHERE v NOT IN (SELECT first_value(k) FROM probes WHERE k > 1990 GROUP BY id)
+    oracle-sql: SELECT count(*) AS n FROM vals WHERE v NOT IN (SELECT k FROM probes WHERE k > 1990)
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM vals v LEFT JOIN probes p ON p.k > v.v + 1990"}' }
+    expect: { status: 202 }
+    capture: { nested_loop: /query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.nested_loop}' }
+    expect:
+      status: 200
+      body-matches: [distributed_plan, NestedLoopJoinExec]
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 60s
 
   # The distributed job plans a plain anti join, not a null-aware one.
   - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals)"}' }

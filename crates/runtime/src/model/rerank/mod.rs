@@ -49,7 +49,7 @@ pub enum Error {
     /// and kept as the reranker's status.
     #[snafu(display(
         "Unknown reranker source in `from: {}`. Supported prefixes: cohere:, voyage:, jina:, http://, https://.",
-        crate::http::v1::redact_source_credentials(from)
+        redact::redact_source_credentials(from)
     ))]
     UnknownSource { from: String },
 

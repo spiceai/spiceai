@@ -633,15 +633,28 @@ async fn unnamed_files(
 /// its manifest from the post-write maintenance pass, which skips that step
 /// when another pass holds the compaction lock. The manifest must still name
 /// the write's files once the lock is free, without another write to prompt it.
+///
+/// With `record_digests` (the default for a local table) the write's commit
+/// names its files with their digests itself, so no file waits for the
+/// maintenance pass; without it, naming is left to that pass.
 async fn a_skipped_manifest_rebuild_names_the_files_once_the_lock_is_free(
     fixture: TestFixture,
     storage: Storage,
+    record_digests: bool,
 ) -> TestResult {
     let catalog: Arc<dyn MetadataCatalog> = Arc::clone(&fixture.catalog);
     let ctx = SessionContext::new();
+    let vortex_config = VortexConfig {
+        data_file_digests: record_digests,
+        ..parked_config()
+    };
+    // `data_file_digests` is not persisted with the table, so the context
+    // carries it, as the accelerator's does from the spicepod params.
+    let context = CayenneContext::new(&vortex_config, ctx.runtime_env(), TABLE);
     let table = Arc::new(
         storage
             .builder(Arc::clone(&catalog), ctx.runtime_env())
+            .with_context(context)
             .create(CreateTableOptions {
                 table_name: TABLE.to_string(),
                 schema: schema(),
@@ -651,7 +664,7 @@ async fn a_skipped_manifest_rebuild_names_the_files_once_the_lock_is_free(
                 ]))),
                 base_path: storage.base_path(),
                 partition_column: None,
-                vortex_config: parked_config(),
+                vortex_config,
             })
             .await?,
     );
@@ -673,14 +686,21 @@ async fn a_skipped_manifest_rebuild_names_the_files_once_the_lock_is_free(
     common::poll_inlined_data_count_zero(&fixture.catalog, table.table_id()).await?;
     table.flush_pending_maintenance().await?;
     let unnamed = unnamed_files(&catalog, &table, &storage).await?;
-    assert!(
-        unnamed.iter().any(|path| {
-            std::path::Path::new(path)
-                .extension()
-                .is_some_and(|extension| extension == "vortex")
-        }),
-        "while the lock is held the write's data file is not named yet: {unnamed:?}"
-    );
+    if record_digests {
+        assert!(
+            unnamed.is_empty(),
+            "the write's commit names its data file even while the lock is held: {unnamed:?}"
+        );
+    } else {
+        assert!(
+            unnamed.iter().any(|path| {
+                std::path::Path::new(path)
+                    .extension()
+                    .is_some_and(|extension| extension == "vortex")
+            }),
+            "while the lock is held the write's data file is not named yet: {unnamed:?}"
+        );
+    }
 
     drop(held);
     let deadline = Instant::now() + MANIFEST_DEADLINE;
@@ -709,6 +729,18 @@ async fn a_skipped_manifest_rebuild_names_the_files_once_the_lock_is_free_on_a_l
     a_skipped_manifest_rebuild_names_the_files_once_the_lock_is_free(
         TestFixture::new(common::BackendType::Sqlite).await?,
         Storage::Local(dir.path().to_path_buf()),
+        false,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_keyed_write_names_its_files_in_its_commit_with_digests() -> TestResult {
+    let dir = tempfile::TempDir::new()?;
+    a_skipped_manifest_rebuild_names_the_files_once_the_lock_is_free(
+        TestFixture::new(common::BackendType::Sqlite).await?,
+        Storage::Local(dir.path().to_path_buf()),
+        true,
     )
     .await
 }

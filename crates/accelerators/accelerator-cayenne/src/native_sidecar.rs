@@ -502,7 +502,8 @@ struct NativeDatasetCheckpointer(Values);
 #[async_trait]
 impl DatasetCheckpointer for NativeDatasetCheckpointer {
     async fn exists(&self) -> bool {
-        matches!(self.0.get().await, Ok(Some(_)))
+        // A value without `updated_at` holds a schema `record_schema` recorded, not a refresh.
+        matches!(self.0.get().await, Ok(Some(value)) if value.get("updated_at").is_some())
     }
 
     async fn checkpoint(
@@ -564,6 +565,26 @@ impl DatasetCheckpointer for NativeDatasetCheckpointer {
             return Ok(());
         };
         value["schema_json"] = Value::String(serialize_schema(schema)?);
+        self.0.set(Some(&value)).await.map_err(Into::into)
+    }
+
+    async fn record_schema(
+        &self,
+        schema: &SchemaRef,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<()> {
+        let schema_json = Value::String(serialize_schema(schema)?);
+        // A new value has no `updated_at`: it records the schema, not a refresh. An
+        // existing one keeps its refresh time and refresh SQL.
+        let value = match self.0.get().await? {
+            Some(mut value) => {
+                if value.get("schema_json") == Some(&schema_json) {
+                    return Ok(());
+                }
+                value["schema_json"] = schema_json;
+                value
+            }
+            None => json!({ "schema_json": schema_json }),
+        };
         self.0.set(Some(&value)).await.map_err(Into::into)
     }
 
@@ -690,6 +711,64 @@ mod tests {
         "Checkpoint store operation failed: a recorded Kafka checkpoint starts with no offsets";
     const REFUSED_DEBEZIUM: &str =
         "Checkpoint store operation failed: a recorded Debezium checkpoint starts with no offsets";
+
+    /// Offsets written before metadata survive recording the first proposal.
+    #[tokio::test]
+    async fn kafka_get_or_record_reads_offsets_written_before_metadata() {
+        let (native, pool, _directory) = sidecars().await;
+        let sqlite = SqliteKafkaCheckpointStore::new(pool, "orders".to_string());
+        let native = native.kafka_checkpoint_store().expect("native kafka store");
+        let stores: [&dyn KafkaCheckpointStore; 2] = [&sqlite, native.as_ref()];
+        let mut answers = Vec::new();
+        for store in stores {
+            store
+                .upsert_offsets(&[offset("orders", 0, 42)])
+                .await
+                .expect("offsets precede metadata");
+            assert!(store.get().await.expect("read without metadata").is_none());
+            let got = store
+                .get_or_record(&kafka_proposal("first"))
+                .await
+                .expect("record metadata")
+                .expect("a writer records");
+            answers.push((got.consumer_group_id, sorted(got.offsets)));
+        }
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(
+            answers[1],
+            ("first".to_string(), vec![("orders".to_string(), 0, 42)])
+        );
+    }
+
+    #[tokio::test]
+    async fn debezium_get_or_record_reads_offsets_written_before_metadata() {
+        let (native, pool, _directory) = sidecars().await;
+        let sqlite = SqliteDebeziumCheckpointStore::new(pool, "orders".to_string());
+        let native = native
+            .debezium_checkpoint_store()
+            .expect("native debezium store");
+        let stores: [&dyn DebeziumCheckpointStore; 2] = [&sqlite, native.as_ref()];
+        let topic = "server.public.orders";
+        let mut answers = Vec::new();
+        for store in stores {
+            store
+                .upsert_offsets(&[offset(topic, 0, 42)])
+                .await
+                .expect("offsets precede metadata");
+            assert!(store.get().await.expect("read without metadata").is_none());
+            let got = store
+                .get_or_record(&debezium_proposal("first"))
+                .await
+                .expect("record metadata")
+                .expect("a writer records");
+            answers.push((got.consumer_group_id, sorted(got.offsets)));
+        }
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(
+            answers[1],
+            ("first".to_string(), vec![(topic.to_string(), 0, 42)])
+        );
+    }
 
     /// `get_or_record` through the `SQLite` store and the native one gives the
     /// same answers: the first proposal recorded wins, a later proposal reads it

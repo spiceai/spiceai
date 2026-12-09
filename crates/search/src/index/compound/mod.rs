@@ -36,6 +36,7 @@ mod tests;
 mod vector_index;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow::array::RecordBatch;
 use arrow_schema::{ArrowError, Field, FieldRef, Schema};
@@ -45,6 +46,45 @@ use datafusion::prelude::Expr;
 use itertools::Itertools;
 use snafu::{ResultExt, Snafu, ensure};
 use spice_table::{GroupPruning, Index, WriteWindow, resolve_keys_matching_predicate};
+
+/// Whether a compound runs on a replica. A replica never runs the refresh or
+/// change stream; it replays the committed acceleration into the tiers that
+/// [`Index::follows_committed_accelerator`]. A tier that does not (a store
+/// shared with the writer, such as Elasticsearch or S3 Vectors) is the writer's
+/// to update, so on a replica the compound's write lifecycle skips it rather
+/// than race the writer with its own snapshot.
+///
+/// Shared between a [`CompoundSearchIndex`] and the [`CompoundVectorIndex`] view
+/// [`SearchIndex::as_vector_index`] builds of it.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ReplicaMode(Arc<AtomicBool>);
+
+impl ReplicaMode {
+    /// Called from [`Index::replica_has_no_stream`], once when the replica table is built.
+    pub(super) fn enable(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// The single tier a write reaches, or `None` when it reaches both: off a replica, or
+    /// when both tiers (or neither) follow the committed acceleration.
+    pub(super) fn tier<'a, T: Index + ?Sized>(
+        &self,
+        primary: &'a Arc<T>,
+        secondary: &'a Arc<T>,
+    ) -> Option<&'a Arc<T>> {
+        if !self.0.load(Ordering::Acquire) {
+            return None;
+        }
+        match (
+            primary.follows_committed_accelerator(),
+            secondary.follows_committed_accelerator(),
+        ) {
+            (true, false) => Some(primary),
+            (false, true) => Some(secondary),
+            _ => None,
+        }
+    }
+}
 
 pub use search_index::CompoundSearchIndex;
 pub use vector_index::CompoundVectorIndex;

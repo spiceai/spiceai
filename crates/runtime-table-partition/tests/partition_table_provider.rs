@@ -217,6 +217,14 @@ impl TestPartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for TestPartitionCreator {
+    fn dataset_name(&self) -> &'static str {
+        "test"
+    }
+
+    fn primary_key(&self) -> &[String] {
+        &[]
+    }
+
     async fn create_partition(
         &self,
         partition_values: Vec<ScalarValue>,
@@ -1820,6 +1828,14 @@ impl DeletableTestPartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for DeletableTestPartitionCreator {
+    fn dataset_name(&self) -> &'static str {
+        "test"
+    }
+
+    fn primary_key(&self) -> &[String] {
+        &[]
+    }
+
     async fn create_partition(
         &self,
         partition_values: Vec<ScalarValue>,
@@ -2155,6 +2171,14 @@ impl NonDeletablePartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for NonDeletablePartitionCreator {
+    fn dataset_name(&self) -> &'static str {
+        "test"
+    }
+
+    fn primary_key(&self) -> &[String] {
+        &[]
+    }
+
     async fn create_partition(
         &self,
         partition_values: Vec<ScalarValue>,
@@ -3095,7 +3119,11 @@ async fn test_bucket_partition_expr_filter_plan_snapshot() -> Result<(), Box<dyn
     )
     .await?;
 
-    let ctx = SessionContext::new();
+    // The plans' `RoundRobinBatch` count is `target_partitions`, which defaults
+    // to the host's cores; pin it so the snapshots hold on any host.
+    let ctx = SessionContext::new_with_config(
+        datafusion::prelude::SessionConfig::new().with_target_partitions(32),
+    );
     ctx.register_udf(bucket::Bucket::new().into());
     ctx.register_table("test_table", Arc::new(table_provider))?;
 
