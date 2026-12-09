@@ -8,15 +8,19 @@ description: >
 
 sources:
   src: { kind: postgres }
+  # The state location of object-native-s3.
+  lake: { kind: rustfs }
 
 matrix:
   run: [1, 2]
 
-# The spicepod as written, and the same with the prototype object-native
-# Cayenne metastore (`runtime.params.cayenne_vnext`) in place of SQLite.
+# The spicepod as written, the same with the prototype object-native Cayenne
+# metastore (`runtime.params.cayenne_vnext`) in place of SQLite, and with the
+# state location in an S3-compatible store.
 variants:
   as-written: federated
   object-native: object-native
+  object-native-s3: object-native-s3
 
 spicepod:
   version: v1

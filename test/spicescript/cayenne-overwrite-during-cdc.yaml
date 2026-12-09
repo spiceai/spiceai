@@ -1,0 +1,148 @@
+name: cayenne-overwrite-during-cdc
+description: >
+  `INSERT OVERWRITE` into a file-mode Cayenne acceleration that PostgreSQL CDC
+  writes at the same time (refresh_mode: changes) never leaves a key served
+  twice, with key deletes and with position deletes: each overwrite waits for
+  the change-stream writes staged before it, and no overwrite stalls until its
+  30 s limit. An overwrite from the source taken once the writer stops leaves
+  exactly the source's rows, so no row deleted at the source comes back, also
+  after a restart.
+
+sources:
+  src: { kind: postgres }
+
+# The SQLite metastore and the prototype object-native metastore.
+variants:
+  sqlite: {}
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-overwrite-during-cdc
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    # The source table, read straight from PostgreSQL, for the overwrites.
+    - from: postgres:public.t
+      name: t_src
+      params: ${sources.src.params}
+    - from: postgres:public.t
+      name: by_key
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        write_mode: acceleration
+        primary_key: id
+        params: { cayenne_deletion_mode: key }
+    - from: postgres:public.t
+      name: by_position
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        write_mode: acceleration
+        primary_key: id
+        params: { cayenne_deletion_mode: position }
+
+defaults:
+  expect: { oracle: src }
+  # The writer is timed, so each variant's rows differ; each is checked
+  # against its own source instead.
+  compare-variants: false
+  # An overwrite that waits out its 30 s limit for a staged write fails.
+  query-timeout: 30s
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id bigint PRIMARY KEY, v bigint NOT NULL, note text);
+        INSERT INTO t SELECT g, g, 'n' || g FROM generate_series(1, 5000) g;
+  - start: {}
+  - &key-rows
+    query: SELECT id, v, note FROM by_key
+    oracle-sql: SELECT id, v, note FROM t
+    eventually: 60s
+  - &position-rows
+    query: SELECT id, v, note FROM by_position
+    oracle-sql: SELECT id, v, note FROM t
+    eventually: 60s
+
+  # Inserts, updates and deletes, keyed on the host clock so every round of
+  # every writer touches other rows.
+  - background:
+      id: w1
+      every: 20ms
+      source-exec:
+        src: >
+          BEGIN;
+          INSERT INTO t VALUES (100000 + ${now_us} % 1000000000, ${now_us} % 1000, 'new');
+          UPDATE t SET v = v + 1, note = 'upd' WHERE id % 97 = ${now_us} / 1000 % 97;
+          DELETE FROM t WHERE id = (SELECT id FROM t ORDER BY id OFFSET ${now_us} / 1000 % 3000 LIMIT 1);
+          COMMIT;
+  - &no-dup-key
+    background:
+      id: dup-key
+      every: 50ms
+      query: SELECT count(*) - count(DISTINCT id) AS duplicates FROM by_key
+      expect: { duplicates: '0' }
+  - &no-dup-position
+    background:
+      id: dup-position
+      every: 50ms
+      query: SELECT count(*) - count(DISTINCT id) AS duplicates FROM by_position
+      expect: { duplicates: '0' }
+
+  # Ten overwrites of each table while the changes stream in.
+  - &overwrite-key-under-load
+    spice-exec: INSERT OVERWRITE by_key SELECT id, v, note FROM t_src
+    times: 10
+  - &overwrite-position-under-load
+    spice-exec: INSERT OVERWRITE by_position SELECT id, v, note FROM t_src
+    times: 10
+
+  # The writer stops; an overwrite from the source then leaves exactly its rows.
+  - stop-background: w1
+  - &overwrite-key
+    spice-exec: INSERT OVERWRITE by_key SELECT id, v, note FROM t_src
+  - &overwrite-position
+    spice-exec: INSERT OVERWRITE by_position SELECT id, v, note FROM t_src
+  - *key-rows
+  - *position-rows
+
+  # Again, with a second writer.
+  - background:
+      id: w2
+      every: 20ms
+      source-exec:
+        src: >
+          BEGIN;
+          INSERT INTO t VALUES (100000 + ${now_us} % 1000000000, ${now_us} % 1000, 'new');
+          UPDATE t SET v = v + 1, note = 'upd' WHERE id % 97 = ${now_us} / 1000 % 97;
+          DELETE FROM t WHERE id = (SELECT id FROM t ORDER BY id OFFSET ${now_us} / 1000 % 3000 LIMIT 1);
+          COMMIT;
+  - *overwrite-key-under-load
+  - *overwrite-position-under-load
+  - stop-background: w2
+  - *overwrite-key
+  - *overwrite-position
+  - *key-rows
+  - *position-rows
+  - stop-background: dup-key
+  - stop-background: dup-position
+
+  - restart: {}
+  - *key-rows
+  - *position-rows
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM by_key
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM t
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM by_position
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM t

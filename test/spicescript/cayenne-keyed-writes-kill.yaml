@@ -1,0 +1,172 @@
+name: cayenne-keyed-writes-kill
+description: >
+  SQL writes to a keyed Cayenne acceleration (`access: read_write`,
+  `write_mode: acceleration`, `on_conflict: upsert`) leave it holding what
+  PostgreSQL holds after the same writes. An UPDATE reports the rows its
+  filter matched, also for keys an earlier UPDATE rewrote. A key deleted and
+  upserted again stays present after deletion-index bakes, merges and a
+  restart. A keyed append dataset on a 1 s interval, which flushes its inline
+  rows to files often, serves each key once after spiced is killed during
+  appends.
+
+sources:
+  src: { kind: postgres }
+  # The state location of object-native-s3.
+  lake: { kind: rustfs }
+
+# The SQLite metastore, the prototype object-native metastore, and the same
+# with the state location in an S3-compatible store.
+variants:
+  sqlite: {}
+  object-native: object-native
+  object-native-s3: object-native-s3
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-keyed-writes-kill
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    # Written only through Spice; `kv_model` in PostgreSQL takes the same writes.
+    - from: postgres:public.kv
+      name: kv
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        primary_key: id
+        on_conflict: { id: upsert }
+        params:
+          # Every write goes to a file, a few deleted keys start a bake, and
+          # compaction runs often.
+          cayenne_inline_max_rows: '0'
+          cayenne_bake_deletion_index_trigger: '8'
+          cayenne_compaction_background_interval_ms: '200'
+          cayenne_compaction_trigger_files: '2'
+    # Appended from PostgreSQL every second; inline rows flush after 50.
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        refresh_check_interval: 1s
+        primary_key: id
+        on_conflict: { id: upsert }
+        params: { cayenne_inline_max_rows: '50' }
+
+defaults:
+  expect: { oracle: src }
+  # The append writer is timed, so each variant's events differ; each is
+  # checked against its own source instead.
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE kv (id bigint PRIMARY KEY, grp int NOT NULL, v bigint NOT NULL);
+        INSERT INTO kv SELECT g, g % 7, g * 10 FROM generate_series(1, 1000) g;
+        CREATE TABLE kv_model AS SELECT * FROM kv;
+        CREATE TABLE events (id bigint PRIMARY KEY, ts timestamptz NOT NULL, v bigint NOT NULL);
+        INSERT INTO events SELECT g, TIMESTAMPTZ '2100-01-01 00:00Z' + g * INTERVAL '1 second', g FROM generate_series(1, 100) g;
+  - start: {}
+  - &kv
+    query: SELECT id, grp, v FROM kv
+    oracle-sql: SELECT id, grp, v FROM kv_model
+  - query: SELECT id, ts, v FROM events
+    eventually: 60s
+
+  # An UPDATE reports the rows its filter matched, the first time and every
+  # time after, when each matched key was already rewritten. PostgreSQL
+  # matches the same 100 rows.
+  - source-query: { src: SELECT count(*) AS n FROM kv_model WHERE id % 10 = 0 }
+    expect: { rows: [['100']] }
+  - flight-exec: UPDATE kv SET v = v + 1 WHERE id % 10 = 0
+    count: 100
+    times: 5
+  - source-exec: { src: UPDATE kv_model SET v = v + 5 WHERE id % 10 = 0 }
+  - flight-exec: UPDATE kv SET v = v - 1 WHERE id IN (10, 20)
+    count: 2
+    times: 20
+  - source-exec: { src: "UPDATE kv_model SET v = v - 20 WHERE id IN (10, 20)" }
+  - *kv
+
+  # The same writes through /v1/sql and on PostgreSQL.
+  - spice-exec: INSERT INTO kv SELECT id + 1000, grp, v FROM kv WHERE id <= 200
+  - source-exec: { src: "INSERT INTO kv_model SELECT id + 1000, grp, v FROM kv_model WHERE id <= 200" }
+  - spice-exec: UPDATE kv SET grp = grp + 10 WHERE grp = 3
+  - source-exec: { src: UPDATE kv_model SET grp = grp + 10 WHERE grp = 3 }
+  - spice-exec: DELETE FROM kv WHERE id > 1150
+  - source-exec: { src: DELETE FROM kv_model WHERE id > 1150 }
+  - *kv
+
+  # Keys deleted, then upserted again, one statement at a time, so the
+  # deletion index passes its bake trigger and the files pile up for merges.
+  - mark-metrics: before-reupsert
+  - spice-exec: DELETE FROM kv WHERE id IN (${i}, ${i} + 100)
+    times: 40
+  - spice-exec: INSERT INTO kv VALUES (${i}, 100, ${i} * 1000), (${i} + 100, 100, ${i} * 1000 + 1)
+    times: 40
+  - source-exec:
+      src: |
+        DELETE FROM kv_model WHERE id IN (SELECT g FROM generate_series(1, 40) g UNION ALL SELECT g + 100 FROM generate_series(1, 40) g);
+        INSERT INTO kv_model SELECT g, 100, g * 1000 FROM generate_series(1, 40) g;
+        INSERT INTO kv_model SELECT g + 100, 100, g * 1000 + 1 FROM generate_series(1, 40) g;
+  - *kv
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: kv, kind: bake, outcome: committed }
+      increases: true
+      since: before-reupsert
+      timeout: 60s
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: kv, outcome: committed }
+      increased-by: 3
+      since: before-reupsert
+      timeout: 60s
+  - *kv
+  - query: SELECT id, grp, v FROM kv WHERE grp = 100
+    oracle-sql: SELECT id, grp, v FROM kv_model WHERE grp = 100
+  - restart: {}
+  - *kv
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM kv
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM kv_model
+
+  # Appends while spiced is killed three times. No key is ever served twice.
+  - background:
+      id: appends
+      every: 100ms
+      source-exec:
+        src: INSERT INTO events SELECT 1000 + ${round} * 10 + g, TIMESTAMPTZ '2100-01-02 00:00Z' + (${round} * 10 + g) * INTERVAL '1 second', g FROM generate_series(0, 9) g
+  - background:
+      id: no-duplicates
+      every: 50ms
+      query: SELECT count(*) - count(DISTINCT id) AS duplicates FROM events
+      expect: { duplicates: '0' }
+  - sleep: 5s
+  - kill-spiced: {}
+  - start: {}
+  - sleep: 4s
+  - kill-spiced: {}
+  - start: {}
+  - sleep: 6s
+  - kill-spiced: {}
+  - start: {}
+  - sleep: 3s
+  - stop-background: appends
+  - query: SELECT id, ts, v FROM events
+    eventually: 60s
+  - stop-background: { id: no-duplicates, allow: ['^[45][0-9][0-9] ', 'error sending request', 'connection', 'transport error', 'Unavailable'] }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events
+  - *kv
