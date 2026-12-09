@@ -51,7 +51,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{get_tpcds_dataset, sort_json_keys};
+use super::sort_json_keys;
 
 #[derive(Clone)]
 pub enum SearchTestType {
@@ -651,7 +651,26 @@ pub(crate) fn item_tpcds_dataset_w_embeddings(
     primary_keys: Option<Vec<String>>,
     chunking: Option<EmbeddingChunkConfig>,
 ) -> Dataset {
-    let mut ds_tpcds_item = get_tpcds_dataset("item", Some(ds_name), None);
+    let mut ds_tpcds_item = Dataset::new(
+        // The same pre-ordered 20-row file pattern as `catalog_page_tpcds_dataset_w_embeddings`
+        // (https://github.com/spiceai/spiceai/issues/6876): `LIMIT 20` over the full TPC-DS
+        // `item` object returns whichever rows that object holds first, so it changes whenever
+        // the object is regenerated.
+        "s3://spice-datasets-gjezag77s0hu/integration/tpcds/item.parquet".to_string(),
+        ds_name,
+    );
+    ds_tpcds_item.params = Some(Params::from_string_map(
+        vec![
+            ("file_format".to_string(), "parquet".to_string()),
+            ("client_timeout".to_string(), "120s".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+    ));
+    ds_tpcds_item.acceleration = Some(Acceleration {
+        enabled: true,
+        ..Default::default()
+    });
     ds_tpcds_item.columns = vec![Column {
         name: "i_item_desc".to_string(),
         embeddings: vec![ColumnLevelEmbeddingConfig {
