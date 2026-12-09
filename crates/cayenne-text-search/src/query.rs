@@ -206,17 +206,14 @@ pub async fn search(
                 break;
             }
             let hits = find_candidates(store, path, file, &plan, &batch).await?;
-            let lengths = hits
+            let ranges = row_length_ranges(file.lengths.start, hits.iter().map(|hit| hit.row));
+            let buffers = read_ranges(store, path, &ranges).await?;
+            let lengths = buffers
                 .iter()
-                .map(|hit| {
-                    let start = file.lengths.start + hit.row * WORD;
-                    start..start + WORD
-                })
-                .collect::<Vec<_>>();
-            let lengths = read_ranges(store, path, &lengths).await?;
+                .flat_map(|bytes| bytes.as_chunks::<{ size_of::<u64>() }>().0);
             for (hit, bytes) in hits.iter().zip(lengths) {
                 tokio::task::consume_budget().await;
-                let length = Input(&bytes).word().context(FormatSnafu)?;
+                let length = u64::from_le_bytes(*bytes);
                 let relevance = weights.score(&plan, file, hit, length)?;
                 top.push(relevance, (name.as_str(), hit.row));
             }
@@ -231,6 +228,22 @@ pub async fn search(
             score: hit.sort_key,
         })
         .collect())
+}
+
+// Matches are ordered by row. Read adjacent lengths together without pulling
+// in any rows that did not match.
+fn row_length_ranges(start: u64, rows: impl Iterator<Item = u64>) -> Vec<Range<u64>> {
+    let mut ranges: Vec<Range<u64>> = Vec::new();
+    for row in rows {
+        let offset = start + row * WORD;
+        let end = offset + WORD;
+        if let Some(previous) = ranges.last_mut().filter(|range| range.end == offset) {
+            previous.end = end;
+        } else {
+            ranges.push(offset..end);
+        }
+    }
+    ranges
 }
 
 fn count_live_rows(snapshot: &Snapshot<'_>) -> Result<u64> {
@@ -742,5 +755,18 @@ async fn read_ranges(
 fn invalid_payload(reason: &'static str) -> Error {
     Error::Format {
         source: crate::Error::InvalidRun { reason },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row_length_ranges;
+
+    #[test]
+    fn row_lengths_merge_adjacent_rows_and_preserve_gaps() {
+        assert_eq!(
+            row_length_ranges(100, [0, 1, 3, 4, 5, 9].into_iter()),
+            [100..116, 124..148, 172..180],
+        );
     }
 }
