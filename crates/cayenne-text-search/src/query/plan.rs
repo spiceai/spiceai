@@ -82,6 +82,16 @@ impl Expr {
         }
     }
 
+    fn has_scoring_term(&self) -> bool {
+        match self {
+            Self::Leaf(Leaf::Term(_)) => true,
+            Self::Leaf(_) => false,
+            Self::Clause(children) => children
+                .iter()
+                .any(|(occur, expr)| *occur != Occur::MustNot && expr.has_scoring_term()),
+        }
+    }
+
     /// Score the positive children that match in their entirety.
     pub(super) fn score(
         &self,
@@ -112,6 +122,10 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn can_prune_lengths(&self) -> bool {
+        self.phrases.is_empty() && self.expr.has_scoring_term()
+    }
+
     pub(super) fn matches_without_terms(&self) -> bool {
         self.expr.matches(&|leaf| match leaf {
             Leaf::All => Match::Yes,

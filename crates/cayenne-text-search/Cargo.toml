@@ -17,6 +17,8 @@ tantivy.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+futures.workspace = true
 insta.workspace = true
 tempfile.workspace = true
 
