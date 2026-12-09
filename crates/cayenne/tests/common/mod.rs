@@ -1269,7 +1269,7 @@ pub fn percentile(samples: &[std::time::Duration], percentile: f64) -> std::time
 /// Query a replica with `query` until it has served `after`, a commit whose
 /// write returned at `acknowledged`: every query started at least `lag` after
 /// that returns `after` exactly, and an earlier one returns `before` or
-/// `after`, never anything else.
+/// `after`, never anything else, and never `before` once one returned `after`.
 pub async fn serves_within_lag<T, F, Fut>(
     acknowledged: std::time::Instant,
     lag: std::time::Duration,
@@ -1282,9 +1282,18 @@ pub async fn serves_within_lag<T, F, Fut>(
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = T>,
 {
+    let mut seen_after = false;
     loop {
         let started = std::time::Instant::now();
         let answer = query().await;
+        // A view only moves forward: once the commit is served, it stays.
+        if seen_after {
+            assert_eq!(
+                &answer, after,
+                "{what}: a query after one that served the commit went back"
+            );
+        }
+        seen_after |= answer == *after;
         if started >= acknowledged + lag {
             assert_eq!(
                 &answer,

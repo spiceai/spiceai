@@ -2724,8 +2724,8 @@ impl ScanViewCache {
     /// state captured before it was issued.
     fn try_serve_latest(
         reuse: ScanViewReuse,
-        version_before: u64,
-        version_after: u64,
+        current_input_only: bool,
+        (version_before, version_after): (u64, u64),
         structural: u64,
         now: Instant,
         requested_at: Instant,
@@ -2752,8 +2752,11 @@ impl ScanViewCache {
                     // and a dataset marked ready on that load answers with no
                     // rows (#15038). Lag is an allowance for change, not for
                     // missing the initial data; an empty view is cheap to
-                    // capture again.
-                    && (!current.view.captured_nothing
+                    // capture again. With `current_input_only` (a table
+                    // serving another instance's writes) every view is reused
+                    // only at the current input: one captured before this
+                    // instance's own acknowledged commit is stale at any age.
+                    && (!(current.view.captured_nothing || current_input_only)
                         || (version_before == version_after && current.order == version_after))
             }
         };
@@ -37883,7 +37886,9 @@ impl CayenneTableProvider {
                 dataset: self.table_metadata.table_name.clone(),
                 location: crate::metastore_layout::state_location_of(&self.table_metadata.path)
                     .unwrap_or_else(|| self.table_metadata.path.clone()),
-                lag: self.replica_view_lag(),
+                // Strict; a query that allowed a lagged view says so (see
+                // `scan_view_confirming_head`).
+                lag: Duration::ZERO,
                 cause,
             },
         };
@@ -41362,10 +41367,12 @@ impl CayenneTableProvider {
 
     /// Reuse a completed view only after validating its input and structural
     /// versions, judging `WithinLag` freshness against `requested_at` (see
-    /// [`ScanViewCache::try_serve_latest`]).
+    /// [`ScanViewCache::try_serve_latest`]). With `current_input_only`, a
+    /// `WithinLag` view is reused only at the current scan-input version too.
     fn try_reuse_scan_view(
         &self,
         reuse: ScanViewReuse,
+        current_input_only: bool,
         requested_at: Instant,
     ) -> Option<Arc<ScanView>> {
         // Bracket the candidate with both versions. Ordinary writes invalidate
@@ -41381,8 +41388,8 @@ impl CayenneTableProvider {
             })
             && let Some(view) = ScanViewCache::try_serve_latest(
                 reuse,
-                version_before,
-                version_after,
+                current_input_only,
+                (version_before, version_after),
                 structural,
                 now,
                 requested_at,
@@ -41457,11 +41464,30 @@ impl CayenneTableProvider {
             requested_at_boot_ns
                 .is_none_or(|requested| Self::confirmed_within(view, reuse, requested))
         };
-        if let Some(view) = self.try_reuse_scan_view(reuse, requested_at)
+        // A write that holds this table's `write_lock` and reads the table (an
+        // UPDATE rereads its rows under the lock) may not write it now: refuse
+        // the write rather than wait for the lock it holds, or read a view up
+        // to the lag old and write on it. The write is already running, and a
+        // dual-write has changed its source by now, so the refusal does not
+        // say nothing changed.
+        if confirm_head && super::write_lock_held::holds(&self.write_lock) {
+            return Err(DataFusionError::Execution(
+                self.table_writes
+                    .refusal_during_write(&self.table_metadata.table_name),
+            ));
+        }
+        // A view that serves another instance's writes is reused only at the
+        // current scan-input version: a table that wrote the dataset until its
+        // gate lapsed holds views from before its own acknowledged commits.
+        if let Some(view) = self.try_reuse_scan_view(reuse, confirm_head, requested_at)
             && fresh(&view)
         {
             return Ok(view);
         }
+        let allowed_lag = match reuse {
+            ScanViewReuse::WithinLag(lag) => lag,
+            ScanViewReuse::UntilInvalidated => Duration::ZERO,
+        };
 
         #[cfg(test)]
         {
@@ -41482,17 +41508,6 @@ impl CayenneTableProvider {
         // A reload takes `write_lock`, which a rewrite holds while it waits
         // for build admission: take it first, in the same order.
         let reload_guard = if confirm_head {
-            // A write that holds this table's `write_lock` and reads the table
-            // (an UPDATE rereads its rows under the lock) may not write it now:
-            // refuse the write rather than wait for the lock it holds. The
-            // write is already running, and a dual-write has changed its
-            // source by now, so the refusal does not say nothing changed.
-            if super::write_lock_held::holds(&self.write_lock) {
-                return Err(DataFusionError::Execution(
-                    self.table_writes
-                        .refusal_during_write(&self.table_metadata.table_name),
-                ));
-            }
             let guard = self.write_lock.lock().await;
             // A confirmation that found the location unreachable after this
             // query arrived answers this query too: its read went unanswered
@@ -41506,7 +41521,7 @@ impl CayenneTableProvider {
                 && *gave_up_at >= requested_at
             {
                 return Err(DataFusionError::External(Box::new(Error::QueryRead {
-                    source: error.clone(),
+                    source: error.clone().for_lag(allowed_lag),
                 })));
             }
             Some(guard)
@@ -41516,7 +41531,7 @@ impl CayenneTableProvider {
         let build_permit = Arc::clone(&self.scan_view_cache.build_lock)
             .lock_owned()
             .await;
-        if let Some(view) = self.try_reuse_scan_view(reuse, requested_at)
+        if let Some(view) = self.try_reuse_scan_view(reuse, confirm_head, requested_at)
             && fresh(&view)
         {
             return Ok(view);
@@ -41537,7 +41552,15 @@ impl CayenneTableProvider {
                 }) => Some((Instant::now(), source.clone())),
                 _ => None,
             };
-            confirmed.map_err(|error| DataFusionError::External(Box::new(error)))?;
+            confirmed.map_err(|error| {
+                let error = match error {
+                    Error::QueryRead { source } => Error::QueryRead {
+                        source: source.for_lag(allowed_lag),
+                    },
+                    other => other,
+                };
+                DataFusionError::External(Box::new(error))
+            })?;
             drop(reload_guard);
             Some((sent_at, sent_at_boot_ns))
         } else {

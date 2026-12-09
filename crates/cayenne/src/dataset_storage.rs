@@ -196,8 +196,9 @@ impl std::error::Error for DataFileError {}
 
 /// *Location unreachable* (#16245): a query that serves another instance's
 /// writes could not confirm the dataset head at `location`, the shared state
-/// location, because of `cause`, and it had no view confirmed within `lag`,
-/// the replica's view lag, of its start.
+/// location, because of `cause`, and it had no view confirmed within `lag` of
+/// its start, the age its caller allowed (zero for one that serves only
+/// commits confirmed after it started).
 #[must_use]
 pub fn location_unreachable_message(
     dataset: &str,
@@ -207,13 +208,15 @@ pub fn location_unreachable_message(
 ) -> String {
     let refused = if lag.is_zero() {
         "results that may miss acknowledged writes".to_string()
-    } else if lag.subsec_nanos() == 0 {
-        format!(
-            "results more than {} behind the writer",
-            crate::metastore_layout::describe_duration(lag)
-        )
     } else {
-        format!("results more than {} ms behind the writer", lag.as_millis())
+        let lag = if lag.subsec_nanos() == 0 {
+            crate::metastore_layout::describe_duration(lag)
+        } else if lag.subsec_nanos().is_multiple_of(1_000_000) {
+            format!("{} ms", lag.as_millis())
+        } else {
+            format!("{} microseconds", lag.as_micros())
+        };
+        format!("results that may miss writes acknowledged more than {lag} before the query")
     };
     format!(
         "Failed to query dataset '{dataset}' (cayenne): the shared state location '{location}' did not respond, so the query fails rather than return {refused}. Retry once the location responds. Cause: {cause}"
@@ -241,7 +244,8 @@ pub enum QueryReadError {
         dataset: String,
         /// The shared state location, without credentials.
         location: String,
-        /// The replica's view lag: how old a view its queries may serve.
+        /// How old a view the failing caller allowed: zero for one that
+        /// serves only commits confirmed after it started.
         lag: std::time::Duration,
         /// What the location answered, or that it did not answer in time.
         cause: String,
@@ -275,6 +279,27 @@ impl Display for QueryReadError {
 }
 
 impl std::error::Error for QueryReadError {}
+
+impl QueryReadError {
+    /// This error as met by a caller that allowed views up to `lag` old.
+    #[must_use]
+    pub fn for_lag(self, lag: std::time::Duration) -> Self {
+        match self {
+            Self::LocationUnreachable {
+                dataset,
+                location,
+                cause,
+                ..
+            } => Self::LocationUnreachable {
+                dataset,
+                location,
+                lag,
+                cause,
+            },
+            other @ Self::OutlivedFiles { .. } => other,
+        }
+    }
+}
 
 /// A store for a dataset whose data is in a local directory addressed as
 /// `file:///…`: object paths are absolute paths without the leading `/`. A
@@ -1042,11 +1067,15 @@ mod tests {
         };
         assert_eq!(
             unreachable(std::time::Duration::from_secs(1)),
-            "Failed to query dataset 'orders' (cayenne): the shared state location 's3://bucket/state' did not respond, so the query fails rather than return results more than 1 second behind the writer. Retry once the location responds. Cause: no answer within 10 seconds"
+            "Failed to query dataset 'orders' (cayenne): the shared state location 's3://bucket/state' did not respond, so the query fails rather than return results that may miss writes acknowledged more than 1 second before the query. Retry once the location responds. Cause: no answer within 10 seconds"
         );
         assert_eq!(
             unreachable(std::time::Duration::from_millis(1_500)),
-            "Failed to query dataset 'orders' (cayenne): the shared state location 's3://bucket/state' did not respond, so the query fails rather than return results more than 1500 ms behind the writer. Retry once the location responds. Cause: no answer within 10 seconds"
+            "Failed to query dataset 'orders' (cayenne): the shared state location 's3://bucket/state' did not respond, so the query fails rather than return results that may miss writes acknowledged more than 1500 ms before the query. Retry once the location responds. Cause: no answer within 10 seconds"
+        );
+        assert_eq!(
+            unreachable(std::time::Duration::from_micros(250)),
+            "Failed to query dataset 'orders' (cayenne): the shared state location 's3://bucket/state' did not respond, so the query fails rather than return results that may miss writes acknowledged more than 250 microseconds before the query. Retry once the location responds. Cause: no answer within 10 seconds"
         );
         assert_eq!(
             unreachable(std::time::Duration::ZERO),

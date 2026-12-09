@@ -321,7 +321,7 @@ steps:
   - pause-source: lake
     only: b
   - query: SELECT count(*) AS n FROM orders
-    expect-error: "did not respond, so the query fails rather than return results more than 1 second behind the writer. Retry once the location responds."
+    expect-error: "did not respond, so the query fails rather than return results that may miss writes acknowledged more than 1 second before the query. Retry once the location responds."
     eventually: 30s
     only: b
   - unpause-source: lake

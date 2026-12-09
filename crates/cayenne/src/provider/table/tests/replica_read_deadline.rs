@@ -749,6 +749,121 @@ async fn a_replica_read_under_its_own_write_lock_refuses_instead_of_waiting() {
     assert_eq!(rows, ROWS);
 }
 
+/// A head confirmation that serves no lagged view (a search index's rebuild
+/// follows every commit) fails with the strict text while the location does
+/// not answer, whatever view lag the table's queries allow; a query names
+/// the lag it allowed.
+#[tokio::test]
+async fn an_unanswered_confirmation_names_the_lag_its_caller_allowed() {
+    let (bucket, data_url, _writer, _table) = writer().await;
+    let unresponsive = Arc::new(UnresponsiveStore {
+        inner: Arc::clone(&bucket),
+        armed: tokio::sync::watch::Sender::new(false),
+    });
+    let replica = SessionContext::new();
+    let replica_catalog = open_catalog(
+        &(Arc::clone(&unresponsive) as Arc<dyn ObjectStore>),
+        Access::Replica,
+    )
+    .await;
+    let table = Arc::new(
+        builder(&bucket, &data_url, replica_catalog, &replica)
+            .open(TABLE)
+            .await
+            .expect("open the replica's table"),
+    );
+    table.set_replica_view_lag(Duration::from_millis(1_500));
+    replica
+        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register the replica's table");
+
+    unresponsive.arm(true);
+    tokio::time::pause();
+    let strict = table
+        .follow_committed_revision()
+        .await
+        .expect_err("a confirmation while the location does not answer");
+    assert!(
+        strict
+            .to_string()
+            .contains("rather than return results that may miss acknowledged writes."),
+        "the strict caller's error: {strict}"
+    );
+    let query = plan_and_run(&replica)
+        .await
+        .expect_err("a query while the location does not answer");
+    assert!(
+        query.to_string().contains(
+            "rather than return results that may miss writes acknowledged more than 1500 ms before the query."
+        ),
+        "the query's error: {query}"
+    );
+}
+
+/// A writer whose gate lapses serves from the head and reuses views within
+/// its lag, but never one captured before its own acknowledged commit: the
+/// commit changed what a scan reads, whatever the view's age.
+#[tokio::test]
+async fn a_writer_whose_gate_lapses_never_serves_a_view_from_before_its_own_commit() {
+    let (_bucket, _data_url, writer, table) = writer().await;
+    table.set_replica_view_lag(Duration::from_hours(1));
+    assert_eq!(
+        plan_and_run(&writer)
+            .await
+            .expect("the writer reads its rows"),
+        ROWS
+    );
+    writer
+        .sql(&format!("DELETE FROM {TABLE} WHERE id <= {}", ROWS / 2))
+        .await
+        .expect("plan the writer's delete")
+        .collect()
+        .await
+        .expect("the writer's delete");
+
+    table.table_writes.hold_until_boot_ns(0);
+    assert!(
+        table.serves_from_writer(),
+        "precondition: with its gate lapsed, the table serves from the head"
+    );
+    assert_eq!(
+        plan_and_run(&writer)
+            .await
+            .expect("the lapsed writer reads"),
+        ROWS / 2,
+        "the lapsed writer served a view from before its own acknowledged delete"
+    );
+}
+
+/// A read under the table's own `write_lock` is refused even when a view
+/// within the lag could serve it: the statement holding the lock writes on
+/// what it reads, and a view up to the lag old could lose an update.
+#[tokio::test]
+async fn a_replica_read_under_its_own_write_lock_refuses_a_view_within_the_lag() {
+    let (_writer, replica, table) = writer_and_replica().await;
+    table.set_replica_view_lag(Duration::from_hours(1));
+    assert_eq!(
+        plan_and_run(&replica)
+            .await
+            .expect("the replica's first query"),
+        ROWS
+    );
+
+    let own = Arc::new(table.write_lock_arc().lock_owned().await);
+    let refused = tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::provider::write_lock_held::scope(own, plan_and_run(&replica)),
+    )
+    .await
+    .expect("the read returns rather than wait for the lock its task holds")
+    .expect_err("the read under the table's own write lock is refused");
+    let expected = runtime_status::write_stopped_off_writer_message(TABLE, None);
+    assert!(
+        refused.to_string().contains(&expected),
+        "expected '{expected}', got: {refused}"
+    );
+}
+
 /// Plan the replica's scan of every row and run it.
 async fn plan_and_run(replica: &SessionContext) -> datafusion_common::Result<usize> {
     let plan = replica
