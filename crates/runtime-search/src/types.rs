@@ -22,6 +22,7 @@ use arrow::error::ArrowError;
 use arrow_tools::format::to_markdown_documents;
 use datafusion::common::TableReference;
 use futures::StreamExt;
+use indexmap::IndexMap;
 use itertools::Itertools;
 use search::aggregation::AggregationResult;
 use search::collect_batches;
@@ -45,9 +46,9 @@ pub struct Match {
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     data: HashMap<String, Value>,
 
-    /// Primary key(s) identifying the matched item in the dataset
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
-    primary_key: HashMap<String, Value>,
+    /// Primary key(s) identifying the matched item in the dataset, in primary-key column order
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    primary_key: IndexMap<String, Value>,
 
     /// The similarity of the match to the query
     #[serde(rename = "_score")]
@@ -72,7 +73,7 @@ impl Match {
     }
 
     #[must_use]
-    pub fn primary_key(&self) -> &HashMap<String, serde_json::Value> {
+    pub fn primary_key(&self) -> &IndexMap<String, serde_json::Value> {
         &self.primary_key
     }
 
@@ -321,7 +322,7 @@ mod tests {
         let make_match = |score: f64, dataset: &str| Match {
             score,
             dataset: dataset.to_string(),
-            primary_key: HashMap::new(),
+            primary_key: IndexMap::new(),
             matches: HashMap::new(),
             data: HashMap::new(),
             metadata: HashMap::new(),
@@ -348,6 +349,69 @@ mod tests {
                 ("low".to_string(), 0.05),
             ]
         );
+    }
+
+    /// `/v1/search` writes each match's `primary_key` in primary-key column order, not in the
+    /// result's column order and not in the order a per-row hash map happens to iterate. Each of
+    /// the 64 rows gets its own map, so an unordered map passes by chance with odds of 2^-64.
+    #[tokio::test]
+    async fn primary_key_follows_primary_key_column_order() {
+        use arrow::array::{Float64Array, Int64Array, RecordBatch, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use std::sync::Arc;
+
+        const ROWS: u32 = 64;
+        // `question` precedes `id` in the result; the primary key is (id, question).
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("question", DataType::Utf8, false),
+            Field::new("id", DataType::Int64, false),
+            Field::new("subject", DataType::Utf8, false),
+            Field::new("answer", DataType::Utf8, false),
+            Field::new(SEARCH_SCORE_COLUMN_NAME, DataType::Float64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    (0..ROWS).map(|i| format!("q{i}")),
+                )),
+                Arc::new(Int64Array::from_iter_values((0..ROWS).map(i64::from))),
+                Arc::new(StringArray::from_iter_values(
+                    (0..ROWS).map(|i| format!("s{i}")),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    (0..ROWS).map(|i| format!("a{i}")),
+                )),
+                Arc::new(Float64Array::from_iter_values(
+                    (0..ROWS).map(|i| 1.0 / (f64::from(i) + 1.0)),
+                )),
+            ],
+        )
+        .expect("the test batch matches its schema");
+        let result = AggregationResult {
+            data: Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                futures::stream::iter(vec![Ok(batch)]),
+            )),
+            primary_key: vec!["id".to_string(), "question".to_string()],
+            data_columns: vec!["subject".to_string()],
+            matches: HashMap::from([("answer".to_string(), vec!["answer".to_string()])]),
+        };
+
+        let matches = to_matches(&TableReference::bare("qs"), result)
+            .await
+            .expect("the aggregation result converts to matches");
+
+        assert_eq!(matches.len(), 64);
+        for (i, m) in matches.iter().enumerate() {
+            let json = serde_json::to_string(m).expect("a match serializes");
+            let expected = format!(r#""primary_key":{{"id":{i},"question":"q{i}"}}"#);
+            assert!(
+                json.contains(&expected),
+                "row {i}: expected {expected} in {json}"
+            );
+        }
     }
 
     /// Regression test: sorting matches with composite primary keys must produce

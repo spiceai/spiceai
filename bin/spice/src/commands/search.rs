@@ -22,6 +22,7 @@ use crate::error::{
 };
 use crate::output::{OutputFormat, TableOutput, write_json};
 use clap::Args;
+use indexmap::IndexMap;
 use repl::util::{Spinner, create_editor_with_history, save_history};
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, ensure};
@@ -121,8 +122,9 @@ struct SearchMatch {
     #[serde(rename = "_score", alias = "score")]
     score: f64,
     dataset: String,
+    /// In the order the server sent, which is the dataset's primary-key column order.
     #[serde(default)]
-    primary_key: HashMap<String, serde_json::Value>,
+    primary_key: IndexMap<String, serde_json::Value>,
     #[serde(default)]
     data: HashMap<String, serde_json::Value>,
 }
@@ -594,6 +596,31 @@ mod tests {
 
         assert_eq!(response.results.len(), 1);
         assert!((response.results[0].score - 0.98).abs() < f64::EPSILON);
+    }
+
+    /// `--output json` writes each match's `primary_key` keys in the order the server sent them,
+    /// which is the dataset's primary-key column order. With eight keys, an unordered map keeps
+    /// that order by chance once in 8! = 40,320 runs.
+    #[test]
+    fn json_output_keeps_the_primary_key_order() {
+        let primary_key = ["k7", "k3", "k5", "k1", "k8", "k2", "k6", "k4"]
+            .iter()
+            .enumerate()
+            .map(|(i, key)| format!(r#""{key}":{i}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let response = serde_json::from_str::<SearchResponse>(&format!(
+            r#"{{"results":[{{"matches":{{}},"_score":1.0,"dataset":"d","primary_key":{{{primary_key}}}}}],"duration_ms":1}}"#
+        ))
+        .expect("search response deserializes");
+
+        let written = serde_json::to_string(&response).expect("search response serializes");
+
+        let expected = format!(r#""primary_key":{{{primary_key}}}"#);
+        assert!(
+            written.contains(&expected),
+            "expected {expected} in {written}"
+        );
     }
 
     #[test]

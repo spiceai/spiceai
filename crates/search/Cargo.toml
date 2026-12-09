@@ -24,6 +24,7 @@ datafusion-functions-json = { workspace = true }
 elasticsearch = { path = "../elasticsearch", optional = true }
 datafusion-optimizer-rules = {path = "../datafusion-optimizer-rules"}
 futures.workspace = true
+indexmap = { workspace = true, features = ["serde"] }
 itertools.workspace = true
 llms = { path = "../llms", default-features = false, optional = true }
 parking_lot.workspace = true
