@@ -1868,6 +1868,7 @@ mod tests {
     use crate::persistent::sink::RunSorter;
     use crate::persistent::sink::ShardSpec;
     use crate::persistent::sink::WriteOutputOptions;
+    use crate::persistent::sink::WrittenFile;
     use crate::persistent::sink::finish_file_writer;
     use crate::persistent::sink::get_record_batch_memory_size;
     use crate::persistent::sink::range_partition;
