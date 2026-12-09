@@ -1205,16 +1205,22 @@ async fn link_or_copy_snapshot_files_hardlinks_locally(
     Ok(())
 }
 
-test_on_data_store!(sorted_table_still_compacts_via_full_rewrite);
-async fn sorted_table_still_compacts_via_full_rewrite(
+test_on_data_store!(sorted_table_compacts_via_sorted_subset_rewrite);
+/// A table with spicepod sort columns compacts its small files through the subset
+/// rewrite, which sorts what it merges: every file of the compacted snapshot is in
+/// `id` order, and the table keeps every row.
+///
+/// Each write is in `id` order, but the writes arrive in descending `id` order, so
+/// a merge that concatenated its input files without sorting would write a file
+/// out of order. A file the merge did not read is one write, sorted either way, so
+/// the test also requires a file that holds more than one write.
+async fn sorted_table_compacts_via_sorted_subset_rewrite(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Sort columns disable subset eligibility (pure gate); full rewrite must
-    // still preserve rows.
     let schema = pk_schema();
     let (table, ctx, _table_id) = build_table(
         &fixture,
-        "sorted_full_rewrite",
+        "sorted_subset_rewrite",
         Arc::clone(&schema),
         None,
         aggressive_sorted_compaction_config(),
@@ -1223,30 +1229,256 @@ async fn sorted_table_still_compacts_via_full_rewrite(
 
     let batch_rows: i64 = 1500;
     let batches = 12_i64;
-    for batch_idx in 0..batches {
-        common::insert_batch(
-            &table,
-            make_batch(&schema, batch_idx * batch_rows, batch_rows),
-        )
-        .await?;
+    for batch_idx in (0..batches).rev() {
+        let ids: Vec<i64> = (batch_idx * batch_rows..(batch_idx + 1) * batch_rows).collect();
+        common::insert_batch(&table, make_batch_from_ids(&schema, ids)).await?;
     }
 
     let Some((_snap, files)) = wait_until_current_snapshot_compacts(
         &table,
         &fixture,
-        "sorted_full_rewrite",
+        "sorted_subset_rewrite",
         usize::try_from(batches).expect("fits"),
     )
     .await?
     else {
-        panic!("sorted table must still compact via full rewrite");
+        panic!("sorted table must compact");
     };
     assert!(files < usize::try_from(batches).expect("fits"));
     assert_eq!(
-        count_rows(&ctx, "sorted_full_rewrite").await,
+        table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::Subset,
+        "a table with spicepod sort columns compacts small files without the full rewrite"
+    );
+
+    let file_ids = current_snapshot_file_ids(&fixture, &table).await?;
+    assert_eq!(
+        file_ids.len(),
+        files,
+        "read every file of the compacted snapshot"
+    );
+    for (index, ids) in file_ids.iter().enumerate() {
+        assert!(
+            ids.is_sorted(),
+            "file {index} of {} is not in `id` order: {:?}..",
+            file_ids.len(),
+            &ids[..ids.len().min(8)]
+        );
+    }
+    assert!(
+        file_ids
+            .iter()
+            .any(|ids| ids.len() > usize::try_from(batch_rows).expect("fits")),
+        "some file merges more than one write: {:?}",
+        file_ids.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    let mut all: Vec<i64> = file_ids.into_iter().flatten().collect();
+    all.sort_unstable();
+    assert_eq!(
+        all,
+        (0..batch_rows * batches).collect::<Vec<_>>(),
+        "the compacted files hold every id exactly once"
+    );
+    assert_eq!(
+        count_rows(&ctx, "sorted_subset_rewrite").await,
         batch_rows * batches
     );
+
+    // The pass writes its files as sorted runs, as each write's own files are,
+    // so an `ORDER BY` on the sort column merges the files instead of sorting.
+    let df = ctx
+        .sql("SELECT id FROM sorted_subset_rewrite ORDER BY id")
+        .await?;
+    let physical = df.clone().create_physical_plan().await?;
+    let shown = datafusion::physical_plan::displayable(physical.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        shown.contains("SortPreservingMergeExec") && !shown.contains("SortExec:"),
+        "an ORDER BY after a sorted subset rewrite merges the files' runs:\n{shown}"
+    );
+    let ordered: Vec<i64> = df
+        .collect()
+        .await?
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id column")
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(
+        ordered,
+        (0..batch_rows * batches).collect::<Vec<_>>(),
+        "the ORDER BY returns every inserted id in order"
+    );
     Ok(())
+}
+
+test_on_data_store!(subset_rewrite_retires_position_deletes);
+/// A table with no primary key that holds position deletes compacts small files
+/// with the subset rewrite: the pass also reads every file a deletion vector
+/// names, so its files drop the deleted rows, and its commit retires every
+/// vector. The deleted rows stay gone, from the table and from its files, and
+/// after a reopen.
+///
+/// The deletes land in one large write, whose files are too big for the small-file
+/// picker, so only the deletes bring them into the pass.
+async fn subset_rewrite_retires_position_deletes(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const NAME: &str = "subset_position_deletes";
+    let schema = pk_schema();
+    let (table, ctx, table_id) = build_table(
+        &fixture,
+        NAME,
+        Arc::clone(&schema),
+        None,
+        aggressive_compaction_config(),
+    )
+    .await;
+
+    let seed_rows: i64 = 200_000;
+    common::insert_batch(&table, make_batch(&schema, 0, seed_rows)).await?;
+    drain_in_flight_maintenance_bounded(&table, &fixture, NAME, "deleting").await?;
+    let seed_files = count_vortex_files(&fixture, &table, &table.current_snapshot_id()).await;
+    let plan = table
+        .delete_from(&ctx.state(), vec![(col("id") % lit(7_i64)).eq(lit(0_i64))])
+        .await?;
+    datafusion_physical_plan::collect(plan, ctx.task_ctx()).await?;
+    assert!(
+        !fixture
+            .catalog
+            .get_table_delete_files(&table_id)
+            .await?
+            .is_empty(),
+        "the delete records position deletion vectors"
+    );
+
+    let batch_rows: i64 = 1500;
+    let batches = 9_i64;
+    for batch_idx in 0..batches {
+        common::insert_batch(
+            &table,
+            make_batch(&schema, seed_rows + batch_idx * batch_rows, batch_rows),
+        )
+        .await?;
+    }
+    let written = seed_files + usize::try_from(batches).expect("fits");
+    let Some((_snapshot, files)) =
+        wait_until_current_snapshot_compacts(&table, &fixture, NAME, written).await?
+    else {
+        panic!("the table must compact");
+    };
+    assert!(files < written);
+    assert_eq!(
+        table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::Subset,
+        "a table holding position deletes compacts small files without the full rewrite"
+    );
+    let left = fixture.catalog.get_table_delete_files(&table_id).await?;
+    assert!(
+        left.is_empty(),
+        "the commit retires every deletion vector: {left:?}"
+    );
+
+    let expected: Vec<i64> = (0..seed_rows + batch_rows * batches)
+        .filter(|id| id % 7 != 0 || *id >= seed_rows)
+        .collect();
+    let mut stored: Vec<i64> = current_snapshot_file_ids(&fixture, &table)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
+    stored.sort_unstable();
+    assert_eq!(
+        stored, expected,
+        "the files hold every kept row once and no deleted row"
+    );
+    let expected_rows = i64::try_from(expected.len()).expect("fits");
+    assert_eq!(count_rows(&ctx, NAME).await, expected_rows);
+
+    drop(table);
+    let reopen_ctx = SessionContext::new();
+    let reopened = Arc::new(
+        fixture
+            .data_store
+            .open(fixture.catalog.clone(), reopen_ctx.runtime_env(), NAME)
+            .await?,
+    );
+    reopen_ctx.register_table(NAME, reopened as Arc<dyn TableProvider>)?;
+    assert_eq!(count_rows(&reopen_ctx, NAME).await, expected_rows);
+    assert_eq!(
+        count_rows_matching(
+            &reopen_ctx,
+            NAME,
+            &format!("id % 7 = 0 AND id < {seed_rows}")
+        )
+        .await,
+        0,
+        "no deleted row comes back after a reopen"
+    );
+    Ok(())
+}
+
+/// The `id` column of each data file in `table`'s current snapshot, in the order
+/// the file stores its rows, read straight from the file rather than through the
+/// table.
+async fn current_snapshot_file_ids(
+    fixture: &common::TestFixture,
+    table: &Arc<CayenneTableProvider>,
+) -> Result<Vec<Vec<i64>>, Box<dyn std::error::Error>> {
+    use datafusion::datasource::listing::{
+        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+    };
+    use datafusion::prelude::SessionConfig;
+    use object_store::{ObjectStoreExt, PutPayload, memory::InMemory, path::Path};
+    use vortex::VortexSessionDefault;
+
+    let files = fixture
+        .data_store
+        .snapshot_data_files(
+            fixture.catalog.as_ref(),
+            table.table_id(),
+            &table.metadata().path,
+            &[table.current_snapshot_id()],
+        )
+        .await?;
+    let mut file_ids = Vec::with_capacity(files.len());
+    for stored in files {
+        let bytes = fixture.data_store.read(&stored.path).await?;
+        // One partition, so the file's rows come back in the order it stores them.
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+        let store = Arc::new(InMemory::new());
+        store
+            .put(&Path::from("f/data.vortex"), PutPayload::from(bytes))
+            .await?;
+        ctx.runtime_env()
+            .register_object_store(&url::Url::parse("memory://f/")?, store);
+        let format = Arc::new(vortex_datafusion::VortexFormat::new(
+            vortex_session::VortexSession::default(),
+        ));
+        let config = ListingTableConfig::new(ListingTableUrl::parse("memory://f/f/")?)
+            .with_listing_options(ListingOptions::new(format).with_file_extension(".vortex"))
+            .with_schema(pk_schema());
+        ctx.register_table("f", Arc::new(ListingTable::try_new(config)?))?;
+        let batches = ctx.sql("SELECT id FROM f").await?.collect().await?;
+        let mut ids = Vec::new();
+        for batch in &batches {
+            let column = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id is Int64");
+            ids.extend(column.values().iter().copied());
+        }
+        file_ids.push(ids);
+    }
+    Ok(file_ids)
 }
 
 // --- Warm-subset + key-delete MoR (this PR) -----------------------------------
