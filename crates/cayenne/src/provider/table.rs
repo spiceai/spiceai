@@ -4210,6 +4210,11 @@ pub struct CayenneTableProvider {
     /// publication locks (see [`Self::prehash_new_snapshot_digests`]), by
     /// `(snapshot id, file name)`, taken by the commit that names the files.
     prehashed_digests: Arc<parking_lot::Mutex<HashMap<(String, String), String>>>,
+    /// Digests of local data files as their writers wrote them, taken by the
+    /// commit that names each file (see [`Self::data_file_digest`]).
+    written_digests: Arc<super::file_digest::WrittenDigests>,
+    /// Data files read back to compute a digest their writer did not report.
+    data_file_digest_reads: Arc<AtomicU64>,
     /// Holds the single superseded-snapshot-dir sweep slot: set before the task
     /// spawns and released when it finishes, so a burst of commits produces one
     /// sweep.
@@ -13758,6 +13763,8 @@ impl CayenneTableProvider {
             last_write_shape: Arc::new(AtomicU64::new(0)),
             post_write_maintenance: Arc::new(PostWriteMaintenance::default()),
             prehashed_digests: Arc::default(),
+            written_digests: Arc::default(),
+            data_file_digest_reads: Arc::default(),
             snapshot_cleanup_scheduled: Arc::new(AtomicBool::new(false)),
             manifest_rebuild_pending: Arc::new(AtomicBool::new(false)),
             manifest_rebuild_retry_scheduled: Arc::new(AtomicBool::new(false)),
@@ -14502,9 +14509,10 @@ impl CayenneTableProvider {
                 file_path: &object_store::path::Path,
                 size: u64,
                 footer: &vortex::file::Footer,
+                digest: Option<u128>,
             ) {
                 for observer in &self.0 {
-                    observer.file_written(file_path, size, footer);
+                    observer.file_written(file_path, size, footer, digest);
                 }
             }
         }
@@ -14729,6 +14737,18 @@ impl CayenneTableProvider {
         // written, so a new or compacted file is answered from the predicate
         // cache on its first scan.
         observers.extend(self.context.predicate_cache().write_observer());
+        // A local data file's digest is taken as it is written, so the commit
+        // that records it reads nothing back. An object-store table that
+        // records digests reads its uploads back instead.
+        if self.records_data_file_digests()
+            && !self.data_in_store()
+            && !self.data_in_object_native_location()
+        {
+            observers.push(Arc::new(super::file_digest::WrittenDigestObserver {
+                digests: Arc::clone(&self.written_digests),
+                snapshot_id: snapshot_id.to_string(),
+            }));
+        }
         // A table in the object-native location names a snapshot's files from
         // what its writers wrote, never from a listing.
         if self.data_in_object_native_location() {
@@ -16396,6 +16416,8 @@ impl CayenneTableProvider {
             last_write_shape: Arc::clone(&self.last_write_shape),
             post_write_maintenance: Arc::clone(&self.post_write_maintenance),
             prehashed_digests: Arc::clone(&self.prehashed_digests),
+            written_digests: Arc::clone(&self.written_digests),
+            data_file_digest_reads: Arc::clone(&self.data_file_digest_reads),
             snapshot_cleanup_scheduled: Arc::clone(&self.snapshot_cleanup_scheduled),
             manifest_rebuild_pending: Arc::clone(&self.manifest_rebuild_pending),
             manifest_rebuild_retry_scheduled: Arc::clone(&self.manifest_rebuild_retry_scheduled),
@@ -29228,9 +29250,20 @@ impl CayenneTableProvider {
                 && !self.data_in_object_native_location())
     }
 
+    /// How many data files this table has read back to compute a digest their
+    /// writer did not report. Hidden, for testing that a write's digests are
+    /// taken as it writes.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn data_file_digest_reads(&self) -> u64 {
+        self.data_file_digest_reads.load(Ordering::Relaxed)
+    }
+
     /// The content digest of a published data file (see
-    /// [`super::file_digest`]), or `None` when it cannot be read. A local file
-    /// is hashed in chunks rather than read into memory whole.
+    /// [`super::file_digest`]), or `None` when it cannot be read: the digest
+    /// its writer reported for a local file it wrote, else the file's bytes
+    /// hashed. A local file is hashed in chunks rather than read into memory
+    /// whole.
     pub(crate) async fn data_file_digest(
         &self,
         snapshot_id: &str,
@@ -29243,6 +29276,10 @@ impl CayenneTableProvider {
         {
             return Some(digest);
         }
+        if let Some(digest) = self.written_digests.take(snapshot_id, file_name) {
+            return Some(digest);
+        }
+        self.data_file_digest_reads.fetch_add(1, Ordering::Relaxed);
         let digest = if self.data_in_store() {
             self.read_data_file_bytes(snapshot_id, file_name)
                 .await

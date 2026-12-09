@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use hash_index::StreamingHash128;
 use object_store::MultipartUpload;
 use object_store::ObjectStore;
 use object_store::PutMultipartOptions;
@@ -109,6 +110,9 @@ pub(super) struct StagedObjectWrite {
     location: Path,
     state: UploadState,
     staged: bool,
+    /// Every byte handed to [`VortexWrite::write_all`], in order: the file's
+    /// content, so its digest needs no read back ([`Self::digest`]).
+    hash: StreamingHash128,
     /// Where a staged small file's bytes are counted, and how many it holds.
     budget: StagingBudget,
     reserved: usize,
@@ -134,6 +138,7 @@ impl StagedObjectWrite {
             location,
             state,
             staged: false,
+            hash: StreamingHash128::new(),
             budget: StagingBudget::default(),
             reserved: 0,
         })
@@ -144,6 +149,13 @@ impl StagedObjectWrite {
     pub(super) fn with_staging_budget(mut self, budget: StagingBudget) -> Self {
         self.budget = budget;
         self
+    }
+
+    /// The XXH3-128 digest of the staged file's content
+    /// ([`hash_index::hash_key_128`] of its bytes), when it is staged and holds
+    /// exactly `size` bytes; `None` otherwise.
+    pub(super) fn digest(&self, size: u64) -> Option<u128> {
+        (self.staged && self.hash.len() == size).then(|| self.hash.finish())
     }
 
     /// Make the staged file visible at its location: complete its multipart
@@ -190,6 +202,12 @@ impl VortexWrite for StagedObjectWrite {
         if self.staged {
             return Err(finished(&self.location));
         }
+        if matches!(self.state, UploadState::Finished) {
+            return Err(finished(&self.location));
+        }
+        // Hashed before it is sent: a failed send leaves the writer finished,
+        // so no file is staged with bytes the digest has and the file lacks.
+        self.hash.write(buffer.as_slice());
         match &mut self.state {
             UploadState::Buffering(pending) => {
                 let bytes = buffer.as_slice();

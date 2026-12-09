@@ -24450,6 +24450,7 @@ dependencies = [
  "datafusion-physical-plan",
  "datafusion-pruning",
  "futures",
+ "hash-index",
  "insta",
  "itertools 0.14.0",
  "moka",
