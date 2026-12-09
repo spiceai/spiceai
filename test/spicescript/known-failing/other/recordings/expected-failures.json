@@ -175,6 +175,66 @@
       "group": "other"
     }
   ],
+  "search-while-source-down": [
+    {
+      "run": "search-while-source-down",
+      "who": "default",
+      "key": "query: SELECT id, body FROM docs #2",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.docs' not found: table 'spice.public.docs' not found",
+      "group": "other"
+    },
+    {
+      "run": "search-while-source-down",
+      "who": "default",
+      "key": "query: SELECT id FROM text_search(docs, 'fox') ORDER BY _score DESC, id LIMIT 20 #2",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Table 'spice.public.docs' does not exist.: Table 'spice.public.docs' does not exist.",
+      "group": "other"
+    },
+    {
+      "run": "search-while-source-down",
+      "who": "default",
+      "key": "query: SELECT id FROM vector_search(docs, 'fox fox fox') ORDER BY _score DESC, id LIMIT 10 #2",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Table 'spice.public.docs' does not exist.: Table 'spice.public.docs' does not exist.",
+      "group": "other"
+    }
+  ],
+  "sidecar-append-stream-keyed-refresh": [
+    {
+      "run": "sidecar-append-stream-keyed-refresh",
+      "who": "keyed",
+      "key": "query: SELECT count(*) AS n, max(id) AS last FROM orders #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"1100\\\"\", actual: \"\\\"1000\\\"\" }",
+      "group": "other"
+    },
+    {
+      "run": "sidecar-append-stream-keyed-refresh",
+      "who": "keyed",
+      "key": "query: SELECT id, ts, amount FROM orders #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 1100, actual: 1000 }",
+      "group": "other"
+    },
+    {
+      "run": "sidecar-append-stream-keyed-refresh",
+      "who": "keyed",
+      "key": "query: SELECT id, ts, amount FROM orders WHERE id = 7 #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"ts\", row_number: 1, expected: \"\\\"2032-01-01 00:00:00.000000000\\\"\", actual: \"\\\"2031-01-01 00:00:07.000000000\\\"\" }",
+      "group": "other"
+    },
+    {
+      "run": "sidecar-append-stream-keyed-refresh",
+      "who": "keyed",
+      "key": "query: SELECT id, ts, amount FROM orders #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 1100, actual: 1000 }",
+      "group": "other"
+    }
+  ],
   "view-over-quoted-name": [
     {
       "run": "view-over-quoted-name",
@@ -191,6 +251,17 @@
       "kind": "status",
       "signature": "spiced not ready after <duration>; dataset status: [{\"acceleration_enabled\":false,\"from\":\"file://<path> see <path>",
       "group": "other"
+    }
+  ],
+  "stop-during-s3-load": [
+    {
+      "run": "stop-during-s3-load",
+      "who": "default",
+      "key": "assert-log: {\"lacks\":[\"panicked\",\"range start must not be greater than end\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "other",
+      "may-pass": true
     }
   ]
 }

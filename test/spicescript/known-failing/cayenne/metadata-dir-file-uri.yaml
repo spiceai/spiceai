@@ -1,0 +1,57 @@
+name: metadata-dir-file-uri
+duration: 117s
+description: >
+  A file-mode Cayenne dataset whose `cayenne_metadata_dir` is a `file://` URI
+  keeps its catalog in that directory: it loads, keeps the rows written
+  through the acceleration across a restart, and leaves no directory named
+  after the URI (`file:`) under the working directory. The `path` run, which
+  names the same directory as a plain path, is the control.
+
+sources:
+  src: { kind: postgres }
+
+matrix:
+  spelling: [path, uri]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: metadata-dir-file-uri
+  datasets:
+    - from: postgres:public.items
+      name: d
+      access: read_write
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        primary_key: id
+        params: { cayenne_metadata_dir: '${instance.dir}/meta' }
+
+steps:
+  - source-exec: { src: "CREATE TABLE items (id int PRIMARY KEY, v text); INSERT INTO items SELECT g, 'v' || g FROM generate_series(1, 100) g" }
+  - start: {}
+    when: { spelling: path }
+  # Not `ready`: the dataset's status is the check.
+  - start:
+      ready: false
+      patch: { datasets: { d: { acceleration: { params: { cayenne_metadata_dir: 'file://${instance.dir}/meta' } } } } }
+    when: { spelling: uri }
+  - assert-status: { dataset: d, status: Ready }
+    eventually: 60s
+  - query: SELECT * FROM d
+    oracle-sql: SELECT * FROM items
+    expect: { oracle: src }
+  - spice-exec: "INSERT INTO d VALUES (1001, 'written'), (1002, 'written')"
+  - query: SELECT count(*) AS n, count(*) FILTER (WHERE v = 'written') AS written FROM d
+    expect: { rows: [['102', '2']] }
+    id: before
+  # `refresh_on_startup: auto` keeps the stored rows across the restart.
+  - restart: {}
+  - query: SELECT count(*) AS n, count(*) FILTER (WHERE v = 'written') AS written FROM d
+    expect: { same-as: before }
+    eventually: 30s
+  - assert-files: { contains: ['^meta/cayenne\.db'], lacks-dirs: ['^file:'] }

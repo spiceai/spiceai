@@ -1,4 +1,38 @@
 {
+  "mysql-cdc-idle-table-ready": [
+    {
+      "run": "mysql-cdc-idle-table-ready",
+      "who": "default",
+      "key": "http: {\"path\":\"/v1/ready\"}",
+      "kind": "status",
+      "signature": "status 503, expected 200",
+      "group": "cdc-mysql"
+    },
+    {
+      "run": "mysql-cdc-idle-table-ready",
+      "who": "default",
+      "key": "query: SELECT * FROM idle",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for idle: Acceleration not ready; loading initial data for idle",
+      "group": "cdc-mysql"
+    },
+    {
+      "run": "mysql-cdc-idle-table-ready",
+      "who": "default",
+      "key": "http: {\"path\":\"/v1/ready\"} #2",
+      "kind": "status",
+      "signature": "status 503, expected 200",
+      "group": "cdc-mysql"
+    },
+    {
+      "run": "mysql-cdc-idle-table-ready",
+      "who": "default",
+      "key": "query: SELECT * FROM idle #2",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for idle: Acceleration not ready; loading initial data for idle",
+      "group": "cdc-mysql"
+    }
+  ],
   "mysql-cdc-row-image-override": [
     {
       "run": "mysql-cdc-row-image-override",
@@ -46,6 +80,56 @@
       "key": "restart: {}",
       "kind": "error",
       "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.unknown\",\"type\":\"unknown\"},\"error_message\":\"External error: Failed to build deferred change batch: binlog decode error: row image carries 1 of 4 columns. Spice requires `binlog_row_im",
+      "group": "cdc-mysql"
+    }
+  ],
+  "mysql-cdc-served-while-source-down": [
+    {
+      "run": "mysql-cdc-served-while-source-down",
+      "who": "changes",
+      "key": "query: SELECT * FROM busy #2",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.busy' not found: table 'spice.public.busy' not found",
+      "group": "cdc-mysql"
+    },
+    {
+      "run": "mysql-cdc-served-while-source-down",
+      "who": "changes",
+      "key": "query: SELECT * FROM idle #2",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.idle' not found: table 'spice.public.idle' not found",
+      "group": "cdc-mysql"
+    },
+    {
+      "run": "mysql-cdc-served-while-source-down",
+      "who": "changes",
+      "key": "http: {\"path\":\"/v1/ready\"}",
+      "kind": "status",
+      "signature": "status 503, expected 200",
+      "group": "cdc-mysql"
+    },
+    {
+      "run": "mysql-cdc-served-while-source-down",
+      "who": "changes",
+      "key": "assert-log: {\"contains\":[\"Serving data from the existing acceleration for busy\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "cdc-mysql"
+    },
+    {
+      "run": "mysql-cdc-served-while-source-down",
+      "who": "changes",
+      "key": "query: SELECT * FROM busy #4",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.busy' not found: table 'spice.public.busy' not found",
+      "group": "cdc-mysql"
+    },
+    {
+      "run": "mysql-cdc-served-while-source-down",
+      "who": "changes",
+      "key": "http: {\"path\":\"/v1/ready\"} #2",
+      "kind": "status",
+      "signature": "status 503, expected 200",
       "group": "cdc-mysql"
     }
   ],

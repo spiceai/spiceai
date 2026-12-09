@@ -31,6 +31,14 @@
       "kind": "error",
       "signature": "expected status Error, saw status=Ready ready=false message=",
       "group": "api-and-errors"
+    },
+    {
+      "run": "config-errors-known",
+      "who": "default",
+      "key": "restart: {\"patch\":{\"spicepod\":{\"runtime\":{\"query\":{\"timeout\":\"30\u79d2\"}}}},\"wait\":false}",
+      "kind": "error",
+      "signature": "spiced exited; see <path>",
+      "group": "api-and-errors"
     }
   ],
   "connector-errors-gaps": [
