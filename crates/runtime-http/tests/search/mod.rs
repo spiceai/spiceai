@@ -701,6 +701,10 @@ fn normalize_search_response(mut json: Value) -> String {
     if let Some(duration) = json.get_mut("duration_ms") {
         *duration = json!("duration_ms_val");
     }
+    // The server writes each result's `primary_key` object in that row's own `HashMap` order.
+    // Sort its keys before the tie-break below compares it, so equal scores order the same way
+    // in every run.
+    sort_json_keys(&mut json);
     if let Some(matches) = json.get_mut("results").and_then(|m| m.as_array_mut()) {
         // To avoid inconsistent snapshots when scores are equal (common when using RRF),
         // we also order based on primary key.

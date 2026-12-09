@@ -49,7 +49,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{get_tpcds_dataset, sort_json_keys};
+use super::sort_json_keys;
 
 #[derive(Clone)]
 pub enum SearchTestType {
@@ -504,6 +504,67 @@ fn structural_search_response_accepts_additional_columns_in_primary_key() {
     );
 }
 
+// Regression guard for `s3vectors_composite_with_where_response`, whose two results at 0.62 swapped
+// places between runs. The server writes each result's `primary_key` object in that row's own
+// `HashMap` order, so the tie-break must not depend on the order of the object's fields.
+#[test]
+fn normalized_tie_order_ignores_primary_key_field_order() {
+    let dermatomycosis = (
+        821,
+        "What causes dermatomycosis, and what are some examples of this condition?",
+        0.6213,
+    );
+    let follow_up = (
+        449,
+        "How long of a follow-up is required after spinal cord (SC) ependymoma resection?",
+        0.6188,
+    );
+    let result = |(id, question, score): (u64, &str, f64), id_first: bool| -> String {
+        let question =
+            serde_json::to_string(question).expect("question serializes as a JSON string");
+        let primary_key = if id_first {
+            format!(r#"{{"id":{id},"question":{question}}}"#)
+        } else {
+            format!(r#"{{"question":{question},"id":{id}}}"#)
+        };
+        format!(
+            r#"{{"_score":{score},"dataset":"qs","matches":{{"answer":["a{id}"]}},"primary_key":{primary_key}}}"#
+        )
+    };
+
+    // Every field order for each result, with the results in either order.
+    let mut normalized = std::collections::BTreeSet::new();
+    for first_id_first in [true, false] {
+        for second_id_first in [true, false] {
+            let first = result(dermatomycosis, first_id_first);
+            let second = result(follow_up, second_id_first);
+            for results in [format!("{first},{second}"), format!("{second},{first}")] {
+                let response: Value =
+                    serde_json::from_str(&format!(r#"{{"duration_ms":1,"results":[{results}]}}"#))
+                        .expect("response is valid JSON");
+                normalized.insert(normalize_search_response(response, true));
+            }
+        }
+    }
+
+    assert_eq!(
+        normalized.len(),
+        1,
+        "the tie order depends on the primary_key field order: {normalized:#?}"
+    );
+    let response: Value =
+        serde_json::from_str(normalized.first().expect("one normalized response"))
+            .expect("normalized response is valid JSON");
+    let ids: Vec<Value> = response["results"]
+        .as_array()
+        .expect("normalized response has a results array")
+        .iter()
+        .map(|result| result["primary_key"]["id"].clone())
+        .collect();
+    // Ties order by primary key, descending: the order the checked-in snapshot holds.
+    assert_eq!(ids, vec![json!(821), json!(449)]);
+}
+
 /// Normalizes vector similarity search response for consistent snapshot testing by replacing dynamic
 /// values such as duration with placeholder.
 fn normalize_search_response_json(
@@ -514,6 +575,10 @@ fn normalize_search_response_json(
     if let Some(duration) = json.get_mut("duration_ms") {
         *duration = json!("duration_ms_val");
     }
+    // The server writes each result's `primary_key` and `matches` objects in that row's own
+    // `HashMap` order. Sort their keys before the tie-breaks below compare them, so equal
+    // scores order the same way in every run.
+    sort_json_keys(&mut json);
     if let Some(matches) = json.get_mut("results").and_then(|m| m.as_array_mut()) {
         // To avoid inconsistent snapshots when scores are equal (common when using RRF)
         // or near truncation boundaries (model2vec scores vary ±0.01 across CI runners),
@@ -649,7 +714,26 @@ pub(crate) fn item_tpcds_dataset_w_embeddings(
     primary_keys: Option<Vec<String>>,
     chunking: Option<EmbeddingChunkConfig>,
 ) -> Dataset {
-    let mut ds_tpcds_item = get_tpcds_dataset("item", Some(ds_name), None);
+    let mut ds_tpcds_item = Dataset::new(
+        // The same pre-ordered 20-row file pattern as `catalog_page_tpcds_dataset_w_embeddings`
+        // (https://github.com/spiceai/spiceai/issues/6876): `LIMIT 20` over the full TPC-DS
+        // `item` object returns whichever rows that object holds first, so it changes whenever
+        // the object is regenerated.
+        "s3://spice-datasets-gjezag77s0hu/integration/tpcds/item.parquet".to_string(),
+        ds_name,
+    );
+    ds_tpcds_item.params = Some(Params::from_string_map(
+        vec![
+            ("file_format".to_string(), "parquet".to_string()),
+            ("client_timeout".to_string(), "120s".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+    ));
+    ds_tpcds_item.acceleration = Some(Acceleration {
+        enabled: true,
+        ..Default::default()
+    });
     ds_tpcds_item.columns = vec![Column {
         name: "i_item_desc".to_string(),
         embeddings: vec![ColumnLevelEmbeddingConfig {
@@ -1867,7 +1951,7 @@ async fn test_text_search_multiple_columns() -> Result<(), anyhow::Error> {
             ),
             SearchTestCase::new(
                 "multi_text_column_sql_text_search_basic_question",
-                SearchTestType::from_sql("SELECT id, question, trunc(_score, 3) FROM text_search(qs, 'angles', question) order by _score desc LIMIT 4"),
+                SearchTestType::from_sql("SELECT id, question, trunc(_score, 3) FROM text_search(qs, 'angles', question) order by _score desc, id LIMIT 4"),
             ),
             SearchTestCase::new(
                 // When there are multiple columns, `text_search` needs column explicitly as input.
@@ -1957,15 +2041,15 @@ async fn test_text_search_metadata() -> Result<(), anyhow::Error> {
             ),
             SearchTestCase::new(
                 "text_search_metadata_sql_text_search_question",
-                SearchTestType::from_sql("SELECT id, question, trunc(_score, 3) FROM text_search(qs, 'angles', question) order by _score desc LIMIT 4"),
+                SearchTestType::from_sql("SELECT id, question, trunc(_score, 3) FROM text_search(qs, 'angles', question) order by _score desc, id LIMIT 4"),
             ),
             SearchTestCase::new(
                 "text_search_metadata_sql_text_search_subject_filter",
-                SearchTestType::from_sql("SELECT id, question, trunc(_score, 3) FROM text_search(qs, 'angles', question) where subject='math' order by _score desc LIMIT 4"),
+                SearchTestType::from_sql("SELECT id, question, trunc(_score, 3) FROM text_search(qs, 'angles', question) where subject='math' order by _score desc, id LIMIT 4"),
             ),
             SearchTestCase::new(
                 "text_search_metadata_sql_text_search_subject_projection",
-                SearchTestType::from_sql("SELECT id, subject, trunc(_score, 3) FROM text_search(qs, 'angles', question) order by _score desc LIMIT 4"),
+                SearchTestType::from_sql("SELECT id, subject, trunc(_score, 3) FROM text_search(qs, 'angles', question) order by _score desc, id LIMIT 4"),
             ),
         ],
         true,

@@ -151,7 +151,7 @@ fn certificate_matches() {
                                      "trunk", "HEAD"), "removed.txt")
         script = '''source "$1"
 VCS=jj
-resolve_local_trunk_ref() { echo trunk; }
+resolve_local_base_ref() { echo trunk; }
 jj() {
     local from="" to=""
     while [[ $# -gt 0 ]]; do
@@ -163,7 +163,7 @@ jj() {
     done
     git diff --name-only --find-renames "$from" "$to"
 }
-changed_files_vs_trunk HEAD
+changed_files_vs_base HEAD
 run_checks HEAD
 '''
         result = self.run_command("bash", "-c", script, "test", str(SUBJECT))
@@ -420,6 +420,66 @@ cargo check --offline --lib "${flags[@]}" ${features:+--features "$features"}
         self.assertEqual(selected["packages"].split(), ["dup@0.2.0", "user"])
         self.assertEqual(selected["libs"].split(), ["dup@0.2.0", "user"])
         self.assertEqual(selected["features"], "dup/std")
+
+    def test_targeted_steps_diff_against_the_pull_request_base(self):
+        # A release branch takes commits trunk never sees (backports), so a pull
+        # request into it, diffed against trunk, also names every crate those
+        # commits touched. The base comes from the open pull request whose head
+        # is the signed-off commit, and only trunk or a release branch counts.
+        self.run_ok("git", "checkout", "-q", "trunk")
+        self.write("Cargo.toml",
+                   '[workspace]\nresolver = "2"\nmembers = ["crates/alpha", "crates/beta"]\n')
+        for name in ("alpha", "beta"):
+            self.write(f"crates/{name}/Cargo.toml",
+                       f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n')
+            self.write(f"crates/{name}/src/lib.rs", "pub fn one() -> u8 { 1 }\n")
+        self.commit()
+        self.run_ok("git", "checkout", "-q", "-b", "release/1.0")
+        self.write("crates/alpha/src/lib.rs", "pub fn one() -> u8 { 2 - 1 }\n")
+        self.commit()
+        self.run_ok("git", "checkout", "-q", "-B", "change")
+        self.write("crates/beta/src/lib.rs", "pub fn one() -> u8 { 3 - 2 }\n")
+        self.commit()
+        head = self.run_ok("git", "rev-parse", "HEAD")
+        # Replace only the GitHub transport: the lookup's jq filter is the shipped one.
+        script = '''source "$1"
+VCS=git
+repo_slug() { echo audit/fixture; }
+gh() {
+    [[ "$1 $2 $3" == "api repos/audit/fixture/commits/$(git rev-parse HEAD)/pulls --jq" ]] || return 1
+    [[ -f pulls.json ]] || return 1
+    jq -r "$4" pulls.json
+}
+resolve_lint_base_branch HEAD
+packages=$(changed_workspace_packages HEAD)
+printf 'base=%s\\npackages=%s\\n' "$LINT_BASE_BRANCH" "$packages"
+'''
+
+        def pull(base, sha=head, state="open"):
+            return {"state": state, "head": {"sha": sha}, "base": {"ref": base}}
+
+        both = ["alpha", "beta"]
+        cases = (
+            ("release base", [pull("release/1.0")], "release/1.0", ["beta"]),
+            ("trunk base", [pull("trunk")], "trunk", both),
+            ("no pull request", [], "trunk", both),
+            ("lookup fails", None, "trunk", both),
+            ("stacked base", [pull("feature/parent")], "trunk", both),
+            ("bases disagree", [pull("release/1.0"), pull("trunk")], "trunk", both),
+            ("older head", [pull("release/1.0", sha="0" * 40)], "trunk", both),
+            ("closed pull request", [pull("release/1.0", state="closed")], "trunk", both),
+        )
+        for name, pulls, base, packages in cases:
+            with self.subTest(name):
+                (self.root / "pulls.json").unlink(missing_ok=True)
+                if pulls is not None:
+                    self.write("pulls.json", json.dumps(pulls))
+                result = self.run_command("bash", "-c", script, "test", str(SUBJECT))
+                self.assertEqual(result.returncode, 0, result.stdout)
+                selected = dict(line.split("=", 1) for line in result.stdout.splitlines()
+                                if line.split("=", 1)[0] in ("base", "packages"))
+                self.assertEqual(selected.get("base"), base, result.stdout)
+                self.assertEqual(selected.get("packages", "").split(), packages, result.stdout)
 
     def test_scoped_lint_accepts_a_qualified_package(self):
         result = subprocess.run(

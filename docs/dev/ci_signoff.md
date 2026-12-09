@@ -55,7 +55,10 @@ and up to date:
 make signoff          # targeted crate lint + tests → full lint + unit tests, then attests
 ```
 
-`make signoff` first diffs the branch against `trunk`. If that diff has no
+`make signoff` first diffs the branch against its base: the base branch of the
+open pull request whose head is the commit you sign off, when that base is
+`trunk` or a `release/*` branch, and `trunk` otherwise (no pull request yet, or a
+stacked pull request into another feature branch). If that diff has no
 Rust-affecting files ([the list below](#branches-with-no-rust-changes-are-fast-tracked)),
 Rust lint/build/unit tests are skipped and the sign-off status is
 still posted (docs/YAML-only changes — and for a branch in this

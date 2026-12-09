@@ -67,8 +67,11 @@
 #                     SIGNOFF_STEP_BUDGET_GRACE_SECONDS (default: 120) of it is
 #                     classified as signalled and publishes no verdict (#13843).
 #
-# Targeted pre-lint always diffs against trunk (not configurable).
-# When the branch has no Rust-affecting changes vs trunk (.rs, Cargo.toml,
+# Targeted pre-lint diffs against the base branch: the base of the open pull
+# request whose head is the signed-off commit when that base is trunk or a
+# release branch, and trunk otherwise (no pull request, a failed lookup, or a
+# stacked pull request's parent branch).
+# When the branch has no Rust-affecting changes vs the base (.rs, Cargo.toml,
 # Cargo.lock, rust-toolchain*, .cargo/*, clippy/rustfmt/nextest/layers config,
 # the lint guards, the root Makefile), Rust lint/build/tests are skipped
 # (both local and remote); the sign-off status is still posted.
@@ -339,12 +342,54 @@ ensure_clean_and_pushed() {
 
 # --- branch → package mapping (targeted pre-lint) ----------------------------
 
-# Targeted pre-lint always diffs against trunk (fixed, not configurable).
-readonly LINT_BASE_BRANCH="trunk"
+# The branch that the targeted pre-lint and the Rust-changes skip diff against.
+# resolve_lint_base_branch sets it before the checks run; trunk is the default.
+LINT_BASE_BRANCH="trunk"
 
-# Resolve trunk to a local git/jj ref usable with merge-base / jj diff.
+# True for a branch whose every commit passed the merge gate: trunk and the
+# release branches. Only such a base may stand in for trunk. A diff against it
+# leaves out nothing that was never checked, which the Rust-changes skip relies
+# on. A stacked pull request's parent branch has no such guarantee.
+is_gated_base_branch() {
+  [[ "$1" == "trunk" || "$1" =~ ^release/[0-9A-Za-z._-]+$ ]]
+}
+
+# Set LINT_BASE_BRANCH to the base of the open pull request whose head is the
+# commit being signed off, when that base is a gated branch. A pull request into
+# a release branch is diffed against the release branch: against trunk, its diff
+# also holds every change the release branch took since it was cut, so the
+# targeted pre-lint selects most of the workspace. Keeps trunk when there is no
+# such pull request, the lookup fails, open pull requests disagree on the base,
+# or the base is not a gated branch.
+resolve_lint_base_branch() {
+  local revision="$1" sha repo bases base_list
+  sha=$(revision_sha "$revision" 2>/dev/null) || return 0
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 0
+  command -v gh >/dev/null 2>&1 || return 0
+  # repo_slug exits on failure; the command substitution confines that exit.
+  repo=$(repo_slug 2>/dev/null) || return 0
+  bases=$(gh api "repos/${repo}/commits/${sha}/pulls" \
+    --jq "[.[] | select(.state == \"open\" and .head.sha == \"${sha}\") | .base.ref] | unique | join(\" \")" \
+    2>/dev/null) || { debug "could not look up the pull request for ${sha:0:12} — diffing against trunk"; return 0; }
+  read -ra base_list <<<"$bases"
+  if (( ${#base_list[@]} == 0 )); then
+    debug "no open pull request has ${sha:0:12} as its head — diffing against trunk"
+    return 0
+  fi
+  if (( ${#base_list[@]} > 1 )); then
+    info "Open pull requests with head ${sha:0:12} have different base branches (${bases}) — diffing against trunk"
+    return 0
+  fi
+  if ! is_gated_base_branch "${base_list[0]}"; then
+    info "The pull request's base branch '${base_list[0]}' is not trunk or a release branch — diffing against trunk"
+    return 0
+  fi
+  LINT_BASE_BRANCH="${base_list[0]}"
+}
+
+# Resolve LINT_BASE_BRANCH to a local git/jj ref usable with merge-base / jj diff.
 # Fails if the ref isn't present locally (caller may fall back to API).
-resolve_local_trunk_ref() {
+resolve_local_base_ref() {
   if [[ "$VCS" == "jj" ]]; then
     if jj --color=never --no-pager log \
       -r "remote_bookmarks(exact:\"${LINT_BASE_BRANCH}\", remote=exact:\"${TARGET_REMOTE}\")" \
@@ -380,7 +425,7 @@ github_compare_files() {
 
   repo=$(repo_slug) || return 1
 
-  # three-dot compare: merge-base of trunk...head → head (same as a PR diff).
+  # three-dot compare: merge-base of base...head → head (same as a PR diff).
   # GitHub caps the files list at 300; when truncated, skip targeted pre-lint
   # rather than linting an incomplete package set.
   # Emit the file count, then both paths of each rename and other filenames.
@@ -405,16 +450,16 @@ github_compare_files() {
   printf '%s\n' "$rest"
 }
 
-# List paths changed on this branch relative to the merge-base with trunk.
+# List paths changed on this branch relative to the merge-base with LINT_BASE_BRANCH.
 # With a dirty tree (signoff -f), includes uncommitted working-tree changes when
 # using local git. Falls back to the GitHub compare API on shallow clones
 # (remote sign-off).
-changed_files_vs_trunk() {
+changed_files_vs_base() {
   local revision="$1"
   local base_ref base_sha head_sha files
 
   if [[ "$VCS" == "jj" ]]; then
-    if base_ref=$(resolve_local_trunk_ref); then
+    if base_ref=$(resolve_local_base_ref); then
       # `jj diff --from A --to B` is the branch delta; working-copy edits on an
       # empty @ parent are already in `revision` when current_revision selected @.
       # Name-only emits rename destinations. The reverse diff supplies their
@@ -425,15 +470,15 @@ changed_files_vs_trunk() {
       } | sort -u || return 1
       return 0
     fi
-    debug "JJ trunk not local — trying GitHub compare API"
+    debug "JJ ${LINT_BASE_BRANCH} not local — trying GitHub compare API"
     head_sha=$(revision_sha "$revision") || return 1
     github_compare_files "$head_sha"
     return
   fi
 
-  if base_ref=$(resolve_local_trunk_ref) \
+  if base_ref=$(resolve_local_base_ref) \
     && base_sha=$(git merge-base HEAD "$base_ref" 2>/dev/null); then
-    # No second revision → working tree vs trunk (covers committed + dirty -f).
+    # No second revision → working tree vs the base (covers committed + dirty -f).
     # Untracked files are invisible to `git diff` but still need package mapping
     # under `scripts/signoff -f` (dirty tree).
     {
@@ -443,7 +488,7 @@ changed_files_vs_trunk() {
     return 0
   fi
 
-  debug "merge-base with trunk unavailable (shallow clone?) — trying GitHub compare API"
+  debug "merge-base with ${LINT_BASE_BRANCH} unavailable (shallow clone?) — trying GitHub compare API"
   head_sha=$(git rev-parse HEAD) || return 1
   files=$(github_compare_files "$head_sha") || return 1
   printf '%s\n' "$files"
@@ -527,7 +572,7 @@ for spec in sorted(found):
 '
 }
 
-# Resolve workspace packages touched by the current branch vs trunk. Prints a
+# Resolve workspace packages touched by the current branch vs LINT_BASE_BRANCH. Prints a
 # space-separated list, or nothing if there are no package changes.
 changed_workspace_packages() {
   local revision="$1"
@@ -535,7 +580,7 @@ changed_workspace_packages() {
 
   info "Diff base for targeted pre-lint: ${LINT_BASE_BRANCH}"
 
-  if ! files=$(changed_files_vs_trunk "$revision"); then
+  if ! files=$(changed_files_vs_base "$revision"); then
     info "Could not list changed files vs ${LINT_BASE_BRANCH} — skipping targeted pre-lint"
     return 0
   fi
@@ -845,7 +890,7 @@ post_pending_status() {
 # and docs/dev/ci_signoff.md explains why each path is here.
 RUST_AFFECTING_PATH_PATTERN='(^(crates|bin|tools|vendor)/|\.(rs|snap|proto)$|(^|/)Cargo\.(toml|lock)$|(^|/)rust-toolchain(\.toml)?$|(^|/)\.cargo/|(^|/)\.?(clippy|rustfmt)\.toml$|(^|/)nextest\.toml$|(^|/)layers\.toml$|^scripts/(test_)?check_(crate_layers|table_layers|runtime_http_features|rust_gate_paths|module_reachability|fork_patches|bench_mysql_load_nulls|cayenne_data_path_fs)\.py$|^scripts/cayenne_data_path_fs_allowlist\.json$|^scripts/(test_)?rust_guard_common\.py$|^scripts/(test_)?nextest_build_targets\.py$|^docs/dev/fork_patches\.md$|^(Makefile|version\.txt)$|^test/tpc-bench/(Makefile|mysql-null-spec\.awk)$|^test/tls/|^test/spicepods/tpch/sf1/accelerated/postgres\[catalog\]\[changes\]\.yaml$|^test/source_versions\.json$|^\.schema/spicepod\.schema\.json$)'
 
-# True when the branch delta vs trunk can affect Rust lint/build/tests.
+# True when the branch delta vs LINT_BASE_BRANCH can affect Rust lint/build/tests.
 # Prints nothing. Exit 0 = has Rust-affecting changes (or unknown — run checks).
 # Exit 1 = no such paths in the changed set → safe to skip.
 # Unknown (diff unavailable) returns 0 so we never skip when we can't tell.
@@ -853,7 +898,7 @@ branch_has_rust_changes() {
   local revision="$1"
   local files
 
-  if ! files=$(changed_files_vs_trunk "$revision"); then
+  if ! files=$(changed_files_vs_base "$revision"); then
     debug "could not list changed files — assuming Rust changes (will run checks)"
     return 0
   fi
@@ -1996,7 +2041,7 @@ run_targeted_tests() {
 # queue, so it deliberately isn't part of the local sign-off.
 #
 # Fail-fast order:
-#   0. Skip all Rust work when the branch has no Rust-affecting files vs trunk
+#   0. Skip all Rust work when the branch has no Rust-affecting files vs the base branch
 #   0b. Refuse a branch whose Makefile has no rule for a target the gate invokes
 #   1. Targeted lint on packages touched by the branch (fast feedback)
 #   2. Targeted unit tests for those packages (fast feedback)
@@ -2016,6 +2061,10 @@ run_checks() {
   local revision="${1:-}"
   local packages=""
   local features=""
+
+  if [[ -n "$revision" ]]; then
+    resolve_lint_base_branch "$revision"
+  fi
 
   # Non-Rust-only changes (docs, YAML, scripts, …): still attest, but skip the
   # expensive lint/build/test gate. Unknown diffs fall through and run checks.
@@ -3251,14 +3300,14 @@ Maintainers:
   scripts/signoff install --yes  Apply it (needs admin on the repo)
 
 Checks (when verify is on):
-  0. If the branch has no Rust-affecting files vs trunk (.rs, Cargo.toml/lock,
+  0. If the branch has no Rust-affecting files vs its base (.rs, Cargo.toml/lock,
      rust-toolchain*, .cargo/*, clippy/rustfmt/nextest/layers config, the lint
      guards, the root Makefile) → skip Rust lint/build/tests (still posts
      status)
   0b. Refuse the run when this branch's Makefile has no rule for a target the
      gate invokes — a branch based before the target was added would otherwise
      build for hours and then die on it
-  1. Targeted lint of crates touched by this branch vs trunk
+  1. Targeted lint of crates touched by this branch vs its base
      (make lint-rust PACKAGES="…") — fail-fast feedback
   2. Targeted unit tests for those crates (make nextest-packages PACKAGES="…")
   3. Full workspace lint (make lint-rust)
