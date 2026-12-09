@@ -24,6 +24,7 @@ use crate::cluster::partition::service::PartitionService;
 #[cfg(not(windows))]
 use crate::config::ClusterRole;
 use crate::config::Config;
+use crate::config::Role;
 use crate::datafusion::builder::{CayenneOptimizerRules, OutputPreview};
 use crate::datafusion::udf::register_udfs;
 use crate::{
@@ -371,6 +372,17 @@ impl RuntimeBuilder {
         document_parse::register_all().await;
 
         let query = spicepod_rt.query.clone().unwrap_or_default();
+        // A resolved cluster configuration carries the `--role` it was resolved
+        // from; a runtime built without one takes the role from its config.
+        let role = self.resolved_cluster_config.as_ref().map_or_else(
+            || self.runtime_config.cluster.effective_role(),
+            ResolvedClusterConfig::role,
+        );
+        if role == Role::Sidecar {
+            tracing::info!(
+                "Starting as a sidecar. Remote Spice reads use Substrait plans created locally."
+            );
+        }
 
         let memory_limit = parse_memory_limit(query.memory_limit.clone());
         let target_partitions = query.target_partitions;
@@ -794,6 +806,7 @@ impl RuntimeBuilder {
         )
         .memory_limit(memory_limit)
         .target_partitions(target_partitions)
+        .role(role)
         .max_concurrent_queries(max_concurrent_queries)
         .prefer_hash_join(query.prefer_hash_join)
         .eager_aggregation(query.eager_aggregation)

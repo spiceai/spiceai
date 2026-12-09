@@ -28,7 +28,10 @@ use super::{
 use crate::accelerated::AcceleratedTable;
 use crate::cluster::ExecutorRegistry;
 use crate::cluster::ResolvedClusterConfig;
-use crate::{config::ClusterRole, status};
+use crate::{
+    config::{ClusterRole, Role},
+    status,
+};
 use crate::{dataaccelerator::AcceleratorEngineRegistry, datafusion::SPICE_SCP_SCHEMA};
 use cache::Caching;
 #[cfg(not(windows))]
@@ -349,6 +352,7 @@ pub struct DataFusionBuilder {
     accelerator_engine_registry: Arc<AcceleratorEngineRegistry>,
     memory_limit: Option<u64>,
     target_partitions: Option<usize>,
+    role: Role,
     prefer_hash_join: Option<bool>,
     eager_aggregation: Option<bool>,
     eager_aggregation_min_reduction_factor: Option<usize>,
@@ -483,6 +487,7 @@ impl DataFusionBuilder {
             accelerator_engine_registry,
             memory_limit: None,
             target_partitions: None,
+            role: Role::default(),
             prefer_hash_join: None,
             eager_aggregation: None,
             eager_aggregation_min_reduction_factor: None,
@@ -593,6 +598,14 @@ impl DataFusionBuilder {
     #[must_use]
     pub fn target_partitions(mut self, target_partitions: Option<usize>) -> Self {
         self.target_partitions = target_partitions;
+        self
+    }
+
+    /// The `--role` this runtime started with, which selects the defaults for
+    /// settings the Spicepod leaves unset.
+    #[must_use]
+    pub fn role(mut self, role: Role) -> Self {
+        self.role = role;
         self
     }
 
@@ -991,7 +1004,11 @@ impl DataFusionBuilder {
             // pod with a CPU request and no limit would fan every query out
             // across the whole node. Size from the CPU budget instead, which is
             // the same number wherever detection was already correct.
-            let target_partitions = cpu_budget::cpu_budget().target_partitions();
+            let budget = cpu_budget::cpu_budget();
+            let target_partitions = match self.role {
+                Role::Sidecar => budget.sidecar_target_partitions(),
+                Role::Server | Role::Scheduler | Role::Executor => budget.target_partitions(),
+            };
             config = config.with_target_partitions(target_partitions);
             tracing::info!(
                 target_partitions,
@@ -1184,7 +1201,9 @@ impl DataFusionBuilder {
         )));
 
         if matches!(
-            self.cluster_config.as_ref().and_then(|cfg| cfg.role()),
+            self.cluster_config
+                .as_ref()
+                .and_then(|cfg| cfg.effective_role()),
             Some(ClusterRole::Scheduler)
         ) {
             // Pushes partial aggregates into per-executor Flight SQL. Checked
@@ -1466,6 +1485,11 @@ impl DataFusionBuilder {
             ),
         )));
 
+        ctx.state_ref()
+            .write()
+            .config_mut()
+            .set_extension(Arc::new(super::PlansGeneration(0)));
+
         DataFusion {
             runtime_status: self.status,
             ctx: Arc::new(ctx),
@@ -1476,6 +1500,8 @@ impl DataFusionBuilder {
             ddl_extension_store,
             datafusion_ref,
             caching,
+            plans_generation: TokioRwLock::new(0),
+            federated_templates: super::federated_template::FederatedTemplates::default(),
             results_cache_warmer: self.results_cache_warmer.unwrap_or_else(|| {
                 super::query::ResultsCacheWarmer::new_unloaded(
                     self.results_cache_warmup_store
@@ -1525,6 +1551,7 @@ impl DataFusionBuilder {
             metrics: self.metrics,
             resource_monitor: self.resource_monitor,
             cluster_config: self.cluster_config.unwrap_or_default(),
+            role: self.role,
             scheduler_server: RwLock::new(None),
             executor: RwLock::new(None),
             executor_stream_registry: RwLock::new(None),

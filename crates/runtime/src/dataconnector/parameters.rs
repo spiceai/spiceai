@@ -33,7 +33,7 @@ use runtime_checkpoint_api::{
     BlobCheckpointStore, CheckpointError, debezium::DebeziumCheckpointStore,
     kafka::KafkaCheckpointStore, mongodb::MongoCheckpointStore, mysql_binlog::MySqlBinlogStore,
 };
-use runtime_component::dataset::DatasetSpec;
+use runtime_component::{Role, dataset::DatasetSpec};
 use token_provider::registry::TokenProviderRegistry;
 use tokio::{runtime::Handle, sync::RwLock};
 
@@ -106,6 +106,10 @@ impl ConnectorContext for RuntimeConnectorContext {
 
     fn runtime_status(&self) -> Arc<crate::status::RuntimeStatus> {
         self.runtime.status()
+    }
+
+    fn role(&self) -> Role {
+        self.runtime.role()
     }
 
     fn http_rate_control_registry(&self) -> Arc<HttpRateControlRegistry> {
