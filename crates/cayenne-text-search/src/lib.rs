@@ -37,6 +37,8 @@ limitations under the License.
 
 #![deny(missing_docs)]
 
+pub mod query;
+
 use std::collections::BTreeMap;
 use std::ops::Range;
 
