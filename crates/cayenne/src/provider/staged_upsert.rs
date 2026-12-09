@@ -189,6 +189,19 @@ impl CayenneStagedUpsert {
         // `apply_prepared_on_conflict_in_txn` — so re-enable just the in-memory
         // promotion, which `finish` performs via `publish_prepared_on_conflict_deletions`.
         publish.publish_as_protected_snapshot = true;
+        // The inline tombstone commits active in the record that makes its
+        // replacement live, as `PreparedResolvedAppend` commits it: a replica
+        // serves the catalog alone, so an inactive one would show the old
+        // inline row beside its replacement until a later write flipped it.
+        // The fused commit runs under this table's listing fence, so the
+        // writer's own scans still see both change together.
+        if let Some(tombstone) = publish
+            .durable_payload
+            .as_mut()
+            .and_then(|payload| payload.inline_tombstone.as_mut())
+        {
+            tombstone.published = true;
+        }
         let manifest = self
             .table
             .new_protected_snapshot_manifest(&self.new_snapshot_id, publish.snapshot_sequence)
