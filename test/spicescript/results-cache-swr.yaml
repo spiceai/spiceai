@@ -55,7 +55,7 @@ steps:
   - http: { method: POST, path: /v1/sql, body: SELECT val FROM no_such_table }
     expect: { status: 400, headers: { spice-instance-id: '${instance.id}' }, lacks-headers: [age] }
   - http: { path: /v1/no_such_path }
-    expect: { status: 404, headers: { spice-instance-id: '${instance.id}' } }
+    expect: { status: 404, lacks-headers: [spice-instance-id] }
 
   # The same through a Flight SQL prepared statement: served stale past
   # item_ttl and revalidated with its own bound value, it always holds the row

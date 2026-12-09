@@ -14,8 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! The instance that served a response, named on every HTTP and Arrow Flight
-//! response so a caller behind a load balancer can tell which replica answered.
+//! The instance that served a response, named on HTTP and Arrow Flight responses
+//! to callers that were not refused by authentication or the request-origin
+//! check, so a caller behind a load balancer can tell which replica answered.
 
 use std::sync::LazyLock;
 
@@ -57,8 +58,8 @@ fn invalid_instance_id_message(instance_id: &str) -> String {
 
 /// Names this instance on a response, under [`SPICE_INSTANCE_ID_HEADER`].
 ///
-/// Called by the outermost layer of each protocol's server, so failures, and
-/// on HTTP responses that match no route, carry it too.
+/// Each protocol's server calls it on responses to callers that authentication
+/// and the request-origin check did not refuse, failures included.
 pub fn attach_instance_id(headers: &mut HeaderMap) {
     if let Some(value) = INSTANCE_ID_HEADER_VALUE.as_ref() {
         headers.insert(

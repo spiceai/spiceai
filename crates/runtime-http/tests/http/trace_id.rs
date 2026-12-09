@@ -96,7 +96,9 @@ async fn post_sql(
 /// gets one too — the id is written by the layer wrapping every route, below
 /// the point a handler's error becomes a response, so the query most worth
 /// correlating is not the one that loses its id. Each query gets its own. Both
-/// also name the instance that served them, as does a path no route matches.
+/// also name the instance that served them. A path no route matches and a
+/// request from an origin the runtime refuses never reach authentication, so
+/// they name no instance.
 #[tokio::test]
 async fn http_returns_the_trace_id_for_a_query_and_for_a_failure() -> Result<(), String> {
     let _tracing = init_tracing(Some("integration=debug,info"));
@@ -138,12 +140,23 @@ async fn http_returns_the_trace_id_for_a_query_and_for_a_failure() -> Result<(),
                 .expect("the request reaches the runtime");
             assert_eq!(unrouted.status(), reqwest::StatusCode::NOT_FOUND);
             assert_eq!(
-                unrouted
-                    .headers()
-                    .get(SPICE_INSTANCE_ID_HEADER)
-                    .and_then(|value| value.to_str().ok()),
-                Some(util::instance_id::instance_id()),
-                "a path that matches no route must name the instance too"
+                unrouted.headers().get(SPICE_INSTANCE_ID_HEADER),
+                None,
+                "a path that matches no route must not name the instance"
+            );
+
+            let refused_origin = Client::new()
+                .post(format!("{base_url}/v1/sql"))
+                .header(reqwest::header::ORIGIN, "https://evil.example")
+                .body("SELECT 1 AS n")
+                .send()
+                .await
+                .expect("the request reaches the runtime");
+            assert_eq!(refused_origin.status(), reqwest::StatusCode::FORBIDDEN);
+            assert_eq!(
+                refused_origin.headers().get(SPICE_INSTANCE_ID_HEADER),
+                None,
+                "a request the origin check refused must not name the instance"
             );
 
             rt.shutdown().await;
