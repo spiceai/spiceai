@@ -34,7 +34,7 @@ use runtime_checkpoint_api::{
     BlobCheckpointStore, CheckpointError, debezium::DebeziumCheckpointStore,
     kafka::KafkaCheckpointStore, mongodb::MongoCheckpointStore, mysql_binlog::MySqlBinlogStore,
 };
-use runtime_component::dataset::DatasetSpec;
+use runtime_component::{Role, dataset::DatasetSpec};
 use runtime_parameters::Parameters;
 use token_provider::registry::TokenProviderRegistry;
 use tokio::runtime::Handle;
@@ -83,6 +83,9 @@ pub trait ConnectorContext: Send + Sync {
     /// will not be retried keeps the resolved [`runtime_status::RuntimeStatus`]
     /// after the call — never this context.
     fn runtime_status(&self) -> Arc<runtime_status::RuntimeStatus>;
+
+    /// The `--role` the runtime started with. A Spicepod reload cannot change it.
+    fn role(&self) -> Role;
 
     /// The process-wide per-origin HTTP rate-control registry, so connectors
     /// sharing an origin share one limiter.

@@ -19,7 +19,7 @@ use axum::http::HeaderMap;
 use opentelemetry::trace::{SpanId, TraceId};
 
 const MAX_VERSION: u8 = 254;
-const TRACEPARENT_HEADER: &str = "traceparent";
+pub const TRACEPARENT_HEADER: &str = "traceparent";
 
 /// Represents W3C `traceparent` header values.
 pub struct TraceParent {
