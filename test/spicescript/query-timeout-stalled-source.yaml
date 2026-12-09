@@ -1,0 +1,47 @@
+name: query-timeout-stalled-source
+duration: 19s
+description: >
+  A federated MySQL query whose source stops answering fails at
+  `runtime.query.timeout` (5 s), well before the step's own 30 s bound, with
+  the timeout error; while such queries wait, `SELECT 2` still answers. After
+  the network heals, the dataset answers as MySQL does.
+
+sources:
+  src: { kind: mysql, partitionable: true }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: query-timeout-stalled-source
+  runtime:
+    query: { timeout: 5s }
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - { from: 'mysql:t', name: t, params: '${sources.src.params}' }
+
+defaults:
+  expect: { oracle: src }
+  query-timeout: 30s
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id int PRIMARY KEY, v int);
+        INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+  - start: {}
+  - query: SELECT id, v FROM t
+  - partition-source: src
+  # A query that needs no source keeps answering while the stalled queries wait.
+  - background:
+      id: select-2
+      query: SELECT 2 AS two
+      expect: { two: '2' }
+      every: 200ms
+  - query: SELECT id, v FROM t
+    expect-error: exceeded the configured timeout of 5s
+  - query: SELECT id, v FROM t WHERE v > 10
+    expect-error: exceeded the configured timeout of 5s
+  - stop-background: { id: select-2 }
+  - heal-source: src
+  - query: SELECT id, v FROM t
+    eventually: 60s

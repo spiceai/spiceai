@@ -1,0 +1,43 @@
+# Known failing: over a Cayenne acceleration, Flight SQL GetFlightInfo
+# advertises schema metadata (`spice.inferred_primary_key`,
+# `spice.inferred_sort_columns`, `spice.inferred_table_bytes`) that the DoGet
+# stream does not carry, so the two schemas differ. Federated, they agree.
+name: flightsql-cayenne-schema-metadata
+duration: 4s
+description: >
+  A Flight SQL query, plain or prepared, streams the schema its FlightInfo
+  advertises, metadata included, over a federated table and a Cayenne
+  acceleration.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  federated: {}
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: flightsql-cayenne-schema-metadata
+  datasets:
+    - { from: 'postgres:public.t', name: t, params: '${sources.src.params}' }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id int PRIMARY KEY, amount numeric(10,2), s text);
+        INSERT INTO t SELECT i, i * 0.5, 's' || i FROM generate_series(1, 200) i;
+  - start: {}
+  - query: SELECT id, s FROM t WHERE id = 25
+    protocols: [flightsql]
+  - query: SELECT id, amount FROM t WHERE amount = 12.50
+    protocols: [flightsql]
+  - query: SELECT id, amount FROM t WHERE amount = $1
+    parameters: [12.5]
+    oracle-sql: SELECT id, amount FROM t WHERE amount = 12.50
+    protocols: [flightsql]

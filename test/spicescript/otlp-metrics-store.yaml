@@ -1,0 +1,137 @@
+name: otlp-metrics-store
+duration: 6s
+description: >
+  OTLP/HTTP JSON posted to `/v1/metrics` lands in one `otlp_metrics: all`
+  store table on Cayenne: a gauge, a cumulative integer counter with values
+  past 2^53 and a reset, and a delta histogram, one row per data point. A
+  retried export adds no rows (the primary key is `(time_unix_nano,
+  series_hash)`). `increase` and `rate` count a reset as a restart from 0 and
+  stay exact past 2^53; `histogram_quantile` sums buckets across rows and
+  interpolates as Prometheus does. An invalid body gets 400 and a read-only
+  key 403, each with a `google.rpc.Status` JSON body. Expected values are
+  computed by hand from the posted points.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-metrics-store
+  runtime:
+    auth:
+      api-key:
+        enabled: true
+        keys: ['writer-key:rw', 'reader-key:ro']
+  datasets:
+    - from: sink:otel_metrics
+      name: otel_metrics
+      access: read_write
+      params: { otlp_metrics: all }
+      time_column: time_unix_nano
+      time_format: unix_nanos
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        primary_key: (time_unix_nano, series_hash)
+
+defaults:
+  api-key: writer-key
+
+steps:
+  - start: {}
+  # Points are 10 s apart from T0 = 1700000000 s. The counter reads
+  # 2^53+1, 2^53+3, 2^53+7, then resets to 5 and reaches 12: an increase of
+  # 2 + 4 + 5 + 7 = 18 (as Float64 the first three round to 2^53, 2^53+4 and
+  # 2^53+8, which would give 20). The two histogram points sum to bucket
+  # counts [10, 60, 25, 5] over bounds [0.1, 0.5, 1.0].
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: &export |
+        {"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"shop"}}]},"scopeMetrics":[{"scope":{"name":"spicescript"},"metrics":[
+          {"name":"temp","gauge":{"dataPoints":[
+            {"timeUnixNano":"1700000000000000000","asDouble":20.5,"attributes":[{"key":"host","value":{"stringValue":"a"}}]},
+            {"timeUnixNano":"1700000010000000000","asDouble":21.0,"attributes":[{"key":"host","value":{"stringValue":"a"}}]}]}},
+          {"name":"requests","sum":{"aggregationTemporality":2,"isMonotonic":true,"dataPoints":[
+            {"startTimeUnixNano":"1699999990000000000","timeUnixNano":"1700000000000000000","asInt":"9007199254740993"},
+            {"startTimeUnixNano":"1699999990000000000","timeUnixNano":"1700000010000000000","asInt":"9007199254740995"},
+            {"startTimeUnixNano":"1699999990000000000","timeUnixNano":"1700000020000000000","asInt":"9007199254740999"},
+            {"startTimeUnixNano":"1700000025000000000","timeUnixNano":"1700000030000000000","asInt":"5"},
+            {"startTimeUnixNano":"1700000025000000000","timeUnixNano":"1700000040000000000","asInt":"12"}]}},
+          {"name":"latency","unit":"s","histogram":{"aggregationTemporality":1,"dataPoints":[
+            {"startTimeUnixNano":"1699999990000000000","timeUnixNano":"1700000000000000000","count":"50","sum":20.0,"explicitBounds":[0.1,0.5,1.0],"bucketCounts":["5","30","10","5"]},
+            {"startTimeUnixNano":"1700000000000000000","timeUnixNano":"1700000010000000000","count":"50","sum":20.0,"explicitBounds":[0.1,0.5,1.0],"bucketCounts":["5","30","15","0"]}]}}
+        ]}]}]}
+    expect: { status: 200 }
+  - query: SELECT metric_name, metric_type, temporality, is_monotonic, count(*) AS n FROM otel_metrics GROUP BY metric_name, metric_type, temporality, is_monotonic ORDER BY metric_name
+    expect: &stored { rows: [[latency, histogram, delta, null, '2'], [requests, sum, cumulative, 'true', '5'], [temp, gauge, null, null, '2']] }
+    eventually: 30s
+  - query: SELECT time_unix_nano, value_int FROM otel_metrics WHERE metric_name = 'requests' ORDER BY time_unix_nano
+    expect:
+      rows:
+        - ['1700000000000000000', '9007199254740993']
+        - ['1700000010000000000', '9007199254740995']
+        - ['1700000020000000000', '9007199254740999']
+        - ['1700000030000000000', '5']
+        - ['1700000040000000000', '12']
+    comparison: exact
+  - query: SELECT json_get_str(attributes, 'host') AS host, value_double FROM otel_metrics WHERE metric_name = 'temp' ORDER BY time_unix_nano
+    expect: { rows: [[a, '20.5'], [a, '21.0']] }
+
+  # The same export again, as a client retries it: no new rows.
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: *export
+    expect: { status: 200 }
+  - query: SELECT count(*) AS n FROM otel_metrics
+    expect: { rows: [['9']] }
+    consistently: 5s
+
+  # A counter reset counts as a restart from 0; integer arithmetic stays exact.
+  - query: SELECT increase(value_int, time_unix_nano) AS inc FROM otel_metrics WHERE metric_name = 'requests'
+    expect: { rows: [['18']] }
+    comparison: exact
+  - query: SELECT increase(value_int, time_unix_nano) AS inc FROM otel_metrics WHERE metric_name = 'requests' AND time_unix_nano <= 1700000020000000000
+    expect: { rows: [['6']] }
+    comparison: exact
+  # 18 over the 40 s between the first and last sample.
+  - query: SELECT rate(value_int, time_unix_nano) AS r FROM otel_metrics WHERE metric_name = 'requests'
+    expect: { rows: [['0.45']] }
+  # Cumulative counts [10, 70, 95, 100]. q = 0.99 falls in the +Inf bucket,
+  # so the highest finite bound (1.0); q = 0.9 is 0.5 + 0.5 * 20/25; q = 0.5
+  # is 0.1 + 0.4 * 40/60.
+  - query: >
+      SELECT histogram_quantile(0.99, explicit_bounds, bucket_counts) AS p99,
+             histogram_quantile(0.9, explicit_bounds, bucket_counts) AS p90,
+             histogram_quantile(0.5, explicit_bounds, bucket_counts) AS p50
+      FROM otel_metrics WHERE metric_name = 'latency'
+    expect: { rows: [['1.0', '0.9', '0.36666666666666664']] }
+
+  # Errors are `google.rpc.Status` bodies: INVALID_ARGUMENT is 3 and
+  # PERMISSION_DENIED is 7.
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics": "not a list"}'
+    expect:
+      status: 400
+      json:
+        - { pointer: /code, equals: 3 }
+        - { pointer: /message, type: string }
+  - http:
+      path: /v1/metrics
+      method: POST
+      api-key: reader-key
+      headers: { content-type: application/json }
+      body: *export
+    expect:
+      status: 403
+      json:
+        - { pointer: /code, equals: 7 }
+        - { pointer: /message, type: string }
+  - query: SELECT metric_name, metric_type, temporality, is_monotonic, count(*) AS n FROM otel_metrics GROUP BY metric_name, metric_type, temporality, is_monotonic ORDER BY metric_name
+    expect: *stored

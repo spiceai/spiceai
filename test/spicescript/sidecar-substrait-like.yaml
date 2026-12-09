@@ -1,0 +1,87 @@
+name: sidecar-substrait-like
+duration: 6s
+description: >
+  Through a sidecar, which sends its plans to the upstream as Substrait,
+  LIKE and ILIKE filters (an escaped `_` or `%`, an explicit ESCAPE, a
+  pattern that is a cast) answer as PostgreSQL does and as the upstream
+  answers the same SQL, over a federated table and a Cayenne acceleration.
+  The Substrait `like` and `ilike` functions become LIKE and ILIKE
+  expressions, not calls to a scalar function of that name that a source
+  may not have.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  cayenne: cayenne-file
+  federated: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-substrait-like-upstream
+  datasets:
+    - { from: 'postgres:public.t', name: t, params: '${sources.src.params}' }
+
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-substrait-like-app
+    datasets:
+      - from: spice.ai:t
+        name: t
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id int PRIMARY KEY, s text);
+        INSERT INTO t VALUES (1, 'a_b'), (2, 'a%b'), (3, E'a\\b'), (4, 'A_B'), (5, 'axb'), (6, '1'), (7, 'ab');
+  - start: {}
+  - query: SELECT count(*) AS n FROM t
+    eventually: 60s
+  # PostgreSQL, the upstream and the sidecar all take backslash as the default
+  # LIKE escape.
+  - query: SELECT id, s FROM t WHERE s LIKE 'a\_b'
+    on: upstream
+    id: escaped-underscore
+  - query: SELECT id, s FROM t WHERE s LIKE 'a\_b'
+  - query: SELECT id, s FROM t WHERE s LIKE 'a\_b'
+    expect: { same-as: escaped-underscore }
+  - query: SELECT id, s FROM t WHERE s ILIKE 'a_b'
+    on: upstream
+    id: ilike
+  - query: SELECT id, s FROM t WHERE s ILIKE 'a_b'
+  - query: SELECT id, s FROM t WHERE s ILIKE 'a_b'
+    expect: { same-as: ilike }
+  - query: SELECT id, s FROM t WHERE s LIKE 'a\%b' ESCAPE '\'
+    on: upstream
+    id: explicit-escape
+  - query: SELECT id, s FROM t WHERE s LIKE 'a\%b' ESCAPE '\'
+  - query: SELECT id, s FROM t WHERE s LIKE 'a\%b' ESCAPE '\'
+    expect: { same-as: explicit-escape }
+  - query: SELECT id, s FROM t WHERE s LIKE 'a\\b'
+    on: upstream
+    id: escaped-backslash
+  - query: SELECT id, s FROM t WHERE s LIKE 'a\\b'
+  - query: SELECT id, s FROM t WHERE s LIKE 'a\\b'
+    expect: { same-as: escaped-backslash }
+  - query: SELECT id, s FROM t WHERE s LIKE CAST(1 AS VARCHAR)
+    oracle-sql: SELECT id, s FROM t WHERE s LIKE CAST(1 AS text)
+    on: upstream
+    id: cast-pattern
+  - query: SELECT id, s FROM t WHERE s LIKE CAST(1 AS VARCHAR)
+    oracle-sql: SELECT id, s FROM t WHERE s LIKE CAST(1 AS text)
+  - query: SELECT id, s FROM t WHERE s LIKE CAST(1 AS VARCHAR)
+    expect: { same-as: cast-pattern }
+  - query: SELECT id, s FROM t WHERE s NOT ILIKE 'a%'
+    on: upstream
+    id: not-ilike
+  - query: SELECT id, s FROM t WHERE s NOT ILIKE 'a%'
+  - query: SELECT id, s FROM t WHERE s NOT ILIKE 'a%'
+    expect: { same-as: not-ilike }
