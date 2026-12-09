@@ -173,10 +173,12 @@ function stubCore() {
  * Run a step's script.
  *
  * `statuses` maps a commit SHA to the `signoff` state it carries (omit for a
- * commit with no status), and `commits` maps a SHA to its parent SHAs.
+ * commit with no status), or to `{ state, description }` to set the status
+ * description too; `commits` maps a SHA to its parent SHAs, and `baseRef` is the
+ * pull request's base branch.
  */
 async function runScript({
-  script, statuses = {}, commits = {}, files = [], headSha = HEAD, baseSha = BASE,
+  script, statuses = {}, commits = {}, files = [], headSha = HEAD, baseSha = BASE, baseRef = 'trunk',
 }) {
   const { calls, core } = stubCore();
   const reads = [];
@@ -187,7 +189,9 @@ async function runScript({
       repos: {
         getCombinedStatusForRef: async ({ ref }) => {
           reads.push(ref);
-          const state = statuses[ref];
+          const entry = statuses[ref];
+          const { state, description = `sign-off reported ${state}` } =
+            typeof entry === 'object' ? entry : { state: entry };
           return {
             data: {
               statuses: [
@@ -200,7 +204,7 @@ async function runScript({
                       {
                         context: 'signoff',
                         state,
-                        description: `sign-off reported ${state}`,
+                        description,
                         creator: { login: 'claudespice' },
                       },
                     ]),
@@ -224,7 +228,7 @@ async function runScript({
       pull_request: {
         number: 1,
         head: { sha: headSha, repo: { full_name: 'spiceai/spiceai' } },
-        base: { sha: baseSha, repo: { full_name: 'spiceai/spiceai' } },
+        base: { sha: baseSha, ref: baseRef, repo: { full_name: 'spiceai/spiceai' } },
       },
     },
   };
@@ -422,6 +426,104 @@ test('an unsigned non-merge commit cannot inherit', async () => {
   });
   assert.equal(result.failed.length, 1);
   assert.match(result.failed[0], /not a two-parent merge/);
+});
+
+// --- A skipped sign-off covers only the bases it compared against -----------
+
+// scripts/signoff skips the Rust checks when the branch changes nothing
+// Rust-affecting against trunk or the pull request's base, and its status names
+// those bases. A pull request retargeted after that sign-off has a base the skip
+// never looked at.
+const skipped = (bases) => ({
+  state: 'success',
+  description: `Signed off by lukekim — no Rust changes vs ${bases} (lint/test skipped) in 3s`,
+});
+
+test('a sign-off that skipped against trunk fails a pull request retargeted to a release branch', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [HEAD]: skipped('trunk') },
+    baseRef: 'release/2.4',
+  });
+  assert.equal(result.failed.length, 1);
+  assert.equal(
+    result.failed[0],
+    `The sign-off on ${HEAD} skipped the Rust checks because it found no Rust-affecting ` +
+      "change against 'trunk', but this pull request's base is 'release/2.4', and it " +
+      'changes Rust-affecting files against that base (or that could not be checked). Run ' +
+      "make signoff on the pushed HEAD so it compares against 'release/2.4'. See " +
+      'docs/dev/ci_signoff.md.'
+  );
+  assert.deepEqual(result.notices, []);
+  assert.deepEqual(result.outputs, {});
+});
+
+test('a sign-off that skipped against a release branch fails a pull request retargeted to another', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [HEAD]: skipped('trunk or release/2.4') },
+    baseRef: 'release/2.5',
+  });
+  assert.equal(result.failed.length, 1);
+  assert.match(result.failed[0], /against 'trunk' or 'release\/2\.4', but this pull request's base is 'release\/2\.5'/);
+});
+
+test('a sign-off that skipped against the current base passes and records it', async () => {
+  for (const [bases, baseRef] of [['trunk', 'trunk'], ['trunk or release/2.4', 'release/2.4'], ['trunk or release/2.4', 'trunk']]) {
+    // eslint-disable-next-line no-await-in-loop
+    const result = await runScript({ script: inspectScript, statuses: { [HEAD]: skipped(bases) }, baseRef });
+    assert.deepEqual(result.failed, [], `${bases} / ${baseRef}`);
+    assert.equal(result.notices.length, 2, `${bases} / ${baseRef}`);
+    assert.match(result.notices[0], new RegExp(`includes this pull request's base '${baseRef.replace('/', '\\/')}'`));
+    assert.match(result.notices[1], /^Signed off by claudespice: /);
+  }
+});
+
+test('a sign-off that skipped before statuses named their bases counts as trunk only', async () => {
+  const legacy = { state: 'success', description: 'Signed off by lukekim — no Rust changes (lint/test skipped) in 3s' };
+  const onTrunk = await runScript({ script: inspectScript, statuses: { [HEAD]: legacy }, baseRef: 'trunk' });
+  assert.deepEqual(onTrunk.failed, []);
+  const onRelease = await runScript({ script: inspectScript, statuses: { [HEAD]: legacy }, baseRef: 'release/2.4' });
+  assert.equal(onRelease.failed.length, 1);
+  assert.match(onRelease.failed[0], /found no Rust-affecting change against 'trunk', but this pull request's base is 'release\/2\.4'/);
+});
+
+test('a skipped sign-off whose bases were cut from the status fails closed', async () => {
+  const truncated = { state: 'success', description: 'Signed off by lukekim — no Rust changes vs trunk or release/2' };
+  const result = await runScript({ script: inspectScript, statuses: { [HEAD]: truncated }, baseRef: 'trunk' });
+  assert.equal(result.failed.length, 1);
+  assert.match(result.failed[0], /because it does not name the base branches it compared against, but this pull request's base is 'trunk'/);
+});
+
+test('a sign-off that ran the Rust checks passes whatever the base', async () => {
+  const ran = { state: 'success', description: 'Signed off by lukekim — lint+test passed in 4418s' };
+  const result = await runScript({ script: inspectScript, statuses: { [HEAD]: ran }, baseRef: 'release/2.4' });
+  assert.deepEqual(result.failed, []);
+  assert.deepEqual(result.notices, ['Signed off by claudespice: Signed off by lukekim — lint+test passed in 4418s']);
+});
+
+test('an inherited sign-off that skipped against another base cannot be inherited', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [SIGNED]: skipped('trunk') },
+    commits: { [HEAD]: [SIGNED, BASE] },
+    baseRef: 'release/2.4',
+  });
+  assert.equal(result.failed.length, 1);
+  assert.match(result.failed[0], new RegExp(`^The sign-off on ${SIGNED} skipped the Rust checks`));
+  assert.deepEqual(result.outputs, {});
+});
+
+test('an inherited sign-off that skipped against the current base is inherited', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [SIGNED]: skipped('trunk or release/2.4') },
+    commits: { [HEAD]: [SIGNED, BASE] },
+    baseRef: 'release/2.4',
+  });
+  assert.deepEqual(result.failed, []);
+  assert.equal(result.outputs.inheritance_candidate, 'true');
+  assert.equal(result.outputs.signed_sha, SIGNED);
 });
 
 for (const filename of [

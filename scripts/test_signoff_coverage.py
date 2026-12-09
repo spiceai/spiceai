@@ -287,7 +287,12 @@ inherits = "dev"
         result = self.signoff()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual((self.root / "status").read_text().strip(), "success")
-        self.assertIn("no Rust changes (lint/test skipped)", result.stdout)
+        # The status names the base it compared against, which Attestation checks
+        # against the pull request's base (pr.yml, `Inspect developer sign-off`).
+        self.assertRegex(
+            (self.root / "description").read_text().strip(),
+            r"^Signed off by .+ — no Rust changes vs trunk \(lint/test skipped\) in \d+s$",
+        )
         self.assertFalse((self.root / "target").exists())
 
     def test_release_base_still_runs_rust_checks_changed_against_trunk(self):
@@ -329,6 +334,10 @@ inherits = "dev"
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual((self.root / "status").read_text().strip(), "success")
         self.assertIn("No Rust-affecting files changed vs trunk or release/1.0", result.stdout)
+        self.assertRegex(
+            (self.root / "description").read_text().strip(),
+            r"^Signed off by .+ — no Rust changes vs trunk or release/1\.0 \(lint/test skipped\) in \d+s$",
+        )
         self.assertFalse((self.root / "target").exists())
 
     def test_verify_reports_failure_without_a_status(self):
@@ -370,7 +379,7 @@ inherits = "dev"
         result = self.signoff(command="cmd_verify", args=("--verdict-file", str(self.root / "verdict")))
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.verdict("verdict")["verdict"], "success")
-        self.assertEqual(self.verdict("verdict")["description"], "no Rust changes (lint/test skipped)")
+        self.assertEqual(self.verdict("verdict")["description"], "no Rust changes vs trunk (lint/test skipped)")
 
     def test_verdict_file_records_a_classified_failure(self):
         self.write("crates/probe/src/lib.rs", "#[test] fn wrong_rows() { assert_eq!(2, 1); }\n")

@@ -397,6 +397,7 @@ jobs:
             const repo = context.repo.repo;
             const headSha = context.payload.pull_request.head.sha;
             const baseSha = context.payload.pull_request.base.sha;
+            const baseRef = context.payload.pull_request.base.ref;
             const maxInheritedMerges = 100;
 
             // 'signoff' matches the hardcoded STATUS_CONTEXT in scripts/signoff.
@@ -410,11 +411,70 @@ jobs:
               return signoff?.state === 'success' ? signoff : undefined;
             }
 
+            // A sign-off that skipped the Rust checks found no Rust-affecting change
+            // against the base branches its status names ("no Rust changes vs trunk or
+            // release/2.4 (lint/test skipped)", SIGNOFF_CHECK_SUMMARY in
+            // scripts/signoff). That covers the pull request only while its base is one
+            // of them: after a retarget the diff Attestation's own no-Rust check reads
+            // is against a branch the sign-off never compared, and reaching this step
+            // means that check did not fast-track the pull request. A sign-off that ran
+            // the Rust checks checked the whole tree, so its base does not matter.
+            // Returns the bases a skipped sign-off names, [] when its status says it
+            // skipped but cannot be read (a truncated description), or null when the
+            // checks ran.
+            function skippedBases(description) {
+              const text = description ?? '';
+              if (!/no Rust changes|lint\/test skipped/.test(text)) {
+                return null;
+              }
+              const named = /no Rust changes vs (\S+(?: or \S+)*) \(lint\/test skipped\)/.exec(text);
+              if (named) {
+                return named[1].split(' or ');
+              }
+              // A sign-off from before the status named its bases diffed against
+              // trunk alone.
+              if (/no Rust changes \(lint\/test skipped\)/.test(text)) {
+                return ['trunk'];
+              }
+              return [];
+            }
+
+            // Whether the sign-off on `sha` covers the pull request's current base;
+            // fails Attestation when it does not.
+            function coversBase(signoff, sha) {
+              const bases = skippedBases(signoff.description);
+              if (bases === null) {
+                return true;
+              }
+              if (bases.includes(baseRef)) {
+                core.notice(
+                  `The sign-off on ${sha} skipped the Rust checks with no Rust-affecting ` +
+                  `change against ${bases.map((base) => `'${base}'`).join(' or ')}, which ` +
+                  `includes this pull request's base '${baseRef}'.`
+                );
+                return true;
+              }
+              const checked = bases.length > 0
+                ? `found no Rust-affecting change against ${bases.map((base) => `'${base}'`).join(' or ')}`
+                : 'does not name the base branches it compared against';
+              core.setFailed(
+                `The sign-off on ${sha} skipped the Rust checks because it ${checked}, but ` +
+                `this pull request's base is '${baseRef}', and it changes Rust-affecting ` +
+                `files against that base (or that could not be checked). Run make signoff ` +
+                `on the pushed HEAD so it compares against '${baseRef}'. See ` +
+                `docs/dev/ci_signoff.md.`
+              );
+              return false;
+            }
+
             const merges = [];
             let currentSha = headSha;
             for (let depth = 0; depth <= maxInheritedMerges; depth += 1) {
               const signoff = await successfulSignoff(currentSha);
               if (signoff) {
+                if (!coversBase(signoff, currentSha)) {
+                  return;
+                }
                 if (merges.length === 0) {
                   core.notice(
                     `Signed off by ${signoff.creator?.login ?? 'unknown'}: ` +

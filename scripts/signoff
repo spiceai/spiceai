@@ -2114,7 +2114,10 @@ run_checks() {
     # Name the pattern rather than a subset of what it matches: the two drift apart
     # every time a path is added to the gate.
     append_step_summary "### Rust checks"$'\n'"Skipped (nothing in the branch diff vs ${skip_markdown} matches \`RUST_AFFECTING_PATH_PATTERN\` in \`scripts/signoff\`)."$'\n'
-    SIGNOFF_CHECK_SUMMARY="no Rust changes (lint/test skipped)"
+    # The status names the bases, so Attestation can tell when the pull request's
+    # base has since moved to one this skip never compared against (a retarget).
+    # pr.yml's `Inspect developer sign-off` step parses this wording.
+    SIGNOFF_CHECK_SUMMARY="no Rust changes vs ${skip_text} (lint/test skipped)"
     return 0
   fi
 

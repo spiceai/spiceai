@@ -65,7 +65,11 @@ Rust lint/build/unit tests are skipped and the sign-off status is
 still posted (docs/YAML-only changes — and for a branch in this
 repository **Attestation** fast-tracks the PR anyway, so you don't need to run
 this at all; the fast-track is same-repo only, so a docs-only PR from a fork
-still needs a maintainer sign-off). Otherwise it maps changed files to workspace
+still needs a maintainer sign-off). The status names the bases it compared
+against (`no Rust changes vs trunk or release/2.4 (lint/test skipped)`), and
+Attestation rejects a skipped sign-off once the pull request's base is not one
+of them, for example after a retarget: sign off again on the pushed HEAD.
+Otherwise it maps changed files to workspace
 crates and runs, in order:
 
 1. `make lint-rust PACKAGES="…" FEATURES="…"` — lint the crates you touched
