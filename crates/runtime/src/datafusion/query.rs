@@ -3327,7 +3327,15 @@ pub(super) fn safe_to_reoptimize(plan: &LogicalPlan) -> bool {
                                 || implementation
                                     .is::<datafusion::functions::string::concat::ConcatFunc>()
                                 || implementation
+                                    .is::<datafusion_spark::function::string::concat::SparkConcat>()
+                                || implementation
                                     .is::<datafusion::functions::string::replace::ReplaceFunc>()
+                                || super::output_reservation::is_reserved_replace(
+                                    implementation.as_ref(),
+                                )
+                                || runtime_datafusion::checked_arithmetic::is_checked_integer_op(
+                                    implementation.as_ref(),
+                                )
                         }
                         Expr::AggregateFunction(f) => {
                             f.func
@@ -4457,6 +4465,65 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn production_replanning_recognizes_live_schema_diagnostic_reads() {
+        let df = DataFusionBuilder::new(
+            RuntimeStatus::new(),
+            Arc::new(AcceleratorEngineRegistry::new()),
+            Handle::current(),
+        )
+        .accelerator_engine(Some(Arc::new(
+            accelerator_cayenne::CayenneAccelerator::default(),
+        )))
+        .build();
+        df.ctx
+            .register_batch(
+                "w",
+                RecordBatch::try_from_iter([
+                    ("id", Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef),
+                    (
+                        "k",
+                        Arc::new(arrow::array::Int32Array::from(vec![
+                            Some(10),
+                            Some(20),
+                            Some(30),
+                        ])) as ArrayRef,
+                    ),
+                ])
+                .expect("pre-widening rows"),
+            )
+            .expect("table");
+        let state = df.ctx.state();
+        let (one_column, _) = df
+            .create_logical_plan(&state, "SELECT k FROM w", None)
+            .await
+            .expect("control query");
+        assert!(safe_to_reoptimize(&one_column));
+        for (name, sql) in [
+            ("observed", "SELECT 100 * count(*) FILTER (WHERE id = 4 AND arrow_typeof(k) IS DISTINCT FROM 'Float64')
+               + count(*) FILTER (WHERE id = 4 AND CAST(k AS DOUBLE) IS DISTINCT FROM 1.5) AS bad
+          FROM w"),
+            ("raw_row", "SELECT replace(COALESCE(max(CASE WHEN id = 4 THEN
+                concat(arrow_typeof(k), '|', CAST(CAST(k AS DOUBLE) AS VARCHAR))
+              END), 'Float64|1.5'), 'Float64|1.5', 'ok') AS observed
+            FROM w"),
+        ] {
+            assert!(simple_read_sql(&state, sql), "SQL syntax: {name}");
+            let (bound, _) = df
+                .create_logical_plan(&state, sql, None)
+                .await
+                .expect("bind read");
+            let optimized = state.optimize(&bound).expect("optimize read");
+            for (phase, plan) in [("bound", &bound), ("optimized", &optimized)] {
+                assert!(
+                    safe_to_reoptimize(plan),
+                    "{name}/{phase}: {}",
+                    plan.display_indent_schema(),
+                );
+            }
+        }
+    }
+
     /// Native-provider identity, schema masking and an opaque intervening layer
     /// decide whether a completed scan can be planned again.
     #[tokio::test]
@@ -4655,10 +4722,45 @@ mod tests {
             Volatility::Immutable,
             Arc::new(|args| Ok(args[0].clone())),
         ));
+        ctx.register_udf(create_udf(
+            "concat",
+            vec![DataType::Utf8, DataType::Utf8],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(|args| Ok(args[0].clone())),
+        ));
+        ctx.register_udf(create_udf(
+            "__spice_checked_add",
+            vec![DataType::Int64, DataType::Int64],
+            DataType::Int64,
+            Volatility::Immutable,
+            Arc::new(|args| Ok(args[0].clone())),
+        ));
+        let replace = create_udf(
+            "replace",
+            vec![DataType::Utf8, DataType::Utf8, DataType::Utf8],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(|args| Ok(args[0].clone())),
+        );
+        ctx.register_udf(replace.clone());
+        let mut state = ctx.state();
+        let pool = Arc::clone(&ctx.runtime_env().memory_pool);
+        super::super::output_reservation::reserve_argument_sized_outputs(&mut state, &pool);
+        let wrapped = state
+            .scalar_functions()
+            .get("replace")
+            .expect("reserved impostor");
+        assert!(!Arc::ptr_eq(wrapped.inner(), replace.inner()));
+        assert!(super::super::output_reservation::runs(wrapped, &replace));
+        let ctx = SessionContext::new_with_state(state);
         for sql in [
             "SELECT k, arrow_typeof(k) FROM w",
             "SELECT arrow_typeof(k), k FROM w",
             "SELECT 1 + arrow_typeof(k) FROM w",
+            "SELECT concat(CAST(k AS VARCHAR), 'suffix') FROM w",
+            "SELECT __spice_checked_add(k, 1) FROM w",
+            "SELECT replace(CAST(k AS VARCHAR), 'old', 'new') FROM w",
             "SELECT k FROM w WHERE k IN (SELECT arrow_typeof(k) FROM w)",
         ] {
             let plan = ctx
