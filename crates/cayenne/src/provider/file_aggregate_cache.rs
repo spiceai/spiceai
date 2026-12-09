@@ -74,7 +74,12 @@ limitations under the License.
 //! only from its second run: a run before that, and every run of a shape
 //! that stopped being cached, executes the aggregate as if it were not
 //! wrapped, deciding so without reading any file, so a one-off query costs no
-//! memory and no extra work.
+//! memory and no extra work. So does a run all of whose files an earlier run
+//! of the shape found the same range conjuncts unproven on (see
+//! [`Unprovable`]): a filter whose range no file's statistics prove, such as
+//! `balance > 0` over files that all hold negative balances, is never answered
+//! from the cache, and proving it again on every run would only delay the
+//! aggregate.
 //!
 //! # Memory
 //!
@@ -84,6 +89,8 @@ limitations under the License.
 //! cached: a high-cardinality grouping gains little from a cache. Entries of
 //! retired files are the first evicted (see [`FileAggregateCache::retire`] for
 //! why they are not dropped), and a table's entries are dropped with the table.
+//! A table remembers at most [`MAX_UNPROVABLE_FILES`] unprovable files over all
+//! its shapes, forgetting those of the least recently run shapes first.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -117,6 +124,10 @@ const MAX_TRACKED_SHAPES: usize = 256;
 
 /// Runs of a plan shape before its files are cached.
 const ADMIT_AFTER_RUNS: u32 = 2;
+
+/// Files a table remembers, over all its plan shapes, as leaving a shape's
+/// range conjuncts unproven (see [`Unprovable`]).
+const MAX_UNPROVABLE_FILES: usize = 16 * 1024;
 
 /// Process-wide store of cached states.
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::new(BUDGET_BYTES)));
@@ -356,11 +367,70 @@ pub(crate) fn file_name(path: &Path) -> &str {
     path.filename().unwrap_or(path.as_ref())
 }
 
+/// The data files whose footer statistics leave a shape's range conjuncts
+/// unproven, under those conjuncts.
+///
+/// A data file never changes, so neither does what its statistics prove: a
+/// later run with the same range conjuncts reads these files with the ordinary
+/// scan without opening them to prove the conjuncts again, and a run all of
+/// whose files are among them executes the aggregate as if it were not wrapped
+/// (an aggregate filtered by a range every file holds values on both sides of,
+/// such as `balance > 0`, is never answered from the cache). Files are held by
+/// a digest of their name and size: a file whose digest matches a remembered
+/// one is read with the ordinary scan, which costs it a cache entry, never a
+/// wrong answer. At most [`MAX_UNPROVABLE_FILES`] are held: a run that finds
+/// more remembers the first of them, and the next run proves the rest again.
+pub(crate) struct Unprovable {
+    ranges: Vec<PhysicalExprRef>,
+    files: HashSet<u64>,
+}
+
+impl Unprovable {
+    /// No file yet, under `ranges`.
+    pub(crate) fn new(ranges: &[PhysicalExprRef]) -> Self {
+        Self {
+            ranges: ranges.to_vec(),
+            files: HashSet::new(),
+        }
+    }
+
+    /// Adds the file named `name` of `size` bytes, unless
+    /// [`MAX_UNPROVABLE_FILES`] are already held.
+    pub(crate) fn insert(&mut self, name: &str, size: u64) {
+        if self.files.len() < MAX_UNPROVABLE_FILES {
+            self.files.insert(file_digest(name, size));
+        }
+    }
+
+    /// Whether the file named `name` of `size` bytes is one of these.
+    pub(crate) fn contains(&self, name: &str, size: u64) -> bool {
+        self.files.contains(&file_digest(name, size))
+    }
+
+    /// Whether these files were found under exactly `ranges`.
+    fn under(&self, ranges: &[PhysicalExprRef]) -> bool {
+        self.ranges.len() == ranges.len() && self.ranges.iter().zip(ranges).all(|(a, b)| a.eq(b))
+    }
+
+    fn len(&self) -> usize {
+        self.files.len()
+    }
+}
+
+fn file_digest(name: &str, size: u64) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    name.hash(&mut hasher);
+    size.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Runs per plan shape, bounded to the most recently run shapes.
 #[derive(Default)]
 struct SeenShapes {
     clock: u64,
     seen: HashMap<Arc<ShapeKey>, Seen>,
+    /// Files in every shape's `unprovable`, at most [`MAX_UNPROVABLE_FILES`].
+    unprovable_files: usize,
 }
 
 struct Seen {
@@ -369,6 +439,9 @@ struct Seen {
     /// A file's state for this shape exceeded [`MAX_ENTRY_BYTES`]; the shape
     /// is no longer cached.
     oversized: bool,
+    /// The files the shape's last consulting run found its range conjuncts
+    /// unproven on.
+    unprovable: Option<Arc<Unprovable>>,
 }
 
 impl SeenShapes {
@@ -382,14 +455,18 @@ impl SeenShapes {
                 .iter()
                 .min_by_key(|(_, seen)| seen.last)
                 .map(|(key, _)| Arc::clone(key));
-            if let Some(oldest) = oldest {
-                self.seen.remove(&oldest);
+            if let Some(oldest) = oldest
+                && let Some(removed) = self.seen.remove(&oldest)
+                && let Some(unprovable) = removed.unprovable
+            {
+                self.unprovable_files -= unprovable.len();
             }
         }
         let entry = self.seen.entry(Arc::clone(key)).or_insert(Seen {
             runs: 0,
             last: clock,
             oversized: false,
+            unprovable: None,
         });
         entry.runs = entry.runs.saturating_add(1);
         entry.last = clock;
@@ -399,6 +476,53 @@ impl SeenShapes {
     fn mark_oversized(&mut self, key: &Arc<ShapeKey>) {
         if let Some(seen) = self.seen.get_mut(key) {
             seen.oversized = true;
+        }
+    }
+
+    /// The files `key`'s last consulting run found `ranges` unproven on, if
+    /// that run had the same `ranges`.
+    fn unprovable(
+        &self,
+        key: &Arc<ShapeKey>,
+        ranges: &[PhysicalExprRef],
+    ) -> Option<Arc<Unprovable>> {
+        self.seen
+            .get(key)?
+            .unprovable
+            .as_ref()
+            .filter(|unprovable| unprovable.under(ranges))
+            .map(Arc::clone)
+    }
+
+    /// Replaces `key`'s unprovable files with `unprovable`, making room by
+    /// forgetting those of the least recently run shapes. Kept only while the
+    /// shape is tracked.
+    fn remember_unprovable(&mut self, key: &Arc<ShapeKey>, unprovable: Unprovable) {
+        let Some(seen) = self.seen.get_mut(key) else {
+            return;
+        };
+        if let Some(old) = seen.unprovable.take() {
+            self.unprovable_files -= old.len();
+        }
+        let len = unprovable.len();
+        if len == 0 || len > MAX_UNPROVABLE_FILES {
+            return;
+        }
+        while self.unprovable_files + len > MAX_UNPROVABLE_FILES {
+            let Some(oldest) = self
+                .seen
+                .values_mut()
+                .filter(|seen| seen.unprovable.is_some())
+                .min_by_key(|seen| seen.last)
+                .and_then(|seen| seen.unprovable.take())
+            else {
+                break;
+            };
+            self.unprovable_files -= oldest.len();
+        }
+        if let Some(seen) = self.seen.get_mut(key) {
+            self.unprovable_files += len;
+            seen.unprovable = Some(Arc::new(unprovable));
         }
     }
 }
@@ -424,6 +548,10 @@ pub struct FileAggregateCacheCounters {
     /// Files a run read with its ordinary scan rather than from or into the
     /// cache, including `unproven_files`.
     pub fresh_files: u64,
+    /// Files a run opened to prove the filter's range conjuncts on; a file an
+    /// earlier run found them unproven on under the same conjuncts is not
+    /// opened again.
+    pub proofs: u64,
     /// Entries of this table the store holds now (eviction removes them;
     /// retirement only puts them first in line for it).
     pub resident_entries: u64,
@@ -438,6 +566,7 @@ struct Counters {
     oversized: AtomicU64,
     unproven_files: AtomicU64,
     fresh_files: AtomicU64,
+    proofs: AtomicU64,
 }
 
 /// One table's per-file aggregate cache: its admission state and in-flight
@@ -557,20 +686,57 @@ impl FileAggregateCache {
             oversized: load(&self.counters.oversized),
             unproven_files: load(&self.counters.unproven_files),
             fresh_files: load(&self.counters.fresh_files),
+            proofs: load(&self.counters.proofs),
             resident_entries,
         }
     }
 
-    /// Records one run of `shape` and returns whether the run consults the
-    /// cache: from the shape's second run, until one of its files' states was
-    /// too large to keep. Reads no file, so a run that does not consult the
-    /// cache costs one lookup here.
-    pub(crate) fn consult(&self, shape: &Arc<ShapeKey>) -> bool {
-        let consult = self.seen.lock().record(shape);
-        if consult {
-            self.counters.runs.fetch_add(1, Ordering::Relaxed);
+    /// Records one run of `shape`, whose scan's filter has the range
+    /// conjuncts `ranges`, and returns whether the run consults the cache:
+    /// from the shape's second run, until one of its files' states was too
+    /// large to keep, and unless `all_unprovable` says every file of the run
+    /// is one the shape's last consulting run found `ranges` unproven on.
+    /// Reads no file, so a run that does not consult the cache costs a lookup
+    /// here and, for a shape with unprovable files, one per file of the scan.
+    pub(crate) fn consult(
+        &self,
+        shape: &Arc<ShapeKey>,
+        ranges: &[PhysicalExprRef],
+        all_unprovable: impl FnOnce(&Unprovable) -> bool,
+    ) -> bool {
+        let unprovable = {
+            let mut seen = self.seen.lock();
+            if !seen.record(shape) {
+                return false;
+            }
+            seen.unprovable(shape, ranges)
+        };
+        if unprovable.is_some_and(|unprovable| all_unprovable(&unprovable)) {
+            return false;
         }
-        consult
+        self.counters.runs.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// The files `shape`'s last consulting run found `ranges` unproven on, if
+    /// that run had the same `ranges`.
+    pub(crate) fn unprovable(
+        &self,
+        shape: &Arc<ShapeKey>,
+        ranges: &[PhysicalExprRef],
+    ) -> Option<Arc<Unprovable>> {
+        self.seen.lock().unprovable(shape, ranges)
+    }
+
+    /// Remembers the files a consulting run of `shape` found its range
+    /// conjuncts unproven on, in place of the last run's.
+    pub(crate) fn remember_unprovable(&self, shape: &Arc<ShapeKey>, unprovable: Unprovable) {
+        self.seen.lock().remember_unprovable(shape, unprovable);
+    }
+
+    /// Records files a run opened to prove its filter's range conjuncts on.
+    pub(crate) fn record_proofs(&self, proofs: u64) {
+        self.counters.proofs.fetch_add(proofs, Ordering::Relaxed);
     }
 
     /// Records files a run read with its ordinary scan: `fresh` in all, of
@@ -869,5 +1035,58 @@ mod tests {
         let c = ShapeKey::new(plan, vec![one]);
         assert_ne!(a, b);
         assert_eq!(a, c);
+    }
+
+    /// A shape's unprovable files hold only under the range conjuncts they
+    /// were found under, and a table keeps at most `MAX_UNPROVABLE_FILES` of
+    /// them over all its shapes, forgetting the least recently run shape's
+    /// first.
+    #[test]
+    fn unprovable_files_are_kept_per_range_within_the_bound() {
+        use datafusion::scalar::ScalarValue;
+        use datafusion_physical_expr::expressions::Literal;
+        let range = |bound: i64| -> Vec<PhysicalExprRef> {
+            vec![Arc::new(Literal::new(ScalarValue::Int64(Some(bound))))]
+        };
+        let files = |prefix: &str, count: usize, ranges: &[PhysicalExprRef]| {
+            let mut unprovable = Unprovable::new(ranges);
+            for index in 0..count {
+                unprovable.insert(&format!("{prefix}{index}.vortex"), 1);
+            }
+            unprovable
+        };
+        let (a, b) = (shape("a"), shape("b"));
+        let mut seen = SeenShapes::default();
+        seen.record(&a);
+        seen.record(&b);
+        seen.remember_unprovable(&a, files("a", 10, &range(1)));
+        let known = seen
+            .unprovable(&a, &range(1))
+            .expect("a's files, under the range they were found under");
+        assert!(known.contains("a3.vortex", 1));
+        assert!(!known.contains("a3.vortex", 2), "another size is another file");
+        assert!(!known.contains("b3.vortex", 1));
+        assert!(
+            seen.unprovable(&a, &range(2)).is_none(),
+            "another range knows no file"
+        );
+        assert_eq!(seen.unprovable_files, 10);
+
+        // b, run after a, needs all but 5 of the bound: a's are forgotten.
+        seen.remember_unprovable(&b, files("b", MAX_UNPROVABLE_FILES - 5, &range(1)));
+        assert!(seen.unprovable(&a, &range(1)).is_none());
+        assert!(seen.unprovable(&b, &range(1)).is_some());
+        assert_eq!(seen.unprovable_files, MAX_UNPROVABLE_FILES - 5);
+
+        // A run that finds more than the bound keeps the first of them, in
+        // place of b's old set.
+        seen.remember_unprovable(&b, files("c", MAX_UNPROVABLE_FILES + 1, &range(1)));
+        let known = seen
+            .unprovable(&b, &range(1))
+            .expect("the first files of a run over the bound");
+        assert!(known.contains("c0.vortex", 1));
+        assert!(!known.contains(&format!("c{MAX_UNPROVABLE_FILES}.vortex"), 1));
+        assert!(!known.contains("b0.vortex", 1), "the old set is replaced");
+        assert_eq!(seen.unprovable_files, MAX_UNPROVABLE_FILES);
     }
 }

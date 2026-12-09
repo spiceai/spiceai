@@ -844,6 +844,100 @@ fn an_oversized_shape_stops_consulting_the_cache_sqlite() -> Result<(), String> 
     )
 }
 
+/// (consulted, proofs, unproven files, fills, hits): what one run did, from
+/// the cache's counters.
+type RunCounts = (u64, u64, u64, u64, u64);
+
+/// A range no file's statistics prove is proven once per file: the shape's
+/// first consulting run opens every file to prove it, later runs execute the
+/// aggregate directly without opening any, a run after an insert opens only
+/// the new file, and a range of the same shape that every file proves is still
+/// answered from the cache. Every answer is the oracle's.
+async fn a_range_no_file_proves_is_proven_once_per_file(fixture: TestFixture) -> TestResult {
+    let mut table = Fixture::new(&fixture).await?;
+    for k in 0..3 {
+        table.insert(file_rows(k)?).await?;
+    }
+    // Every file holds `DEBUG` rows, below 'E', and NULL ones, so no file's
+    // statistics prove the range.
+    let unproven = "SELECT service_name, count(*) AS n FROM otel_logs \
+                    WHERE severity_text >= 'E' \
+                    GROUP BY service_name ORDER BY service_name NULLS FIRST"
+        .to_string();
+    // Every row is after the bound, so every file proves it.
+    let proven = format!(
+        "SELECT service_name, count(*) AS n FROM otel_logs \
+         WHERE timestamp > TIMESTAMP '{}' \
+         GROUP BY service_name ORDER BY service_name NULLS FIRST",
+        at(0, 0)
+    );
+    for sql in [&unproven, &proven] {
+        let plan = rendered(&table.ctx, &format!("EXPLAIN {sql}"))
+            .await?
+            .into_iter()
+            .map(|row| row.join(" | "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !plan.contains("CayenneFileAggregateExec") {
+            return Err(
+                format!("precondition: the partial aggregate must be wrapped:\n{plan}").into(),
+            );
+        }
+    }
+
+    // (statement, files inserted before it, what the run did)
+    let steps: [(&String, i64, RunCounts); 9] = [
+        // The shape's first run executes the aggregate directly.
+        (&unproven, 0, (0, 0, 0, 0, 0)),
+        // Its second proves the range on every file and finds none proven.
+        (&unproven, 0, (1, 3, 3, 0, 0)),
+        // Every file is known unproven: the aggregate runs directly.
+        (&unproven, 0, (0, 0, 0, 0, 0)),
+        // Only the new file is opened.
+        (&unproven, 1, (1, 1, 4, 0, 0)),
+        (&unproven, 0, (0, 0, 0, 0, 0)),
+        // The same shape under another range consults the cache and fills it.
+        (&proven, 0, (1, 4, 0, 4, 0)),
+        (&proven, 0, (1, 4, 0, 0, 4)),
+        // That run replaced the shape's unproven files: proven again, once.
+        (&unproven, 0, (1, 4, 4, 0, 0)),
+        (&unproven, 0, (0, 0, 0, 0, 0)),
+    ];
+    let mut next_file = 3;
+    for (step, (sql, inserts, expected)) in steps.into_iter().enumerate() {
+        for _ in 0..inserts {
+            table.insert(file_rows(next_file)?).await?;
+            next_file += 1;
+        }
+        let oracle = rendered(&table.oracle()?, sql).await?;
+        let before = table.table.file_aggregate_cache_counters();
+        let actual = rendered(&table.ctx, sql).await?;
+        let after = table.table.file_aggregate_cache_counters();
+        assert_eq!(actual, oracle, "step {step}: the answer is the oracle's");
+        assert!(!oracle.is_empty(), "step {step}: the oracle has rows");
+        let observed = (
+            after.runs - before.runs,
+            after.proofs - before.proofs,
+            after.unproven_files - before.unproven_files,
+            after.fills - before.fills,
+            after.hits - before.hits,
+        );
+        assert_eq!(
+            observed, expected,
+            "step {step}: (consulted, proofs, unproven files, fills, hits) of {sql}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_range_no_file_proves_is_proven_once_per_file_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::Sqlite,
+        a_range_no_file_proves_is_proven_once_per_file,
+    )
+}
+
 /// An aggregate that declares repeated evaluation may change its result is
 /// never answered from the cache: its partial aggregate is left unwrapped,
 /// while the same aggregate declared immutable is wrapped.

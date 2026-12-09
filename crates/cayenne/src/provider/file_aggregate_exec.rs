@@ -90,7 +90,9 @@ use tokio::sync::OnceCell;
 use vortex_datafusion::{ScanConcurrency, VortexAccessPlan, VortexSource};
 use vortex_scan::selection::Selection;
 
-use super::file_aggregate_cache::{FileAggregateCache, Fill, Lookup, Part, ShapeKey, file_name};
+use super::file_aggregate_cache::{
+    FileAggregateCache, Fill, Lookup, Part, ShapeKey, Unprovable, file_name,
+};
 use super::predicate_cache::is_deterministic;
 use super::runtime_restricted_scan::RuntimeRestrictedScanExec;
 use super::scan::CayenneAccelerationExec;
@@ -171,6 +173,10 @@ struct Admission {
     /// aggregate of the rows the other conjuncts keep, whatever the range's
     /// bounds: a window whose bound moves on every run keeps one shape.
     shape: Arc<ShapeKey>,
+    /// The range conjuncts of the scan's filter.
+    ranges: Vec<PhysicalExprRef>,
+    /// The Vortex scan of the table's data files.
+    scan: Arc<dyn ExecutionPlan>,
 }
 
 impl Admission {
@@ -180,13 +186,26 @@ impl Admission {
         if !conjuncts.iter().all(is_deterministic) {
             return None;
         }
-        let fixed = conjuncts
-            .into_iter()
-            .filter(|conjunct| !is_range_conjunct(conjunct))
-            .collect();
+        let (ranges, fixed): (Vec<_>, Vec<_>) = conjuncts.into_iter().partition(is_range_conjunct);
         Some(Self {
             cache: Arc::clone(&matched.cache),
             shape: Arc::new(ShapeKey::new(Arc::clone(&matched.plan), fixed)),
+            ranges,
+            scan: Arc::clone(&matched.scan),
+        })
+    }
+
+    /// Whether this run consults the cache (see [`FileAggregateCache::consult`]).
+    fn consult(&self) -> bool {
+        self.cache.consult(&self.shape, &self.ranges, |unprovable| {
+            vortex_scan(&self.scan).is_some_and(|(config, _)| {
+                config.file_groups.iter().flat_map(FileGroup::iter).all(|split| {
+                    unprovable.contains(
+                        file_name(&split.object_meta.location),
+                        split.object_meta.size,
+                    )
+                })
+            })
         })
     }
 }
@@ -293,11 +312,9 @@ impl ExecutionPlan for CayenneFileAggregateExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let consult = *self.consult.get_or_init(|| {
-            self.admission
-                .as_ref()
-                .is_some_and(|admission| admission.cache.consult(&admission.shape))
-        });
+        let consult = *self
+            .consult
+            .get_or_init(|| self.admission.as_ref().is_some_and(Admission::consult));
         let Some(shape) = self
             .admission
             .as_ref()
@@ -955,7 +972,7 @@ async fn plan_cached_run(
     let Some(matched) = match_plan(input) else {
         return Ok(None);
     };
-    let Some(classified) = classify_files(&matched, context).await? else {
+    let Some(classified) = classify_files(&matched, context, shape).await? else {
         return Ok(None);
     };
     take_from_cache(input, &matched, classified, shape)
@@ -978,11 +995,14 @@ fn filter_conjuncts(source: &VortexSource) -> Vec<PhysicalExprRef> {
 /// Proves the scan's range conjuncts on every file of the scan and sorts the
 /// files into those the ordinary scan reads and those the cache may serve.
 /// Only range conjuncts decide which files are cached, so a filter without one
-/// opens no file here. `None` when the filter is not deterministic or two
-/// files share a name.
+/// opens no file here, and neither does a file an earlier run of `shape` found
+/// the same range conjuncts unproven on. Remembers the files this run finds
+/// them unproven on for the next run. `None` when the filter is not
+/// deterministic or two files share a name.
 async fn classify_files(
     matched: &Matched,
     context: &Arc<TaskContext>,
+    shape: &Arc<ShapeKey>,
 ) -> Result<Option<Classified>> {
     let conjuncts = filter_conjuncts(&matched.source);
     if !conjuncts.iter().all(is_deterministic) {
@@ -993,9 +1013,20 @@ async fn classify_files(
         return Ok(None);
     };
 
-    let proofs: Vec<Result<Vec<bool>>> = if ranges.is_empty() {
-        files.iter().map(|_| Ok(Vec::new())).collect()
+    // Whether each file's statistics prove every range conjunct TRUE for all
+    // its rows; `None` when its proof failed, which the next run tries again.
+    let proven: Vec<Option<bool>> = if ranges.is_empty() {
+        vec![Some(true); files.len()]
     } else {
+        let known = matched.cache.unprovable(shape, &ranges);
+        let known: Vec<bool> = files
+            .iter()
+            .map(|file| {
+                known.as_ref().is_some_and(|known| {
+                    known.contains(file_name(&file.location), file.size)
+                })
+            })
+            .collect();
         let object_store = context
             .runtime_env()
             .object_store(&matched.config.object_store_url)?;
@@ -1003,7 +1034,7 @@ async fn classify_files(
         // make this future's `Send` bound depend on a higher-ranked lifetime
         // the compiler cannot prove.
         let mut proving: Vec<BoxFuture<'_, Result<Vec<bool>>>> = Vec::with_capacity(files.len());
-        for file in &files {
+        for (file, _) in files.iter().zip(&known).filter(|(_, known)| !**known) {
             let Some(split) = file.splits.first() else {
                 return Ok(None);
             };
@@ -1019,18 +1050,37 @@ async fn classify_files(
                     .boxed(),
             );
         }
-        futures::stream::iter(proving)
+        matched.cache.record_proofs(proving.len() as u64);
+        let mut proofs = futures::stream::iter(proving)
             .buffered(PROOF_CONCURRENCY)
-            .collect()
+            .collect::<Vec<_>>()
             .await
+            .into_iter();
+        let mut unprovable = Unprovable::new(&ranges);
+        let proven = files
+            .iter()
+            .zip(known)
+            .map(|(file, known)| {
+                let proven = if known {
+                    Some(false)
+                } else {
+                    proofs.next().and_then(Result::ok).map(|proven| {
+                        proven.len() == ranges.len() && proven.iter().all(|&proven| proven)
+                    })
+                };
+                if proven == Some(false) {
+                    unprovable.insert(file_name(&file.location), file.size);
+                }
+                proven
+            })
+            .collect();
+        matched.cache.remember_unprovable(shape, unprovable);
+        proven
     };
 
     let mut plans: Vec<Plan> = Vec::with_capacity(files.len());
-    for (file, proof) in files.iter_mut().zip(proofs) {
-        let proven = proof.is_ok_and(|proven| {
-            proven.len() == ranges.len() && proven.iter().all(|&proven| proven)
-        });
-        if !proven {
+    for (file, proven) in files.iter_mut().zip(proven) {
+        if proven != Some(true) {
             plans.push(Plan::Ordinary { unproven: true });
             continue;
         }
