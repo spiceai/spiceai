@@ -26,7 +26,10 @@ limitations under the License.
 //!   dataset `avro_schema` param
 //!
 //! The request blocks until the change batch is applied to the accelerator
-//! (ack), so Debezium Server / Embedded sinks can commit offsets safely.
+//! (ack), so Debezium Server / Embedded sinks can commit offsets safely. On the
+//! instance that writes a shared acceleration, a push that arrives before the
+//! dataset's change stream starts, as one right after that instance takes the
+//! dataset over, waits for the stream within the same time budget.
 
 use std::sync::Arc;
 
@@ -44,7 +47,7 @@ use tokio::sync::RwLock;
 #[cfg(feature = "debezium")]
 use axum::http::header;
 #[cfg(feature = "debezium")]
-use runtime::dataconnector::cdc_ingest::{self, Error as IngestError};
+use runtime::dataconnector::cdc_ingest::{self, Error as IngestError, OnNotRegistered};
 #[cfg(any(feature = "debezium", feature = "openapi"))]
 use serde::Serialize;
 
@@ -126,7 +129,27 @@ pub(crate) async fn post(
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string);
 
-        match cdc_ingest::ingest_http_body(&name, content_type, &body, avro_schema).await {
+        let ingest = |on_not_registered| {
+            cdc_ingest::ingest_http_body(
+                &name,
+                content_type,
+                &body,
+                avro_schema.clone(),
+                on_not_registered,
+            )
+        };
+        let result = match ingest(OnNotRegistered::Fail).await {
+            Err(e @ IngestError::NotRegistered { .. }) => match push_writer(&app, &name).await {
+                Some(PushWriter::Other(message)) => {
+                    return (StatusCode::CONFLICT, Json(json!({ "message": message })))
+                        .into_response();
+                }
+                Some(PushWriter::This) => ingest(OnNotRegistered::Wait).await,
+                None => Err(e),
+            },
+            result => result,
+        };
+        match result {
             Ok(applied) => (
                 StatusCode::OK,
                 Json(CdcIngestResponse {
@@ -135,14 +158,6 @@ pub(crate) async fn post(
                 }),
             )
                 .into_response(),
-            Err(e @ IngestError::NotRegistered { .. }) => {
-                match refused_off_writer(&app, &name).await {
-                    Some(message) => {
-                        (StatusCode::CONFLICT, Json(json!({ "message": message }))).into_response()
-                    }
-                    None => ingest_error_response(&e),
-                }
-            }
             Err(e) => ingest_error_response(&e),
         }
     }
@@ -178,13 +193,24 @@ fn is_cdc_source(from: &str) -> bool {
     runtime_component::find_first_delimiter(from).is_some_and(|(at, _)| &from[..at] == "cdc")
 }
 
-/// The refusal of a push to `name` on an instance that does not write it: the
-/// change stream that applies pushes runs only on the instance that writes the
-/// dataset's shared acceleration. `None` unless `name` is a `from: cdc:…`
-/// dataset whose shared acceleration another instance, named by its lease,
-/// writes.
+/// The instance that writes the shared acceleration of the `from: cdc:…`
+/// dataset a push is for, when no change stream on this instance takes the
+/// push. The change stream that applies pushes runs only on that instance.
 #[cfg(feature = "debezium")]
-async fn refused_off_writer(app: &RwLock<Option<Arc<App>>>, name: &str) -> Option<String> {
+enum PushWriter {
+    /// Another instance, named by its lease: the push is refused with this
+    /// message, which names it.
+    Other(String),
+    /// This instance: after it takes the dataset over, its change stream
+    /// starts only once the dataset reloads, so the push waits for it.
+    This,
+}
+
+/// Which instance writes the dataset a push to `name` is for. `None` unless
+/// `name` is a `from: cdc:…` dataset whose shared acceleration an instance,
+/// named by its lease, writes.
+#[cfg(feature = "debezium")]
+async fn push_writer(app: &RwLock<Option<Arc<App>>>, name: &str) -> Option<PushWriter> {
     let dataset = {
         let app = tokio::time::timeout(std::time::Duration::from_secs(5), app.read())
             .await
@@ -201,11 +227,14 @@ async fn refused_off_writer(app: &RwLock<Option<Arc<App>>>, name: &str) -> Optio
         runtime_status::WriterKnown::Shared(Some(writer))
             if writer != util::instance_id::instance_id() =>
         {
-            Some(runtime_status::write_refused_off_writer_message(
-                &dataset.to_string(),
-                Some(&writer),
+            Some(PushWriter::Other(
+                runtime_status::write_refused_off_writer_message(
+                    &dataset.to_string(),
+                    Some(&writer),
+                ),
             ))
         }
+        runtime_status::WriterKnown::Shared(Some(_)) => Some(PushWriter::This),
         _ => None,
     }
 }
