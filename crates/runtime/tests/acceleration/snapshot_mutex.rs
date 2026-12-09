@@ -40,7 +40,7 @@ use runtime_acceleration::snapshot::{
 };
 use spicepod::acceleration::SnapshotsCompaction;
 use spicepod::component::snapshot::Snapshots;
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{RwLock, mpsc};
 
 struct MockCheckpointer;
 
