@@ -22,10 +22,10 @@ use arrow::error::ArrowError;
 use arrow_tools::format::to_markdown_documents;
 use datafusion::common::TableReference;
 use futures::StreamExt;
-use indexmap::IndexMap;
 use itertools::Itertools;
 use search::aggregation::AggregationResult;
 use search::collect_batches;
+use search::ordered_object::OrderedJsonObject;
 use search::{SEARCH_SCORE_COLUMN_NAME, aggregation::Error as SearchError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,8 +47,9 @@ pub struct Match {
     data: HashMap<String, Value>,
 
     /// Primary key(s) identifying the matched item in the dataset, in primary-key column order
-    #[serde(skip_serializing_if = "IndexMap::is_empty")]
-    primary_key: IndexMap<String, Value>,
+    #[serde(skip_serializing_if = "OrderedJsonObject::is_empty")]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, Value>))]
+    primary_key: OrderedJsonObject,
 
     /// The similarity of the match to the query
     #[serde(rename = "_score")]
@@ -73,7 +74,7 @@ impl Match {
     }
 
     #[must_use]
-    pub fn primary_key(&self) -> &IndexMap<String, serde_json::Value> {
+    pub fn primary_key(&self) -> &OrderedJsonObject {
         &self.primary_key
     }
 
@@ -322,7 +323,7 @@ mod tests {
         let make_match = |score: f64, dataset: &str| Match {
             score,
             dataset: dataset.to_string(),
-            primary_key: IndexMap::new(),
+            primary_key: OrderedJsonObject::default(),
             matches: HashMap::new(),
             data: HashMap::new(),
             metadata: HashMap::new(),

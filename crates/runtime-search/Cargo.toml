@@ -31,7 +31,6 @@ duration-parse = { workspace = true, optional = true }
 elasticsearch = { path = "../elasticsearch", optional = true }
 fundu = { workspace = true, optional = true }
 futures.workspace = true
-indexmap = { workspace = true, features = ["serde"] }
 itertools.workspace = true
 llms = { path = "../llms", default-features = false }
 prost.workspace = true
@@ -56,7 +55,7 @@ moka.workspace = true
 telemetry = { path = "../telemetry" }
 tokio.workspace = true
 tonic.workspace = true
-utoipa = { workspace = true, optional = true, features = ["indexmap"] }
+utoipa = { workspace = true, optional = true }
 util = { path = "../util" }
 tracing.workspace = true
 

@@ -18,19 +18,20 @@ limitations under the License.
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use indexmap::IndexMap;
-use serde::de::DeserializeOwned;
-
 use arrow::{array::RecordBatch, datatypes::SchemaRef};
 use async_trait::async_trait;
 use datafusion::{
     common::Column,
     execution::{SendableRecordBatchStream, runtime_env::RuntimeEnv},
 };
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use snafu::{ResultExt, Snafu};
 
-use crate::{SEARCH_SCORE_COLUMN_NAME, SEARCH_VALUE_COLUMN_NAME, VectorSearchGenerationResult};
+use crate::{
+    SEARCH_SCORE_COLUMN_NAME, SEARCH_VALUE_COLUMN_NAME, VectorSearchGenerationResult,
+    ordered_object::OrderedJsonObject,
+};
 
 pub mod reciprocal_rank;
 
@@ -184,7 +185,7 @@ fn from_single_input(
 impl AggregationResult {
     /// Returns a row-based JSON representation of the primary key column(s) in a [`RecordBatch`],
     /// with each row's keys in primary-key column order.
-    pub fn primary_key_json(&self, rb: &RecordBatch) -> Result<Vec<IndexMap<String, Value>>> {
+    pub fn primary_key_json(&self, rb: &RecordBatch) -> Result<Vec<OrderedJsonObject>> {
         self.columns_as_rows(rb, &self.primary_key)
     }
 
