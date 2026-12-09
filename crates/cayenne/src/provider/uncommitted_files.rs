@@ -399,7 +399,13 @@ impl VortexWriteObserver for UncommittedFilesObserver {
     ) {
     }
 
-    fn file_written(&self, file_path: &object_store::path::Path, size: u64, footer: &Footer) {
+    fn file_written(
+        &self,
+        file_path: &object_store::path::Path,
+        size: u64,
+        footer: &Footer,
+        _digest: Option<u128>,
+    ) {
         if let Some(name) = file_path.filename() {
             let statistics = self.recorded_statistics(file_path, footer);
             self.files.note(&self.snapshot_id, name, size, statistics);

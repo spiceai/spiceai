@@ -42,5 +42,9 @@ pub trait VortexWriteObserver: Debug + Send + Sync + 'static {
     /// `footer`. Called once per file the write produced, after the last batch
     /// it holds and before the write returns, so a caller can name exactly the
     /// files it wrote, and describe them, without listing or reading them.
-    fn file_written(&self, file_path: &Path, size: u64, footer: &Footer);
+    ///
+    /// `digest` is the XXH3-128 digest of the file's `size` bytes
+    /// (`hash_index::hash_key_128` of them), hashed as the writer handed them
+    /// to the store, or `None` when the writer cannot vouch for it.
+    fn file_written(&self, file_path: &Path, size: u64, footer: &Footer, digest: Option<u128>);
 }

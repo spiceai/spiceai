@@ -301,6 +301,7 @@ impl VortexWriteObserver for FirstLoadPkObserver {
         _file_path: &object_store::path::Path,
         _size: u64,
         _footer: &vortex::file::Footer,
+        _digest: Option<u128>,
     ) {
     }
 

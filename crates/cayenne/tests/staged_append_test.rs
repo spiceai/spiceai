@@ -1350,8 +1350,33 @@ async fn same_size_damage_is_detected_on_reopen(
         let digest = file.digest.as_deref().unwrap_or_else(|| {
             panic!("data file {} was recorded without a digest", file.file_path)
         });
-        assert!(digest.starts_with("xxh3-128:"), "{digest}");
+        // The digest of the stored bytes, taken as the write wrote them.
+        let stored = fixture
+            .data_store
+            .snapshot_data_files(
+                fixture.catalog.as_ref(),
+                &meta.table_id,
+                &meta.path,
+                std::slice::from_ref(&file.snapshot_id),
+            )
+            .await?;
+        let stored = stored
+            .iter()
+            .find(|stored| stored.name() == file.file_path)
+            .expect("the recorded data file is stored");
+        let bytes = fixture.data_store.read(&stored.path).await?;
+        assert_eq!(
+            digest,
+            format!("xxh3-128:{:032x}", hash_index::hash_key_128(&bytes)),
+            "{}",
+            file.file_path
+        );
     }
+    assert_eq!(
+        table.data_file_digest_reads(),
+        0,
+        "every digest was taken as its file was written, none by reading the file back"
+    );
 
     // Damage the first data file as the field repro does: XOR 4 KiB a third of
     // the way in, keeping the size.
@@ -1517,6 +1542,11 @@ async fn test_same_size_damage_in_inline_flushed_file_detected_on_reopen_impl(
         .catalog
         .get_snapshot_files(&meta.table_id, &current_snapshot)
         .await?;
+    assert_eq!(
+        table.data_file_digest_reads(),
+        0,
+        "the flushed file's digest was taken as it was written, not by reading it back"
+    );
 
     // Damage the file as the field repro does: XOR 4 KiB a third of the way
     // in, keeping the size.
