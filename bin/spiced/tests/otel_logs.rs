@@ -1645,11 +1645,12 @@ fn the_resource_keeps_what_the_otel_environment_sets() {
 fn a_telemetry_property_overrides_the_environment_in_the_resource() {
     let resource = exported_resource(
         &OTEL_ENV,
-        "    properties:\n      service.instance.id: prop-inst\n",
+        "    properties:\n      service.instance.id: prop-inst\n      service.name: prop-name\n",
     );
     assert_eq!(
         attribute(&resource, "service.instance.id"),
         Some("prop-inst")
     );
-    assert_eq!(attribute(&resource, "service.name"), Some("from-var"));
+    assert_eq!(attribute(&resource, "service.name"), Some("prop-name"));
+    assert_eq!(attribute(&resource, "service.version"), Some("9.9.9"));
 }
