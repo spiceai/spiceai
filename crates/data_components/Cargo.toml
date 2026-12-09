@@ -39,6 +39,7 @@ datafusion.workspace = true
 datafusion-datasource.workspace = true
 datafusion-datasource-csv.workspace = true
 datafusion-federation = { workspace = true }
+datafusion-substrait.workspace = true
 # `federation` is always on: `crate::federation` needs the `impl SQLExecutor for
 # SqlTable` it gates, and the unparser guards in `src/federation.rs` must run in a
 # plain `cargo test -p data_components` (#13625). It adds no crate, since
@@ -59,6 +60,7 @@ duration-parse = { path = "../duration-parse" }
 flight_client = { path = "../flight_client" }
 futures.workspace = true
 moka.workspace = true
+opentelemetry.workspace = true
 globset.workspace = true
 hash-index = { path = "../hash-index", features = ["metrics"] }
 http-body-limit = { path = "../http-body-limit" }
@@ -86,6 +88,8 @@ rustc-hash = "2"
 oracle = { version = "0.6", optional = true }
 native-tls = { workspace = true, optional = true }
 percent-encoding.workspace = true
+pbjson-types = "0.8.0"
+prost.workspace = true
 pgwire-replication = { workspace = true, optional = true }
 postgres-native-tls = { workspace = true, optional = true }
 postgres-protocol = { workspace = true, optional = true }
@@ -99,7 +103,9 @@ runtime-metrics = { path = "../runtime-metrics" }
 runtime-status = { path = "../runtime-status" }
 runtime-rate-control = { path = "../runtime-rate-control" }
 runtime-udfs-api = { path = "../runtime-udfs-api" }
-runtime-request-context = { path = "../runtime-request-context" }
+runtime-request-context = { path = "../runtime-request-context", features = [
+  "datafusion",
+] }
 rusqlite = { workspace = true, optional = true }
 elasticsearch = { path = "../elasticsearch", optional = true }
 s3_vectors = { path = "../s3_vectors", optional = true }
