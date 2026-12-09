@@ -1496,6 +1496,13 @@ impl CayenneTableProvider {
             }
         );
         ensure!(
+            self.data_in_store(),
+            StagedAppendUnsupportedSnafu {
+                table,
+                reason: "its data files are not in a store other instances can read",
+            }
+        );
+        ensure!(
             self.metadata().primary_key.is_empty(),
             StagedAppendUnsupportedSnafu {
                 table,
@@ -1739,16 +1746,16 @@ impl CayenneTableProvider {
     }
 
     /// The size of the data file `name` in storage, or `None` when there is
-    /// no such file.
+    /// no such file. Only a table whose data is in a store stages files
+    /// ([`Self::ensure_stages_files`]).
     async fn staged_file_size(&self, name: &str) -> Result<Option<u64>> {
         let directory = self.get_current_snapshot_id();
         let Some(prefix) = self.data_files_prefix(&directory)? else {
-            let path = self.snapshot_dir_path_for(&directory).join(name);
-            return match tokio::fs::metadata(&path).await {
-                Ok(metadata) => Ok(Some(metadata.len())),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(source) => Err(Error::IoError { source }),
-            };
+            return StagedAppendUnsupportedSnafu {
+                table: self.table_name(),
+                reason: "its data files are not in a store other instances can read",
+            }
+            .fail();
         };
         let config = self.require_object_store()?;
         match config.store.head(&crate::object_child(&prefix, name)).await {
