@@ -179,11 +179,14 @@ fn make_fact_changed() -> RecordBatch {
 }
 
 /// `make_dim(DIM_ROWS)` after the source changed: every id divisible by 3 moves to the
-/// region `MEA`, and id 0 is deleted.
+/// region `MEA`, and ids 0 and 5 are deleted. The fact row joined to id 5 has a nonzero
+/// value, so a refresh that kept that row changes the join's sum.
 fn make_dim_changed() -> RecordBatch {
-    let ids: Vec<i64> = (1..DIM_ROWS as i64).collect();
-    let regions: Vec<&str> = (1..DIM_ROWS)
-        .map(|i| {
+    let kept: Vec<usize> = (0..DIM_ROWS).filter(|i| ![0, 5].contains(i)).collect();
+    let ids: Vec<i64> = kept.iter().map(|&i| i as i64).collect();
+    let regions: Vec<&str> = kept
+        .iter()
+        .map(|&i| {
             if i % 3 == 0 {
                 "MEA"
             } else {
