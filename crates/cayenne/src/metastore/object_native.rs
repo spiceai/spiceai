@@ -291,7 +291,7 @@ impl Default for NativeCatalogConfig {
         Self {
             log: HeadLogConfig::default(),
             access: Access::Writer,
-            // Small for the prototype, so short CDC runs checkpoint.
+            // One batch, so even short CDC runs checkpoint.
             checkpoint_after_batches: 1,
             attempt_horizon: object_store_occ::headlog::DEFAULT_ATTEMPT_HORIZON,
             retain_below_floor: object_store_occ::headlog::DEFAULT_RETENTION,

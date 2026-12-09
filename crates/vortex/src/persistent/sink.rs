@@ -4,6 +4,8 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use super::sorted_file::SortOrderVerifier;
+use super::sorted_file::SortedFileOrder;
 use super::write_observer::VortexWriteObserver;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
@@ -54,7 +56,9 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::arrow::ArrowSessionExt;
+use vortex::buffer::ByteBuffer;
 use vortex::dtype::DType;
+use vortex::error::vortex_err;
 use vortex::expr::stats::Stat;
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
@@ -595,6 +599,10 @@ pub(super) struct FileWriterConfig {
     /// The memory the staged small files of this write may hold until it
     /// publishes them.
     pub(super) staging_budget: StagingBudget,
+    /// When set, every file of the write must hold its rows in this order: the
+    /// writer checks each row and fails the write on one out of order, and
+    /// records the order in the file's footer (see [`super::sorted_file`]).
+    pub(super) sorted: Option<SortedFileOrder>,
 }
 
 impl FileWriterConfig {
@@ -608,8 +616,15 @@ impl FileWriterConfig {
             .session
             .write_options()
             .with_additional_file_statistics(Stat::Sum.aggregate_fn().into_iter().collect());
-        match &self.strategy {
+        let options = match &self.strategy {
             Some(strategy) => options.with_strategy(Arc::clone(strategy)),
+            None => options,
+        };
+        match &self.sorted {
+            Some(order) => options.with_metadata_segment(
+                order.metadata_key(),
+                ByteBuffer::from(order.describe().into_bytes()),
+            ),
             None => options,
         }
     }
@@ -1658,7 +1673,21 @@ fn start_file_writer(
                 .with_staging_budget(writer.staging_budget.clone());
 
         let array_session = writer.session.clone();
+        // A sorted write checks this file's rows as they pass to the encoder;
+        // the footer's attestation is written only when every row was checked.
+        let mut verifier: Option<SortOrderVerifier> = None;
+        let sorted = writer.sorted.clone();
         let stream = receiver.map(move |rb| {
+            if let Some(order) = &sorted {
+                let verifier = match &mut verifier {
+                    Some(verifier) => verifier,
+                    None => verifier.insert(
+                        SortOrderVerifier::try_new(order, &rb.schema())
+                            .map_err(|e| vortex_err!("{e}"))?,
+                    ),
+                };
+                verifier.check(&rb).map_err(|e| vortex_err!("{e}"))?;
+            }
             let schema = rb.schema();
             array_session.arrow().from_arrow_record_batch(rb, &schema)
         });
@@ -3513,6 +3542,7 @@ mod tests {
                 strategy: None,
                 upload,
                 staging_budget: super::StagingBudget::default(),
+                sorted: None,
             },
             store,
             dtype,
@@ -5409,6 +5439,7 @@ mod tests {
                 strategy: None,
                 upload: FileUpload::Multipart,
                 staging_budget: super::StagingBudget::default(),
+                sorted: None,
             },
             store,
             dtype,

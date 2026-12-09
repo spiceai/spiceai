@@ -1,0 +1,9 @@
+# chbench/sf1/postgres-cayenne[file]-adaptive.yaml on `cayenne_vnext`.
+tests:
+  htap:
+    spicepod_path: accelerated/postgres-cayenne[file]-adaptive-vnext.yaml
+    runner_type: spiceai-dev-large-runners
+    scale_factor: 1
+    duration: 1800
+    ready_wait: 60
+    rate: 9250

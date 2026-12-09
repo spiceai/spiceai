@@ -3187,7 +3187,7 @@ fn additional_runs() -> Vec<Run> {
             "eventual atomicity at quiescence",
         ),
         // The same fast path run by one exclusive writer per source partition:
-        // an optional capability that no milestone requires.
+        // an optional capability that is not planned.
         (
             "intent-roll-forward-partitioned-1-exhaust",
             "intent-partitioned",
