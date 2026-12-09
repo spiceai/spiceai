@@ -34240,7 +34240,15 @@ impl CayenneTableProvider {
             // physical order is a Hilbert curve rather than the lexicographic
             // order the scan would advertise. Comparing the lists would pass and
             // claim an ordering the files do not have.
-            if !rewrite_sort_columns.is_empty()
+            //
+            // A partitioned table never attests: its rewrite writes each key's
+            // rows to files of their own, so each file is a sorted run with its
+            // NULLs at its end, and files of different keys are not one run even
+            // where their statistics do not overlap. Chained as one, they would
+            // put a key's NULLs between other keys' values. Its files record their
+            // order, so a scan reads each one as a run (`SortedScanOrdering::Runs`).
+            if self.partition_key.is_none()
+                && !rewrite_sort_columns.is_empty()
                 && !matches!(order, RewriteOrder::Curve(_))
                 && rewrite_sort_columns == self.context.sort_columns()
             {

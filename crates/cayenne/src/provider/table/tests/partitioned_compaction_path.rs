@@ -616,3 +616,94 @@ async fn a_keyed_table_without_a_primary_key_retires_a_position_delete_with_its_
         "the reopened table reads the same rows and holds no vector"
     );
 }
+
+fn nullable_v_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, true),
+        Field::new("pad", DataType::Int64, false),
+    ]))
+}
+
+/// A keyed table sorted by a nullable column, once rewritten whole, holds each
+/// key's rows in one file in that order: ascending, NULLs last. Key 1's file
+/// ends with its NULL, and its non-NULL value sorts before every value of key
+/// 0's file, so the two files do not overlap on their statistics yet are not
+/// one run: read one after the other they put key 1's NULL between the values.
+/// `ORDER BY` returns the rows in order whether the session groups files by
+/// their statistics or not.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_sorted_keyed_table_rewritten_whole_orders_a_keys_nulls_after_every_value(
+    #[values(true, false)] group_files_by_statistics: bool,
+) {
+    let table = keyed_table_of(
+        "nullable_sorted",
+        Layout::SortedByV,
+        Rows::AppendOnly,
+        DeletionMode::Key,
+        nullable_v_schema(),
+        2,
+    )
+    .await;
+    insert_batch(
+        &table.provider,
+        RecordBatch::try_new(
+            nullable_v_schema(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 3, 2, 4])),
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(2), Some(3)])),
+                Arc::new(Int64Array::from(vec![0, 0, 0, 0])),
+            ],
+        )
+        .expect("a batch"),
+    )
+    .await;
+    table
+        .provider
+        .drain_in_flight_maintenance()
+        .await
+        .expect("drain the write's maintenance");
+    assert!(
+        table
+            .provider
+            .rewrite_current_snapshot_for_compaction()
+            .await
+            .expect("the full rewrite runs"),
+        "the full rewrite commits"
+    );
+    let files = table.files().await;
+    assert_eq!(files.len(), 2, "premise: one file per key: {files:?}");
+
+    let mut config = SessionConfig::new().with_target_partitions(1);
+    config
+        .options_mut()
+        .execution
+        .split_file_groups_by_statistics = group_files_by_statistics;
+    let ctx = SessionContext::new_with_config(config);
+    ctx.register_table("t", Arc::new(table.provider))
+        .expect("register the table");
+    let batches = ctx
+        .sql("SELECT v FROM t ORDER BY v")
+        .await
+        .expect("plan the query")
+        .collect()
+        .await
+        .expect("run the query");
+    let values: Vec<Option<i64>> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .iter()
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    // SQL orders ascending with NULLs last.
+    assert_eq!(
+        values,
+        vec![Some(1), Some(2), Some(3), None],
+        "ORDER BY v with files grouped by statistics: {group_files_by_statistics}"
+    );
+}
