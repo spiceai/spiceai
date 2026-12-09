@@ -24,6 +24,13 @@ pub fn state_as_record(s: &TableState, table_id: &str) -> Record {
         current_snapshot_id: s.current_snapshot_id.clone(),
         seq: s.seq,
     }))];
+    // Before any file, whose partition values are checked against it.
+    if let Some(fields) = &s.partition_spec {
+        actions.push(Action::new(Kind::SetPartitionSpec(p::SetPartitionSpec {
+            table_id: t(),
+            fields: fields.to_vec(),
+        })));
+    }
     let mut snapshots = std::collections::BTreeMap::<&str, Vec<p::FileEntry>>::new();
     for ((snapshot, _), file) in &s.files {
         snapshots
@@ -216,11 +223,22 @@ mod tests {
             );
             s.groups.insert(snapshot.into(), 7);
         }
+        s.partition_spec = Some(Arc::from(
+            [p::PartitionField {
+                name: "hour".into(),
+                expression: "date_trunc('hour', timestamp)".into(),
+                column: "timestamp".into(),
+            }]
+            .as_slice(),
+        ));
         s.files.insert(
             ("live".into(), "second".into()),
             Arc::new(p::FileEntry {
                 path: "second".into(),
                 rows: 0,
+                partition: Some(p::PartitionValues {
+                    values: vec!["v1.ts_ns.v31".into()],
+                }),
                 ..Default::default()
             }),
         );
@@ -286,10 +304,12 @@ mod tests {
                 size: 2,
             },
         );
+        // Through the wire format, as a reader replays it: an action kind or
+        // field the decoder does not take would be lost or refused here.
+        let bytes = prost::Message::encode_to_vec(&state_as_record(&s, "id"));
+        let record = <Record as prost::Message>::decode(bytes.as_slice()).expect("decodes");
         let mut rebuilt = DatasetState::default();
-        rebuilt
-            .apply(&state_as_record(&s, "id"))
-            .expect("checkpoint applies");
+        rebuilt.apply(&record).expect("checkpoint applies");
         assert_eq!(rebuilt.tables["id"], s);
     }
 }

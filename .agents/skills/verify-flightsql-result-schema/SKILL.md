@@ -8,8 +8,8 @@ description: Prove, against a running `spiced`, that the schema Flight SQL `GetF
 ADBC (Go and Python) and every SDK built on it compare the schema in `FlightInfo` with the
 schema of the stream and fail the query when they differ, nullability included. gospice's
 plain `Sql` path and HTTP `/v1/sql` do not check, so a mismatch passes there and fails only
-through ADBC. Integration tests (`crates/runtime/tests/flight/prepared_statements.rs`,
-`crates/runtime/tests/models/vector_search_flight_schema.rs`) pin known shapes; this skill
+through ADBC. Integration tests (`crates/runtime-http/tests/flight/prepared_statements.rs`,
+`crates/runtime-http/tests/models/vector_search_flight_schema.rs`) pin known shapes; this skill
 proves the contract against a real `spiced` the way a client sees it.
 
 ## Setup

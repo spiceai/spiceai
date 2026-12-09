@@ -65,6 +65,10 @@ impl AcceleratedStore for CayenneStore {
         self.0.quiesce().await;
     }
 
+    fn refuses_work_until_reload(&self) -> bool {
+        self.0.refuses_work_until_reload()
+    }
+
     async fn begin_staged_append(
         &self,
         data: SendableRecordBatchStream,

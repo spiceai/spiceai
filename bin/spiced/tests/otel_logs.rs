@@ -1388,20 +1388,23 @@ runtime:
     let status = exit_status(&mut child, STARTUP);
     assert_eq!(status.code(), Some(1), "{}", child.report());
 
+    // Found by its text, not as the first error: other modules can log errors
+    // earlier, and an export groups its records by scope in no fixed order.
     let fatal = inbox.wait_for_spiced(
         Some(&mut child),
         "for the error that ended spiced",
         Duration::from_secs(5),
-        |r| r.severity_text == "ERROR",
+        |r| {
+            r.body
+                .starts_with("Unable to start Spice Runtime servers: ")
+        },
     );
-    assert_eq!(fatal.scope, "spiced");
-    assert!(
-        fatal
-            .body
-            .starts_with("Unable to start Spice Runtime servers: ")
-            && fatal.body.contains("Address already in use"),
+    assert_eq!(
+        (fatal.scope.as_str(), fatal.severity_text.as_str()),
+        ("spiced", "ERROR"),
         "{fatal:?}"
     );
+    assert!(fatal.body.contains("Address already in use"), "{fatal:?}");
     inbox.wait_for_spiced(
         Some(&mut child),
         "saying goodbye",

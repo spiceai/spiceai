@@ -23,7 +23,7 @@ limitations under the License.
 //! introduced on this branch by calling it directly on a constructed
 //! `CayenneTableProvider`, bypassing the SQL planner. Complements the SQL-level
 //! UPDATE coverage in `crates/runtime/tests/cayenne_catalog_ddl/mod.rs` and
-//! `crates/runtime/tests/cluster/distributed_cayenne_catalog.rs`.
+//! `crates/runtime-http/tests/cluster/distributed_cayenne_catalog.rs`.
 
 use crate::common;
 
