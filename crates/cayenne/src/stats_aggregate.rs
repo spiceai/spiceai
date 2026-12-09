@@ -327,7 +327,7 @@ fn scalar_for_kind(
                     | DataType::Decimal128(..)
                     | DataType::Decimal256(..)
             ) {
-                return decimal_avg(&sum, non_null, field);
+                return Ok(decimal_avg(&sum, non_null, field));
             }
             let Some(sum) = scalar_to_f64(&sum) else {
                 return Ok(None);
@@ -351,44 +351,40 @@ fn scalar_for_kind(
 /// Anything else (another decimal width, a non-decimal sum, a sum out of
 /// `i128` range, or an averager that would overflow) returns `None`, leaving
 /// the real scan and aggregate to answer.
-fn decimal_avg(
-    sum: &ScalarValue,
-    non_null: usize,
-    field: &FieldRef,
-) -> DataFusionResult<Option<ScalarValue>> {
+fn decimal_avg(sum: &ScalarValue, non_null: usize, field: &FieldRef) -> Option<ScalarValue> {
     let DataType::Decimal128(target_precision, target_scale) = *field.data_type() else {
-        return Ok(None);
+        return None;
     };
     let (sum, sum_scale) = match sum {
         ScalarValue::Decimal128(Some(value), _, scale) => (*value, *scale),
         ScalarValue::Decimal256(Some(value), _, scale) => match value.to_i128() {
             Some(value) => (value, *scale),
-            None => return Ok(None),
+            None => return None,
         },
-        _ => return Ok(None),
+        _ => return None,
     };
     // `DecimalAverager`'s `10^scale` factors are only meaningful for scales >= 0.
     if sum_scale < 0 || target_scale < 0 {
-        return Ok(None);
+        return None;
     }
     let Ok(count) = i128::try_from(non_null) else {
-        return Ok(None);
+        return None;
     };
     let Ok(averager) =
         DecimalAverager::<Decimal128Type>::try_new(sum_scale, target_precision, target_scale)
     else {
-        return Ok(None);
+        return None;
     };
     // An overflowing quotient is a query error on the scan path; decline so the
     // scan reports it rather than folding a different outcome.
     let Ok(avg) = averager.avg(sum, count) else {
-        return Ok(None);
+        return None;
     };
-    Ok(Some(ScalarValue::Decimal128(
+    Some(ScalarValue::Decimal128(
         Some(avg),
         target_precision,
         target_scale,
-    )))
+    ))
 }
 
 /// Non-null row count `num_rows - null_count`, only when the null count is
@@ -796,7 +792,7 @@ mod tests {
     }
 
     /// A `Single`-mode `AVG(amount)` over a one-column `amount: Decimal128(p, s)`
-    /// input, with DataFusion's own `avg` return type.
+    /// input, with `DataFusion`'s own `avg` return type.
     fn decimal_avg_aggregate(precision: u8, scale: i8) -> Arc<AggregateExec> {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "amount",
