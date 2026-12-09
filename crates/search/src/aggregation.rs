@@ -186,7 +186,7 @@ impl AggregationResult {
     /// Returns a row-based JSON representation of the primary key column(s) in a [`RecordBatch`],
     /// with each row's keys in primary-key column order.
     pub fn primary_key_json(&self, rb: &RecordBatch) -> Result<Vec<OrderedJsonObject>> {
-        self.columns_as_rows(rb, &self.primary_key)
+        Self::columns_as_rows(rb, &self.primary_key)
     }
 
     /// Returns a row-based JSON representation of the data columns in a [`RecordBatch`].
@@ -224,16 +224,12 @@ impl AggregationResult {
         rb: &RecordBatch,
         cols: &[String],
     ) -> Result<Vec<HashMap<String, Value>>> {
-        self.columns_as_rows(rb, cols)
+        Self::columns_as_rows(rb, cols)
     }
 
     /// Converts a subset of columns from a [`RecordBatch`] into one `M` per row. The JSON writer
     /// emits each row's keys in the order of `cols`, which an order-preserving `M` keeps.
-    fn columns_as_rows<M: DeserializeOwned>(
-        &self,
-        rb: &RecordBatch,
-        cols: &[String],
-    ) -> Result<Vec<M>> {
+    fn columns_as_rows<M: DeserializeOwned>(rb: &RecordBatch, cols: &[String]) -> Result<Vec<M>> {
         let idx = cols
             .iter()
             .filter_map(|c| {

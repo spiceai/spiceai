@@ -702,9 +702,9 @@ fn normalize_search_response(mut json: Value) -> String {
     if let Some(duration) = json.get_mut("duration_ms") {
         *duration = json!("duration_ms_val");
     }
-    // The server writes each result's `primary_key` object in that row's own `HashMap` order.
-    // Sort its keys before the tie-break below compares it, so equal scores order the same way
-    // in every run.
+    // JSON object members are unordered, and some of a result's objects (`data`, `matches`)
+    // come out of a per-row hash map. Sort every object's keys before the tie-break below
+    // compares them, so equal scores order the same way in every run.
     sort_json_keys(&mut json);
     if let Some(matches) = json.get_mut("results").and_then(|m| m.as_array_mut()) {
         // To avoid inconsistent snapshots when scores are equal (common when using RRF),
@@ -927,6 +927,78 @@ async fn search_rejects_empty_and_whitespace_text_with_http_400() -> Result<(), 
                     serde_json::from_str::<Value>(body).expect("the 400 body is JSON"),
                     json!({"error": "Search text must not be empty"}),
                     "text={text:?}"
+                );
+            }
+            Ok(())
+        })
+        .await
+}
+
+/// `/v1/search` writes each result's composite `primary_key` in the order of its key columns,
+/// over HTTP from a running runtime. The key is (question, id): `id` comes first both in the
+/// file and by name, so neither the file's column order nor a sort by name passes. Each of the
+/// 64 results is its own object, so a per-row hash order passes by chance with odds of 2^-64.
+#[tokio::test]
+async fn search_writes_each_primary_key_in_key_column_order() -> Result<(), anyhow::Error> {
+    const ROWS: usize = 64;
+    let _tracing = init_tracing(None);
+
+    let dir = tempfile::tempdir()?;
+    let csv = dir.path().join("docs.csv");
+    let mut rows = String::from("id,question,answer\n");
+    for i in 0..ROWS {
+        rows.push_str(&format!("{i},q{i},common answer {i}\n"));
+    }
+    std::fs::write(&csv, rows)?;
+    let mut dataset =
+        spicepod::component::dataset::Dataset::new(format!("file://{}", csv.display()), "docs");
+    dataset.params = Some(spicepod::param::Params::from_string_map(HashMap::from([(
+        "file_format".to_string(),
+        "csv".to_string(),
+    )])));
+    dataset.columns = vec![
+        spicepod::semantic::Column::new("answer").with_full_text_search(
+            spicepod::semantic::FullTextSearchConfig::enabled()
+                .with_row_id("question")
+                .with_row_id("id"),
+        ),
+    ];
+    dataset.acceleration = Some(Acceleration {
+        enabled: true,
+        engine: Some("cayenne".to_string()),
+        mode: Mode::Memory,
+        refresh_mode: Some(spicepod::acceleration::RefreshMode::Full),
+        ..Acceleration::default()
+    });
+
+    test_request_context()
+        .scope(async {
+            let app = AppBuilder::new("search_primary_key_order")
+                .with_dataset(dataset)
+                .build();
+            let api_config = start_app(app).await?;
+            let base_url = format!("http://{}", api_config.http_bind_address);
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            let body = http_post(
+                &format!("{base_url}/v1/search"),
+                &json!({"datasets": ["docs"], "text": "common", "limit": ROWS}).to_string(),
+                headers,
+            )
+            .await?;
+
+            // The raw body, not a parsed `Value`, whose maps need not keep the order.
+            let results = serde_json::from_str::<Value>(&body)?
+                .get("results")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            assert_eq!(results, ROWS, "{body}");
+            for i in 0..ROWS {
+                let expected = format!(r#""primary_key":{{"question":"q{i}","id":{i}}}"#);
+                assert!(
+                    body.contains(&expected),
+                    "row {i}: expected {expected} in {body}"
                 );
             }
             Ok(())

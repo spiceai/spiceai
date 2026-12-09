@@ -20,12 +20,17 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+/// The most members a deserializer's size hint reserves room for up front; past it, the members
+/// grow the vector as they are read.
+const MAX_RESERVED_MEMBERS: usize = 64;
+
 /// A JSON object that serializes its members in the order they were read or inserted, such as a
 /// search result's primary key in primary-key column order.
 ///
 /// It holds a few members per row, built once per result row and read rarely, so the members
 /// are a `Vec`: building it hashes nothing and allocates once. A member read again under the
-/// same name replaces the earlier value in place, as a map would.
+/// same name replaces the earlier value in place, as a map would. Finding a member scans the
+/// members, so it is meant for small objects such as these, not as a general-purpose map.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OrderedJsonObject(Vec<(String, Value)>);
 
@@ -100,8 +105,8 @@ impl<'de> Deserialize<'de> for OrderedJsonObject {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-                let mut object =
-                    OrderedJsonObject(Vec::with_capacity(access.size_hint().unwrap_or(0)));
+                let reserve = access.size_hint().unwrap_or(0).min(MAX_RESERVED_MEMBERS);
+                let mut object = OrderedJsonObject(Vec::with_capacity(reserve));
                 while let Some((key, value)) = access.next_entry::<String, Value>()? {
                     object.insert(key, value);
                 }

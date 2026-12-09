@@ -46,7 +46,8 @@ pub struct Match {
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     data: HashMap<String, Value>,
 
-    /// Primary key(s) identifying the matched item in the dataset, in primary-key column order
+    /// Primary key(s) identifying the matched item in the dataset
+    // Written in primary-key column order, the same for every row and every call.
     #[serde(skip_serializing_if = "OrderedJsonObject::is_empty")]
     #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, Value>))]
     primary_key: OrderedJsonObject,
@@ -132,9 +133,9 @@ pub async fn to_matches_sorted(result: VectorSearchResult, limit: usize) -> Resu
 
 fn sort_matches(matches: Vec<Match>, limit: usize) -> Vec<Match> {
     // Sort by score descending, then by dataset + primary key ascending for deterministic ordering on ties.
-    // Serialize each primary key once (via BTreeMap, so the JSON key order is
-    // deterministic despite HashMap hash randomization) rather than re-serializing
-    // both operands on every comparison the sort makes.
+    // Serialize each primary key once, with its keys sorted by name (via BTreeMap), rather
+    // than re-serializing both operands on every comparison the sort makes. Sorting by name
+    // keeps the tie order the same as when the primary key was a hash map.
     let mut decorated: Vec<(String, Match)> = matches
         .into_iter()
         .map(|m| {
@@ -352,9 +353,10 @@ mod tests {
         );
     }
 
-    /// `/v1/search` writes each match's `primary_key` in primary-key column order, not in the
-    /// result's column order and not in the order a per-row hash map happens to iterate. Each of
-    /// the 64 rows gets its own map, so an unordered map passes by chance with odds of 2^-64.
+    /// `/v1/search` writes each match's `primary_key` in primary-key column order: not in the
+    /// result's column order, not sorted by name, and not in the order a per-row hash map happens
+    /// to iterate. The key (question, id) is in neither of the first two orders, and each of the
+    /// 64 rows gets its own map, so an unordered map passes by chance with odds of 2^-64.
     #[tokio::test]
     async fn primary_key_follows_primary_key_column_order() {
         use arrow::array::{Float64Array, Int64Array, RecordBatch, StringArray};
@@ -363,10 +365,10 @@ mod tests {
         use std::sync::Arc;
 
         const ROWS: u32 = 64;
-        // `question` precedes `id` in the result; the primary key is (id, question).
+        // `id` precedes `question` in the result and by name; the primary key is (question, id).
         let schema = Arc::new(Schema::new(vec![
-            Field::new("question", DataType::Utf8, false),
             Field::new("id", DataType::Int64, false),
+            Field::new("question", DataType::Utf8, false),
             Field::new("subject", DataType::Utf8, false),
             Field::new("answer", DataType::Utf8, false),
             Field::new(SEARCH_SCORE_COLUMN_NAME, DataType::Float64, false),
@@ -374,10 +376,10 @@ mod tests {
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
+                Arc::new(Int64Array::from_iter_values((0..ROWS).map(i64::from))),
                 Arc::new(StringArray::from_iter_values(
                     (0..ROWS).map(|i| format!("q{i}")),
                 )),
-                Arc::new(Int64Array::from_iter_values((0..ROWS).map(i64::from))),
                 Arc::new(StringArray::from_iter_values(
                     (0..ROWS).map(|i| format!("s{i}")),
                 )),
@@ -395,7 +397,7 @@ mod tests {
                 schema,
                 futures::stream::iter(vec![Ok(batch)]),
             )),
-            primary_key: vec!["id".to_string(), "question".to_string()],
+            primary_key: vec!["question".to_string(), "id".to_string()],
             data_columns: vec!["subject".to_string()],
             matches: HashMap::from([("answer".to_string(), vec!["answer".to_string()])]),
         };
@@ -407,7 +409,7 @@ mod tests {
         assert_eq!(matches.len(), 64);
         for (i, m) in matches.iter().enumerate() {
             let json = serde_json::to_string(m).expect("a match serializes");
-            let expected = format!(r#""primary_key":{{"id":{i},"question":"q{i}"}}"#);
+            let expected = format!(r#""primary_key":{{"question":"q{i}","id":{i}}}"#);
             assert!(
                 json.contains(&expected),
                 "row {i}: expected {expected} in {json}"
