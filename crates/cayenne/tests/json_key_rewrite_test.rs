@@ -2326,9 +2326,10 @@ const STORED_COLUMN_ENCODINGS: &[&str] = &[
     "vortex.zstd",
     // Integers and floats.
     "vortex.runend",
+    // Frame of reference and bit-packing, each in its original format and in
+    // the format newer files are written in.
     "fastlanes.for",
-    // Bit-packing, in the single-width format and in the per-block-width
-    // format that newer files are written in.
+    "fastlanes.for.v2",
     "fastlanes.bitpacked",
     "fastlanes.bitpacked.v2",
     "vortex.alp",

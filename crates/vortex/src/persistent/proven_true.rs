@@ -226,7 +226,7 @@ pub(crate) fn proven_true(conjuncts: &[&PhysicalExprRef], file: &FileFacts<'_>) 
     let candidates: Vec<Option<_>> = conjuncts
         .iter()
         .map(|conjunct| {
-            if !never_null_over_non_null_columns(conjunct, file.schema) {
+            if !never_null_over_non_null_columns(conjunct, file.schema, file.row_count) {
                 return None;
             }
             let columns = collect_columns(conjunct);
@@ -367,14 +367,18 @@ fn column_statistics(file: &FileFacts<'_>, field: &Field) -> ColumnStatistics {
 }
 
 /// Whether `expr` can be neither NULL nor an error on a row whose referenced
-/// columns are all non-NULL.
+/// columns are all non-NULL, in a batch of at most `rows` rows.
 ///
 /// Only the forms listed here are accepted; anything else — a function call, a
 /// `CASE`, arithmetic, a `TRY_CAST`, a dynamic filter, a NULL literal — is not.
 /// A function call can be volatile or produce NULL from non-NULL input, and
 /// arithmetic or a narrowing cast can fail on a row, so leaving such a conjunct
 /// out could turn a NULL into a match or an error into an answer.
-pub(crate) fn never_null_over_non_null_columns(expr: &PhysicalExprRef, schema: &SchemaRef) -> bool {
+pub(crate) fn never_null_over_non_null_columns(
+    expr: &PhysicalExprRef,
+    schema: &SchemaRef,
+    rows: u64,
+) -> bool {
     if expr.downcast_ref::<df_expr::Column>().is_some() {
         return true;
     }
@@ -394,20 +398,20 @@ pub(crate) fn never_null_over_non_null_columns(expr: &PhysicalExprRef, schema: &
                 | Operator::IsNotDistinctFrom
                 | Operator::And
                 | Operator::Or
-        ) && never_null_over_non_null_columns(binary.left(), schema)
-            && never_null_over_non_null_columns(binary.right(), schema);
+        ) && never_null_over_non_null_columns(binary.left(), schema, rows)
+            && never_null_over_non_null_columns(binary.right(), schema, rows);
     }
     if let Some(not) = expr.downcast_ref::<df_expr::NotExpr>() {
-        return never_null_over_non_null_columns(not.arg(), schema);
+        return never_null_over_non_null_columns(not.arg(), schema, rows);
     }
     if let Some(is_null) = expr.downcast_ref::<df_expr::IsNullExpr>() {
-        return never_null_over_non_null_columns(is_null.arg(), schema);
+        return never_null_over_non_null_columns(is_null.arg(), schema, rows);
     }
     if let Some(is_not_null) = expr.downcast_ref::<df_expr::IsNotNullExpr>() {
-        return never_null_over_non_null_columns(is_not_null.arg(), schema);
+        return never_null_over_non_null_columns(is_not_null.arg(), schema, rows);
     }
     if let Some(in_list) = expr.downcast_ref::<df_expr::InListExpr>() {
-        return never_null_over_non_null_columns(in_list.expr(), schema)
+        return never_null_over_non_null_columns(in_list.expr(), schema, rows)
             && in_list.list().iter().all(|item| {
                 item.downcast_ref::<df_expr::Literal>()
                     .is_some_and(|literal| !literal.value().is_null())
@@ -417,24 +421,25 @@ pub(crate) fn never_null_over_non_null_columns(expr: &PhysicalExprRef, schema: &
         let Ok(from) = cast.expr().data_type(schema) else {
             return false;
         };
-        return cast_is_total_and_monotonic(&from, cast.cast_type())
-            && never_null_over_non_null_columns(cast.expr(), schema);
+        return cast_is_total_and_monotonic(&from, cast.cast_type(), rows)
+            && never_null_over_non_null_columns(cast.expr(), schema, rows);
     }
     false
 }
 
-/// Whether casting `from` to `to` succeeds for every value and never reverses
-/// the order of two values (`a <= b` implies `cast(a) <= cast(b)`).
+/// Whether casting `from` to `to` succeeds for every value in a batch of at
+/// most `rows` rows and never reverses the order of two values (`a <= b`
+/// implies `cast(a) <= cast(b)`).
 ///
 /// A cast the pruning proof passes through must be both: one that can fail
 /// would turn the query's error into an answer once the conjunct is left out,
 /// and one that reorders values would let bounds on the column say nothing
 /// about bounds on the cast.
-fn cast_is_total_and_monotonic(from: &DataType, to: &DataType) -> bool {
+fn cast_is_total_and_monotonic(from: &DataType, to: &DataType, rows: u64) -> bool {
     // A cast into a dictionary fails on a batch with more distinct values than
     // its keys index.
     if let DataType::Dictionary(key, _) = to
-        && !dictionary_keys_index_every_value(from, key)
+        && !dictionary_keys_index_every_value(from, key, rows)
     {
         return false;
     }
@@ -473,26 +478,25 @@ fn is_integer_widening(from: &DataType, to: &DataType) -> bool {
     (same_sign || unsigned_to_signed) && to_width > from_width
 }
 
-/// Whether dictionary keys of type `key` index every distinct value one batch
-/// of `from` can hold. A dictionary batch holds at most as many distinct values
-/// as its own keys index, an integer or boolean batch at most as many as its
-/// type has, and a `Utf8` or `Binary` batch, whose values share at most
-/// `i32::MAX` bytes, fewer than `2^31`; any other batch is unbounded.
-fn dictionary_keys_index_every_value(from: &DataType, key: &DataType) -> bool {
+/// Whether dictionary keys of type `key` index every distinct value a batch of
+/// at most `rows` rows of `from` can hold: a batch holds at most `rows` distinct
+/// values, a dictionary batch at most as many as its own keys index, and an
+/// integer or boolean batch at most as many as its type has.
+fn dictionary_keys_index_every_value(from: &DataType, key: &DataType, rows: u64) -> bool {
     let Some(indexed) = dictionary_key_capacity(key) else {
         return false;
     };
-    let distinct = match from {
+    let of_type = match from {
         DataType::Dictionary(from_key, _) => dictionary_key_capacity(from_key),
         DataType::Boolean => Some(2),
-        DataType::Utf8 | DataType::Binary => Some(1 << 31),
         data_type if data_type.is_integer() => data_type
             .primitive_width()
             .and_then(|bytes| u32::try_from(bytes * 8).ok())
             .and_then(|bits| 1_u128.checked_shl(bits)),
         _ => None,
     };
-    distinct.is_some_and(|distinct| distinct <= indexed)
+    let rows = u128::from(rows);
+    of_type.map_or(rows, |of_type| of_type.min(rows)) <= indexed
 }
 
 /// How many values dictionary keys of type `key` index: a signed key indexes
@@ -746,9 +750,8 @@ mod tests {
         let ns = DataType::Timestamp(TimeUnit::Nanosecond, None);
         let s = DataType::Timestamp(TimeUnit::Second, None);
         let dict = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
-        let dict_of = |key: DataType, values: DataType| {
-            DataType::Dictionary(Box::new(key), Box::new(values))
-        };
+        let dict_of =
+            |key: DataType, values: DataType| DataType::Dictionary(Box::new(key), Box::new(values));
         let dict_i8 = dict_of(DataType::Int8, DataType::Utf8);
         let dict_u8 = dict_of(DataType::UInt8, DataType::Utf8);
         let dict_u32 = dict_of(DataType::UInt32, DataType::Utf8);
@@ -756,23 +759,40 @@ mod tests {
         let dict_i32_view = dict_of(DataType::Int32, DataType::Utf8View);
         let dict_i16_ints = dict_of(DataType::Int16, DataType::Int16);
         let dict_u16_ints = dict_of(DataType::UInt16, DataType::Int16);
+        // Into a dictionary: only where its keys index every distinct value a
+        // batch of the input can hold, which is at most the rows of the file
+        // it is read from.
+        let file_rows: u64 = 1 << 20;
+        for (from, to, rows, expected) in [
+            (&DataType::Utf8, &dict, file_rows, true),
+            (&DataType::Utf8View, &dict, file_rows, true),
+            (&DataType::LargeUtf8, &dict, file_rows, true),
+            (&DataType::Utf8, &dict_u32, file_rows, true),
+            (&DataType::Utf8, &dict_i32_view, file_rows, true),
+            (&DataType::Utf8, &dict_i8, file_rows, false),
+            (&DataType::Utf8, &dict_u8, file_rows, false),
+            (&DataType::Utf8, &dict_i8, 128, true),
+            (&DataType::Utf8, &dict_i8, 129, false),
+            (&DataType::Utf8, &dict_u32, 1 << 32, true),
+            (&DataType::Utf8, &dict_u32, (1 << 32) + 1, false),
+            (&DataType::Utf8View, &dict_i64, u64::MAX, false),
+            (&DataType::Utf8View, &dict_i64, 1 << 63, true),
+            (&dict, &dict_i8, file_rows, false),
+            (&dict, &dict_u32, file_rows, true),
+            (&dict_i8, &dict_u8, file_rows, true),
+            (&dict_u8, &dict_i8, file_rows, false),
+            (&DataType::Boolean, &dict_i8, file_rows, true),
+            (&DataType::Int16, &dict_i16_ints, file_rows, false),
+            (&DataType::Int16, &dict_i16_ints, 1 << 15, true),
+            (&DataType::Int16, &dict_u16_ints, file_rows, true),
+        ] {
+            assert_eq!(
+                cast_is_total_and_monotonic(from, to, rows),
+                expected,
+                "{from} -> {to} over {rows} rows"
+            );
+        }
         for (from, to, expected) in [
-            // Into a dictionary: only where its keys index every distinct value
-            // a batch of the input can hold.
-            (&DataType::Utf8, &dict, true),
-            (&DataType::Utf8, &dict_u32, true),
-            (&DataType::Utf8, &dict_i8, false),
-            (&DataType::Utf8, &dict_u8, false),
-            (&DataType::Utf8View, &dict, false),
-            (&DataType::Utf8View, &dict_i64, true),
-            (&DataType::LargeUtf8, &dict, false),
-            (&DataType::Utf8, &dict_i32_view, true),
-            (&dict, &dict_i8, false),
-            (&dict, &dict_u32, true),
-            (&dict_i8, &dict_u8, true),
-            (&dict_u8, &dict_i8, false),
-            (&DataType::Int16, &dict_i16_ints, false),
-            (&DataType::Int16, &dict_u16_ints, true),
             (&ns_utc, &us_utc, true),
             (&us_utc, &ns_utc, false),
             (&ns_utc, &ns_ny, true),
@@ -791,7 +811,7 @@ mod tests {
             (&DataType::Date32, &ns, false),
         ] {
             assert_eq!(
-                cast_is_total_and_monotonic(from, to),
+                cast_is_total_and_monotonic(from, to, file_rows),
                 expected,
                 "{from} -> {to}"
             );
@@ -802,7 +822,7 @@ mod tests {
     fn the_null_free_forms_are_the_listed_ones() {
         let schema = schema();
         let accepted = |expr: &Expr| {
-            never_null_over_non_null_columns(&logical2physical(expr, &schema), &schema)
+            never_null_over_non_null_columns(&logical2physical(expr, &schema), &schema, 1_000)
         };
         assert!(accepted(
             &col("v").gt(lit(1_i64)).and(col("w").is_not_null())

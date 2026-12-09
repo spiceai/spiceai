@@ -1466,13 +1466,19 @@ async fn test_same_size_damage_in_inline_flushed_file_detected_on_reopen_impl(
     common::insert_batch(&table, large_batch(0, rows)).await?;
     let meta = table.metadata();
     assert_eq!(
-        fixture.catalog.get_inlined_data_count(&meta.table_id).await?,
-        1,
-        "precondition: the append is inlined"
+        fixture
+            .catalog
+            .get_inlined_data_count(&meta.table_id)
+            .await?,
+        rows,
+        "precondition: the append's rows are inlined"
     );
     table.checkpoint_inlined_data().await?;
     assert_eq!(
-        fixture.catalog.get_inlined_data_count(&meta.table_id).await?,
+        fixture
+            .catalog
+            .get_inlined_data_count(&meta.table_id)
+            .await?,
         0,
         "precondition: the flush moved the inline rows to a file"
     );
