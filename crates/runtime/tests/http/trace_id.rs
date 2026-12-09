@@ -89,7 +89,7 @@ async fn post_sql(
 /// gets one too — the id is written by the layer wrapping every route, below
 /// the point a handler's error becomes a response, so the query most worth
 /// correlating is not the one that loses its id. Each query gets its own. Both
-/// also name the instance that served them.
+/// also name the instance that served them, as does a path no route matches.
 #[tokio::test]
 async fn http_returns_the_trace_id_for_a_query_and_for_a_failure() -> Result<(), String> {
     let _tracing = init_tracing(Some("integration=debug,info"));
@@ -123,6 +123,21 @@ async fn http_returns_the_trace_id_for_a_query_and_for_a_failure() -> Result<(),
             );
 
             assert_ne!(succeeded, failed, "each query gets its own id");
+
+            let unrouted = Client::new()
+                .get(format!("{base_url}/v1/no_such_path"))
+                .send()
+                .await
+                .expect("the request reaches the runtime");
+            assert_eq!(unrouted.status(), reqwest::StatusCode::NOT_FOUND);
+            assert_eq!(
+                unrouted
+                    .headers()
+                    .get(SPICE_INSTANCE_ID_HEADER)
+                    .and_then(|value| value.to_str().ok()),
+                Some(util::instance_id::instance_id()),
+                "a path that matches no route must name the instance too"
+            );
 
             rt.shutdown().await;
             Ok(())

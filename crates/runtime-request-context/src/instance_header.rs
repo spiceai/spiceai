@@ -43,9 +43,13 @@ fn instance_id_header_value(instance_id: &str) -> Option<HeaderValue> {
     }
 }
 
+/// The docs that describe `SPICE_INSTANCE_ID`, as the runtime's other
+/// instance-identity messages link them.
+const INSTANCE_ID_DOCS: &str = "https://spiceai.org/docs/features/distributed-query";
+
 fn invalid_instance_id_message(instance_id: &str) -> String {
     format!(
-        "Failed to name this instance in the `Spice-Instance-Id` response header, so responses do not say which instance served them. Cause: the instance ID '{}' is not a valid HTTP header value. Set `{}` to printable ASCII characters (for example the pod name).",
+        "Failed to name this instance in the `Spice-Instance-Id` response header, so responses do not say which instance served them. Cause: the instance ID '{}' is not a valid HTTP header value. Set `{}` to printable ASCII characters (for example the pod name). See: {INSTANCE_ID_DOCS}",
         instance_id.escape_debug(),
         util::instance_id::SPICE_INSTANCE_ID
     )
@@ -53,8 +57,8 @@ fn invalid_instance_id_message(instance_id: &str) -> String {
 
 /// Names this instance on a response, under [`SPICE_INSTANCE_ID_HEADER`].
 ///
-/// Called by each protocol's request-context middleware next to
-/// [`crate::attach_trace_id`], so failures carry it too.
+/// Called by the outermost layer of each protocol's server, so failures, and
+/// on HTTP responses that match no route, carry it too.
 pub fn attach_instance_id(headers: &mut HeaderMap) {
     if let Some(value) = INSTANCE_ID_HEADER_VALUE.as_ref() {
         headers.insert(
@@ -84,7 +88,7 @@ mod tests {
     fn the_warning_names_the_value_and_the_fix() {
         assert_eq!(
             invalid_instance_id_message("pod\n1"),
-            "Failed to name this instance in the `Spice-Instance-Id` response header, so responses do not say which instance served them. Cause: the instance ID 'pod\\n1' is not a valid HTTP header value. Set `SPICE_INSTANCE_ID` to printable ASCII characters (for example the pod name)."
+            "Failed to name this instance in the `Spice-Instance-Id` response header, so responses do not say which instance served them. Cause: the instance ID 'pod\\n1' is not a valid HTTP header value. Set `SPICE_INSTANCE_ID` to printable ASCII characters (for example the pod name). See: https://spiceai.org/docs/features/distributed-query"
         );
     }
 
