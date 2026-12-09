@@ -1,0 +1,51 @@
+name: object-native-fresh-location-race
+duration: 29s
+description: >
+  Two instances started together on a state location no instance has written
+  both find no metastore there and race to create it. The one whose create is
+  refused opens the metastore the other created, and both load their
+  datasets and answer from them. (That both then create the dataset's folder
+  is a separate race: known-failing/cayenne/object-native-dataset-create-race.)
+
+sources:
+  src: { kind: postgres, shared: true }
+  # One directory both instances share, independent of their working directories.
+  state: { kind: files, shared: true }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-fresh-location-race
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: postgres:public.t
+      name: t
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id bigint PRIMARY KEY, v text);
+        INSERT INTO t SELECT i, 'v' || i FROM generate_series(1, 100) AS i;
+    only: a
+  # Neither waits for the other: both open the empty location at once.
+  - start: { wait: false }
+  - wait-ready: { timeout: 120s }
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
+  # The instance whose create of the metastore was refused does not fail to
+  # open it (`Head log conditional write error`).
+  - assert-log: { lacks: 'conditional write error|cayenne failed to initialize' }

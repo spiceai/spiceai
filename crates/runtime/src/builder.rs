@@ -190,6 +190,7 @@ pub struct RuntimeBuilder {
     runtime_config: Arc<Config>,
     resolved_cluster_config: Option<ResolvedClusterConfig>,
     telemetry_config: Option<Arc<tokio::sync::SetOnce<TelemetryConfig>>>,
+    http_api: Option<Arc<dyn crate::http_server::HttpApi>>,
 }
 
 /// Whether SQL results-cache warmup should be armed for this config.
@@ -227,6 +228,7 @@ impl RuntimeBuilder {
             runtime_config: Arc::new(Config::default()),
             resolved_cluster_config: None,
             telemetry_config: None,
+            http_api: None,
         }
     }
 
@@ -328,6 +330,14 @@ impl RuntimeBuilder {
         telemetry_config: Arc<tokio::sync::SetOnce<TelemetryConfig>>,
     ) -> Self {
         self.telemetry_config = Some(telemetry_config);
+        self
+    }
+
+    /// Sets the HTTP API that [`crate::Runtime::start_servers`] serves. Without one,
+    /// `start_servers` fails, except on a cluster executor, which serves only `/health`.
+    #[must_use]
+    pub fn with_http_api(mut self, http_api: Arc<dyn crate::http_server::HttpApi>) -> Self {
+        self.http_api = Some(http_api);
         self
     }
 
@@ -830,6 +840,7 @@ impl RuntimeBuilder {
             search_primary_keys: runtime_search::search_engine::ExplicitPrimaryKeys::default(),
             view_loads: Arc::default(),
             telemetry_config: self.telemetry_config,
+            http_api: self.http_api,
             snapshot_sources: Arc::default(),
             state_location_check: state_location_check.clone(),
         };

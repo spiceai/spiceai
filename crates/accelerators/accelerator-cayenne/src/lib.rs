@@ -3821,6 +3821,7 @@ impl CayenneAccelerator {
         // goes through the durable local object store, so local and S3 run one code
         // path. With the flag off, local tables keep today's file I/O.
         let local_through_store = !memory_mode && Self::vnext_enabled(source)?;
+        let new_in_location = placement.as_ref().is_some_and(|placement| placement.new);
         let mut disk_cache = None;
         let configured_data_dir = dir_path;
         let (dir_path, object_store) = if let Some(placement) = placement {
@@ -4074,6 +4075,15 @@ impl CayenneAccelerator {
         };
 
         tracing::debug!("create_cayenne_table_provider: table {table_name} created successfully");
+        if new_in_location {
+            // Named after the create: the folder the table opened in, which is
+            // another instance's when it registered the dataset first.
+            tracing::info!(
+                target: "spiced::acceleration::cayenne",
+                "Dataset '{table_name}' (cayenne) keeps its data files in '{}', beside its metadata in the state location.",
+                cayenne_table.table_path_str()
+            );
+        }
         let provider = Arc::new(cayenne_table);
         // Initialize the demand scan-view cache (weak self-reference for its
         // `spawn_blocking` builds + the periodic eviction sweep that releases idle
@@ -7061,6 +7071,7 @@ impl CayenneAccelerator {
                 return Ok(Some(ObjectNativeDataPlacement {
                     base_path: stored.path,
                     store,
+                    new: false,
                     disk_cache: native.disk_cache().cloned(),
                 }));
             }
@@ -7069,13 +7080,10 @@ impl CayenneAccelerator {
         }
         let folder = cayenne::metastore::object_native::new_dataset_folder(table_name);
         let base_path = format!("{datasets_url}/{folder}/data");
-        tracing::info!(
-            target: "spiced::acceleration::cayenne",
-            "Dataset '{table_name}' (cayenne) keeps its data files in '{base_path}', beside its metadata in the state location."
-        );
         Ok(Some(ObjectNativeDataPlacement {
             base_path,
             store,
+            new: true,
             disk_cache: native.disk_cache().cloned(),
         }))
     }
@@ -7135,6 +7143,10 @@ struct ObjectNativeDataPlacement {
     base_path: String,
     /// The location's store, routed for every dataset folder.
     store: cayenne::metadata::ObjectStoreConfig,
+    /// The dataset was not stored, and `base_path` names a folder minted for it:
+    /// a proposal, since another instance may register the dataset first, and the
+    /// table then opens in that instance's folder.
+    new: bool,
     /// The node disk cache `store` reads through, if any.
     disk_cache: Option<cayenne::disk_cache::DiskCacheBinding>,
 }

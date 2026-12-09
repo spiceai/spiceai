@@ -61,6 +61,19 @@ pub(crate) async fn query_source_partitions(
         return Ok(Vec::new());
     }
 
+    // A dataset that failed to load has no partitions to assign: no executor
+    // could load them, and the scheduler could not encode them to send. The
+    // source query below finds no table for it; the static path must not
+    // assign its partitions either. A dataset in `Error` whose table is still
+    // registered is discovered as usual.
+    if super::dataset_failed_to_load(&df.runtime_status(), df, table).await {
+        return Err(Error::DatasetNotLoaded {
+            source: runtime_cluster::context::DatasetNotLoaded {
+                dataset: table_name.clone(),
+            },
+        });
+    }
+
     // Fast path: if every partition expression has a statically known value set,
     // generate partition values without querying the source table.
     if let Some(values) = try_static_partition_values(partitioning) {
@@ -416,5 +429,79 @@ mod tests {
         ];
 
         assert!(try_static_partition_values(&partitioning).is_none());
+    }
+
+    /// A `DataFusion` with table `registered` (one column, `region`) and
+    /// status `Error` for both `registered` and `unregistered`.
+    async fn datafusion_with_failed_datasets(
+        registered: &TableReference,
+        unregistered: &TableReference,
+    ) -> std::sync::Arc<DataFusion> {
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::datasource::MemTable;
+        let runtime = crate::Runtime::builder().build().await;
+        let df = std::sync::Arc::new(
+            DataFusion::builder(
+                runtime_status::RuntimeStatus::new(),
+                runtime.accelerator_engine_registry(),
+                tokio::runtime::Handle::current(),
+            )
+            .max_concurrent_queries(None)
+            .build(),
+        );
+        let schema = std::sync::Arc::new(Schema::new(vec![Field::new(
+            "region",
+            DataType::Utf8,
+            true,
+        )]));
+        df.ctx
+            .register_table(
+                registered.clone(),
+                std::sync::Arc::new(MemTable::try_new(schema, vec![vec![]]).expect("table")),
+            )
+            .expect("register table");
+        for table in [registered, unregistered] {
+            df.runtime_status().update_dataset(
+                table,
+                runtime_status::ComponentStatus::Error(Some("refresh failed".to_string())),
+            );
+        }
+        df
+    }
+
+    /// A dataset in `Error` whose table is still registered (a failed refresh,
+    /// for example) keeps its partitions; one that never registered (its load
+    /// was refused) has none.
+    #[tokio::test]
+    async fn only_a_dataset_with_no_table_has_no_partitions() {
+        let serving = TableReference::bare("serving");
+        let refused = TableReference::bare("refused");
+        let df = datafusion_with_failed_datasets(&serving, &refused).await;
+        let partitioning = vec![PartitionedBy {
+            name: "region_bucket".to_string(),
+            expression: "bucket(2, region)".to_string(),
+        }];
+
+        let mut values = query_source_partitions(&serving, &partitioning, &df)
+            .await
+            .expect("a registered dataset in Error is discovered");
+        values.sort_by_key(|value| value.get("bucket(2, region)").cloned().flatten());
+        let expected: Vec<HashMap<String, Option<String>>> = [None, Some("0"), Some("1")]
+            .into_iter()
+            .map(|v| {
+                [("bucket(2, region)".to_string(), v.map(str::to_string))]
+                    .into_iter()
+                    .collect()
+            })
+            .collect();
+        assert_eq!(values, expected);
+
+        let error = query_source_partitions(&refused, &partitioning, &df)
+            .await
+            .expect_err("a dataset with no table has no partitions");
+        assert!(
+            matches!(&error, Error::DatasetNotLoaded { source } if source.dataset == "refused"),
+            "{error}"
+        );
     }
 }

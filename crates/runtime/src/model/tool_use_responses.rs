@@ -2606,63 +2606,6 @@ mod tests {
         }
     }
 
-    /// `/v1/responses` answers a request whose `tool_choice` requires a Spice tool its caller may
-    /// not call with a 400 in the `OpenAI` error envelope, streamed or not, rather than a 500 or a
-    /// response from a provider asked for a tool it was not offered.
-    #[tokio::test]
-    async fn test_responses_answer_a_withheld_tool_choice_with_a_400() {
-        use axum::extract::{Extension, Json};
-        use http_body_util::BodyExt;
-
-        for stream in [false, true] {
-            let provider = ScriptedResponses::new(vec![]);
-            let rt = Arc::new(crate::Runtime::builder().build().await);
-            rt.responses_llms().write().await.insert(
-                "m".to_string(),
-                Arc::new(read_write_model(&provider, false, true)) as Arc<dyn Responses>,
-            );
-            let req: CreateResponse = serde_json::from_value(json!({
-                "model": "m",
-                "input": "Remember this.",
-                "stream": stream,
-                "tool_choice": { "type": "function", "name": "store_note" },
-            }))
-            .expect("a valid request");
-
-            let response = api_key_caller(false)
-                .scope(crate::http::v1::responses::post(Extension(rt), Json(req)))
-                .await;
-
-            let status = response.status();
-            let body = response
-                .into_body()
-                .collect()
-                .await
-                .expect("a body")
-                .to_bytes();
-            let body = serde_json::from_slice::<Value>(&body)
-                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
-            assert_eq!(
-                (status, body),
-                (
-                    axum::http::StatusCode::BAD_REQUEST,
-                    json!({ "error": {
-                        "message": withheld_tool_choice_message(&["store_note".to_string()], true),
-                        "type": "invalid_request_error",
-                        "param": null,
-                        "code": null,
-                    } })
-                ),
-                "stream: {stream}"
-            );
-            assert_eq!(
-                provider.requests.lock().len(),
-                0,
-                "stream: {stream}: the provider is sent nothing"
-            );
-        }
-    }
-
     fn allowed_tools(mode: ToolChoiceAllowedMode) -> ToolChoiceParam {
         ToolChoiceParam::AllowedTools(ToolChoiceAllowed {
             mode,

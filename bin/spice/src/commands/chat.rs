@@ -1462,7 +1462,7 @@ mod tests {
     }
 
     /// The runtime keeps an SSE stream alive with a comment every 30 seconds
-    /// (`KEEP_ALIVE_INTERVAL` in `crates/runtime/src/http/v1/chat.rs`), and each one resets the
+    /// (`KEEP_ALIVE_INTERVAL` in `crates/runtime-http/src/v1/chat.rs`), and each one resets the
     /// client's read deadline. So a model that stops producing but never closes would hold the
     /// CLI open forever if the only bound counted bytes; the bound has to count events.
     #[tokio::test]
@@ -1585,7 +1585,7 @@ mod tests {
     }
 
     /// The runtime reports a mid-stream failure as an `error` event
-    /// (`to_openai_error_event` in `crates/runtime/src/http/v1/chat.rs`). Read as a chat
+    /// (`to_openai_error_event` in `crates/runtime-http/src/v1/chat.rs`). Read as a chat
     /// completion it parses as nothing, so it used to be discarded — leaving the user a
     /// truncated answer, printed as though it were whole, with no error and no exit code.
     #[tokio::test]

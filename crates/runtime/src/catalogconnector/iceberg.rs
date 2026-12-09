@@ -17,9 +17,9 @@ limitations under the License.
 use super::{CatalogConnector, ConnectorComponent, ParameterSpec, Parameters};
 use crate::{
     Runtime,
+    catalogconnector::iceberg_namespace::Namespace as HttpNamespace,
     component::catalog::{Catalog, table_selector},
     dataconnector::parameters::{ConnectorParams, aws::initiate_config_with_credentials},
-    http::v1::iceberg::namespace::Namespace as HttpNamespace,
 };
 use async_trait::async_trait;
 use aws_sdk_credential_bridge::S3CredentialProvider;
