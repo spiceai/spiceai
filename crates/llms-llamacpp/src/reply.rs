@@ -46,6 +46,19 @@ pub(crate) enum Text {
     Held,
 }
 
+/// Where in a reply its reader is, which tells which of the reply's tokens are reasoning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Block {
+    /// Between blocks, where text is content (Inkling).
+    Between,
+    /// A header, which names the block that follows it.
+    Header,
+    /// A reasoning block's body.
+    Reasoning,
+    /// The body of any other block: content, a call, or a dropped message.
+    Body,
+}
+
 /// What a marker does to the reply.
 #[derive(Debug)]
 pub(crate) enum Mark {
@@ -193,6 +206,14 @@ impl Reply {
         match self {
             Self::Harmony(reader) => reader.in_header(),
             Self::Inkling(reader) => reader.in_header(),
+        }
+    }
+
+    /// Where in the reply the reader is.
+    pub(crate) fn block(&self) -> Block {
+        match self {
+            Self::Harmony(reader) => reader.block(),
+            Self::Inkling(reader) => reader.block(),
         }
     }
 

@@ -68,12 +68,13 @@ const CONNECTION_CONTEXT_FILTER_REPLACEMENT: &str = "compute_context=<CONNECTION
 const ENDPOINT_CONTEXT_FILTER_PATTERN: &str = r"compute_context=(?:url=|sc://)\S+";
 const ENDPOINT_CONTEXT_FILTER_REPLACEMENT: &str = CONNECTION_CONTEXT_FILTER_REPLACEMENT;
 
-/// ADBC renders its compute context as a SHA-256 of the connection settings, credentials
-/// included, so a plan never shows a secret. The hash therefore changes whenever the
-/// credential does — a rotated key, or the service account key CI creates for each run — so
-/// it is redacted like the plain-text contexts above. Anchored on `name=adbc` so the hashed
-/// contexts of other connectors are left to their own snapshots.
-const ADBC_CONTEXT_FILTER_PATTERN: &str = r"(name=adbc )compute_context=[0-9a-f]{64}\b";
+/// ADBC and ODBC render their compute context as a SHA-256 of the connection settings,
+/// credentials included, so a plan never shows a secret. The hash therefore changes whenever
+/// the credential does — a rotated key, a different account, or the service account key CI
+/// creates for each run — so it is redacted like the plain-text contexts above. Anchored on
+/// `name=adbc`/`name=odbc` so the hashed contexts of other connectors are left to their own
+/// snapshots.
+const ADBC_CONTEXT_FILTER_PATTERN: &str = r"(name=(?:adbc|odbc) )compute_context=[0-9a-f]{64}\b";
 const ADBC_CONTEXT_FILTER_REPLACEMENT: &str = "${1}compute_context=<CONNECTION>";
 
 /// Redact the scan counters `CayenneAccelerationExec` surfaces in its plan display.
@@ -898,8 +899,17 @@ mod tests {
         // Idempotent: an already-redacted snapshot is left unchanged.
         assert_eq!(regex.replace_all(expected, replacement), expected);
 
+        // ODBC hashes its connection string the same way: a different Athena account must
+        // redact to the same token.
+        let expected =
+            "VirtualExecutionPlan name=odbc compute_context=<CONNECTION> base_sql=SELECT 1";
+        let input = "VirtualExecutionPlan name=odbc compute_context=02ddc698faa0165e1db1d5f8a35c05230a1388c7a9eafe3a599301845c51c847 base_sql=SELECT 1";
+        assert_eq!(regex.replace_all(input, replacement), expected);
+        let input = "VirtualExecutionPlan name=odbc compute_context=dbd8263cc552ed246d24ac9024e3ff8f2f6fc1cc91be9d27d69dcfef03af245b base_sql=SELECT 1";
+        assert_eq!(regex.replace_all(input, replacement), expected);
+
         // Other connectors' hashed contexts are left to their own snapshots.
-        let input = "VirtualExecutionPlan name=odbc compute_context=30213f5dd5458a0b9c41e5f7a3c1d2b4e6f8091a2b3c4d5e6f708192a3b4c5d6 base_sql=SELECT 1";
+        let input = "VirtualExecutionPlan name=flight compute_context=30213f5dd5458a0b9c41e5f7a3c1d2b4e6f8091a2b3c4d5e6f708192a3b4c5d6 base_sql=SELECT 1";
         assert_eq!(regex.replace_all(input, replacement), input);
 
         // A context that is not a full SHA-256 is not an ADBC hash and stays as it is.

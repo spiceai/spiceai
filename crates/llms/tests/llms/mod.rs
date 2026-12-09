@@ -249,7 +249,7 @@ fn is_local_model(model_name: &str) -> bool {
 /// A small local model cannot be relied on to follow an instruction: asked to quote back
 /// `pong`, Phi-3-mini answers with the wrong word or with an essay about the arcade game.
 /// Its reply is therefore asserted for shape, not for wording — the same split
-/// `normalize_chat_completion_response` draws in `crates/runtime/tests/models/mod.rs`,
+/// `normalize_chat_completion_response` draws in `crates/runtime-http/tests/models/mod.rs`,
 /// where local models pass `normalize_message_content: true` and hosted models `false`.
 /// See <https://github.com/spiceai/spiceai/issues/3426>.
 const ANY_CONTENT: &str = "(?s).";

@@ -9,6 +9,7 @@ mod commits;
 mod concurrent;
 mod core;
 mod data_files;
+mod dataset_create;
 mod dataset_lifecycle;
 mod definitions;
 mod explorer;
@@ -29,6 +30,7 @@ mod source_positions;
 mod standby;
 mod state_rules;
 mod transactions;
+mod unknown_outcome;
 mod window;
 mod write_units;
 
@@ -111,14 +113,11 @@ const STRONGER_PROPERTIES: [&str; 2] = [
 ];
 
 /// Runs that model the current code and reproduce a known defect in it.
-const CURRENT_DEFECTS: [&str; 3] = [
+const CURRENT_DEFECTS: [&str; 2] = [
     "mem-tier-current-3-exhaust",
     // A writer cut off from the location keeps the source consumer until it
     // reaches the location again and learns it was demoted (#16757).
     "standby-partition-current",
-    // A demoted writer keeps serving the rows it applied but never committed
-    // beside the new writer's committed rows: duplicate rows.
-    "standby-demoted-keeps-buffer",
 ];
 
 /// Runs whose traces are replayed against the implementation: the trace files
@@ -126,7 +125,7 @@ const CURRENT_DEFECTS: [&str; 3] = [
 /// (including the data-file replay),
 /// and the runs `crates/cayenne`'s mem-tier replay names directly. A test keeps
 /// this list equal to the runs those files name.
-const REPLAYED_AGAINST_CODE: [&str; 51] = [
+const REPLAYED_AGAINST_CODE: [&str; 54] = [
     "commits-restart-no-persist-before-send",
     "commits-restart-turnover",
     "data-files",
@@ -175,6 +174,9 @@ const REPLAYED_AGAINST_CODE: [&str; 51] = [
     "transactions-txn-no-matching-0-exhaust",
     "transactions-txn-no-prepared-check-1-exhaust",
     "transactions-txn-no-reservation-0-exhaust",
+    "unknown-outcome-no-fence-2-exhaust",
+    "unknown-outcome-stale-read-2-exhaust",
+    "unknown-outcome-wait-2-exhaust",
     "window-storage-7-exhaust",
     "window-storage-gc-early-5-exhaust",
     "window-storage-no-exists-5-exhaust",
@@ -376,6 +378,30 @@ pub fn runs() -> Vec<Run> {
             bound: 4,
             seed: Some(20_261_024),
             failure: "",
+        },
+        Run {
+            name: "dataset-create",
+            family: "dataset-create",
+            mode: "dataset-create",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "dataset-create-folder-in-definition",
+            family: "dataset-create",
+            mode: "dataset-create-folder-in-definition",
+            bound: 0,
+            seed: None,
+            failure: "an instance fails only for a different definition",
+        },
+        Run {
+            name: "dataset-create-keeps-own-folder",
+            family: "dataset-create",
+            mode: "dataset-create-keeps-own-folder",
+            bound: 0,
+            seed: None,
+            failure: "every serving instance reads the registered folder",
         },
         Run {
             name: "definitions",
@@ -884,6 +910,18 @@ pub fn runs() -> Vec<Run> {
             seed: None,
             failure: "new lease holder not blocked from the source consumer",
         },
+        // A writer that serves the changes it applied but has not committed:
+        // a read shows rows beyond the committed head.
+        Run {
+            name: "standby-serves-buffer",
+            family: "standby",
+            mode: "standby-serves-buffer",
+            bound: 0,
+            seed: None,
+            failure: "every instance reads only committed rows",
+        },
+        // It also keeps that buffer after demotion (#16931): once the new
+        // writer commits the same change, a read shows it twice.
         Run {
             name: "standby-demoted-keeps-buffer",
             family: "standby",
@@ -1917,6 +1955,30 @@ pub fn runs() -> Vec<Run> {
             failure: "",
         },
         Run {
+            name: "unknown-outcome-wait-2-exhaust",
+            family: "unknown-outcome",
+            mode: "wait",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "unknown-outcome-stale-read-2-exhaust",
+            family: "unknown-outcome",
+            mode: "stale-read",
+            bound: 2,
+            seed: None,
+            failure: "logical write never applied twice",
+        },
+        Run {
+            name: "unknown-outcome-no-fence-2-exhaust",
+            family: "unknown-outcome",
+            mode: "no-fence",
+            bound: 2,
+            seed: None,
+            failure: "unknown commit never lands after the log resumes",
+        },
+        Run {
             name: "concurrent-floor-aligned-6-exhaust",
             family: "floors",
             mode: "floor-aligned",
@@ -2925,7 +2987,7 @@ fn additional_runs() -> Vec<Run> {
             "eventual atomicity at quiescence",
         ),
         // The same fast path run by one exclusive writer per source partition:
-        // an optional capability that no milestone requires.
+        // an optional capability that is not planned.
         (
             "intent-roll-forward-partitioned-1-exhaust",
             "intent-partitioned",
@@ -3642,7 +3704,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
         && *expectation == Expectation::Sometimes;
     let standby_required = matches!(
         run.family,
-        "standby" | "object-names" | "reads" | "data-files"
+        "standby" | "object-names" | "reads" | "data-files" | "unknown-outcome"
     ) && run.failure.is_empty()
         && *expectation == Expectation::Sometimes;
     let promotion_required = run.family == "cold-promotion"
@@ -3767,6 +3829,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
         || run.seed.is_none()
             && match run.name {
                 "dataset-lifecycle"
+                | "dataset-create"
                 | "definitions"
                 | "schema"
                 | "source-positions"
@@ -4004,6 +4067,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         ),
         "dataset-lifecycle" => v.visit(dataset_lifecycle::Protocol::new(r.mode, r.bound), r, None),
         "source-positions" => v.visit(source_positions::Protocol::new(r.mode, r.bound), r, None),
+        "dataset-create" => v.visit(dataset_create::Protocol::new(r.mode), r, None),
         "definitions" => v.visit(definitions::Protocol::new(r.mode), r, None),
         "standby" if r.mode.contains("reads") => {
             v.visit(standby::reads::Protocol::new(r.mode), r, None)
@@ -4038,6 +4102,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         }
         "window" => v.visit(window::Protocol::new(r.mode, r.bound), r, None),
         "floors" => v.visit(floors::Protocol::new(r.mode, r.bound), r, None),
+        "unknown-outcome" => v.visit(unknown_outcome::Protocol::new(r.mode, r.bound), r, None),
         "concurrent" => v.visit(concurrent::Protocol::new(r.mode, r.bound), r, None),
         "state-rules" => v.visit(state_rules::Protocol::new(r.mode, r.bound), r, None),
         "mem-tier" => v.visit(mem_tier::Protocol::new(r.mode, r.bound), r, None),
@@ -4135,6 +4200,14 @@ pub use schema::{
     Action as SchemaAction, Copy as SchemaCopy, INCOMPATIBLE as SCHEMA_INCOMPATIBLE,
     INSTANCES as SCHEMA_INSTANCES, Instance as SchemaInstance, Protocol as SchemaProtocol,
     State as SchemaState, Status as SchemaStatus,
+};
+
+/// The `unknown-outcome` family, for a replay of its traces through the real
+/// code (`crates/cayenne/tests/object_native_commit_fault_test.rs`,
+/// `unknown_outcome_replay`).
+pub use unknown_outcome::{
+    Action as UnknownOutcomeAction, Protocol as UnknownOutcomeProtocol,
+    State as UnknownOutcomeState,
 };
 
 pub use transactions::Step as TransactionStep;
@@ -4365,7 +4438,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 7] = [
+    const TEXT_ONLY: [&str; 8] = [
         "action-compatibility",
         "index-runs",
         "position-deletes",
@@ -4373,6 +4446,7 @@ mod explorer_tests {
         "read-delivery",
         "schema",
         "state-rules",
+        "unknown-outcome",
     ];
 
     /// Walks each run's model along seeded random paths and renders every
@@ -4471,7 +4545,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 30, "{:?}", render.families);
+        assert_eq!(render.families.len(), 32, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

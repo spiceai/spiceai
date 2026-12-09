@@ -24,6 +24,7 @@ pub use access_plan::{
     VortexAccessPlan, VortexAccessPlanProvider, VortexRuntimeAccessPlanProvider, exclude_by_index,
     include_by_index,
 };
+pub use format::DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES;
 pub use format::ProjectionPushdown;
 pub use format::ScanConcurrency;
 pub use format::VortexFormat;
@@ -32,6 +33,7 @@ pub use format::VortexTableOptions;
 pub use format::WriteShardConfig;
 pub use format::bounds_account_for_nan;
 pub use format::column_stats;
+pub use format::file_with_footer_bounds_for_pruning;
 pub use format::footer_statistics;
 pub use format::singleton_distinct_count;
 pub use segment_cache::{

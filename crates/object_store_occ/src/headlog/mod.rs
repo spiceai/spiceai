@@ -1,7 +1,7 @@
 // Copyright 2026 The Spice.ai OSS Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Prototype inline head log. Acceptance is exclusively the head CAS.
+//! Inline head log. Acceptance is exclusively the head CAS.
 //!
 //! Persist [`PreparedAttempt`] before calling [`Writer::commit`]. After an error,
 //! retain it and call [`Writer::resolve`]; never replace an undecided logical write.
@@ -260,6 +260,14 @@ impl Writer {
         &self.state
     }
 
+    /// The generation this writer took the head over at. Unlike the lease in
+    /// [`Self::state`], which records the last head read and may be a later
+    /// writer's, it never changes.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Read the shared head again: `None` while it is still the head this
     /// writer last published or read, otherwise the head there now, as after a
     /// takeover. One conditional GET, which transfers no head while it is
@@ -490,6 +498,21 @@ impl Writer {
         Err(Error::RetryExhausted)
     }
 
+    /// Learn `attempt`'s outcome from the head without sending it again: `Some`
+    /// once the head settles it, `None` while the head is still at the version
+    /// the attempt replaces, so it may yet land. A caller that will not resend
+    /// it (its own caller was already told the outcome is unknown) fences it
+    /// instead by taking the log over at a new generation, which moves the head
+    /// off that version.
+    /// # Errors
+    /// An unreadable head or missing referenced object returns an error; nothing is written.
+    pub async fn observe(&mut self, attempt: &PreparedAttempt) -> Result<Option<Outcome>> {
+        self.validate_attempt(attempt)?;
+        self.pending = Some(attempt.attempt_id.clone());
+        let state = read_head(self.store.as_ref(), &self.prefix).await?;
+        self.classify(attempt, state).await
+    }
+
     /// Resolve from retained history; if the base version still exists, retry
     /// ONLY the saved bytes with the saved condition.
     /// # Errors
@@ -662,8 +685,9 @@ impl Writer {
         )))
     }
 
-    /// Upload immutable caller data into this writer's generation. No garbage
-    /// collection runs in this prototype, so pending uploads cannot be retired.
+    /// Upload immutable caller data into this writer's generation. The
+    /// [`Collector`] never deletes uploads: objects a caller's payloads refer to
+    /// are the caller's to collect.
     /// # Errors
     /// Returns an error on an invalid name, different existing bytes, or storage failure.
     pub async fn upload(&mut self, name: &str, bytes: Bytes) -> Result<ObjectRef> {
@@ -699,9 +723,118 @@ impl Writer {
     /// # Errors
     /// Returns an error for a non-boundary commit, a pending attempt, or storage failure.
     pub async fn publish_checkpoint(&mut self, at: u64, root: Bytes) -> Result<()> {
+        self.stage_checkpoint(at, root)?.await?;
+        self.record_checkpoint(at)
+    }
+
+    /// The upload of the checkpoint at `at` with `root`, which needs nothing
+    /// from this writer once made, so it can run beside later commits. Its bytes
+    /// depend only on the log up to `at` and `root`, so it may land after other
+    /// commits, or after this writer stops. [`Self::record_checkpoint`] then
+    /// publishes its floor with the next commit.
+    /// # Errors
+    /// Returns an error for a non-boundary commit or a pending attempt.
+    pub fn stage_checkpoint(
+        &self,
+        at: u64,
+        root: Bytes,
+    ) -> Result<impl std::future::Future<Output = Result<()>> + Send + 'static> {
         if self.pending.is_some() {
             return invalid("cannot checkpoint with a pending attempt");
         }
+        self.ensure_checkpoint_boundary(at)?;
+        let store = Arc::clone(&self.store);
+        let prefix = self.prefix.clone();
+        let head = self.state.head.clone();
+        let attempt_horizon = self.attempt_horizon;
+        Ok(async move {
+            let head = &head;
+            // The time is the store time of the batch that ends at `at`. That batch
+            // was copied from a published head, so it was created after every commit
+            // up to `at` was accepted, and its time bounds their acceptance from
+            // above. It is created once and never rewritten, and nothing below
+            // collects a batch above the floor, so every attempt at `at`, by any
+            // writer, reads the same time and writes the same bytes: a checkpoint
+            // that landed without being recorded is then found equal, not refused.
+            let start = head
+                .batches
+                .iter()
+                .copied()
+                .take_while(|end| *end < at)
+                .last()
+                .unwrap_or(head.floor)
+                + 1;
+            let now = u64::try_from(
+                store
+                    .head(&numbered(&prefix, BATCHES, start))
+                    .await?
+                    .last_modified
+                    .timestamp_millis(),
+            )
+            .unwrap_or_default();
+            let horizon = u64::try_from(attempt_horizon.as_millis()).unwrap_or(u64::MAX);
+            let (mut attempts, mut seen_ms) = (Vec::new(), Vec::new());
+            if head.floor > 0 {
+                let previous = load_checkpoint(store.as_ref(), &prefix, head).await?;
+                // A checkpoint without times keeps all of its evidence, as if seen now.
+                let times = previous
+                    .seen_ms
+                    .iter()
+                    .copied()
+                    .chain(std::iter::repeat(now));
+                for (id, seen) in previous.attempts.into_iter().zip(times) {
+                    if now.saturating_sub(seen) < horizon {
+                        attempts.push(id);
+                        seen_ms.push(seen);
+                    }
+                }
+            }
+            for entry in reader::records_since(
+                store.as_ref(),
+                &prefix,
+                head,
+                head.floor,
+                reader::DEFAULT_READ_CONCURRENCY,
+            )
+            .await?
+            .into_iter()
+            .filter(|entry| entry.commit <= at)
+            {
+                attempts.push(entry.record.attempt_id);
+                seen_ms.push(now);
+            }
+            let checkpoint = Checkpoint {
+                root,
+                attempts,
+                incarnation: head.incarnation.clone(),
+                commit: at,
+                seen_ms,
+            };
+            immutable(
+                store.as_ref(),
+                &numbered(&prefix, CHECKPOINTS, at),
+                checkpoint.encode_to_vec().into(),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    /// Publish the floor of a checkpoint [`Self::stage_checkpoint`] uploaded
+    /// with the next commit.
+    /// # Errors
+    /// Returns an error for a pending attempt, or when `at` is no longer a
+    /// published batch boundary above the floor.
+    pub fn record_checkpoint(&mut self, at: u64) -> Result<()> {
+        if self.pending.is_some() {
+            return invalid("cannot checkpoint with a pending attempt");
+        }
+        self.ensure_checkpoint_boundary(at)?;
+        self.checkpoint = Some(at);
+        Ok(())
+    }
+
+    fn ensure_checkpoint_boundary(&self, at: u64) -> Result<()> {
         let head = &self.state.head;
         if at == 0
             || at <= head.floor
@@ -709,74 +842,6 @@ impl Writer {
         {
             return invalid("checkpoint must advance to a published batch boundary");
         }
-        // The time is the store time of the batch that ends at `at`. That batch
-        // was copied from a published head, so it was created after every commit
-        // up to `at` was accepted, and its time bounds their acceptance from
-        // above. It is created once and never rewritten, and nothing below
-        // collects a batch above the floor, so every attempt at `at`, by any
-        // writer, reads the same time and writes the same bytes: a checkpoint
-        // that landed without being recorded is then found equal, not refused.
-        let start = head
-            .batches
-            .iter()
-            .copied()
-            .take_while(|end| *end < at)
-            .last()
-            .unwrap_or(head.floor)
-            + 1;
-        let now = u64::try_from(
-            self.store
-                .head(&numbered(&self.prefix, BATCHES, start))
-                .await?
-                .last_modified
-                .timestamp_millis(),
-        )
-        .unwrap_or_default();
-        let horizon = u64::try_from(self.attempt_horizon.as_millis()).unwrap_or(u64::MAX);
-        let (mut attempts, mut seen_ms) = (Vec::new(), Vec::new());
-        if head.floor > 0 {
-            let previous = load_checkpoint(self.store.as_ref(), &self.prefix, head).await?;
-            // A checkpoint without times keeps all of its evidence, as if seen now.
-            let times = previous
-                .seen_ms
-                .iter()
-                .copied()
-                .chain(std::iter::repeat(now));
-            for (id, seen) in previous.attempts.into_iter().zip(times) {
-                if now.saturating_sub(seen) < horizon {
-                    attempts.push(id);
-                    seen_ms.push(seen);
-                }
-            }
-        }
-        for entry in reader::records_since(
-            self.store.as_ref(),
-            &self.prefix,
-            head,
-            head.floor,
-            reader::DEFAULT_READ_CONCURRENCY,
-        )
-        .await?
-        .into_iter()
-        .filter(|entry| entry.commit <= at)
-        {
-            attempts.push(entry.record.attempt_id);
-            seen_ms.push(now);
-        }
-        let checkpoint = Checkpoint {
-            root,
-            attempts,
-            incarnation: head.incarnation.clone(),
-            commit: at,
-            seen_ms,
-        };
-        immutable(
-            self.store.as_ref(),
-            &numbered(&self.prefix, CHECKPOINTS, at),
-            checkpoint.encode_to_vec().into(),
-        )
-        .await?;
-        self.checkpoint = Some(at);
         Ok(())
     }
 }

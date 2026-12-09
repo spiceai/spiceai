@@ -990,8 +990,8 @@ mod add {
             "dependencies should be added"
         );
         assert!(
-            updated_manifest.contains("- spicepods/localpod"),
-            "dependency should reference the installed path"
+            updated_manifest.contains("- localpod\n"),
+            "the dependency is listed by its directory under spicepods/, where the runtime loads it: {updated_manifest}"
         );
         assert!(
             !temp_dir.path().join("spicepod.yaml").exists(),
@@ -1036,11 +1036,11 @@ mod add {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}");
         assert!(
-            stdout.contains("Note: 'spicepods/localpod' declares tool 'fetch', which starts the program 'docker' on this host. It is not loaded until you trust this dependency: replace `- spicepods/localpod` under `dependencies:` with `- { from: spicepods/localpod, trust: full }`."),
+            stdout.contains("Note: 'localpod' declares tool 'fetch', which starts the program 'docker' on this host. It is not loaded until you trust this dependency: replace `- localpod` under `dependencies:` with `- { from: localpod, trust: full }`."),
             "{stdout}"
         );
 
-        let trusted = "version: v2\nkind: Spicepod\nname: app\ndependencies:\n  - from: spicepods/localpod\n    trust: full\n";
+        let trusted = "version: v2\nkind: Spicepod\nname: app\ndependencies:\n  - from: localpod\n    trust: full\n";
         fs::write(temp_dir.path().join("spicepod.yaml"), trusted).expect("trust the dependency");
         let output = spice_cmd()
             .current_dir(temp_dir.path())
@@ -1354,6 +1354,41 @@ mod add {
             project.path(),
             &output,
             "the archive is larger than the 256 MiB a Spicepod package may be",
+        );
+    }
+
+    /// A pinned registry Spicepod is installed in `spicepods/evil/pod` and listed
+    /// by that directory, which is where the runtime loads a dependency from.
+    #[test]
+    fn test_add_lists_a_pinned_registry_package_by_its_install_directory() {
+        let project = TempDir::new().expect("create the project");
+        fs::write(
+            project.path().join("spicepod.yaml"),
+            "version: v2\nkind: Spicepod\nname: app\n",
+        )
+        .expect("write spicepod.yaml");
+        let registry = stub_registry(RegistryReply::Archive(archive(&[(
+            "spicepod.yaml",
+            POD_MANIFEST,
+        )])));
+        let output = spice_cmd()
+            .current_dir(project.path())
+            .env("SPICERACK_BASE_URL", &registry)
+            .args(["add", "evil/pod@1.0.0"])
+            .timeout(std::time::Duration::from_mins(2))
+            .output()
+            .expect("run spice add");
+        assert!(output.status.success(), "{}", printed(&output));
+
+        let manifest =
+            fs::read_to_string(project.path().join("spicepod.yaml")).expect("read spicepod.yaml");
+        assert!(manifest.contains("- evil/pod\n"), "{manifest}");
+        assert!(
+            project
+                .path()
+                .join("spicepods/evil/pod/spicepod.yaml")
+                .exists(),
+            "the pod is installed where its entry points"
         );
     }
 
@@ -2056,6 +2091,70 @@ mod acceleration {
             .success()
             .stdout(predicate::str::contains("snapshots"))
             .stdout(predicate::str::contains("snapshot"));
+    }
+
+    /// Every `spice acceleration` subcommand, with the arguments it takes.
+    const SUBCOMMANDS: [&[&str]; 3] = [
+        &["snapshots", "orders"],
+        &["snapshot", "orders", "1"],
+        &["set-snapshot", "orders", "1"],
+    ];
+
+    const DISABLED: &str = "Acceleration snapshots are disabled. See: https://spiceai.org/docs/features/data-acceleration/snapshots#removal";
+
+    // No runtime is listening on the endpoint: a subcommand that reached for one
+    // would fail with a connection error instead of the removal message.
+    const UNREACHABLE: &str = "http://127.0.0.1:9";
+
+    #[test]
+    fn each_subcommand_fails_with_the_removal_message() {
+        for args in SUBCOMMANDS {
+            let output = spice_cmd()
+                .arg("acceleration")
+                .args(args)
+                .arg("--http-endpoint")
+                .arg(UNREACHABLE)
+                .output()
+                .expect("spice should run");
+            assert_eq!(output.status.code(), Some(1), "`{args:?}`");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                text.lines().filter(|line| line.contains(DISABLED)).count(),
+                1,
+                "`{args:?}` printed: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_subcommand_reports_its_machine_error_code() {
+        for args in SUBCOMMANDS {
+            let output = spice_cmd()
+                .arg("--machine")
+                .arg("acceleration")
+                .args(args)
+                .arg("--http-endpoint")
+                .arg(UNREACHABLE)
+                .output()
+                .expect("spice should run");
+            assert_eq!(output.status.code(), Some(1), "`{args:?}`");
+            assert!(
+                output.stdout.is_empty(),
+                "`{args:?}` wrote to stdout: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let json: serde_json::Value = serde_json::from_slice(&output.stderr)
+                .expect("machine error output should be valid JSON");
+            assert_eq!(json["status"], "error", "`{args:?}`");
+            assert_eq!(
+                json["error"]["code"], "acceleration_snapshots_disabled",
+                "`{args:?}`"
+            );
+        }
     }
 }
 

@@ -106,7 +106,7 @@ use super::managed_runtime;
 use crate::datafusion::{
     DataFusion,
     query::cache::RequestCacheManager,
-    sql_validator::{validate_sql_query_operations, validate_sql_query_read_only},
+    sql_validator::{ReadOnlyCaller, validate_sql_query_operations, validate_sql_query_read_only},
 };
 use crate::task_history::correlation;
 use managed_runtime::ManagedRuntimeError;
@@ -510,7 +510,7 @@ impl Query {
             self.query_id,
             sql_preview.as_ref(),
             request_context.protocol(),
-            Arc::from(request_context.cache_namespace().storage_id()),
+            Arc::from(request_context.caller_namespace().storage_id()),
             cancel_token.clone(),
         );
         QueryLifetimeGuards {
@@ -1178,7 +1178,8 @@ impl Query {
             return Err(Error::UnableToExecuteQuery { source: e });
         }
         if self.read_only
-            && let Err(e) = validate_sql_query_read_only(&plan)
+            && let Err(e) =
+                validate_sql_query_read_only(&plan, ReadOnlyCaller::of(&request_context))
         {
             let e = find_datafusion_root(e);
             return Err(Error::UnableToExecuteQuery { source: e });
@@ -1671,7 +1672,7 @@ impl Query {
                 }
 
                 if ctx.read_only
-                    && let Err(e) = validate_sql_query_read_only(&plan)
+                    && let Err(e) = validate_sql_query_read_only(&plan, ReadOnlyCaller::of(&request_context))
                 {
                     let e = find_datafusion_root(e);
                     handle_error!(
@@ -2254,7 +2255,8 @@ impl Query {
             return Err(e);
         }
         if self.read_only
-            && let Err(e) = validate_sql_query_read_only(&plan)
+            && let Err(e) =
+                validate_sql_query_read_only(&plan, ReadOnlyCaller::of(&request_context))
         {
             let e = find_datafusion_root(e);
             self.handle_schema_error(&request_context, &e);
@@ -2360,7 +2362,7 @@ fn parameter_schema_for_plan(plan: &LogicalPlan) -> Result<Option<Schema>, DataF
 /// Only the logged copy is collapsed — the body keeps what the engine wrote —
 /// and a message with nothing to collapse is borrowed, so the common path does
 /// not allocate.
-pub(crate) fn single_line(message: &str) -> Cow<'_, str> {
+pub fn single_line(message: &str) -> Cow<'_, str> {
     if message.contains(char::is_control) {
         Cow::Owned(
             message
@@ -3184,7 +3186,8 @@ fn write_to_json_bytes_with_arrow(
 /// buffered responses. The buffer can be drained incrementally via
 /// `writer.get_mut()` to stream the array batch-by-batch (see the HTTP `/v1/sql`
 /// streaming path).
-pub(crate) fn json_array_writer() -> arrow_json::Writer<Vec<u8>, JsonArray> {
+#[must_use]
+pub fn json_array_writer() -> arrow_json::Writer<Vec<u8>, JsonArray> {
     arrow_json::WriterBuilder::new()
         .with_explicit_nulls(true)
         .build::<Vec<u8>, JsonArray>(Vec::new())
@@ -3197,7 +3200,8 @@ fn record_batch_has_union_columns(batch: &RecordBatch) -> bool {
 /// Returns `true` when any (possibly nested) field in `schema` is a union type.
 /// Union columns aren't rendered by the arrow-json array writer, so responses
 /// containing them fall back to the buffered JSON path.
-pub(crate) fn schema_has_union_columns(schema: &arrow::datatypes::Schema) -> bool {
+#[must_use]
+pub fn schema_has_union_columns(schema: &arrow::datatypes::Schema) -> bool {
     schema
         .fields()
         .iter()
@@ -6226,6 +6230,7 @@ mod tests {
         let request_context = Arc::new(RequestContextBuilder::new(Protocol::Internal).build());
         let query_id = Arc::<str>::from(uuid::Uuid::new_v4().to_string());
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: false,
@@ -6287,6 +6292,7 @@ mod tests {
         let request_context = Arc::new(RequestContextBuilder::new(Protocol::Internal).build());
         let query_id = Arc::<str>::from(uuid::Uuid::new_v4().to_string());
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: false,
@@ -6355,6 +6361,7 @@ mod tests {
         let request_context = Arc::new(RequestContextBuilder::new(Protocol::Internal).build());
         let query_id = Arc::<str>::from(uuid::Uuid::new_v4().to_string());
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: false,
@@ -6488,6 +6495,7 @@ mod tests {
             .expect("batch")
         };
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: true,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: true,

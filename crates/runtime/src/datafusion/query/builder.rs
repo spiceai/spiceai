@@ -236,6 +236,7 @@ impl QueryBuilder {
         // cache warming skips it so replay does not inflate query_count.
         // `runtime.task_history.enabled` only controls what a built tracker reports.
         let tracker = self.emit_tracker.then(|| QueryTracker {
+            accelerator_engine: self.df.accelerator_engine.clone(),
             task_history_enabled: self.df.task_history_enabled,
             log_errors: self.df.query_error_logging,
             captured_output_enabled: self.df.task_history_captured_output,
@@ -309,7 +310,7 @@ mod tests {
 
     /// Query metrics are emitted from `QueryTracker::finish`, so the tracker must
     /// be built even when task history is disabled. End-to-end coverage:
-    /// `crates/runtime/tests/metrics.rs`.
+    /// `crates/runtime-http/tests/metrics.rs`.
     #[tokio::test]
     async fn tracker_is_built_when_task_history_is_disabled() {
         let query = QueryBuilder::new("SELECT 1", datafusion_with_task_history(false)).build();

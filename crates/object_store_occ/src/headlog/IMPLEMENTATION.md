@@ -1,9 +1,10 @@
-# Head log prototype implementation
+# Head log implementation
 
-This is an internal prototype, separate from `wal/` and `WalStateStore`.
-It is not wired into Cayenne. Its integration tests exercise real memory and
-fsync-enabled local object stores, and optionally S3, rather than a Spicepod:
-there is currently no engine entry point through which a Spicepod can invoke it.
+This is an internal library, separate from `wal/` and `WalStateStore`.
+Cayenne's object-native metastore (`runtime.params.cayenne_vnext`,
+`crates/cayenne/src/metastore/object_native/`) uses it for every dataset log.
+Its own integration tests exercise real memory and fsync-enabled local object
+stores, and optionally S3.
 
 ## Delivered scope
 
@@ -24,8 +25,8 @@ there is currently no engine entry point through which a Spicepod can invoke it.
 **Not implemented:** pins, reference admission, or reachability of the
 objects callers' payloads reference; those are the caller's to collect.
 Callers are responsible for interpreting opaque actions, applying guards, and
-checking referenced data/page objects. This prototype alone does not implement
-those Cayenne state-machine responsibilities.
+checking referenced data/page objects. The head log does not implement those
+Cayenne state-machine responsibilities.
 
 ## Public API
 
@@ -100,9 +101,9 @@ advance the reader: the caller must cold-open again. Errors never imply rejectio
    recovery. Registering a recovered receipt as pending must happen before I/O,
    including reads that can fail.
 10. Each checkpoint root is a prost envelope containing caller bytes, its
-    incarnation/commit, and retained attempt ids. All accepted ids covered by
-    earlier checkpoints are retained without a horizon in this prototype. A
-    missing id below the floor yields Unresolved. Checkpoint 0 is not published.
+    incarnation/commit, and retained attempt ids with the store time each was
+    first seen. Ids older than the attempt horizon (`DEFAULT_ATTEMPT_HORIZON`,
+    one hour) are dropped. A missing id below the floor yields Unresolved. Checkpoint 0 is not published.
 11. The first batch starts at floor+1, subsequent starts follow the prior end;
     readers validate dense coverage and batch lengths. All listed reads for cold
     open run concurrently with checkpoint loading. Poll fetches only ranges it
@@ -130,7 +131,7 @@ third. There is no published successor to finalize the two-record batch and no
 checkpoint boundary. Preparation reports a structured error rather than exceeding
 H or sealing from the unpublished proposal. Choose headroom for the metadata and
 checkpoint before the index consumes it. A complete budgeting contract should
-reserve this overhead explicitly; this prototype does not silently reinterpret H
+reserve this overhead explicitly; the head log does not silently reinterpret H
 as a window-only budget. The test output records the actual encoded sizes.
 
 ## Validation
