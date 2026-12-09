@@ -46,7 +46,12 @@ spicepod:
       name: aa1
       params: ${sources.src.params}
       access: read_write
-      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration, primary_key: k }
+      # Its at most 101 rows stay inline: each write is under the inline limit,
+      # and the corpus stays far below every inline flush threshold, so no
+      # checkpoint moves them to a data file (the steps below check this).
+      acceleration:
+        { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration, primary_key: k,
+          params: { cayenne_inline_max_rows: '1024', cayenne_inline_flush_max_rows: '10000', cayenne_inline_flush_max_segments: '64', cayenne_inline_flush_max_bytes: '8388608' } }
     # A write-back write reads its whole input before it reaches the
     # acceleration; on an instance that does not write it, it is refused first.
     - from: postgres:public.ab

@@ -22538,6 +22538,25 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Keep the inline tombstone `inlined_id` out of readers' inline views
+    /// until the publish of the write that commits it active: from its commit
+    /// until that publish, or for good when the commit's outcome is unknown,
+    /// the replacement is not in the scanned snapshots, so applying it would
+    /// drop the key. The publish removes it ([`TombstoneActivation::Committed`]).
+    pub(crate) fn hold_tombstone_until_publish(&self, inlined_id: &str) {
+        self.inlined_tombstones_awaiting_publish
+            .lock()
+            .insert(inlined_id.to_string());
+    }
+
+    /// Drop the hold of [`Self::hold_tombstone_until_publish`] for a write that
+    /// did not commit, whose tombstone the catalog therefore never held.
+    pub(crate) fn release_uncommitted_tombstone(&self, inlined_id: &str) {
+        self.inlined_tombstones_awaiting_publish
+            .lock()
+            .remove(inlined_id);
+    }
+
     pub(crate) fn publish_prepared_on_conflict_deletions(
         &self,
         mut prepared: PreparedOnConflictDeletionPublish,
@@ -93435,6 +93454,7 @@ mod tests {
     mod object_native_append_during_compaction;
     mod object_native_index_run_reload;
     mod object_native_scan_consistency;
+    mod object_native_transaction_publish_window;
     mod object_native_unknown_outcome_reopen;
     mod repeated_keys;
     mod replica_read_deadline;

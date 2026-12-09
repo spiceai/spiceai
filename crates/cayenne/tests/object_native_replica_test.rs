@@ -444,7 +444,10 @@ async fn a_replica_serves_one_row_per_key_after_a_transaction_replaces_an_inline
                 ]))),
                 base_path: data_url.clone(),
                 partition_column: None,
-                vortex_config: VortexConfig::default(),
+                vortex_config: VortexConfig {
+                    inline_max_rows: 1_000,
+                    ..VortexConfig::default()
+                },
             })
             .await
             .expect("create the table on A"),
@@ -453,6 +456,15 @@ async fn a_replica_serves_one_row_per_key_after_a_transaction_replaces_an_inline
         .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register");
     a.insert(1, 100).await.expect("A writes 1..=100 inline");
+    assert_eq!(
+        a.catalog
+            .get_inlined_data_stats(table.table_id())
+            .await
+            .expect("inline stats")
+            .record_count,
+        100,
+        "precondition: every row the transactions replace is inline"
+    );
 
     let (b, _) = Instance::open(&objects, Access::Replica).await;
     b.register(

@@ -207,6 +207,14 @@ impl CayenneStagedUpsert {
             .table
             .new_protected_snapshot_manifest(&self.new_snapshot_id, publish.snapshot_sequence)
             .await?;
+        // Held until `finish` publishes the replacement, released by
+        // `rollback`, and kept after an unknown outcome, so readers see the
+        // rows from before the write until the table is reloaded.
+        if publish.tombstone_activation == TombstoneActivation::Committed
+            && let Some(inlined_id) = publish.inlined_delete_id.as_deref()
+        {
+            self.table.hold_tombstone_until_publish(inlined_id);
+        }
         Ok(PreparedTxnCommit {
             table: self.table,
             new_snapshot_id: self.new_snapshot_id,
@@ -480,6 +488,9 @@ impl PreparedTxnCommit {
     /// (still armed — `mark_committed` was never called); this also removes the
     /// unreferenced staged replacement-snapshot directory.
     pub async fn rollback(self) {
+        if let Some(inlined_id) = self.publish.inlined_delete_id.as_deref() {
+            self.table.release_uncommitted_tombstone(inlined_id);
+        }
         cleanup_orphan_snapshot_dir(&self.table, &self.new_snapshot_id).await;
     }
 }
