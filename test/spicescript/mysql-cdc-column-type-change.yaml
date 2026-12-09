@@ -1,0 +1,133 @@
+name: mysql-cdc-column-type-change
+duration: 36s
+description: >
+  A MySQL change stream keeps applying changes after `ALTER TABLE ... MODIFY`
+  widens a column, and never stores a value rounded. With
+  `on_schema_change: sync_all_columns` the dataset takes the new type (INT to
+  DOUBLE, INT to BIGINT, INT UNSIGNED to BIGINT) and matches the source. With
+  `block` it keeps the type it registered: a value that type holds exactly is
+  applied as it, and a value it cannot hold (1.5 in an INT column, 2^40 in an
+  INT column, -5 in an INT UNSIGNED column) stops that dataset's stream with
+  an error that names the source type change and the reload, and the value is
+  never served.
+
+sources:
+  src: { kind: mysql }
+
+matrix:
+  policy: [block, sync_all_columns]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-cdc-column-type-change
+  datasets:
+    - from: mysql:t
+      name: t
+      params: ${sources.src.params}
+      on_schema_change: '${matrix.policy}'
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: mysql:w
+      name: w
+      params: ${sources.src.params}
+      on_schema_change: '${matrix.policy}'
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: mysql:u
+      name: u
+      params: ${sources.src.params}
+      on_schema_change: '${matrix.policy}'
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id int PRIMARY KEY, n int, f float);
+        INSERT INTO t VALUES (1, 10, 0.5), (2, 20, 1.5), (3, 30, 2.5);
+        CREATE TABLE w (id int PRIMARY KEY, n int);
+        INSERT INTO w VALUES (1, 10), (2, 20), (3, 30);
+        CREATE TABLE u (id int PRIMARY KEY, n int unsigned);
+        INSERT INTO u VALUES (1, 10), (2, 20), (3, 30);
+  - start: {}
+  - query: SELECT * FROM t
+  - query: SELECT * FROM w
+  - query: SELECT * FROM u
+
+  # INT to DOUBLE holds every INT value, so the stream follows it.
+  - source-exec:
+      src: |
+        ALTER TABLE t MODIFY n double;
+        INSERT INTO t VALUES (10, 7.0, 3.5);
+        UPDATE t SET n = 21, f = 4.5 WHERE id = 2;
+        DELETE FROM t WHERE id = 3;
+  - query: SELECT * FROM t
+    eventually: 30s
+  # `block` keeps the registered type; `sync_all_columns` takes the new one.
+  - query: SELECT arrow_typeof(n) AS type FROM t WHERE id = 10
+    expect: { rows: [['Int32']] }
+    when: { policy: block }
+  - query: SELECT arrow_typeof(n) AS type FROM t WHERE id = 10
+    expect: { rows: [['Float64']] }
+    when: { policy: sync_all_columns }
+
+  # 1.5 does not fit the INT column `block` keeps: refused, never rounded to 2.
+  - source-exec: { src: 'INSERT INTO t VALUES (11, 1.5, 0)' }
+  - query: SELECT * FROM t
+    eventually: 30s
+    when: { policy: sync_all_columns }
+  - assert-status: { dataset: t, status: Error, message-contains: 'cannot be stored exactly in dataset column type Int32' }
+    eventually: 30s
+    when: { policy: block }
+  - query: SELECT count(*) AS n FROM t WHERE id = 11
+    expect: { rows: [['0']] }
+    consistently: 10s
+    when: { policy: block }
+  - query: SELECT * FROM t WHERE id <> 11
+    when: { policy: block }
+
+  # INT to BIGINT, then a value only BIGINT holds. The update before it fits
+  # INT, so `block` applies it.
+  - source-exec:
+      src: |
+        ALTER TABLE w MODIFY n bigint;
+        UPDATE w SET n = 22 WHERE id = 2;
+        INSERT INTO w VALUES (4, 1099511627776);
+  - query: SELECT * FROM w
+    eventually: 30s
+    when: { policy: sync_all_columns }
+  - assert-status: { dataset: w, status: Error, message-contains: "value 1099511627776 does not fit dataset column type Int32: the source column's type changed after the acceleration was built" }
+    eventually: 30s
+    when: { policy: block }
+  - assert-status: { dataset: w, status: Error, message-contains: "remove the dataset's acceleration data, including its saved binlog position, and restart Spice" }
+    when: { policy: block }
+  - query: SELECT * FROM w WHERE id < 4
+    eventually: 30s
+    when: { policy: block }
+  - query: SELECT count(*) AS n FROM w WHERE id = 4
+    expect: { rows: [['0']] }
+    when: { policy: block }
+
+  # INT UNSIGNED to BIGINT, then a negative value: under `block` the column
+  # stays UInt32, and the error names the type change too.
+  - source-exec:
+      src: |
+        ALTER TABLE u MODIFY n bigint;
+        UPDATE u SET n = 21 WHERE id = 2;
+        INSERT INTO u VALUES (4, -5);
+  - query: SELECT * FROM u
+    eventually: 30s
+    when: { policy: sync_all_columns }
+  - assert-status: { dataset: u, status: Error, message-contains: "value -5 does not fit dataset column type UInt32: the source column's type changed after the acceleration was built" }
+    eventually: 30s
+    when: { policy: block }
+  - query: SELECT * FROM u WHERE id < 4
+    eventually: 30s
+    when: { policy: block }
+
+  # The errors no longer blame UNSIGNED columns or point to `columns:`, which
+  # cannot recover the dataset.
+  - http: { path: /v1/datasets, query: { status: 'true' } }
+    expect: { status: 200, body-contains: 'does not fit dataset column type', body-lacks: ['UNSIGNED source columns', 'via `columns:`'] }
+    when: { policy: block }

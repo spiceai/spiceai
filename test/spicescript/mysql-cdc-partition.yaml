@@ -5,13 +5,17 @@ description: >
   MySQL CDC resumes after a network partition that closed the runtime's
   connections, after a relay stalls a dump the source still runs, and after a
   slow link delivers a row that outlasts the silence limit; every dataset
-  matches the source.
+  matches the source. In the `snapshot` phase, a partition stalls a large
+  initial snapshot for longer than the source's global `net_write_timeout`,
+  and the snapshot still completes: Spice raises that timeout for its own
+  snapshot session only.
 
 sources:
   src: { kind: mysql, partitionable: true }
 
 matrix:
   engine: [cayenne]
+  phase: [stream, snapshot]
 
 spicepod:
   version: v1
@@ -30,6 +34,10 @@ spicepod:
       name: large
       params: ${sources.src.params}
       acceleration: { enabled: true, engine: '${matrix.engine}', mode: file, refresh_mode: changes, primary_key: id }
+    - from: mysql:big
+      name: big
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: '${matrix.engine}', mode: file, refresh_mode: changes, primary_key: id }
 
 defaults:
   expect: { oracle: src }
@@ -42,29 +50,87 @@ steps:
         CREATE TABLE large (id int PRIMARY KEY, payload longtext);
         INSERT INTO busy VALUES (1, 0), (2, 20), (3, 30);
         INSERT INTO quiet VALUES (1, 10), (2, 20), (3, 30);
+  # A large table for the snapshot phase; a few rows in the stream phase.
+  - generate:
+      src:
+        table: big
+        rows: 2000000
+        seed: 11
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: v, int: [0, 1000000] }
+          - { name: note, text: [20, 40] }
+    when: { phase: snapshot }
+  - generate:
+      src:
+        table: big
+        rows: 3
+        seed: 11
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: v, int: [0, 1000000] }
+          - { name: note, text: [20, 40] }
+    when: &stream { phase: stream }
   - start: {}
+    when: *stream
+
+  # The source aborts a write it cannot send for 5 s. The partition below holds
+  # the snapshot's rows for 20 s, so only a snapshot session with a raised
+  # timeout survives it.
+  - source-exec: { src: SET GLOBAL net_write_timeout = 5 }
+    when: &snapshot { phase: snapshot }
+  - start: { wait: false }
+    when: *snapshot
+  - assert-log: { contains: ['starting initial snapshot.*dataset=big|dataset=big.*starting initial snapshot'] }
+    eventually: 60s
+    when: *snapshot
+  - partition-source: src
+    when: *snapshot
+  # Time is under test: longer than the source's 5 s write timeout.
+  - sleep: 20s
+    when: *snapshot
+  - heal-source: src
+    when: *snapshot
+  - wait-ready: { timeout: 300s }
+    when: *snapshot
+  - query: SELECT count(*) AS n, sum(id) AS s FROM big
+    eventually: 120s
+    when: *snapshot
+  - assert-log: { lacks: ['bytes remaining on stream'] }
+    when: *snapshot
+  # Spice raised only its own session's timeout.
+  - source-query: { src: SELECT @@GLOBAL.net_write_timeout AS t }
+    expect: { rows: [['5']] }
+    when: *snapshot
   - query: SELECT id, v FROM busy
     eventually: 60s
+    when: *stream
   - query: SELECT id, v FROM quiet
     eventually: 60s
-
+    when: *stream
   - background:
       id: busy-writer
       source-exec: { src: "UPDATE busy SET v = ${round} WHERE id = 1" }
       every: 200ms
+    when: *stream
   - source-query: { src: "SELECT count(*) AS recent FROM busy WHERE id = 1 AND v >= 5" }
     expect: { rows: [['1']] }
     eventually: 60s
+    when: *stream
   - query: SELECT count(*) AS recent FROM busy WHERE id = 1 AND v >= 5
     eventually: 60s
-
+    when: *stream
   - partition-source: src
+    when: *stream
   # The dump the kill below must close, so the scenario cannot pass vacuously.
   - source-query:
       src: |
         SELECT count(*) AS dumps FROM information_schema.processlist
         WHERE db = DATABASE() AND command LIKE 'Binlog Dump%'
     expect: { rows: [['1']] }
+    when: *stream
   - source-exec:
       src: |
         DROP PROCEDURE IF EXISTS kill_spiced_connections;
@@ -99,29 +165,44 @@ steps:
         DELIMITER ;
         CALL kill_spiced_connections();
         DROP PROCEDURE kill_spiced_connections;
+    when: *stream
   # Outlast the runtime's 10 s minimum silence limit while writes continue.
   - sleep: 20s
+    when: *stream
   - heal-source: src
+    when: *stream
 
   # Only a resumed change stream can bring both tables up to date.
   - source-exec: { src: "UPDATE quiet SET v = v + 100 WHERE id = 2" }
+    when: *stream
   - stop-background: busy-writer
+    when: *stream
   - query: SELECT id, v FROM busy
     eventually: 60s
+    when: *stream
   - query: SELECT id, v FROM quiet
     eventually: 60s
+    when: *stream
 
   # The source still runs the stalled dump, so only the silence reveals it.
   - stall-source: src
+    when: *stream
   - source-exec: { src: "UPDATE quiet SET v = v + 100 WHERE id = 3" }
+    when: *stream
   - query: SELECT id, v FROM quiet
     eventually: 60s
+    when: *stream
 
   # 20 MiB at 1 MiB/s outlasts the 15 s silence limit but not the doubled one.
   - throttle-source: { src: 1048576 }
+    when: *stream
   - source-exec: { src: "INSERT INTO large VALUES (1, REPEAT('x', 20971520))" }
+    when: *stream
   - query: SELECT id, length(payload) AS n FROM large
     eventually: 120s
+    when: *stream
   - unthrottle-source: src
+    when: *stream
   - assert-log:
       contains: ['binlog connection lost; reconnecting.*nothing arrived on the binlog stream']
+    when: *stream

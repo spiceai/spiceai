@@ -1,0 +1,87 @@
+name: cdc-avro-ingest-limits
+duration: 6s
+description: >
+  Raw Avro bodies posted to `POST /v1/datasets/{name}/cdc` cannot make spiced
+  recurse without bound or reserve memory the body does not hold: a schema whose
+  record contains itself is refused with 400, and a few-byte body that declares
+  a huge array, an array of huge records or a 1 TiB `fixed` value is refused
+  with a client error while resident memory stays below 1 GiB. After them the
+  dataset still applies a valid Debezium event, and spiced stays healthy.
+
+# The bodies are decoded by spiced alone, so there is no source.
+sources: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cdc-avro-ingest-limits
+  datasets:
+    - from: cdc:orders
+      name: orders
+      columns:
+        - { name: id, type: bigint }
+        - { name: v, type: text }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+steps:
+  - start: {}
+
+  # A record that refers to itself through a union.
+  - http:
+      method: POST
+      path: /v1/datasets/orders/cdc
+      headers:
+        content-type: application/avro
+        x-avro-schema: '{"type":"record","name":"N","fields":[{"name":"next","type":["null","N"]}]}'
+      body: "\x02\x02\x00"
+    expect: { status: 400, body-contains: schema }
+
+  # Each body below is a single block count, a zig-zag varint. The bytes are
+  # chosen so that they are also valid UTF-8, which the step's body must be.
+  # F0 BF BF BF 07 declares 1,006,104,568 `null` items: tens of GiB of slots
+  # for a 5-byte body.
+  - http:
+      method: POST
+      path: /v1/datasets/orders/cdc
+      headers:
+        content-type: application/avro
+        x-avro-schema: '{"type":"array","items":"null"}'
+      body: "\U0003FFFF\a"
+    expect: { status: 400 }
+
+  # E2 80 80 09 declares 9,437,233 records of 64 `null` fields each, which
+  # decode from no input but build their field lists.
+  - http:
+      method: POST
+      path: /v1/datasets/orders/cdc
+      headers:
+        content-type: application/avro
+        x-avro-schema: '{"type":"array","items":{"type":"record","name":"nulls","fields":[{"name":"f00","type":"null"},{"name":"f01","type":"null"},{"name":"f02","type":"null"},{"name":"f03","type":"null"},{"name":"f04","type":"null"},{"name":"f05","type":"null"},{"name":"f06","type":"null"},{"name":"f07","type":"null"},{"name":"f08","type":"null"},{"name":"f09","type":"null"},{"name":"f10","type":"null"},{"name":"f11","type":"null"},{"name":"f12","type":"null"},{"name":"f13","type":"null"},{"name":"f14","type":"null"},{"name":"f15","type":"null"},{"name":"f16","type":"null"},{"name":"f17","type":"null"},{"name":"f18","type":"null"},{"name":"f19","type":"null"},{"name":"f20","type":"null"},{"name":"f21","type":"null"},{"name":"f22","type":"null"},{"name":"f23","type":"null"},{"name":"f24","type":"null"},{"name":"f25","type":"null"},{"name":"f26","type":"null"},{"name":"f27","type":"null"},{"name":"f28","type":"null"},{"name":"f29","type":"null"},{"name":"f30","type":"null"},{"name":"f31","type":"null"},{"name":"f32","type":"null"},{"name":"f33","type":"null"},{"name":"f34","type":"null"},{"name":"f35","type":"null"},{"name":"f36","type":"null"},{"name":"f37","type":"null"},{"name":"f38","type":"null"},{"name":"f39","type":"null"},{"name":"f40","type":"null"},{"name":"f41","type":"null"},{"name":"f42","type":"null"},{"name":"f43","type":"null"},{"name":"f44","type":"null"},{"name":"f45","type":"null"},{"name":"f46","type":"null"},{"name":"f47","type":"null"},{"name":"f48","type":"null"},{"name":"f49","type":"null"},{"name":"f50","type":"null"},{"name":"f51","type":"null"},{"name":"f52","type":"null"},{"name":"f53","type":"null"},{"name":"f54","type":"null"},{"name":"f55","type":"null"},{"name":"f56","type":"null"},{"name":"f57","type":"null"},{"name":"f58","type":"null"},{"name":"f59","type":"null"},{"name":"f60","type":"null"},{"name":"f61","type":"null"},{"name":"f62","type":"null"},{"name":"f63","type":"null"}]}}'
+      body: " \t"
+    expect: { status: 400 }
+
+  # A 1 TiB `fixed` value for a 1-byte body.
+  - http:
+      method: POST
+      path: /v1/datasets/orders/cdc
+      headers:
+        content-type: application/avro
+        x-avro-schema: '{"type":"fixed","name":"f","size":1099511627776}'
+      body: x
+    expect: { status: 400 }
+
+  # The gauge is sampled every 2 s; give it two samples after the bodies.
+  - sleep: 5s
+  - wait-metric: { name: process_resident_memory_bytes, below: 1073741824, timeout: 10s }
+
+  - http:
+      method: POST
+      path: /v1/datasets/orders/cdc
+      headers: { content-type: application/json }
+      body: '{"before":null,"after":{"id":1,"v":"one"},"op":"c","ts_ms":1,"source":{}}'
+    expect: { status: 200 }
+  - query: SELECT * FROM orders
+    expect: { rows: [['1', 'one']] }
+    eventually: 30s
+  - http: { path: /health }
+    expect: { status: 200 }
