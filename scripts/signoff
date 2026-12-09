@@ -356,22 +356,26 @@ is_gated_base_branch() {
 }
 
 # How a branch whose Makefile lacks a gate target picks it up, worded for the
-# status (`short`), the step summary (`summary`) or the log (`sentence`). The
-# gate's targets come from trunk's sign-off script, so a pull request into
-# another branch may find that branch lacks the target too; merging it then
-# does not help, and the target has to reach it from trunk first.
+# status (`short`), the failure message (`clause`), the step summary
+# (`summary`) or the log (`sentence`). The gate's targets come from trunk's
+# sign-off script, so a pull request into another branch may find that branch
+# lacks the target too; merging it then does not help, and the target has to
+# reach it from trunk first. The status names only the merge: with the longest
+# login and a six-digit elapsed, the backport clause does not fit GitHub's 140
+# characters (assert_describe_fits), and the summary beside it carries it.
 missing_target_remedy() {
   local base="$LINT_BASE_BRANCH"
   if [[ "$base" == "trunk" ]]; then
     case "$1" in
-      short) printf 'merge trunk in' ;;
+      short|clause) printf 'merge trunk in' ;;
       summary) printf 'Merge `trunk` into the branch and sign off again.' ;;
       *) printf 'Merge trunk into the branch to pick the target up, then sign off again.' ;;
     esac
     return 0
   fi
   case "$1" in
-    short) printf 'merge %s in, or backport the target to it from trunk' "$base" ;;
+    short) printf 'merge %s in' "$base" ;;
+    clause) printf 'merge %s in, or backport the target to it from trunk' "$base" ;;
     summary) printf 'Merge `%s` into the branch, or, if `%s` lacks the target too, backport it there from `trunk` first, and sign off again.' "$base" "$base" ;;
     *) printf 'Merge %s into the branch to pick the target up, or, if %s lacks it too, backport it there from trunk first, then sign off again.' "$base" "$base" ;;
   esac
@@ -1713,7 +1717,7 @@ describe_check_failure() {
       # description itself, which is all most readers see.
       SIGNOFF_FAILURE_STATUS_DESC="$(failure_status_desc "Gate make target missing after ${elapsed}s — checks did not run, $(missing_target_remedy short)" "$user")"
       SIGNOFF_FAILURE_SUMMARY="### Sign-off"$'\n'"**Could not run** after ${elapsed}s — this branch's \`Makefile\` has no rule for a target the gate invokes, so **the checks did not run and the branch was not evaluated**. Nothing here is a statement about the code. $(missing_target_remedy summary)"$'\n'
-      SIGNOFF_FAILURE_MESSAGE="sign-off could not run: this branch's Makefile has no rule for a target the gate invokes (the checks did not run) — $(missing_target_remedy short) and sign off again"
+      SIGNOFF_FAILURE_MESSAGE="sign-off could not run: this branch's Makefile has no rule for a target the gate invokes (the checks did not run) — $(missing_target_remedy clause) and sign off again"
       ;;
     stale-lockfile)
       # Same shape as missing-target: the runner is fine, the code was never

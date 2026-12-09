@@ -1775,6 +1775,9 @@ assert_describe "still publishes the crash verdict for a run that did not reach 
 # truncates. The length likewise comes from the subject, which is the shell
 # that performs the cut — with no locale set that counts bytes, two or three
 # more than the characters GitHub counts, so this errs strict and never lax.
+# DESCRIBE_SETUP, when set, is shell run after sourcing the subject and before
+# the verdict: sourcing resets the pull request's base to trunk, so a verdict
+# worded for another base has to set it there.
 assert_describe_fits() {
   local name="$1" check_status="$2"
   shift 2
@@ -1788,7 +1791,7 @@ assert_describe_fits() {
 
   local result rc output length cap
   result="$(call_subject \
-    "describe_check_failure ${check_status} 999999 ${login}
+    "${DESCRIBE_SETUP:-}describe_check_failure ${check_status} 999999 ${login}
      printf 'LEN[%s]\nCAP[%s]\nDESC[%s]\n' \"\${#SIGNOFF_FAILURE_STATUS_DESC}\" \"\$STATUS_DESC_MAX_CHARS\" \"\$SIGNOFF_FAILURE_STATUS_DESC\"" \
     "$@")"
   rc="${result%%|*}"
@@ -1818,7 +1821,7 @@ assert_describe_fits() {
   # short-login verdict with only the login swapped.
   local short
   short="$(call_subject \
-    "describe_check_failure ${check_status} 999999 someone
+    "${DESCRIBE_SETUP:-}describe_check_failure ${check_status} 999999 someone
      printf '%s' \"\$SIGNOFF_FAILURE_STATUS_DESC\"" \
     "$@")"
   short="${short#*|}"
@@ -1843,6 +1846,10 @@ assert_describe_fits "the unreachable-cache verdict fits with the longest login"
 assert_describe_fits "the unloadable-binary verdict fits with the longest login" 104 \
   SIGNOFF_DISK_WATCH=1 SIGNOFF_ARTIFACT_HIT=1 STUB_FREE_KB="$(gib_to_kb 200)"
 assert_describe_fits "the missing-target verdict fits with the longest login" 71 \
+  STUB_FREE_KB="$(gib_to_kb 200)"
+# A pull request into a release branch names that branch in the remedy.
+DESCRIBE_SETUP='LINT_BASE_BRANCH=release/1.10; ' \
+  assert_describe_fits "the missing-target verdict on a release base fits with the longest login" 71 \
   STUB_FREE_KB="$(gib_to_kb 200)"
 assert_describe_fits "the stale-lockfile verdict fits with the longest login" 72 \
   STUB_FREE_KB="$(gib_to_kb 200)"

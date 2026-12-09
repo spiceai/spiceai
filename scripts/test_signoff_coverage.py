@@ -423,9 +423,13 @@ inherits = "dev"
         self.assertIn("This branch's Makefile has no rule for: verify-cli", result.stdout)
         self.assertIn("Merge release/1.0 into the branch to pick the target up, or, if release/1.0 lacks it "
                       "too, backport it there from trunk first, then sign off again.", result.stdout)
+        self.assertIn("merge release/1.0 in, or backport the target to it from trunk and sign off again",
+                      result.stdout)
+        # The status names the merge alone; the backport clause does not fit its
+        # 140 characters with the longest login.
         self.assertRegex((self.root / "description").read_text().strip(),
-                         r"^Gate make target missing after \d+s — checks did not run, merge release/1\.0 in, "
-                         r"or backport the target to it from trunk \(triggered by audit\)$")
+                         r"^Gate make target missing after \d+s — checks did not run, merge release/1\.0 in "
+                         r"\(triggered by audit\)$")
 
     def test_verify_reports_failure_without_a_status(self):
         self.write("crates/probe/src/lib.rs", "#[test] fn wrong_rows() { assert_eq!(2, 1); }\n")
