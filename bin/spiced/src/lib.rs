@@ -111,10 +111,11 @@ use connector_spiceai as _;
 // The llama.cpp engine registers itself for GGUF models through `llms::register_local_chat_engine!`.
 #[cfg(feature = "llamacpp")]
 use llms_llamacpp as _;
-use opentelemetry::{KeyValue, global};
+use opentelemetry::{Key, KeyValue, global};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::metrics::periodic_reader_with_async_runtime::PeriodicReader;
+use opentelemetry_sdk::resource::{EnvResourceDetector, ResourceDetector as _};
 use otel_arrow::OtelArrowExporter;
 use podswatcher::PodsWatcher;
 use runtime::cluster::ResolvedClusterConfig;
@@ -1625,16 +1626,36 @@ fn telemetry_properties(properties: Option<&HashMap<String, String>>) -> Vec<Key
 
 /// The resource every exported signal describes this process with.
 ///
-/// `runtime.telemetry.properties` are applied over what `Resource::builder()`
-/// reads from the environment (`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`),
-/// so an explicit property wins over an environment attribute of the same key.
+/// Precedence, highest first: `runtime.telemetry.properties`, then the
+/// environment (`OTEL_SERVICE_NAME` over `OTEL_RESOURCE_ATTRIBUTES`), then
+/// defaults for `service.name` (`spiced`), `service.version` and
+/// `service.instance.id` (`SPICE_INSTANCE_ID`, else the host name), so
+/// instances can be told apart.
 /// Metrics and logs share it, so a backend can join one to the other.
 fn exporter_resource(attributes: Vec<KeyValue>) -> Resource {
-    let mut builder = Resource::builder();
-    if !attributes.is_empty() {
-        builder = builder.with_attributes(attributes);
+    let from_env = EnvResourceDetector::new().detect();
+    let mut resolved = Vec::with_capacity(3 + attributes.len());
+    let service_name = env::var("OTEL_SERVICE_NAME")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            from_env
+                .get(&Key::from_static_str("service.name"))
+                .map(|name| name.to_string())
+        })
+        .unwrap_or_else(|| "spiced".to_string());
+    resolved.push(KeyValue::new("service.name", service_name));
+    let defaults = [
+        ("service.version", env!("CARGO_PKG_VERSION")),
+        ("service.instance.id", util::instance_id::instance_id()),
+    ];
+    for (key, value) in defaults {
+        if from_env.get(&Key::from_static_str(key)).is_none() {
+            resolved.push(KeyValue::new(key, value));
+        }
     }
-    builder.build()
+    resolved.extend(attributes);
+    Resource::builder().with_attributes(resolved).build()
 }
 
 /// Starts exporting logs to `exporter.endpoint` and reports the outcome.

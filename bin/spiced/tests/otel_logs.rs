@@ -665,6 +665,8 @@ struct Received {
     span_id: String,
     /// The `service.name` of the resource it was sent under.
     service: String,
+    /// Every string attribute of the resource it was sent under.
+    resource: BTreeMap<String, String>,
     /// The [`TOKEN_HEADER`] of the request that carried it.
     token: Option<String>,
 }
@@ -709,6 +711,17 @@ impl Inbox {
                     },
                 )
                 .unwrap_or_default();
+            let resource_attributes: BTreeMap<String, String> = resource
+                .resource
+                .iter()
+                .flat_map(|resource| &resource.attributes)
+                .filter_map(
+                    |kv| match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
+                        Some(Value::StringValue(value)) => Some((kv.key.clone(), value.clone())),
+                        _ => None,
+                    },
+                )
+                .collect();
             for scope_logs in resource.scope_logs {
                 let scope = scope_logs.scope.map(|s| s.name).unwrap_or_default();
                 for record in scope_logs.log_records {
@@ -728,6 +741,7 @@ impl Inbox {
                         trace_id: hex(&record.trace_id),
                         span_id: hex(&record.span_id),
                         service: service.clone(),
+                        resource: resource_attributes.clone(),
                         token: token.map(str::to_string),
                     });
                 }
@@ -943,6 +957,10 @@ fn spiced_in(dir: &Path, http: SocketAddr) -> Command {
         .args(["--http", &http.to_string()])
         .args(["--flight", &unused_local_addr().to_string()])
         .current_dir(dir)
+        // A developer's own settings must not reach the resource under test.
+        .env_remove("OTEL_SERVICE_NAME")
+        .env_remove("OTEL_RESOURCE_ATTRIBUTES")
+        .env_remove("SPICE_INSTANCE_ID")
         .stdout(Stdio::from(log(STDOUT_LOG)))
         .stderr(Stdio::from(log(STDERR_LOG)));
     command
@@ -1531,4 +1549,107 @@ catalogs:
         Duration::from_secs(5),
         |r| r.service == "executor" && r.body == "Goodbye!",
     );
+}
+
+/// The resource `spiced` exports its "OTEL logs exporter enabled" record under,
+/// started with `env` set and `properties` (YAML under `telemetry:`) as given.
+#[cfg(unix)]
+fn exported_resource(env: &[(&str, &str)], properties: &str) -> BTreeMap<String, String> {
+    let rt = tokio::runtime::Runtime::new().expect("receiver runtime");
+    let inbox = Inbox::default();
+    let (receiver, _metrics_exports) = serve_grpc(&rt, inbox.clone());
+
+    let dir = tempfile::tempdir().expect("create the spicepod directory");
+    std::fs::write(
+        dir.path().join("spicepod.yaml"),
+        format!(
+            "version: v1
+kind: Spicepod
+name: otel-logs-resource
+runtime:
+  telemetry:
+{properties}    otel_exporter:
+      endpoint: {receiver}
+      push_interval: 1s
+      signals: [logs]
+"
+        ),
+    )
+    .expect("write the spicepod");
+
+    let mut command = spiced_in(dir.path(), unused_local_addr());
+    command.envs(env.iter().copied());
+    let mut child = spawn(&mut command);
+    let enabled = inbox.wait_for_spiced(
+        Some(&mut child),
+        "saying the logs exporter is enabled",
+        STARTUP,
+        |r| r.body == "OTEL logs exporter enabled",
+    );
+    let status = terminate(&mut child);
+    assert!(status.success(), "spiced exits cleanly: {status}");
+    enabled.resource
+}
+
+fn attribute<'a>(resource: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    resource.get(key).map(String::as_str)
+}
+
+/// With nothing set, the resource names the service, its version and the instance.
+#[cfg(unix)]
+#[test]
+fn the_resource_defaults_to_the_service_name_version_and_host_name() {
+    let resource = exported_resource(&[("HOSTNAME", "pod-7")], "");
+    assert_eq!(attribute(&resource, "service.name"), Some("spiced"));
+    assert_eq!(
+        attribute(&resource, "service.version"),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(attribute(&resource, "service.instance.id"), Some("pod-7"));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_resource_instance_id_is_the_spice_instance_id() {
+    let resource = exported_resource(
+        &[("SPICE_INSTANCE_ID", "inst-a"), ("HOSTNAME", "pod-7")],
+        "",
+    );
+    assert_eq!(attribute(&resource, "service.instance.id"), Some("inst-a"));
+}
+
+const OTEL_ENV: [(&str, &str); 2] = [
+    ("OTEL_SERVICE_NAME", "from-var"),
+    (
+        "OTEL_RESOURCE_ATTRIBUTES",
+        "service.name=from-attrs,service.version=9.9.9,service.instance.id=env-inst",
+    ),
+];
+
+/// `OTEL_SERVICE_NAME` beats `service.name` in `OTEL_RESOURCE_ATTRIBUTES`, and
+/// no default replaces a value the environment set.
+#[cfg(unix)]
+#[test]
+fn the_resource_keeps_what_the_otel_environment_sets() {
+    let resource = exported_resource(&OTEL_ENV, "");
+    assert_eq!(attribute(&resource, "service.name"), Some("from-var"));
+    assert_eq!(attribute(&resource, "service.version"), Some("9.9.9"));
+    assert_eq!(
+        attribute(&resource, "service.instance.id"),
+        Some("env-inst")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_telemetry_property_overrides_the_environment_in_the_resource() {
+    let resource = exported_resource(
+        &OTEL_ENV,
+        "    properties:\n      service.instance.id: prop-inst\n",
+    );
+    assert_eq!(
+        attribute(&resource, "service.instance.id"),
+        Some("prop-inst")
+    );
+    assert_eq!(attribute(&resource, "service.name"), Some("from-var"));
 }
