@@ -2162,4 +2162,97 @@ mod tests {
             );
         }
     }
+
+    /// A result served from the results cache over HTTP says how old it is with
+    /// `Age`; a miss, which was not served from the cache, sends none.
+    #[tokio::test]
+    async fn a_served_hit_carries_its_age() {
+        use ::cache::{Caching, QueryResultsCacheProvider};
+        use http_body_util::BodyExt;
+        use runtime_request_context::{CacheControl, CacheKeyType, Protocol};
+        use spicepod::component::caching::SQLResultsCacheConfig;
+
+        let results_cache_config = SQLResultsCacheConfig {
+            item_ttl: Some("10m".to_string()),
+            ..Default::default()
+        };
+        let cache_provider =
+            QueryResultsCacheProvider::try_new(&results_cache_config, Box::new([]))
+                .expect("valid cache provider");
+        let df = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                tokio::runtime::Handle::current(),
+            )
+            .with_caching(Arc::new(
+                Caching::new().with_results_cache(Arc::new(cache_provider)),
+            ))
+            .build(),
+        );
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .expect("valid record batch");
+        let table = datafusion::datasource::MemTable::try_new(schema, vec![vec![batch]])
+            .expect("valid mem table");
+        df.ctx
+            .register_table(
+                datafusion::common::TableReference::bare("served_over_http"),
+                Arc::new(table),
+            )
+            .expect("should register table");
+
+        let request_context = Arc::new(
+            RequestContext::builder(Protocol::Internal)
+                .with_cache_control(CacheControl::Cache(CacheKeyType::Default))
+                .build(),
+        );
+        let respond = || {
+            Arc::clone(&request_context).scope(sql_to_http_response(
+                Arc::clone(&df),
+                Arc::from("SELECT id FROM served_over_http ORDER BY id"),
+                None,
+                ResponseMimeType::Json,
+                false,
+            ))
+        };
+        let header = |response: &Response, name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        };
+
+        let miss = respond().await;
+        assert_eq!(
+            header(&miss, "results-cache-status").as_deref(),
+            Some("MISS")
+        );
+        assert_eq!(
+            header(&miss, AGE.as_str()),
+            None,
+            "a miss was not served from the cache"
+        );
+        miss.into_body()
+            .collect()
+            .await
+            .expect("the miss to be read in full, which stores it");
+
+        let hit = respond().await;
+        assert_eq!(header(&hit, "results-cache-status").as_deref(), Some("HIT"));
+        // Served at once, well inside `item_ttl`: under a second old.
+        assert_eq!(header(&hit, AGE.as_str()).as_deref(), Some("0"));
+        let body = hit
+            .into_body()
+            .collect()
+            .await
+            .expect("the hit to be read in full")
+            .to_bytes();
+        assert_eq!(body.as_ref(), br#"[{"id":1},{"id":2},{"id":3}]"#);
+    }
 }
