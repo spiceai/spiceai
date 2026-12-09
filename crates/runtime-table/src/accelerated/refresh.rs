@@ -3126,48 +3126,77 @@ mod tests {
     ///
     /// Both halves are asserted from one refresher, because the property is a
     /// pair: the in-flight refresh must not answer, and the next one must.
+    ///
+    /// A full refresher with no checkpoint starts with a refresh of its own, so
+    /// the test lets that one finish and closes the gate again before it
+    /// triggers the refresh under test. Otherwise the trigger can be numbered
+    /// after the waiters are taken, while the startup refresh holds the gate,
+    /// and its refresh then rightly answers them.
     #[tokio::test]
     async fn test_a_refresh_already_running_does_not_answer_a_later_waiter() {
+        use crate::accelerated::refresh_completion::RefreshCompletionOutcome;
+
         // Held, not used: dropping the refresher aborts the task running the
         // refreshes this test drives.
         let (_refresher, refresh_completion, trigger, open, entered, refresh_handle) =
             started_gated_refresher().await;
-
-        // Trigger the first refresh and wait until it is inside the source scan,
-        // where the gate holds it. It cannot complete from here.
         let mut entered_rx = entered.subscribe();
-        trigger.send(None).await.expect("trigger is accepted");
-        timeout(Duration::from_secs(5), entered_rx.changed())
+
+        timeout(
+            Duration::from_secs(5),
+            entered_rx.wait_for(|scans| *scans >= 1),
+        )
+        .await
+        .expect("the startup refresh reaches the source")
+        .expect("the source outlives the scan");
+        open.send_replace(true);
+        let startup = timeout(Duration::from_secs(5), refresh_completion.any().wait())
             .await
-            .expect("the first refresh reaches the source")
-            .expect("the source outlives the scan");
+            .expect("the startup refresh completes");
+        assert_eq!(startup, RefreshCompletionOutcome::Answered);
+        open.send_replace(false);
+
+        // Taken before the trigger, so the triggered refresh answers it: how the
+        // test knows that refresh finished without polling for it.
+        let first_done = refresh_completion.next();
+
+        // Trigger the refresh under test and wait until it is inside the source
+        // scan, where the gate holds it. It cannot complete from here.
+        trigger.send(None).await.expect("trigger is accepted");
+        timeout(
+            Duration::from_secs(5),
+            entered_rx.wait_for(|scans| *scans >= 2),
+        )
+        .await
+        .expect("the triggered refresh reaches the source")
+        .expect("the source outlives the scan");
 
         // Independent waiters, both taken with that refresh in flight: one to
         // prove it does not answer them, one left for the refresh triggered
-        // afterwards. `first_done` is how the test knows the first refresh
-        // finished without polling for it.
+        // afterwards.
         let in_flight_waiter = refresh_completion.next();
         let next_request_waiter = refresh_completion.next();
-        let first_done = refresh_completion.any();
         assert_eq!(
             refresh_completion.completed_requests(),
-            0,
-            "the gate must hold the first refresh open until its waiters are taken"
+            1,
+            "the gate must hold the triggered refresh open until its waiters are taken"
         );
 
         open.send_replace(true);
-        timeout(Duration::from_secs(5), first_done.wait())
+        let first = timeout(Duration::from_secs(5), first_done.wait())
             .await
             .expect("the released refresh completes");
+        assert_eq!(first, RefreshCompletionOutcome::Answered);
 
         let _ = timeout(Duration::from_millis(500), in_flight_waiter.wait())
             .await
             .expect_err("a refresh already running when the waiter was taken must not answer it");
 
         trigger.send(None).await.expect("trigger is accepted");
-        timeout(Duration::from_secs(5), next_request_waiter.wait())
+        let next = timeout(Duration::from_secs(5), next_request_waiter.wait())
             .await
             .expect("the refresh requested after the waiter must answer it");
+        assert_eq!(next, RefreshCompletionOutcome::Answered);
 
         drop(refresh_handle);
     }
