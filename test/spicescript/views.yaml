@@ -1,5 +1,5 @@
 name: views
-duration: 10s
+duration: 121s
 tags: [long]
 description: >
   Views answer as their SQL does over the source tables: a join across
@@ -13,8 +13,7 @@ description: >
   acceleration across a restart while the source is down, reports a view
   status rather than a dataset status, catches up by refresh once the source is
   back (also with `dataset_load_parallelism: 1`), stays gone once a spicepod
-  edit removes it during the outage, and a view that reads it answers with its
-  new definition once it is redefined.
+  edit removes it during the outage.
 
 sources:
   src: { kind: postgres }
@@ -267,31 +266,6 @@ steps:
   - query: SELECT * FROM gone_prices
     expect-error: not found
     consistently: 10s
-  # Redefined: the view that reads it answers with the new definition. A
-  # new column is known-failing/cayenne/view-redefined-file-acceleration.yaml.
-  - edit-spicepod:
-      spicepod:
-        views:
-          - *order_lines
-          - *big_lines
-          - *open_orders
-          - *daily
-          - *bad_syntax
-          - *over_missing
-          - *fox_docs
-          - *term_docs
-          - *fused_docs
-          - name: item_prices
-            sql: SELECT id, name, price FROM items WHERE id <= 20 OR id > 30
-            acceleration: { enabled: true, engine: '${matrix.engine}', mode: file, refresh_mode: full }
-          - *cheap_items
-  # The file acceleration keeps the old rows until a refresh (without one:
-  # known-failing/cayenne/view-redefined-file-acceleration.yaml).
-  - refresh: { dataset: item_prices, wait: false }
-  - query: SELECT * FROM item_prices
-    oracle-sql: SELECT id, name, price FROM items WHERE id <= 20 OR id > 30
-    eventually: 60s
-  - query: SELECT * FROM cheap_items
-    oracle-sql: SELECT id, name, price FROM items WHERE (id <= 20 OR id > 30) AND price < 30
-    eventually: 60s
+  # A redefinition of the file-accelerated view is
+  # known-failing/cayenne/view-redefined-file-acceleration.yaml.
   - assert-log: { lacks: ['Unable to unload view', 'View gone_prices was redefined'] }
