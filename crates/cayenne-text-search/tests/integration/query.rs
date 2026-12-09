@@ -342,7 +342,7 @@ async fn missing_coverage_returns_an_error() {
 }
 
 #[tokio::test]
-async fn truncated_file_run_returns_a_read_error() {
+async fn truncated_file_run_disagrees_with_published_size() {
     let root = tempfile::tempdir().expect("create file store directory");
     let store = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
     let mut bytes = build_run(&[("a", &["red"])]);
@@ -368,7 +368,41 @@ async fn truncated_file_run_returns_a_read_error() {
     };
     assert!(matches!(
         search(&store, &[run], &snapshot, &mut analyzer(), &request).await,
-        Err(Error::Read { path, .. }) if path == Path::from("truncated")
+        Err(Error::ObjectSize { path, expected, actual })
+            if path == Path::from("truncated") && expected == published_size && actual == published_size - 1
+    ));
+}
+
+#[tokio::test]
+async fn malformed_fetched_row_length_returns_format_error() {
+    let store = InMemory::new();
+    let mut bytes = build_run(&[("a", &["red"])]);
+    let length_start = bytes.len() - size_of::<u64>();
+    bytes[length_start..].fill(0);
+    let run = upload(&store, "bad-length", bytes).await;
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: 1,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 3,
+    };
+    let request = SearchRequest {
+        query: "red",
+        column: "body",
+        limit: 1,
+    };
+    assert!(matches!(
+        search(&store, &[run], &snapshot, &mut analyzer(), &request).await,
+        Err(Error::Format {
+            source: cayenne_text_search::Error::InvalidRun {
+                reason: "zero-length field with a matching term"
+            }
+        })
     ));
 }
 
@@ -392,4 +426,91 @@ async fn top_hits_include_later_batches_and_preserve_tie_order() {
     };
     let hits = execute(&store, &runs, &snapshot, "red", 2).await;
     assert_eq!(hits.iter().map(|hit| hit.row).collect::<Vec<_>>(), [299, 1]);
+}
+
+#[path = "query/read_store.rs"]
+mod read_store;
+
+#[tokio::test]
+async fn maxscore_keeps_exact_top_k_and_skips_file_length_reads() {
+    let root = tempfile::tempdir().expect("create file store directory");
+    let store = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let filler = "red redacted redacted redacted";
+    let mut early = vec![filler; 130];
+    early[..4].fill("red blue");
+    let mut late = vec![filler; 273];
+    late[200..202].fill("red blue red blue");
+    late[202] = "red blue";
+    let uniform = vec![filler; 130];
+
+    let mut sections = BTreeMap::new();
+    let mut runs = Vec::new();
+    for (file, rows) in [("a", &early), ("b", &late), ("c", &uniform)] {
+        let bytes = build_run(&[(file, rows)]);
+        let header = Header::decode(&bytes, bytes.len() as u64).expect("decode fixture header");
+        sections.insert(Path::from(file), header.files[0].row_lengths.clone());
+        runs.push(upload(&store, file, bytes).await);
+    }
+    let store = read_store::ReadStore::new(store, sections);
+    let files = BTreeMap::from([
+        (
+            "a".to_owned(),
+            FileVisibility {
+                row_count: early.len() as u64,
+                deleted_rows: &[0],
+            },
+        ),
+        (
+            "b".to_owned(),
+            FileVisibility {
+                row_count: late.len() as u64,
+                deleted_rows: &[201],
+            },
+        ),
+        (
+            "c".to_owned(),
+            FileVisibility {
+                row_count: uniform.len() as u64,
+                deleted_rows: &[],
+            },
+        ),
+    ]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: early
+            .iter()
+            .chain(&late)
+            .chain(&uniform)
+            .map(|row| row.len() as u64)
+            .sum::<u64>()
+            - (early[0].len() + late[201].len()) as u64,
+    };
+    let max_hits = early.len() + late.len() + uniform.len();
+    for query in [
+        "red blue",
+        "red AND blue",
+        "(red OR blue) AND NOT redacted",
+        "red",
+        "NOT redacted",
+        "*",
+        "\"red blue\"",
+    ] {
+        let exhaustive = execute(&store, &runs, &snapshot, query, max_hits).await;
+        let exhaustive_bytes = store.take_length_bytes();
+        assert!(exhaustive.len() >= 3, "non-vacuous top-k case {query}");
+        let limited = execute(&store, &runs, &snapshot, query, 3).await;
+        let limited_bytes = store.take_length_bytes();
+        assert_eq!(limited, exhaustive[..3], "{query}");
+        if query == "red blue" {
+            assert_eq!(
+                limited
+                    .iter()
+                    .map(|hit| (hit.file.as_str(), hit.row))
+                    .collect::<Vec<_>>(),
+                [("b", 200), ("a", 1), ("a", 2)]
+            );
+            assert_eq!(exhaustive_bytes, 4_248);
+            assert_eq!(limited_bytes, 1_040);
+        }
+    }
 }

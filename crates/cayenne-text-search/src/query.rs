@@ -23,11 +23,13 @@ limitations under the License.
 //! Results address Vortex rows directly by table-relative path and physical row.
 //!
 //! The query analyzer must be the same pipeline used to create the runs. This
-//! module uses Tantivy query grammar, text analysis, BM25, and top-k collection.
+//! module uses Tantivy query grammar, text analysis, and BM25. Term queries can
+//! skip row lengths using a conservative score bound and the current top-k.
 //! Posting intersections and exact phrase matching use the on-disk u64 row and
 //! position coordinates throughout.
 
 mod plan;
+mod top_hits;
 
 use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
@@ -36,11 +38,9 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use tantivy::Term;
-use tantivy::collector::TopNComputer;
-use tantivy::collector::sort_key::NaturalComparator;
 use tantivy::fieldnorm::FieldNormReader;
 use tantivy::query::{Bm25StatisticsProvider, Bm25Weight};
 use tantivy::schema::Field;
@@ -48,6 +48,7 @@ use tantivy::tokenizer::TextAnalyzer;
 
 use crate::{Header, Input, PREFIX_BYTES, WORD};
 use plan::{Leaf, Match, Phrase, Plan};
+use top_hits::TopHits;
 
 /// One immutable run object named by the index metastore.
 pub struct RunObject {
@@ -120,6 +121,16 @@ pub enum Error {
         /// Object-store error.
         source: object_store::Error,
     },
+    /// An index object's size differs from the size published in the metastore.
+    #[snafu(display("Full-text run '{path}' has {actual} bytes, expected {expected}"))]
+    ObjectSize {
+        /// Object path.
+        path: Path,
+        /// Published size, in bytes.
+        expected: u64,
+        /// Size reported by the object store, in bytes.
+        actual: u64,
+    },
     /// An index object's header or payload violated the format.
     #[snafu(display("Invalid full-text run: {source}"))]
     Format {
@@ -152,11 +163,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// ordered by descending score, then by ascending file path and physical row.
 /// Supply runs for one column and analyzer in preference order. The first run
 /// covering a file owns that whole file for this search, including when a merged
-/// run overlaps one of its inputs.
+/// run overlaps one of its inputs. For queries without phrases, a matching row
+/// whose score cannot reach the top-k can be excluded before reading its length.
 ///
 /// # Errors
 /// Returns an error for unsupported or invalid query syntax, invalid or
-/// incomplete snapshot coverage, malformed payloads, and object-store failures.
+/// incomplete snapshot coverage, inconsistent object sizes, malformed payload
+/// ranges read by the query, and object-store failures.
 pub async fn search(
     store: &dyn ObjectStore,
     runs: &[RunObject],
@@ -195,8 +208,8 @@ pub async fn search(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    limit.checked_mul(2).context(OverflowSnafu)?;
-    let mut top = TopNComputer::new_with_comparator(limit, NaturalComparator);
+    let prune = limit < candidate_bound && plan.can_prune_lengths();
+    let mut top = TopHits::new(limit, prune)?;
     for (name, file) in &files {
         let path = &runs[file.run_id].path;
         let mut rows = candidate_rows(file, &plan);
@@ -205,7 +218,8 @@ pub async fn search(
             if batch.is_empty() {
                 break;
             }
-            let hits = find_candidates(store, path, file, &plan, &batch).await?;
+            let cutoff = top.threshold().map(|threshold| (&weights, threshold));
+            let hits = find_candidates(store, path, file, &plan, &batch, cutoff).await?;
             let ranges = row_length_ranges(file.lengths.start, hits.iter().map(|hit| hit.row));
             let buffers = read_ranges(store, path, &ranges).await?;
             let lengths = buffers
@@ -214,20 +228,12 @@ pub async fn search(
             for (hit, bytes) in hits.iter().zip(lengths) {
                 tokio::task::consume_budget().await;
                 let length = u64::from_le_bytes(*bytes);
-                let relevance = weights.score(&plan, file, hit, length)?;
+                let relevance = weights.score(&plan, file, hit, Some(length))?;
                 top.push(relevance, (name.as_str(), hit.row));
             }
         }
     }
-    Ok(top
-        .into_sorted_vec()
-        .into_iter()
-        .map(|hit| Hit {
-            file: hit.doc.0.to_owned(),
-            row: hit.doc.1,
-            score: hit.sort_key,
-        })
-        .collect())
+    Ok(top.into_hits())
 }
 
 // Matches are ordered by row. Read adjacent lengths together without pulling
@@ -278,6 +284,9 @@ struct FilePostings<'a> {
     deleted: &'a [u64],
     lengths: Range<u64>,
     terms: Vec<Vec<Posting>>,
+    /// Each queried term is absent or has the same nonzero frequency in every
+    /// live document, so query membership and score bounds are uniform here.
+    uniform_terms: bool,
 }
 
 impl FilePostings<'_> {
@@ -302,7 +311,7 @@ async fn read_postings<'a>(
             break;
         }
         let path = &run.path;
-        let prefix = read_range(store, path, 0..PREFIX_BYTES).await?;
+        let prefix = read_prefix(store, run).await?;
         let size = Header::byte_len(&prefix, run.size_bytes).context(FormatSnafu)?;
         let bytes = read_range(store, path, 0..size).await?;
         let header = Header::decode(&bytes, run.size_bytes).context(FormatSnafu)?;
@@ -346,11 +355,17 @@ async fn read_postings<'a>(
                 .map(|(_, range)| range.clone())
                 .collect::<Vec<_>>();
             let mut postings = (0..terms.len()).map(|_| Vec::new()).collect::<Vec<_>>();
+            let live_rows = visible.row_count - visible.deleted_rows.len() as u64;
+            let mut uniform_terms = true;
             for ((term, _), bytes) in requested
                 .into_iter()
                 .zip(read_ranges(store, path, &ranges).await?)
             {
-                postings[term] = decode_postings(&bytes, visible, &header.positions).await?;
+                let (rows, uniform_frequency) =
+                    decode_postings(&bytes, visible, &header.positions).await?;
+                uniform_terms &=
+                    rows.is_empty() || (uniform_frequency && rows.len() as u64 == live_rows);
+                postings[term] = rows;
             }
             files.insert(
                 file.name.to_owned(),
@@ -360,6 +375,7 @@ async fn read_postings<'a>(
                     deleted: visible.deleted_rows,
                     lengths: file.row_lengths.clone(),
                     terms: postings,
+                    uniform_terms,
                 },
             );
         }
@@ -377,11 +393,13 @@ async fn decode_postings(
     bytes: &[u8],
     file: &FileVisibility<'_>,
     position_section: &Range<u64>,
-) -> Result<Vec<Posting>> {
+) -> Result<(Vec<Posting>, bool)> {
     let mut entries = Input(bytes);
     let mut postings = Vec::new();
     let mut previous = None;
     let mut next_position = None;
+    let mut first_frequency = None;
+    let mut uniform_frequency = true;
     while !entries.0.is_empty() {
         tokio::task::consume_budget().await;
         let row = entries.word().context(FormatSnafu)?;
@@ -404,13 +422,14 @@ async fn decode_postings(
         previous = Some(row);
         next_position = Some(end);
         if file.deleted_rows.binary_search(&row).is_err() {
+            uniform_frequency &= *first_frequency.get_or_insert(freq) == freq;
             postings.push(Posting {
                 row,
                 positions: start..end,
             });
         }
     }
-    Ok(postings)
+    Ok((postings, uniform_frequency))
 }
 
 struct Candidate {
@@ -483,6 +502,7 @@ async fn find_candidates(
     file: &FilePostings<'_>,
     plan: &Plan,
     rows: &[u64],
+    mut cutoff: Option<(&Weights, f32)>,
 ) -> Result<Vec<Candidate>> {
     let mut hits = Vec::new();
     // Batch the position reads for surviving candidates rather than fetching
@@ -499,6 +519,24 @@ async fn find_candidates(
         if matched == Match::No {
             continue;
         }
+        let hit = Candidate {
+            row,
+            phrases: Vec::new(),
+        };
+        if let Some((weights, threshold)) = cutoff {
+            let bound = weights.score(plan, file, &hit, None)?;
+            if bound < threshold {
+                if file.uniform_terms {
+                    return Ok(hits);
+                }
+                continue;
+            }
+            // Every row in this batch has the same bound, so the first
+            // comparison also establishes that the others need their lengths.
+            if file.uniform_terms {
+                cutoff = None;
+            }
+        }
         for phrase in &plan.phrases {
             if possible_phrase(file, row, phrase) {
                 for &(term, _) in &phrase.terms {
@@ -514,10 +552,10 @@ async fn find_candidates(
                 }
             }
         }
-        hits.push(Candidate {
-            row,
-            phrases: Vec::new(),
-        });
+        hits.push(hit);
+    }
+    if plan.phrases.is_empty() {
+        return Ok(hits);
     }
     let ranges = needed.into_values().collect::<Vec<_>>();
     let mut positions = BTreeMap::new();
@@ -685,11 +723,17 @@ impl Weights {
         plan: &Plan,
         file: &FilePostings<'_>,
         hit: &Candidate,
-        length: u64,
+        length: Option<u64>,
     ) -> Result<f32> {
+        // Without phrases we know which clauses match and their exact term
+        // frequencies. Using the smallest field norm produces an upper bound
+        // on every nonnegative contribution and preserves the score's f32 sum
+        // order. Compare strictly below the threshold to retain score ties.
         // Tantivy quantizes all lengths above its largest fieldnorm to the same
         // ID, including lengths above the u32 input range of the encoder.
-        let norm = FieldNormReader::fieldnorm_to_id(u32::try_from(length).unwrap_or(u32::MAX));
+        let norm = FieldNormReader::fieldnorm_to_id(
+            u32::try_from(length.unwrap_or(0)).unwrap_or(u32::MAX),
+        );
         let score = plan
             .expr
             .score(&|leaf| match_leaf(file, hit, leaf), &|leaf| {
@@ -701,7 +745,7 @@ impl Weights {
                     },
                     Leaf::Phrase(id) => (&self.phrases[id], hit.phrases[id]),
                 };
-                if length == 0 {
+                if length == Some(0) {
                     return Err(invalid_payload("zero-length field with a matching term"));
                 }
                 let frequency = u32::try_from(frequency).ok().context(OverflowSnafu)?;
@@ -715,6 +759,32 @@ impl Weights {
         );
         Ok(score)
     }
+}
+
+async fn read_prefix(store: &dyn ObjectStore, run: &RunObject) -> Result<Bytes> {
+    // Checking the range response's object size also detects truncation in
+    // payload ranges that this query can safely skip.
+    let path = &run.path;
+    let response = store
+        .get_opts(path, GetOptions::new().with_range(Some(0..PREFIX_BYTES)))
+        .await
+        .with_context(|_| ReadSnafu { path: path.clone() })?;
+    ensure!(
+        response.meta.size == run.size_bytes,
+        ObjectSizeSnafu {
+            path: path.clone(),
+            expected: run.size_bytes,
+            actual: response.meta.size,
+        }
+    );
+    let bytes = response
+        .bytes()
+        .await
+        .with_context(|_| ReadSnafu { path: path.clone() })?;
+    if bytes.len() as u64 != PREFIX_BYTES {
+        return Err(invalid_payload("short range read"));
+    }
+    Ok(bytes)
 }
 
 async fn read_range(store: &dyn ObjectStore, path: &Path, range: Range<u64>) -> Result<Bytes> {
