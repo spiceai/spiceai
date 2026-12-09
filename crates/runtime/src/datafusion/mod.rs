@@ -9105,7 +9105,7 @@ mod tests {
 
         #[test]
         fn turso_rejected_in_distributed_mode() {
-            let config = make_cluster_config(ClusterRole::Scheduler);
+            let config = make_cluster_config(Role::Scheduler);
             let result = validate_distributed_engine(&config, Engine::Turso, "my_dataset");
             assert!(
                 matches!(

@@ -1014,11 +1014,13 @@ mod tests {
             &self,
             table: &datafusion::common::TableReference,
             _schema: &datafusion::arrow::datatypes::SchemaRef,
-        ) -> datafusion::error::Result<runtime_datafusion::analyzer_rule::PartitionProviders>
-        {
-            let provider = futures::executor::block_on(self.ctx.table_provider(table.clone()))?;
-            Ok(self
-                .regions
+        ) -> Vec<(
+            Arc<dyn datafusion::catalog::TableProvider>,
+            Vec<runtime_datafusion::analyzer_rule::PartitionValue>,
+        )> {
+            let provider = futures::executor::block_on(self.ctx.table_provider(table.clone()))
+                .expect("the partitioned table is registered");
+            self.regions
                 .iter()
                 .map(|regions| {
                     let values = regions
@@ -1032,7 +1034,7 @@ mod tests {
                         .collect();
                     (Arc::clone(&provider), values)
                 })
-                .collect())
+                .collect()
         }
 
         fn should_partition(&self, _scan: &datafusion::logical_expr::TableScan) -> bool {
