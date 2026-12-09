@@ -1203,7 +1203,7 @@ async fn run_shard_writer(
     num_shards: usize,
     started_paths: Arc<Mutex<HashSet<Path>>>,
     write_observer: Option<Arc<dyn VortexWriteObserver>>,
-    sorted: Option<SortedFileOrder>,
+    file_order: Option<SortedFileOrder>,
     mut run_sort: Option<RunSorter>,
 ) -> DFResult<Vec<(Path, WriteSummary)>> {
     let mut results: Vec<(Path, WriteSummary)> = Vec::new();
@@ -1250,7 +1250,7 @@ async fn run_shard_writer(
                         Arc::clone(&object_store),
                         file_path,
                         dtype.clone(),
-                        sorted.clone(),
+                        file_order.clone(),
                     ));
                 }
 
