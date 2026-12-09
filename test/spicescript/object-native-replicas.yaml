@@ -74,6 +74,11 @@ spicepod:
           # Commit the in-memory CDC tier on every tick, so the replica sees
           # each change soon after the writer applies it.
           cayenne_cdc_mem_tier_min_flush_bytes: '0'
+          # With file CDC durability, changes stay inline in the dataset's log
+          # until more than 64 segments wait there. Without this the writer
+          # never writes, retires or reclaims a data file within the run, so
+          # the reclamation steps below would test nothing.
+          cayenne_inline_flush_max_segments: '1'
     # The writer creates this acceleration but never loads it: its refresh fails
     # at execution. Until a load is recorded, a query is served by the source.
     - from: postgres:public.unloaded
@@ -304,9 +309,7 @@ steps:
     only: b
   - stop-background: { id: churn }
     only: a
-  # A reclaimed files while B's scan was held. Expected to fail until #17095:
-  # with file CDC durability, the only mode in the state location, A reclaims
-  # none within the minute.
+  # A reclaimed files while B's scan was held.
   - wait-metric: { name: cayenne_maintenance_reclaimed_files_total, labels: { table: orders, op: retired_dir_sweep }, above: 0, timeout: 60s }
     only: a
   - query: SELECT o_status, count(*) AS n, sum(o_total) AS total FROM orders GROUP BY o_status ORDER BY o_status
@@ -444,7 +447,9 @@ steps:
   # expected to fail until #17086 on whichever of B and C took over (may-pass
   # for each): it finds the slot acknowledged past the recorded position and
   # rebuilds, which also reads the source (the check after these three). No
-  # member stalls.
+  # member stalls: expected to fail until #17291 on A, whose change to
+  # `orders` fails to upload a deletion file while it cannot reach the
+  # location, so it detaches from the slot instead of releasing it.
   - assert-log: { lacks: 'will have its acceleration rebuilt from the source.*rebuild_cause="([^a]|a[^c])' }
   - assert-log: { lacks: 'will have its acceleration rebuilt from the source.*rebuild_cause="acknowledged_past"' }
   - assert-log: { lacks: "shared replication member detached; its last applied LSN" }

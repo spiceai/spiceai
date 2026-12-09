@@ -46,6 +46,11 @@ spicepod:
           # Commit the in-memory CDC tier on every tick, so the replica sees
           # each change soon after the writer applies it.
           cayenne_cdc_mem_tier_min_flush_bytes: '0'
+          # With file CDC durability, changes stay inline in the dataset's log
+          # until more than 64 segments wait there. Without this the writer
+          # never writes, retires or reclaims a data file within the run, so
+          # the reclamation steps below would test nothing.
+          cayenne_inline_flush_max_segments: '1'
     # A federated view that answers after a minute: a scalar subquery over it
     # holds a scan of `orders` open until then.
     # Declares no primary key: every instance infers the source's, so the
@@ -139,9 +144,7 @@ steps:
     only: b
   - stop-background: { id: churn }
     only: a
-  # A reclaimed files while B's scan was held. Expected to fail until #17095:
-  # with file CDC durability, the only mode in the state location, A reclaims
-  # none within the minute.
+  # A reclaimed files while B's scan was held.
   - wait-metric: { name: cayenne_maintenance_reclaimed_files_total, labels: { table: orders, op: retired_dir_sweep }, above: 0, timeout: 60s }
     only: a
   - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
