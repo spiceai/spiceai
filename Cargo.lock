@@ -3689,6 +3689,7 @@ dependencies = [
  "serde_json",
  "snafu",
  "snmalloc-rs",
+ "tantivy",
  "telemetry",
  "tempfile",
  "test-framework",

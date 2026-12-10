@@ -741,10 +741,19 @@ async fn a_copy_created_with_memory_cdc_durability_reopens_with_the_configured_d
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_text_runs_follow_file_publication_on_local_object_storage() {
+    use arrow::array::{AsArray, RecordBatch};
     use cayenne::full_text_index::{FullTextWrite, object_path};
     use cayenne::metadata::SettingsChangeAction;
+    use cayenne_text_search::query::{FileVisibility, RunObject, SearchRequest, Snapshot, search};
     use cayenne_text_search::{FullTextColumn, Header};
+    use futures::StreamExt;
     use object_store::ObjectStoreExt;
+    use tantivy::tokenizer::{SimpleTokenizer, TextAnalyzer, TokenStream};
+    use vortex::VortexSessionDefault;
+    use vortex::array::VortexSessionExecute;
+    use vortex::arrow::ArrowSessionExt;
+    use vortex::file::OpenOptionsSessionExt;
+    use vortex_session::VortexSession;
 
     let directory = tempfile::tempdir().expect("temporary state directory");
     let location = Location::Local(directory.path().join("state"));
@@ -774,7 +783,7 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
             .with_secondary_indexes(vec![vec!["id".to_string()]])
             .with_full_text_write(FullTextWrite::new(
                 "body".to_string(),
-                "test-whitespace-v1".to_string(),
+                "test-simple-v1".to_string(),
                 |text, emit| {
                     for (position, term) in text.split_whitespace().enumerate() {
                         emit(term, position as u64)?;
@@ -797,7 +806,7 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     let table_root = Path::from(table_url.path()).join(table_id.as_str());
     let index_key = FullTextColumn {
         name: "body",
-        analyzer: "test-whitespace-v1",
+        analyzer: "test-simple-v1",
     }
     .index_key();
     let runs = |catalog: Arc<dyn MetadataCatalog>| {
@@ -925,6 +934,89 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     let after_retry = runs(Arc::clone(&catalog)).await;
     assert_eq!(after_retry.len(), 2);
     assert!(after_retry.contains(run));
+
+    // Search the runs produced by SQL, then read the physical Vortex row
+    // from the returned address. The fixture has no concurrent writes or deletions.
+    let visible_files: BTreeMap<_, _> = catalog
+        .get_snapshot_files(&table_id, &snapshot.current_snapshot_id)
+        .await
+        .expect("read the live manifest for search")
+        .into_iter()
+        .map(|file| {
+            (
+                file.file_path,
+                FileVisibility {
+                    row_count: u64::try_from(file.row_count).expect("physical row count"),
+                    deleted_rows: &[],
+                },
+            )
+        })
+        .collect();
+    let run_objects: Vec<_> = after_retry
+        .iter()
+        .map(|record| RunObject {
+            path: object_path(&table_root, record),
+            size_bytes: record.size_bytes,
+        })
+        .collect();
+    let hits = search(
+        store.as_ref(),
+        &run_objects,
+        &Snapshot {
+            files: &visible_files,
+            total_field_bytes: 25,
+        },
+        &mut TextAnalyzer::from(SimpleTokenizer::default()),
+        &SearchRequest {
+            query: r#""blue red""#,
+            column: "body",
+            limit: 10,
+        },
+    )
+    .await
+    .expect("search the FTS runs written by Cayenne");
+    let [hit] = hits.as_slice() else {
+        panic!("expected exactly one phrase match, got {hits:?}");
+    };
+    assert_eq!((hit.file.as_str(), hit.row), (file.file_path.as_str(), 0));
+
+    let data = store
+        .get(&table_root.clone().join(hit.file.as_str()))
+        .await
+        .expect("read the matching Vortex file")
+        .bytes()
+        .await
+        .expect("Vortex bytes");
+    let session = VortexSession::default();
+    let vortex_file = session
+        .open_options()
+        .open_buffer(data.to_vec())
+        .expect("open Vortex file");
+    let stream = vortex_file
+        .scan()
+        .expect("scan matching file")
+        .into_array_stream()
+        .expect("Vortex row stream");
+    futures::pin_mut!(stream);
+    let mut ids_in_file = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let mut execution = session.create_execution_ctx();
+        let arrow = session
+            .arrow()
+            .execute_arrow(chunk.expect("read Vortex rows"), None, &mut execution)
+            .expect("convert the Vortex rows");
+        let batch = RecordBatch::from(arrow.as_struct().clone());
+        let id = batch
+            .column_by_name("id")
+            .expect("id in Vortex file")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64 id");
+        ids_in_file.extend(id.iter());
+    }
+    let row = usize::try_from(hit.row).expect("test row number");
+    assert_eq!(ids_in_file.get(row), Some(&Some(10)));
+    eprintln!("Native Cayenne FTS matched article 10 for the phrase \"blue red\"");
 
     exec("INSERT OVERWRITE articles VALUES (30, NULL)")
         .await
