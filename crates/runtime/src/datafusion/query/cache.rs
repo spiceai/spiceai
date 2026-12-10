@@ -2611,10 +2611,12 @@ body: SELECT CAST(random() * 1000000000000 AS BIGINT) AS v
 "
         ))
         .expect("the function declaration should parse");
-        let BuiltFunction::Table(udtf) = build_function(&decl)
-            .await
-            .expect("the function should build")
-        else {
+        let BuiltFunction::Table(udtf) = build_function(
+            &decl,
+            &runtime_datafusion::session_config::get_df_default_config(),
+        )
+        .await
+        .expect("the function should build") else {
             panic!("a `kind: table` declaration should build a table function");
         };
         df.ctx.register_udtf(name, udtf);

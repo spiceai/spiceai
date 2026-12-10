@@ -138,7 +138,7 @@ class NotFlaggedTest(unittest.TestCase):
         self.assertEqual(self.flagged(text), [])
 
     def test_case_preserving_session(self):
-        text = "fn parse(sql: &str, s: &DFSchema) {\n    let ctx = util::session_state::user_sql_session_context();\n    ctx.parse_sql_expr(sql, s);\n}\n"
+        text = "fn parse(sql: &str, s: &DFSchema) {\n    let ctx = SessionContext::new_with_config(runtime_datafusion::session_config::get_df_default_config());\n    ctx.parse_sql_expr(sql, s);\n}\n"
         self.assertEqual(self.flagged(text), [])
 
     def test_default_session_in_test_fn(self):

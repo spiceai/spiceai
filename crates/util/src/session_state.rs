@@ -46,16 +46,6 @@ pub fn session_context() -> SessionContext {
     SessionContext::new_with_config(session_config())
 }
 
-/// A [`session_context`] that keeps unquoted identifiers as written, as Spice SQL
-/// does. Parse SQL a user wrote (a Spicepod filter, a function body) with it, so
-/// `Amount > 50` names the column `Amount` there as it does in a query.
-#[must_use]
-pub fn user_sql_session_context() -> SessionContext {
-    let mut config = session_config();
-    config.options_mut().sql_parser.enable_ident_normalization = false;
-    SessionContext::new_with_config(config)
-}
-
 /// Why a write did not keep a row it received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupersededReason {

@@ -32,8 +32,8 @@ Rules:
   a session from DataFusion's defaults (`SessionContext::new()`,
   `util::session_state::session_context()`), which lowercase unquoted names, unless
   that function sets `enable_ident_normalization = false`. Spice SQL keeps them,
-  so a Spicepod filter or function body naming `Amount` must too: use
-  `util::session_state::user_sql_session_context()`.
+  so a Spicepod filter or function body naming `Amount` must too: parse it with the
+  caller's session config or `runtime_datafusion::session_config::get_df_default_config()`.
 
 Examples count as test code. Not checked: `crates/vendor/`, the physical-plan
 `col(name, &schema)`, other crates' own `col` (Vortex) unless the file imports
@@ -233,7 +233,7 @@ def main(argv: list[str]) -> int:
         print(
             f"\n{len(problems)} place(s) lowercase a name a user wrote, so `Id` becomes `id` and the column is not found. "
             "Fix: build a column with `ident(name)` (datafusion::logical_expr::ident), or `Expr::Column(column)` "
-            "for a `Column`; parse a user's SQL with `util::session_state::user_sql_session_context()`. "
+            "for a `Column`; parse a user's SQL with the caller's session config or `runtime_datafusion::session_config::get_df_default_config()`. "
             "See scripts/check_column_names.py.",
             file=sys.stderr,
         )
