@@ -539,6 +539,26 @@
       "group": "cayenne"
     }
   ],
+  "flightsql-schema-metadata": [
+    {
+      "run": "flightsql-schema-metadata",
+      "who": "default",
+      "key": "query: SELECT id FROM docs ORDER BY id LIMIT 5",
+      "kind": "error",
+      "signature": "Spice rejected the query: FlightSql rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }], metadata: {\"body_computed_columns\":\"body_embedding\",\"spice.accelerator\":\"cayenne\",\"spice.inferred_primary_key\":\"[\\\"id\\\"",
+      "group": "cayenne",
+      "pattern": "^Spice rejected the query: FlightSql rejected the query: Flight SQL advertised schema Schema \\{ fields: .*\\}, streamed Schema \\{"
+    },
+    {
+      "run": "flightsql-schema-metadata",
+      "who": "default",
+      "key": "query: SELECT id, _score FROM vector_search(docs, 'fox') ORDER BY _score DESC, id LIMIT 5",
+      "kind": "error",
+      "signature": "Spice rejected the query: FlightSql rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"_score\", data_type: Float64, nullable: true }], metadata: {} }, streamed Schema { fields: [Field { name: ",
+      "group": "cayenne",
+      "pattern": "^Spice rejected the query: FlightSql rejected the query: Flight SQL advertised schema Schema \\{ fields: .*\\}, streamed Schema \\{"
+    }
+  ],
   "location-special-characters": [
     {
       "run": "location-special-characters",
@@ -1133,6 +1153,56 @@
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{",
       "group": "cayenne",
       "may-pass": true
+    }
+  ],
+  "view-redefined-file-acceleration": [
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM item_prices",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 5, actual: 30 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM cheap_items #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 5, actual: 9 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM item_prices #2",
+      "kind": "other",
+      "signature": "still failing after <n> attempts over <duration>: the oracle returned 4 columns (id, name, price, ?column?) but Spice returned 3 (id, name, price)",
+      "group": "cayenne"
+    },
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM cheap_items #3",
+      "kind": "other",
+      "signature": "still failing after <n> attempts over <duration>: the oracle returned 4 columns (id, name, price, ?column?) but Spice returned 3 (id, name, price)",
+      "group": "cayenne"
+    },
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM item_prices #3",
+      "kind": "other",
+      "signature": "still failing after <n> attempts over <duration>: the oracle returned 4 columns (id, name, price, ?column?) but Spice returned 3 (id, name, price)",
+      "group": "cayenne"
+    },
+    {
+      "run": "view-redefined-file-acceleration",
+      "who": "default",
+      "key": "query: SELECT * FROM cheap_items #4",
+      "kind": "other",
+      "signature": "still failing after <n> attempts over <duration>: the oracle returned 4 columns (id, name, price, ?column?) but Spice returned 3 (id, name, price)",
+      "group": "cayenne"
     }
   ]
 }

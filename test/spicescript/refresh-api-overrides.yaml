@@ -6,7 +6,9 @@ description: >
   that leaves out the time column would load its rows with a NULL time, which
   the next append reads again; a `refresh_mode` of `changes` or `disabled`
   panicked the refresh worker, and `caching` or `snapshot` failed after a
-  201. The acceleration is unchanged afterwards and plain refreshes still
+  201. An `append` override on a dataset with neither a `time_column` nor a
+  `primary_key` is refused too: it used to run and load every row a second
+  time. The acceleration is unchanged afterwards and plain refreshes still
   work.
 sources:
   src: { kind: postgres }
@@ -26,6 +28,11 @@ spicepod:
       time_column: ts
       time_format: timestamptz
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h }
+    # No time_column and no primary_key: an append has nothing to dedupe on.
+    - from: postgres:public.nk
+      name: nokey
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h }
 defaults:
   cluster-partition-by: { '*': id }
   expect: { oracle: src }
@@ -35,6 +42,8 @@ steps:
       src: |
         CREATE TABLE t (id int PRIMARY KEY, payload text, ts timestamptz NOT NULL);
         INSERT INTO t SELECT i, 'p' || i, TIMESTAMPTZ '2100-01-01 00:00Z' + i * INTERVAL '1 minute' FROM generate_series(1, 50) i;
+        CREATE TABLE nk (id int, payload text);
+        INSERT INTO nk SELECT i, 'n' || i FROM generate_series(1, 40) i;
   - start: {}
   - query: SELECT id, ts FROM t
   - source-exec:
@@ -69,3 +78,13 @@ steps:
   - query: SELECT id, payload, ts FROM t
     eventually: 30s
   - query: SELECT COUNT(*) AS n, COUNT(DISTINCT id) AS ids FROM t
+  # An append override on a dataset with no time_column and no primary_key is refused.
+  - http: { method: POST, path: /v1/datasets/nokey/acceleration/refresh, headers: { content-type: application/json }, body: '{"refresh_mode": "append"}' }
+    expect: { status: 400, body-matches: ['time_column', 'primary_key'] }
+  - refresh: nokey
+  # Each source row once: the refused append did not load the rows again.
+  - query: SELECT * FROM nokey
+    oracle-sql: SELECT * FROM nk
+    expect-empty: false
+  - query: SELECT COUNT(*) AS n, COUNT(DISTINCT id) AS ids FROM nokey
+    oracle-sql: SELECT COUNT(*) AS n, COUNT(DISTINCT id) AS ids FROM nk

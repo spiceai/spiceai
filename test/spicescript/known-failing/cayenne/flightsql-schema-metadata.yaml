@@ -1,0 +1,40 @@
+name: flightsql-schema-metadata
+duration: 3s
+description: >
+  For a query on a Cayenne acceleration, the schema that Flight SQL advertises
+  (GetFlightInfo) is the schema of the rows it streams (DoGet). The fields
+  agree, `_score` of vector_search nullable in both, but the schema metadata
+  does not: the advertised and streamed schemas carry different `spice.*`
+  keys, so a client that compares whole schemas refuses the result.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: flightsql-schema-metadata
+  embeddings:
+    - from: model2vec:minishlab/potion-base-2M
+      name: potion
+  datasets:
+    - from: postgres:public.docs
+      name: docs
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+      columns:
+        - name: body
+          embeddings: [{ from: potion, row_id: [id] }]
+
+steps:
+  - source-exec:
+      src: { file: ../../seed/search-postgres.sql }
+  - start: { ready-timeout: 300s }
+  # Flight SQL and HTTP must return the same rows, and Flight SQL's advertised
+  # schema must equal the streamed one.
+  - query: SELECT id FROM docs ORDER BY id LIMIT 5
+    protocols: [flightsql, http]
+    expect: { rows: [['1'], ['2'], ['3'], ['4'], ['5']] }
+  - query: SELECT id, _score FROM vector_search(docs, 'fox') ORDER BY _score DESC, id LIMIT 5
+    protocols: [flightsql, http]
+    expect: {}

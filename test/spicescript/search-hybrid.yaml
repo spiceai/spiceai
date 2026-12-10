@@ -1,13 +1,16 @@
 name: search-hybrid
-duration: 11s
+duration: 12s
 tags: [long]
 description: >
   Search on Cayenne beyond single queries: rrf fuses text_search and
   vector_search into exactly the documents either finds; a text_search
   filtered on other columns returns the matching rows; /v1/search returns
   the documents vector search ranks first, once for a dataset named more than
-  once; and on a dataset kept current by
-  change capture both indexes follow inserts, updates and deletes without a
+  once, and `limit` results from each dataset; `spice search` prints the same
+  results as JSON, for a query given as an argument or on piped input; rrf
+  over chunked searches fuses each document once; a dataset added while spiced
+  runs, keyed only by its `row_id`, answers a hybrid /v1/search; and on a
+  dataset kept current by change capture both indexes follow inserts, updates and deletes without a
   refresh.
 
 sources:
@@ -33,7 +36,8 @@ spicepod:
     - from: model2vec:minishlab/potion-base-2M
       name: potion
   datasets:
-    - from: postgres:public.docs
+    - &docs
+      from: postgres:public.docs
       name: docs
       params: ${sources.src.params}
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
@@ -41,7 +45,8 @@ spicepod:
         - name: body
           full_text_search: { enabled: true, row_id: [id] }
           embeddings: [{ from: potion, row_id: [id] }]
-    - from: postgres:public.docs
+    - &docs_cdc
+      from: postgres:public.docs
       name: docs_cdc
       params: ${sources.src.params}
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
@@ -49,9 +54,22 @@ spicepod:
         - name: body
           full_text_search: { enabled: true, row_id: [id] }
           embeddings: [{ from: potion, row_id: [id] }]
+    # Each body split into several embedded chunks.
+    - &docs_chunked
+      from: postgres:public.docs
+      name: docs_chunked
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+          embeddings:
+            - { from: potion, row_id: [id], chunking: { enabled: true, target_chunk_size: 8, overlap_size: 0 } }
 
 defaults:
   api-key: search-key
+  # `edit-spicepod` adds a dataset while spiced runs.
+  spiced-args: [--pods-watcher-enabled]
   # A cluster buckets each acceleration on this column (--cluster).
   cluster-partition-by: { '*': id }
   expect: { oracle: src }
@@ -74,6 +92,21 @@ steps:
     expect: { rows: [] }
   - query: SELECT count(*) AS n FROM rrf(text_search(docs, 'fox'), vector_search(docs, 'fox'), limit => 5)
     expect: { rows: [['5']] }
+  # Over chunked searches, rrf without `join_key` fuses each document into one
+  # row: a chunk's `_score`, `_value` and `_match` differ between the searches.
+  - query: >-
+      SELECT count(*) AS n, count(DISTINCT id) AS ids
+      FROM rrf(text_search(docs_chunked, 'fox'), vector_search(docs_chunked, 'fox'))
+    id: rrf_chunked
+    expect: {}
+  - query: >-
+      SELECT count(*) AS n, count(DISTINCT id) AS ids FROM (SELECT DISTINCT id
+      FROM (SELECT id FROM text_search(docs_chunked, 'fox') UNION SELECT id FROM vector_search(docs_chunked, 'fox')) u) d
+    expect: { same-as: rrf_chunked }
+  - query: >-
+      SELECT count(*) - count(DISTINCT id) AS repeated
+      FROM rrf(vector_search(docs_chunked, 'fox'), vector_search(docs_chunked, 'dog'))
+    expect: { rows: [['0']] }
 
   # Full-text search filtered on other columns.
   - query: SELECT id FROM text_search(docs, 'fox') WHERE dog = 0
@@ -176,6 +209,55 @@ steps:
       json:
         - { pointer: /results, length: 3 }
         - { pointer: /results/*/dataset, equals: docs }
+
+  # `limit` applies to each dataset: 3 results from each of two datasets.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs", "docs_cdc"], "text": "fox fox fox fox", "limit": 3}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /results, length: 6 }
+        - { pointer: /results/*/dataset, equals: docs, count: 3 }
+        - { pointer: /results/*/dataset, equals: docs_cdc, count: 3 }
+
+  # `spice search` is scriptable: a query as an argument, or one for each line
+  # of piped input, printed as JSON. Its top result is the top result of
+  # /v1/search.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "fox fox fox fox", "limit": 1}' }
+    expect: { status: 200, json: [ { pointer: /results, length: 1 } ] }
+    capture: { top: /results/0/primary_key/id }
+  - spice: [search, 'fox fox fox fox', --datasets, docs, --limit, '1', --api-key, search-key, -o, json]
+    output-contains: '"id": ${captured.top}'
+  - spice: [search, 'fox fox fox fox', --api-key, search-key, -o, json]
+    output-contains: "{\n  \"results\": [\n"
+  - spice: [search, --datasets, docs, --limit, '2', --api-key, search-key, -o, json]
+    input: "fox\nunicorn\n"
+    output-contains: "[\n  {\n    \"results\": [\n"
+  # The second query's results follow the first's.
+  - spice: [search, --datasets, docs, --limit, '2', --api-key, search-key, -o, json]
+    input: "fox\nunicorn\n"
+    output-contains: "\n  },\n  {\n    \"results\": [\n"
+  - spice: [search, --api-key, search-key, -o, json]
+    input: ''
+    expect-error: true
+
+  # A dataset added while spiced runs, keyed only by its search `row_id`,
+  # answers a hybrid search.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - *docs
+          - *docs_cdc
+          - *docs_chunked
+          - { <<: *docs, name: docs_added }
+  - assert-status: { dataset: docs_added, status: Ready }
+    eventually: 120s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs_added"], "text": "fox fox fox fox", "limit": 3}' }
+    expect:
+      status: 200
+      body-lacks: ['no primary key']
+      json:
+        - { pointer: /results, length: 3 }
+        - { pointer: /results/*/dataset, equals: docs_added }
 
   # The indexes of a change-captured dataset follow the source.
   - query: SELECT id FROM text_search(docs_cdc, 'fox')
