@@ -440,7 +440,9 @@ jobs:
             // from before the status named its base) names none, and a status that
             // says none of these is 'unknown' and names none either: both fail closed.
             // An unverified sign-off from then with a note ("Signed off by SIGNER —
-            // NOTE") has no SUMMARY, so it is 'unknown' too.
+            // NOTE") has the first shape, so its NOTE is read as the SUMMARY: it fails
+            // closed unless the NOTE is a whole summary, and scripts/signoff-batch's
+            // notes ("lint+test passed in batch with #N") are not.
             const SIGNER = 'Signed off by [^—()]+';
             const NOT_RUN = new RegExp(`^(?:${SIGNER} )?\\(checks not run, base (\\S+)\\)(?: — |$)`);
             const NOT_VERIFIED = new RegExp(`^(?:${SIGNER} )?\\(checks not verified locally\\)(?: — |$)`);
