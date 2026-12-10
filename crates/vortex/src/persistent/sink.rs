@@ -4,6 +4,8 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use super::sorted_file::SortOrderVerifier;
+use super::sorted_file::SortedFileOrder;
 use super::write_observer::VortexWriteObserver;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
@@ -53,7 +55,9 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::arrow::ArrowSessionExt;
+use vortex::buffer::ByteBuffer;
 use vortex::dtype::DType;
+use vortex::error::vortex_err;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteSummary;
 use vortex::io::VortexWrite;
@@ -361,6 +365,10 @@ struct WriteOutputOptions<'a> {
     /// Charged for the rows a range shard buffers to sort.
     memory_pool: &'a Arc<dyn MemoryPool>,
     write_observer: Option<&'a Arc<dyn VortexWriteObserver>>,
+    /// When set, every file of the write must hold its rows in this order: the
+    /// writer checks each row and fails the write on one out of order, and
+    /// records the order in the file's footer (see [`super::sorted_file`]).
+    sorted: Option<&'a SortedFileOrder>,
 }
 
 #[derive(Clone, Copy)]
@@ -427,6 +435,7 @@ pub struct VortexSink {
     target_file_size: Option<u64>,
     shard_spec: ShardSpec,
     write_observer: Option<Arc<dyn VortexWriteObserver>>,
+    sorted: Option<SortedFileOrder>,
 }
 
 impl VortexSink {
@@ -437,6 +446,7 @@ impl VortexSink {
         target_file_size: Option<u64>,
         shard_spec: ShardSpec,
         write_observer: Option<Arc<dyn VortexWriteObserver>>,
+        sorted: Option<SortedFileOrder>,
     ) -> Self {
         Self {
             config,
@@ -445,6 +455,7 @@ impl VortexSink {
             target_file_size,
             shard_spec,
             write_observer,
+            sorted,
         }
     }
 
@@ -500,8 +511,15 @@ impl FileSink for VortexSink {
             let session = self.session.clone();
             let object_store = Arc::clone(&object_store);
             let dtype = dtype.clone();
+            let sorted = self.sorted.clone();
             write_tasks.spawn(async move {
-                let mut writer = Some(start_file_writer(&session, object_store, path, dtype));
+                let mut writer = Some(start_file_writer(
+                    &session,
+                    object_store,
+                    path,
+                    dtype,
+                    sorted,
+                ));
                 let mut rows: u64 = 0;
                 while let Some(batch) = rx.recv().await {
                     rows = rows
@@ -607,6 +625,7 @@ impl DataSink for VortexSink {
                 shard_spec: &self.shard_spec,
                 memory_pool: context.memory_pool(),
                 write_observer: self.write_observer.as_ref(),
+                sorted: self.sorted.as_ref(),
             },
         )
         .await?;
@@ -662,6 +681,7 @@ async fn write_record_batch_stream_to_files(
     output_options: &WriteOutputOptions<'_>,
 ) -> DFResult<Vec<(Path, WriteSummary)>> {
     let write_observer = output_options.write_observer.map(Arc::clone);
+    let sorted = output_options.sorted.cloned();
     let target = output_options.target_file_size.map(|t| t.max(1));
     let single_file_output = !output_options.base_output_path.is_collection()
         && output_options.base_output_path.file_extension().is_some();
@@ -726,6 +746,7 @@ async fn write_record_batch_stream_to_files(
             num_shards,
             Arc::clone(&started_paths),
             write_observer.clone(),
+            sorted.clone(),
             run_sort.as_ref().map(|(expr, bytes)| {
                 RunSorter::new(
                     Arc::clone(expr),
@@ -1182,6 +1203,7 @@ async fn run_shard_writer(
     num_shards: usize,
     started_paths: Arc<Mutex<HashSet<Path>>>,
     write_observer: Option<Arc<dyn VortexWriteObserver>>,
+    file_order: Option<SortedFileOrder>,
     mut run_sort: Option<RunSorter>,
 ) -> DFResult<Vec<(Path, WriteSummary)>> {
     let mut results: Vec<(Path, WriteSummary)> = Vec::new();
@@ -1228,6 +1250,7 @@ async fn run_shard_writer(
                         Arc::clone(&object_store),
                         file_path,
                         dtype.clone(),
+                        file_order.clone(),
                     ));
                 }
 
@@ -1345,6 +1368,7 @@ fn start_file_writer(
     object_store: Arc<dyn ObjectStore>,
     path: Path,
     dtype: DType,
+    sorted: Option<SortedFileOrder>,
 ) -> ActiveFileWriter {
     // Use a small bounded channel to enforce backpressure and avoid unbounded buffering.
     let (sender, receiver) = futures::channel::mpsc::channel::<RecordBatch>(1);
@@ -1362,14 +1386,33 @@ fn start_file_writer(
             })?;
 
         let array_session = session.clone();
+        let options = match &sorted {
+            Some(order) => session.write_options().with_metadata_segment(
+                order.metadata_key(),
+                ByteBuffer::from(order.describe().into_bytes()),
+            ),
+            None => session.write_options(),
+        };
+        // A sorted write checks this file's rows as they pass to the encoder;
+        // the footer's attestation is written only when every row was checked.
+        let mut verifier: Option<SortOrderVerifier> = None;
         let stream = receiver.map(move |rb| {
+            if let Some(order) = &sorted {
+                let verifier = match &mut verifier {
+                    Some(verifier) => verifier,
+                    None => verifier.insert(
+                        SortOrderVerifier::try_new(order, &rb.schema())
+                            .map_err(|e| vortex_err!("{e}"))?,
+                    ),
+                };
+                verifier.check(&rb).map_err(|e| vortex_err!("{e}"))?;
+            }
             let schema = rb.schema();
             array_session.arrow().from_arrow_record_batch(rb, &schema)
         });
         let stream_adapter = ArrayStreamAdapter::new(dtype, stream);
 
-        let summary = session
-            .write_options()
+        let summary = options
             .write(&mut object_writer, stream_adapter)
             .await
             .map_err(|e| {
@@ -3028,6 +3071,7 @@ mod tests {
                 shard_spec: &shard_spec,
                 memory_pool,
                 write_observer: None,
+                sorted: None,
             },
         )
         .await

@@ -47,7 +47,6 @@ use crate::{
             Error as QueryError, QueryBuilder, TransactionError, error_code::ErrorCode,
             is_cancellation_error, is_timeout_error, json_array_writer, run_transaction,
             schema_has_union_columns, single_line, transaction_statements, write_to_json_string,
-            write_to_json_value,
         },
     },
     egress::{EgressAccount, collect_reserved},
@@ -1170,22 +1169,32 @@ fn arrow_to_vnd_sql_json_v1(
 
     let schema_json = if let Some(batch) = data.first() {
         // Use built-in Arrow JSON schema representation: https://github.com/apache/arrow/blob/main/docs/source/format/Integration.rst#json-test-data-format
-        serde_json::to_value(batch.schema())?
+        serde_json::to_string(batch.schema().as_ref())?
     } else {
-        serde_json::json!({})
+        "{}".to_string()
     };
 
-    let mut result = json!({
-        "row_count": row_count,
-        "schema": schema_json,
-        "data": write_to_json_value(data)?,
-    });
+    // Splice the Arrow JSON rows into the envelope as text. Parsing them into
+    // a `serde_json::Value` first turns every DECIMAL into an `f64`, which
+    // rounds a value with more than about 17 significant digits
+    // (`9999999999999999.99` becomes `1e+16`), while the default JSON format,
+    // which writes the same rows, keeps every digit.
+    let rows = write_to_json_string(data)?;
+    let mut body = String::with_capacity(rows.len() + schema_json.len() + 64);
+    body.push_str(r#"{"row_count":"#);
+    body.push_str(&row_count.to_string());
+    body.push_str(r#","schema":"#);
+    body.push_str(&schema_json);
+    body.push_str(r#","data":"#);
+    body.push_str(&rows);
 
     if let Some(sql) = meta.sql {
-        result["sql"] = serde_json::Value::String(sql);
+        body.push_str(r#","sql":"#);
+        body.push_str(&serde_json::to_string(&sql)?);
     }
+    body.push('}');
 
-    serde_json::to_string(&result).boxed()
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -1772,6 +1781,70 @@ mod tests {
             "vnd_json_v1_with_sql",
             serde_json::from_str::<serde_json::Value>(&result_with_sql).expect("to parse")
         );
+    }
+
+    /// A DECIMAL in the vnd JSON envelope keeps every digit, exactly as in the
+    /// default JSON format (the envelope used to round it through an `f64`).
+    #[test]
+    fn vnd_json_v1_keeps_decimal_digits() {
+        use arrow::array::Decimal128Array;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("amt", DataType::Decimal128(18, 2), true),
+            Field::new("big", DataType::Decimal128(38, 10), true),
+        ]));
+        let amt = Decimal128Array::from(vec![Some(999_999_999_999_999_999_i128), None, Some(-1)])
+            .with_precision_and_scale(18, 2)
+            .expect("valid decimal");
+        let big = Decimal128Array::from(vec![
+            Some(99_999_999_999_999_999_999_999_999_999_999_999_999_i128),
+            None,
+            Some(1_234_567_890_123_456_789_i128),
+        ])
+        .with_precision_and_scale(38, 10)
+        .expect("valid decimal");
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(amt),
+                Arc::new(big),
+            ],
+        )
+        .expect("to create batch");
+
+        let body = arrow_to_vnd_sql_json_v1(
+            std::slice::from_ref(&batch),
+            ResponseMetadata::empty().with_sql("SELECT 1"),
+        )
+        .expect("to convert");
+
+        assert!(body.starts_with(r#"{"row_count":3,"schema":{"#), "{body}");
+        assert!(
+            body.contains(
+                r#""data":[{"id":1,"amt":9999999999999999.99,"big":9999999999999999999999999999.9999999999},"#
+            ),
+            "{body}"
+        );
+        assert!(body.contains(r#"{"id":2,"amt":null,"big":null}"#), "{body}");
+        assert!(
+            body.contains(r#"{"id":3,"amt":-0.01,"big":123456789.0123456789}"#),
+            "{body}"
+        );
+        assert!(body.ends_with(r#","sql":"SELECT 1"}"#), "{body}");
+
+        // The rows are the same text the default JSON format writes.
+        let rows = arrow_to_json(std::slice::from_ref(&batch)).expect("to convert");
+        assert!(body.contains(&format!(r#""data":{rows},"sql""#)), "{body}");
+        serde_json::from_str::<serde_json::Value>(&body).expect("valid JSON");
+    }
+
+    /// An empty result has an empty schema and no rows.
+    #[test]
+    fn vnd_json_v1_empty_result() {
+        let body = arrow_to_vnd_sql_json_v1(&[], ResponseMetadata::empty()).expect("to convert");
+        assert_eq!(body, r#"{"row_count":0,"schema":{},"data":[]}"#);
     }
 
     /// The chunked `/v1/sql` JSON body must be byte-identical to the buffered
