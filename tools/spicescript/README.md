@@ -1009,6 +1009,9 @@ runner loads them in bulk (`COPY` on PostgreSQL, multi-row `INSERT` elsewhere).
 - Name what the script shows in `description`, as a sentence a reader can
   check against the steps.
 - Prefer an oracle to literal rows, and a corpus to many `query` steps.
+- Give key, time, partition, and searched columns mixed-case names, quoted in
+  each source's dialect, with `oracle-sql:` where the oracle quotes differently
+  (MySQL's backticks); see *Mixed-case names* in `docs/dev/testing.md`.
 - Show that the path under test ran: an `explain` fragment, a `wait-metric`, an
   `assert-log`, or `expect-empty: false` where the feature might fall back.
 - Wait on conditions (`eventually`, `wait-metric`, `drive`), never on `sleep`,

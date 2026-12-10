@@ -1,0 +1,165 @@
+name: embeddings-filter-limit
+duration: 4s
+description: >
+  A dataset with column embeddings sends the embedding model only the rows it
+  keeps: a `refresh_sql` filter that Parquet applies only in part, a
+  `refresh_sql` LIMIT, and an append refresh on a time column each filter or
+  limit the rows before they are embedded, so no row the acceleration drops is
+  sent, and an append refresh that adds 10 rows sends 10.
+
+sources:
+  lake: { kind: files }
+  ref: { kind: postgres }
+  # An OpenAI-compatible embeddings endpoint that writes each input it gets,
+  # after the request path, one per line, to /tmp/inputs.
+  emb:
+    kind: docker
+    image: docker.io/library/python:3.12-slim
+    ports: [8000]
+    command:
+      - python
+      - -c
+      - |
+        import json
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                inputs = request["input"]
+                if isinstance(inputs, str):
+                    inputs = [inputs]
+                with open("/tmp/inputs", "a") as log:
+                    for text in inputs:
+                        log.write(f"{self.path} {text}\n")
+                data = [
+                    {"object": "embedding", "index": i, "embedding": [float(len(text)), 1.0]}
+                    for i, text in enumerate(inputs)
+                ]
+                body = json.dumps({
+                    "object": "list",
+                    "data": data,
+                    "model": request["model"],
+                    "usage": {"prompt_tokens": 0, "total_tokens": 0},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+    ready: python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/')"
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: embeddings-filter-limit
+  # One model for each dataset, at its own path, so each request names the
+  # dataset it embeds for.
+  embeddings:
+    - { from: 'openai:filtered', name: emb_filtered, params: { endpoint: 'http://127.0.0.1:${sources.emb.port.8000}/${sources.emb.namespace}/filtered/v1', openai_api_key: test } }
+    - { from: 'openai:limited', name: emb_limited, params: { endpoint: 'http://127.0.0.1:${sources.emb.port.8000}/${sources.emb.namespace}/limited/v1', openai_api_key: test } }
+    - { from: 'openai:appended', name: emb_appended, params: { endpoint: 'http://127.0.0.1:${sources.emb.port.8000}/${sources.emb.namespace}/appended/v1', openai_api_key: test } }
+  datasets:
+    # The embedded column is the filtered one, so a dropped row sends `OPEN`.
+    - from: 'file://${sources.lake.path}/tickets/'
+      name: filtered
+      params: { file_format: parquet }
+      acceleration:
+        enabled: true
+        refresh_sql: SELECT * FROM filtered WHERE state = 'CLOSED'
+      columns:
+        - name: state
+          embeddings: [{ from: emb_filtered }]
+    - from: 'file://${sources.lake.path}/tickets/'
+      name: limited
+      params: { file_format: parquet }
+      acceleration:
+        enabled: true
+        refresh_sql: SELECT * FROM limited LIMIT 10
+      columns:
+        - name: state
+          embeddings: [{ from: emb_limited }]
+    - from: 'file://${sources.lake.path}/events/'
+      name: appended
+      params: { file_format: parquet }
+      time_column: ts
+      acceleration:
+        enabled: true
+        refresh_mode: append
+      columns:
+        - name: state
+          embeddings: [{ from: emb_appended }]
+
+steps:
+  - generate:
+      lake: &tickets
+        table: tickets
+        rows: 1000
+        seed: 41
+        files: 4
+        format: parquet
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: state, choice: [OPEN, CLOSED] }
+    mirror: ref
+  - generate:
+      lake: &events
+        table: events
+        rows: 1000
+        seed: 42
+        files: 4
+        format: parquet
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: ts, timestamp: ['2024-01-01', '2024-12-31'] }
+          - { name: state, choice: [OPEN, CLOSED] }
+    mirror: ref
+  - start: {}
+
+  # Filtered: every kept row is embedded, and no dropped one.
+  - query: SELECT count(*) AS n FROM filtered WHERE state_embedding IS NOT NULL
+    oracle-sql: SELECT count(*) FROM tickets WHERE state = 'CLOSED'
+    expect: { oracle: ref }
+  - source-query: { emb: "grep -c '^/${sources.emb.namespace}/filtered/v1/embeddings OPEN$' /tmp/inputs || true" }
+    expect: { rows: [['0']] }
+  # As many as the oracle count above.
+  - source-query: { emb: "grep -c '^/${sources.emb.namespace}/filtered/v1/embeddings CLOSED$' /tmp/inputs || true" }
+    expect: { rows: [['490']] }
+
+  # Limited: 10 rows kept, 10 embedded.
+  - query: SELECT count(*) AS n FROM limited WHERE state_embedding IS NOT NULL
+    expect: { rows: [['10']] }
+  - source-query: { emb: "grep -cE '^/${sources.emb.namespace}/limited/v1/embeddings (OPEN|CLOSED)$' /tmp/inputs || true" }
+    expect: { rows: [['10']] }
+
+  # Appended: the initial load embeds every row, then a refresh that finds 10
+  # new rows embeds those 10.
+  - query: SELECT count(*) AS n FROM appended WHERE state_embedding IS NOT NULL
+    expect: { rows: [['1000']] }
+  - source-query: { emb: "grep -cE '^/${sources.emb.namespace}/appended/v1/embeddings (OPEN|CLOSED)$' /tmp/inputs || true" }
+    expect: { rows: [['1000']] }
+  - generate:
+      lake:
+        <<: *events
+        rows: 10
+        seed: 43
+        files: 1
+        mode: append
+        columns:
+          - { name: id, sequence: 1001 }
+          - { name: ts, timestamp: ['2025-01-01', '2025-01-31'] }
+          - { name: state, choice: [OPEN, CLOSED] }
+    mirror: ref
+  - refresh: appended
+  - query: SELECT id, state FROM appended
+    oracle-sql: SELECT id, state FROM events
+    expect: { oracle: ref }
+    eventually: 30s
+  - source-query: { emb: "grep -cE '^/${sources.emb.namespace}/appended/v1/embeddings (OPEN|CLOSED)$' /tmp/inputs || true" }
+    expect: { rows: [['1010']] }

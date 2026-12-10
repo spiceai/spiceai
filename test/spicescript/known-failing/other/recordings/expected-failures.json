@@ -157,6 +157,32 @@
       "group": "other"
     }
   ],
+  "reload-edit-while-source-down": [
+    {
+      "run": "reload-edit-while-source-down[change=mode]",
+      "who": "default",
+      "key": "assert-status: {\"dataset\":\"d\",\"status\":\"Ready\"}",
+      "kind": "error",
+      "signature": "expected status Ready, saw status=Error ready=true message=Failed to initialize data connector: Cannot connect to the dataset d (postgres) on 127.0.0.1:<port>. Ensure that the host and port are correctly configured in th…",
+      "group": "other"
+    },
+    {
+      "run": "reload-edit-while-source-down[change=table]",
+      "who": "default",
+      "key": "assert-status: {\"dataset\":\"d\",\"status\":\"Ready\"}",
+      "kind": "error",
+      "signature": "expected status Ready, saw status=Error ready=true message=Failed to initialize data connector: Cannot connect to the dataset d (postgres) on 127.0.0.1:<port>. Ensure that the host and port are correctly configured in th…",
+      "group": "other"
+    },
+    {
+      "run": "reload-edit-while-source-down[change=table]",
+      "who": "default",
+      "key": "query: SELECT id, v FROM d #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 40, actual: 100 }",
+      "group": "other"
+    }
+  ],
   "reload-failed-dataset-removal": [
     {
       "run": "reload-failed-dataset-removal",

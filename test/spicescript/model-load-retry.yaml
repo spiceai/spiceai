@@ -1,0 +1,76 @@
+name: model-load-retry
+duration: 7s
+description: >
+  A model that the provider refuses at load is loaded again in the background
+  until the provider accepts it, so `/v1/ready` becomes 200 without a restart.
+  While it is in error, `/v1/decisions` says the model failed to load and gives
+  the provider's message, not that the model was not found, and the log has
+  the provider's message too. `llm_internal_request_duration_ms` records
+  milliseconds: a completion that takes 200 ms records more than 150. A mock
+  server stands in for the provider, refusing the first 3 requests with HTTP
+  402 and its own message.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: model-load-retry
+  models:
+    - from: openai:gpt-4o-mini
+      name: m
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test }
+
+steps:
+  # The route added last answers first: three refusals, then answers that take 200 ms.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          delay-ms: 200
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /v1/chat/completions
+          times: 3
+          status: 402
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Insufficient balance on account ACME-PROBE","type":"insufficient_quota","param":null,"code":"insufficient_quota"}}'
+  - start: { ready: false }
+
+  # While the model is in error: the decision names the failed load and the provider's message.
+  - http:
+      method: POST
+      path: /v1/decisions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "input": "The package arrived with a broken screen.", "questions": [{"type": "predicate", "name": "damaged", "instructions": "Is the item damaged?"}]}'
+    expect:
+      status: 404
+      body-contains: "Model 'm' failed to load, so it cannot serve requests."
+      body-matches: 'Insufficient balance on account ACME-PROBE'
+      body-lacks: 'not found'
+
+  # A later attempt is accepted, with no restart.
+  - wait-ready: { timeout: 120s }
+  - assert-log:
+      contains:
+        - 'Insufficient balance on account ACME-PROBE'
+        - "Model \\[m\\] deployed, ready for inferencing"
+  - source-query: { api: count /v1/chat/completions }
+    expect: { rows: [['4']] }
+
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "Hello?"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: ok }
+  # Milliseconds, not seconds: the 200 ms answer sums to more than 150.
+  - wait-metric:
+      name: llm_internal_request_duration_ms_sum
+      above: 150
+      timeout: 30s

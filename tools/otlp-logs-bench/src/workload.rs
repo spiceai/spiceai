@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 use crate::cluster::LocalCluster;
+use crate::corpus;
 use crate::generator::{LogBatchGenerator, PreBuiltBatchRing, hex_encode, single_probe_request};
 use crate::metrics::{
     CorrectnessMetrics, FreshnessMetrics, IngestMetrics, LatencySummary, NodeCorrectness,
@@ -131,6 +132,8 @@ pub struct WorkloadConfig {
     pub needle_token: String,
     pub write_mode: WriteMode,
     pub post_query_runs: usize,
+    pub corpus_dir: Option<std::path::PathBuf>,
+    pub corpus_max_date: Option<String>,
 }
 
 pub struct WorkloadOutput {
@@ -196,13 +199,45 @@ pub async fn run_workload(
         .unwrap_or_else(|| "00000000000000000000000000000001".to_string());
 
     // Pre-build and protobuf-encode the batch ring before starting the timed clock.
-    let ring = Arc::new(PreBuiltBatchRing::build(
-        cfg.seed,
-        cfg.ring_size,
-        cfg.batch_size,
-        cfg.services,
-        &cfg.needle_token,
-    ));
+    let (ring, query_service, query_tok1, query_tok2, is_corpus) = if let Some(ref corpus_dir) =
+        cfg.corpus_dir
+    {
+        let (corpus_ring, qctx) = corpus::load_corpus_ring(
+            corpus_dir,
+            cfg.corpus_max_date.as_deref(),
+            cfg.ring_size,
+            "cloud_replay",
+        )?;
+        eprintln!(
+            "[otlp-logs-bench] Loaded real corpus ({} chunks, sources={}) | service='{}' tokens=('{}', '{}')",
+            qctx.chunks_loaded,
+            qctx.source_summary,
+            qctx.primary_service,
+            qctx.body_search_token,
+            qctx.secondary_token
+        );
+        (
+            Arc::new(corpus_ring),
+            qctx.primary_service,
+            qctx.body_search_token,
+            qctx.secondary_token,
+            true,
+        )
+    } else {
+        (
+            Arc::new(PreBuiltBatchRing::build(
+                cfg.seed,
+                cfg.ring_size,
+                cfg.batch_size,
+                cfg.services,
+                &cfg.needle_token,
+            )),
+            "svc-07".to_string(),
+            cfg.needle_token.clone(),
+            "error".to_string(),
+            false,
+        )
+    };
     let next_slot = Arc::new(AtomicUsize::new(0));
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -331,11 +366,13 @@ pub async fn run_workload(
         let trace_id = unique_trace_id.clone();
         let query_url = query_http_url.clone();
         let http = http.clone();
-        let needle = cfg.needle_token.clone();
+        let svc = query_service.clone();
+        let tok1 = query_tok1.clone();
+        let tok2 = query_tok2.clone();
 
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let specs = build_query_specs(&needle, &trace_id);
+            let specs = build_query_specs(&svc, &tok1, &tok2, &trace_id, is_corpus);
             while !stop.load(Ordering::Relaxed) {
                 for (i, spec) in specs.iter().enumerate() {
                     if stop.load(Ordering::Relaxed) {
@@ -405,7 +442,13 @@ pub async fn run_workload(
     };
 
     // Post-ingest 4-query suite + EXPLAIN VERBOSE file counts.
-    let post_specs = build_query_specs(&cfg.needle_token, &unique_trace_id);
+    let post_specs = build_query_specs(
+        &query_service,
+        &query_tok1,
+        &query_tok2,
+        &unique_trace_id,
+        is_corpus,
+    );
     let during_lats = during_latencies.lock().await;
     let during_fails = during_failures.lock().await;
 
@@ -486,25 +529,98 @@ pub async fn run_workload(
     })
 }
 
-fn build_query_specs(needle_token: &str, trace_id: &str) -> Vec<QuerySpec> {
+fn escape_sql_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str("\\\\"),
+            '%' => out.push_str("\\%"),
+            '_' => out.push_str("\\_"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Builds the 4-query suite.
+///
+/// Synthetic mode preserves exact pre-existing Q1-Q4 SQL and names for apples-to-apples comparisons.
+/// Corpus mode models Q1-Q4 on Hippodrome's three families (Log Fetch, Term Count, Group-by) plus Trace Lookup.
+fn build_query_specs(
+    service: &str,
+    tok1: &str,
+    tok2: &str,
+    trace_id: &str,
+    is_corpus: bool,
+) -> Vec<QuerySpec> {
+    let svc_escaped = service.replace('\'', "''");
+    let trace_escaped = trace_id.replace('\'', "''");
+    if !is_corpus {
+        let needle_escaped = escape_sql_like(tok1);
+        return vec![
+            QuerySpec {
+                id: "Q1",
+                name: "Recent Errors (5m)",
+                sql: "SELECT timestamp, service_name, body \
+                      FROM otel_logs \
+                      WHERE service_name = 'svc-07' AND severity_number >= 17 \
+                        AND timestamp >= now() - INTERVAL '5 minutes' \
+                      ORDER BY timestamp DESC LIMIT 50"
+                    .to_string(),
+            },
+            QuerySpec {
+                id: "Q2",
+                name: "Body Search (LIKE)",
+                sql: format!(
+                    "SELECT count(*) AS n \
+                     FROM otel_logs \
+                     WHERE service_name = 'svc-07' AND body LIKE '%{needle_escaped}%' ESCAPE '\\'"
+                ),
+            },
+            QuerySpec {
+                id: "Q3",
+                name: "Trace Lookup (=)",
+                sql: format!(
+                    "SELECT timestamp, service_name, severity_text, body \
+                     FROM otel_logs \
+                     WHERE trace_id = '{trace_escaped}'"
+                ),
+            },
+            QuerySpec {
+                id: "Q4",
+                name: "Service Aggregation",
+                sql: "SELECT service_name, severity_text, count(*) AS cnt \
+                      FROM otel_logs \
+                      GROUP BY service_name, severity_text \
+                      ORDER BY cnt DESC"
+                    .to_string(),
+            },
+        ];
+    }
+
+    let tok1_escaped = escape_sql_like(tok1);
+    let tok2_escaped = escape_sql_like(tok2);
     vec![
         QuerySpec {
             id: "Q1",
-            name: "Recent Errors (5m)",
-            sql: "SELECT timestamp, service_name, body \
-                  FROM otel_logs \
-                  WHERE service_name = 'svc-07' AND severity_number >= 17 \
-                    AND timestamp >= now() - INTERVAL '5 minutes' \
-                  ORDER BY timestamp DESC LIMIT 50"
-                .to_string(),
+            name: "Log Fetch (Recent)",
+            sql: format!(
+                "SELECT timestamp, service_name, severity_text, body \
+                 FROM otel_logs \
+                 WHERE service_name = '{svc_escaped}' AND severity_number >= 13 \
+                   AND timestamp >= now() - INTERVAL '30 minutes' \
+                 ORDER BY timestamp DESC LIMIT 100"
+            ),
         },
         QuerySpec {
             id: "Q2",
-            name: "Body Search (LIKE)",
+            name: "Term Count (OR/LIKE)",
             sql: format!(
                 "SELECT count(*) AS n \
                  FROM otel_logs \
-                 WHERE service_name = 'svc-07' AND body LIKE '%{needle_token}%'"
+                 WHERE body ILIKE '%{tok1_escaped}%' ESCAPE '\\' \
+                    OR body ILIKE '%{tok2_escaped}%' ESCAPE '\\'"
             ),
         },
         QuerySpec {
@@ -513,17 +629,20 @@ fn build_query_specs(needle_token: &str, trace_id: &str) -> Vec<QuerySpec> {
             sql: format!(
                 "SELECT timestamp, service_name, severity_text, body \
                  FROM otel_logs \
-                 WHERE trace_id = '{trace_id}'"
+                 WHERE trace_id = '{trace_escaped}'"
             ),
         },
         QuerySpec {
             id: "Q4",
-            name: "Service Aggregation",
-            sql: "SELECT service_name, severity_text, count(*) AS cnt \
-                  FROM otel_logs \
-                  GROUP BY service_name, severity_text \
-                  ORDER BY cnt DESC"
-                .to_string(),
+            name: "Group-By Histogram",
+            sql: format!(
+                "SELECT date_trunc('minute', timestamp) AS minute, service_name, count(*) AS cnt \
+                 FROM otel_logs \
+                 WHERE body ILIKE '%{tok1_escaped}%' ESCAPE '\\' \
+                    OR body ILIKE '%{tok2_escaped}%' ESCAPE '\\' \
+                 GROUP BY minute, service_name \
+                 ORDER BY cnt DESC LIMIT 20"
+            ),
         },
     ]
 }
