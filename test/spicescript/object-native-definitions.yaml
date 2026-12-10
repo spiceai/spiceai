@@ -26,13 +26,15 @@ sources:
   lake: { kind: rustfs }
 
 # Each app's `pg_connection_string`, which the connector loads from the
-# environment because no dataset sets it, names its own server.
+# environment because no dataset sets it, names its own server. A writer lease
+# lasts 10 seconds rather than 30, so the waits for one to lapse are short;
+# both apps must agree on it.
 variants:
   shop:
-    env: { PG_CONNECTION_STRING: 'host=127.0.0.1 port=${sources.shop_db.params.pg_port} user=postgres password=${sources.shop_db.params.pg_pass} dbname=${sources.shop_db.params.pg_db} sslmode=disable' }
+    env: { SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10', PG_CONNECTION_STRING: 'host=127.0.0.1 port=${sources.shop_db.params.pg_port} user=postgres password=${sources.shop_db.params.pg_pass} dbname=${sources.shop_db.params.pg_db} sslmode=disable' }
     datasets: { raw: { params: '${sources.shop_db.params}' } }
   store:
-    env: { PG_CONNECTION_STRING: 'host=127.0.0.1 port=${sources.store_db.params.pg_port} user=postgres password=${sources.store_db.params.pg_pass} dbname=${sources.store_db.params.pg_db} sslmode=disable' }
+    env: { SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10', PG_CONNECTION_STRING: 'host=127.0.0.1 port=${sources.store_db.params.pg_port} user=postgres password=${sources.store_db.params.pg_pass} dbname=${sources.store_db.params.pg_db} sslmode=disable' }
     spicepod: { name: store }
     datasets: { raw: { params: '${sources.store_db.params}' } }
 
@@ -169,8 +171,8 @@ steps:
   - source-exec:
       shop_db: "UPDATE orders SET o_total = o_total + 1000 WHERE o_id % 3 = 0"
     only: shop
-  # Past the 30 s writer lease, so store would have taken 'orders' over by now.
-  - sleep: 45s
+  # Past the 10 s writer lease, so store would have taken 'orders' over by now.
+  - sleep: 15s
     only: shop
   - assert-log:
       lacks: ["Dataset 'orders' \\(cayenne\\) is now written by this instance"]
@@ -234,7 +236,7 @@ steps:
   # copy with its own; shop, started again, is refused the replacement.
   - kill-spiced: {}
     only: shop
-  - sleep: 45s
+  - sleep: 15s
     only: shop
   - restart: { ready: false }
     only: store

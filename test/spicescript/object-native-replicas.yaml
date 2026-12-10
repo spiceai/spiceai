@@ -35,15 +35,16 @@ sources:
   lake: { kind: rustfs, latency: 1ms }
 
 # Files a commit removes stay for 20 seconds rather than an hour, so a replica
-# query can outlive them within the run. Every instance on one location must
-# agree on it.
+# query can outlive them within the run, and a writer lease lasts 10 seconds
+# rather than 30, so writing moves between instances three times as fast.
+# Every instance on one location must agree on both.
 variants:
   a:
     spicepod:
       runtime: { state: { params: { s3_endpoint: '${sources.lake.endpoint}' } } }
-    env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' }
-  b: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
-  c: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
+    env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20', SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10' }
+  b: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20', SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10' } }
+  c: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20', SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10' } }
 
 spicepod:
   version: v1
@@ -362,7 +363,7 @@ steps:
     only: a
 
   # A graceful shutdown hands C's units to A and B before anything else stops:
-  # ingest pauses for less than one lease (30s). B measures how far behind the
+  # ingest pauses for less than one lease (10s). B measures how far behind the
   # source the six tables written every 200 ms are, every 100 ms, across the
   # shutdown and the takeovers.
   - background:
@@ -378,7 +379,7 @@ steps:
       id: lag
       query: "SELECT (CAST(now() AS BIGINT) - CAST(min(latest) AS BIGINT)) / 1000000 AS lag_ms FROM (SELECT max(at) AS latest FROM d1 UNION ALL SELECT max(at) AS latest FROM d2 UNION ALL SELECT max(at) AS latest FROM d3 UNION ALL SELECT max(at) AS latest FROM d4 UNION ALL SELECT max(at) AS latest FROM d5 UNION ALL SELECT max(at) AS latest FROM d6) AS x"
       every: 100ms
-      measure: { column: lag_ms, below: 30000 }
+      measure: { column: lag_ms, below: 10000 }
     only: b
   - stop: {}
     only: c
@@ -388,7 +389,7 @@ steps:
     only: a
   # Keep sampling for a whole lease after the handoff: the lag is the thing
   # under test, so the wait is time itself, not a readiness poll.
-  - sleep: 30s
+  - sleep: 10s
     only: b
   - stop-background: lag
     only: b
