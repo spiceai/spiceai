@@ -29,10 +29,10 @@ use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion_common::ScalarValue;
 use datafusion_common::pruning::PrunableStatistics;
 use datafusion_common::tree_node::TreeNode;
-use datafusion_common::{DFSchema, Result, Statistics};
+use datafusion_common::{Column, DFSchema, Result, Statistics};
 use datafusion_datasource::PartitionedFile;
 use datafusion_expr::utils::conjunction;
-use datafusion_expr::{Expr, col, lit};
+use datafusion_expr::{Expr, lit};
 
 use super::delete::{InsertRecordHandling, is_pk_visible_i64};
 use super::deletion_index::DeletionIndex;
@@ -179,7 +179,8 @@ pub(crate) fn tombstone_exclusion_filter(
         .map(|pk| lit(ScalarValue::Int64(Some(pk))))
         .collect();
     Some(Expr::InList(datafusion_expr::expr::InList::new(
-        Box::new(col(pk_column_name)),
+        // Named as written: `col()` would lowercase a key like `Id`, and the scan would fail.
+        Box::new(Expr::Column(Column::from_name(pk_column_name))),
         literals,
         true,
     )))
