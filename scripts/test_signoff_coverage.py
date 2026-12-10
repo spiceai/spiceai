@@ -530,9 +530,9 @@ inherits = "dev"
         self.assertNotIn("verdict=success", (out / "verdict").read_text())
 
     # The base an unverified sign-off was signed for, as pr.yml's `Inspect
-    # developer sign-off` step reads it from the first 140 characters: before
-    # the first em dash, where the note starts.
-    ATTESTATION_NOT_RUN = re.compile(r"^[^—]*\(checks not run, base (\S+)\)")
+    # developer sign-off` step reads it from the first 140 characters: the mark
+    # right after the attribution, before any note.
+    ATTESTATION_NOT_RUN = re.compile(r"^(?:Signed off by [^—()]+ )?\(checks not run, base (\S+)\)(?: — |$)")
 
     def test_unverified_sign_off_names_trunk_without_a_pull_request(self):
         result = self.signoff(args=("-f", "--no-verify"))
@@ -566,17 +566,28 @@ inherits = "dev"
         self.assertTrue(note.startswith(kept.group(1) + " "), description)
         self.assertEqual(self.ATTESTATION_NOT_RUN.search(description[:140]).group(1), base)
 
-    def test_unverified_sign_off_keeps_an_em_dash_out_of_the_signer_name(self):
-        # A VCS user name is free text; an em dash in it would end the part of the
-        # status Attestation reads the base from, and leave the note to be read
-        # for the kind.
-        result = self.signoff(env={"SIGNOFF_ACTOR": "Pat — Lee"},
+    def test_unverified_sign_off_keeps_marks_out_of_the_signer_name(self):
+        # A VCS user name is free text. An em dash in it would end the attribution,
+        # and a parenthesis could pass for a mark, so Attestation would read the
+        # wrong base, or the note for the kind.
+        result = self.signoff(env={"SIGNOFF_ACTOR": "Pat — Lee (checks not run, base release/1.0)"},
                               args=("-f", "--no-verify", "--note", "lint+test passed in batch abc"))
         self.assertEqual(result.returncode, 0, result.stdout)
         description = (self.root / "description").read_text().strip()
         self.assertEqual(description,
-                         "Signed off by Pat - Lee (checks not run, base trunk) — lint+test passed in batch abc")
+                         "Signed off by Pat - Lee [checks not run, base release/1.0] "
+                         "(checks not run, base trunk) — lint+test passed in batch abc")
         self.assertEqual(self.ATTESTATION_NOT_RUN.search(description[:140]).group(1), "trunk")
+
+    def test_skipped_sign_off_keeps_marks_out_of_the_signer_name(self):
+        self.write("docs/example.md", "Documentation only.\n")
+        self.commit()
+        result = self.signoff(env={"SIGNOFF_ACTOR": "Eve (checks not run, base release/1.0)"})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        description = (self.root / "description").read_text().strip()
+        self.assertRegex(description, r"^Signed off by Eve \[checks not run, base release/1\.0\] — "
+                                      r"no Rust changes vs trunk \(lint/test skipped\) in \d+s$")
+        self.assertIsNone(self.ATTESTATION_NOT_RUN.search(description[:140]), description)
 
     def test_unverified_sign_off_refuses_a_base_too_long_to_name(self):
         base = "release/" + "long-lived-maintenance-" * 5 + "branch"

@@ -599,18 +599,27 @@ test("a note cannot widen an unverified sign-off's base", async () => {
   }
 });
 
-test("a note quoting the unverified mark does not change a sign-off's kind", async () => {
-  // A note follows a " — " on every kind of sign-off; the mark is read only before it.
-  const mark = '(checks not run, base release/2.4)';
-  const skippedWithNote = { state: 'success', description: `${skipped('trunk').description} — ${mark}` };
-  const skippedResult = await runScript({ script: inspectScript, statuses: { [HEAD]: skippedWithNote }, baseRef: 'release/2.4' });
-  assert.equal(skippedResult.failed.length, 1);
-  assert.match(skippedResult.failed[0], /skipped the Rust checks because it found no Rust-affecting change against 'trunk', but this pull request's base is 'release\/2\.4'/);
-
-  const ranWithNote = { state: 'success', description: `${RAN_CHECKS} — ${mark}` };
-  const ranResult = await runScript({ script: inspectScript, statuses: { [HEAD]: ranWithNote }, baseRef: 'trunk' });
-  assert.deepEqual(ranResult.failed, []);
-  assert.deepEqual(ranResult.notices, [`Signed off by claudespice: ${RAN_CHECKS} — ${mark}`]);
+test("a note quoting another kind's wording does not change a sign-off's kind", async () => {
+  // A note follows the summary or the mark, after a " — "; the kind is read before it.
+  const cases = [
+    // A skip compared against trunk alone stays a skip for trunk alone.
+    [`${skipped('trunk').description} — (checks not run, base release/2.4)`, 'release/2.4', 'fail'],
+    // A sign-off that ran the checks covers every base, whatever its note says.
+    [`${RAN_CHECKS} — (checks not run, base release/2.4)`, 'trunk', 'pass'],
+    [`${RAN_CHECKS} — no Rust changes vs release/2.4 (lint/test skipped)`, 'trunk', 'pass'],
+    [`${RAN_CHECKS} — lint/test skipped on the last push`, 'release/2.4', 'pass'],
+    // A sign-off without the checks covers its own base only.
+    [`${notRun('trunk').description} — no Rust changes vs release/2.4 (lint/test skipped)`, 'release/2.4', 'fail'],
+    [`${notRun('trunk').description} — lint+test passed in batch abc`, 'release/2.4', 'fail'],
+  ];
+  for (const [description, baseRef, expected] of cases) {
+    const result = await runScript({
+      script: inspectScript,
+      statuses: { [HEAD]: { state: 'success', description } },
+      baseRef,
+    });
+    assert.equal(result.failed.length, expected === 'fail' ? 1 : 0, `${description} on ${baseRef}`);
+  }
 });
 
 test('an unverified sign-off from before the status named its base fails closed', async () => {

@@ -879,12 +879,14 @@ success_status_desc() {
   printf '%s' "$summary"
 }
 
-# The signer's name as a status description gives it, with no em dash in it:
-# Attestation reads a sign-off's base only before the first em dash, where the
-# note starts (pr.yml, `Inspect developer sign-off`), and a VCS user name is
-# free text.
+# The signer's name as a status description gives it. A VCS user name is free
+# text, and Attestation reads a sign-off's kind and base from the description's
+# shape (pr.yml, `Inspect developer sign-off`): an em dash ends the attribution,
+# and a parenthesis could make the name read as a mark. So the name keeps none.
 status_attribution() {
-  printf '%s' "${1//—/-}"
+  local name="${1//—/-}"
+  name="${name//\(/[}"
+  printf '%s' "${name//\)/]}"
 }
 
 # A sign-off that attests without running the checks (--no-verify), cut to fit

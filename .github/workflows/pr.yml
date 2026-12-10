@@ -412,48 +412,58 @@ jobs:
             }
 
             // What a successful sign-off's status says it checked, read from its
-            // description (scripts/signoff):
+            // description. scripts/signoff writes one of two shapes, and to fit 140
+            // characters drops the note, then the elapsed time, then the attribution
+            // (success_status_desc, unverified_status_desc):
+            //   [Signed off by SIGNER — ]SUMMARY[ in Ns][ — NOTE]
+            //   [Signed off by SIGNER ](checks not run, base BASE)[ — NOTE]
+            // SIGNER holds no em dash or parenthesis (status_attribution). The kind
+            // and bases come from the SUMMARY or the mark, never from the NOTE, which
+            // may quote any of this wording.
             // - 'unverified': it attests without running the checks (`scripts/signoff
             //   --no-verify`, the honor-system path in docs/dev/ci_signoff.md), and the
-            //   signer vouches for the change against the base it names ("(checks not
-            //   run, base trunk)", unverified_status_desc). After a retarget the pull
-            //   request can hold changes the signer never saw. Read first, and only
-            //   before the first " — ": the mark comes before any note, and a note,
-            //   which follows a " — " on every kind, may quote any kind's wording.
+            //   signer vouches for the change against the base it names. After a
+            //   retarget the pull request can hold changes the signer never saw.
             // - 'skipped': it skipped the Rust checks, finding no Rust-affecting change
-            //   against the bases it names ("no Rust changes vs trunk or release/2.4
-            //   (lint/test skipped)", SIGNOFF_CHECK_SUMMARY). After a retarget, the diff
-            //   Attestation's own no-Rust check reads is against a branch the sign-off
-            //   never compared, and reaching this step means that check did not
-            //   fast-track the pull request.
-            // - 'ran': it ran the Rust checks ("lint+test passed") over the whole tree,
-            //   so its base does not matter.
+            //   against the bases its SUMMARY names ("no Rust changes vs trunk or
+            //   release/2.4 (lint/test skipped)", SIGNOFF_CHECK_SUMMARY). After a
+            //   retarget, the diff Attestation's own no-Rust check reads is against a
+            //   branch the sign-off never compared, and reaching this step means that
+            //   check did not fast-track the pull request.
+            // - 'ran': its SUMMARY says it ran the Rust checks ("lint+test passed")
+            //   over the whole tree, so its base does not matter.
             // A sign-off of the first two kinds covers only the bases it names. One
             // whose bases cannot be read (a truncated description, or an unverified one
             // from before the status named its base) names none, and a status that
             // says none of these is 'unknown' and names none either: both fail closed.
+            const SIGNER = 'Signed off by [^—()]+';
+            const NOT_RUN = new RegExp(`^(?:${SIGNER} )?\\(checks not run, base (\\S+)\\)(?: — |$)`);
+            const NOT_VERIFIED = new RegExp(`^(?:${SIGNER} )?\\(checks not verified locally\\)(?: — |$)`);
+            const SUMMARY = new RegExp(`^(?:${SIGNER} — )?(.*?)(?: — |$)`);
             function signedFor(description) {
               const text = description ?? '';
-              const unverified = /^[^—]*\(checks not run, base (\S+)\)/.exec(text);
+              const unverified = NOT_RUN.exec(text);
               if (unverified) {
                 return { kind: 'unverified', bases: [unverified[1]] };
               }
-              if (/^[^—]*\(checks not verified locally\)/.test(text)) {
+              // Before statuses named a base.
+              if (NOT_VERIFIED.test(text)) {
                 return { kind: 'unverified', bases: [] };
               }
-              if (/no Rust changes|lint\/test skipped/.test(text)) {
-                const named = /no Rust changes vs (\S+(?: or \S+)*) \(lint\/test skipped\)/.exec(text);
+              const summary = SUMMARY.exec(text)[1];
+              if (/no Rust changes|lint\/test skipped/.test(summary)) {
+                const named = /^no Rust changes vs (\S+(?: or \S+)*) \(lint\/test skipped\)/.exec(summary);
                 if (named) {
                   return { kind: 'skipped', bases: named[1].split(' or ') };
                 }
                 // A sign-off from before the status named its bases diffed against
                 // trunk alone.
-                if (/no Rust changes \(lint\/test skipped\)/.test(text)) {
+                if (/^no Rust changes \(lint\/test skipped\)/.test(summary)) {
                   return { kind: 'skipped', bases: ['trunk'] };
                 }
                 return { kind: 'skipped', bases: [] };
               }
-              if (/lint\+test passed/.test(text)) {
+              if (/^lint\+test passed/.test(summary)) {
                 return { kind: 'ran', bases: null };
               }
               return { kind: 'unknown', bases: [] };
