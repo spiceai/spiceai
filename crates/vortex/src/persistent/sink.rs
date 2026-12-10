@@ -2029,13 +2029,19 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
                 staged.push(file);
             }
         }
+        for (_, file) in self.open.drain() {
+            if let Ok(Ok(file)) = file.writer.task.await {
+                // The writer finished staging before its abort landed.
+                staged.push(file);
+            }
+        }
         self.held.clear();
         self.reservation.free();
-        abort_failed_write(
-            self.open.drain().map(|(_, file)| file.writer).collect(),
-            staged,
-        )
-        .await;
+        // Every writer has stopped, so the encoders taken for them go back
+        // before the uploads are aborted, however long that takes. The ones
+        // the write was granted stay until it ends ([`PartitionEncoders`]).
+        self.give_back_taken();
+        abort_staged_files(staged).await;
     }
 }
 
@@ -7916,15 +7922,18 @@ mod tests {
         Ok(())
     }
 
-    /// A partitioned write that fails after it staged files holds the
-    /// encoders it was granted until it has aborted their uploads, so the
-    /// writes cleaning up at once, and the staged bytes they hold, stay within
-    /// the budget; it gives them back when it ends.
+    /// A partitioned write that fails after it staged files gives back the
+    /// encoders it took once its file writers stop, before it aborts their
+    /// uploads, but holds the ones it was granted until it has, so the writes
+    /// cleaning up at once, and the staged bytes they hold, stay within the
+    /// budget; it gives those back when it ends.
     #[tokio::test]
     async fn a_failed_partitioned_write_holds_its_grant_until_it_has_cleaned_up()
     -> anyhow::Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        // The grant counts in `held` with the encoders taken.
         let held = Arc::new(AtomicUsize::new(1));
+        let taken = Arc::new(AtomicUsize::new(0));
         let events = Arc::new(UploadEvents {
             watch: Some(Arc::clone(&held)),
             ..UploadEvents::default()
@@ -7941,10 +7950,11 @@ mod tests {
             Field::new("v", DataType::Int64, false),
         ]));
         let k: PhysicalExprRef = Arc::new(Column::new("k", 0));
-        // Every file rolls at its first rows, and the write has one slot, no
-        // encoder to take and no room to hold rows, so each key waits for the
-        // file before it to be staged: the write has staged files when its
-        // input fails.
+        // The write has one slot, one encoder to take and no room to hold rows:
+        // the second key takes the encoder, and each key after it closes the
+        // least recently written file and waits for it to be staged, so the
+        // write holds an encoder it took and has staged files when its input
+        // fails.
         let input = futures::StreamExt::chain(
             futures::stream::iter(
                 interleaved_key_batches(&schema, 4, 2, 64)
@@ -7967,8 +7977,9 @@ mod tests {
             Growth {
                 max_encoders: 8,
                 encoders: Some(Arc::new(CountedEncoders {
-                    free: Some(0),
+                    free: Some(1),
                     held: Arc::clone(&held),
+                    taken: Arc::clone(&taken),
                     _grant: Some(CountedEncoder {
                         held: Arc::clone(&held),
                         running_at_return: None,
@@ -7977,10 +7988,7 @@ mod tests {
                 })),
             },
             0,
-            WriteExtras {
-                target_file_size: Some(1),
-                ..WriteExtras::default()
-            },
+            WriteExtras::default(),
         )
         .await;
         match written {
@@ -7993,6 +8001,7 @@ mod tests {
                 files.len()
             ),
         }
+        assert_eq!(taken.load(SeqCst), 1, "premise: the write took an encoder");
         assert!(
             events.aborts() > 0,
             "premise: the write aborted the uploads of files it staged"
@@ -8000,12 +8009,12 @@ mod tests {
         assert_eq!(
             events.most_at_abort.load(SeqCst),
             1,
-            "the write holds the encoder it was granted while it aborts the uploads of its staged files"
+            "the write holds only the encoder it was granted while it aborts the uploads of its staged files"
         );
         assert_eq!(
             held.load(SeqCst),
             0,
-            "the write gave back its grant when it ended"
+            "the write gave back every encoder by the time it ended"
         );
         Ok(())
     }
@@ -8472,7 +8481,8 @@ mod tests {
         puts: std::sync::atomic::AtomicUsize,
         part_sizes: std::sync::Mutex<Vec<usize>>,
         /// When set, each publication records in `most_at_publish`, and each
-        /// abort of an upload in `most_at_abort`, the most this held then.
+        /// abort of an upload that has sent a part, as a staged file's has, in
+        /// `most_at_abort`, the most this held then.
         watch: Option<Arc<std::sync::atomic::AtomicUsize>>,
         most_at_publish: std::sync::atomic::AtomicUsize,
         most_at_abort: std::sync::atomic::AtomicUsize,
@@ -8563,6 +8573,7 @@ mod tests {
         inner: Box<dyn object_store::MultipartUpload>,
         events: Arc<UploadEvents>,
         fail_complete: bool,
+        parts: usize,
     }
 
     /// An upload start [`RecordingStore`] holds forever, counted until
@@ -8578,6 +8589,7 @@ mod tests {
     #[async_trait::async_trait]
     impl object_store::MultipartUpload for RecordingUpload {
         fn put_part(&mut self, data: object_store::PutPayload) -> object_store::UploadPart {
+            self.parts += 1;
             self.events
                 .part_sizes
                 .lock()
@@ -8602,7 +8614,9 @@ mod tests {
         }
 
         async fn abort(&mut self) -> object_store::Result<()> {
-            self.events.aborted();
+            if self.parts > 0 {
+                self.events.aborted();
+            }
             self.events
                 .aborts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -8649,6 +8663,7 @@ mod tests {
             Ok(Box::new(RecordingUpload {
                 inner,
                 events: Arc::clone(&self.events),
+                parts: 0,
                 fail_complete: self
                     .fail_complete
                     .as_deref()

@@ -1202,17 +1202,22 @@ mod tests {
 
         // Each input sends its rows, then waits until the test lets it fail.
         let fail = Arc::new(tokio::sync::Semaphore::new(0));
+        let consumed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut writes = Vec::with_capacity(2);
         for ((provider, context), marked) in tables.iter().zip([true, false]) {
             let stream_schema = Arc::clone(&schema);
             let release = Arc::clone(&fail);
+            let asked_again = Arc::clone(&consumed);
             let batches = futures::stream::unfold(0_i64, move |i| {
                 let schema = Arc::clone(&stream_schema);
                 let release = Arc::clone(&release);
+                let asked_again = Arc::clone(&asked_again);
                 async move {
                     match i {
                         0 => Some((Ok(int64_batch(&schema, vec![1, 2])), 1)),
                         1 => {
+                            // Asked for more: the sink has taken the rows.
+                            asked_again.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             release.acquire().await.expect("open").forget();
                             Some((
                                 Err(DataFusionError::Execution("connection closed".to_string())),
@@ -1243,6 +1248,14 @@ mod tests {
         }
         let (one_write, in_parts) = (&tables[0].0, &tables[1].0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // Both sinks hold their rows before the publish interval is measured.
+        while consumed.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "premise: both sinks took their rows"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         while visible_rows(&ctx, in_parts).await < 3 {
             assert!(
                 std::time::Instant::now() < deadline,

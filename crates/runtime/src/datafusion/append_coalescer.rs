@@ -421,8 +421,10 @@ pub(crate) fn row_keys(grouping: &AppendGrouping, table: &Schema, data: &[Record
 /// its share of a group: a batch does not convert to `table`, the schema the
 /// accelerator converts every batch it writes to ([`as_written`]); a column of
 /// `grouping.non_null` is missing or holds a null, which the accelerator
-/// refuses; or the partition key fails on a row ([`computes_partition_key`]).
-/// The keys are read from the rows as written.
+/// refuses; the partition key fails on a row ([`computes_partition_key`]); or a
+/// key column is dictionary-encoded, whose values encoding the key copies once
+/// per row, past what [`append_bytes`] counts. The keys are read from the rows
+/// as written.
 fn member_keys(grouping: &AppendGrouping, table: &Schema, data: &[RecordBatch]) -> Option<RowKeys> {
     let data = data
         .iter()
@@ -463,6 +465,14 @@ fn member_keys(grouping: &AppendGrouping, table: &Schema, data: &[RecordBatch]) 
         .iter()
         .map(|column| schema.index_of(column).ok())
         .collect::<Option<Vec<usize>>>()?;
+    if indices.iter().any(|&index| {
+        matches!(
+            schema.field(index).data_type(),
+            arrow::datatypes::DataType::Dictionary(_, _)
+        )
+    }) {
+        return None;
+    }
     let converter = RowConverter::new(
         indices
             .iter()
@@ -833,6 +843,39 @@ mod tests {
             kind_of_keys(&["id", "s"], &table, &shared),
             "alone",
             "keyed or not"
+        );
+    }
+
+    /// An append whose key has a dictionary-encoded column is written alone:
+    /// encoding the key copies the column's values once per row, which its
+    /// size does not count. A dictionary column outside the key does not keep
+    /// it out.
+    #[test]
+    fn an_append_with_a_dictionary_key_is_written_alone() {
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let table: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("value", DataType::Int64, false),
+            Field::new("s", dictionary, true),
+        ]));
+        let strings: arrow::array::DictionaryArray<arrow::datatypes::Int32Type> =
+            ["a", "b", "a"].into_iter().collect();
+        let data = vec![
+            RecordBatch::try_new(
+                Arc::clone(&table),
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2, 3])),
+                    Arc::new(Int64Array::from(vec![10, 20, 30])),
+                    Arc::new(strings),
+                ],
+            )
+            .expect("batch"),
+        ];
+        assert_eq!(kind_of_keys(&["id", "s"], &table, &data), "alone");
+        assert_eq!(
+            kind_of_keys(&["id"], &table, &data),
+            "keyed",
+            "a dictionary column outside the key keeps no append out"
         );
     }
 

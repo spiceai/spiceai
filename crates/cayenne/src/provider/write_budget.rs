@@ -54,7 +54,7 @@ limitations under the License.
 //! When unset (unit tests, embedders that don't wire it up) acquisition is a
 //! no-op and writes proceed ungated, preserving the prior per-table behavior.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
@@ -147,6 +147,10 @@ struct EncodeBudget {
     pending_forget: Arc<AtomicUsize>,
     /// As [`Self::pending_forget`], for the `maintenance_gate` semaphore.
     pending_gate_forget: Arc<AtomicUsize>,
+    /// Set once another budget is installed in this one's place. A retired
+    /// budget gives a growing write no more permits; those it already gave out
+    /// return to it as before.
+    retired: Arc<AtomicBool>,
 }
 
 /// Permits held for one write's encode, released together on drop.
@@ -154,6 +158,8 @@ struct EncodeBudget {
 pub(crate) struct EncodePermits {
     main: OwnedSemaphorePermit,
     _gate: Option<OwnedSemaphorePermit>,
+    /// The budget the permits came from.
+    from: EncodeBudget,
 }
 
 impl EncodePermits {
@@ -260,8 +266,12 @@ pub fn set_global_encode_concurrency(permits: usize) {
         total: Arc::new(AtomicUsize::new(permits)),
         pending_forget: Arc::new(AtomicUsize::new(0)),
         pending_gate_forget: Arc::new(AtomicUsize::new(0)),
+        retired: Arc::new(AtomicBool::new(false)),
     };
     let mut guard = GLOBAL_ENCODE_BUDGET.write();
+    if let Some(replaced) = guard.as_ref() {
+        replaced.retired.store(true, Ordering::Release);
+    }
     if guard.is_some() {
         tracing::debug!(
             target: "cayenne::write_budget",
@@ -525,7 +535,11 @@ async fn acquire_from(
         wait_start.elapsed(),
         &[telemetry::KeyValue::new("class", class_label)],
     );
-    Some(EncodePermits { main, _gate: gate })
+    Some(EncodePermits {
+        main,
+        _gate: gate,
+        from: budget.clone(),
+    })
 }
 
 /// One more encode permit, in `class`, for a write that holds permits already:
@@ -541,6 +555,9 @@ async fn acquire_from(
 /// reserve straight back, so finding the reserve free and taking the permit
 /// are one step: writes taking at once never leave less than the reserve.
 fn try_acquire_one(budget: &EncodeBudget, class: WriteClass) -> Option<EncodePermits> {
+    if budget.retired.load(Ordering::Acquire) {
+        return None;
+    }
     // Permits a lowered cap still owes are forgotten first, so a write never
     // takes one the cap no longer allows.
     drain_owed(&budget.semaphore, &budget.pending_forget);
@@ -560,7 +577,11 @@ fn try_acquire_one(budget: &EncodeBudget, class: WriteClass) -> Option<EncodePer
         .ok()?;
     let main = reserve.split(1)?;
     drop(reserve);
-    Some(EncodePermits { main, _gate: gate })
+    Some(EncodePermits {
+        main,
+        _gate: gate,
+        from: budget.clone(),
+    })
 }
 
 /// The encoders a write of a partitioned table takes beyond the permits it was
@@ -581,9 +602,9 @@ fn try_acquire_one(budget: &EncodeBudget, class: WriteClass) -> Option<EncodePer
 pub(crate) struct PartitionEncoderBudget {
     class: WriteClass,
     _granted: Option<EncodePermits>,
-    /// The budget installed when the write started, which its grant came
-    /// from: every permit it takes comes from the same one, even if another
-    /// is installed while it runs.
+    /// The budget its grant came from, or the one installed when the write
+    /// started if it was granted none: every permit it takes comes from that
+    /// one, which gives none once another is installed in its place.
     budget: Option<EncodeBudget>,
 }
 
@@ -591,8 +612,11 @@ impl PartitionEncoderBudget {
     pub(crate) fn new(class: WriteClass, granted: Option<EncodePermits>) -> Self {
         Self {
             class,
+            budget: granted
+                .as_ref()
+                .map(|granted| granted.from.clone())
+                .or_else(|| GLOBAL_ENCODE_BUDGET.read().clone()),
             _granted: granted,
-            budget: GLOBAL_ENCODE_BUDGET.read().clone(),
         }
     }
 
@@ -627,6 +651,7 @@ mod tests {
             total: Arc::new(AtomicUsize::new(total)),
             pending_forget: Arc::new(AtomicUsize::new(0)),
             pending_gate_forget: Arc::new(AtomicUsize::new(0)),
+            retired: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1134,35 +1159,64 @@ mod tests {
         }
     }
 
-    /// A partitioned write takes its encoders from the budget installed when
-    /// it started, the one its grant came from, even after another is
-    /// installed: it never holds permits of two budgets at once.
+    /// A partitioned write takes its encoders only from the budget its grant
+    /// came from, and takes none once another budget is installed in that
+    /// one's place, whether that happens before or after the write builds its
+    /// encoder source: it never holds permits of two budgets, nor grows on a
+    /// budget no longer installed.
     #[tokio::test]
-    async fn a_partitioned_write_takes_its_encoders_from_the_budget_it_started_with() {
+    async fn a_partitioned_write_takes_its_encoders_only_from_its_grants_budget() {
         use vortex_datafusion::PartitionEncoders as _;
-        const STARTED_WITH: usize = 4;
+        const REPLACED_BY: usize = 16;
         let _serialized = GLOBAL_ENCODE_BUDGET_TEST_LOCK.lock().await;
-        set_global_encode_concurrency(STARTED_WITH);
-        let delta = PartitionEncoderBudget::new(WriteClass::Delta, None);
-        set_global_encode_concurrency(16);
-        let mut taken = Vec::new();
-        while let Some(encoder) = delta.try_take() {
-            taken.push(encoder);
-        }
-        let installed_while_running = GLOBAL_ENCODE_BUDGET
-            .read()
-            .as_ref()
-            .map(|budget| budget.semaphore.available_permits());
+        let installed_free = || {
+            GLOBAL_ENCODE_BUDGET
+                .read()
+                .as_ref()
+                .map(|budget| budget.semaphore.available_permits())
+        };
+
+        // Replaced after the grant, before the source is built.
+        set_global_encode_concurrency(8);
+        let grant = acquire_encode_permits(1, WriteClass::Delta, false)
+            .await
+            .expect("a grant from the installed budget");
+        set_global_encode_concurrency(REPLACED_BY);
+        let delta = PartitionEncoderBudget::new(WriteClass::Delta, Some(grant));
+        assert!(
+            delta.try_take().is_none(),
+            "a write granted by a replaced budget takes no more"
+        );
+        assert_eq!(
+            installed_free(),
+            Some(REPLACED_BY),
+            "nor any of the new one"
+        );
+        drop(delta);
+
+        // Replaced after the source is built.
+        set_global_encode_concurrency(8);
+        let grant = acquire_encode_permits(1, WriteClass::Delta, false)
+            .await
+            .expect("a grant from the installed budget");
+        let delta = PartitionEncoderBudget::new(WriteClass::Delta, Some(grant));
+        let taken = delta.try_take();
+        assert!(
+            taken.is_some(),
+            "premise: the write grows on its own budget"
+        );
+        set_global_encode_concurrency(REPLACED_BY);
+        assert!(
+            delta.try_take().is_none(),
+            "a write whose budget was replaced takes no more"
+        );
+        assert_eq!(
+            installed_free(),
+            Some(REPLACED_BY),
+            "nor any of the new one"
+        );
+        drop(taken);
+        drop(delta);
         clear_global_encode_budget();
-        assert_eq!(
-            taken.len(),
-            STARTED_WITH - maintenance_permit_reserve(STARTED_WITH),
-            "the write takes what its own budget has beyond the reserve"
-        );
-        assert_eq!(
-            installed_while_running,
-            Some(16),
-            "and nothing of the budget installed while it ran"
-        );
     }
 }
