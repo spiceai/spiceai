@@ -78,10 +78,11 @@ pub struct ColumnWidening {
 /// Dataset context consulted by [`classify`].
 #[derive(Debug, Clone, Copy)]
 pub struct EvolutionContext<'a> {
-    /// Column names referenced by the dataset's primary key / unique / index constraints.
-    /// Widening or relaxing the nullability of any of these is classified
-    /// [`SchemaEvolution::Incompatible`]: engines persist typed key encodings and cannot
-    /// alter constraint column types in place without corrupting them.
+    /// Column names referenced by the dataset's primary key / unique / index constraints
+    /// and its `partition_by` expressions. Widening or relaxing the nullability of any of
+    /// these is classified [`SchemaEvolution::Incompatible`]: engines persist typed key
+    /// encodings, and partition keys computed at the column's type, and cannot alter
+    /// these column types in place without corrupting them.
     pub constraint_columns: &'a [String],
 }
 
@@ -275,7 +276,7 @@ pub fn classify(current: &Schema, incoming: &Schema, ctx: &EvolutionContext) -> 
                         changes.push("relaxed from non-nullable to nullable".to_string());
                     }
                     incompatibilities.push(format!(
-                        "The column `{}` is part of the dataset's primary key, unique, or index constraints and cannot be {}",
+                        "The column `{}` is part of the dataset's primary key, a unique or index constraint, or its `partition_by`, and cannot be {}",
                         current_field.name(),
                         changes.join(" or ")
                     ));

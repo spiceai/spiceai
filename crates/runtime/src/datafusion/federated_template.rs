@@ -168,6 +168,7 @@ impl DataFusion {
         session: &SessionState,
         request_context: &RequestContext,
         plan: &LogicalPlan,
+        attempted_planning: &mut bool,
     ) -> Option<Arc<dyn ExecutionPlan>> {
         // Templates are plans; a runtime without a plans cache plans each query.
         self.plans_cache_provider()?;
@@ -210,6 +211,7 @@ impl DataFusion {
             }
             _ => {
                 templates.planned.fetch_add(1, Ordering::Relaxed);
+                *attempted_planning = true;
                 let physical = plan_template(session, &template, plan).await;
                 // As for the plans cache: a template planned against a session
                 // copied before a clear may hold a definition the clear retired.
