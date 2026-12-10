@@ -372,7 +372,7 @@ struct EnrollRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     expected_org: Option<&'a str>,
     csr_pem: &'a str,
-    /// The instance's X25519 encryption public key (RFC 8410 SPKI PEM).
+    /// The instance's encryption public key (SPKI PEM), X25519 at enrollment.
     /// The cloud records it and HPKE-seals secret payloads to it.
     enc_pubkey_pem: &'a str,
     instance: &'a InstanceFacts,
@@ -450,8 +450,8 @@ struct RenewRequest<'a> {
     cert_pem: &'a str,
     csr_pem: &'a str,
     pop_sig: &'a str,
-    /// The freshly-generated X25519 encryption public key (RFC 8410 SPKI
-    /// PEM). The cloud records it in the same transaction that rotates the
+    /// The freshly-generated encryption public key (SPKI PEM), of the same
+    /// suite as the key it replaces. The cloud records it in the same transaction that rotates the
     /// identity key, and seals to it from that commit on.
     ///
     /// Required, not optional: the endpoint rejects a renewal that omits it,
@@ -683,7 +683,7 @@ impl EnrollClient {
     /// the new CSR. The control plane decides whether an expired presented
     /// leaf remains renewable.
     ///
-    /// `material` also carries the freshly-generated X25519 encryption key: its
+    /// `material` also carries the freshly-generated encryption key: its
     /// public half rides this request so the cloud re-pins both keys in one
     /// atomic update, and the caller installs the private half as current while
     /// retaining the outgoing one for a single rotation.

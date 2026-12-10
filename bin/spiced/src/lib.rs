@@ -111,10 +111,11 @@ use connector_spiceai as _;
 // The llama.cpp engine registers itself for GGUF models through `llms::register_local_chat_engine!`.
 #[cfg(feature = "llamacpp")]
 use llms_llamacpp as _;
-use opentelemetry::{KeyValue, global};
+use opentelemetry::{Key, KeyValue, global};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::metrics::periodic_reader_with_async_runtime::PeriodicReader;
+use opentelemetry_sdk::resource::{EnvResourceDetector, ResourceDetector as _};
 use otel_arrow::OtelArrowExporter;
 use podswatcher::PodsWatcher;
 use runtime::cluster::ResolvedClusterConfig;
@@ -547,7 +548,8 @@ pub async fn run(
         .with_metrics_server_opt(args.metrics, prometheus_registry.clone())
         .with_runtime_config(args.runtime.clone())
         .with_rate_limits(rate_limits)
-        .with_io_runtime(Handle::current());
+        .with_io_runtime(Handle::current())
+        .with_http_api(Arc::new(runtime_http::SpiceHttpApi));
 
     // Create MetricsReader for cluster mode to enable on-demand OTLP metrics collection
     let metrics_reader = if is_cluster_mode {
@@ -831,8 +833,8 @@ pub async fn run(
         // the executor fetches the app definition from the scheduler — same
         // as `otel_config` above. Executors emit metrics through the cluster
         // on-demand reader and inherit attribution from the scheduler-side
-        // pipeline, so the empty-resource case here is consistent with the
-        // surrounding executor config flow.
+        // pipeline, so a resource without properties here is consistent with
+        // the surrounding executor config flow.
         let resource_attributes =
             telemetry_properties(telemetry_config.get().map(|c| &c.properties));
         let metric_prefix = telemetry_config.get().and_then(|c| c.metric_prefix.clone());
@@ -1014,14 +1016,15 @@ pub async fn run(
         (false, ClientAuthMode::Request)
     ) {
         tracing::warn!(
-            "Insecure configuration: `client_auth: request` is set without `runtime.auth`. \
-             Client certificates are optional in this mode and no other authentication is \
-             configured, so a client that presents no certificate reaches the API \
-             unauthenticated — including write/DDL/DML endpoints. Use `client_auth: required` \
-             to reject certificate-less clients, or configure `runtime.auth`."
+            "`client_auth: request` is set without `runtime.auth`, so a client that presents no certificate is served as a caller without credentials: read-only on a listener beyond loopback, and the local operator on a loopback-only listener. Use `client_auth: required` to refuse clients without a certificate, or configure `runtime.auth`. See https://spiceai.org/docs/api/auth"
         );
     }
-    if let Some(app) = app.as_ref()
+    // A request without credentials writes only as the local operator, on a loopback-only
+    // listener, so the warning applies only when there is one.
+    let loopback_only_listener = util::net::is_loopback_addr(&args.runtime.http_bind_address)
+        || util::net::is_loopback_addr(&args.runtime.flight_bind_address);
+    if loopback_only_listener
+        && let Some(app) = app.as_ref()
         && let Some(warning) =
             endpoint_auth.unauthenticated_writes_warning(app, client_auth_mode.into_spicepod())
     {
@@ -1055,7 +1058,9 @@ pub async fn run(
     {
         tracing::info!(
             "{}",
-            runtime::http_no_authentication_message(&args.runtime.http_bind_address.to_string())
+            runtime_http::host_policy::no_authentication_message(
+                &args.runtime.http_bind_address.to_string()
+            )
         );
     }
 
@@ -1621,16 +1626,36 @@ fn telemetry_properties(properties: Option<&HashMap<String, String>>) -> Vec<Key
 
 /// The resource every exported signal describes this process with.
 ///
-/// `runtime.telemetry.properties` are applied over what `Resource::builder()`
-/// reads from the environment (`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`),
-/// so an explicit property wins over an environment attribute of the same key.
+/// Precedence, highest first: `runtime.telemetry.properties`, then the
+/// environment (`OTEL_SERVICE_NAME` over `OTEL_RESOURCE_ATTRIBUTES`), then
+/// defaults for `service.name` (`spiced`), `service.version` and
+/// `service.instance.id` (`util::instance_id`: `SPICE_INSTANCE_ID`, else the
+/// host name), so instances can be told apart.
 /// Metrics and logs share it, so a backend can join one to the other.
 fn exporter_resource(attributes: Vec<KeyValue>) -> Resource {
-    let mut builder = Resource::builder();
-    if !attributes.is_empty() {
-        builder = builder.with_attributes(attributes);
+    let from_env = EnvResourceDetector::new().detect();
+    let mut resolved = Vec::with_capacity(3 + attributes.len());
+    let service_name = env::var("OTEL_SERVICE_NAME")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            from_env
+                .get(&Key::from_static_str("service.name"))
+                .map(|name| name.to_string())
+        })
+        .unwrap_or_else(|| "spiced".to_string());
+    resolved.push(KeyValue::new("service.name", service_name));
+    let defaults = [
+        ("service.version", env!("CARGO_PKG_VERSION")),
+        ("service.instance.id", util::instance_id::instance_id()),
+    ];
+    for (key, value) in defaults {
+        if from_env.get(&Key::from_static_str(key)).is_none() {
+            resolved.push(KeyValue::new(key, value));
+        }
     }
-    builder.build()
+    resolved.extend(attributes);
+    Resource::builder().with_attributes(resolved).build()
 }
 
 /// Starts exporting logs to `exporter.endpoint` and reports the outcome.
@@ -1711,13 +1736,10 @@ fn init_metrics(
         metric_prefix,
     } = init;
 
-    // Apply user-configured `runtime.telemetry.properties` as OpenTelemetry
-    // resource attributes so they appear as dimensions/tags on every metric
-    // exported by any of the readers attached below (Prometheus scrape,
-    // cluster on-demand OTLP, OTEL push). Standard env vars such as
-    // `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` are still merged in
-    // by `Resource::builder()`; explicit attributes here take precedence over
-    // env-derived ones with the same key.
+    // Every reader attached below except the Prometheus scrape carries this
+    // resource: OTEL push, cluster on-demand OTLP, Cloud Connect and
+    // `runtime.metrics`. `exporter_resource` documents its precedence; the
+    // scrape omits resource attributes (`without_target_info`).
     let mut provider_builder =
         SdkMeterProvider::builder().with_resource(exporter_resource(resource_attributes));
 

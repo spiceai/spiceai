@@ -65,6 +65,11 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// Waits for the table's background maintenance to settle.
     async fn quiesce(&self);
 
+    /// Whether the table refuses every write and query until it is reloaded
+    /// from what its catalog committed: a write could not learn whether its
+    /// change committed, so nothing it had not saved can be saved any more.
+    fn refuses_work_until_reload(&self) -> bool;
+
     /// Stages `data` for an atomic append.
     ///
     /// # Errors
@@ -77,9 +82,26 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
 
     fn is_durable_write_back(&self) -> bool;
 
+    /// Refuses a write this table may not take now (another instance writes
+    /// its shared acceleration), before any of the write runs. A write path
+    /// calls it before it reads its input or writes a source.
+    ///
+    /// # Errors
+    /// The refusal, naming the instance that writes the dataset when known.
+    fn ensure_writes_allowed(&self) -> datafusion::error::Result<()>;
+
     async fn takes_versioned_append(&self) -> bool;
 
     async fn prepare_scan_view_for_reads(&self);
+
+    /// Confirms the table's committed head and returns the catalog revision the
+    /// table now holds. A replica calls it to learn when the writer committed, so
+    /// it can rebuild search indexes kept outside the table.
+    ///
+    /// # Errors
+    /// Returns an error if the head cannot be read or the table state cannot be
+    /// reloaded.
+    async fn follow_committed_revision(&self) -> Result<u64, BoxError>;
 
     /// Whether a snapshot must call [`Self::checkpoint_in_memory_changes`] first: CDC
     /// changes wait in an in-memory tier until a checkpoint writes them to data files,

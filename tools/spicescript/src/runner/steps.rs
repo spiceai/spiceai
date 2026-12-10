@@ -250,7 +250,7 @@ pub(super) fn one_line(s: &str, max: usize) -> String {
     }
 }
 
-pub(super) async fn run_source_step(action: &Action, sources: &mut Sources) -> Result<String> {
+pub(super) async fn run_source_step(action: &Action, sources: &Sources) -> Result<String> {
     let started = Instant::now();
     match action {
         Action::StartSource(name) | Action::UnpauseSource(name) => {
@@ -568,7 +568,14 @@ async fn run_step(
             match (outcome, expect_error) {
                 (Ok(()), false) => {}
                 (Ok(()), true) => bail!("the DoPut succeeded, but the script expected an error"),
-                (Err(e), true) => check_error_text(&e, error_contains.as_deref())?,
+                (Err(e), true) => check_error_text(
+                    &e,
+                    error_contains
+                        .as_deref()
+                        .map(|text| instance.sql(text))
+                        .transpose()?
+                        .as_deref(),
+                )?,
                 (Err(e), false) => return Err(e.context("Spice rejected the DoPut")),
             }
         }
@@ -621,7 +628,14 @@ async fn run_step(
                     }
                 }
                 (Ok(_), true) => bail!("the statement succeeded, but the script expected an error"),
-                (Err(e), true) => check_error_text(&e, error_contains.as_deref())?,
+                (Err(e), true) => check_error_text(
+                    &e,
+                    error_contains
+                        .as_deref()
+                        .map(|text| instance.sql(text))
+                        .transpose()?
+                        .as_deref(),
+                )?,
                 (Err(e), false) => return Err(e.context("Spice rejected the statement")),
             }
         }
@@ -821,7 +835,14 @@ async fn run_step(
             match (instance.spiced.exec(&sql).await, expect_error) {
                 (Ok(_), false) => {}
                 (Err(e), true) => {
-                    check_error_text(&e, error_contains.as_deref())?;
+                    check_error_text(
+                        &e,
+                        error_contains
+                            .as_deref()
+                            .map(|text| instance.sql(text))
+                            .transpose()?
+                            .as_deref(),
+                    )?;
                     return Ok(" (rejected, as expected)".into());
                 }
                 (Ok(answer), true) => bail!(

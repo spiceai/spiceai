@@ -211,19 +211,28 @@ impl ExecutionPlan for CayenneUpdateExec {
             table
                 .ensure_publication_outcome_known()
                 .map_err(DataFusionError::from)?;
-            write_lock_held::scope(
-                write_guard,
-                apply_update(
-                    logical_plan,
-                    table.clone_for_write(),
-                    session_state,
-                    filters,
-                    validator,
-                    upsert_only,
-                    context,
-                ),
-            )
-            .await
+            // Its delete and insert halves are one write: the insert half is
+            // part of it, so a take-over waits for both (`super::hand_over`).
+            let permit = table.admit_write().map_err(DataFusionError::from)?;
+            permit
+                .within(async {
+                    #[cfg(test)]
+                    table.run_test_admitted_write_hook().await;
+                    write_lock_held::scope(
+                        write_guard,
+                        apply_update(
+                            logical_plan,
+                            table.clone_for_write(),
+                            session_state,
+                            filters,
+                            validator,
+                            upsert_only,
+                            context,
+                        ),
+                    )
+                    .await
+                })
+                .await
         });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))

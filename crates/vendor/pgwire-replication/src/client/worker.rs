@@ -1,6 +1,8 @@
 use bytes::Bytes;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -148,6 +150,11 @@ impl WorkerState {
         }
     }
 
+    /// A receiver for the stop signal, for [`unless_stopped`].
+    pub(crate) fn stop_signal(&self) -> watch::Receiver<bool> {
+        self.stop_rx.clone()
+    }
+
     /// Run the replication protocol on the given stream.
     pub async fn run_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
@@ -158,8 +165,17 @@ impl WorkerState {
         // from the socket (kernel -> one buffer, frames are zero-copy slices of
         // it). Handshake reads are exact and never over-read past a message
         // boundary, so nothing is lost handing the raw stream to `stream_loop`.
-        self.startup(stream).await?;
-        self.authenticate(stream).await?;
+        let handshake = unless_stopped(self.stop_signal(), async {
+            self.startup(stream).await?;
+            self.authenticate(stream).await
+        })
+        .await;
+        match handshake {
+            Some(authenticated) => authenticated?,
+            None => return Ok(()),
+        }
+        // Not cut short by a stop: the server holds the slot once it has the
+        // command, so the stream must start before it can be ended.
         self.start_replication(stream).await?;
         self.stream_loop(stream).await
     }
@@ -246,6 +262,12 @@ impl WorkerState {
         let mut reader = FrameReader::new(self.cfg.max_message_size);
 
         loop {
+            // Read the value: the wait below consumes the change notification.
+            if *self.stop_rx.borrow() {
+                finish_streaming(stream, &mut reader).await;
+                return Ok(());
+            }
+
             // Update applied LSN from client
             let current_applied = self.progress.load_applied();
             if current_applied != last_applied {
@@ -270,7 +292,11 @@ impl WorkerState {
             // FrameReader's buffer. Slice them out in a tight loop (no await on
             // the socket, no select!/timeout overhead per message).
             let mut drained = 0usize;
-            while drained < DRAIN_BATCH && reader.has_buffered_frame() {
+            while drained < DRAIN_BATCH
+                && reader.has_buffered_frame()
+                // `Err`: the client is gone, which ends the stream too.
+                && !self.stop_rx.has_changed().unwrap_or(true)
+            {
                 let msg = reader.next(stream).await?;
                 drained += 1;
                 if msg.tag == b'E' {
@@ -286,6 +312,7 @@ impl WorkerState {
                         )
                         .await?
                 {
+                    finish_streaming(stream, &mut reader).await;
                     return Ok(());
                 }
             }
@@ -293,11 +320,6 @@ impl WorkerState {
             // If we drained messages, loop back to check stop/status before
             // potentially blocking on the next read.
             if drained > 0 {
-                // Check stop signal without blocking
-                if self.stop_rx.has_changed().unwrap_or(false) && *self.stop_rx.borrow() {
-                    let _ = write_copy_done(stream).await;
-                    return Ok(());
-                }
                 continue;
             }
 
@@ -310,13 +332,8 @@ impl WorkerState {
             let msg = tokio::select! {
                 biased;
 
-                _ = self.stop_rx.changed() => {
-                    if *self.stop_rx.borrow() {
-                        let _ = write_copy_done(stream).await;
-                        return Ok(());
-                    }
-                    continue;
-                }
+                // Wakes the loop, whose head checks the value.
+                _ = self.stop_rx.changed() => continue,
 
                 msg_result = tokio::time::timeout(
                     self.cfg.idle_wakeup_interval,
@@ -352,6 +369,7 @@ impl WorkerState {
                     )
                     .await?
             {
+                finish_streaming(stream, &mut reader).await;
                 return Ok(());
             }
         }
@@ -422,7 +440,6 @@ impl WorkerState {
                                 last_status_sent,
                             )
                             .await?;
-                            let _ = write_copy_done(stream).await;
                             return Ok(true); // should stop.
                         }
                     }
@@ -453,7 +470,6 @@ impl WorkerState {
                         )
                         .await?;
 
-                        let _ = write_copy_done(stream).await;
                         return Ok(true);
                     }
                 }
@@ -538,8 +554,10 @@ impl WorkerState {
                 // Shutdown must be able to interrupt a stalled send.
                 _ = self.stop_rx.changed() => {
                     if *self.stop_rx.borrow() {
-                        // Caller's loop observes stop on the next iteration and
-                        // finishes; the event is dropped along with the stream.
+                        // Leave the stop pending, so the caller's loop sees it
+                        // and finishes; the event is dropped along with the
+                        // stream.
+                        self.stop_rx.mark_changed();
                         return Ok(());
                     }
                 }
@@ -694,6 +712,54 @@ impl WorkerState {
         let payload = encode_standby_status_update(applied, client_time, reply_requested);
         write_copy_data(stream, &payload).await
     }
+}
+
+/// Run `fut` unless a stop is requested first, in which case return `None`
+/// without waiting for it. Used while the connection is opened, before
+/// `START_REPLICATION`: no slot is held yet, so a stop need not wait for a
+/// source that does not answer.
+pub(crate) async fn unless_stopped<F: Future>(
+    mut stop_rx: watch::Receiver<bool>,
+    fut: F,
+) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        _ = stop_rx.wait_for(|&stopped| stopped) => None,
+        output = fut => Some(output),
+    }
+}
+
+/// The longest [`finish_streaming`] waits for the server to confirm the end of
+/// the stream.
+const FINISH_STREAMING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// End the replication stream: send `CopyDone`, then read until the server is
+/// ready for the next command, discarding changes still in flight.
+///
+/// `PostgreSQL` releases the replication slot before it sends `ReadyForQuery`,
+/// both when the stream ends normally (`CommandComplete` first) and when it
+/// ends with an error (`ErrorResponse` first, which precedes the release). A
+/// fatal error closes the connection instead, after the release. So once this
+/// returns the slot is free for the next `START_REPLICATION` or a
+/// `pg_drop_replication_slot`. A client that closes the socket without waiting
+/// leaves the slot active until the walsender notices the closed connection,
+/// which is how a server that does not answer within
+/// [`FINISH_STREAMING_TIMEOUT`] releases it.
+async fn finish_streaming<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    reader: &mut FrameReader,
+) {
+    let _ = tokio::time::timeout(FINISH_STREAMING_TIMEOUT, async {
+        if write_copy_done(stream).await.is_err() {
+            return;
+        }
+        while let Ok(msg) = reader.next(stream).await {
+            if msg.tag == b'Z' {
+                return;
+            }
+        }
+    })
+    .await;
 }
 
 /// Parse SASL mechanism list from auth data.
@@ -1058,5 +1124,259 @@ mod tests {
             reply_requested, expected,
             "a reply should be requested at 0s, 5s, 10s, 15s and 20s of silence"
         );
+    }
+
+    /// Reads one frame the worker wrote and returns its tag.
+    async fn read_frame_tag(server_io: &mut tokio::io::DuplexStream) -> u8 {
+        use tokio::io::AsyncReadExt;
+
+        let mut header = [0u8; 5];
+        server_io
+            .read_exact(&mut header)
+            .await
+            .expect("read frame header");
+        let payload_len =
+            u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize - 4;
+        let mut payload = vec![0u8; payload_len];
+        server_io
+            .read_exact(&mut payload)
+            .await
+            .expect("read frame payload");
+        header[0]
+    }
+
+    /// Reads frames on the server side until the worker's `CopyDone`, and
+    /// returns the tags of the frames before it.
+    async fn read_until_copy_done(server_io: &mut tokio::io::DuplexStream) -> Vec<u8> {
+        tokio::time::timeout(FINISH_STREAMING_TIMEOUT, async {
+            let mut tags = Vec::new();
+            loop {
+                match read_frame_tag(server_io).await {
+                    b'c' => return tags,
+                    tag => tags.push(tag),
+                }
+            }
+        })
+        .await
+        .expect("the worker did not end the stream after the stop")
+    }
+
+    /// Starts `stream_loop` on an in-memory socket, asks it to stop, and reads
+    /// frames on the server side until its `CopyDone`.
+    async fn stopped_stream() -> (
+        tokio::task::JoinHandle<Result<()>>,
+        tokio::io::DuplexStream,
+        watch::Sender<bool>,
+    ) {
+        let (out_tx, _out_rx) =
+            mpsc::channel::<std::result::Result<ReplicationEvent, PgWireError>>(16);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let progress = Arc::new(SharedProgress::new(Lsn(42)));
+        let mut worker = WorkerState::new(ReplicationConfig::default(), progress, stop_rx, out_tx);
+        let (mut client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let stream = tokio::spawn(async move { worker.stream_loop(&mut client_io).await });
+        stop_tx.send(true).expect("request stop");
+        read_until_copy_done(&mut server_io).await;
+        (stream, server_io, stop_tx)
+    }
+
+    /// A backend message: tag, length, payload.
+    fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![tag];
+        let length = u32::try_from(payload.len() + 4).expect("a test frame fits its length field");
+        frame.extend_from_slice(&length.to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// `PostgreSQL` releases the replication slot just before it sends
+    /// `ReadyForQuery`, so a stopping worker returns, and closes the socket,
+    /// only after that message.
+    #[tokio::test(start_paused = true)]
+    async fn stop_returns_once_the_server_is_ready_for_the_next_command() {
+        use tokio::io::AsyncWriteExt;
+
+        let (stream, mut server_io, _stop_tx) = stopped_stream().await;
+
+        // A change still in flight, the server's `CopyDone`, and `CommandComplete`.
+        let mut frames = frame(b'd', &[b'w'; 25]);
+        frames.extend(frame(b'c', &[]));
+        frames.extend(frame(b'C', b"COPY 0\0"));
+        server_io.write_all(&frames).await.expect("answer CopyDone");
+        tokio::time::sleep(FINISH_STREAMING_TIMEOUT / 5).await;
+        assert!(
+            !stream.is_finished(),
+            "the worker returned before the server was ready for the next command"
+        );
+
+        server_io
+            .write_all(&frame(b'Z', b"I"))
+            .await
+            .expect("send ReadyForQuery");
+        // Returns without waiting out `FINISH_STREAMING_TIMEOUT`.
+        tokio::time::timeout(std::time::Duration::from_millis(1), stream)
+            .await
+            .expect("the worker returns on ReadyForQuery")
+            .expect("join the worker")
+            .expect("a clean stop");
+    }
+
+    /// A stop that arrives while the worker waits on a full event channel ends
+    /// the stream at once, without handling the messages it has already read.
+    /// That wait consumes the change notification, so the worker must read the
+    /// stop value rather than wait for another notification.
+    #[tokio::test(start_paused = true)]
+    async fn stop_while_the_event_channel_is_full_ends_the_stream() {
+        stop_with_a_full_event_channel(false).await;
+    }
+
+    /// The same when the client is dropped, which requests the stop and then
+    /// closes the stop channel.
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_client_while_the_event_channel_is_full_ends_the_stream() {
+        stop_with_a_full_event_channel(true).await;
+    }
+
+    async fn stop_with_a_full_event_channel(drop_client: bool) {
+        use tokio::io::{duplex, AsyncWriteExt};
+
+        // Room for one event, and never drained.
+        let (out_tx, _out_rx) =
+            mpsc::channel::<std::result::Result<ReplicationEvent, PgWireError>>(1);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let progress = Arc::new(SharedProgress::new(Lsn(42)));
+        let mut worker = WorkerState::new(ReplicationConfig::default(), progress, stop_rx, out_tx);
+        let (mut client_io, mut server_io) = duplex(64 * 1024);
+        let stream = tokio::spawn(async move { worker.stream_loop(&mut client_io).await });
+
+        assert_eq!(
+            read_frame_tag(&mut server_io).await,
+            b'd',
+            "the status update sent when the stream starts"
+        );
+
+        // Three messages in one read: the first change fills the channel, the
+        // worker waits to hand on the second, and a keepalive that asks for a
+        // reply is still buffered.
+        let mut xlog_data = vec![b'w'];
+        xlog_data.extend_from_slice(&[0; 24]);
+        xlog_data.push(b'I');
+        let mut keepalive = vec![b'k'];
+        keepalive.extend_from_slice(&[0; 16]);
+        keepalive.push(1);
+        let mut messages = frame(b'd', &xlog_data).repeat(2);
+        messages.extend_from_slice(&frame(b'd', &keepalive));
+        server_io
+            .write_all(&messages)
+            .await
+            .expect("send the messages");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        stop_tx.send(true).expect("request stop");
+        if drop_client {
+            drop(stop_tx);
+        }
+
+        assert_eq!(
+            read_until_copy_done(&mut server_io).await,
+            Vec::<u8>::new(),
+            "the worker answered a message after the stop"
+        );
+        server_io
+            .write_all(&frame(b'Z', b"I"))
+            .await
+            .expect("send ReadyForQuery");
+        stream
+            .await
+            .expect("join the worker")
+            .expect("a clean stop");
+    }
+
+    /// A stop while the worker is still opening its connection ends the worker
+    /// at once, without waiting for a server that does not answer.
+    #[tokio::test(start_paused = true)]
+    async fn stop_during_the_handshake_ends_the_worker() {
+        let (out_tx, _out_rx) = mpsc::channel(16);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let progress = Arc::new(SharedProgress::new(Lsn(42)));
+        let mut worker = WorkerState::new(ReplicationConfig::default(), progress, stop_rx, out_tx);
+        // The server never answers the startup message.
+        let (mut client_io, _server_io) = tokio::io::duplex(64 * 1024);
+        let run = tokio::spawn(async move { worker.run_on_stream(&mut client_io).await });
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!run.is_finished(), "the handshake should still be waiting");
+        stop_tx.send(true).expect("request stop");
+        tokio::time::timeout(Duration::from_millis(1), run)
+            .await
+            .expect("the worker did not end at the stop")
+            .expect("join the worker")
+            .expect("a clean stop");
+    }
+
+    /// A stop after the worker has sent `START_REPLICATION` waits for the stream
+    /// to start and then ends it, since the server holds the slot from then on.
+    #[tokio::test(start_paused = true)]
+    async fn stop_after_start_replication_ends_the_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (out_tx, _out_rx) = mpsc::channel(16);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let progress = Arc::new(SharedProgress::new(Lsn(42)));
+        let mut worker = WorkerState::new(ReplicationConfig::default(), progress, stop_rx, out_tx);
+        let (mut client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let run = tokio::spawn(async move { worker.run_on_stream(&mut client_io).await });
+
+        let startup_len = server_io.read_u32().await.expect("read startup length");
+        let mut startup = vec![0u8; startup_len as usize - 4];
+        server_io
+            .read_exact(&mut startup)
+            .await
+            .expect("read startup message");
+        let mut authenticated = frame(b'R', &0i32.to_be_bytes());
+        authenticated.extend_from_slice(&frame(b'Z', b"I"));
+        server_io
+            .write_all(&authenticated)
+            .await
+            .expect("send AuthenticationOk");
+        assert_eq!(
+            read_frame_tag(&mut server_io).await,
+            b'Q',
+            "START_REPLICATION"
+        );
+
+        stop_tx.send(true).expect("request stop");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !run.is_finished(),
+            "the worker left before the stream started"
+        );
+
+        server_io
+            .write_all(&frame(b'W', &[0, 0, 0]))
+            .await
+            .expect("send CopyBothResponse");
+        read_until_copy_done(&mut server_io).await;
+        server_io
+            .write_all(&frame(b'Z', b"I"))
+            .await
+            .expect("send ReadyForQuery");
+        tokio::time::timeout(Duration::from_millis(1), run)
+            .await
+            .expect("the worker did not end once the server was ready")
+            .expect("join the worker")
+            .expect("a clean stop");
+    }
+
+    /// A server that never answers `CopyDone` holds a stopping worker for
+    /// `FINISH_STREAMING_TIMEOUT`, not indefinitely.
+    #[tokio::test(start_paused = true)]
+    async fn stop_gives_up_on_a_server_that_does_not_answer() {
+        let (stream, _server_io, _stop_tx) = stopped_stream().await;
+        let started = Instant::now();
+        stream
+            .await
+            .expect("join the worker")
+            .expect("a clean stop");
+        assert_eq!(started.elapsed(), FINISH_STREAMING_TIMEOUT);
     }
 }

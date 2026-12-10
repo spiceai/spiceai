@@ -61,9 +61,7 @@ impl OpenedCatalog {
 
 const OBJECT_NATIVE_DIR: &str = "object_native";
 
-/// `runtime.params` key that puts new file-mode Cayenne datasets on the
-/// object-native metastore: `enabled` or `disabled` (the default).
-pub(super) const CAYENNE_VNEXT_PARAM: &str = "cayenne_vnext";
+pub(super) use cayenne::CAYENNE_VNEXT_PARAM;
 
 /// The `SQLite` database a Cayenne metastore lives in, inside its metadata
 /// directory. Every metastore connection string in this file ends in this name.
@@ -266,22 +264,11 @@ impl CayenneAccelerator {
     /// Whether `runtime.params.cayenne_vnext` is `enabled`: new file-mode datasets
     /// then use the object-native metastore.
     pub(super) fn vnext_enabled(source: &dyn AccelerationSource) -> Result<bool> {
-        match source
-            .app()
-            .runtime
-            .params
-            .get(CAYENNE_VNEXT_PARAM)
-            .map(String::as_str)
-        {
-            None | Some("disabled") => Ok(false),
-            Some("enabled") => Ok(true),
-            Some(other) => InvalidConfigurationSnafu {
-                detail: Arc::from(format!(
-                    "`runtime.params.{CAYENNE_VNEXT_PARAM}` is '{other}'. Set it to 'enabled' or 'disabled'."
-                )),
+        cayenne::vnext_enabled(&source.app().runtime.params).map_err(|error| {
+            Error::InvalidConfiguration {
+                detail: Arc::from(error.to_string()),
             }
-            .fail(),
-        }
+        })
     }
 
     /// The metastore holding `source`'s file-mode acceleration.
@@ -295,7 +282,9 @@ impl CayenneAccelerator {
     /// refused unless `mode: file_create` reloads it into SQLite.
     ///
     /// Every dataset of a cluster scheduler or executor stays on SQLite under the
-    /// flag; outside a cluster a partitioned dataset is refused under it.
+    /// flag. A partitioned dataset in the object-native metastore keeps its
+    /// partitions in its one table, tagging each data file with its key; on SQLite
+    /// it keeps a child table per key.
     pub(super) async fn metastore_type_for(
         &self,
         source: &dyn AccelerationSource,
@@ -306,7 +295,6 @@ impl CayenneAccelerator {
             return Ok(Metastore::Sqlite);
         }
         let requested = Self::vnext_enabled(source)?;
-        self.ensure_partition_by_supported(source)?;
         // A cluster scheduler or executor keeps SQLite under the flag. The
         // executors of a cluster share `runtime.state.location`, while the
         // object-native metastore allows one writer per dataset log, so each
@@ -317,9 +305,6 @@ impl CayenneAccelerator {
             .acceleration()
             .is_some_and(|acceleration| acceleration.mode == Mode::FileCreate);
         let table_name = source.name().to_string();
-        let partitioned = source
-            .acceleration()
-            .is_some_and(|acceleration| !acceleration.partition_by.is_empty());
         if vnext {
             ensure_setting_supported(&table_name, object_native_data_unsupported(source))?;
             ensure_state_location_is_shared(source).await?;
@@ -402,18 +387,6 @@ impl CayenneAccelerator {
                 }
             );
         }
-        // The object-native metastore does not hold partitioned tables yet. One that
-        // gained `partition_by` while in it (outside a cluster it is refused above
-        // with the flag on) is refused rather than moved to a new, empty SQLite table
-        // that would strand its rows.
-        ensure!(
-            !partitioned,
-            InvalidConfigurationSnafu {
-                detail: Arc::from(format!(
-                    "Dataset '{table_name}' is in the object-native Cayenne metastore, which does not support `partition_by` yet. Remove `partition_by` to keep serving it, or delete its acceleration so it rebuilds on SQLite."
-                )),
-            }
-        );
         // `cayenne_file_path` places only a SQLite copy: one kept on SQLite above still
         // uses it, so only a dataset in the object-native metastore is told it is ignored.
         if vnext {
@@ -500,6 +473,13 @@ impl CayenneAccelerator {
         let catalog = self
             .get_or_create_catalog(metadata_dir, metastore_type, source)
             .await?;
+        if let Some(native) = &catalog.native {
+            return native
+                .contains_table_for_initialization(table_name)
+                .await
+                .boxed()
+                .context(AccelerationInitializationFailedSnafu);
+        }
         Ok(catalog
             .catalog
             .list_table_names()
@@ -524,6 +504,18 @@ impl CayenneAccelerator {
                     &self.native_catalog
                 };
                 let native = Self::init_object_native_catalog(cell, source).await?;
+                // Every dataset refused before this catalog opened. One refused
+                // later applies itself, as it finds the catalog open. `source`
+                // is opening, as after a Spicepod edit repaired it, so its own
+                // refusal no longer holds: its unit waits for it again once it
+                // opens.
+                {
+                    let mut refused = self.refused_datasets.lock();
+                    refused.remove(&source.name().to_string());
+                    for dataset in refused.iter() {
+                        native.refuse_dataset(dataset);
+                    }
+                }
                 Ok(OpenedCatalog {
                     catalog: Arc::clone(&native) as Arc<dyn cayenne::MetadataCatalog>,
                     native: Some(native),
@@ -635,15 +627,16 @@ impl CayenneAccelerator {
                     }
                 }
                 // One client for the location.
-                let (store, prefix) = runtime_state_location::build_unmetered_object_store(
-                    Arc::clone(&secrets),
-                    tokio::runtime::Handle::current(),
-                    &location,
-                    runtime_state_location::StateFeature::CayenneMetastore,
-                )
-                .await
-                .boxed()
-                .context(AccelerationInitializationFailedSnafu)?;
+                let (store, prefix, identity) =
+                    runtime_state_location::build_unmetered_object_store(
+                        Arc::clone(&secrets),
+                        tokio::runtime::Handle::current(),
+                        &location,
+                        runtime_state_location::StateFeature::CayenneMetastore,
+                    )
+                    .await
+                    .boxed()
+                    .context(AccelerationInitializationFailedSnafu)?;
                 let prefix = object_store::path::Path::parse(&prefix)
                     .boxed()
                     .context(AccelerationInitializationFailedSnafu)?;
@@ -687,12 +680,19 @@ impl CayenneAccelerator {
                         groups,
                     )
                     .await
-                    .map(|native| native.with_data_store(data_store));
-                let catalog = Arc::new(
-                    native
-                        .boxed()
-                        .context(AccelerationInitializationFailedSnafu)?,
-                );
+                    .boxed()
+                    .context(AccelerationInitializationFailedSnafu)?;
+                let native = native.with_data_store(data_store);
+                // The node disk cache reads data files through the meter, so the
+                // data requests measured are the cache's misses.
+                let native = match cayenne::disk_cache::process_disk_cache_or_open()
+                    .await
+                    .zip(identity)
+                {
+                    Some((cache, identity)) => native.with_disk_cache(cache, &identity.namespace()),
+                    None => native,
+                };
+                let catalog = Arc::new(native);
                 cayenne::MetadataCatalog::init(catalog.as_ref())
                     .await
                     .boxed()
@@ -1012,7 +1012,7 @@ impl CayenneAccelerator {
                 return Ok(false);
             }
             let location = object_native_location(source)?;
-            let (store, prefix) = runtime_state_location::build_unmetered_object_store(
+            let (store, prefix, _) = runtime_state_location::build_unmetered_object_store(
                 source.secrets(),
                 tokio::runtime::Handle::current(),
                 &location,

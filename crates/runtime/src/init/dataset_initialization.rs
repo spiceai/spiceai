@@ -968,6 +968,13 @@ mod tests {
 
     #[async_trait]
     impl DataAccelerator for FlakyInitAccelerator {
+        fn supports_scan_replanning(
+            &self,
+            _provider: &dyn datafusion::catalog::TableProvider,
+        ) -> bool {
+            false
+        }
+
         fn ddl_handler(&self) -> Arc<dyn datafusion_ddl::CatalogDdlHandler> {
             data_accelerator_api::DataAccelerator::ddl_handler(
                 &accelerator_cayenne::CayenneAccelerator::default(),
@@ -1081,7 +1088,9 @@ mod tests {
             config
         }
 
-        fn configure(&self, _: &std::collections::HashMap<String, String>) {}
+        fn configure(&self, config: &data_accelerator_api::EngineConfig<'_>) {
+            self.inner.configure(config);
+        }
         fn install_budgets(&self, _: &data_accelerator_api::EngineBudgets) {}
         fn inline_buffer_defaults(&self) -> (u64, u64) {
             (0, 0)
@@ -1107,6 +1116,9 @@ mod tests {
             0
         }
         fn reset_shutdown(&self) {}
+        async fn shutdown(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            self.inner.shutdown().await
+        }
         fn record_query(
             &self,
             _: &mut dyn Iterator<Item = &datafusion::common::TableReference>,
@@ -1196,6 +1208,10 @@ mod tests {
 
         async fn release_writer_leases(&self) {
             self.inner.release_writer_leases().await;
+        }
+
+        fn dataset_will_not_open(&self, dataset: &datafusion::common::TableReference) {
+            self.inner.dataset_will_not_open(dataset);
         }
 
         async fn declare_change_consumer(

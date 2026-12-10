@@ -1,0 +1,171 @@
+name: cayenne-update-partition-column
+duration: 15s
+description: >
+  Partitioned Cayenne on the SQLite metastore, which keeps a child table per
+  key, refuses SQL UPDATEs that change partition columns, with or without a
+  primary key. Unpartitioned tables, on either metastore, apply the updates,
+  and so does a partitioned table on the object-native metastore: it is one
+  table whose data files record their key, so a moved row is written under
+  its new key and a query filtering on the new value finds it. Every keyed
+  variant refuses an UPDATE that gives a row a key another row keeps, in
+  another partition when partitioned. Refused statements leave all rows
+  unchanged.
+
+sources:
+  src: { kind: postgres }
+
+matrix:
+  key: [primary-key, none]
+
+variants:
+  plain: { when: { key: primary-key }, datasets: { ev: { acceleration: { primary_key: id } } } }
+  object-native-plain:
+    when: { key: primary-key }
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+    datasets: { ev: { acceleration: { primary_key: id } } }
+  partitioned: { when: { key: primary-key }, datasets: { ev: { acceleration: { primary_key: id, partition_by: [region] } } } }
+  plain-keyless: { when: { key: none }, datasets: {} }
+  partitioned-keyless: { when: { key: none }, datasets: { ev: { acceleration: { partition_by: [region] } } } }
+  # One table whose files record their key. No write is inlined, so every
+  # moved row lands in a file tagged with its new key, and a query that
+  # filters on the new value finds it only if the tag is right.
+  object-native-partitioned:
+    when: { key: primary-key }
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+    datasets: { ev: { acceleration: { primary_key: id, partition_by: [region], params: { cayenne_inline_max_rows: '0' } } } }
+  object-native-partitioned-keyless:
+    when: { key: none }
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+    datasets: { ev: { acceleration: { partition_by: [region], params: { cayenne_inline_max_rows: '0' } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-update-partition-column
+  datasets:
+    - from: postgres:public.src
+      name: ev
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h, write_mode: acceleration }
+
+defaults:
+  expect: { oracle: src }
+  # Partitioned variants refuse the moves the plain ones apply.
+  compare-variants: false
+  single-node: a cluster scheduler refuses every UPDATE of an acceleration-only dataset, which its executors hold
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE src (id bigint, region text NOT NULL, v bigint);
+        INSERT INTO src VALUES (1, 'us', 10), (2, 'us', 20), (3, 'eu', 30), (4, 'eu', 40), (5, 'asia', 50);
+        CREATE TABLE model AS SELECT * FROM src;
+  - start: {}
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+
+  # SQL primary keys cannot collide with a row in any other partition.
+  # The unchanged PostgreSQL model is the independent row oracle.
+  - spice-exec: "UPDATE ev SET id = 3 WHERE id = 1"
+    only: [plain, object-native-plain, partitioned, object-native-partitioned]
+    expect-error: "Failed to update dataset 'ev': the new 'id' of 1 row matches a key already stored, so nothing was changed."
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM model
+
+  # The cross-partition key check computes new keys apart from the partitions'
+  # writes, so a key set beside a volatile function or a subquery is refused
+  # (floor(random() * 1) is always 0, yet volatile).
+  - spice-exec: "UPDATE ev SET id = id + 100 + CAST(floor(random() * 1) AS BIGINT) WHERE id = 1"
+    only: [partitioned]
+    expect-error: "Failed to update dataset 'ev' (cayenne): it sets 'id' while a value it sets or its WHERE clause depends on a volatile function such as random() or on a subquery, so its partitions could write other keys than the ones checked for duplicates. Nothing was changed."
+  - spice-exec: "UPDATE ev SET id = id + (SELECT 100) WHERE id = 1"
+    only: [partitioned]
+    expect-error: "Failed to update dataset 'ev' (cayenne): it sets 'id' while a value it sets or its WHERE clause depends on a volatile function such as random() or on a subquery, so its partitions could write other keys than the ones checked for duplicates. Nothing was changed."
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+  # A volatile value of another column beside a key set from columns is
+  # refused too: the partitions write one after another, so a value that fails
+  # when evaluated again could stop the statement after one partition moved
+  # its keys. An unpartitioned table applies it.
+  - spice-exec: "UPDATE ev SET v = v + CAST(floor(random() * 1) AS BIGINT), id = id + 1000 WHERE id = 2"
+    only: [partitioned]
+    expect-error: "Failed to update dataset 'ev' (cayenne): it sets 'id' while a value it sets or its WHERE clause depends on a volatile function such as random() or on a subquery"
+  - spice-exec: "UPDATE ev SET v = v + CAST(floor(random() * 1) AS BIGINT), id = id + 1000 WHERE id = 2"
+    only: [plain, object-native-plain, object-native-partitioned]
+  - source-exec: { src: "UPDATE model SET id = id + 1000 WHERE id = 2" }
+    only: [plain, object-native-plain, object-native-partitioned]
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+
+  # One row to a partition that exists, then rows to one that does not yet.
+  - spice-exec: "UPDATE ev SET region = 'eu' WHERE id = 1"
+    only: [plain, object-native-plain, plain-keyless, object-native-partitioned, object-native-partitioned-keyless]
+  - spice-exec: "UPDATE ev SET region = 'eu' WHERE id = 1"
+    except: [plain, object-native-plain, plain-keyless, object-native-partitioned, object-native-partitioned-keyless]
+    expect-error: "Dataset 'ev' (cayenne) cannot run an UPDATE that changes 'region', because its rows would move to another partition"
+  - source-exec: { src: "UPDATE model SET region = 'eu' WHERE id = 1" }
+    only: [plain, object-native-plain, plain-keyless, object-native-partitioned, object-native-partitioned-keyless]
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM model
+  - query: SELECT id, v FROM ev WHERE region = 'eu'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'eu'
+  - query: SELECT id, v FROM ev WHERE region = 'us'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'us'
+  - spice-exec: "UPDATE ev SET region = 'sa', v = v + 1 WHERE region = 'eu'"
+    only: [plain, object-native-plain, plain-keyless, object-native-partitioned, object-native-partitioned-keyless]
+  - spice-exec: "UPDATE ev SET region = 'sa', v = v + 1 WHERE region = 'eu'"
+    except: [plain, object-native-plain, plain-keyless, object-native-partitioned, object-native-partitioned-keyless]
+    expect-error: "Dataset 'ev' (cayenne) cannot run an UPDATE that changes 'region', because its rows would move to another partition"
+  - source-exec: { src: "UPDATE model SET region = 'sa', v = v + 1 WHERE region = 'eu'" }
+    only: [plain, object-native-plain, plain-keyless, object-native-partitioned, object-native-partitioned-keyless]
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+  - query: SELECT id, v FROM ev WHERE region = 'sa'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'sa'
+    only: [plain, object-native-plain, plain-keyless, object-native-partitioned, object-native-partitioned-keyless]
+  - query: SELECT id, v FROM ev WHERE region = 'sa'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'sa'
+    except: [plain, object-native-plain, plain-keyless, object-native-partitioned, object-native-partitioned-keyless]
+    expect-empty: true
+  - query: SELECT id, v FROM ev WHERE region = 'eu'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'eu'
+    only: [plain, object-native-plain, plain-keyless, object-native-partitioned, object-native-partitioned-keyless]
+    expect-empty: true
+  - query: SELECT id, v FROM ev WHERE region = 'eu'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'eu'
+    except: [plain, object-native-plain, plain-keyless, object-native-partitioned, object-native-partitioned-keyless]
+  - query: SELECT region, count(*) AS n FROM ev GROUP BY region
+    oracle-sql: SELECT region, count(*) AS n FROM model GROUP BY region
+
+  # Updating an ordinary column still works on every variant.
+  - spice-exec: "UPDATE ev SET v = v + 1 WHERE id = 5"
+  - source-exec: { src: "UPDATE model SET v = v + 1 WHERE id = 5" }
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+
+  # Every row takes a new key, several of them a key another row (in another
+  # partition when partitioned) gives up in the same statement.
+  - spice-exec: "UPDATE ev SET id = id + 1"
+    when: { key: primary-key }
+  - source-exec: { src: "UPDATE model SET id = id + 1" }
+    when: { key: primary-key }
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+    when: { key: primary-key }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM model
+    when: { key: primary-key }

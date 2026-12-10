@@ -75,4 +75,4 @@ A read-only analysis tool and a refund-creation tool belong in different trust a
 
 **Exercise.** Write five ambiguous business questions and their clarified definitions. For each, decide whether the product should ask a follow-up question, use a named default, or select a fixed report template. Test the final SQL against the fixture and retain the actual rows.
 
-**Further reading.** See cookbook `text-to-sql/`, `models/openai/`, `models/filesystem/`, and the [model documentation](https://spiceai.org/docs/features/large-language-models). Inspect `crates/runtime/src/http/v1/nsql.rs` and the generated OpenAPI schema for the installed interface.
+**Further reading.** See cookbook `text-to-sql/`, `models/openai/`, `models/filesystem/`, and the [model documentation](https://spiceai.org/docs/features/large-language-models). Inspect `crates/runtime-http/src/v1/nsql.rs` and the generated OpenAPI schema for the installed interface.

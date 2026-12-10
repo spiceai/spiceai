@@ -59,6 +59,10 @@ pub(super) struct PreparedResolvedAppend {
     pub superseded: usize,
     pub into_empty_table: bool,
     pub first_load_pk_bloom: Option<FirstLoadPkFilter>,
+    /// The write's admission (`super::hand_over`), held by `commit`'s task
+    /// until the publication ends, so a provider opened over this one's pins
+    /// waits for it even once the requesting task is cancelled.
+    pub _permit: super::hand_over::WritePermit,
 }
 
 /// A failed publication, and whether its snapshot's files must be kept because
@@ -81,6 +85,8 @@ impl PreparedResolvedAppend {
     pub async fn commit(mut self) -> Result<u64> {
         let table_name = self.table.table_name().to_string();
         tokio::spawn(async move {
+            #[cfg(test)]
+            self.table.run_test_detached_publish_hook().await;
             match self.commit_inner().await {
                 Ok(rows) => Ok(rows),
                 Err(Failure { error, keep_files }) => {
@@ -117,6 +123,12 @@ impl PreparedResolvedAppend {
         if let Some(pause) = test_seams::take_pause(self.table.table_id()) {
             pause().await;
         }
+        // The commit names the new snapshot's files with their digests; hash
+        // them now, before the locks scans also take.
+        let _prehashed = self
+            .table
+            .prehash_new_snapshot_digests(&self.snapshot_id)
+            .await;
         let lock_start = Instant::now();
         let _visibility = self.table.visibility_lock_arc().lock_owned().await;
         let _fence = self.table.lock_listing_fence_write_owned().await;

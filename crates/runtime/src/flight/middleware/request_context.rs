@@ -483,6 +483,12 @@ mod tests {
                     handle_cancel_async_query, handle_get_async_query_result,
                     handle_get_async_query_status, handle_submit_async_query,
                 };
+                // Stands in for the listener's auth layer on a loopback listener
+                // without `runtime.auth`, which serves the local operator.
+                RequestContext::current(AsyncMarker::new().await)
+                    .set_auth_principal(Arc::new(runtime_auth::anonymous::LocalPrincipal)
+                        as runtime_auth::AuthPrincipalRef)
+                    .expect("each request gets a fresh context with no principal");
                 let body = b"not json";
                 let observed = [
                     handle_submit_async_query(body)

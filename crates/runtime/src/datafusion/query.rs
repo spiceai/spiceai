@@ -106,7 +106,7 @@ use super::managed_runtime;
 use crate::datafusion::{
     DataFusion,
     query::cache::RequestCacheManager,
-    sql_validator::{validate_sql_query_operations, validate_sql_query_read_only},
+    sql_validator::{ReadOnlyCaller, validate_sql_query_operations, validate_sql_query_read_only},
 };
 use crate::task_history::correlation;
 use managed_runtime::ManagedRuntimeError;
@@ -510,7 +510,7 @@ impl Query {
             self.query_id,
             sql_preview.as_ref(),
             request_context.protocol(),
-            Arc::from(request_context.cache_namespace().storage_id()),
+            Arc::from(request_context.caller_namespace().storage_id()),
             cancel_token.clone(),
         );
         QueryLifetimeGuards {
@@ -1178,7 +1178,8 @@ impl Query {
             return Err(Error::UnableToExecuteQuery { source: e });
         }
         if self.read_only
-            && let Err(e) = validate_sql_query_read_only(&plan)
+            && let Err(e) =
+                validate_sql_query_read_only(&plan, ReadOnlyCaller::of(&request_context))
         {
             let e = find_datafusion_root(e);
             return Err(Error::UnableToExecuteQuery { source: e });
@@ -1500,7 +1501,16 @@ impl Query {
 
                 // Get the `LogicalPlan` or cached results. Match by value so a
                 // pre-parsed plan / parameters can be moved rather than deep-cloned.
-                let (plan, mut tracker, cache_manager) = match ctx.sql {
+                let replan_text = match &ctx.sql {
+                    QueryMethod::Text { sql, parameters, table_allowlist, pre_parsed_plan: None }
+                        if ctx.serialized_plan_cache_key.is_none()
+                            && !matches!(request_context.protocol(), Protocol::Flight | Protocol::FlightSQL) =>
+                    {
+                        Some((Arc::clone(sql), parameters.clone(), table_allowlist.clone()))
+                    }
+                    _ => None,
+                };
+                let (mut plan, mut tracker, mut cache_manager) = match ctx.sql {
                     QueryMethod::Text {
                         sql,
                         parameters,
@@ -1671,7 +1681,7 @@ impl Query {
                 }
 
                 if ctx.read_only
-                    && let Err(e) = validate_sql_query_read_only(&plan)
+                    && let Err(e) = validate_sql_query_read_only(&plan, ReadOnlyCaller::of(&request_context))
                 {
                     let e = find_datafusion_root(e);
                     handle_error!(
@@ -1701,31 +1711,8 @@ impl Query {
                     );
                 }
 
-                let input_tables = get_logical_plan_input_tables(&plan);
-                if input_tables
-                    .iter()
-                    .any(|tr| matches!(tr.schema(), Some(SPICE_RUNTIME_SCHEMA)))
-                {
-                    inner_span.record("runtime_query", true);
-                }
-
-                // If any of the input tables are accelerated, mark the query as accelerated
-                let mut is_accelerated = false;
-                for tr in &input_tables {
-                    if ctx.df.is_accelerated(tr).await {
-                        is_accelerated = true;
-                        break;
-                    }
-                }
-                if is_accelerated {
-                    tracker = tracker.map(|mut t| {
-                        t.is_accelerated = Some(true);
-                        t
-                    });
-                }
-
-                let datasets = Arc::new(input_tables);
-                tracker = tracker.map(|t| t.datasets(Arc::clone(&datasets)));
+                let mut datasets;
+                (datasets, tracker) = query_datasets(&ctx.df, &plan, tracker, &inner_span).await;
 
                 // Start the timer for the query execution
                 tracker = tracker.map(|mut t| {
@@ -1865,21 +1852,80 @@ impl Query {
                 } else {
                     // For regular plans, use the standard physical plan execution
                     Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
-                    let point_lookup = super::point_lookup::is_point_lookup(&plan);
-                    let template = ctx
-                        .df
-                        .federated_template_plan(&session, &request_context, &plan)
-                        .await;
+                    let engine = ctx.df.accelerator_engine.as_deref();
+                    let mut template_attempted = false;
+                    let template = ctx.df.federated_template_plan(&session, &request_context, &plan, &mut template_attempted).await;
+                    let mut point_lookup = super::point_lookup::is_point_lookup(&plan);
                     let planned = match template {
-                        Some(physical_plan) => Ok(physical_plan),
-                        None => {
-                            super::point_lookup::create_physical_plan(
-                                &mut session,
-                                &plan,
-                                point_lookup,
-                            )
-                            .await
+                        Some(physical_plan) => super::check_scanned_schemas(&plan, engine)
+                            .map(|()| physical_plan)
+                            .map_err(|source| super::point_lookup::PlanningError::Physical { source }),
+                        None => super::point_lookup::create_physical_plan_by_phase(&mut session, &plan, point_lookup, engine).await,
+                    };
+                    let planned = match planned {
+                        Err(error)
+                            if !template_attempted
+                                && let Some((sql, parameters, allowlist)) = replan_text
+                                && match &error {
+                                    super::point_lookup::PlanningError::Logical { .. } => !super::plan_matches_current_scans(&plan, engine),
+                                    super::point_lookup::PlanningError::NativeScan { .. } => true,
+                                    super::point_lookup::PlanningError::Physical { .. } => false,
+                                }
+                                && safe_to_reoptimize(&plan)
+                                && simple_read_sql(&session, &sql) =>
+                        {
+                            Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
+                            let origin = if let super::point_lookup::PlanningError::NativeScan { origin, .. } = &error {
+                                Some(Arc::clone(origin))
+                            } else {
+                                None
+                            };
+                            let original = error.into_inner();
+                            let fresh = match Self::get_plan(&ctx.df, &session, &sql, None, parameters)
+                                .await
+                                .and_then(|fresh| limit_query_rows(fresh, ctx.fetch))
+                            {
+                                Ok(fresh) => fresh,
+                                Err(error) => {
+                                    let code = match &error {
+                                        Error::UnableToExecuteQuery { source } | Error::BindingParameters { source } => ErrorCode::from(source),
+                                        _ => ErrorCode::QueryPlanningError,
+                                    };
+                                    if let Some(t) = tracker {
+                                        t.finish_with_error(&request_context, error.to_string(), code);
+                                    }
+                                    return Err(error);
+                                }
+                            };
+                            if safe_to_reoptimize(&fresh) && super::plan_matches_current_scans(&fresh, engine)
+                                && origin.as_ref().is_none_or(|provider| fresh_scan_matches(&fresh, provider, scan_schema_change(&original)))
+                            {
+                                if let Some(allowlist) = allowlist
+                                    && let Some(table) = fresh.as_table_refs().iter().find(|t| !allowlist.table_is_allowed(t))
+                                {
+                                    let error = Error::TableAccessDisallowed { table: table.to_string() };
+                                    if let Some(t) = tracker {
+                                        t.finish_with_error(&request_context, error.to_string(), ErrorCode::QueryPlanningError);
+                                    }
+                                    return Err(error);
+                                }
+                                if let Err(error) = validate_sql_query_operations(&fresh, &ctx.df)
+                                    .and_then(|()| validate_sql_query_read_only(&fresh, ReadOnlyCaller::of(&request_context)))
+                                {
+                                    handle_error!(tracker, &request_context, ErrorCode::QueryPlanningError, error, UnableToExecuteQuery)
+                                }
+                                *plan = fresh;
+                                (datasets, tracker) = query_datasets(&ctx.df, &plan, tracker, &inner_span).await;
+                                // The original lookup and key describe the old schema.
+                                cache_manager.cache_status = CacheStatus::CacheDisabled;
+                                point_lookup = super::point_lookup::is_point_lookup(&plan);
+                                Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
+                                super::point_lookup::create_physical_plan(&mut session, &plan, point_lookup).await
+                            } else {
+                                Err(original)
+                            }
                         }
+                        result => result.map_err(super::point_lookup::PlanningError::into_inner),
                     };
                     let mut physical_plan = match planned {
                         Ok(stream) => stream,
@@ -1935,6 +1981,10 @@ impl Query {
                     };
 
                     Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
+
+                    if let Err(error) = super::check_scanned_schemas(&plan, engine) {
+                        handle_error!(tracker, &request_context, ErrorCode::QueryPlanningError, error, UnableToExecuteQuery)
+                    }
 
                     let stream = match execute_stream_preserving_output_order(
                         Arc::clone(&physical_plan),
@@ -2254,7 +2304,8 @@ impl Query {
             return Err(e);
         }
         if self.read_only
-            && let Err(e) = validate_sql_query_read_only(&plan)
+            && let Err(e) =
+                validate_sql_query_read_only(&plan, ReadOnlyCaller::of(&request_context))
         {
             let e = find_datafusion_root(e);
             self.handle_schema_error(&request_context, &e);
@@ -2360,7 +2411,7 @@ fn parameter_schema_for_plan(plan: &LogicalPlan) -> Result<Option<Schema>, DataF
 /// Only the logged copy is collapsed — the body keeps what the engine wrote —
 /// and a message with nothing to collapse is borrowed, so the common path does
 /// not allocate.
-pub(crate) fn single_line(message: &str) -> Cow<'_, str> {
+pub fn single_line(message: &str) -> Cow<'_, str> {
     if message.contains(char::is_control) {
         Cow::Owned(
             message
@@ -3057,6 +3108,262 @@ fn collect_physical_plan_metrics(plan: &dyn ExecutionPlan, totals: &mut Physical
     }
 }
 
+async fn query_datasets(
+    df: &DataFusion,
+    plan: &LogicalPlan,
+    tracker: Option<QueryTracker>,
+    span: &Span,
+) -> (
+    Arc<std::collections::HashSet<TableReference>>,
+    Option<QueryTracker>,
+) {
+    let datasets = Arc::new(get_logical_plan_input_tables(plan));
+    span.record(
+        "runtime_query",
+        datasets
+            .iter()
+            .any(|t| matches!(t.schema(), Some(SPICE_RUNTIME_SCHEMA))),
+    );
+    let mut accelerated = false;
+    for table in datasets.iter() {
+        if df.is_accelerated(table).await {
+            accelerated = true;
+            break;
+        }
+    }
+    let tracker = tracker.map(|mut t| {
+        t.is_accelerated = accelerated.then_some(true);
+        t.datasets(Arc::clone(&datasets))
+    });
+    (datasets, tracker)
+}
+
+pub(super) fn scan_schema_change(
+    error: &DataFusionError,
+) -> Option<&runtime_datafusion::error::ScanSchemaChanged> {
+    let DataFusionError::External(inner) = error.find_root() else {
+        return None;
+    };
+    inner.downcast_ref()
+}
+
+/// Only a single direct scan can vouch for everything that physical preparation
+/// has done. A read-discovery walk can pass through routers and effectful layers.
+fn single_scan(plan: &LogicalPlan) -> Option<&datafusion::logical_expr::logical_plan::TableScan> {
+    // These unary read nodes are the only accepted paths. Walking a join or a
+    // subquery to pick the first matching table would ignore other scans.
+    let mut current = plan;
+    loop {
+        if let LogicalPlan::TableScan(scan) = current {
+            return Some(scan);
+        }
+        let inputs = current.inputs();
+        let [input] = inputs.as_slice() else {
+            return None;
+        };
+        current = input;
+    }
+}
+
+pub(super) fn repeatable_scan_origin(
+    plan: &LogicalPlan,
+    optimized: &LogicalPlan,
+    engine: &dyn data_accelerator_api::DataAccelerator,
+) -> Option<Arc<dyn datafusion::catalog::TableProvider>> {
+    if !safe_to_reoptimize(plan) || !safe_to_reoptimize(optimized) {
+        return None;
+    }
+    let scan = single_scan(plan)?;
+    if !Arc::ptr_eq(&scan.source, &single_scan(optimized)?.source) {
+        return None;
+    }
+    let provider = datafusion::datasource::source_as_provider(&scan.source).ok()?;
+    let raw = direct_scan_origin(&provider)?;
+    engine
+        .supports_scan_replanning(raw.as_ref())
+        .then(|| Arc::clone(raw))
+}
+
+fn fresh_scan_matches(
+    plan: &LogicalPlan,
+    origin: &Arc<dyn datafusion::catalog::TableProvider>,
+    change: Option<&runtime_datafusion::error::ScanSchemaChanged>,
+) -> bool {
+    let Some(scan) = single_scan(plan) else {
+        return false;
+    };
+    let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source) else {
+        return false;
+    };
+    let matches = |left: &arrow_schema::Field, right: &arrow_schema::Field| {
+        left.name() == right.name()
+            && left.data_type() == right.data_type()
+            && left.is_nullable() == right.is_nullable()
+    };
+    let native_schema = origin.schema();
+    direct_scan_origin(&provider).is_some_and(|raw| Arc::ptr_eq(raw, origin))
+        && scan.projected_schema.fields().iter().all(|bound| {
+            native_schema
+                .field_with_name(bound.name())
+                .is_ok_and(|live| matches(bound, live))
+        })
+        && change.is_none_or(|changed| {
+            changed.captured.fields().iter().all(|expected| {
+                scan.projected_schema
+                    .fields()
+                    .iter()
+                    .any(|bound| matches(bound, expected))
+            })
+        })
+}
+
+pub(super) fn direct_scan_origin(
+    mut provider: &Arc<dyn datafusion::catalog::TableProvider>,
+) -> Option<&Arc<dyn datafusion::catalog::TableProvider>> {
+    loop {
+        if let Some(adaptor) =
+            provider.downcast_ref::<datafusion_federation::FederatedTableProviderAdaptor>()
+        {
+            provider = adaptor.table_provider.as_ref()?;
+        } else if let Some(layer) = provider.downcast_ref::<spice_table::SpiceTable>() {
+            if let Some(accelerated) = layer.layer_as::<crate::accelerated::AcceleratedTable>() {
+                provider = accelerated.direct_scan_provider()?;
+            } else if let Some(poly) = layer.layer_as::<data_components::poly::PolyTableProvider>()
+            {
+                // Cayenne attaches accelerator metadata with a read/write split
+                // whose two routes point to the very same storage provider.
+                let below = layer.below();
+                if !poly.routes_only_to(below) {
+                    return None;
+                }
+                provider = below;
+            } else {
+                layer.layer_as::<data_components::MetadataEnrichedTableProvider>()?;
+                provider = layer.below();
+            }
+        } else {
+            return Some(provider);
+        }
+    }
+}
+
+/// A table function can be lowered to a normal table scan, losing its origin.
+fn simple_read_sql(session: &SessionState, sql: &str) -> bool {
+    use datafusion::sql::{
+        parser::Statement,
+        sqlparser::ast::{self, Visit, Visitor},
+    };
+    use std::ops::ControlFlow;
+    struct BaseTables;
+    impl Visitor for BaseTables {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+            if let ast::Expr::Function(call) = expr
+                && !matches!(
+                    call.name.to_string().to_ascii_lowercase().as_str(),
+                    "arrow_typeof" | "count" | "max" | "coalesce" | "concat" | "replace"
+                )
+            {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_table_factor(&mut self, factor: &ast::TableFactor) -> ControlFlow<()> {
+            if matches!(
+                factor,
+                ast::TableFactor::Table { args: None, .. }
+                    | ast::TableFactor::Derived { .. }
+                    | ast::TableFactor::NestedJoin { .. }
+            ) {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        }
+    }
+    matches!(super::planner::parse_sql_statement(sql, session), Ok(Statement::Statement(s))
+        if matches!(s.as_ref(), ast::Statement::Query(_)) && s.visit(&mut BaseTables).is_continue())
+}
+
+/// Only expressions whose optimization cannot invoke a user function may be repeated.
+/// Check the implementation of `arrow_typeof`: a session can shadow its name.
+pub(super) fn safe_to_reoptimize(plan: &LogicalPlan) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::logical_expr::Expr;
+    let mut safe = true;
+    let walk = plan.apply_with_subqueries(|node| {
+        safe &= match node {
+            LogicalPlan::Aggregate(_)
+            | LogicalPlan::Projection(_)
+            | LogicalPlan::Filter(_)
+            | LogicalPlan::Sort(_)
+            | LogicalPlan::Limit(_)
+            | LogicalPlan::SubqueryAlias(_) => true,
+            LogicalPlan::TableScan(scan) => {
+                scan.source.table_type() == datafusion::datasource::TableType::Base
+                    && scan.source.get_logical_plan().is_none()
+            }
+            _ => false,
+        };
+        if safe {
+            node.apply_expressions(|e| {
+                e.apply(|expr| {
+                    safe &= match expr {
+                        Expr::Case(_)
+                        | Expr::Alias(_)
+                        | Expr::Column(_)
+                        | Expr::Literal(_, _)
+                        | Expr::BinaryExpr(_)
+                        | Expr::Cast(_)
+                        | Expr::TryCast(_)
+                        | Expr::IsNull(_)
+                        | Expr::IsNotNull(_) => true,
+                        Expr::ScalarFunction(f) => {
+                            let implementation = f.func.inner();
+                            implementation
+                                .is::<datafusion::functions::core::arrowtypeof::ArrowTypeOfFunc>()
+                                || implementation
+                                    .is::<datafusion::functions::core::coalesce::CoalesceFunc>()
+                                || implementation
+                                    .is::<datafusion::functions::string::concat::ConcatFunc>()
+                                || implementation
+                                    .is::<datafusion_spark::function::string::concat::SparkConcat>()
+                                || implementation
+                                    .is::<datafusion::functions::string::replace::ReplaceFunc>()
+                                || super::output_reservation::is_reserved_replace(
+                                    implementation.as_ref(),
+                                )
+                                || runtime_datafusion::checked_arithmetic::is_checked_integer_op(
+                                    implementation.as_ref(),
+                                )
+                        }
+                        Expr::AggregateFunction(f) => {
+                            f.func
+                                .inner()
+                                .is::<datafusion::functions_aggregate::count::Count>()
+                                || f.func
+                                    .inner()
+                                    .is::<datafusion::functions_aggregate::min_max::Max>()
+                        }
+                        _ => false,
+                    };
+                    Ok(if safe {
+                        TreeNodeRecursion::Continue
+                    } else {
+                        TreeNodeRecursion::Stop
+                    })
+                })
+            })?;
+        }
+        Ok(if safe {
+            TreeNodeRecursion::Continue
+        } else {
+            TreeNodeRecursion::Stop
+        })
+    });
+    walk.is_ok() && safe
+}
+
 fn execute_stream_preserving_output_order(
     plan: Arc<dyn ExecutionPlan>,
     context: Arc<TaskContext>,
@@ -3184,7 +3491,8 @@ fn write_to_json_bytes_with_arrow(
 /// buffered responses. The buffer can be drained incrementally via
 /// `writer.get_mut()` to stream the array batch-by-batch (see the HTTP `/v1/sql`
 /// streaming path).
-pub(crate) fn json_array_writer() -> arrow_json::Writer<Vec<u8>, JsonArray> {
+#[must_use]
+pub fn json_array_writer() -> arrow_json::Writer<Vec<u8>, JsonArray> {
     arrow_json::WriterBuilder::new()
         .with_explicit_nulls(true)
         .build::<Vec<u8>, JsonArray>(Vec::new())
@@ -3197,7 +3505,8 @@ fn record_batch_has_union_columns(batch: &RecordBatch) -> bool {
 /// Returns `true` when any (possibly nested) field in `schema` is a union type.
 /// Union columns aren't rendered by the arrow-json array writer, so responses
 /// containing them fall back to the buffered JSON path.
-pub(crate) fn schema_has_union_columns(schema: &arrow::datatypes::Schema) -> bool {
+#[must_use]
+pub fn schema_has_union_columns(schema: &arrow::datatypes::Schema) -> bool {
     schema
         .fields()
         .iter()
@@ -3899,6 +4208,568 @@ mod tests {
         let target = extract_dml_target_table(&plan).expect("should find MERGE target");
         assert_eq!(target.to_string(), "catalog.schema.target");
         assert!(is_dml_extension(&plan));
+    }
+
+    /// A schema publisher flips between SQL binding and logical optimization. Only the
+    /// publication is scripted: both optimizer passes, parameter binding, physical
+    /// planning and execution are the runtime's, and both generations have real rows.
+    #[tokio::test]
+    async fn read_rebinds_widened_column_before_physical_planning() {
+        use arrow::array::{Float64Array, Int32Array};
+        use datafusion::catalog::{Session, TableProvider};
+        use datafusion::common::config::ConfigOptions;
+        use datafusion::datasource::{MemTable, TableType};
+        use datafusion::optimizer::AnalyzerRule;
+        use futures::TryStreamExt;
+
+        #[derive(Debug)]
+        struct Published {
+            current: parking_lot::RwLock<Arc<MemTable>>,
+            widened: Arc<MemTable>,
+        }
+        #[async_trait::async_trait]
+        impl TableProvider for Published {
+            fn schema(&self) -> arrow::datatypes::SchemaRef {
+                self.current.read().schema()
+            }
+            fn table_type(&self) -> TableType {
+                TableType::Base
+            }
+            async fn scan(
+                &self,
+                state: &dyn Session,
+                projection: Option<&Vec<usize>>,
+                filters: &[datafusion::logical_expr::Expr],
+                limit: Option<usize>,
+            ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+                let current = Arc::clone(&self.current.read());
+                current.scan(state, projection, filters, limit).await
+            }
+        }
+        impl AnalyzerRule for Published {
+            fn name(&self) -> &'static str {
+                "publish_widened_schema"
+            }
+            fn analyze(
+                &self,
+                plan: LogicalPlan,
+                _: &ConfigOptions,
+            ) -> DataFusionResult<LogicalPlan> {
+                *self.current.write() = Arc::clone(&self.widened);
+                Ok(plan)
+            }
+        }
+        fn table(values: ArrayRef) -> Arc<MemTable> {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("k", values.data_type().clone(), true),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(vec![1, 2])), values],
+            )
+            .expect("seed rows");
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("seed table"))
+        }
+        fn assert_schema_compatibility_error(error: Error) {
+            let source = error
+                .attempt_internal_datafusion_err()
+                .expect("query execution error");
+            let DataFusionError::Internal(message) = find_datafusion_root(source) else {
+                panic!("expected an internal schema compatibility error");
+            };
+            assert!(message.starts_with(
+                "Assertion failed: compatible: Failed due to a difference in schemas:"
+            ));
+            assert!(message.contains("data_type: Int32"));
+            assert!(message.contains("data_type: Float64"));
+        }
+
+        let narrow = table(Arc::new(Int32Array::from(vec![Some(1), None])));
+        let published = Arc::new(Published {
+            current: parking_lot::RwLock::new(Arc::clone(&narrow)),
+            widened: table(Arc::new(Float64Array::from(vec![Some(1.5), None]))),
+        });
+        let cache = Arc::new(
+            QueryResultsCacheProvider::try_new(&SQLResultsCacheConfig::default(), Box::new([]))
+                .expect("results cache"),
+        );
+        let df = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                Handle::current(),
+            )
+            .with_caching(Arc::new(
+                Caching::new().with_results_cache(Arc::clone(&cache)),
+            ))
+            .with_analyzer_rules(vec![Arc::<Published>::clone(&published)])
+            .build(),
+        );
+        df.ctx
+            .register_table("w", Arc::<Published>::clone(&published))
+            .expect("register changing table");
+        let sql = "SELECT id, k, arrow_typeof(k) AS t FROM w ORDER BY id";
+        // An already published result schema is part of the request contract.
+        for protocol in [Protocol::Flight, Protocol::FlightSQL] {
+            let request = Arc::new(RequestContext::builder(protocol).build());
+            let err = request
+                .scope(QueryBuilder::new(sql, Arc::clone(&df)).build().run())
+                .await
+                .expect_err("retain the advertised narrow schema");
+            assert_schema_compatibility_error(err);
+            *published.current.write() = Arc::clone(&narrow);
+        }
+        let fixed = df
+            .ctx
+            .state()
+            .create_logical_plan(sql)
+            .await
+            .expect("bind narrow schema");
+        let err = Query::from_logical_plan(&df, fixed)
+            .run()
+            .await
+            .expect_err("a fixed plan cannot be rebound");
+        assert_schema_compatibility_error(err);
+        *published.current.write() = Arc::clone(&narrow);
+
+        let query = QueryBuilder::new(sql, Arc::clone(&df))
+            .build()
+            .run()
+            .await
+            .expect("query across widening");
+        assert_eq!(query.cache_status, CacheStatus::CacheDisabled);
+        assert_eq!(query.data.schema().field(1).data_type(), &DataType::Float64);
+        let schema = query.data.schema();
+        let batches: Vec<RecordBatch> = query.data.try_collect().await.expect("read widened rows");
+        cache.run_pending_tasks().await;
+        assert_eq!(
+            cache.item_count().await,
+            0,
+            "do not store a repaired result under the initial key"
+        );
+        let batch = arrow::compute::concat_batches(&schema, &batches).expect("combine rows");
+        assert_eq!(batch.num_rows(), 2);
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("ids")
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(1), Some(2)]
+        );
+        assert_eq!(
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("k")
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(1.5), None]
+        );
+        assert_eq!(
+            batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("type names")
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some("Float64"), Some("Float64")]
+        );
+
+        // The same publication must retain bound values, row limits and table
+        // authorization when the fresh logical plan is constructed.
+        // The output type of this aggregate is fixed. Even if optimization
+        // succeeds, binding its input against the old type must not truncate 1.5.
+        *published.current.write() = Arc::clone(&narrow);
+        let invariant = QueryBuilder::new(
+            "SELECT count(*) FILTER (WHERE id = 1 AND CAST(k AS DOUBLE) IS DISTINCT FROM 1.5) AS bad FROM w",
+            Arc::clone(&df),
+        ).build().run().await.expect("fresh binding for fixed output");
+        let result_schema = invariant.data.schema();
+        let batches: Vec<RecordBatch> = invariant
+            .data
+            .try_collect()
+            .await
+            .expect("aggregate answer");
+        let row =
+            arrow::compute::concat_batches(&result_schema, &batches).expect("single aggregate");
+        assert_eq!(row.num_rows(), 1);
+        assert_eq!(
+            row.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("bad row count")
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(0)]
+        );
+
+        *published.current.write() = narrow;
+        let allowlist = ResolvedTableAwareAllowlist::with_defaults(
+            crate::datafusion::SPICE_DEFAULT_CATALOG,
+            crate::datafusion::SPICE_DEFAULT_SCHEMA,
+        )
+        .with_table_patterns(vec!["w".to_string()])
+        .expect("allow the source table");
+        let parameters = convert_json_to_param_values(json!([40])).expect("bound offset");
+        let result = QueryBuilder::new(
+            "SELECT id + CAST($1 AS BIGINT) AS shifted, k, arrow_typeof(k) AS t FROM w ORDER BY id",
+            df,
+        )
+        .parameters(Some(parameters))
+        .fetch(1)
+        .allow_tables(allowlist)
+        .build()
+        .run()
+        .await
+        .expect("rebind with parameters, row limit and authorization");
+        let schema = result.data.schema();
+        let batches: Vec<RecordBatch> = result.data.try_collect().await.expect("read limited rows");
+        let batch =
+            arrow::compute::concat_batches(&schema, &batches).expect("combine limited rows");
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("shifted id")
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(41)]
+        );
+        assert_eq!(
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("wide value")
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(1.5)]
+        );
+        assert_eq!(
+            batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("wide type")
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some("Float64")]
+        );
+    }
+
+    #[tokio::test]
+    async fn production_replanning_recognizes_live_schema_diagnostic_reads() {
+        let df = DataFusionBuilder::new(
+            RuntimeStatus::new(),
+            Arc::new(AcceleratorEngineRegistry::new()),
+            Handle::current(),
+        )
+        .accelerator_engine(Some(Arc::new(
+            accelerator_cayenne::CayenneAccelerator::default(),
+        )))
+        .build();
+        df.ctx
+            .register_batch(
+                "w",
+                RecordBatch::try_from_iter([
+                    ("id", Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef),
+                    (
+                        "k",
+                        Arc::new(arrow::array::Int32Array::from(vec![
+                            Some(10),
+                            Some(20),
+                            Some(30),
+                        ])) as ArrayRef,
+                    ),
+                ])
+                .expect("pre-widening rows"),
+            )
+            .expect("table");
+        let state = df.ctx.state();
+        let (one_column, _) = df
+            .create_logical_plan(&state, "SELECT k FROM w", None)
+            .await
+            .expect("control query");
+        assert!(safe_to_reoptimize(&one_column));
+        for (name, sql) in [
+            ("observed", "SELECT 100 * count(*) FILTER (WHERE id = 4 AND arrow_typeof(k) IS DISTINCT FROM 'Float64')
+               + count(*) FILTER (WHERE id = 4 AND CAST(k AS DOUBLE) IS DISTINCT FROM 1.5) AS bad
+          FROM w"),
+            ("raw_row", "SELECT replace(COALESCE(max(CASE WHEN id = 4 THEN
+                concat(arrow_typeof(k), '|', CAST(CAST(k AS DOUBLE) AS VARCHAR))
+              END), 'Float64|1.5'), 'Float64|1.5', 'ok') AS observed
+            FROM w"),
+        ] {
+            assert!(simple_read_sql(&state, sql), "SQL syntax: {name}");
+            let (bound, _) = df
+                .create_logical_plan(&state, sql, None)
+                .await
+                .expect("bind read");
+            let optimized = state.optimize(&bound).expect("optimize read");
+            for (phase, plan) in [("bound", &bound), ("optimized", &optimized)] {
+                assert!(
+                    safe_to_reoptimize(plan),
+                    "{name}/{phase}: {}",
+                    plan.display_indent_schema(),
+                );
+            }
+        }
+    }
+
+    /// Native-provider identity, schema masking and an opaque intervening layer
+    /// decide whether a completed scan can be planned again.
+    #[tokio::test]
+    async fn native_replanning_requires_one_exact_provider_and_current_bound_fields() {
+        use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, classify};
+        use cayenne::{
+            CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog,
+            metadata::CreateTableOptions,
+        };
+        use data_accelerator_api::DataAccelerator;
+        use datafusion::catalog::TableProvider;
+
+        let ctx = SessionContext::new();
+        let tmp = tempfile::tempdir().expect("local catalog");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!("sqlite://{}/cayenne.db", tmp.path().display()))
+                .expect("catalog"),
+        );
+        catalog.init().await.expect("initialize catalog");
+        let narrow = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
+        let wide = Arc::new(Schema::new(vec![Field::new("k", DataType::Float64, true)]));
+        let provider = Arc::new(
+            CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+                .create(CreateTableOptions {
+                    table_name: "w".to_string(),
+                    schema: Arc::clone(&narrow),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: tmp.path().join("data").to_string_lossy().into_owned(),
+                    partition_column: None,
+                    vortex_config: cayenne::metadata::VortexConfig::default(),
+                })
+                .await
+                .expect("native storage"),
+        );
+        provider.init_scan_view_cache();
+        let raw: Arc<dyn TableProvider> = Arc::<cayenne::CayenneTableProvider>::clone(&provider);
+        let other: Arc<dyn TableProvider> = Arc::new(
+            datafusion::datasource::MemTable::try_new(Arc::clone(&narrow), vec![vec![]])
+                .expect("same schema, different provider"),
+        );
+        let poly = Arc::new(
+            data_components::poly::PolyTableProvider::new_with_schema_metadata(
+                Arc::clone(&raw),
+                Arc::clone(&raw),
+                std::collections::HashMap::from([(
+                    "spice.accelerator".to_owned(),
+                    "cayenne".to_owned(),
+                )]),
+            ),
+        );
+        let same_routes = Arc::clone(&poly).into_table();
+        let wrong_below = spice_table::SpiceTable::over(poly, Arc::clone(&other));
+        let split_routes = Arc::new(data_components::poly::PolyTableProvider::new(
+            Arc::clone(&raw),
+            other,
+        ))
+        .into_table();
+        for (name, table) in [
+            ("same_routes", same_routes),
+            ("wrong_below", wrong_below),
+            ("split_routes", split_routes),
+        ] {
+            ctx.register_table(name, table).expect("poly table");
+        }
+        let wrapped = spice_table::SpiceTable::over(
+            Arc::new(data_components::MetadataEnrichedTableProvider::new(
+                &raw,
+                std::collections::HashMap::from([(
+                    "source_owner".to_string(),
+                    "analytics".to_string(),
+                )]),
+            )),
+            Arc::clone(&raw),
+        );
+        let opaque = spice_table::SpiceTable::over(
+            Arc::new(spice_table::IndexLayer::new()),
+            Arc::clone(&raw),
+        );
+        ctx.register_table("w", Arc::clone(&raw))
+            .expect("native table");
+        ctx.register_table("wrapped", wrapped)
+            .expect("metadata layer");
+        ctx.register_table("opaque", opaque)
+            .expect("unknown routing");
+        let state = ctx.state();
+        let engine = accelerator_cayenne::CayenneAccelerator::default();
+        for (sql, is_single) in [
+            ("SELECT k FROM same_routes", true),
+            ("SELECT k FROM wrong_below", false),
+            ("SELECT k FROM split_routes", false),
+        ] {
+            let bound = state.create_logical_plan(sql).await.expect("poly binding");
+            let optimized = state.optimize(&bound).expect("optimized poly scan");
+            let origin = repeatable_scan_origin(&bound, &optimized, &engine);
+            if is_single {
+                assert!(Arc::ptr_eq(&origin.expect("single native route"), &raw));
+            } else {
+                assert!(origin.is_none(), "{sql} cannot certify a native scan");
+            }
+        }
+        let masked = state
+            .create_logical_plan("SELECT k FROM wrapped")
+            .await
+            .expect("narrow binding");
+        let direct = state
+            .create_logical_plan("SELECT k FROM w")
+            .await
+            .expect("direct binding");
+        let unknown = state
+            .create_logical_plan("SELECT k FROM opaque")
+            .await
+            .expect("unknown layer binding");
+        let joined = state
+            .create_logical_plan("SELECT l.k FROM w l JOIN w r ON l.k=r.k")
+            .await
+            .expect("self join");
+        assert!(engine.supports_scan_replanning(raw.as_ref()));
+        let same = repeatable_scan_origin(
+            &direct,
+            &state.optimize(&direct).expect("optimized scan"),
+            &engine,
+        )
+        .expect("one native scan");
+        assert!(Arc::ptr_eq(&same, &raw));
+        assert!(
+            repeatable_scan_origin(&direct, &masked, &engine).is_none(),
+            "different outer table sources"
+        );
+        assert!(
+            repeatable_scan_origin(&unknown, &unknown, &engine).is_none(),
+            "unknown wrapper"
+        );
+        assert!(
+            repeatable_scan_origin(&joined, &joined, &engine).is_none(),
+            "two scans"
+        );
+
+        let SchemaEvolution::Widening(evolution) = classify(
+            &narrow,
+            &wide,
+            &EvolutionContext {
+                constraint_columns: &[],
+            },
+        ) else {
+            panic!("legal widening")
+        };
+        provider
+            .evolve_schema_live(&evolution)
+            .await
+            .expect("live widening");
+        assert!(
+            crate::datafusion::plan_matches_scanned_tables(&masked),
+            "metadata layer still advertises its stored schema"
+        );
+        assert!(
+            !crate::datafusion::plan_matches_current_scans(&masked, Some(&engine)),
+            "native storage now binds Float64"
+        );
+        let fresh = state
+            .create_logical_plan("SELECT k FROM w")
+            .await
+            .expect("fresh binding");
+        let marker = runtime_datafusion::error::ScanSchemaChanged {
+            table: "w".to_owned(),
+            column: "k".to_owned(),
+            old_type: DataType::Int32,
+            new_type: DataType::Float64,
+            old_nullable: true,
+            new_nullable: true,
+            planned: narrow,
+            captured: wide,
+            origin: Some(Arc::downgrade(&raw)),
+        };
+        assert!(fresh_scan_matches(&fresh, &raw, Some(&marker)));
+        assert!(!fresh_scan_matches(&masked, &raw, Some(&marker)));
+        let foreign: Arc<dyn TableProvider> = Arc::new(
+            datafusion::datasource::MemTable::try_new(raw.schema(), vec![vec![]])
+                .expect("same schema, different provider"),
+        );
+        assert!(!fresh_scan_matches(&fresh, &foreign, Some(&marker)));
+    }
+
+    #[tokio::test]
+    async fn reoptimization_checks_function_identity_in_every_projection() {
+        use datafusion::logical_expr::{Volatility, create_udf};
+        let ctx = SessionContext::new();
+        let rows =
+            RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from(vec![1])) as ArrayRef)])
+                .expect("one row");
+        ctx.register_batch("w", rows).expect("table");
+        ctx.register_udf(create_udf(
+            "arrow_typeof",
+            vec![DataType::Int64],
+            DataType::Int64,
+            Volatility::Immutable,
+            Arc::new(|args| Ok(args[0].clone())),
+        ));
+        ctx.register_udf(create_udf(
+            "concat",
+            vec![DataType::Utf8, DataType::Utf8],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(|args| Ok(args[0].clone())),
+        ));
+        ctx.register_udf(create_udf(
+            "__spice_checked_add",
+            vec![DataType::Int64, DataType::Int64],
+            DataType::Int64,
+            Volatility::Immutable,
+            Arc::new(|args| Ok(args[0].clone())),
+        ));
+        let replace = create_udf(
+            "replace",
+            vec![DataType::Utf8, DataType::Utf8, DataType::Utf8],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(|args| Ok(args[0].clone())),
+        );
+        ctx.register_udf(replace.clone());
+        let mut state = ctx.state();
+        let pool = Arc::clone(&ctx.runtime_env().memory_pool);
+        super::super::output_reservation::reserve_argument_sized_outputs(&mut state, &pool);
+        let wrapped = state
+            .scalar_functions()
+            .get("replace")
+            .expect("reserved impostor");
+        assert!(!Arc::ptr_eq(wrapped.inner(), replace.inner()));
+        assert!(super::super::output_reservation::runs(wrapped, &replace));
+        let ctx = SessionContext::new_with_state(state);
+        for sql in [
+            "SELECT k, arrow_typeof(k) FROM w",
+            "SELECT arrow_typeof(k), k FROM w",
+            "SELECT 1 + arrow_typeof(k) FROM w",
+            "SELECT concat(CAST(k AS VARCHAR), 'suffix') FROM w",
+            "SELECT __spice_checked_add(k, 1) FROM w",
+            "SELECT replace(CAST(k AS VARCHAR), 'old', 'new') FROM w",
+            "SELECT k FROM w WHERE k IN (SELECT arrow_typeof(k) FROM w)",
+        ] {
+            let plan = ctx
+                .state()
+                .create_logical_plan(sql)
+                .await
+                .expect("logical plan");
+            assert!(!safe_to_reoptimize(&plan), "{sql}");
+        }
     }
 
     /// The ids `sql` returns through the runtime query path (runtime planner,

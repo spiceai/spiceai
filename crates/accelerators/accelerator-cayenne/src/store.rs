@@ -65,6 +65,10 @@ impl AcceleratedStore for CayenneStore {
         self.0.quiesce().await;
     }
 
+    fn refuses_work_until_reload(&self) -> bool {
+        self.0.refuses_work_until_reload()
+    }
+
     async fn begin_staged_append(
         &self,
         data: SendableRecordBatchStream,
@@ -82,12 +86,20 @@ impl AcceleratedStore for CayenneStore {
         self.0.is_durable_write_back()
     }
 
+    fn ensure_writes_allowed(&self) -> datafusion::error::Result<()> {
+        self.0.ensure_writes_allowed()
+    }
+
     async fn takes_versioned_append(&self) -> bool {
         self.0.takes_versioned_append().await
     }
 
     async fn prepare_scan_view_for_reads(&self) {
         self.0.prepare_scan_view_for_reads().await;
+    }
+
+    async fn follow_committed_revision(&self) -> Result<u64, BoxError> {
+        Ok(self.0.follow_committed_revision().await?)
     }
 
     fn snapshot_needs_in_memory_checkpoint(&self) -> bool {

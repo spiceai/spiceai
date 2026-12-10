@@ -182,9 +182,8 @@ fn adbc_driver_library(
     from: &str,
     params: Option<&std::collections::HashMap<String, crate::param::ParamValue>>,
 ) -> Option<String> {
-    let connector = from
-        .split_once(':')
-        .map_or(from, |(connector, _)| connector);
+    let connector =
+        crate::component::find_first_delimiter(from).map_or(from, |(pos, _)| &from[..pos]);
     if !connector.eq_ignore_ascii_case("adbc") {
         return None;
     }
@@ -307,6 +306,21 @@ mod tests {
                 component.name()
             );
         }
+    }
+
+    /// The runtime loads `from: adbc/orders` with the ADBC connector, as it does
+    /// `adbc:orders`, so its driver path is classified the same way.
+    #[test]
+    fn an_adbc_source_named_before_a_slash_loads_its_driver_path() {
+        let dataset: Dataset = from_yaml(
+            "from: adbc/orders\nname: orders\nparams:\n  adbc_driver_path: /opt/drivers/libx.so\n",
+        );
+        let catalog: Catalog =
+            from_yaml("from: adbc/c\nname: c\nparams:\n  adbc_driver_path: /opt/drivers/libx.so\n");
+        let library = Some(HostProgram::NativeLibrary("/opt/drivers/libx.so".into()));
+
+        assert_eq!(host_program(ComponentRef::Dataset(&dataset)), library);
+        assert_eq!(host_program(ComponentRef::Catalog(&catalog)), library);
     }
 
     #[test]

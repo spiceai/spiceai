@@ -20,6 +20,13 @@ limitations under the License.
 //! The identity is stable across restarts, so it tells instances apart but not
 //! two runs of one instance. [`process_id`] tells runs apart: a feature that
 //! records which process holds shared state pairs the identity with it.
+//!
+//! On Kubernetes a restarted pod keeps its identity but its new process has a
+//! new [`process_id`], so a lease its killed predecessor held is another
+//! process's: it goes unrenewed until it lapses, unless the predecessor
+//! released it on a graceful shutdown. Setting [`SPICE_INSTANCE_ID`] (for
+//! example to the pod name) gives each pod a stable, unique identity, but does
+//! not close that gap.
 
 use std::sync::LazyLock;
 
