@@ -12421,7 +12421,7 @@ impl CayenneTableProvider {
     /// # Errors
     ///
     /// The catalog's error when the outcome cannot be read within that time.
-    async fn manifest_names_every_file<'n>(
+    pub(super) async fn manifest_names_every_file<'n>(
         &self,
         snapshot_id: &str,
         mut names: impl Iterator<Item = &'n str>,
@@ -51178,7 +51178,7 @@ impl CayenneTableProvider {
     async fn publish_inline_flush_staged(
         &self,
         staging_snapshot_id: &str,
-        encoded_files: &[String],
+        encoded_files: &[(String, u64)],
         capture: &InlineFlushCapture,
     ) -> Result<()> {
         let table_id = self.table_metadata.table_id.clone();
@@ -51186,13 +51186,17 @@ impl CayenneTableProvider {
             .uncommitted_files
             .final_key_directory(staging_snapshot_id);
         let target_snapshot_id = self.get_current_snapshot_id();
+        let encoded_names: Vec<String> = encoded_files
+            .iter()
+            .map(|(name, _size)| name.clone())
+            .collect();
         if final_key_directory.is_none()
             && let Err(error) = self
                 .write_inline_flush_staging_wal(
                     staging_snapshot_id,
                     &target_snapshot_id,
                     &capture.entry_ids,
-                    encoded_files,
+                    &encoded_names,
                 )
                 .await
         {
@@ -51285,17 +51289,33 @@ impl CayenneTableProvider {
                 }
             }
         } else {
+            // The files are named in the target's manifest by the commit that
+            // removes the entries their rows came from: recovery moves a staged
+            // flush's files only once that manifest names them, the proof that
+            // this flush's own commit landed. An entry that is gone proves
+            // nothing, since another commit may have removed it.
             match self
-                .catalog
-                .commit_mem_tier_durable(capture.removal(&table_id))
+                .staged_inline_flush_manifest_rows(
+                    &target_snapshot_id,
+                    encoded_files,
+                    &staged_digests,
+                )
                 .await
             {
-                Ok(()) => self
-                    .catalog
-                    .commit_pending_for(&table_id)
-                    .await
-                    .map_err(|source| Error::Catalog { source }),
-                Err(source) => Err(Error::Catalog { source }),
+                Err(error) => Err(error),
+                Ok(manifest_files) => {
+                    let mut commit = capture.removal(&table_id);
+                    commit.requires_current_snapshot = Some(target_snapshot_id.clone());
+                    commit.manifest_files = manifest_files;
+                    match self.catalog.commit_mem_tier_durable(commit).await {
+                        Ok(()) => self
+                            .catalog
+                            .commit_pending_for(&table_id)
+                            .await
+                            .map_err(|source| Error::Catalog { source }),
+                        Err(source) => Err(self.current_snapshot_commit_error(source)),
+                    }
+                }
             }
         };
         if let Err(error) = committed {
@@ -51378,18 +51398,6 @@ impl CayenneTableProvider {
             );
         }
         drop(fence);
-        // The rows are already visible, so a failure here does not fail the
-        // flush: post-write maintenance records the files, hashing them then.
-        if let Err(error) = self
-            .record_staged_plain_append_digests(&target_snapshot_id, staged_digests)
-            .await
-        {
-            tracing::debug!(
-                table = %self.table_metadata.table_name,
-                %error,
-                "Failed to record the digests of a published inline flush's data files; post-write maintenance records them"
-            );
-        }
         Ok(())
     }
 
@@ -51411,15 +51419,39 @@ impl CayenneTableProvider {
         }
     }
 
-    /// The data files under a local staging directory, by name. A missing
-    /// directory lists none, which the staging WAL then refuses to publish.
-    async fn staged_data_files(&self, staging_snapshot_id: &str) -> Result<Vec<String>> {
-        Ok(self
-            .list_snapshot_files_with_sizes_local(staging_snapshot_id)
-            .await?
-            .into_iter()
-            .map(|(name, _size)| name)
-            .collect())
+    /// The manifest rows a staged inline flush's commit records for the files
+    /// it staged, named as they are in `target_snapshot_id` once moved there,
+    /// with the digests [`Self::hash_staged_plain_append`] computed in staging
+    /// (a rename keeps a file's bytes).
+    async fn staged_inline_flush_manifest_rows(
+        &self,
+        target_snapshot_id: &str,
+        encoded_files: &[(String, u64)],
+        staged_digests: &[(String, u64, String)],
+    ) -> Result<Vec<SnapshotFile>> {
+        let _prehashed = PrehashedDigests {
+            digests: Arc::clone(&self.prehashed_digests),
+            snapshot_id: target_snapshot_id.to_string(),
+        };
+        {
+            let mut prehashed = self.prehashed_digests.lock();
+            for (file_name, _size, digest) in staged_digests {
+                prehashed.insert(
+                    (target_snapshot_id.to_string(), file_name.clone()),
+                    digest.clone(),
+                );
+            }
+        }
+        self.manifest_rows_of(target_snapshot_id, encoded_files)
+            .await
+    }
+
+    /// The data files under a local staging directory, with their sizes. A
+    /// missing directory lists none, which the staging WAL then refuses to
+    /// publish.
+    async fn staged_data_files(&self, staging_snapshot_id: &str) -> Result<Vec<(String, u64)>> {
+        self.list_snapshot_files_with_sizes_local(staging_snapshot_id)
+            .await
     }
 
     /// How many of `entry_ids` are still in the inline corpus.
@@ -57795,9 +57827,9 @@ enum StagedInlineFlushFile {
     Staged {
         staging_snapshot_id: String,
         registration: InlineFlushStagingRegistration,
-        /// The data files the encode left under `_staging/`; empty for a file
-        /// written at its final key.
-        encoded_files: Vec<String>,
+        /// The data files the encode left under `_staging/`, with their sizes;
+        /// empty for a file written at its final key.
+        encoded_files: Vec<(String, u64)>,
     },
 }
 

@@ -1360,8 +1360,10 @@ impl PreparedStagedAppend {
 ///
 /// Written to `_staging/<id>/_wal.json` after all data files are staged but
 /// before the move-to-snapshot operation begins. Records the intent so that
-/// an interrupted move can be detected on the next table open.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+/// an interrupted move can be detected on the next table open. Stored as a
+/// [`StagingWalRecord`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(into = "StagingWalRecord", try_from = "StagingWalRecord")]
 pub(crate) struct StagingWal {
     /// The table this WAL entry belongs to.
     pub table_name: String,
@@ -1369,7 +1371,6 @@ pub(crate) struct StagingWal {
     pub target_snapshot: String,
     /// Whether `target_snapshot` is the table's active snapshot or a protected
     /// replacement snapshot that will be published separately after recovery or finalize.
-    #[serde(default)]
     pub target_kind: StagingWalTargetKind,
     /// Names of the data files in the staging directory.
     pub staged_files: Vec<String>,
@@ -1377,12 +1378,88 @@ pub(crate) struct StagingWal {
     pub created_at: String,
     /// The inline entries whose rows the staged files hold, when they are an
     /// inline flush's file. Such an append commits with the metastore
-    /// transaction that removes these entries, not with the move: recovery
-    /// moves the files only when none of the entries remains, and discards
-    /// them while all of them do. Empty for every other append, and then left
-    /// out of the record.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// transaction that removes these entries and names the staged files in
+    /// the target's manifest, not with the move: recovery moves the files only
+    /// when that manifest names them, and discards them otherwise. Empty for
+    /// every other append.
     pub replaces_inlined: Vec<String>,
+}
+
+/// A [`StagingWal`] as `_wal.json` stores it.
+///
+/// An inline flush's record names its target kind `inline_flush`, a value no
+/// build that predates [`StagingWal::replaces_inlined`] reads. Such a build
+/// would read the record as an append to finish, and publish its file while the
+/// metastore may still hold the same rows inline. It refuses the table's writes
+/// instead, as it does for any record it cannot read, until a build that reads
+/// the record recovers it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StagingWalRecord {
+    table_name: String,
+    target_snapshot: String,
+    #[serde(default)]
+    target_kind: StagingWalRecordKind,
+    staged_files: Vec<String>,
+    created_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replaces_inlined: Vec<String>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StagingWalRecordKind {
+    #[default]
+    CurrentSnapshot,
+    ProtectedSnapshot,
+    /// [`StagingWalTargetKind::CurrentSnapshot`], for an inline flush's file.
+    InlineFlush,
+}
+
+impl From<StagingWal> for StagingWalRecord {
+    fn from(wal: StagingWal) -> Self {
+        let target_kind = match wal.target_kind {
+            StagingWalTargetKind::CurrentSnapshot if !wal.replaces_inlined.is_empty() => {
+                StagingWalRecordKind::InlineFlush
+            }
+            StagingWalTargetKind::CurrentSnapshot => StagingWalRecordKind::CurrentSnapshot,
+            StagingWalTargetKind::ProtectedSnapshot => StagingWalRecordKind::ProtectedSnapshot,
+        };
+        Self {
+            table_name: wal.table_name,
+            target_snapshot: wal.target_snapshot,
+            target_kind,
+            staged_files: wal.staged_files,
+            created_at: wal.created_at,
+            replaces_inlined: wal.replaces_inlined,
+        }
+    }
+}
+
+impl TryFrom<StagingWalRecord> for StagingWal {
+    type Error = &'static str;
+
+    fn try_from(record: StagingWalRecord) -> std::result::Result<Self, Self::Error> {
+        let inline_flush = matches!(record.target_kind, StagingWalRecordKind::InlineFlush);
+        if inline_flush == record.replaces_inlined.is_empty() {
+            return Err(
+                "a staging WAL names inline entries if and only if it is an inline flush's",
+            );
+        }
+        let target_kind = match record.target_kind {
+            StagingWalRecordKind::CurrentSnapshot | StagingWalRecordKind::InlineFlush => {
+                StagingWalTargetKind::CurrentSnapshot
+            }
+            StagingWalRecordKind::ProtectedSnapshot => StagingWalTargetKind::ProtectedSnapshot,
+        };
+        Ok(Self {
+            table_name: record.table_name,
+            target_snapshot: record.target_snapshot,
+            target_kind,
+            staged_files: record.staged_files,
+            created_at: record.created_at,
+            replaces_inlined: record.replaces_inlined,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
@@ -2405,43 +2482,30 @@ impl CayenneTableProvider {
             }
 
             // An inline flush's file commits with the metastore transaction that
-            // removes the inline entries it holds, not with its move: discard it
-            // while every entry is still inline, finish its move once none is.
+            // removes the inline entries it holds and names the file in the
+            // target's manifest, not with its move. The file's name is unique to
+            // its write, so a manifest that names every staged file is this
+            // flush's own commit: its move is finished. Otherwise the flush never
+            // committed and its file is discarded, even when its entries are
+            // gone, since a later flush or a delete may have removed them.
             let recovering_inline_flush = !wal.replaces_inlined.is_empty();
             if recovering_inline_flush {
-                let present: std::collections::HashSet<String> = self
-                    .metadata_catalog()
-                    .get_inlined_data(self.table_id())
-                    .await?
-                    .into_iter()
-                    .map(|entry| entry.inlined_id)
-                    .collect();
-                let remaining = wal
-                    .replaces_inlined
-                    .iter()
-                    .filter(|id| present.contains(*id))
-                    .count();
-                if remaining == wal.replaces_inlined.len() {
+                let committed = self
+                    .manifest_names_every_file(
+                        &wal.target_snapshot,
+                        wal.staged_files.iter().map(String::as_str),
+                    )
+                    .await
+                    .map_err(|source| super::Error::Catalog { source })?;
+                if !committed {
                     tracing::debug!(
                         table = table_name.as_str(),
                         staging_snapshot_id = staging_snapshot_id.as_str(),
-                        "Discarding an inline flush's staged file: the flush never committed, so its rows are still inline"
+                        "Discarding an inline flush's staged file: the flush never committed"
                     );
                     self.clear_staging_snapshot_dir(&staging_snapshot_id)
                         .await?;
                     continue;
-                }
-                if remaining != 0 {
-                    return Err(Error::IncompleteWrite {
-                        table: table_name,
-                        message: format!(
-                            "A previous inline flush of {} file(s) to '{}' (started at {}) was interrupted, and {remaining} of the {} inline entries it replaces are still in the metastore, so whether it committed cannot be decided. Automated recovery refused to avoid losing or duplicating rows. Manual resolution is required. The WAL file is located at '{wal_location}'.{extra}",
-                            wal.staged_files.len(),
-                            wal.target_snapshot,
-                            wal.created_at,
-                            wal.replaces_inlined.len(),
-                        ),
-                    });
                 }
             }
 
@@ -3131,5 +3195,94 @@ impl CayenneTableProvider {
         }
 
         Ok(wals)
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::{StagingWal, StagingWalTargetKind};
+
+    /// The staging WAL record of the builds before inline flushes staged their
+    /// files: no `replaces_inlined`, and two target kinds.
+    #[derive(Debug, serde::Deserialize)]
+    #[expect(dead_code, reason = "only whether the record parses is asserted")]
+    struct EarlierStagingWal {
+        table_name: String,
+        target_snapshot: String,
+        #[serde(default)]
+        target_kind: EarlierTargetKind,
+        staged_files: Vec<String>,
+        created_at: String,
+    }
+
+    #[derive(Debug, Default, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum EarlierTargetKind {
+        #[default]
+        CurrentSnapshot,
+        ProtectedSnapshot,
+    }
+
+    fn wal(replaces_inlined: &[&str]) -> StagingWal {
+        StagingWal {
+            table_name: "logs".to_string(),
+            target_snapshot: "s1".to_string(),
+            target_kind: StagingWalTargetKind::CurrentSnapshot,
+            staged_files: vec!["a.vortex".to_string()],
+            created_at: "2026-12-10T00:00:00Z".to_string(),
+            replaces_inlined: replaces_inlined.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    /// An append's record is the record earlier builds wrote and read. An inline
+    /// flush's names a target kind they do not know, so they refuse it rather
+    /// than finish it as an append; this build reads both back as written.
+    #[test]
+    fn an_inline_flush_record_is_one_earlier_builds_refuse() {
+        let append = serde_json::to_string(&wal(&[])).expect("serialize an append's record");
+        assert_eq!(
+            append,
+            r#"{"table_name":"logs","target_snapshot":"s1","target_kind":"current_snapshot","staged_files":["a.vortex"],"created_at":"2026-12-10T00:00:00Z"}"#
+        );
+        let flush = serde_json::to_string(&wal(&["e1", "e2"])).expect("serialize a flush's record");
+        assert_eq!(
+            flush,
+            r#"{"table_name":"logs","target_snapshot":"s1","target_kind":"inline_flush","staged_files":["a.vortex"],"created_at":"2026-12-10T00:00:00Z","replaces_inlined":["e1","e2"]}"#
+        );
+
+        assert!(serde_json::from_str::<EarlierStagingWal>(&append).is_ok());
+        let refused = serde_json::from_str::<EarlierStagingWal>(&flush)
+            .expect_err("an earlier build must not read an inline flush's record");
+        assert!(
+            refused
+                .to_string()
+                .contains("unknown variant `inline_flush`"),
+            "{refused}"
+        );
+
+        let read: StagingWal = serde_json::from_str(&flush).expect("read a flush's record");
+        assert_eq!(read.target_kind, StagingWalTargetKind::CurrentSnapshot);
+        assert_eq!(read.replaces_inlined, ["e1", "e2"]);
+        let read: StagingWal = serde_json::from_str(&append).expect("read an append's record");
+        assert!(read.replaces_inlined.is_empty());
+    }
+
+    /// A record whose kind and entries disagree is not one this build wrote, so
+    /// it is not read as either kind.
+    #[test]
+    fn a_record_whose_kind_and_entries_disagree_is_refused() {
+        for record in [
+            r#"{"table_name":"logs","target_snapshot":"s1","target_kind":"inline_flush","staged_files":[],"created_at":"t"}"#,
+            r#"{"table_name":"logs","target_snapshot":"s1","target_kind":"current_snapshot","staged_files":[],"created_at":"t","replaces_inlined":["e1"]}"#,
+        ] {
+            let refused = serde_json::from_str::<StagingWal>(record)
+                .expect_err("a record whose kind and entries disagree");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("names inline entries if and only if it is an inline flush's"),
+                "{refused}"
+            );
+        }
     }
 }
