@@ -18,15 +18,15 @@ limitations under the License.
 //! subquery predicate above a join whose sides it spans.
 //!
 //! The federation analyzer pushes filters down *before* the optimizer
-//! decorrelates subqueries. `DataFusion`'s `PushDownFilter` decides which join
-//! side a predicate belongs to from `Expr::column_refs`, which does not see the
-//! outer references inside a subquery. For TPC-H Q17's
-//! `l_quantity < (SELECT … WHERE l_partkey = p_partkey)` it therefore sees only
-//! `l_quantity` and moves the predicate onto the `lineitem` side of the join,
-//! out of reach of `part`. When both sides federate to one source the whole
-//! join is unparsed back into a single SQL statement and the placement is
-//! harmless; when they do not, decorrelation later fails with
-//! `Schema error: No field named part.p_partkey`.
+//! decorrelates subqueries. A correlated subquery predicate moved below the
+//! join that defines the column it correlates on no longer binds, and once the
+//! join's sides federate separately, decorrelation fails with errors such as
+//! `Schema error: No field named part.p_partkey` (TPC-H Q17 over two sources).
+//!
+//! The `DataFusion` fork's `PushDownFilter` keeps every predicate that holds a
+//! correlated subquery where it is (spiceai/datafusion#328), which covers the
+//! predicates this rule holds. The tests below guard both: they run the
+//! federation's own rule as well as the one Spice registers.
 
 use std::{collections::HashSet, sync::Arc};
 
@@ -441,40 +441,145 @@ mod tests {
         )]
     }
 
-    /// Q17 whose sides the analyzer federates separately: the unguarded
-    /// pushdown has to leave a join that reads `part.p_partkey` without `part`
-    /// beneath it (the control), and the guarded one must not.
+    /// Q17 whose sides the analyzer federates separately. Without the fork's
+    /// `PushDownFilter` fix the federation's own rule leaves a join that reads
+    /// `part.p_partkey` without `part` beneath it; neither rule may.
     async fn assert_split_join_binds(lineitem_source: &'static str, part_source: &'static str) {
-        let control = context(unguarded_rules(), lineitem_source, part_source, false);
-        let control_plan = optimized_plan(&control)
-            .await
-            .expect("the unguarded pushdown still returns a plan");
-        assert_eq!(
-            unbound_join_column(&control_plan).as_deref(),
-            Some("part.p_partkey"),
-            "the control has to show the defect this rule exists for:\n{}",
-            control_plan.display_indent()
-        );
+        for (rules, name) in [
+            (unguarded_rules(), "the federation's own rule"),
+            (
+                AnalyzerRulesBuilder::new().build(),
+                "Spice's analyzer rules",
+            ),
+        ] {
+            let ctx = context(rules, lineitem_source, part_source, false);
+            let plan = optimized_plan(&ctx)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: optimize the query: {e}"));
+            assert_eq!(
+                unbound_join_column(&plan),
+                None,
+                "{name}: a correlated predicate over a split join has to stay where it binds:\n{}",
+                plan.display_indent()
+            );
 
-        let ctx = context(
-            AnalyzerRulesBuilder::new().build(),
-            lineitem_source,
-            part_source,
+            let analyzed = analyzed_plan(&ctx).await.display_indent().to_string();
+            assert!(
+                analyzed.contains("Filter: part.p_brand = Utf8(\"Brand#23\")"),
+                "{name}: the conjuncts that belong to one side still have to be pushed to it:\n{analyzed}"
+            );
+        }
+    }
+
+    /// `region` and `nation`, each from its own source, so the analyzer
+    /// federates the two sides of a join separately.
+    fn region_nation_context(rules: Vec<Arc<dyn AnalyzerRule + Send + Sync>>) -> SessionContext {
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_analyzer_rules(rules)
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        federated_table(
+            &ctx,
+            "region",
+            "region_source",
             false,
+            vec![
+                Field::new("r_regionkey", DataType::Int64, false),
+                Field::new("r_name", DataType::Utf8, false),
+            ],
         );
-        let plan = optimized_plan(&ctx).await.expect("optimize the query");
-        assert_eq!(
-            unbound_join_column(&plan),
-            None,
-            "a correlated predicate over a split join has to stay where it binds:\n{}",
-            plan.display_indent()
+        federated_table(
+            &ctx,
+            "nation",
+            "nation_source",
+            false,
+            vec![
+                Field::new("n_nationkey", DataType::Int64, false),
+                Field::new("n_regionkey", DataType::Int64, false),
+            ],
         );
+        ctx
+    }
 
-        let analyzed = analyzed_plan(&ctx).await.display_indent().to_string();
-        assert!(
-            analyzed.contains("Filter: part.p_brand = Utf8(\"Brand#23\")"),
-            "the conjuncts that belong to one side still have to be pushed to it:\n{analyzed}"
-        );
+    /// The analyzed plan of `sql`, and the optimized plan or the error that
+    /// optimizing it returns.
+    async fn plans_of(ctx: &SessionContext, sql: &str) -> (String, Result<LogicalPlan>) {
+        let plan = ctx
+            .state()
+            .create_logical_plan(sql)
+            .await
+            .expect("plan the query");
+        let analyzed = ctx
+            .state()
+            .analyzer()
+            .execute_and_check(plan, ctx.state().config_options(), |_, _| {})
+            .expect("analyze the query")
+            .display_indent()
+            .to_string();
+        let optimized = ctx
+            .sql(sql)
+            .await
+            .expect("plan the query")
+            .into_optimized_plan();
+        (analyzed, optimized)
+    }
+
+    /// A correlated `EXISTS` that reads only the join's right side looks as
+    /// if it reads no column at all; it was pushed into `region`, where its
+    /// outer reference does not resolve, and decorrelating it failed with
+    /// `Schema error: No field named n1.n_regionkey`. It has to stay above the
+    /// join.
+    async fn assert_correlated_exists_stays_above_the_join(sql: &str) {
+        for (rules, name) in [
+            (unguarded_rules(), "the federation's own rule"),
+            (
+                AnalyzerRulesBuilder::new().build(),
+                "Spice's analyzer rules",
+            ),
+        ] {
+            let ctx = region_nation_context(rules);
+            let (analyzed, optimized) = plans_of(&ctx, sql).await;
+            let plan = optimized.unwrap_or_else(|e| {
+                panic!("{name}: optimize the query: {e}\nanalyzed plan:\n{analyzed}")
+            });
+            assert_eq!(
+                unbound_join_column(&plan),
+                None,
+                "{name}: the decorrelated join has to bind:\n{}",
+                plan.display_indent()
+            );
+            let lines: Vec<&str> = analyzed.lines().map(str::trim_start).collect();
+            let exists = lines
+                .iter()
+                .position(|line| line.starts_with("Filter: EXISTS"));
+            let join = lines
+                .iter()
+                .position(|line| line.starts_with("Inner Join:"));
+            assert!(
+                matches!((exists, join), (Some(e), Some(j)) if e < j),
+                "{name}: the EXISTS has to stay above the join:\n{analyzed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_correlated_exists_on_the_right_input_stays_above_a_split_join() {
+        assert_correlated_exists_stays_above_the_join(
+            "SELECT count(*) AS n FROM region JOIN nation n1 ON r_regionkey = n1.n_regionkey \
+             WHERE EXISTS (SELECT 1 FROM nation n2 WHERE n2.n_regionkey = n1.n_regionkey)",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_correlated_exists_on_an_aliased_input_stays_above_a_split_join() {
+        assert_correlated_exists_stays_above_the_join(
+            "SELECT count(*) AS n FROM region \
+             JOIN (SELECT n_nationkey AS nk, n_regionkey AS rk FROM nation) x ON r_regionkey = x.rk \
+             WHERE EXISTS (SELECT 1 FROM nation n2 WHERE n2.n_nationkey = x.nk)",
+        )
+        .await;
     }
 
     /// Regression test for #8220: TPC-H Q17 over two tables from different
