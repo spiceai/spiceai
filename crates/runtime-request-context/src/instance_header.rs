@@ -33,15 +33,26 @@ static INSTANCE_ID_HEADER_VALUE: LazyLock<Option<HeaderValue>> =
 /// The header value for `instance_id`, or `None`, after one warning, when it
 /// cannot be sent as a header value.
 fn instance_id_header_value(instance_id: &str) -> Option<HeaderValue> {
-    // `from_str` also takes non-ASCII bytes, which gRPC ASCII metadata and
-    // `HeaderValue::to_str` reject, so the value must also read back as text.
-    match HeaderValue::from_str(instance_id) {
-        Ok(value) if value.to_str().is_ok() => Some(value),
+    // `HeaderValue::from_str` alone also takes non-ASCII bytes, a tab, and
+    // whitespace at either end, so the value is checked against the stricter
+    // rules first.
+    match is_sendable(instance_id).then(|| HeaderValue::from_str(instance_id)) {
+        Some(Ok(value)) => Some(value),
         _ => {
             tracing::warn!("{}", invalid_instance_id_message(instance_id));
             None
         }
     }
+}
+
+/// Whether `value` is a field value both HTTP/2 and gRPC ASCII metadata accept:
+/// not empty, printable ASCII (gRPC's `1*( %x20-%x7E )`, so no tab), and no
+/// space at either end (RFC 9113 §8.2.1 makes a response with one malformed).
+fn is_sendable(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with(' ')
+        && !value.ends_with(' ')
+        && value.bytes().all(|b| (0x20..=0x7E).contains(&b))
 }
 
 /// The docs that describe `SPICE_INSTANCE_ID`, as the runtime's other
@@ -50,7 +61,7 @@ const INSTANCE_ID_DOCS: &str = "https://spiceai.org/docs/features/distributed-qu
 
 fn invalid_instance_id_message(instance_id: &str) -> String {
     format!(
-        "Failed to name this instance in the `Spice-Instance-Id` response header, so responses do not say which instance served them. Cause: the instance ID '{}' is not a valid HTTP header value. Set `{}` to printable ASCII characters (for example the pod name). See: {INSTANCE_ID_DOCS}",
+        "Failed to name this instance in the `Spice-Instance-Id` response header, so responses do not say which instance served them. Cause: the instance ID '{}' is not a valid HTTP header value. Set `{}` to printable ASCII characters with no space at either end (for example the pod name). See: {INSTANCE_ID_DOCS}",
         instance_id.escape_debug(),
         util::instance_id::SPICE_INSTANCE_ID
     )
@@ -81,15 +92,30 @@ mod tests {
 
     #[test]
     fn an_instance_id_that_is_not_a_header_value_is_not_sent() {
-        assert!(instance_id_header_value("pod\n1").is_none());
-        assert!(instance_id_header_value("pöd-1").is_none());
+        // CR/LF and non-ASCII are not field values at all; a space or tab at
+        // either end makes an HTTP/2 response malformed (RFC 9113 §8.2.1); gRPC
+        // ASCII metadata is `1*( %x20-%x7E )`, so no tab and not empty.
+        for instance_id in [
+            "pod\n1", "pöd-1", " pod-1", "pod-1 ", "\tpod-1", "pod\t1", "",
+        ] {
+            assert!(
+                instance_id_header_value(instance_id).is_none(),
+                "{instance_id:?} must not be sent"
+            );
+        }
+    }
+
+    #[test]
+    fn an_instance_id_with_an_inner_space_is_sent() {
+        let value = instance_id_header_value("spice 0").expect("a valid value");
+        assert_eq!(value.to_str().expect("ascii"), "spice 0");
     }
 
     #[test]
     fn the_warning_names_the_value_and_the_fix() {
         assert_eq!(
             invalid_instance_id_message("pod\n1"),
-            "Failed to name this instance in the `Spice-Instance-Id` response header, so responses do not say which instance served them. Cause: the instance ID 'pod\\n1' is not a valid HTTP header value. Set `SPICE_INSTANCE_ID` to printable ASCII characters (for example the pod name). See: https://spiceai.org/docs/features/distributed-query"
+            "Failed to name this instance in the `Spice-Instance-Id` response header, so responses do not say which instance served them. Cause: the instance ID 'pod\\n1' is not a valid HTTP header value. Set `SPICE_INSTANCE_ID` to printable ASCII characters with no space at either end (for example the pod name). See: https://spiceai.org/docs/features/distributed-query"
         );
     }
 
