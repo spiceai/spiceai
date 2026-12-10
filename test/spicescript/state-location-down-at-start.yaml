@@ -1,5 +1,5 @@
 name: state-location-down-at-start
-duration: 124s
+duration: 186s
 description: >
   With `runtime.params.cayenne_vnext` enabled, a Cayenne dataset reads its
   metastore from `runtime.state.location` while its accelerator initializes.
