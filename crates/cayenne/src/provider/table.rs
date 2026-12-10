@@ -54538,9 +54538,11 @@ impl CayenneTableProvider {
         // not used. Footer I/O below stays outside the lock.
         //
         // Recorded statistics are used only when laid out as this scan's schema:
-        // bounds decode by the scan's column types. Neither kind records which
-        // columns the file stores as dictionaries: a planner learns those from the
-        // file's footer once a scan has read it (`files_store_dictionary`).
+        // bounds decode by the scan's column types. A writer's record also lists
+        // the columns the file stores as dictionaries, which the planner reads
+        // from the file's record; a persisted scan row does not, so a planner
+        // learns them from the file's footer once a scan has read it
+        // (`files_store_dictionary`).
         let recorded_with_files = self.records_file_statistics();
         let restored =
             if written_since_open || table_schema.as_ref() != self.table_schema().as_ref() {
@@ -57216,11 +57218,12 @@ impl CayenneTableProvider {
     /// Whether every data file the latest scan view reads — its current snapshot's,
     /// its protected snapshots' and its cold-tier files — stores `column` as a
     /// dictionary ([`json_shred::stores_dictionary`]), read from the dictionary
-    /// columns recorded with each file's scan statistics
-    /// ([`Self::file_dictionary_columns`]), else from its cached Vortex footer.
-    /// `false` without a view, when the view has no data file, and when some
-    /// file has neither: such an unknown is not remembered, so a later call
-    /// answers once a scan has recorded the file's columns or cached its footer.
+    /// columns its writer recorded with it ([`RecordedFileStatistics`]), else from
+    /// those a scan read from its footer ([`Self::file_dictionary_columns`]), else
+    /// from its cached Vortex footer. `false` without a view, when the view has no
+    /// data file, and when some file has none of them: such an unknown is not
+    /// remembered, so a later call answers once a scan has recorded the file's
+    /// columns or cached its footer.
     ///
     /// The logical optimizer asks this while it plans, before the scan captures its
     /// own view, so it may describe an older file set than the scan reads. That
@@ -57244,7 +57247,17 @@ impl CayenneTableProvider {
             .runtime_env()
             .cache_manager
             .get_file_metadata_cache();
-        let stores_dictionary = |meta: &ObjectMeta| -> Option<bool> {
+        let stores_dictionary = |meta: &ObjectMeta,
+                                 recorded: Option<&RecordedFileStatistics>|
+         -> Option<bool> {
+            if let Some(columns) =
+                recorded.and_then(|recorded| recorded.dictionary_columns.as_deref())
+            {
+                return Some(columns.iter().any(|recorded| {
+                    recorded.name == column
+                        && json_shred::returned_as_dictionary(recorded.max_values)
+                }));
+            }
             if let Some(stores) =
                 self.file_dictionary_columns
                     .stores_dictionary(&meta.location, meta.size, column)
@@ -57272,7 +57285,10 @@ impl CayenneTableProvider {
         let mut every = true;
         for file in warm {
             files += 1;
-            match stores_dictionary(&file.object_meta) {
+            match stores_dictionary(
+                &file.object_meta,
+                file.extensions.get::<RecordedFileStatistics>(),
+            ) {
                 Some(true) => {}
                 Some(false) => {
                     every = false;
@@ -57291,7 +57307,7 @@ impl CayenneTableProvider {
                     url.prefix().clone(),
                     u64::try_from(file.file_size_bytes).unwrap_or(0),
                 );
-                match stores_dictionary(&meta) {
+                match stores_dictionary(&meta, None) {
                     Some(true) => {}
                     Some(false) => {
                         every = false;

@@ -609,6 +609,7 @@ impl UncommittedFilesObserver {
                 &self.schema.schema,
             )?),
             schema,
+            dictionary_columns: Some(crate::json_shred::dictionary_columns(footer)),
         })
     }
 }

@@ -625,13 +625,13 @@ async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestR
     Ok(())
 }
 
-/// A process that opens a table whose files' statistics another process
-/// persisted takes them from the metastore without reading any footer, and the
-/// runtime need not hold a footer a scan read: a scan keeps none for a small
-/// file or one whose last bytes hold row data, reads none for a file it prunes,
-/// and the cache may evict one. A `GROUP BY` of a string column every file
-/// stores as a dictionary still groups on the dictionaries there, once a scan
-/// has taken the files' statistics, and answers as the oracle does.
+/// A process that opens a table takes its files' statistics, and the columns
+/// each stores as dictionaries, from the records their writer committed with
+/// them, without reading any footer, and the runtime need not hold a footer a
+/// scan read: a scan keeps none for a small file or one whose last bytes hold
+/// row data, reads none for a file it prunes, and the cache may evict one. A
+/// `GROUP BY` of a string column every file stores as a dictionary still groups
+/// on the dictionaries there, and answers as the oracle does.
 async fn plain_group_by_reads_stored_dictionaries_without_cached_footers(
     fixture: TestFixture,
 ) -> TestResult {
@@ -691,16 +691,15 @@ async fn plain_group_by_reads_stored_dictionaries_without_cached_footers(
     let expected = SessionContext::new();
     expected.register_table("t", Arc::new(oracle(&schema, vec![first, second])?))?;
 
-    // The writer's first scan reads both files' footers and persists their
-    // statistics.
+    // The writer recorded both files' statistics with them, so its scan reads
+    // no footer either.
     let writer = served_session_on(Arc::clone(&writer_env))?;
     writer.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
     writer.sql(per_service).await?.collect().await?;
-    table.wait_for_scan_file_statistics_persistence().await;
     assert_eq!(
         table.scan_file_statistics_counters().footer_reads,
-        2,
-        "precondition: the writer's scan reads both files' footers"
+        0,
+        "precondition: the writer's scan reads no footer"
     );
 
     // Another process: a catalog connection and a runtime of its own.
@@ -727,7 +726,7 @@ async fn plain_group_by_reads_stored_dictionaries_without_cached_footers(
     assert_eq!(
         (counters.persisted_hits, counters.footer_reads),
         (2, 0),
-        "the reader's first scan must take both files' statistics from the metastore: {counters:?}"
+        "the reader's first scan must take both files' statistics from their records: {counters:?}"
     );
     // Whatever footers that scan kept, the runtime holds none now.
     let footers = reader_env.cache_manager.get_file_metadata_cache();

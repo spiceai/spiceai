@@ -54,6 +54,17 @@ pub(crate) fn add_files(
                     .map(|recorded| proto::RecordedStats {
                         blob: recorded.blob.clone(),
                         schema: recorded.schema,
+                        dictionary_columns: recorded.dictionary_columns.as_deref().map(|columns| {
+                            proto::DictionaryColumns {
+                                columns: columns
+                                    .iter()
+                                    .map(|column| proto::DictionaryColumn {
+                                        name: column.name.clone(),
+                                        max_values: column.max_values,
+                                    })
+                                    .collect(),
+                            }
+                        }),
                     }),
                 partition: f
                     .partition_values
