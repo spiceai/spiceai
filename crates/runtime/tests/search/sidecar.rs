@@ -64,6 +64,39 @@ fn assert_same_rows(
     Ok(())
 }
 
+/// The sidecar answers with the upstream's columns: the same names and types,
+/// and the same nullability, except that `_score` is always nullable. Whether
+/// the upstream's score can be NULL depends on the index serving the search
+/// (a `vector_search` distance can be; a Tantivy score cannot), which the
+/// sidecar cannot see, and a NOT NULL `_score` would drop NULL-score rows.
+fn assert_admits_upstream_fields(
+    actual: &arrow::datatypes::Schema,
+    expected: &arrow::datatypes::Schema,
+    sql: &str,
+) {
+    assert_eq!(actual.fields().len(), expected.fields().len(), "{sql}");
+    for (actual, expected) in actual.fields().iter().zip(expected.fields()) {
+        assert_eq!(
+            (actual.name(), actual.data_type()),
+            (expected.name(), expected.data_type()),
+            "{sql}"
+        );
+        if actual.name() == "_score" {
+            assert!(
+                actual.is_nullable(),
+                "{sql}: the sidecar's `_score` is nullable"
+            );
+        } else {
+            assert_eq!(
+                actual.is_nullable(),
+                expected.is_nullable(),
+                "{sql}: `{}`",
+                actual.name()
+            );
+        }
+    }
+}
+
 async fn rows(runtime: &Arc<Runtime>, sql: &str) -> anyhow::Result<Vec<RecordBatch>> {
     Ok(QueryBuilder::new(sql, runtime.datafusion())
         .build()
@@ -228,6 +261,9 @@ async fn sidecar_delegates_search_to_the_upstream_index() -> anyhow::Result<()> 
                 );
                 let actual = rows(&sidecar, sql).await?;
                 assert_same_rows(&actual, &expected, sql)?;
+                if let (Some(actual), Some(expected)) = (actual.first(), expected.first()) {
+                    assert_admits_upstream_fields(&actual.schema(), &expected.schema(), sql);
+                }
             }
 
             // A filter's subquery is answered by the sidecar's own catalog, never
@@ -262,6 +298,21 @@ async fn sidecar_delegates_search_to_the_upstream_index() -> anyhow::Result<()> 
             )?
             .to_string();
             assert!(explain.contains("SubstraitExec"), "{explain}");
+            assert!(!explain.contains("FilterExec"), "{explain}");
+
+            // A `vector_search` score is NULL where the distance is undefined, so
+            // the sidecar sends `_score IS NULL` to the upstream rather than
+            // answering it with no rows or filtering locally.
+            let explain = pretty_format_batches(
+                &rows(
+                    &sidecar,
+                    "EXPLAIN SELECT id FROM vector_search(docs, 'snow') WHERE _score IS NULL",
+                )
+                .await?,
+            )?
+            .to_string();
+            assert!(explain.contains("SubstraitExec"), "{explain}");
+            assert!(!explain.contains("EmptyExec"), "{explain}");
             assert!(!explain.contains("FilterExec"), "{explain}");
 
             sidecar.shutdown().await;
