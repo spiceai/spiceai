@@ -121,7 +121,7 @@
             "data": {
               "type": "tm.Process",
               "name": "Spice Runtime",
-              "description": "Rust daemon exposing SQL, Flight/FlightSQL (including client-supplied Substrait plans), OTLP ingest, OpenAI-, Anthropic-, and Gemini-compatible model APIs, MCP, and Iceberg discovery APIs, with Cayenne as the only accelerator (DuckDB, SQLite, Turso, PostgreSQL, and Arrow acceleration engines removed in v2.5; acceleration snapshots disabled). Without runtime.auth, requests without credentials are the full-access local operator on a loopback-only listener and read-only elsewhere. Runs as server, sidecar (Substrait federation to an upstream Spice), scheduler, or executor. Optional Spice Cloud Connect outbound control-plane stream. Serves local GGUF models through llama.cpp. External authentication is runtime.auth API key and/or public mTLS; internal cluster authentication is mTLS.",
+              "description": "Rust daemon exposing SQL, Flight/FlightSQL (including client-supplied Substrait plans), OTLP ingest, OpenAI-, Anthropic-, and Gemini-compatible model APIs, MCP, and Iceberg discovery APIs, with Cayenne as the only accelerator (DuckDB, SQLite, Turso, PostgreSQL, and Arrow acceleration engines removed in v2.5; acceleration snapshots disabled). Without runtime.auth, requests without credentials are the full-access local operator on a loopback-only listener and read-only on other public listeners; an executor's Flight listener without cluster mTLS (--allow-insecure-connections) does not limit them to reads. Runs as server, sidecar (Substrait federation to an upstream Spice), scheduler, or executor. Optional Spice Cloud Connect outbound control-plane stream. Serves local GGUF models through llama.cpp. External authentication is runtime.auth API key and/or public mTLS; internal cluster authentication is mTLS.",
               "outOfScope": false,
               "reasonOutOfScope": "",
               "hasOpenThreats": true,
@@ -241,7 +241,7 @@
                   "severity": "High",
                   "type": "Elevation of privilege",
                   "description": "HTTP/Arrow Flight/OpenAI-compatible/MCP/Iceberg APIs accept requests without built-in authentication or rate limits by default. Exposure of these endpoints beyond a trusted network allows attackers to run arbitrary queries or inference, modify runtime state, or exfiltrate data.",
-                  "mitigation": "Configure runtime.auth (API key) and/or runtime.tls.client_auth_mode=required, restrict bind addresses/firewall rules, optionally terminate behind an upstream API gateway, and apply per-endpoint rate limiting before exposing services to untrusted clients.\n\nv2.5 update: without runtime.auth, anonymous requests are full access only on loopback-only listeners and read-only elsewhere (crates/runtime-auth/src/anonymous.rs); data-changing HTTP routes require write access (crates/runtime-http/src/v1/mod.rs::require_write_access); Host/Origin policy against DNS rebinding (crates/runtime-http/src/host_policy.rs); ClusterConnectionGate refuses cluster RPCs without mTLS or the insecure flag; ClusterService also carries GetDdlCatchup.",
+                  "mitigation": "Configure runtime.auth (API key) and/or runtime.tls.client_auth_mode=required, restrict bind addresses/firewall rules, optionally terminate behind an upstream API gateway, and apply per-endpoint rate limiting before exposing services to untrusted clients.\n\nv2.5 update: without runtime.auth, anonymous requests are full access only on loopback-only listeners and read-only on other public listeners (crates/runtime-auth/src/anonymous.rs), except an executor's Flight listener without cluster mTLS, which does not limit them to reads (crates/runtime/src/cluster/peer.rs); data-changing HTTP routes require write access (crates/runtime-http/src/v1/mod.rs::require_write_access); Host/Origin policy against DNS rebinding, off for a '*' allowed_hosts entry or CORS with wildcard origins (crates/runtime-http/src/host_policy.rs); ClusterConnectionGate refuses cluster RPCs without mTLS or the insecure flag; ClusterService also carries GetDdlCatchup.",
                   "modelType": "STRIDE",
                   "new": false,
                   "number": 23,
@@ -384,7 +384,7 @@
                   "severity": "High",
                   "type": "Elevation of privilege",
                   "description": "With runtime.auth unset, a request without credentials on a loopback-only listener, and with no forwarding header, is served as the local operator with read_write access. Every container in a Kubernetes pod, an application sidecar, or any local user shares that loopback interface.",
-                  "mitigation": "Implemented: full access only on loopback-only listeners (crates/runtime-auth/src/anonymous.rs::AnonymousAccess::of_listener), not for requests with Forwarded/X-Forwarded-For/X-Real-IP/Via (is_forwarded); read-only elsewhere; Host/Origin policy (crates/runtime-http/src/host_policy.rs::check_request_origin); /v1/tools and /v1/mcp still require runtime.auth.\n\nResidual: co-located code is trusted as the operator; a local reverse proxy that adds no forwarding header makes remote callers the operator. Configure runtime.auth wherever untrusted code shares the host or pod.",
+                  "mitigation": "Implemented: full access only on loopback-only listeners (crates/runtime-auth/src/anonymous.rs::AnonymousAccess::of_listener), not for requests with Forwarded/X-Forwarded-For/X-Real-IP/Via (is_forwarded); read-only on other public listeners; Host/Origin policy (crates/runtime-http/src/host_policy.rs::check_request_origin), which a '*' runtime.allowed_hosts entry or CORS enabled with wildcard origins (the default allowed_origins) turns off; /v1/tools and /v1/mcp still require runtime.auth.\n\nResidual: co-located code is trusted as the operator; a local reverse proxy that adds no forwarding header makes remote callers the operator. Configure runtime.auth wherever untrusted code shares the host or pod.",
                   "modelType": "STRIDE",
                   "new": true,
                   "number": 76,
@@ -423,7 +423,7 @@
                   "severity": "Medium",
                   "type": "Information disclosure",
                   "description": "Cached query results could be served across principals, and a client-supplied Spice-Cache-Key could be used to collide with or pin cached entries.",
-                  "mitigation": "Implemented: per-principal cache namespaces (crates/runtime-request-context/src/context.rs::namespace); client keys scoped by a hash of the Authorization header and mixed with the query key (scoped_client_supplied_cache_key, crates/cache/src/key.rs::CacheKey::ClientSupplied); Vary headers (crates/runtime-http/src/v1/mod.rs::attach_cache_headers).\n\nResidual: anonymous callers and the loopback operator share the Public namespace by design; a client-key hit skips plan-volatility checks, so non-deterministic queries can be served older results within the caller's own namespace.",
+                  "mitigation": "Implemented: per-principal cache namespaces (crates/runtime-request-context/src/context.rs::namespace); client keys scoped by a hash of the Authorization header and mixed with the query key (scoped_client_supplied_cache_key, crates/cache/src/key.rs::CacheKey::ClientSupplied); Vary headers for header-based credentials (crates/runtime-http/src/v1/mod.rs::attach_cache_headers); results are stored only for plans that pass the volatility checks, including under a client key (crates/runtime/src/datafusion/query/cache.rs::should_cache_results).\n\nResidual: anonymous callers and the loopback operator share the Public namespace by design; a shared HTTP cache in front of Spice cannot tell mTLS-only callers apart, because Vary names only header credentials and responses carry no private directive; disable shared caching or key it on the client certificate for mTLS deployments.",
                   "modelType": "STRIDE",
                   "new": true,
                   "number": 82,
@@ -443,26 +443,13 @@
                   "score": ""
                 },
                 {
-                  "id": "6d9323ae-71ba-411d-8dfb-f43b82a91061",
-                  "title": "Sidecar's upstream API key, and query results, exposed on a plaintext http:// upstream link",
-                  "status": "Open",
-                  "severity": "Medium",
-                  "type": "Information disclosure",
-                  "description": "A sidecar (spiced --role sidecar) holds an API key for an upstream Spice runtime and sends Substrait plans and receives results over Flight. http:// endpoints are accepted as plaintext.",
-                  "mitigation": "Implemented: grpc:// refused (crates/runtime/src/dataconnector/spiceai.rs::ensure_supported_endpoint_scheme); TLS and mTLS client parameters available; inline client keys are secret parameters; sidecars refuse DDL (sidecar_ddl_error) and cold-tier object-storage settings.\n\nResidual: plaintext http:// upstream is allowed; a compromised application pod exposes the sidecar's upstream credential.",
-                  "modelType": "STRIDE",
-                  "new": true,
-                  "number": 84,
-                  "score": ""
-                },
-                {
                   "id": "e32c890c-92ec-4f5b-ac2d-6a73ee7be4c6",
                   "title": "Malicious GGUF model file or chat template exploits native parsing or template rendering",
                   "status": "Open",
                   "severity": "Medium",
                   "type": "Tampering",
                   "description": "llama.cpp parses GGUF weight files in C/C++ through FFI, and Spice renders the Jinja chat template a model file carries. Weights come from the Hugging Face Hub or any local path in the Spicepod.",
-                  "mitigation": "Implemented: Hub downloads checked against Hub-reported SHA-256/SHA-1 (crates/huggingface-hub/src/download.rs); token sent only to the Hub origin and marked sensitive (crates/huggingface-hub/src/client.rs); redirect SSRF checks; pickle formats refused (crates/llms/src/chat/mod.rs::reject_unsafe_weight_formats); context and concurrency caps (crates/llms-llamacpp/src/lib.rs); distributed llama.cpp RPC requires --allow-insecure-connections.\n\nResidual: native parsing outside Rust memory safety; unpinned revisions can change between starts; no execution budget found for template rendering (unverified, code inspection only). Treat model files as code.",
+                  "mitigation": "Implemented: Hub downloads checked against Hub-reported SHA-256/SHA-1 (crates/huggingface-hub/src/download.rs); token sent only to the Hub origin and marked sensitive (crates/huggingface-hub/src/client.rs); redirect SSRF checks (the Hub endpoint's own host is trusted whatever it resolves to, and through a proxy only literal-address and name checks apply); pickle formats refused (crates/llms/src/chat/mod.rs::reject_unsafe_weight_formats); context and concurrency caps (crates/llms-llamacpp/src/lib.rs); distributed llama.cpp RPC requires --allow-insecure-connections.\n\nResidual: native parsing outside Rust memory safety; unpinned revisions can change between starts; no execution budget found for template rendering (unverified, code inspection only). Treat model files as code.",
                   "modelType": "STRIDE",
                   "new": true,
                   "number": 86,
@@ -479,19 +466,6 @@
                   "modelType": "STRIDE",
                   "new": true,
                   "number": 87,
-                  "score": ""
-                },
-                {
-                  "id": "d938a44b-d81f-4722-8a39-afa27f137c66",
-                  "title": "Spice Cloud Connect control plane, or a stolen enrollment identity, delivers Spicepod changes and secrets",
-                  "status": "Open",
-                  "severity": "High",
-                  "type": "Spoofing",
-                  "description": "An enrolled runtime (spiced --token) keeps an outbound mTLS control-plane stream through which the control plane can deploy Spicepod changes and deliver secrets.",
-                  "mitigation": "Implemented: off unless enrolled (crates/runtime-cloud-connect/src/lib.rs); mutual TLS with a control-plane CA; enrollment key Debug redacted (crates/spiced-args).\n\nResidual: the control plane is part of the root of trust for enrolled runtimes; protection of identity and delivered-secret material on disk is not modeled here and needs review under the encryption review policy.",
-                  "modelType": "STRIDE",
-                  "new": true,
-                  "number": 88,
                   "score": ""
                 }
               ]
@@ -937,7 +911,7 @@
             "data": {
               "type": "tm.Store",
               "name": "Cayenne Accelerator (Vortex; SQLite or object-native metastore)",
-              "description": "Cayenne, the only acceleration engine in v2.5. Metastore is local SQLite by default; with runtime.params.cayenne_vnext: enabled (outside cluster mode) the catalog, WALs, checkpoints, leases, and Vortex data files live in runtime.state.location (see Object Storage).",
+              "description": "Cayenne, the only acceleration engine in v2.5. Metastore is local SQLite by default; with runtime.params.cayenne_vnext: enabled (outside cluster mode) file-mode datasets keep the catalog, WALs, checkpoints, leases, and Vortex data files in runtime.state.location (see Object Storage); mode: memory datasets keep an in-memory catalog, and refresh_mode: caching datasets keep an instance-local catalog and files under .spice/data/.instance/.",
               "outOfScope": false,
               "reasonOutOfScope": "",
               "hasOpenThreats": false,
@@ -1078,7 +1052,7 @@
                   "status": "Open",
                   "severity": "High",
                   "type": "Tampering",
-                  "description": "Under cayenne_vnext, the state prefix holds the authoritative catalog, WALs, checkpoints, and data files. An identity with write access to the prefix can rewrite them, recompute the unkeyed BLAKE3 digests, delete objects, or corrupt the dataset registry.",
+                  "description": "Under cayenne_vnext, the state prefix holds the authoritative catalog, WALs, checkpoints, and data files of file-mode datasets (refresh_mode: caching datasets keep theirs instance-local under .spice/data/.instance/). An identity with write access to the prefix can rewrite them, recompute the unkeyed BLAKE3 digests, delete objects, or corrupt the dataset registry.",
                   "mitigation": "Implemented: dataset-scoped store refuses keys outside the dataset prefix (crates/cayenne/src/dataset_storage.rs::DatasetScopedStore); BLAKE3 digests on metastore blobs and WAL (crates/cayenne/src/metastore/state_reader.rs); unknown actions or features refuse the dataset; fenced head commits.\n\nResidual: digests detect corruption, not tampering; no check found that a recorded table path stays inside the location; registry corruption could lead the unnamed-folder reclaim to delete legitimate folders (unverified, code inspection only). Integrity rests on bucket IAM; restrict write access to the writer and enable versioning or object lock.",
                   "modelType": "STRIDE",
                   "new": true,
@@ -1091,7 +1065,7 @@
                   "status": "Open",
                   "severity": "High",
                   "type": "Information disclosure",
-                  "description": "Spice applies no encryption at rest to object-native Cayenne state and exposes no server-side-encryption parameter for the state location. Every replica needs read access to the whole prefix.",
+                  "description": "Spice applies no encryption at rest to object-native Cayenne state and exposes no server-side-encryption parameter for the state location. Every replica needs read access to the whole prefix. refresh_mode: caching datasets also keep an unencrypted instance-local catalog and data files under .spice/data/.instance/ on the host, even when the shared state location is a bucket.",
                   "mitigation": "Implemented: S3 builder Debug redacts key, secret, and session token (crates/aws-sdk-credential-bridge/src/object_store_builder.rs); disk cache directory 0700 and files 0600 (crates/object-store-cache/src/util.rs).\n\nResidual: confidentiality depends on bucket policy and default bucket encryption; allow_http permits plaintext to S3-compatible endpoints.",
                   "modelType": "STRIDE",
                   "new": true,
@@ -1463,6 +1437,180 @@
             },
             "target": {
               "cell": "27af5e68-7bba-4d32-8b5d-f073f73ff9f2"
+            }
+          },
+          {
+            "position": {
+              "x": 880,
+              "y": 20
+            },
+            "size": {
+              "width": 170,
+              "height": 70
+            },
+            "attrs": {
+              "text": {
+                "text": "Upstream Spice Runtime"
+              },
+              "body": {
+                "stroke": "#333333",
+                "strokeWidth": 1.5,
+                "strokeDasharray": null
+              }
+            },
+            "visible": true,
+            "shape": "actor",
+            "zIndex": 21,
+            "id": "2a769853-80ae-4f26-b65f-7e23390d22e9",
+            "data": {
+              "type": "tm.Actor",
+              "name": "Upstream Spice Runtime",
+              "description": "The Spice runtime a sidecar federates queries to over Flight (Substrait plans).",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "providesAuthentication": false,
+              "threats": []
+            }
+          },
+          {
+            "position": {
+              "x": 920,
+              "y": 240
+            },
+            "size": {
+              "width": 170,
+              "height": 70
+            },
+            "attrs": {
+              "text": {
+                "text": "Spice Cloud Connect Control Plane"
+              },
+              "body": {
+                "stroke": "#333333",
+                "strokeWidth": 1.5,
+                "strokeDasharray": null
+              }
+            },
+            "visible": true,
+            "shape": "actor",
+            "zIndex": 22,
+            "id": "c5525670-9e3a-48c7-a1fb-13b29180de17",
+            "data": {
+              "type": "tm.Actor",
+              "name": "Spice Cloud Connect Control Plane",
+              "description": "Outbound control-plane stream for enrolled runtimes; delivers Spicepod changes and secrets.",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "providesAuthentication": false,
+              "threats": []
+            }
+          },
+          {
+            "shape": "flow",
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "targetMarker": {
+                  "name": "block"
+                },
+                "sourceMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            },
+            "width": 200,
+            "height": 100,
+            "zIndex": 23,
+            "connector": "smooth",
+            "data": {
+              "type": "tm.Flow",
+              "name": "Sidecar Federation",
+              "description": "Sidecar to upstream Spice: Substrait query plans and results, with the upstream API key.",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": true,
+              "isBidirectional": true,
+              "isEncrypted": false,
+              "isPublicNetwork": true,
+              "protocol": "Arrow Flight (gRPC); TLS unless an http:// upstream is configured",
+              "threats": [
+                {
+                  "id": "6d9323ae-71ba-411d-8dfb-f43b82a91061",
+                  "title": "Sidecar's upstream API key, and query results, exposed on a plaintext http:// upstream link",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Information disclosure",
+                  "description": "A sidecar (spiced --role sidecar) holds an API key for an upstream Spice runtime and sends Substrait plans and receives results over Flight. http:// endpoints are accepted as plaintext.",
+                  "mitigation": "Implemented: grpc:// refused (crates/runtime/src/dataconnector/spiceai.rs::ensure_supported_endpoint_scheme); TLS and mTLS client parameters available; inline client keys are secret parameters; sidecars refuse DDL (sidecar_ddl_error) and cold-tier object-storage settings.\n\nResidual: plaintext http:// upstream is allowed; a compromised application pod exposes the sidecar's upstream credential.",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 84,
+                  "score": ""
+                }
+              ]
+            },
+            "id": "e51c39a9-9b94-445d-b786-7985ccf00504",
+            "source": {
+              "cell": "910108ef-e112-4d35-869a-55bae2e7e631"
+            },
+            "target": {
+              "cell": "2a769853-80ae-4f26-b65f-7e23390d22e9"
+            }
+          },
+          {
+            "shape": "flow",
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "targetMarker": {
+                  "name": "block"
+                },
+                "sourceMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            },
+            "width": 200,
+            "height": 100,
+            "zIndex": 24,
+            "connector": "smooth",
+            "data": {
+              "type": "tm.Flow",
+              "name": "Cloud Connect Stream",
+              "description": "Outbound mutually authenticated stream to the Spice Cloud control plane.",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": true,
+              "isBidirectional": true,
+              "isEncrypted": true,
+              "isPublicNetwork": true,
+              "protocol": "gRPC over mutual TLS",
+              "threats": [
+                {
+                  "id": "d938a44b-d81f-4722-8a39-afa27f137c66",
+                  "title": "Spice Cloud Connect control plane, or a stolen enrollment identity, delivers Spicepod changes and secrets",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Spoofing",
+                  "description": "An enrolled runtime (spiced --token) keeps an outbound mTLS control-plane stream through which the control plane can deploy Spicepod changes and deliver secrets.",
+                  "mitigation": "Implemented: off unless enrolled (crates/runtime-cloud-connect/src/lib.rs); mutual TLS with a control-plane CA; enrollment key Debug redacted (crates/spiced-args).\n\nResidual: the control plane is part of the root of trust for enrolled runtimes; protection of identity and delivered-secret material on disk is out of scope for this model and needs its own review.",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 88,
+                  "score": ""
+                }
+              ]
+            },
+            "id": "8e313553-6452-4aa0-bf56-c07a07e13994",
+            "source": {
+              "cell": "910108ef-e112-4d35-869a-55bae2e7e631"
+            },
+            "target": {
+              "cell": "c5525670-9e3a-48c7-a1fb-13b29180de17"
             }
           }
         ],
