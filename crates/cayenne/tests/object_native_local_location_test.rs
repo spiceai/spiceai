@@ -937,8 +937,12 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
 
     // Search the runs produced by SQL, then read the physical Vortex row
     // from the returned address. The fixture has no concurrent writes or deletions.
+    let live_snapshot = catalog
+        .get_table(name)
+        .await
+        .expect("live snapshot for search");
     let visible_files: BTreeMap<_, _> = catalog
-        .get_snapshot_files(&table_id, &snapshot.current_snapshot_id)
+        .get_snapshot_files(&table_id, &live_snapshot.current_snapshot_id)
         .await
         .expect("read the live manifest for search")
         .into_iter()
@@ -952,6 +956,7 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
             )
         })
         .collect();
+    assert_eq!(visible_files.len(), 2);
     let run_objects: Vec<_> = after_retry
         .iter()
         .map(|record| RunObject {
