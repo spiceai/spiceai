@@ -55,6 +55,12 @@ pub(crate) fn add_files(
                         blob: recorded.blob.clone(),
                         schema: recorded.schema,
                     }),
+                partition: f
+                    .partition_values
+                    .as_ref()
+                    .map(|values| proto::PartitionValues {
+                        values: values.clone(),
+                    }),
             })
             .collect(),
         upsert,

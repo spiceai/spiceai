@@ -263,6 +263,7 @@ fn manifest(table_id: &str, snapshot_id: &str, n: usize) -> Vec<SnapshotFile> {
             max_sequence: i as i64,
             digest: Some(format!("xxh3-128:{i:032x}")),
             recorded_statistics: None,
+            partition_values: None,
         })
         .collect()
 }

@@ -199,6 +199,7 @@ impl VortexWriteObserver for WrittenDigestObserver {
         file_path: &object_store::path::Path,
         _size: u64,
         _footer: &vortex::file::Footer,
+        _partition: Option<&[datafusion::scalar::ScalarValue]>,
         digest: Option<u128>,
     ) {
         if let (Some(name), Some(hash)) = (file_path.filename(), digest) {

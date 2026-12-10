@@ -52,6 +52,7 @@ anyhow = { workspace = true }
 criterion = { version = "0.7", features = ["html_reports", "async_tokio"] }
 datafusion = { workspace = true }
 insta = { workspace = true }
+libc = "0.2"
 opentelemetry-prometheus = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 prometheus = { workspace = true }

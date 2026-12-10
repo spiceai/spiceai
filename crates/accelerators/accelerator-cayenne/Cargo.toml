@@ -33,7 +33,7 @@ runtime-proto = { path = "../../runtime-proto" }
 prost.workspace = true
 data-accelerator-api = { path = "../../data-accelerator-api" }
 app = { path = "../../app" }
-cayenne = { path = "../../cayenne", features = ["partition-table-provider"] }
+cayenne = { path = "../../cayenne" }
 object-store-cache = { path = "../../object-store-cache" }
 data_components = { path = "../../data_components" }
 runtime-acceleration = { path = "../../runtime-acceleration" }

@@ -97,6 +97,13 @@ pub struct CayenneStagedAppend {
     target_snapshot_id: String,
     target_kind: StagingWalTargetKind,
     row_count: u64,
+    /// The append's write at final keys, until [`Self::prepare`] hands it to the
+    /// prepared append; dropped with this handle, it ends the write.
+    final_key_write: Option<super::uncommitted_files::FinalKeyWriteGuard>,
+    /// The append's admission as a write of its table, held until it commits
+    /// or is dropped (see [`super::hand_over`]); `None` for an append that is
+    /// part of a write holding one.
+    permit: Option<super::hand_over::WritePermit>,
 }
 
 impl std::fmt::Debug for CayenneStagedAppend {
@@ -109,6 +116,8 @@ impl std::fmt::Debug for CayenneStagedAppend {
             .field("target_snapshot_id", &self.target_snapshot_id)
             .field("target_kind", &self.target_kind)
             .field("row_count", &self.row_count)
+            .field("writes_at_final_keys", &self.final_key_write.is_some())
+            .field("admitted", &self.permit.is_some())
             .finish()
     }
 }
@@ -165,9 +174,9 @@ impl CayenneStagedAppend {
         staging_snapshot_id: String,
         row_count: u64,
     ) -> Self {
-        // An append at its final keys targets the snapshot it writes into, which
-        // a rewrite may replace before it commits
-        // (`PreparedStagedAppend::commit_target_snapshot_id`).
+        // An append at its final keys commits to the snapshot it wrote into, or
+        // to one a compaction rewrite published in its place while it wrote
+        // (`PreparedStagedAppend::snapshot_to_commit_into`).
         let target_snapshot_id = table
             .uncommitted_files()
             .final_key_directory(&staging_snapshot_id)
@@ -180,6 +189,8 @@ impl CayenneStagedAppend {
             target_snapshot_id,
             target_kind: StagingWalTargetKind::CurrentSnapshot,
             row_count,
+            final_key_write: None,
+            permit: None,
         }
     }
 
@@ -200,7 +211,31 @@ impl CayenneStagedAppend {
             target_snapshot_id,
             target_kind,
             row_count,
+            final_key_write: None,
+            permit: None,
         }
+    }
+
+    /// Holds the append's write at final keys (its guard from
+    /// [`CayenneTableProvider::begin_append_into_current_snapshot`] or
+    /// [`CayenneTableProvider::begin_append_into_new_snapshot`]), so that
+    /// dropping this handle before it is prepared or finalized ends the write
+    /// rather than leaving it to block compaction of its snapshot.
+    #[must_use]
+    pub(crate) fn holding_final_key_write(
+        mut self,
+        write: Option<super::uncommitted_files::FinalKeyWriteGuard>,
+    ) -> Self {
+        self.final_key_write = write;
+        self
+    }
+
+    /// Holds the append's admission as a write of its table until it commits or
+    /// is dropped, for an append that is a write of its own.
+    #[must_use]
+    pub(crate) fn holding_permit(mut self, permit: super::hand_over::WritePermit) -> Self {
+        self.permit = Some(permit);
+        self
     }
 
     /// Returns the number of rows staged for commit.
@@ -249,7 +284,11 @@ impl CayenneStagedAppend {
                 .await
         } else {
             self.table
-                .move_staged_files_to_snapshot(&self.staging_snapshot_id, &self.target_snapshot_id)
+                .move_staged_files_to_snapshot(
+                    &self.staging_snapshot_id,
+                    &self.target_snapshot_id,
+                    self.target_kind,
+                )
                 .await
         }
     }
@@ -403,6 +442,10 @@ impl CayenneStagedAppend {
         // WAL is durable; hand the in-flight registration to the receipt, whose
         // `Drop` now owns the unregister.
         inflight_guard.disarm();
+        // Likewise the write at final keys: the receipt's `Drop` ends it.
+        if let Some(write) = self.final_key_write {
+            write.disarm();
+        }
         Ok(PreparedStagedAppend {
             table: self.table,
             // Retain the per-table write guard through finalize ONLY for the
@@ -434,6 +477,7 @@ impl CayenneStagedAppend {
             validated_file_keys: None,
             append_sequence: None,
             overlay: false,
+            permit: self.permit,
         })
     }
 
@@ -491,6 +535,9 @@ pub struct PreparedStagedAppend {
     /// snapshot over the unchanged current snapshot, rather than replacing the
     /// current snapshot. See [`CayenneTableProvider::begin_deferred_snapshot_append`].
     overlay: bool,
+    /// The append's admission as a write of its table, until the prepared
+    /// append drops (see [`super::hand_over`]).
+    permit: Option<super::hand_over::WritePermit>,
 }
 
 /// Object-store handle, table-level WAL prefix, and canonical backend identity.
@@ -515,6 +562,7 @@ impl std::fmt::Debug for PreparedStagedAppend {
             )
             .field("append_sequence", &self.append_sequence)
             .field("overlay", &self.overlay)
+            .field("admitted", &self.permit.is_some())
             .finish()
     }
 }
@@ -555,6 +603,13 @@ impl PreparedStagedAppend {
     pub(crate) fn writes_new_protected_snapshot_at_final_keys(&self) -> bool {
         self.target_kind == StagingWalTargetKind::ProtectedSnapshot
             && self.table.is_final_key_write(&self.staging_snapshot_id)
+    }
+
+    /// Whether this write publishes into the current snapshot, which it does
+    /// under `write_lock`.
+    #[cfg(test)]
+    pub(crate) fn publishes_into_current_snapshot(&self) -> bool {
+        self.target_kind == StagingWalTargetKind::CurrentSnapshot
     }
 
     /// The files this write put at their final keys, with their sizes.
@@ -772,18 +827,18 @@ impl PreparedStagedAppend {
                 .iter()
                 .filter(|(name, _)| source_names.contains(name) && !manifest_names.contains(name))
                 .map(|(file_path, file_size_bytes)| {
-                    let (row_count, recorded_statistics) =
-                        self.table.file_statistics_to_record(file_path, None);
+                    let record = self.table.file_record_to_commit(file_path, None);
                     SnapshotFile {
                         table_id: self.table.table_id().to_string(),
                         snapshot_id: self.target_snapshot_id.clone(),
                         file_path: file_path.clone(),
-                        row_count,
+                        row_count: record.rows,
                         file_size_bytes: i64::try_from(*file_size_bytes).unwrap_or(i64::MAX),
                         min_sequence: 0,
                         max_sequence: new_sequence,
                         digest: None,
-                        recorded_statistics,
+                        recorded_statistics: record.statistics,
+                        partition_values: record.partition_values,
                     }
                 }),
         );
@@ -792,18 +847,18 @@ impl PreparedStagedAppend {
                 .into_iter()
                 .filter(|(name, _)| !source_names.contains(name))
                 .map(|(file_path, file_size_bytes)| {
-                    let (row_count, recorded_statistics) =
-                        self.table.file_statistics_to_record(&file_path, None);
+                    let record = self.table.file_record_to_commit(&file_path, None);
                     SnapshotFile {
                         table_id: self.table.table_id().to_string(),
                         snapshot_id: self.target_snapshot_id.clone(),
-                        row_count,
+                        row_count: record.rows,
                         file_path,
                         file_size_bytes: i64::try_from(file_size_bytes).unwrap_or(i64::MAX),
                         min_sequence: new_sequence,
                         max_sequence: new_sequence,
                         digest: None,
-                        recorded_statistics,
+                        recorded_statistics: record.statistics,
+                        partition_values: record.partition_values,
                     }
                 }),
         );
@@ -871,8 +926,7 @@ impl PreparedStagedAppend {
             .list_snapshot_files_with_sizes(&self.target_snapshot_id)
             .await?
         {
-            let (row_count, recorded_statistics) =
-                self.table.file_statistics_to_record(&file_path, None);
+            let record = self.table.file_record_to_commit(&file_path, None);
             let digest = self
                 .table
                 .data_file_digest(&self.target_snapshot_id, &file_path)
@@ -880,13 +934,14 @@ impl PreparedStagedAppend {
             manifest.push(SnapshotFile {
                 table_id: self.table.table_id().to_string(),
                 snapshot_id: self.target_snapshot_id.clone(),
-                row_count,
+                row_count: record.rows,
                 file_path,
                 file_size_bytes: i64::try_from(file_size_bytes).unwrap_or(i64::MAX),
                 min_sequence: sequence,
                 max_sequence: sequence,
                 digest,
-                recorded_statistics,
+                recorded_statistics: record.statistics,
+                partition_values: record.partition_values,
             });
         }
         manifest.sort_unstable_by(|left, right| left.file_path.cmp(&right.file_path));
@@ -943,42 +998,32 @@ impl PreparedStagedAppend {
         }
     }
 
-    /// The snapshot this append commits to. An append into the current snapshot
-    /// at its final keys commits to the snapshot current now, under the apply's
-    /// locks, which a rewrite may have replaced since the append started (see
-    /// `commit_final_key_write`); every other append commits to its target.
-    fn commit_target_snapshot_id(&self) -> String {
-        if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
-            let current = self.table.get_current_snapshot_id();
-            if self
-                .table
-                .final_key_write_may_follow(&self.staging_snapshot_id, &current)
-            {
-                return current;
-            }
-        }
-        self.target_snapshot_id.clone()
-    }
-
-    fn ensure_current_snapshot_target_unchanged(&self) -> Result<()> {
+    /// The snapshot this append commits into, read under the caller's
+    /// `write_lock` and listing fence: its target, or for a current-snapshot
+    /// append at its final keys whose target a compaction rewrite replaced while
+    /// it wrote ([`CayenneTableProvider::final_key_write_may_follow`]) the
+    /// snapshot current now. A current-snapshot append whose target was
+    /// replaced any other way is refused: one at its final keys conflicts and
+    /// can be retried, and one with a staging WAL needs it resolved.
+    fn snapshot_to_commit_into(&self) -> Result<String> {
         if self.target_kind != StagingWalTargetKind::CurrentSnapshot {
-            return Ok(());
+            return Ok(self.target_snapshot_id.clone());
         }
 
         let current_snapshot_id = self.table.get_current_snapshot_id();
         if current_snapshot_id == self.target_snapshot_id {
-            return Ok(());
+            return Ok(current_snapshot_id);
         }
         // An append at its final keys has no staging WAL to resolve. It commits
-        // into a snapshot a rewrite published while it wrote
-        // ([`Self::commit_target_snapshot_id`]); after any other replacement it
-        // is not committed, its files are orphans, and it can be retried.
+        // into a snapshot a rewrite published while it wrote; after any other
+        // replacement it is not committed, its files are orphans, and it can be
+        // retried.
         if self.table.is_final_key_write(&self.staging_snapshot_id) {
             if self
                 .table
                 .final_key_write_may_follow(&self.staging_snapshot_id, &current_snapshot_id)
             {
-                return Ok(());
+                return Ok(current_snapshot_id);
             }
             return Err(Error::WriteConflict {
                 table: self.table.table_name().to_string(),
@@ -1027,11 +1072,12 @@ impl PreparedStagedAppend {
         // holds `listing_fence.read()` across DataFusion's listing call) can
         // interleave with the move and observe a torn directory snapshot.
         let _fence = self.table.lock_listing_fence_write_owned().await;
-        self.ensure_current_snapshot_target_unchanged()?;
+        let target_snapshot_id = self.snapshot_to_commit_into()?;
         self.table
             .move_staged_files_to_snapshot(
                 &self.staging_snapshot_id,
-                &self.commit_target_snapshot_id(),
+                &target_snapshot_id,
+                self.target_kind,
             )
             .await?;
         if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
@@ -1070,11 +1116,12 @@ impl PreparedStagedAppend {
     /// Returns an error if moving the staged files or removing the WAL fails.
     pub async fn apply_under_held_barrier(&self) -> Result<()> {
         let _write_guard = self.try_lock_current_snapshot_for_held_barrier()?;
-        self.ensure_current_snapshot_target_unchanged()?;
+        let target_snapshot_id = self.snapshot_to_commit_into()?;
         self.table
             .move_staged_files_to_snapshot(
                 &self.staging_snapshot_id,
-                &self.commit_target_snapshot_id(),
+                &target_snapshot_id,
+                self.target_kind,
             )
             .await?;
         if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
@@ -1100,9 +1147,11 @@ impl PreparedStagedAppend {
         self.table.table_id()
     }
 
-    /// The snapshot this prepared append targets. An append at its final keys
-    /// into the current snapshot commits into the snapshot a rewrite published
-    /// meanwhile, when one did ([`Self::commit_target_snapshot_id`]).
+    /// The snapshot containing this prepared append's complete post-commit
+    /// contents. A current-snapshot append at its final keys that may follow a
+    /// rewrite commits into the snapshot a rewrite published meanwhile instead
+    /// (`Self::snapshot_to_commit_into`); the cross-partition barrier, which
+    /// records this snapshot, pins its appends to it.
     #[must_use]
     pub fn target_snapshot_id(&self) -> &str {
         &self.target_snapshot_id
@@ -1442,6 +1491,8 @@ impl CayenneTableProvider {
                 "Cayenne write lock acquisition exceeded threshold in begin_staged_append"
             );
         }
+        // Held by the returned append until it commits or is dropped.
+        let permit = self.admit_write()?;
 
         self.ensure_no_incomplete_write().await?;
 
@@ -1466,10 +1517,15 @@ impl CayenneTableProvider {
         }
 
         let staging_snapshot_id = Self::new_staging_snapshot_id();
-        if !self
-            .begin_final_key_write_into_current(&staging_snapshot_id)
-            .1
-        {
+        // Its caller may publish it through a cross-partition barrier that
+        // records the snapshot it commits into, so it stays pinned to that one.
+        let (_, final_key_write) = self
+            .begin_append_into_current_snapshot(
+                &staging_snapshot_id,
+                super::uncommitted_files::FinalKeyTarget::Pinned,
+            )
+            .await;
+        if final_key_write.is_none() {
             self.clear_new_staging_snapshot_dir(&staging_snapshot_id)
                 .await?;
             self.mark_staging_may_have_files(&staging_snapshot_id);
@@ -1507,7 +1563,9 @@ impl CayenneTableProvider {
             Some(write_guard),
             staging_snapshot_id,
             row_count,
-        ))
+        )
+        .holding_final_key_write(final_key_write)
+        .holding_permit(permit))
     }
 
     /// Begin a staged append whose visibility a cross-partition commit decides.
@@ -1581,6 +1639,8 @@ impl CayenneTableProvider {
             }
         }
         let write_guard = self.write_lock_arc().lock_owned().await;
+        // Held by the returned append until it is published or dropped.
+        let permit = self.admit_write()?;
         self.ensure_no_incomplete_write().await?;
 
         let current_snapshot_id = self.get_current_snapshot_id();
@@ -1709,7 +1769,8 @@ impl CayenneTableProvider {
             target_snapshot_id,
             StagingWalTargetKind::ProtectedSnapshot,
             row_count,
-        );
+        )
+        .holding_permit(permit);
         let mut prepared = staged.prepare().await?;
         if let Some(on_conflict) = prepared_on_conflict {
             prepared.set_prepared_on_conflict(on_conflict);
@@ -2754,7 +2815,11 @@ impl CayenneTableProvider {
                 None
             };
             match self
-                .move_staged_files_to_snapshot(&staging_snapshot_id, &wal.target_snapshot)
+                .move_staged_files_to_snapshot(
+                    &staging_snapshot_id,
+                    &wal.target_snapshot,
+                    wal.target_kind,
+                )
                 .await
             {
                 Ok(()) => {

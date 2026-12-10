@@ -34,9 +34,10 @@ use bytes::Bytes;
 use cayenne::disk_cache::DiskCacheBinding;
 use cayenne::metadata::{CreateTableOptions, ObjectStoreConfig, VortexConfig};
 use cayenne::metastore::object_native::{Access, NativeCatalogConfig, ObjectNativeCatalog};
+use cayenne::provider::partition_key::PartitionKeyField;
 use cayenne::{CayenneTableProvider, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionContext, col, lit};
 use datafusion_expr::dml::InsertOp;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -57,6 +58,16 @@ fn schema() -> Arc<Schema> {
         Field::new("id", DataType::Int64, false),
         Field::new("v", DataType::Int64, false),
     ]))
+}
+
+/// The partitioned tables' key: `id % 3`, so a write of three or more
+/// consecutive ids writes a file under each of the three keys.
+fn slot_key() -> Vec<PartitionKeyField> {
+    vec![PartitionKeyField {
+        name: "slot".to_string(),
+        expression: "id % 3".to_string(),
+        expr: col("id") % lit(3_i64),
+    }]
 }
 
 /// Every write a data file, and no automatic compaction.
@@ -388,17 +399,31 @@ impl Node {
     async fn create(&self, table: &str, data_url: &str) -> Arc<CayenneTableProvider> {
         let provider = self
             .builder(data_url)
-            .create(CreateTableOptions {
-                table_name: table.to_string(),
-                schema: schema(),
-                primary_key: Vec::new(),
-                on_conflict: None,
-                base_path: data_url.to_string(),
-                partition_column: None,
-                vortex_config: vortex_config(),
-            })
+            .create(create_options(table, data_url))
             .await
             .expect("create the table");
+        self.register(table, provider)
+    }
+
+    /// Creates `table` partitioned by [`slot_key`].
+    async fn create_keyed(&self, table: &str, data_url: &str) -> Arc<CayenneTableProvider> {
+        let provider = self
+            .builder(data_url)
+            .with_partition_key(slot_key())
+            .create(create_options(table, data_url))
+            .await
+            .expect("create the partitioned table");
+        self.register(table, provider)
+    }
+
+    /// Opens `table`, partitioned by [`slot_key`].
+    async fn open_keyed(&self, table: &str, data_url: &str) -> Arc<CayenneTableProvider> {
+        let provider = self
+            .builder(data_url)
+            .with_partition_key(slot_key())
+            .open(table)
+            .await
+            .expect("open the partitioned table");
         self.register(table, provider)
     }
 
@@ -467,6 +492,18 @@ impl Node {
         data.into_iter()
             .map(|file| (prefix.clone().join(file.key.as_str()), file.size))
             .collect()
+    }
+}
+
+fn create_options(table: &str, data_url: &str) -> CreateTableOptions {
+    CreateTableOptions {
+        table_name: table.to_string(),
+        schema: schema(),
+        primary_key: Vec::new(),
+        on_conflict: None,
+        base_path: data_url.to_string(),
+        partition_column: None,
+        vortex_config: vortex_config(),
     }
 }
 
@@ -707,6 +744,76 @@ async fn retired_file_evicted_at_next_reconcile() {
         1,
         "the evicted file is read from the location"
     );
+}
+
+/// A partitioned table is one table whose files record their partition key,
+/// all in the table's own folder, so its reconciliation keeps every live file
+/// whatever its key, and a full replacement's retired files, one per key, leave
+/// the cache at the next round while the files that replace them stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partitioned_table_keeps_live_files_and_evicts_retired_ones() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = Node::open(&objects, Access::Writer, None).await;
+    let data_url = writer.data_url("orders");
+    let written = writer.create_keyed("orders", &data_url).await;
+    write(&written, rows(1, 99), InsertOp::Append).await;
+    let old = writer.data_files(&written, &data_url).await;
+    assert_eq!(old.len(), 3, "a data file under each key: {old:?}");
+
+    let dir = TempDir::new().expect("cache dir");
+    let cache = open_cache(&dir, 64 << 20).await;
+    let replica = Node::open(&objects, Access::Replica, Some(&cache)).await;
+    let table = replica.open_keyed("orders", &data_url).await;
+    // Only the explicit rounds below run, as in
+    // `retired_file_evicted_at_next_reconcile`.
+    table.quiesce().await;
+    assert_eq!(replica.sum("orders").await, expected(1, 99));
+    read_through(&replica, &cache, &old).await;
+    let evicted_before = cache.stats().evicted_bytes_unreferenced;
+    table.reconcile_disk_cache_now().await;
+    assert_eq!(
+        cache.stats().evicted_bytes_unreferenced,
+        evicted_before,
+        "a round evicts none of the live files"
+    );
+    for (path, size) in &old {
+        assert!(
+            resident(&replica, path, 0..*size).await,
+            "the live file {path} stays cached"
+        );
+    }
+
+    write(&written, rows(1_000, 1_049), InsertOp::Overwrite).await;
+    assert_eq!(replica.sum("orders").await, expected(1_000, 1_049));
+    let new = writer.data_files(&written, &data_url).await;
+    assert_eq!(new.len(), 3, "a data file under each key: {new:?}");
+    read_through(&replica, &cache, &new).await;
+
+    table.reconcile_disk_cache_now().await;
+    let stats = cache.stats();
+    let old_bytes: u64 = old.iter().map(|(_, size)| size).sum();
+    let new_bytes: u64 = new.iter().map(|(_, size)| size).sum();
+    assert_eq!(
+        stats.evicted_bytes_unreferenced - evicted_before,
+        old_bytes,
+        "the round evicted exactly the retired files: {stats:?}"
+    );
+    assert_eq!(
+        stats.resident_bytes, new_bytes,
+        "only the live files stay resident: {stats:?}"
+    );
+    for (path, size) in &old {
+        assert!(
+            !resident(&replica, path, 0..*size).await,
+            "the retired file {path} is evicted"
+        );
+    }
+    for (path, size) in &new {
+        assert!(
+            resident(&replica, path, 0..*size).await,
+            "the live file {path} stays"
+        );
+    }
 }
 
 /// A delete of a data file evicts it from the cache before the delete reaches

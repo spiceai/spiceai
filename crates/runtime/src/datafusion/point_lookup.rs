@@ -33,6 +33,7 @@ limitations under the License.
 //! rows by primary key — several keys, `IN` lists, a disjunction of whole keys — which the query
 //! runtime runs apart from analytical work (see `Query::run`).
 
+use snafu::ResultExt;
 use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 
@@ -155,18 +156,82 @@ pub(crate) async fn create_physical_plan(
     plan: &LogicalPlan,
     point_lookup: Option<PointLookup>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let Some(lookup) = point_lookup else {
-        return session.create_physical_plan(plan).await;
-    };
-    let planner = Arc::clone(session.query_planner());
-    match optimize_lean(session, plan, lookup)? {
-        Optimized::Lookup(optimized) => {
-            PLANNING_POINT_LOOKUP
-                .scope(lookup, planner.create_physical_plan(&optimized, session))
-                .await
+    create_physical_plan_by_phase(session, plan, point_lookup, None)
+        .await
+        .map_err(PlanningError::into_inner)
+}
+
+#[derive(Debug, snafu::Snafu)]
+pub(super) enum PlanningError {
+    #[snafu(display("{source}"))]
+    Logical {
+        source: datafusion::error::DataFusionError,
+    },
+    #[snafu(display("{source}"))]
+    Physical {
+        source: datafusion::error::DataFusionError,
+    },
+    #[snafu(display("{source}"))]
+    NativeScan {
+        source: datafusion::error::DataFusionError,
+        origin: Arc<dyn datafusion::catalog::TableProvider>,
+    },
+}
+
+impl PlanningError {
+    pub(super) fn into_inner(self) -> datafusion::error::DataFusionError {
+        match self {
+            Self::Logical { source }
+            | Self::Physical { source }
+            | Self::NativeScan { source, .. } => source,
         }
-        Optimized::Full(optimized) => planner.create_physical_plan(&optimized, session).await,
     }
+}
+
+/// Preserve the boundary before a provider's physical planning can perform I/O.
+pub(super) async fn create_physical_plan_by_phase(
+    session: &mut SessionState,
+    plan: &LogicalPlan,
+    point_lookup: Option<PointLookup>,
+    engine: Option<&dyn data_accelerator_api::DataAccelerator>,
+) -> std::result::Result<Arc<dyn ExecutionPlan>, PlanningError> {
+    let planner = Arc::clone(session.query_planner());
+    let (optimized, lean_lookup) = if let Some(lookup) = point_lookup {
+        match optimize_lean(session, plan, lookup).context(LogicalSnafu)? {
+            Optimized::Lookup(optimized) => (optimized, Some(lookup)),
+            Optimized::Full(optimized) => (optimized, None),
+        }
+    } else {
+        (session.optimize(plan).context(LogicalSnafu)?, None)
+    };
+
+    super::check_scanned_schemas(plan, engine).context(LogicalSnafu)?;
+    let planning = planner.create_physical_plan(&optimized, session);
+    let result = match lean_lookup {
+        Some(lookup) => PLANNING_POINT_LOOKUP.scope(lookup, planning).await,
+        None => planning.await,
+    };
+    let source = match result {
+        Err(source) if super::query::scan_schema_change(&source).is_some() => source,
+        Err(source) => return Err(PlanningError::Physical { source }),
+        Ok(physical) => match super::check_scanned_schemas(plan, engine) {
+            Ok(()) => return Ok(physical),
+            Err(changed) => changed,
+        },
+    };
+    if let Some(engine) = engine
+        && let Some(origin) = super::query::repeatable_scan_origin(plan, &optimized, engine)
+        && super::query::scan_schema_change(&source).is_none_or(|marker| {
+            marker
+                .origin
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|provider| Arc::ptr_eq(&origin, &provider))
+        })
+    {
+        return Err(PlanningError::NativeScan { source, origin });
+    }
+    Err(PlanningError::Physical { source })
 }
 
 /// A logical plan [`optimize_lean`] produced, and how it must be planned physically.

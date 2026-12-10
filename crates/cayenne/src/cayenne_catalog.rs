@@ -17,8 +17,8 @@ limitations under the License.
 //! Metadata catalog implementation for Cayenne.
 
 use super::catalog::{
-    CatalogError, CatalogResult, ColdTombstoneKeep, MemTierDurableCommit, MetadataCatalog,
-    SnapshotSequenceCommit,
+    CatalogError, CatalogResult, ClearedTableState, ColdTombstoneKeep, DatalakeMoveRead,
+    MemTierDurableCommit, MetadataCatalog, SnapshotSequenceCommit,
 };
 use super::metadata::{
     ColdTierFile, CompressionStrategy, CreateTableOptions, DeleteFile, DeletionType,
@@ -259,6 +259,116 @@ impl MetastoreImpl {
 pub struct CayenneCatalog {
     connection_string: String,
     metastore: MetastoreImpl,
+}
+
+/// The snapshot a rewrite replaces and the files of it the rewrite read, as a
+/// commit that replaces it checks them ([`MetadataCatalog::set_current_snapshot`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ReplacedSnapshot<'a> {
+    /// The snapshot the rewrite was built from.
+    pub snapshot_id: &'a str,
+    /// The files of it the rewrite read, as its manifest names them; `None`
+    /// for a rewrite that does not keep the snapshot's rows.
+    pub read_files: Option<&'a [String]>,
+}
+
+impl ReplacedSnapshot<'_> {
+    /// Fails with [`CatalogError::SnapshotReplaced`] unless `table_id` still
+    /// points at the snapshot, and with [`CatalogError::SnapshotFilesChanged`]
+    /// when the snapshot's manifest names a file with rows outside the read
+    /// set, both read inside `txn`, so they commit with the caller's change.
+    async fn ensure_in_txn(
+        self,
+        txn: &dyn MetastoreTransaction,
+        table_id: &str,
+    ) -> CatalogResult<()> {
+        CayenneCatalog::ensure_current_snapshot_in_txn(txn, table_id, self.snapshot_id).await?;
+        if let Some(read) = self.read_files {
+            CayenneCatalog::ensure_snapshot_files_read_in_txn(
+                txn,
+                table_id,
+                self.snapshot_id,
+                read,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+/// The snapshot a datalake move replaces and what the move read of the table
+/// ([`MetadataCatalog::commit_overwrite_to_cold`]).
+#[derive(Clone, Copy, Debug)]
+pub struct MovedSnapshot<'a> {
+    /// The snapshot the move read.
+    pub snapshot_id: &'a str,
+    /// What the move read; `None` checks only that the table still points at
+    /// the snapshot.
+    pub read: Option<DatalakeMoveRead<'a>>,
+}
+
+impl MovedSnapshot<'_> {
+    /// [`ReplacedSnapshot::ensure_in_txn`] over the files the move read, then
+    /// fails with [`CatalogError::UnreadTableState`] when the table holds a
+    /// protected snapshot or an inline entry the move did not read, every check
+    /// read inside `txn`, so they commit with the caller's change.
+    async fn ensure_in_txn(
+        self,
+        txn: &dyn MetastoreTransaction,
+        table_id: &str,
+    ) -> CatalogResult<()> {
+        ReplacedSnapshot {
+            snapshot_id: self.snapshot_id,
+            read_files: self.read.map(|read| read.files),
+        }
+        .ensure_in_txn(txn, table_id)
+        .await?;
+        let Some(read) = self.read else {
+            return Ok(());
+        };
+        for (state, sql, read) in [
+            (
+                ClearedTableState::ProtectedSnapshot,
+                "SELECT COUNT(*), MIN(snapshot_id) FROM cayenne_snapshot_sequence \
+                 WHERE table_id = ?1 AND snapshot_id NOT IN (SELECT value FROM json_each(?2))",
+                read.protected_snapshots,
+            ),
+            (
+                ClearedTableState::InlineEntry,
+                "SELECT COUNT(*), MIN(inlined_id) FROM cayenne_inlined_data \
+                 WHERE table_id = ?1 AND inlined_id NOT IN (SELECT value FROM json_each(?2))",
+                read.inlined,
+            ),
+        ] {
+            let read_json = serde_json::to_string(read).map_err(|e| {
+                CatalogError::InvalidOperationNoSource {
+                    message: format!("Failed to encode the {state} ids a datalake move read: {e}"),
+                }
+            })?;
+            let values = txn
+                .query_row_values(QueryRowParams {
+                    sql,
+                    params: vec![
+                        MetastoreValue::Text(table_id.to_string()),
+                        MetastoreValue::Text(read_json),
+                    ],
+                })
+                .await?;
+            if i64::from_value(metastore_value_at(&values, 0)?)? != 0 {
+                return Err(CatalogError::UnreadTableState {
+                    table_id: table_id.to_string(),
+                    state,
+                    id: String::from_value(metastore_value_at(&values, 1)?)?,
+                });
+            }
+        }
+        #[cfg(test)]
+        crate::catalog::run_after_snapshot_check_hook(
+            crate::catalog::SnapshotCheck::TableStateRead,
+        )
+        .await;
+        Ok(())
+    }
 }
 
 impl CayenneCatalog {
@@ -756,7 +866,49 @@ impl CayenneCatalog {
                 current,
             });
         }
+        #[cfg(test)]
+        crate::catalog::run_after_snapshot_check_hook(crate::catalog::SnapshotCheck::Current).await;
         Ok(())
+    }
+
+    /// Fails with [`CatalogError::SnapshotFilesChanged`] when the manifest of
+    /// `snapshot_id`, as `txn` reads it, names a file of nonzero size outside
+    /// `read` (as [`crate::catalog::ensure_snapshot_files_read`]). The
+    /// metastore finds such a file from `read` passed as one JSON array, so the
+    /// check binds one parameter however many files the snapshot holds.
+    async fn ensure_snapshot_files_read_in_txn(
+        txn: &dyn MetastoreTransaction,
+        table_id: &str,
+        snapshot_id: &str,
+        read: &[String],
+    ) -> CatalogResult<()> {
+        let read_json =
+            serde_json::to_string(read).map_err(|e| CatalogError::InvalidOperationNoSource {
+                message: format!("Failed to encode the files a rewrite read: {e}"),
+            })?;
+        let values = txn
+            .query_row_values(QueryRowParams {
+                sql: "SELECT COUNT(*), MIN(file_path) FROM cayenne_snapshot_file \
+                      WHERE table_id = ?1 AND snapshot_id = ?2 AND file_size_bytes > 0 \
+                      AND file_path NOT IN (SELECT value FROM json_each(?3))",
+                params: vec![
+                    MetastoreValue::Text(table_id.to_string()),
+                    MetastoreValue::Text(snapshot_id.to_string()),
+                    MetastoreValue::Text(read_json),
+                ],
+            })
+            .await?;
+        if i64::from_value(metastore_value_at(&values, 0)?)? == 0 {
+            #[cfg(test)]
+            crate::catalog::run_after_snapshot_check_hook(crate::catalog::SnapshotCheck::FilesRead)
+                .await;
+            return Ok(());
+        }
+        Err(CatalogError::SnapshotFilesChanged {
+            table_id: table_id.to_string(),
+            snapshot_id: snapshot_id.to_string(),
+            file: String::from_value(metastore_value_at(&values, 1)?)?,
+        })
     }
 
     /// The statements of one [`MetadataCatalog::set_current_snapshot`] attempt:
@@ -988,12 +1140,13 @@ impl CayenneCatalog {
     /// `new_snapshot_id`, or any id in `protected_snapshot_ids_to_clear` is not a
     /// valid UUID (they are interpolated into the batch SQL).
     /// Returns [`CatalogError::FailedToSetCurrentSnapshot`] if the `execute_batch`
-    /// call against the borrowed transaction fails.
+    /// call against the borrowed transaction fails, and the errors of
+    /// [`ReplacedSnapshot::ensure_in_txn`].
     pub async fn commit_compaction_fenced_in_txn(
         &self,
         txn: &mut dyn MetastoreTransaction,
         table_id: &str,
-        replaced_snapshot_id: &str,
+        replaced: ReplacedSnapshot<'_>,
         new_snapshot_id: &str,
         cutoff: i64,
         protected_snapshot_ids_to_clear: &[String],
@@ -1015,7 +1168,7 @@ impl CayenneCatalog {
                 });
             }
         }
-        Self::ensure_current_snapshot_in_txn(&*txn, table_id, replaced_snapshot_id).await?;
+        replaced.ensure_in_txn(&*txn, table_id).await?;
 
         let table_id_literal = sql_text_literal(table_id);
         let insert_record_table_id_literal = insert_record_table_id_blob_literal(table_id);
@@ -1283,20 +1436,24 @@ impl CayenneCatalog {
     /// from `cold_files`, which keeps a repeated promotion from double-counting.
     ///
     /// `keep` narrows the overwrite clear's deletion-state half: see
-    /// [`MetadataCatalog::commit_overwrite_to_cold`].
+    /// [`MetadataCatalog::commit_overwrite_to_cold`]. `moved` is checked first
+    /// ([`MovedSnapshot::ensure_in_txn`]).
     ///
     /// # Errors
     ///
-    /// Returns the first failing statement's error (which rolls back the whole
-    /// transaction at the caller).
+    /// Returns the errors of [`MovedSnapshot::ensure_in_txn`], and the first
+    /// failing statement's error (which rolls back the whole transaction at the
+    /// caller).
     async fn commit_overwrite_to_cold_in_txn(
         &self,
         txn: &mut dyn MetastoreTransaction,
         table_id: &str,
+        moved: MovedSnapshot<'_>,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
         keep: ColdTombstoneKeep<'_>,
     ) -> CatalogResult<()> {
+        moved.ensure_in_txn(&*txn, table_id).await?;
         let (clear, rewritten_delete_files) = match keep {
             ColdTombstoneKeep::Nothing => (TombstoneClear::All, &[][..]),
             ColdTombstoneKeep::Above(cutoff) => (TombstoneClear::AtOrBelow(cutoff), &[][..]),
@@ -2667,6 +2824,13 @@ impl MetadataCatalog for CayenneCatalog {
         Ok(())
     }
 
+    async fn settle_changes(&self) -> CatalogResult<()> {
+        // A write or transaction whose caller went away still runs on the
+        // file's writer thread to its end (its `COMMIT` included, once
+        // started), or ends with its abort.
+        self.metastore.backend.settle_writes().await
+    }
+
     fn commits_source_positions(&self) -> bool {
         // Positions are saved by the `SQLite` sidecar, after the data commits.
         false
@@ -2674,6 +2838,10 @@ impl MetadataCatalog for CayenneCatalog {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn unfenced(&self) -> Option<Arc<dyn MetadataCatalog>> {
+        None
     }
 
     async fn list_pending_write_back(
@@ -2929,6 +3097,16 @@ impl MetadataCatalog for CayenneCatalog {
         let base_path = options.base_path.clone();
 
         validate_create_table_options(&options)?;
+        // This metastore partitions a table into child tables, one per value, and has no
+        // record for a spec whose values each file carries.
+        if options.vortex_config.partition_spec.is_some() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "table {table_name} has a partition spec, which only the object-native \
+                     metastore keeps"
+                ),
+            });
+        }
 
         // Check if table already exists first (read-only check).
         //
@@ -3224,10 +3402,12 @@ impl MetadataCatalog for CayenneCatalog {
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
-        // Same transaction/retry envelope as `commit_compaction`: the pointer is
-        // read inside the transaction that swaps it, so a replacement committing
-        // in between conflicts with this transaction instead of being overwritten.
+        // Same transaction/retry envelope as `commit_compaction`: the pointer and
+        // the replaced snapshot's files are read inside the transaction that
+        // swaps it, so a replacement or a commit into the snapshot landing in
+        // between conflicts with this transaction instead of being overwritten.
         let max_attempts = DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
         if max_attempts == 0 {
             return Err(CatalogError::InvalidOperationNoSource {
@@ -3241,12 +3421,27 @@ impl MetadataCatalog for CayenneCatalog {
                     source: Box::new(e),
                 }
             })?;
-            let swapped = Self::swap_current_snapshot_in_txn(
-                &*tx,
-                table_id,
-                replaced_snapshot_id,
-                new_snapshot_id,
-            )
+            let swapped = async {
+                Self::swap_current_snapshot_in_txn(
+                    &*tx,
+                    table_id,
+                    replaced_snapshot_id,
+                    new_snapshot_id,
+                )
+                .await?;
+                match read_files {
+                    Some(read) => {
+                        Self::ensure_snapshot_files_read_in_txn(
+                            &*tx,
+                            table_id,
+                            replaced_snapshot_id,
+                            read,
+                        )
+                        .await
+                    }
+                    None => Ok(()),
+                }
+            }
             .await;
             if let Err(e) = swapped {
                 if is_retryable_write_conflict(&e)
@@ -3467,6 +3662,7 @@ impl MetadataCatalog for CayenneCatalog {
     }
 
     async fn commit_mem_tier_durable(&self, mut commit: MemTierDurableCommit) -> CatalogResult<()> {
+        commit.ensure_names_only_the_required_snapshot()?;
         let table_id = &commit.table_id;
         ensure_reinsert_keys_have_key_based_delete_file(
             table_id,
@@ -3511,6 +3707,10 @@ impl MetadataCatalog for CayenneCatalog {
                 .table_statistics
                 .as_ref()
                 .is_some_and(|stats| stats.table_id != *table_id)
+            || commit
+                .manifest_files
+                .iter()
+                .any(|file| file.table_id != *table_id)
         {
             return Err(CatalogError::InvalidOperationNoSource {
                 message: format!("Mem-tier commit rows must belong to table '{table_id}'"),
@@ -3521,6 +3721,10 @@ impl MetadataCatalog for CayenneCatalog {
             let result = async {
                 let tx = self.begin_transaction().await?;
                 let applied = async {
+                    if let Some(snapshot_id) = &commit.requires_current_snapshot {
+                        Self::ensure_current_snapshot_in_txn(tx.as_ref(), table_id, snapshot_id)
+                            .await?;
+                    }
                     Self::apply_inlined_mutation_in_txn(
                         tx.as_ref(),
                         table_id,
@@ -4234,6 +4438,7 @@ impl MetadataCatalog for CayenneCatalog {
         new_snapshot_id: &str,
         cutoff: i64,
         protected_snapshot_ids_to_clear: &[String],
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
         // Same transaction/retry envelope as `commit_compaction`; only the
         // in-txn mutation differs (sequence/id-bounded instead of wholesale).
@@ -4255,7 +4460,10 @@ impl MetadataCatalog for CayenneCatalog {
                 .commit_compaction_fenced_in_txn(
                     &mut *tx,
                     table_id,
-                    replaced_snapshot_id,
+                    ReplacedSnapshot {
+                        snapshot_id: replaced_snapshot_id,
+                        read_files,
+                    },
                     new_snapshot_id,
                     cutoff,
                     protected_snapshot_ids_to_clear,
@@ -4830,6 +5038,55 @@ impl MetadataCatalog for CayenneCatalog {
             .await
     }
 
+    async fn upsert_current_snapshot_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        files: &[SnapshotFile],
+    ) -> CatalogResult<()> {
+        crate::catalog::ensure_manifest_rows_match(table_id, snapshot_id, files)?;
+        let max_attempts = DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
+        for attempt in 1..=max_attempts {
+            let result = async {
+                let txn = self.begin_transaction().await?;
+                let applied = async {
+                    Self::ensure_current_snapshot_in_txn(txn.as_ref(), table_id, snapshot_id)
+                        .await?;
+                    txn.execute_many(
+                        SNAPSHOT_FILE_UPSERT_SQL,
+                        files.iter().map(snapshot_file_params).collect(),
+                    )
+                    .await
+                }
+                .await;
+                if let Err(error) = applied {
+                    txn.rollback().await?;
+                    return Err(error);
+                }
+                txn.commit().await
+            }
+            .await;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    if !retry_on_metastore_write_conflict(
+                        &error,
+                        attempt,
+                        max_attempts,
+                        "record files in the current snapshot",
+                    )
+                    .await
+                    {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Err(CatalogError::InvalidOperationNoSource {
+            message: "Recording files in the current snapshot exhausted write attempts".to_string(),
+        })
+    }
+
     async fn replace_snapshot_files(
         &self,
         table_id: &str,
@@ -4895,6 +5152,7 @@ impl MetadataCatalog for CayenneCatalog {
                         max_sequence: row.get_i64(6)?,
                         digest: row.get_optional_string(7)?,
                         recorded_statistics: None,
+                        partition_values: None,
                     })
                 },
             )
@@ -4969,6 +5227,7 @@ impl MetadataCatalog for CayenneCatalog {
                         max_sequence: row.get_i64(6)?,
                         digest: row.get_optional_string(7)?,
                         recorded_statistics: None,
+                        partition_values: None,
                     })
                 },
             )
@@ -5111,9 +5370,11 @@ impl MetadataCatalog for CayenneCatalog {
     async fn commit_overwrite_to_cold(
         &self,
         table_id: &str,
+        replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
         keep: ColdTombstoneKeep<'_>,
+        read: Option<DatalakeMoveRead<'_>>,
     ) -> CatalogResult<()> {
         // Atomic warm→cold graduation with the same retry-on-conflict shape as
         // commit_compaction/commit_overwrite; the per-attempt work lives in
@@ -5139,6 +5400,10 @@ impl MetadataCatalog for CayenneCatalog {
                 .commit_overwrite_to_cold_in_txn(
                     &mut *tx,
                     table_id,
+                    MovedSnapshot {
+                        snapshot_id: replaced_snapshot_id,
+                        read,
+                    },
                     new_snapshot_id,
                     cold_files,
                     keep,
@@ -7396,6 +7661,16 @@ fn optional_setting_value(value: Option<&str>) -> String {
     value.map_or_else(|| "none".to_string(), |value| format!("'{value}'"))
 }
 
+/// A partition spec as a setting value: its expressions, or `none`.
+fn partition_spec_setting_value(spec: Option<&[crate::metadata::PartitionSpecField]>) -> String {
+    let expressions = spec
+        .unwrap_or_default()
+        .iter()
+        .map(|field| field.expression.clone())
+        .collect::<Vec<_>>();
+    columns_setting_value(&expressions)
+}
+
 fn compression_strategy_setting_value(strategy: &CompressionStrategy) -> String {
     match strategy {
         CompressionStrategy::Btrblocks => "'btrblocks'".to_string(),
@@ -7508,6 +7783,22 @@ pub(crate) fn identity_setting_changes(
             "`partition_by`",
             optional_setting_value(stored.partition_column.as_deref()),
             optional_setting_value(options.partition_column.as_deref()),
+        ));
+    }
+
+    // A table records its partitioning once. One that tags its files records its key
+    // (`partition_spec`): every data file is tagged with its key under the stored
+    // spec, and a scan skips files by those tags, so under another spec the tags
+    // would skip files holding matching rows. One in child tables records its
+    // expressions (`partition_by`), since a partition records only its label.
+    if !crate::metadata::partition_specs_match(
+        stored.vortex_config.partition_spec.as_deref(),
+        options.vortex_config.partition_spec.as_deref(),
+    ) {
+        changes.push(SettingChange::new(
+            "`partition_by`",
+            partition_spec_setting_value(stored.vortex_config.partition_spec.as_deref()),
+            partition_spec_setting_value(options.vortex_config.partition_spec.as_deref()),
         ));
     }
 
@@ -7955,6 +8246,7 @@ mod tests {
             max_sequence: 4,
             digest: Some("xxh3-128:01".to_string()),
             recorded_statistics: None,
+            partition_values: None,
         };
         let second = SnapshotFile {
             row_count: 10,
@@ -8057,6 +8349,7 @@ mod tests {
             max_sequence: 11,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
         catalog
             .set_snapshot_sequence(
@@ -8109,6 +8402,7 @@ mod tests {
                 max_sequence: i + 1,
                 digest: (i % 2 == 0).then(|| format!("xxh3-128:{i:032x}")),
                 recorded_statistics: None,
+                partition_values: None,
             })
             .collect();
 
@@ -8197,9 +8491,15 @@ mod tests {
         catalog
             .commit_overwrite_to_cold(
                 &table_id,
+                &catalog
+                    .get_table("cold_bloom_tbl")
+                    .await
+                    .expect("read the table")
+                    .current_snapshot_id,
                 &new_snapshot_id,
                 &[with_bloom.clone(), without_bloom.clone()],
                 ColdTombstoneKeep::Nothing,
+                None,
             )
             .await
             .expect("commit cold files");
@@ -8313,9 +8613,15 @@ mod tests {
         catalog
             .commit_overwrite_to_cold(
                 &table_id,
+                &catalog
+                    .get_table("cold_retain_tbl")
+                    .await
+                    .expect("read the table")
+                    .current_snapshot_id,
                 &uuid::Uuid::now_v7().to_string(),
                 std::slice::from_ref(&cold),
                 ColdTombstoneKeep::Above(10),
+                None,
             )
             .await
             .expect("commit keeping tombstones above 10");
@@ -8367,12 +8673,18 @@ mod tests {
         catalog
             .commit_overwrite_to_cold(
                 &table_id,
+                &catalog
+                    .get_table("cold_retain_tbl")
+                    .await
+                    .expect("read the table")
+                    .current_snapshot_id,
                 &uuid::Uuid::now_v7().to_string(),
                 std::slice::from_ref(&cold),
                 ColdTombstoneKeep::Rewritten {
                     delete_files: std::slice::from_ref(&rewritten),
                     insert_records_above: 12,
                 },
+                None,
             )
             .await
             .expect("commit replacing the delete files with rewritten ones");
@@ -8400,9 +8712,15 @@ mod tests {
         catalog
             .commit_overwrite_to_cold(
                 &table_id,
+                &catalog
+                    .get_table("cold_retain_tbl")
+                    .await
+                    .expect("read the table")
+                    .current_snapshot_id,
                 &uuid::Uuid::now_v7().to_string(),
                 std::slice::from_ref(&cold),
                 ColdTombstoneKeep::Nothing,
+                None,
             )
             .await
             .expect("commit clearing every tombstone");
@@ -8479,6 +8797,11 @@ mod tests {
         catalog
             .commit_overwrite_to_cold(
                 &table_id,
+                &catalog
+                    .get_table("cold_swap_tbl")
+                    .await
+                    .expect("read the table")
+                    .current_snapshot_id,
                 &uuid::Uuid::now_v7().to_string(),
                 &[
                     cold("s3://b/a.vortex", 1),
@@ -8486,6 +8809,7 @@ mod tests {
                     cold("s3://b/c.vortex", 3),
                 ],
                 ColdTombstoneKeep::Nothing,
+                None,
             )
             .await
             .expect("seed the manifest");
@@ -8586,9 +8910,15 @@ mod tests {
         catalog
             .commit_overwrite_to_cold(
                 &table_id,
+                &catalog
+                    .get_table("decimal_scale_stats")
+                    .await
+                    .expect("read the table")
+                    .current_snapshot_id,
                 &uuid::Uuid::now_v7().to_string(),
                 std::slice::from_ref(&cold),
                 ColdTombstoneKeep::Nothing,
+                None,
             )
             .await
             .expect("seed a cold file whose statistics blob is the scale-2 bound");
@@ -11205,6 +11535,7 @@ mod tests {
                 &uuid::Uuid::now_v7().to_string(),
                 i64::MAX,
                 &[],
+                None,
             )
             .await;
         let pointer_only = catalog
@@ -11212,6 +11543,7 @@ mod tests {
                 &table_id,
                 &compacted_from,
                 &uuid::Uuid::now_v7().to_string(),
+                None,
             )
             .await;
         for (form, result) in [
@@ -11359,6 +11691,7 @@ mod tests {
             max_sequence: 1,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
         catalog
             .replace_snapshot_files(&table_id, &snapshot_id, std::slice::from_ref(&old))
@@ -11452,6 +11785,7 @@ mod tests {
             max_sequence: 1,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
         for file in [
             row(&current_snapshot_id, "c0.vortex", 10, 100),
@@ -11663,6 +11997,7 @@ mod tests {
             max_sequence: seq,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
 
         // The per-file stats cache (`cayenne_snapshot_file_statistics`) is the
@@ -11854,6 +12189,7 @@ mod tests {
             max_sequence: seq,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
 
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
@@ -11981,6 +12317,7 @@ mod tests {
             max_sequence: seq,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
             table_id: table_id.clone(),
@@ -12442,7 +12779,10 @@ mod tests {
             .commit_compaction_fenced_in_txn(
                 &mut *tx,
                 &table_id,
-                &replaced,
+                ReplacedSnapshot {
+                    snapshot_id: &replaced,
+                    read_files: None,
+                },
                 &new_snapshot_id,
                 i64::MAX,
                 &folded,
@@ -14519,6 +14859,7 @@ mod tests {
                 max_sequence: 0,
                 digest: None,
                 recorded_statistics: None,
+                partition_values: None,
             });
         }
         catalog
@@ -14807,6 +15148,7 @@ mod tests {
                     max_sequence: 7,
                     digest: None,
                     recorded_statistics: None,
+                    partition_values: None,
                 }],
             )
             .await
