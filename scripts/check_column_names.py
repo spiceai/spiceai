@@ -28,17 +28,19 @@ Rules:
   a `col()` literal is one `col()` keeps as written. `col("Id")` in a test builds
   the lowercased column the code under test may wrongly build too, so both agree
   and the bug passes.
-- Non-test code: a function that parses SQL (`parse_sql_expr`, `.sql(`) does not
-  build its session from DataFusion's defaults (`SessionContext::new()`,
-  `util::session_state::session_context()`), which lowercase unquoted names. Spice
-  SQL keeps them, so a Spicepod filter or function body naming `Amount` must too:
-  use `util::session_state::user_sql_session_context()`.
+- Non-test code: a file that parses SQL (`parse_sql_expr`, `.sql(`) does not build
+  a session from DataFusion's defaults (`SessionContext::new()`,
+  `util::session_state::session_context()`), which lowercase unquoted names, unless
+  that function sets `enable_ident_normalization = false`. Spice SQL keeps them,
+  so a Spicepod filter or function body naming `Amount` must too: use
+  `util::session_state::user_sql_session_context()`.
 
-Examples count as test code. Not checked: `crates/vendor/`, the physical-plan `col(name, &schema)`, other crates'
-own `col` (Vortex) unless the file imports DataFusion's `col` or a DataFusion
-`prelude`/`logical_expr`/`expr_fn` glob, `.into()` and `Column::from(String)`
-(which also parse the name), names formatted into SQL text, and a default session
-built in one function and used to parse SQL in another.
+Examples count as test code. Not checked: `crates/vendor/`, the physical-plan
+`col(name, &schema)`, other crates' own `col` (Vortex) unless the file imports
+DataFusion's `col` or a DataFusion `prelude`/`logical_expr`/`expr_fn` glob,
+`.into()` and `Column::from(String)` (which also parse the name), names formatted
+into SQL text, a default session built in one file and used to parse SQL in
+another, and raw-string or non-ASCII literals in test code.
 
 Usage: check_column_names.py
 """
@@ -50,8 +52,12 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# `#[cfg(test)]`, then any attributes or blank (comment-stripped) lines, then `mod name {`.
 TEST_MODULE = re.compile(
-    r"^\s*#\[cfg\((?:test|all\(test\b[^\n]*)\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{", re.M
+    r"^\s*#\[cfg\((?:test|all\(test\b[^\n]*)\)\]\s*\n"
+    r"(?:(?!\s*(?:pub(?:\([^)]*\))?\s+)?(?:mod|fn|use|struct|enum|impl|const|static|type)\b)[^\n]*\n){0,20}?"
+    r"\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{",
+    re.M,
 )
 USE_STMT = re.compile(r"\buse\s+([^;]+);", re.S)
 DF_ROOT = re.compile(r"^(?:::)?(?:datafusion|datafusion_expr)\b")
@@ -63,11 +69,12 @@ BARE_COL = re.compile(r"(?<![\w.:])col\(")
 LITERAL_OK = re.compile(r'^"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*){0,3}"$')
 STRING_LITERAL = re.compile(r'^"(?:[^"\\]|\\.)*"$')
 DEFAULT_SESSION = re.compile(
-    r"session_state::session_context\(\)|SessionContext::new\(\)|session_state::session_config\(\)|SessionConfig::new\(\)"
+    r"\bsession_context\(\)|\bsession_config\(\)|SessionContext::(?:new|default)\(\)|SessionConfig::(?:new|default)\(\)"
 )
-PARSES_SQL = re.compile(r"\.(?:parse_sql_expr|sql)\(")
-FN_ITEM = re.compile(r"\bfn\s+\w+")
-TEST_ATTR = re.compile(r"#\[(?:tokio::)?test\b")
+PARSES_SQL = re.compile(r"\.(?:parse_sql_expr|sql|sql_with_options|create_logical_plan)\(")
+KEEPS_CASE = re.compile(r"enable_ident_normalization\s*=\s*false")
+FN_ITEM = re.compile(r"\bfn\s+(\w+)")
+TEST_ATTR = re.compile(r"#\[(?:tokio::)?test\b|#\[cfg\(test\)\]")
 
 
 def is_test_path(rel: Path) -> bool:
@@ -179,14 +186,18 @@ def col_calls(code: str, in_scope: bool):
 
 
 def default_session_parses(code: str):
-    starts = [m.start() for m in FN_ITEM.finditer(code)] + [len(code)]
-    for begin, end in zip(starts, starts[1:]):
-        body = code[begin:end]
-        attrs = code[max(0, begin - 200) : begin]
-        if TEST_ATTR.search(attrs.rsplit("}", 1)[-1]):
-            continue
-        if DEFAULT_SESSION.search(body) and PARSES_SQL.search(body) and "enable_ident_normalization" not in body:
-            yield begin, body[: body.index("(")] if "(" in body else body[:40]
+    """Default sessions built in a file that parses SQL, unless their function keeps case."""
+    if not PARSES_SQL.search(code):
+        return
+    fns = list(FN_ITEM.finditer(code))
+    for m in DEFAULT_SESSION.finditer(code):
+        owner = next((f for f in reversed(fns) if f.start() < m.start()), None)
+        if owner is not None:
+            end = next((f.start() for f in fns if f.start() > owner.start()), len(code))
+            attrs = code[max(0, owner.start() - 300) : owner.start()].rsplit("}", 1)[-1]
+            if TEST_ATTR.search(attrs) or KEEPS_CASE.search(code[owner.start() : end]):
+                continue
+        yield m.start(), f"{m.group(0)}: builds a session that lowercases names in a file that parses SQL"
 
 
 def findings(text: str, test_file: bool = False) -> list[tuple[int, str]]:
@@ -200,8 +211,8 @@ def findings(text: str, test_file: bool = False) -> list[tuple[int, str]]:
     for pos, arg in col_calls(code, datafusion_col_in_scope(code)):
         if pos >= split and col_rewrites_literal(arg):
             out.append((line_of(pos), f"col({arg}) in a test"))
-    for pos, name in default_session_parses(code[:split]):
-        out.append((line_of(pos), f"{name}: parses SQL with a session that lowercases names"))
+    for pos, what in default_session_parses(code[:split]):
+        out.append((line_of(pos), what))
     return out
 
 

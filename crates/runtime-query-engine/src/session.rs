@@ -55,11 +55,12 @@ impl QuerySession {
         Self { ctx }
     }
 
-    /// Create a new `QuerySession` with a default `SessionContext`.
+    /// Create a new `QuerySession` whose `SessionContext` keeps unquoted names as
+    /// written, as the runtime's does.
     #[must_use]
     pub fn default_session() -> Self {
         Self {
-            ctx: Arc::new(util::session_state::session_context()),
+            ctx: Arc::new(util::session_state::user_sql_session_context()),
         }
     }
 }

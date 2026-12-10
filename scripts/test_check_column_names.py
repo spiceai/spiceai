@@ -68,7 +68,29 @@ class FlaggedTest(unittest.TestCase):
         for session in ("util::session_state::session_context()", "SessionContext::new()"):
             with self.subTest(session=session):
                 text = f"fn parse(sql: &str, s: &DFSchema) {{\n    let ctx = {session};\n    ctx.parse_sql_expr(sql, s);\n}}\n"
-                self.assertEqual(self.flagged(text), [1])
+                self.assertEqual(self.flagged(text), [2])
+
+    def test_default_session_built_in_another_function(self):
+        text = (
+            "fn ctx() -> SessionContext {\n    SessionContext::default()\n}\n"
+            "fn plan(sql: &str) {\n    ctx().sql(sql);\n}\n"
+        )
+        self.assertEqual(self.flagged(text), [2])
+
+    def test_session_that_turns_lowercasing_on(self):
+        text = (
+            "fn parse(sql: &str) {\n    let mut c = SessionConfig::new();\n"
+            "    c.options_mut().sql_parser.enable_ident_normalization = true;\n"
+            "    SessionContext::new_with_config(c).sql(sql);\n}\n"
+        )
+        self.assertEqual(self.flagged(text), [2])
+
+    def test_test_module_after_attributes(self):
+        text = (
+            "fn a() {}\n#[cfg(test)]\n// a comment\n#[expect(\n    clippy::x,\n    reason = \"r\"\n)]\nmod tests {\n"
+            "    fn b(sql: &str) { SessionContext::new().sql(sql); }\n}\n"
+        )
+        self.assertEqual(self.flagged(text), [])
 
 
 class NotFlaggedTest(unittest.TestCase):
@@ -108,7 +130,17 @@ class NotFlaggedTest(unittest.TestCase):
         self.assertEqual(self.flagged(text), [])
 
     def test_default_session_in_test_fn(self):
-        text = "#[tokio::test]\nasync fn t() {\n    let ctx = SessionContext::new();\n    ctx.sql(\"SELECT 1\");\n}\n"
+        for attr in ("#[tokio::test]", "#[cfg(test)]"):
+            with self.subTest(attr=attr):
+                text = f"{attr}\nasync fn t() {{\n    let ctx = SessionContext::new();\n    ctx.sql(\"SELECT 1\");\n}}\n"
+                self.assertEqual(self.flagged(text), [])
+
+    def test_case_preserving_config(self):
+        text = (
+            "fn parse(sql: &str) {\n    let mut c = SessionConfig::new();\n"
+            "    c.options_mut().sql_parser.enable_ident_normalization = false;\n"
+            "    SessionContext::new_with_config(c).sql(sql);\n}\n"
+        )
         self.assertEqual(self.flagged(text), [])
 
     def test_comment(self):

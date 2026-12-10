@@ -3,9 +3,10 @@ duration: 10s
 description: >
   SQL a user writes in a Spicepod names a mixed-case column or argument
   unquoted, as Spice SQL does: a Cayenne maintained aggregate filtered on
-  `Amount > 50` loads and its table answers as PostgreSQL does, and a SQL
-  function whose body reads its argument `Lat` registers and returns the value
-  one reading `lat` does, in Cayenne file and object-native mode.
+  `Amount > 50` loads and its table answers as PostgreSQL does, a SQL function
+  whose body reads its argument `Lat` registers and returns the value one
+  reading `lat` does, and a SQL table function returning a column `Total`
+  registers, in Cayenne file and object-native mode.
 
 sources:
   src: { kind: postgres }
@@ -45,6 +46,11 @@ spicepod:
       from: sql
       body: Lat * 2
       signature: { args: [{ name: Lat, type: int64 }], returns: int64 }
+    - name: total_mixed
+      from: sql
+      kind: table
+      body: SELECT x * 2 AS Total FROM args
+      signature: { args: [{ name: x, type: int64 }], returns: [{ name: Total, type: int64 }] }
 
 defaults:
   expect: { oracle: src }
@@ -61,4 +67,6 @@ steps:
   - query: SELECT double_lower(21) AS v
     expect: { rows: [['42']] }
   - query: SELECT double_mixed(21) AS v
+    expect: { rows: [['42']] }
+  - query: SELECT "Total" FROM total_mixed(21)
     expect: { rows: [['42']] }

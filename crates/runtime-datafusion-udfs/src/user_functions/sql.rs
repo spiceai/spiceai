@@ -868,7 +868,7 @@ fn context_with_args(
             })?;
         SessionContext::new_with_state(builder_from_existing(state).build())
     } else {
-        util::session_state::session_context()
+        util::session_state::user_sql_session_context()
     };
     let batch = args_record_batch(Arc::clone(&schema), values)?;
     let table = MemTable::try_new(schema, vec![vec![batch]])?;
