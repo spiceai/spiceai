@@ -1,0 +1,572 @@
+/*
+Copyright 2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+use crate::cluster::LocalCluster;
+use crate::generator::{LogBatchGenerator, PreBuiltBatchRing, hex_encode, single_probe_request};
+use crate::metrics::{
+    CorrectnessMetrics, FreshnessMetrics, IngestMetrics, LatencySummary, NodeCorrectness,
+    QueryMetric,
+};
+use crate::s3_proxy::{S3OpCounters, S3OpSnapshot};
+use anyhow::{Context, Result};
+use bytes::{Buf, BufMut, Bytes};
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceResponse;
+use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
+use prost::Message;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+use tonic::Status;
+use tonic::client::Grpc;
+use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
+use tonic::transport::{Channel, Endpoint};
+
+const LOGS_EXPORT_PATH: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+
+#[derive(Debug, Clone, Default)]
+struct PreEncodedLogsCodec;
+
+#[derive(Debug, Clone, Default)]
+struct RawBytesEncoder;
+
+impl Encoder for RawBytesEncoder {
+    type Item = Bytes;
+    type Error = Status;
+
+    fn encode(
+        &mut self,
+        item: Self::Item,
+        dst: &mut EncodeBuf<'_>,
+    ) -> std::result::Result<(), Self::Error> {
+        dst.put_slice(&item);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ExportLogsResponseDecoder;
+
+impl Decoder for ExportLogsResponseDecoder {
+    type Item = ExportLogsServiceResponse;
+    type Error = Status;
+
+    fn decode(
+        &mut self,
+        src: &mut DecodeBuf<'_>,
+    ) -> std::result::Result<Option<Self::Item>, Self::Error> {
+        let len = src.remaining();
+        let bytes = src.copy_to_bytes(len);
+        ExportLogsServiceResponse::decode(bytes)
+            .map(Some)
+            .map_err(|err| Status::internal(format!("decode ExportLogsServiceResponse: {err}")))
+    }
+}
+
+impl Codec for PreEncodedLogsCodec {
+    type Encode = Bytes;
+    type Decode = ExportLogsServiceResponse;
+    type Encoder = RawBytesEncoder;
+    type Decoder = ExportLogsResponseDecoder;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        RawBytesEncoder
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        ExportLogsResponseDecoder
+    }
+}
+
+async fn send_pre_encoded_export(
+    grpc: &mut Grpc<Channel>,
+    payload: Bytes,
+) -> std::result::Result<(), Status> {
+    grpc.ready()
+        .await
+        .map_err(|err| Status::unavailable(format!("gRPC channel not ready: {err}")))?;
+    let path = http::uri::PathAndQuery::from_static(LOGS_EXPORT_PATH);
+    let _ = grpc
+        .unary(tonic::Request::new(payload), path, PreEncodedLogsCodec)
+        .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteMode {
+    WriterOnly,
+    AllNodes,
+}
+
+impl WriteMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WriterOnly => "writer-only",
+            Self::AllNodes => "all-nodes",
+        }
+    }
+}
+
+pub struct WorkloadConfig {
+    pub writers: usize,
+    pub batch_size: usize,
+    pub ring_size: usize,
+    pub duration: Duration,
+    pub services: usize,
+    pub seed: u64,
+    pub needle_token: String,
+    pub write_mode: WriteMode,
+    pub post_query_runs: usize,
+}
+
+pub struct WorkloadOutput {
+    pub ingest: IngestMetrics,
+    pub freshness: FreshnessMetrics,
+    pub queries: Vec<QueryMetric>,
+    pub correctness: CorrectnessMetrics,
+    pub ingest_s3_snapshot: S3OpSnapshot,
+}
+
+struct QuerySpec {
+    id: &'static str,
+    name: &'static str,
+    sql: String,
+}
+
+pub async fn run_workload(
+    cluster: &LocalCluster,
+    cfg: &WorkloadConfig,
+    s3_counters: Option<&S3OpCounters>,
+) -> Result<WorkloadOutput> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+
+    let writer_idx = cluster.detect_writer_node_index(&http).await;
+    // Prefer a non-writer replica for queries when running > 1 node, else node 0.
+    let query_idx = if cluster.nodes.len() > 1 {
+        (writer_idx + 1) % cluster.nodes.len()
+    } else {
+        writer_idx
+    };
+
+    let target_flight_urls: Vec<String> = match cfg.write_mode {
+        WriteMode::WriterOnly => vec![cluster.nodes[writer_idx].flight_url()],
+        WriteMode::AllNodes => cluster
+            .nodes
+            .iter()
+            .map(crate::cluster::NodeHandle::flight_url)
+            .collect(),
+    };
+    let writer_flight_url = cluster.nodes[writer_idx].flight_url();
+    let query_http_url = cluster.nodes[query_idx].http_url();
+
+    // Send 1 small warmup batch so the table schema/manifest exists and we have a unique
+    // single-row trace_id for exact Q3 Trace Lookup (never repeated by the ring buffer).
+    let mut warmup_gen =
+        LogBatchGenerator::new(cfg.seed, 9999, cfg.services, cfg.needle_token.clone());
+    let warmup_batch = warmup_gen.next_batch(cfg.batch_size.min(100));
+    let mut warmup_client = LogsServiceClient::new(
+        Endpoint::from_shared(writer_flight_url.clone())?
+            .connect()
+            .await
+            .context("Failed to connect OTLP gRPC client for warmup")?,
+    );
+    warmup_client
+        .export(warmup_batch.request)
+        .await
+        .context("Warmup OTLP export failed")?;
+    let warmup_rows = warmup_batch.rows;
+    let unique_trace_id = warmup_batch
+        .sampled_trace_id
+        .unwrap_or_else(|| "00000000000000000000000000000001".to_string());
+
+    // Pre-build and protobuf-encode the batch ring before starting the timed clock.
+    let ring = Arc::new(PreBuiltBatchRing::build(
+        cfg.seed,
+        cfg.ring_size,
+        cfg.batch_size,
+        cfg.services,
+        &cfg.needle_token,
+    ));
+    let next_slot = Arc::new(AtomicUsize::new(0));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let acked_exports = Arc::new(AtomicU64::new(0));
+    let failed_exports = Arc::new(AtomicU64::new(0));
+    let acked_rows = Arc::new(AtomicU64::new(0));
+    let raw_bytes = Arc::new(AtomicU64::new(0));
+    let export_latencies: Arc<Mutex<Vec<Duration>>> =
+        Arc::new(Mutex::new(Vec::with_capacity(8192)));
+
+    let start = Instant::now();
+
+    // Spawn concurrent OTLP gRPC writers pulling pre-encoded payloads from the ring buffer.
+    let mut writer_tasks = Vec::with_capacity(cfg.writers);
+    for w in 0..cfg.writers {
+        let endpoint_url = target_flight_urls[w % target_flight_urls.len()].clone();
+        let ring = Arc::clone(&ring);
+        let next_slot = Arc::clone(&next_slot);
+        let stop = Arc::clone(&stop);
+        let acked_exports = Arc::clone(&acked_exports);
+        let failed_exports = Arc::clone(&failed_exports);
+        let acked_rows = Arc::clone(&acked_rows);
+        let raw_bytes = Arc::clone(&raw_bytes);
+        let export_latencies = Arc::clone(&export_latencies);
+
+        writer_tasks.push(tokio::spawn(async move {
+            let Ok(ep) = Endpoint::from_shared(endpoint_url) else {
+                return;
+            };
+            let Ok(channel) = ep.connect().await else {
+                return;
+            };
+            let mut grpc = Grpc::new(channel);
+            let mut local_lats = Vec::with_capacity(512);
+
+            while !stop.load(Ordering::Relaxed) {
+                let slot = next_slot.fetch_add(1, Ordering::Relaxed);
+                let batch = ring.get(slot);
+                let t0 = Instant::now();
+                match send_pre_encoded_export(&mut grpc, batch.payload.clone()).await {
+                    Ok(()) => {
+                        local_lats.push(t0.elapsed());
+                        acked_exports.fetch_add(1, Ordering::Relaxed);
+                        acked_rows.fetch_add(batch.rows, Ordering::Relaxed);
+                        raw_bytes.fetch_add(batch.raw_bytes, Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        failed_exports.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            export_latencies.lock().await.extend(local_lats);
+        }));
+    }
+
+    // Spawn concurrent freshness probe task (~1 probe per second during ingest).
+    let probe_rows = Arc::new(AtomicU64::new(0));
+    let timed_out_probes = Arc::new(AtomicU64::new(0));
+    let probe_latencies: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+    let freshness_task = {
+        let stop = Arc::clone(&stop);
+        let probe_rows = Arc::clone(&probe_rows);
+        let timed_out_probes = Arc::clone(&timed_out_probes);
+        let probe_latencies = Arc::clone(&probe_latencies);
+        let writer_url = writer_flight_url.clone();
+        let query_url = query_http_url.clone();
+        let http = http.clone();
+        let needle = cfg.needle_token.clone();
+
+        tokio::spawn(async move {
+            let Ok(ep) = Endpoint::from_shared(writer_url) else {
+                return;
+            };
+            let Ok(channel) = ep.connect().await else {
+                return;
+            };
+            let mut client = LogsServiceClient::new(channel);
+            let mut probe_seq: u64 = 1;
+
+            while !stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut trace_bytes = [0u8; 16];
+                trace_bytes[0..8].copy_from_slice(&0xF00D_CAFE_0000_0000u64.to_be_bytes());
+                trace_bytes[8..16].copy_from_slice(&probe_seq.to_be_bytes());
+                let trace_hex = hex_encode(&trace_bytes);
+                probe_seq += 1;
+
+                let req = single_probe_request(trace_bytes, "svc-07", &needle);
+                if client.export(req).await.is_err() {
+                    continue;
+                }
+                probe_rows.fetch_add(1, Ordering::Relaxed);
+                let acked_at = Instant::now();
+
+                let sql =
+                    format!("SELECT count(*) AS n FROM otel_logs WHERE trace_id = '{trace_hex}'");
+                let mut visible = false;
+                while acked_at.elapsed() < Duration::from_secs(15) {
+                    if let Ok(rows) = run_sql_json(&http, &query_url, &sql).await
+                        && first_u64(&rows).unwrap_or(0) >= 1
+                    {
+                        probe_latencies.lock().await.push(acked_at.elapsed());
+                        visible = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if !visible {
+                    timed_out_probes.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })
+    };
+
+    // Spawn concurrent during-ingest query runner (polls Q1..Q4 every ~1.5s while ingest runs).
+    let during_latencies: Arc<Mutex<[Vec<Duration>; 4]>> =
+        Arc::new(Mutex::new(std::array::from_fn(|_| Vec::new())));
+    let during_failures: Arc<Mutex<[u64; 4]>> = Arc::new(Mutex::new([0; 4]));
+    let during_query_task = {
+        let stop = Arc::clone(&stop);
+        let during_latencies = Arc::clone(&during_latencies);
+        let during_failures = Arc::clone(&during_failures);
+        let trace_id = unique_trace_id.clone();
+        let query_url = query_http_url.clone();
+        let http = http.clone();
+        let needle = cfg.needle_token.clone();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let specs = build_query_specs(&needle, &trace_id);
+            while !stop.load(Ordering::Relaxed) {
+                for (i, spec) in specs.iter().enumerate() {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let t0 = Instant::now();
+                    if run_sql_json(&http, &query_url, &spec.sql).await.is_ok() {
+                        during_latencies.lock().await[i].push(t0.elapsed());
+                    } else {
+                        during_failures.lock().await[i] += 1;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(750)).await;
+            }
+        })
+    };
+
+    // Wait for configured ingest duration, then signal stop.
+    tokio::time::sleep(cfg.duration).await;
+    stop.store(true, Ordering::Relaxed);
+
+    for t in writer_tasks {
+        let _ = t.await;
+    }
+    let elapsed_secs = start.elapsed().as_secs_f64();
+    let _ = freshness_task.await;
+    let _ = during_query_task.await;
+    // Snapshot S3 ops right after ingest finishes, before post-ingest query iterations run.
+    let ingest_s3_snapshot = s3_counters.map_or_else(S3OpSnapshot::default, S3OpCounters::snapshot);
+
+    let total_acked_exports = acked_exports.load(Ordering::Relaxed);
+    let total_failed_exports = failed_exports.load(Ordering::Relaxed);
+    let total_acked_rows = acked_rows.load(Ordering::Relaxed);
+    let total_probe_rows = probe_rows.load(Ordering::Relaxed);
+    let total_raw_bytes = raw_bytes.load(Ordering::Relaxed);
+    let export_samples = export_latencies.lock().await.clone();
+
+    let total_attempts = total_acked_exports + total_failed_exports;
+    #[expect(clippy::cast_precision_loss, reason = "counts fit comfortably in f64")]
+    let error_rate_pct = if total_attempts == 0 {
+        0.0
+    } else {
+        (total_failed_exports as f64 / total_attempts as f64) * 100.0
+    };
+    #[expect(clippy::cast_precision_loss, reason = "counts fit comfortably in f64")]
+    let sustained_rows_per_sec = total_acked_rows as f64 / elapsed_secs.max(0.001);
+    #[expect(clippy::cast_precision_loss, reason = "bytes fit comfortably in f64")]
+    let sustained_raw_mib_per_sec =
+        (total_raw_bytes as f64 / (1024.0 * 1024.0)) / elapsed_secs.max(0.001);
+
+    let ingest = IngestMetrics {
+        elapsed_secs,
+        acked_exports: total_acked_exports,
+        failed_exports: total_failed_exports,
+        acked_rows: total_acked_rows,
+        probe_rows: total_probe_rows,
+        raw_bytes: total_raw_bytes,
+        sustained_rows_per_sec,
+        sustained_raw_mib_per_sec,
+        error_rate_pct,
+        export_latency: LatencySummary::from_durations(&export_samples),
+    };
+
+    let freshness = FreshnessMetrics {
+        probe_latency: LatencySummary::from_durations(&probe_latencies.lock().await),
+        timed_out_probes: timed_out_probes.load(Ordering::Relaxed),
+    };
+
+    // Post-ingest 4-query suite + EXPLAIN VERBOSE file counts.
+    let post_specs = build_query_specs(&cfg.needle_token, &unique_trace_id);
+    let during_lats = during_latencies.lock().await;
+    let during_fails = during_failures.lock().await;
+
+    let mut queries = Vec::with_capacity(post_specs.len());
+    for (i, spec) in post_specs.iter().enumerate() {
+        let mut post_lats = Vec::with_capacity(cfg.post_query_runs);
+        let mut failures = during_fails[i];
+        let mut last_row_count = None;
+
+        for _ in 0..cfg.post_query_runs {
+            let t0 = Instant::now();
+            match run_sql_json(&http, &query_http_url, &spec.sql).await {
+                Ok(rows) => {
+                    post_lats.push(t0.elapsed());
+                    last_row_count = Some(rows.len() as u64);
+                }
+                Err(_) => {
+                    failures += 1;
+                }
+            }
+        }
+
+        let files_scanned = extract_files_scanned(&http, &query_http_url, &spec.sql).await;
+
+        queries.push(QueryMetric {
+            id: spec.id.to_string(),
+            name: spec.name.to_string(),
+            sql: spec.sql.clone(),
+            during_ingest: LatencySummary::from_durations(&during_lats[i]),
+            post_ingest: LatencySummary::from_durations(&post_lats),
+            post_ingest_rows: last_row_count,
+            files_scanned,
+            failures,
+        });
+    }
+
+    // Exact row-count correctness check across every node.
+    let expected_rows = warmup_rows + total_acked_rows + total_probe_rows;
+    let mut node_results = Vec::with_capacity(cluster.nodes.len());
+    let mut all_match = true;
+
+    for (idx, node) in cluster.nodes.iter().enumerate() {
+        let observed = run_sql_json(
+            &http,
+            &node.http_url(),
+            "SELECT count(*) AS n FROM otel_logs",
+        )
+        .await
+        .ok()
+        .and_then(|rows| first_u64(&rows));
+        let matches = observed == Some(expected_rows);
+        if !matches {
+            all_match = false;
+        }
+        node_results.push(NodeCorrectness {
+            node_id: node.node_id.clone(),
+            observed_rows: observed,
+            matches_expected: matches,
+            peak_rss_mib: node.peak_rss_mib(),
+            avg_cpu_cores: node.avg_cpu_cores(),
+            is_writer: Some(idx == writer_idx),
+        });
+    }
+
+    let correctness = CorrectnessMetrics {
+        expected_rows,
+        all_nodes_match: all_match,
+        failover_gap_secs: None,
+        nodes: node_results,
+    };
+
+    Ok(WorkloadOutput {
+        ingest,
+        freshness,
+        queries,
+        correctness,
+        ingest_s3_snapshot,
+    })
+}
+
+fn build_query_specs(needle_token: &str, trace_id: &str) -> Vec<QuerySpec> {
+    vec![
+        QuerySpec {
+            id: "Q1",
+            name: "Recent Errors (5m)",
+            sql: "SELECT timestamp, service_name, body \
+                  FROM otel_logs \
+                  WHERE service_name = 'svc-07' AND severity_number >= 17 \
+                    AND timestamp >= now() - INTERVAL '5 minutes' \
+                  ORDER BY timestamp DESC LIMIT 50"
+                .to_string(),
+        },
+        QuerySpec {
+            id: "Q2",
+            name: "Body Search (LIKE)",
+            sql: format!(
+                "SELECT count(*) AS n \
+                 FROM otel_logs \
+                 WHERE service_name = 'svc-07' AND body LIKE '%{needle_token}%'"
+            ),
+        },
+        QuerySpec {
+            id: "Q3",
+            name: "Trace Lookup (=)",
+            sql: format!(
+                "SELECT timestamp, service_name, severity_text, body \
+                 FROM otel_logs \
+                 WHERE trace_id = '{trace_id}'"
+            ),
+        },
+        QuerySpec {
+            id: "Q4",
+            name: "Service Aggregation",
+            sql: "SELECT service_name, severity_text, count(*) AS cnt \
+                  FROM otel_logs \
+                  GROUP BY service_name, severity_text \
+                  ORDER BY cnt DESC"
+                .to_string(),
+        },
+    ]
+}
+
+async fn run_sql_json(
+    http: &reqwest::Client,
+    base_url: &str,
+    sql: &str,
+) -> Result<Vec<serde_json::Value>> {
+    let resp = http
+        .post(format!("{base_url}/v1/sql"))
+        .header("Accept", "application/json")
+        .body(sql.to_string())
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("SQL query failed ({status}): {body}");
+    }
+    let val: serde_json::Value = resp.json().await?;
+    Ok(val.as_array().cloned().unwrap_or_default())
+}
+
+fn first_u64(rows: &[serde_json::Value]) -> Option<u64> {
+    let first = rows.first()?.as_object()?;
+    first.values().next()?.as_u64()
+}
+
+async fn extract_files_scanned(http: &reqwest::Client, base_url: &str, sql: &str) -> Option<usize> {
+    // Use EXPLAIN VERBOSE so DataFusion does not truncate `file_groups` to 5 preview entries.
+    let explain_sql = format!("EXPLAIN VERBOSE {sql}");
+    let rows = run_sql_json(http, base_url, &explain_sql).await.ok()?;
+    for row in &rows {
+        if let Some(obj) = row.as_object()
+            && obj.get("plan_type").and_then(|v| v.as_str()) == Some("physical_plan")
+            && let Some(plan) = obj.get("plan").and_then(|v| v.as_str())
+        {
+            let count = plan.matches(".vortex").count();
+            if count > 0 {
+                return Some(count);
+            }
+        }
+    }
+    None
+}

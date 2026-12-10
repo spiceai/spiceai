@@ -1353,11 +1353,13 @@ async fn a_reclaim_waiting_for_a_permit_holds_back_no_reclaim_over_the_memory_ce
     assert_eq!(rows, expected, "every key shows its row, once");
 }
 
-/// Quiescing a table ends its post-write pass's wait for a reclaim permit. The
-/// runtime quiesces a table before it reloads or removes its dataset, and
-/// `quiesce` waits for the post-write pass to finish; a pass still waiting for a
-/// permit would hold the reload until other tables' reclaims freed one. It stops
-/// at its next re-check instead, having rewritten nothing.
+/// Quiescing a table ends its post-write pass's wait for a reclaim permit at
+/// once. The runtime quiesces a table before it reloads or removes its dataset,
+/// and `quiesce` waits for the post-write pass to finish; a pass still waiting
+/// for a permit would hold the reload until other tables' reclaims freed one, or
+/// until its next re-check of the memory ceiling. That re-check is moved past the
+/// test's bound here, so only the close can end the wait. The pass returns, having
+/// rewritten nothing.
 #[tokio::test]
 async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
     let name = "auto_quiesce_waiting_reclaim";
@@ -1381,7 +1383,16 @@ async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
         "premise: the index is under its memory ceiling"
     );
 
+    // The wait's re-check of the memory ceiling does not come round during the
+    // test, so only the close can end it.
+    *provider.compaction_lock.reclaim_recheck_override.lock() = Some(Duration::from_secs(3600));
     let held = hold_every_reclaim_permit().await;
+    // Installed with every permit held, so the wait that takes this seam is one
+    // that cannot be granted.
+    let (waiting, waiting_rx) = tokio::sync::oneshot::channel::<()>();
+    *provider.compaction_lock.reclaim_permit_hook.lock() = Some(Box::new(move || {
+        let _ = waiting.send(());
+    }));
     // Stand in for the appends that make a post-write pass due; the pass then
     // waits for a permit to reclaim the index.
     provider.new_files_since_last_compaction.store(
@@ -1393,9 +1404,19 @@ async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
         "premise: a post-write pass is due"
     );
     provider.schedule_post_write_compaction();
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(10), waiting_rx)
+        .await
+        .expect("premise: the post-write pass waits for a reclaim permit")
+        .expect("premise: the wait's seam fired");
+    // Installed while that pass waits, so the pass that takes this seam, which
+    // the write-driven task runs after a pass returns, is the waiting one. A pass
+    // that panicked would not reach it.
+    let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pass_returned = Arc::clone(&returned);
+    *provider.compaction_lock.pass_ran_hook.lock() = Some(Box::new(move || {
+        pass_returned.store(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {})
+    }));
     assert_ne!(
         provider
             .post_write_compaction_state
@@ -1411,16 +1432,18 @@ async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
     drop(held);
     assert_eq!(
         (
+            returned.load(std::sync::atomic::Ordering::SeqCst),
             provider.get_current_snapshot_id(),
             provider.last_small_file_compact_path(),
             provider.deletion_index_len(),
         ),
         (
+            true,
             snapshot_before,
             LastSmallFileCompactPath::None,
             index_before
         ),
-        "the waiting pass rewrote nothing"
+        "the waiting pass returned and rewrote nothing"
     );
 }
 
@@ -2114,7 +2137,7 @@ async fn an_auto_table_is_sized_by_its_live_snapshots_not_the_storage_figures() 
     write(&provider, &keys, 100).await;
     let table_id = provider.table_metadata.table_id.clone();
     catalog
-        .set_snapshot_sequence(&table_id, "replaced-protected-snapshot", 1)
+        .set_snapshot_sequence(&table_id, "replaced-protected-snapshot", 1, None)
         .await
         .expect("register the replaced snapshot");
     catalog
@@ -2127,6 +2150,8 @@ async fn an_auto_table_is_sized_by_its_live_snapshots_not_the_storage_figures() 
             min_sequence: 1,
             max_sequence: 1,
             digest: None,
+            recorded_statistics: None,
+            partition_values: None,
         })
         .await
         .expect("register its file");

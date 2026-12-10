@@ -56,17 +56,18 @@ limitations under the License.
 //! - **Tables**: Metadata about table schemas and structure
 //! - **Data Files**: Metadata for virtual files (Vortex `ListingTables` at unique directories)
 
+pub(crate) mod boot_clock;
 pub mod catalog;
 pub mod catalog_provider;
 pub mod cayenne_catalog;
-#[cfg(feature = "partition-table-provider")]
 pub mod ddl;
 pub mod hll;
-#[cfg(feature = "partition-table-provider")]
 pub use ddl::CayenneDdlHandler;
 pub(crate) mod bounded_fifo;
 pub mod cte_materialization;
 pub mod dataset_storage;
+pub mod definition;
+pub mod disk_cache;
 pub mod logical_optimizer;
 pub mod maintained_aggregate;
 pub mod metadata;
@@ -99,7 +100,6 @@ pub fn is_clusterable_type(data_type: &arrow_schema::DataType) -> bool {
     provider::clustering::is_clusterable(data_type)
 }
 pub mod optimizer_rules;
-#[cfg(feature = "partition-table-provider")]
 pub(crate) mod partition_creator;
 pub mod partition_naming;
 pub mod provider;
@@ -125,7 +125,9 @@ pub mod stats;
 pub mod stats_aggregate;
 
 pub use catalog::MetadataCatalog;
-pub use catalog::{CatalogError, CatalogResult};
+pub use catalog::{
+    CatalogError, CatalogResult, ClearedTableState, ColdTombstoneKeep, DatalakeMoveRead,
+};
 pub use catalog_provider::{
     CayenneCatalogProvider, CayenneCatalogProviderConfig, CayenneSchemaProvider,
 };
@@ -134,12 +136,14 @@ pub use cte_materialization::{
     CTE_SCAN_NODE_NAME, CayenneCteMaterialization, CayenneCteMaterializationPlanner,
     MATERIALIZED_CTE_NODE_NAME,
 };
+pub use definition::DatasetDefinition;
 pub use metadata::{
     CdcDurability, DataFile, DeleteFile, InlinedData, InlinedDataStats, InlinedDelete,
     ObjectStoreConfig, PartitionMetadata, StorageClass, TableMetadata, TableStatistics,
 };
-pub use metastore::sqlite::{SqliteAutoVacuum, SqliteMetastoreConfig, set_sqlite_metastore_config};
-#[cfg(feature = "partition-table-provider")]
+pub use metastore::sqlite::{
+    SqliteAutoVacuum, SqliteMetastoreConfig, set_sqlite_metastore_config, sqlite_metastore_config,
+};
 pub use partition_creator::{CayennePartitionCreator, partition_column_labels};
 pub use provider::RebuildableWrite;
 pub use provider::constants::{
@@ -152,19 +156,52 @@ pub use provider::{
     LookupIndexSnapshotHold, PARTITIONED_WAL_DIR, PartitionedWal, PartitionedWalEntry,
     PreparedOverwrite, PreparedStagedAppend, PreparedTxnCommit, QueryObservations, ScanViewReuse,
     SlotAdvancer, SnapshotDirPins, TableStorage, TimeRetentionFilterBuilder, TransactionCommit,
-    TransactionWriteToken, TxnTable, auto_keeps_small_tables_compacted, auto_key_deletes_reason,
-    begin_compaction_shutdown, cap_global_encode_concurrency, clear_global_mem_tier_pool_account,
-    compaction_budget, compaction_budget_permits, deregister_query_observations,
-    drain_compaction_tasks, encode_budget_snapshot, global_mem_tier_pool_account_bytes,
-    global_mem_tier_total, global_mem_tier_used, global_pk_keyset_total, global_pk_keyset_used,
-    global_qph, in_flight_compaction_tasks, record_global_query, record_query_latency,
-    register_query_observations, release_global_mem_tier_bytes, reset_compaction_shutdown,
+    TransactionWriteToken, TxnTable, WritePermit, auto_keeps_small_tables_compacted,
+    auto_key_deletes_reason, begin_compaction_shutdown, cap_global_encode_concurrency,
+    clear_global_mem_tier_pool_account, compaction_budget, compaction_budget_permits,
+    deregister_query_observations, drain_compaction_tasks, encode_budget_snapshot,
+    global_mem_tier_pool_account_bytes, global_mem_tier_total, global_mem_tier_used,
+    global_pk_keyset_total, global_pk_keyset_used, global_qph, in_flight_compaction_tasks,
+    record_global_query, record_query_latency, register_query_observations,
+    release_global_mem_tier_bytes, replica_lags, reset_compaction_shutdown,
     set_compaction_runtime_env, set_compaction_runtime_handle, set_cpu_burstable,
     set_global_encode_concurrency, set_global_mem_tier_bytes, set_global_mem_tier_pool_account,
     set_global_memory_budget, set_global_pk_keyset_bytes, set_query_admission_governor,
     try_reserve_global_mem_tier_bytes, update_global_mem_tier_total,
 };
 pub use schema::{CAYENNE_TYPE_REWRITE_RULES, transform_schema_for_vortex};
+
+/// Cayenne's documentation, linked from the messages it reports.
+pub const CAYENNE_DOCS_URL: &str = "https://spiceai.org/docs/components/data-accelerators/cayenne";
+
+/// `runtime.params` key that puts new file-mode Cayenne datasets on the
+/// object-native metastore: `enabled` or `disabled` (the default).
+pub const CAYENNE_VNEXT_PARAM: &str = "cayenne_vnext";
+
+/// A [`CAYENNE_VNEXT_PARAM`] value other than `enabled` or `disabled`.
+#[derive(Debug, snafu::Snafu)]
+#[snafu(display(
+    "`runtime.params.{CAYENNE_VNEXT_PARAM}` is '{value}'. Set it to 'enabled' or 'disabled'."
+))]
+pub struct InvalidVnextValue {
+    value: String,
+}
+
+/// Whether `params` (`runtime.params`) set [`CAYENNE_VNEXT_PARAM`] to
+/// `enabled`: new file-mode datasets then use the object-native metastore.
+///
+/// # Errors
+///
+/// Returns [`InvalidVnextValue`] for a value other than `enabled` or `disabled`.
+pub fn vnext_enabled<S: std::hash::BuildHasher>(
+    params: &std::collections::HashMap<String, String, S>,
+) -> Result<bool, InvalidVnextValue> {
+    match params.get(CAYENNE_VNEXT_PARAM).map(String::as_str) {
+        None | Some("disabled") => Ok(false),
+        Some("enabled") => Ok(true),
+        Some(other) => InvalidVnextValueSnafu { value: other }.fail(),
+    }
+}
 
 /// Whether a table path names an object-store location (`s3://`, a local
 /// directory addressed as `file://`, or a dataset's run-time URL `cayenne://`;
@@ -203,6 +240,33 @@ pub(crate) fn object_relative<'a>(
         return Some(location.as_ref());
     }
     location.as_ref().strip_prefix(prefix)?.strip_prefix('/')
+}
+
+#[cfg(test)]
+mod vnext_tests {
+    use super::{CAYENNE_VNEXT_PARAM, vnext_enabled};
+    use std::collections::HashMap;
+
+    #[test]
+    fn vnext_accepts_enabled_and_disabled_and_names_the_fix_otherwise() {
+        let parse = |value: Option<&str>| {
+            let params: HashMap<String, String> = value
+                .map(|value| (CAYENNE_VNEXT_PARAM.to_string(), value.to_string()))
+                .into_iter()
+                .collect();
+            vnext_enabled(&params).map_err(|error| error.to_string())
+        };
+        assert_eq!(parse(None), Ok(false));
+        assert_eq!(parse(Some("disabled")), Ok(false));
+        assert_eq!(parse(Some("enabled")), Ok(true));
+        assert_eq!(
+            parse(Some("yes")),
+            Err(
+                "`runtime.params.cayenne_vnext` is 'yes'. Set it to 'enabled' or 'disabled'."
+                    .to_string()
+            )
+        );
+    }
 }
 
 #[cfg(test)]

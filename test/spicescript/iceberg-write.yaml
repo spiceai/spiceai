@@ -1,10 +1,12 @@
 name: iceberg-write
+duration: 7s
 tags: [long]
 description: >
   Writes through Spice to an Iceberg table — INSERT through a dataset and
-  through the Iceberg catalog connector, DELETE with and without matching rows
-  — are committed so that DuckDB, reading the table independently, sees exactly
-  them; and Spice reads what DuckDB writes in between.
+  through the Iceberg catalog connector, DELETE with and without matching rows,
+  CREATE TABLE ... AS SELECT through the catalog — are committed so that
+  DuckDB, reading the table independently, sees exactly them; and Spice reads
+  what DuckDB writes in between.
 
 sources:
   ice: { kind: iceberg }
@@ -21,7 +23,7 @@ spicepod:
   catalogs:
     - from: 'iceberg:${sources.ice.catalog}/v1/namespaces'
       name: ice
-      access: read_write
+      access: read_write_create
       include: ['${sources.ice.namespace}.*']
       params: ${sources.ice.params}
 
@@ -77,3 +79,19 @@ steps:
         - INSERT INTO t (batch, i) SELECT 'duckdb', i FROM range(1000, 1010) r(i)
   - query: SELECT batch, b, i, l, f, d, dec, dt, ts FROM t
     eventually: 30s
+
+  # CREATE TABLE ... AS SELECT through the catalog commits the query's rows,
+  # cast to the new table's types. IF NOT EXISTS on that table writes none.
+  - spice-exec: >-
+      CREATE TABLE ice.${sources.ice.namespace}.copied AS
+      SELECT batch, i, CAST(l AS VARCHAR) AS l_text FROM t WHERE batch = 'spice-2'
+  - query: SELECT batch, i, l_text FROM ice.${sources.ice.namespace}.copied
+    oracle-sql: SELECT batch, i, CAST(l AS VARCHAR) FROM t WHERE batch = 'spice-2'
+    eventually: 30s
+  - query: SELECT batch, i, l_text FROM ice.${sources.ice.namespace}.copied
+    oracle-sql: SELECT batch, i, l_text FROM copied
+  - spice-exec: >-
+      CREATE TABLE IF NOT EXISTS ice.${sources.ice.namespace}.copied AS
+      SELECT batch, i, CAST(l AS VARCHAR) AS l_text FROM t
+  - query: SELECT batch, i, l_text FROM ice.${sources.ice.namespace}.copied
+    oracle-sql: SELECT batch, i, CAST(l AS VARCHAR) FROM t WHERE batch = 'spice-2'

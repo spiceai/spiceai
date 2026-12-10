@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 mod completeness;
-pub use completeness::HttpFetchCompletion;
+pub use completeness::{HttpFetchCompletion, RequestPages};
 
 use super::json_nest::{HttpJsonNesting, decompose_json_row};
 use crate::rate_limit::RateLimiter;
@@ -80,6 +80,16 @@ pub enum Error {
         /// `": {reason}"` when a destination guard refused the request, which `source`'s
         /// `Display` does not show; empty otherwise.
         refusal: String,
+    },
+
+    #[snafu(display(
+        "Failed to fetch {endpoint} for {dataset}: {source}. Point the dataset at the URL the \
+         server redirects to. See: https://spiceai.org/docs/components/data-connectors/https"
+    ))]
+    RedirectRefused {
+        endpoint: String,
+        dataset: String,
+        source: http_egress::RedirectRefused,
     },
 
     #[snafu(display("HTTP client error ({status}): {message}"))]
@@ -433,6 +443,8 @@ impl From<Error> for DataFusionError {
             Error::FilterRejected { message } | Error::Configuration { message } => {
                 DataFusionError::Plan(message)
             }
+            // `Plan`, so a refresh does not re-ask: the origin will redirect the same way.
+            err @ Error::RedirectRefused { .. } => DataFusionError::Plan(err.to_string()),
             // The pool's own error kind, so the query fails as any other that ran out of
             // query memory does.
             err @ Error::ResponseMemory { .. } => {
@@ -952,6 +964,12 @@ pub struct HttpTableProvider {
     table_ref: Option<TableReference>,
     base_url: Url,
     client: Client,
+    /// The egress policy every request follows its redirects under; see
+    /// [`HttpTableProvider::with_egress`].
+    egress: http_egress::Egress,
+    /// Which redirects off the dataset's origin are refused; see
+    /// [`HttpTableProvider::with_egress`].
+    on_origin_change: http_egress::OnOriginChange,
     file_format: String,
     schema: SchemaRef,
     constraints: Constraints,
@@ -1013,6 +1031,8 @@ impl HttpTableProvider {
             table_ref: None,
             base_url,
             client,
+            egress: http_egress::Egress::default(),
+            on_origin_change: http_egress::OnOriginChange::Follow,
             file_format,
             schema: Arc::new(Self::base_table_schema()),
             // No primary key constraints - HTTP responses can contain multiple rows
@@ -1365,6 +1385,22 @@ impl HttpTableProvider {
         self
     }
 
+    /// Follow redirects under `egress`, the state the client's resolver was built with by
+    /// [`http_egress::configure`], refusing those `on_origin_change` refuses for the dataset's
+    /// credentials. Every request is sent through [`http_egress::send`], so the dataset's
+    /// headers and credentials reach only its origin; with a client that follows redirects
+    /// itself, `send` sees no redirect to apply the policy to.
+    #[must_use]
+    pub fn with_egress(
+        mut self,
+        egress: http_egress::Egress,
+        on_origin_change: http_egress::OnOriginChange,
+    ) -> Self {
+        self.egress = egress;
+        self.on_origin_change = on_origin_change;
+        self
+    }
+
     #[must_use]
     pub fn with_headers(mut self, headers: HeaderMap) -> Self {
         self.custom_headers = headers;
@@ -1573,7 +1609,12 @@ impl HttpTableProvider {
 
         let _rate_control_permit = self.acquire_rate_control_permit().await?;
 
-        match self.client.get(test_url.clone()).send().await {
+        let probe = self
+            .client
+            .get(test_url.clone())
+            .build()
+            .map_err(|e| Error::http_request(&self.base_url, e))?;
+        match http_egress::send(&self.client, probe, &self.egress, self.on_origin_change).await {
             Ok(response) => {
                 self.update_rate_limiter_from_headers(response.headers())
                     .await;
@@ -1600,10 +1641,19 @@ impl HttpTableProvider {
                 }
                 Ok(())
             }
-            Err(e) => {
-                // Check the error type to provide more specific messages and just return the error
-                Err(Error::http_request(&self.base_url, e))
-            }
+            Err(e) => Err(self.send_error(e)),
+        }
+    }
+
+    /// The error a failed [`http_egress::send`] becomes.
+    fn send_error(&self, error: http_egress::SendError) -> Error {
+        match error {
+            http_egress::SendError::Http { source } => Error::http_request(&self.base_url, source),
+            http_egress::SendError::Redirect { source } => Error::RedirectRefused {
+                endpoint: endpoint_label(&self.base_url),
+                dataset: self.dataset_subject(),
+                source,
+            },
         }
     }
 
@@ -2032,16 +2082,28 @@ impl HttpTableProvider {
             request_builder = auth.apply(request_builder);
         }
 
+        let request = request_builder
+            .build()
+            .map_err(|e| RetryError::Permanent(Error::http_request(&self.base_url, e)))?;
         // Waiting on the origin: a distributed task can lend its slot meanwhile.
-        let response = request_builder.send().io_wait().await.map_err(|e| {
-            let err = Error::http_request(&self.base_url, e);
-            tracing::debug!("{err}");
-            // A timeout or connection error is a failure signal for adaptive
-            // rate control: the origin is unreachable or too slow, so admit
-            // fewer requests until it recovers.
-            self.record_request_outcome(RequestOutcome::Failure);
-            RetryError::transient(err)
-        })?;
+        let response =
+            http_egress::send(&self.client, request, &self.egress, self.on_origin_change)
+                .io_wait()
+                .await
+                .map_err(|e| {
+                    let refused_redirect = e.as_http().is_none();
+                    let err = self.send_error(e);
+                    tracing::debug!("{err}");
+                    if refused_redirect {
+                        // The origin answered; asking again gets the same redirect.
+                        return RetryError::Permanent(err);
+                    }
+                    // A timeout or connection error is a failure signal for adaptive
+                    // rate control: the origin is unreachable or too slow, so admit
+                    // fewer requests until it recovers.
+                    self.record_request_outcome(RequestOutcome::Failure);
+                    RetryError::transient(err)
+                })?;
 
         let status = response.status();
         let status_code = status.as_u16();
@@ -2649,6 +2711,11 @@ impl HttpExec {
     #[must_use]
     pub fn for_cache_fetch(&self) -> (Self, HttpFetchCompletion) {
         let completion = HttpFetchCompletion::new(self.partitions.len());
+        let completion = if self.provider.is_paginated() {
+            completion.for_paginated_source()
+        } else {
+            completion
+        };
         let mut plan = self.clone();
         plan.completion = Some(completion.clone());
         plan.metrics = ExecutionPlanMetricsSet::new();
@@ -3697,9 +3764,22 @@ impl ExecutionPlan for HttpExec {
                         }
 
                         let num_rows = content_rows.len();
+                        // `pagination_query_params` adds to every page's query, the first one
+                        // too. A page that kept every parameter of the query the scan asked for
+                        // carries that query, which a `request_query` filter compares against.
+                        let row_query =
+                            match (state.query.as_deref(), state.last_page_query.as_deref()) {
+                                (Some(asked), Some(page))
+                                    if config.query_params.is_some()
+                                        && query_keeps_params(page, asked) =>
+                                {
+                                    Some(asked)
+                                }
+                                (_, page) => page,
+                            };
                         let batch = exec.create_batch_from_rows(
                             state.last_page_path.as_deref(),
-                            state.last_page_query.as_deref(),
+                            row_query,
                             state.body.as_deref(),
                             state.request_headers.as_deref(),
                             &content_rows,
@@ -4192,6 +4272,12 @@ fn expand_query_params_template(
         .replace("{offset}", &offset.to_string())
         .replace("{limit}", &page_size.to_string())
         .replace("{page}", &page.to_string()))
+}
+
+/// Whether `query` has every parameter of `params`, each with the same value.
+fn query_keeps_params(query: &str, params: &str) -> bool {
+    let pairs: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    url::form_urlencoded::parse(params.as_bytes()).all(|pair| pairs.contains(&pair))
 }
 
 /// Merge base + partition queries, then override with additional query params.
@@ -9757,6 +9843,93 @@ mod tests {
             request_count.load(Ordering::SeqCst) > DEFAULT_PAGINATION_MAX_PAGES,
             "execution should request pages beyond the old safety limit"
         );
+    }
+
+    /// With `pagination_query_params`, every page's rows carry the `request_query` the
+    /// query filtered on, not the page's own query string, so the filter `DataFusion`
+    /// applies again keeps them.
+    #[tokio::test]
+    async fn test_query_param_pagination_rows_keep_the_request_query_filter_value() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::prelude::SessionContext;
+
+        let (base_url, _) = start_query_param_pagination_server(3).await;
+        let provider = HttpTableProvider::new(base_url, Client::new(), "json".to_string(), false)
+            .enable_query_filters(1024)
+            .with_pagination(PaginationConfig {
+                query_params: Some("offset={offset}&limit={limit}".to_string()),
+                page_size: Some(1),
+                data_pointer: Some("/docs".to_string()),
+                max_pages: None,
+                use_link_header: false,
+                ..Default::default()
+            })
+            .expect("pagination config should be valid");
+
+        let ctx = SessionContext::new();
+        ctx.register_table("items", Arc::new(provider))
+            .expect("table should register");
+
+        let results = ctx
+            .sql("SELECT request_query FROM items WHERE request_query = 'region=west'")
+            .await
+            .expect("query should plan")
+            .collect()
+            .await
+            .expect("query should execute");
+
+        let request_queries: Vec<Option<&str>> = results
+            .iter()
+            .flat_map(|batch| batch.column(0).as_string::<i32>().iter())
+            .collect();
+        assert_eq!(request_queries, vec![Some("region=west"); 3]);
+    }
+
+    /// With `pagination_query_params`, a `request_query` filter that names a page's own
+    /// pagination parameters returns only that page's rows.
+    #[tokio::test]
+    async fn test_query_param_pagination_filter_on_a_page_query_returns_only_that_page() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::prelude::SessionContext;
+
+        let (base_url, _) = start_query_param_pagination_server(3).await;
+        let provider = HttpTableProvider::new(base_url, Client::new(), "json".to_string(), false)
+            .enable_query_filters(1024)
+            .with_pagination(PaginationConfig {
+                query_params: Some("offset={offset}&limit={limit}".to_string()),
+                page_size: Some(1),
+                data_pointer: Some("/docs".to_string()),
+                max_pages: None,
+                use_link_header: false,
+                ..Default::default()
+            })
+            .expect("pagination config should be valid");
+
+        let ctx = SessionContext::new();
+        ctx.register_table("items", Arc::new(provider))
+            .expect("table should register");
+
+        let results = ctx
+            .sql(
+                "SELECT request_query, content FROM items WHERE request_query = 'offset=1&limit=1'",
+            )
+            .await
+            .expect("query should plan")
+            .collect()
+            .await
+            .expect("query should execute");
+
+        let rows: Vec<(Option<&str>, Option<&str>)> = results
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_string::<i32>()
+                    .iter()
+                    .zip(batch.column(1).as_string::<i32>().iter())
+            })
+            .collect();
+        assert_eq!(rows, vec![(Some("offset=1&limit=1"), Some(r#"{"id":1}"#))]);
     }
 
     /// Serve `status` with `body` on every request, counting them, and return the URL to

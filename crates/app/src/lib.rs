@@ -17,7 +17,7 @@ limitations under the License.
 #![allow(clippy::missing_errors_doc)]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -29,6 +29,7 @@ use spicepod::{
     Spicepod,
     acceleration::{Acceleration, Mode as AccelerationMode, RefreshMode, SnapshotBehavior},
     component::{
+        Nameable,
         caching::{CacheConfig, SQLResultsCacheConfig},
         catalog::Catalog,
         dataset::Dataset,
@@ -355,6 +356,16 @@ pub enum Error {
         "Invalid Cayenne configuration: datasets resolve to different Cayenne metastore directories, but one `spiced` process keeps a single Cayenne catalog: {datasets}. Set the same `cayenne_metadata_dir` on every Cayenne dataset. See: https://spiceai.org/docs/components/data-accelerators/cayenne#metastore-location"
     ))]
     InvalidCayenneConfiguration { datasets: String },
+
+    #[snafu(display(
+        "{owner} declares {component}, but {first_owner} already declares {first_component}, and the runtime keeps one component per name: rename one of them."
+    ))]
+    ComponentNameTaken {
+        owner: String,
+        component: String,
+        first_owner: String,
+        first_component: String,
+    },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -366,9 +377,137 @@ impl Error {
     pub fn is_spicepod_missing(&self) -> bool {
         match self {
             Self::UnableToLoadSpicepod { source, .. } => source.is_spicepod_missing(),
-            Self::InvalidCayenneConfiguration { .. } => false,
+            Self::InvalidCayenneConfiguration { .. } | Self::ComponentNameTaken { .. } => false,
         }
     }
+}
+
+/// The Spicepod that declared each component name in an app. Two Spicepods may
+/// not declare components under one name: the runtime keeps one component per
+/// name, and which one it keeps depends on load order.
+#[derive(Default)]
+struct ComponentOwners(HashMap<(&'static str, String), (String, String)>);
+
+impl ComponentOwners {
+    /// Record `components`, the `(kind, name)` of each component `owner`
+    /// declares. Fails on a name another Spicepod declared; a name repeated
+    /// within one Spicepod is left to that Spicepod's own checks.
+    fn claim<'a>(
+        &mut self,
+        owner: &str,
+        components: impl IntoIterator<Item = (&'static str, &'a str)>,
+    ) -> Result<()> {
+        for (kind, name) in components {
+            let namespace = namespace(kind);
+            let component = format!("{kind} '{name}'");
+            match self.0.entry((namespace, resolved_name(namespace, name))) {
+                Entry::Vacant(entry) => {
+                    entry.insert((component, owner.to_string()));
+                }
+                Entry::Occupied(entry) => {
+                    let (first_component, first_owner) = entry.get();
+                    ensure!(
+                        first_owner == owner,
+                        ComponentNameTakenSnafu {
+                            owner,
+                            component,
+                            first_owner: first_owner.clone(),
+                            first_component: first_component.clone(),
+                        }
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The namespace the runtime keeps a component of `kind` in: datasets and views
+/// are tables; workers and rerankers share model names (a worker can be served
+/// as a model, and `rerank()` looks a name up among rerankers and models);
+/// scalar functions are also tools.
+fn namespace(kind: &'static str) -> &'static str {
+    match kind {
+        "view" => "dataset",
+        "worker" | "reranker" => "model",
+        "function" => "tool",
+        kind => kind,
+    }
+}
+
+/// `name` as the runtime resolves it in `namespace`, so that two spellings of
+/// one name compare equal. A dataset or view name is a SQL table reference:
+/// unquoted parts are lowercased, and a table with no schema is in `public`.
+/// Other names compare without regard to case.
+fn resolved_name(namespace: &str, name: &str) -> String {
+    if namespace != "dataset" {
+        return name.to_ascii_lowercase();
+    }
+    let mut parts = vec![];
+    let mut part = String::new();
+    let mut quote = None;
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q && chars.peek() == Some(&q) => {
+                chars.next();
+                part.push(c);
+            }
+            Some(q) if c == q => quote = None,
+            Some(_) => part.push(c),
+            None if c == '"' || c == '`' => quote = Some(c),
+            None if c == '.' => parts.push(std::mem::take(&mut part)),
+            None => part.push(c.to_ascii_lowercase()),
+        }
+    }
+    parts.push(part);
+    if parts.len() == 1 {
+        parts.insert(0, "public".to_string());
+    }
+    parts.join(".")
+}
+
+/// The `(kind, name)` of each component `spicepod` declares.
+fn component_names(spicepod: &Spicepod) -> impl Iterator<Item = (&'static str, &str)> {
+    fn of_kind<'a>(
+        kind: &'static str,
+        components: &'a [impl Nameable],
+    ) -> impl Iterator<Item = (&'static str, &'a str)> {
+        components
+            .iter()
+            .map(move |component| (kind, component.name()))
+    }
+    // Every field is named, so that a new kind of component cannot be missed.
+    let Spicepod {
+        version: _,
+        name: _,
+        extensions: _,
+        secrets: _,
+        catalogs,
+        datasets,
+        views,
+        models,
+        dependencies: _,
+        embeddings,
+        rerankers,
+        tools,
+        workers,
+        functions,
+        runtime: _,
+        management: _,
+        snapshots: _,
+    } = spicepod;
+    catalogs
+        .iter()
+        .map(|catalog| ("catalog", catalog.name.as_str()))
+        .chain(of_kind("dataset", datasets))
+        .chain(of_kind("view", views))
+        .chain(of_kind("model", models))
+        .chain(of_kind("embedding", embeddings))
+        .chain(of_kind("reranker", rerankers))
+        .chain(of_kind("tool", tools))
+        .chain(of_kind("worker", workers))
+        .chain(of_kind("function", functions))
 }
 
 /// Whether `dataset` reads published snapshots (`file_format: snapshot`).
@@ -871,6 +1010,8 @@ impl AppBuilder {
         let root_spicepod_name = spicepod.name.clone();
         let mut spicepods: Vec<Spicepod> = vec![];
         let mut refused_components: Vec<RefusedComponent> = vec![];
+        let mut owners = ComponentOwners::default();
+        owners.claim("spicepod.yaml", component_names(&spicepod))?;
 
         for dependency_entry in &spicepod.dependencies {
             let dependency = dependency_entry.from();
@@ -894,6 +1035,10 @@ impl AppBuilder {
                     .context(UnableToLoadSpicepodSnafu {
                         path: &dependency_path,
                     })?;
+            owners.claim(
+                &format!("Spicepod dependency '{dependency}'"),
+                component_names(&dependent_spicepod),
+            )?;
             for catalog in &dependent_spicepod.catalogs {
                 if admitted(spicepod::host_program::ComponentRef::Catalog(catalog)) {
                     catalogs.push(catalog.clone());
@@ -988,7 +1133,7 @@ impl AppBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccelerationMode, Error, cayenne_metastore_dir_conflict};
+    use super::{AccelerationMode, ComponentOwners, Error, cayenne_metastore_dir_conflict};
     use spicepod::{acceleration::Acceleration, component::dataset::Dataset, param::Params};
     use std::collections::HashMap;
     use util::spice_paths::spice_data_base_path;
@@ -1778,5 +1923,59 @@ mod tests {
             );
             assert_eq!(disabled.unread_snapshot_queues(), Vec::<String>::new());
         }
+    }
+
+    /// A dependency's component name is checked against the root's and earlier
+    /// dependencies' names, as the runtime resolves them.
+    #[test]
+    fn a_component_name_belongs_to_one_spicepod() {
+        let mut owners = ComponentOwners::default();
+        owners
+            .claim(
+                "spicepod.yaml",
+                [
+                    ("dataset", "orders"),
+                    ("model", "assistant"),
+                    ("tool", "lookup"),
+                ],
+            )
+            .expect("the root's names are free");
+        owners
+            .claim(
+                "Spicepod dependency 'a'",
+                [("embedding", "assistant"), ("tool", "fetch")],
+            )
+            .expect("a free name, or a name only an embedding uses, is free");
+
+        for (kind, name, first_kind, first_name) in [
+            ("view", "public.orders", "dataset", "orders"),
+            ("dataset", "ORDERS", "dataset", "orders"),
+            ("view", "\"orders\"", "dataset", "orders"),
+            ("worker", "assistant", "model", "assistant"),
+            ("reranker", "Assistant", "model", "assistant"),
+            ("function", "LOOKUP", "tool", "lookup"),
+        ] {
+            let error = owners
+                .claim("Spicepod dependency 'b'", [(kind, name)])
+                .expect_err("the name is taken");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Spicepod dependency 'b' declares {kind} '{name}', but spicepod.yaml already declares {first_kind} '{first_name}', and the runtime keeps one component per name: rename one of them."
+                )
+            );
+        }
+        let error = owners
+            .claim("Spicepod dependency 'b'", [("tool", "fetch")])
+            .expect_err("a dependency cannot take an earlier dependency's name");
+        assert!(
+            error
+                .to_string()
+                .contains("but Spicepod dependency 'a' already declares tool 'fetch'"),
+            "{error}"
+        );
+        owners
+            .claim("Spicepod dependency 'b'", [("view", "\"Orders\"")])
+            .expect("a quoted name keeps its case");
     }
 }

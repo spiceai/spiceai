@@ -34,6 +34,7 @@ use app::App;
 use ballista_core::config::ShuffleFormat as BallistaShuffleFormat;
 use ballista_core::extension::SessionConfigExt;
 use ballista_core::extension::SessionConfigHelperExt;
+use ballista_core::optimizer::with_ballista_optimizer_rules;
 use ballista_core::registry::BallistaFunctionRegistry;
 use ballista_core::serde::BallistaCodec;
 use ballista_core::serde::protobuf::executor_resource::Resource;
@@ -1330,13 +1331,16 @@ pub(crate) async fn initialize_cluster_scheduler_future(
 
     if let Some(config) = app.runtime.resolved_scheduler() {
         if rt.partition_store().is_some() {
-            // Validate all accelerated datasets/views have partition keys
-            // for distributed partition assignment.
-            partition::validate_partition_keys(&app).map_err(|e| {
-                crate::Error::FailedToStartClusterScheduler {
-                    source: Box::new(e),
-                }
-            })?;
+            // Only accelerations with `partition_by` are partition-sharded across
+            // executors. Each executor loads an acceleration without it whole, and a
+            // query reads it from one executor, so it is not a startup error.
+            let unpartitioned = partition::unpartitioned_accelerated_components(&app);
+            if !unpartitioned.is_empty() {
+                tracing::info!(
+                    components = ?unpartitioned,
+                    "Accelerated components without `partition_by` are loaded whole by each executor and each query reads them from one executor (not partition-sharded; async queries reject them)"
+                );
+            }
 
             // Seed partition metadata for all accelerated tables. Requires the
             // PartitionService to have been wired onto `DataFusion` during
@@ -2347,10 +2351,18 @@ async fn create_scheduler_server(
                 .map(Arc::clone)
                 .collect();
 
+            // Ballista's logical rules rewrite `NOT IN (subquery)` into a plain anti
+            // join. Without them it plans as a null-aware anti join, which Ballista runs
+            // in one task and refuses once its build side is over
+            // `ballista.optimizer.broadcast_join_threshold_bytes`.
+            let distributed_optimizer_rules =
+                with_ballista_optimizer_rules(spice_state.optimizers());
+
             Ok(builder_from_existing(&spice_state)
                 .with_config(cfg)
                 .with_runtime_env(default_runtime_env(io_runtime.clone()))
                 .with_analyzer_rules(distributed_analyzer_rules)
+                .with_optimizer_rules(distributed_optimizer_rules)
                 .with_physical_optimizer_rules(datafusion_and_cluster_physical_optimizers())
                 .build())
         });

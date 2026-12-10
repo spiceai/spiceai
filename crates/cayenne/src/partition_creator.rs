@@ -216,6 +216,7 @@ impl CayennePartitionCreator {
         .with_retention_filters(self.retention_filters.clone())
         .with_scan_view_reuse(self.scan_view_reuse)
         .with_secondary_indexes(self.secondary_indexes.clone())
+        .with_schema_indexes(&self.schema)
         .with_dataset_name(&self.table_name)
         .with_partitioned_table_conflict_detection(self.vortex_config.pk_conflict_detection);
         if let Some(ref rb) = self.time_retention_filter_builder {
@@ -257,6 +258,14 @@ impl CayennePartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for CayennePartitionCreator {
+    fn dataset_name(&self) -> &str {
+        &self.table_name
+    }
+
+    fn primary_key(&self) -> &[String] {
+        &self.primary_key
+    }
+
     /// Cayenne owns its partition storage, so a partitioned Cayenne table can be
     /// written to directly — but only the accelerator asks for that, via
     /// [`Self::with_direct_partition_writes`]. A table created through
@@ -429,7 +438,10 @@ impl PartitionCreator for CayennePartitionCreator {
             // `open` does not go through `create_table`, so the child's stored
             // data files are checked here, as a table that is not rebuilt.
             self.catalog
-                .verify_existing_stored_data_files(cayenne_table.table_name())
+                .verify_existing_stored_data_files(
+                    cayenne_table.table_name(),
+                    self.vortex_config.verifies_data_file_digests(),
+                )
                 .await
                 .map_err(|error| creator::Error::InferringPartitions {
                     source: Box::new(error),

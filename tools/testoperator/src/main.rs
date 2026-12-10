@@ -14,6 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use std::process::ExitCode;
+
 use clap::Parser;
 use test_framework::{anyhow, rustls};
 
@@ -30,8 +32,8 @@ mod system_adapter;
 mod test_support;
 
 use args::{
-    ColdStartArgs, Commands, DataConsistencyArgs, DatasetTestArgs, HtapArgs, LoadTestArgs,
-    SchemaTestArgs, TestCommands, TextToSqlArgs,
+    BenchArgs, ColdStartArgs, Commands, DataConsistencyArgs, DatasetTestArgs, HtapArgs,
+    LoadTestArgs, SchemaTestArgs, TestCommands, TextToSqlArgs, ThroughputArgs,
 };
 
 use crate::args::SearchTestArgs;
@@ -44,16 +46,48 @@ struct Cli {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     let _ = rustls::crypto::CryptoProvider::install_default(
         rustls::crypto::aws_lc_rs::default_provider(),
     );
-    let cli = Cli::parse();
+    let subcommand = match Cli::parse().subcommand {
+        // A script run has three outcomes (passed, a check failed, the run
+        // could not finish), so it sets the exit code itself.
+        #[cfg(unix)]
+        Commands::Script(args) => return spicescript::exit_code(&spicescript::run(args).await),
+        #[cfg(unix)]
+        Commands::ObjectStore(args) => {
+            return match spicescript::serve_object_store(args).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("Error: {e:?}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        subcommand => subcommand,
+    };
+    match run(subcommand).await {
+        Ok(()) => ExitCode::SUCCESS,
+        // The report `fn main() -> anyhow::Result<()>` prints.
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
-    match cli.subcommand {
+async fn run(subcommand: Commands) -> anyhow::Result<()> {
+    match subcommand {
         Commands::Export(
-            TestCommands::Throughput(DatasetTestArgs { common, .. })
-            | TestCommands::Bench(DatasetTestArgs { common, .. })
+            TestCommands::Throughput(ThroughputArgs {
+                test_args: DatasetTestArgs { common, .. },
+                ..
+            })
+            | TestCommands::Bench(BenchArgs {
+                test_args: DatasetTestArgs { common, .. },
+                ..
+            })
             | TestCommands::Load(LoadTestArgs {
                 test_args: DatasetTestArgs { common, .. },
                 ..
@@ -76,10 +110,10 @@ async fn main() -> anyhow::Result<()> {
         Commands::Run(TestCommands::Throughput(args)) => commands::throughput::run(&args).await?,
         Commands::Run(TestCommands::Load(args)) => commands::load::run(&args).await?,
         Commands::Run(TestCommands::Bench(args)) => {
-            commands::bench::run(&args).await?;
+            commands::bench::run(&args.test_args, args.runs.runs()).await?;
         }
         Commands::Run(TestCommands::Query(args)) => {
-            commands::query::run(&args).await?;
+            commands::query::run(&args.test_args, args.runs.runs()).await?;
         }
         Commands::Run(TestCommands::DataConsistency(args)) => {
             commands::data_consistency::run(&args).await?;

@@ -27,6 +27,7 @@ limitations under the License.
 
 use crate::common;
 
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,7 +37,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 
 use cayenne::metadata::{CreateTableOptions, VortexConfig};
-use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
+use cayenne::{CayenneTableProvider, MetadataCatalog};
 use datafusion::datasource::TableProvider;
 use datafusion::prelude::{col, lit};
 
@@ -146,13 +147,29 @@ fn value_payload(prefix: &str, row_id: i64) -> String {
     )
 }
 
-/// Count `.vortex` files in `<data_path>/<table_id>/<current_snapshot_id>`.
+/// Count the `.vortex` files of `table`'s snapshot `snapshot_id`.
 ///
-/// A snapshot dir that does not exist yet holds no files, so that reads as 0. Any
-/// other error is raised: treating it as 0 would read as "compaction consolidated
-/// everything" and pass the very assertions that call this.
-async fn count_vortex_files(data_path: &Path, table_id: &str, snapshot_id: &str) -> usize {
-    let snapshot_dir = data_path.join(table_id).join(snapshot_id);
+/// With local data files this lists `<data_path>/<table_id>/<snapshot_id>`, so the
+/// count does not depend on the table's own listing; a snapshot dir that does not
+/// exist yet holds no files, so that reads as 0. Any other error is raised:
+/// treating it as 0 would read as "compaction consolidated everything" and pass
+/// the very assertions that call this. A table in an object-native location never
+/// lists its data files: its snapshot holds the files its commits name.
+async fn count_vortex_files(
+    fixture: &common::TestFixture,
+    table: &CayenneTableProvider,
+    snapshot_id: &str,
+) -> usize {
+    if fixture.data_store.config.is_some() {
+        return table
+            .list_snapshot_files_with_sizes(snapshot_id)
+            .await
+            .expect("snapshot files")
+            .iter()
+            .filter(|(name, _)| name.ends_with(".vortex") && !name.starts_with('.'))
+            .count();
+    }
+    let snapshot_dir = fixture.data_path.join(table.table_id()).join(snapshot_id);
     let mut entries = match tokio::fs::read_dir(&snapshot_dir).await {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
@@ -234,8 +251,7 @@ async fn drain_in_flight_maintenance_bounded(
     else {
         let table_meta = fixture.catalog.get_table(table_name).await?;
         let snapshot_id = table_meta.current_snapshot_id;
-        let files =
-            count_vortex_files(&fixture.data_path, &table_meta.table_id, &snapshot_id).await;
+        let files = count_vortex_files(fixture, table, &snapshot_id).await;
         panic!(
             "draining {table_name}'s in-flight maintenance did not finish within \
              {DRAIN_TIMEOUT:?} before {context} (snapshot {snapshot_id}, {files} files)"
@@ -298,8 +314,7 @@ async fn wait_until_current_snapshot_compacts(
     loop {
         let table_meta = fixture.catalog.get_table(table_name).await?;
         let snapshot_id = table_meta.current_snapshot_id;
-        let file_count =
-            count_vortex_files(&fixture.data_path, &table_meta.table_id, &snapshot_id).await;
+        let file_count = count_vortex_files(fixture, table, &snapshot_id).await;
         if file_count < uncompacted_file_count {
             return Ok(Some((snapshot_id, file_count)));
         }
@@ -307,8 +322,7 @@ async fn wait_until_current_snapshot_compacts(
         if table.compact_current_snapshot_small_files().await? {
             let table_meta = fixture.catalog.get_table(table_name).await?;
             let snapshot_id = table_meta.current_snapshot_id;
-            let file_count =
-                count_vortex_files(&fixture.data_path, &table_meta.table_id, &snapshot_id).await;
+            let file_count = count_vortex_files(fixture, table, &snapshot_id).await;
             return Ok(Some((snapshot_id, file_count)));
         }
 
@@ -336,14 +350,16 @@ async fn build_table(
         schema: Arc::clone(&schema),
         primary_key,
         on_conflict,
-        base_path: fixture.data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path(name),
         partition_column: None,
         vortex_config,
     };
 
     let catalog_arc: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(catalog_arc, options, ctx.runtime_env())
+    let table = fixture
+        .data_store
+        .create(catalog_arc, ctx.runtime_env(), options)
         .await
         .expect("create_table");
     let table = Arc::new(table);
@@ -361,12 +377,12 @@ async fn build_table(
     (table, ctx, table_id)
 }
 
-test_with_backends!(compaction_reduces_file_count_after_n_small_appends);
+test_on_data_store!(compaction_reduces_file_count_after_n_small_appends);
 async fn compaction_reduces_file_count_after_n_small_appends(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let schema = pk_schema();
-    let (table, ctx, table_id) = build_table(
+    let (table, ctx, _) = build_table(
         &fixture,
         "compaction_files",
         Arc::clone(&schema),
@@ -394,7 +410,7 @@ async fn compaction_reduces_file_count_after_n_small_appends(
         .get_table("compaction_files")
         .await?
         .current_snapshot_id;
-    let file_count = count_vortex_files(&fixture.data_path, &table_id, &snapshot_id).await;
+    let file_count = count_vortex_files(&fixture, &table, &snapshot_id).await;
 
     // The exact post-compaction count depends on the light delta-encoding's
     // file sizes (they set how many folded outputs graduate at the 1 MiB
@@ -413,7 +429,7 @@ async fn compaction_reduces_file_count_after_n_small_appends(
     Ok(())
 }
 
-test_with_backends!(compaction_runs_for_sort_column_tables);
+test_on_data_store!(compaction_runs_for_sort_column_tables);
 async fn compaction_runs_for_sort_column_tables(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -463,7 +479,7 @@ async fn compaction_runs_for_sort_column_tables(
     Ok(())
 }
 
-test_with_backends!(compaction_preserves_pk_upsert_semantics);
+test_on_data_store!(compaction_preserves_pk_upsert_semantics);
 async fn compaction_preserves_pk_upsert_semantics(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -548,7 +564,7 @@ async fn compaction_preserves_pk_upsert_semantics(
     Ok(())
 }
 
-test_with_backends!(compaction_collapses_tiny_protected_snapshots);
+test_on_data_store!(compaction_collapses_tiny_protected_snapshots);
 async fn compaction_collapses_tiny_protected_snapshots(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -608,7 +624,7 @@ async fn compaction_collapses_tiny_protected_snapshots(
     Ok(())
 }
 
-test_with_backends!(current_snapshot_publish_preserves_protected_snapshot_visibility);
+test_on_data_store!(current_snapshot_publish_preserves_protected_snapshot_visibility);
 async fn current_snapshot_publish_preserves_protected_snapshot_visibility(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -648,7 +664,7 @@ async fn current_snapshot_publish_preserves_protected_snapshot_visibility(
     Ok(())
 }
 
-test_with_backends!(compaction_idempotent_when_no_candidates);
+test_on_data_store!(compaction_idempotent_when_no_candidates);
 async fn compaction_idempotent_when_no_candidates(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -662,7 +678,7 @@ async fn compaction_idempotent_when_no_candidates(
         ..Default::default()
     };
 
-    let (table, _ctx, table_id) = build_table(
+    let (table, _ctx, _) = build_table(
         &fixture,
         "compaction_noop",
         Arc::clone(&schema),
@@ -699,7 +715,7 @@ async fn compaction_idempotent_when_no_candidates(
     // Second call also a no-op.
     assert!(!run_compaction(&table).await);
 
-    let file_count = count_vortex_files(&fixture.data_path, &table_id, &snapshot_after_first).await;
+    let file_count = count_vortex_files(&fixture, &table, &snapshot_after_first).await;
     assert_eq!(
         file_count, 1,
         "snapshot should still hold the original file"
@@ -708,7 +724,7 @@ async fn compaction_idempotent_when_no_candidates(
     Ok(())
 }
 
-test_with_backends!(compaction_disabled_when_trigger_unreachable);
+test_on_data_store!(compaction_disabled_when_trigger_unreachable);
 async fn compaction_disabled_when_trigger_unreachable(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -723,7 +739,7 @@ async fn compaction_disabled_when_trigger_unreachable(
         ..Default::default()
     };
 
-    let (table, ctx, table_id) = build_table(
+    let (table, ctx, _) = build_table(
         &fixture,
         "compaction_off",
         Arc::clone(&schema),
@@ -744,7 +760,7 @@ async fn compaction_disabled_when_trigger_unreachable(
         .get_table("compaction_off")
         .await?
         .current_snapshot_id;
-    let file_count = count_vortex_files(&fixture.data_path, &table_id, &snapshot_id).await;
+    let file_count = count_vortex_files(&fixture, &table, &snapshot_id).await;
     assert!(
         file_count >= 6,
         "expected at least 6 files when compaction trigger is unreachable, found {file_count}"
@@ -756,7 +772,7 @@ async fn compaction_disabled_when_trigger_unreachable(
     Ok(())
 }
 
-test_with_backends!(compaction_handles_concurrent_compaction_triggers);
+test_on_data_store!(compaction_handles_concurrent_compaction_triggers);
 async fn compaction_handles_concurrent_compaction_triggers(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -808,7 +824,7 @@ async fn compaction_handles_concurrent_compaction_triggers(
 // directly and assert it consolidates small files on a table with ZERO protected
 // snapshots, and that a concurrent append can never lose rows.
 
-test_with_backends!(production_trigger_compacts_append_only_table);
+test_on_data_store!(production_trigger_compacts_append_only_table);
 async fn production_trigger_compacts_append_only_table(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -867,7 +883,7 @@ async fn production_trigger_compacts_append_only_table(
     Ok(())
 }
 
-test_with_backends!(concurrent_append_during_compaction_loses_no_rows);
+test_on_data_store!(concurrent_append_during_compaction_loses_no_rows);
 async fn concurrent_append_during_compaction_loses_no_rows(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -923,12 +939,12 @@ async fn concurrent_append_during_compaction_loses_no_rows(
     Ok(())
 }
 
-test_with_backends!(compaction_survives_provider_reopen);
+test_on_data_store!(compaction_survives_provider_reopen);
 async fn compaction_survives_provider_reopen(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let schema = pk_schema();
-    let (table, _ctx, table_id) = build_table(
+    let (table, _ctx, _) = build_table(
         &fixture,
         "compaction_reopen",
         Arc::clone(&schema),
@@ -966,8 +982,13 @@ async fn compaction_survives_provider_reopen(
     drop(table);
     let reopen_ctx = SessionContext::new();
     let reopened = Arc::new(
-        CayenneTableProviderBuilder::new(fixture.catalog.clone(), reopen_ctx.runtime_env())
-            .open("compaction_reopen")
+        fixture
+            .data_store
+            .open(
+                fixture.catalog.clone(),
+                reopen_ctx.runtime_env(),
+                "compaction_reopen",
+            )
             .await?,
     );
     reopen_ctx.register_table(
@@ -990,8 +1011,7 @@ async fn compaction_survives_provider_reopen(
         "all rows must survive the compaction + reopen"
     );
     // Sanity: the committed snapshot dir physically exists and is consolidated.
-    let file_count =
-        count_vortex_files(&fixture.data_path, &table_id, &committed_snapshot_id).await;
+    let file_count = count_vortex_files(&fixture, &reopened, &committed_snapshot_id).await;
     assert!(
         file_count < usize::try_from(batches).expect("batch count fits usize"),
         "consolidated snapshot should reduce file count below {batches}, found {file_count}"
@@ -1027,7 +1047,7 @@ fn file_inode(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|m| m.ino())
 }
 
-test_with_backends!(compact_current_after_seed_then_more_preserves_all_rows);
+test_on_data_store!(compact_current_after_seed_then_more_preserves_all_rows);
 async fn compact_current_after_seed_then_more_preserves_all_rows(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1035,7 +1055,7 @@ async fn compact_current_after_seed_then_more_preserves_all_rows(
     // Covers the production `compact_current_snapshot_small_files` entry
     // (including write_amp logging + subset/full dispatch) end-to-end.
     let schema = pk_schema();
-    let (table, ctx, table_id) = build_table(
+    let (table, ctx, _) = build_table(
         &fixture,
         "two_phase_compact",
         Arc::clone(&schema),
@@ -1078,7 +1098,7 @@ async fn compact_current_after_seed_then_more_preserves_all_rows(
         .get_table("two_phase_compact")
         .await?
         .current_snapshot_id;
-    let files_before = count_vortex_files(&fixture.data_path, &table_id, &snap_before).await;
+    let files_before = count_vortex_files(&fixture, &table, &snap_before).await;
 
     // Phase B: either an explicit compact reduces the file count, or post-write
     // maintenance already consolidated during the inserts (common when the
@@ -1113,6 +1133,7 @@ async fn compact_current_after_seed_then_more_preserves_all_rows(
     Ok(())
 }
 
+// Object-native exception (local hard links); see `test_with_backends!` in `common`.
 test_with_backends!(link_or_copy_snapshot_files_hardlinks_locally);
 async fn link_or_copy_snapshot_files_hardlinks_locally(
     fixture: common::TestFixture,
@@ -1184,16 +1205,22 @@ async fn link_or_copy_snapshot_files_hardlinks_locally(
     Ok(())
 }
 
-test_with_backends!(sorted_table_still_compacts_via_full_rewrite);
-async fn sorted_table_still_compacts_via_full_rewrite(
+test_on_data_store!(sorted_table_compacts_via_sorted_subset_rewrite);
+/// A table with spicepod sort columns compacts its small files through the subset
+/// rewrite, which sorts what it merges: every file of the compacted snapshot is in
+/// `id` order, and the table keeps every row.
+///
+/// Each write is in `id` order, but the writes arrive in descending `id` order, so
+/// a merge that concatenated its input files without sorting would write a file
+/// out of order. A file the merge did not read is one write, sorted either way, so
+/// the test also requires a file that holds more than one write.
+async fn sorted_table_compacts_via_sorted_subset_rewrite(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Sort columns disable subset eligibility (pure gate); full rewrite must
-    // still preserve rows.
     let schema = pk_schema();
     let (table, ctx, _table_id) = build_table(
         &fixture,
-        "sorted_full_rewrite",
+        "sorted_subset_rewrite",
         Arc::clone(&schema),
         None,
         aggressive_sorted_compaction_config(),
@@ -1202,30 +1229,256 @@ async fn sorted_table_still_compacts_via_full_rewrite(
 
     let batch_rows: i64 = 1500;
     let batches = 12_i64;
-    for batch_idx in 0..batches {
-        common::insert_batch(
-            &table,
-            make_batch(&schema, batch_idx * batch_rows, batch_rows),
-        )
-        .await?;
+    for batch_idx in (0..batches).rev() {
+        let ids: Vec<i64> = (batch_idx * batch_rows..(batch_idx + 1) * batch_rows).collect();
+        common::insert_batch(&table, make_batch_from_ids(&schema, ids)).await?;
     }
 
     let Some((_snap, files)) = wait_until_current_snapshot_compacts(
         &table,
         &fixture,
-        "sorted_full_rewrite",
+        "sorted_subset_rewrite",
         usize::try_from(batches).expect("fits"),
     )
     .await?
     else {
-        panic!("sorted table must still compact via full rewrite");
+        panic!("sorted table must compact");
     };
     assert!(files < usize::try_from(batches).expect("fits"));
     assert_eq!(
-        count_rows(&ctx, "sorted_full_rewrite").await,
+        table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::Subset,
+        "a table with spicepod sort columns compacts small files without the full rewrite"
+    );
+
+    let file_ids = current_snapshot_file_ids(&fixture, &table).await?;
+    assert_eq!(
+        file_ids.len(),
+        files,
+        "read every file of the compacted snapshot"
+    );
+    for (index, ids) in file_ids.iter().enumerate() {
+        assert!(
+            ids.is_sorted(),
+            "file {index} of {} is not in `id` order: {:?}..",
+            file_ids.len(),
+            &ids[..ids.len().min(8)]
+        );
+    }
+    assert!(
+        file_ids
+            .iter()
+            .any(|ids| ids.len() > usize::try_from(batch_rows).expect("fits")),
+        "some file merges more than one write: {:?}",
+        file_ids.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    let mut all: Vec<i64> = file_ids.into_iter().flatten().collect();
+    all.sort_unstable();
+    assert_eq!(
+        all,
+        (0..batch_rows * batches).collect::<Vec<_>>(),
+        "the compacted files hold every id exactly once"
+    );
+    assert_eq!(
+        count_rows(&ctx, "sorted_subset_rewrite").await,
         batch_rows * batches
     );
+
+    // The pass writes its files as sorted runs, as each write's own files are,
+    // so an `ORDER BY` on the sort column merges the files instead of sorting.
+    let df = ctx
+        .sql("SELECT id FROM sorted_subset_rewrite ORDER BY id")
+        .await?;
+    let physical = df.clone().create_physical_plan().await?;
+    let shown = datafusion::physical_plan::displayable(physical.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        shown.contains("SortPreservingMergeExec") && !shown.contains("SortExec:"),
+        "an ORDER BY after a sorted subset rewrite merges the files' runs:\n{shown}"
+    );
+    let ordered: Vec<i64> = df
+        .collect()
+        .await?
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id column")
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(
+        ordered,
+        (0..batch_rows * batches).collect::<Vec<_>>(),
+        "the ORDER BY returns every inserted id in order"
+    );
     Ok(())
+}
+
+test_on_data_store!(subset_rewrite_retires_position_deletes);
+/// A table with no primary key that holds position deletes compacts small files
+/// with the subset rewrite: the pass also reads every file a deletion vector
+/// names, so its files drop the deleted rows, and its commit retires every
+/// vector. The deleted rows stay gone, from the table and from its files, and
+/// after a reopen.
+///
+/// The deletes land in one large write, whose files are too big for the small-file
+/// picker, so only the deletes bring them into the pass.
+async fn subset_rewrite_retires_position_deletes(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const NAME: &str = "subset_position_deletes";
+    let schema = pk_schema();
+    let (table, ctx, table_id) = build_table(
+        &fixture,
+        NAME,
+        Arc::clone(&schema),
+        None,
+        aggressive_compaction_config(),
+    )
+    .await;
+
+    let seed_rows: i64 = 200_000;
+    common::insert_batch(&table, make_batch(&schema, 0, seed_rows)).await?;
+    drain_in_flight_maintenance_bounded(&table, &fixture, NAME, "deleting").await?;
+    let seed_files = count_vortex_files(&fixture, &table, &table.current_snapshot_id()).await;
+    let plan = table
+        .delete_from(&ctx.state(), vec![(col("id") % lit(7_i64)).eq(lit(0_i64))])
+        .await?;
+    datafusion_physical_plan::collect(plan, ctx.task_ctx()).await?;
+    assert!(
+        !fixture
+            .catalog
+            .get_table_delete_files(&table_id)
+            .await?
+            .is_empty(),
+        "the delete records position deletion vectors"
+    );
+
+    let batch_rows: i64 = 1500;
+    let batches = 9_i64;
+    for batch_idx in 0..batches {
+        common::insert_batch(
+            &table,
+            make_batch(&schema, seed_rows + batch_idx * batch_rows, batch_rows),
+        )
+        .await?;
+    }
+    let written = seed_files + usize::try_from(batches).expect("fits");
+    let Some((_snapshot, files)) =
+        wait_until_current_snapshot_compacts(&table, &fixture, NAME, written).await?
+    else {
+        panic!("the table must compact");
+    };
+    assert!(files < written);
+    assert_eq!(
+        table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::Subset,
+        "a table holding position deletes compacts small files without the full rewrite"
+    );
+    let left = fixture.catalog.get_table_delete_files(&table_id).await?;
+    assert!(
+        left.is_empty(),
+        "the commit retires every deletion vector: {left:?}"
+    );
+
+    let expected: Vec<i64> = (0..seed_rows + batch_rows * batches)
+        .filter(|id| id % 7 != 0 || *id >= seed_rows)
+        .collect();
+    let mut stored: Vec<i64> = current_snapshot_file_ids(&fixture, &table)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
+    stored.sort_unstable();
+    assert_eq!(
+        stored, expected,
+        "the files hold every kept row once and no deleted row"
+    );
+    let expected_rows = i64::try_from(expected.len()).expect("fits");
+    assert_eq!(count_rows(&ctx, NAME).await, expected_rows);
+
+    drop(table);
+    let reopen_ctx = SessionContext::new();
+    let reopened = Arc::new(
+        fixture
+            .data_store
+            .open(fixture.catalog.clone(), reopen_ctx.runtime_env(), NAME)
+            .await?,
+    );
+    reopen_ctx.register_table(NAME, reopened as Arc<dyn TableProvider>)?;
+    assert_eq!(count_rows(&reopen_ctx, NAME).await, expected_rows);
+    assert_eq!(
+        count_rows_matching(
+            &reopen_ctx,
+            NAME,
+            &format!("id % 7 = 0 AND id < {seed_rows}")
+        )
+        .await,
+        0,
+        "no deleted row comes back after a reopen"
+    );
+    Ok(())
+}
+
+/// The `id` column of each data file in `table`'s current snapshot, in the order
+/// the file stores its rows, read straight from the file rather than through the
+/// table.
+async fn current_snapshot_file_ids(
+    fixture: &common::TestFixture,
+    table: &Arc<CayenneTableProvider>,
+) -> Result<Vec<Vec<i64>>, Box<dyn std::error::Error>> {
+    use datafusion::datasource::listing::{
+        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+    };
+    use datafusion::prelude::SessionConfig;
+    use object_store::{ObjectStoreExt, PutPayload, memory::InMemory, path::Path};
+    use vortex::VortexSessionDefault;
+
+    let files = fixture
+        .data_store
+        .snapshot_data_files(
+            fixture.catalog.as_ref(),
+            table.table_id(),
+            &table.metadata().path,
+            &[table.current_snapshot_id()],
+        )
+        .await?;
+    let mut file_ids = Vec::with_capacity(files.len());
+    for stored in files {
+        let bytes = fixture.data_store.read(&stored.path).await?;
+        // One partition, so the file's rows come back in the order it stores them.
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+        let store = Arc::new(InMemory::new());
+        store
+            .put(&Path::from("f/data.vortex"), PutPayload::from(bytes))
+            .await?;
+        ctx.runtime_env()
+            .register_object_store(&url::Url::parse("memory://f/")?, store);
+        let format = Arc::new(vortex_datafusion::VortexFormat::new(
+            vortex_session::VortexSession::default(),
+        ));
+        let config = ListingTableConfig::new(ListingTableUrl::parse("memory://f/f/")?)
+            .with_listing_options(ListingOptions::new(format).with_file_extension(".vortex"))
+            .with_schema(pk_schema());
+        ctx.register_table("f", Arc::new(ListingTable::try_new(config)?))?;
+        let batches = ctx.sql("SELECT id FROM f").await?.collect().await?;
+        let mut ids = Vec::new();
+        for batch in &batches {
+            let column = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id is Int64");
+            ids.extend(column.values().iter().copied());
+        }
+        file_ids.push(ids);
+    }
+    Ok(file_ids)
 }
 
 // --- Warm-subset + key-delete MoR (this PR) -----------------------------------
@@ -1249,14 +1502,16 @@ async fn build_append_only_key_delete_table(
         schema: Arc::clone(&schema),
         primary_key: vec!["id".to_string()],
         on_conflict: None,
-        base_path: fixture.data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path(name),
         partition_column: None,
         vortex_config: aggressive_key_deletion_compaction_config(),
     };
 
     let catalog_arc: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(catalog_arc, options, ctx.runtime_env())
+    let table = fixture
+        .data_store
+        .create(catalog_arc, ctx.runtime_env(), options)
         .await
         .expect("create_table");
     let table = Arc::new(table);
@@ -1274,7 +1529,7 @@ async fn build_append_only_key_delete_table(
     (table, ctx, table_id)
 }
 
-test_with_backends!(key_delete_survives_compaction_and_reseed);
+test_on_data_store!(key_delete_survives_compaction_and_reseed);
 async fn key_delete_survives_compaction_and_reseed(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1289,7 +1544,7 @@ async fn key_delete_survives_compaction_and_reseed(
     // the key-delete topology — a PK-less table resolves to position-based
     // deletion and a different MoR path.
     let schema = pk_schema();
-    let (table, ctx, table_id) =
+    let (table, ctx, _) =
         build_append_only_key_delete_table(&fixture, "key_delete_survives", Arc::clone(&schema))
             .await;
 
@@ -1371,7 +1626,7 @@ async fn key_delete_survives_compaction_and_reseed(
         .get_table("key_delete_survives")
         .await?
         .current_snapshot_id;
-    let files_after = count_vortex_files(&fixture.data_path, &table_id, &snap_after).await;
+    let files_after = count_vortex_files(&fixture, &table, &snap_after).await;
     assert!(
         phase_b_compacted || snap_after != snap_after_delete,
         "phase B must compact under the pending key delete \
@@ -1403,14 +1658,14 @@ async fn key_delete_survives_compaction_and_reseed(
 // what makes this deterministic: from here a premise listed off the store can
 // never be beaten, because the pass that produced it also spent the one-shot
 // `new_files_since_last_compaction` credit the explicit trigger needs.
-test_with_backends!(a_seed_is_consolidated_before_its_fanout_can_be_listed);
+test_on_data_store!(a_seed_is_consolidated_before_its_fanout_can_be_listed);
 async fn a_seed_is_consolidated_before_its_fanout_can_be_listed(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let schema = pk_schema();
     // A real PK (and no `OnConflict`), so the table is not silently resolved to
     // the position-based strategy the way a PK-less one is.
-    let (table, ctx, table_id) =
+    let (table, ctx, _) =
         build_append_only_key_delete_table(&fixture, "consolidated_seed", Arc::clone(&schema))
             .await;
 
@@ -1442,7 +1697,7 @@ async fn a_seed_is_consolidated_before_its_fanout_can_be_listed(
         .get_table("consolidated_seed")
         .await?
         .current_snapshot_id;
-    let settled_files = count_vortex_files(&fixture.data_path, &table_id, &settled_snapshot).await;
+    let settled_files = count_vortex_files(&fixture, &table, &settled_snapshot).await;
     assert!(
         settled_files < seeded_appends,
         "a post-write pass must consolidate the seed unprompted, which is what makes a \
@@ -1473,7 +1728,7 @@ async fn a_seed_is_consolidated_before_its_fanout_can_be_listed(
     Ok(())
 }
 
-test_with_backends!(full_rewrite_reduces_small_file_fanout);
+test_on_data_store!(full_rewrite_reduces_small_file_fanout);
 async fn full_rewrite_reduces_small_file_fanout(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {

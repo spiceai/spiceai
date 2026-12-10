@@ -2,9 +2,9 @@
 
 Driver output of `cayenne-metastore-model` for the `transactions` family, replayed
 through two real dataset logs by
-`src/metastore/object_native/catalog/replay_tests.rs` (on `InMemory` and
+`src/metastore/object_native/transactions/replay_tests.rs` (on `InMemory` and
 `LocalConditionalPut::new_durable`). The module's doc comment gives the mapping
-from model actions to prototype calls and the guarantees checked after every
+from model actions to catalog calls and the guarantees checked after every
 action.
 
 | File | Run | Content |
@@ -25,7 +25,7 @@ Generated serially from the repository root (TRACE_JSON appends):
     EXHAUST=1 WALK=42:20:40 TRACE_JSON=$R/txn.jsonl target/release/cayenne-metastore-model run transactions-txn-1-exhaust
     EXHAUST=1 TRACE_JSON=$R/control-<c>.jsonl target/release/cayenne-metastore-model run transactions-txn-no-<c>-<bound>-exhaust
 
-The `no-reader-log` control has no counterpart: the prototype's readers never
+The `no-reader-log` control has no counterpart: the catalog's readers never
 read the decision object. `no-owner-resolve` removes a capability rather than
 breaking an invariant, and the positive set already reaches a non-owner
 `Resolve` after turnover. `no-roots` removes a participant's staged objects
@@ -35,9 +35,9 @@ the replay counts it rather than drives it.
 ## Coverage
 
 Every trace replays to its end on both backends: the model writes a `Prepare`
-only under the coordinator's lease, as the prototype does.
+only under the coordinator's lease, as the catalog does.
 
-A `Report` is the prototype's `confirmed_outcome`, which `commit_across` reports
+A `Report` is the catalog's `confirmed_outcome`, which `commit_across` reports
 by. The coordinator's retries until the deadline, the switch to an abort and the
 background finish are covered by `object_native_transaction_test`, not by
 replay.
@@ -46,15 +46,17 @@ The coordinator's removal is checked against the model's coordinator state,
 not driven through `commit_across`: the replay refuses `Forget(0)` while the
 model's coordinator has a `Prepare` in flight, which `commit_across` never does
 because it removes the records only after every `Prepare` it sent has returned
-(code inspection). Another process's removal is the prototype's
+(code inspection). Another process's removal is the catalog's
 `remove_if_finished`, from storage alone.
 
 ## Controls
 
 `control_*` replays each control's FAIL witnesses for the named property and
 requires every guarantee to hold; where the breaking step is a record, a
-decision or a removal, the prototype refuses it. With the matching safeguard
-removed from the prototype, each reports the broken guarantee instead:
+decision or a removal, the catalog refuses it. The checked-in tests replay
+only against the safe code. When each safeguard was removed from the
+code by hand, the control reported the broken guarantee below; that
+experiment is not a checked-in test, so it is not re-run:
 
 | Safeguard removed | Test | Reported |
 |---|---|---|
@@ -69,11 +71,12 @@ removed from the prototype, each reports the broken guarantee instead:
 
 | File | Run | Content |
 |---|---|---|
-| mem-tier-seal-delete-only.jsonl | mem-tier-seal-delete-only | 7 witnesses + 20 walks (seed 42, 40 steps) |
-| mem-tier-seal-delete-only-sqlite.jsonl | mem-tier-seal-delete-only-sqlite | 7 witnesses + 20 walks (seed 42, 40 steps) |
+| mem-tier-seal-delete-only.jsonl | mem-tier-seal-delete-only | 8 witnesses + 20 walks (seed 42, 40 steps) |
+| mem-tier-seal-delete-only-sqlite.jsonl | mem-tier-seal-delete-only-sqlite | 8 witnesses + 20 walks (seed 42, 40 steps) |
 | mem-tier-current-3-exhaust.jsonl | mem-tier-current-3-exhaust | seal control witnesses |
 | mem-tier-no-one-call.jsonl | mem-tier-no-one-call | split-commit control witnesses |
 | mem-tier-no-capture-reservation.jsonl | mem-tier-no-capture-reservation | late seal reservation control witnesses |
+| mem-tier-no-pruned-floor.jsonl | mem-tier-no-pruned-floor | bake tag without the pruned-delete floor control witnesses |
 
 Generated serially from the repository root, starting with absent output files
 (`TRACE_JSON` appends). One model thread keeps the minimized witnesses the same
@@ -89,6 +92,7 @@ WALK=42:20:40 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-seal-delete-only-s
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-current-3-exhaust.jsonl target/release/cayenne-metastore-model run mem-tier-current-3-exhaust
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-no-one-call.jsonl target/release/cayenne-metastore-model run mem-tier-no-one-call
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-no-capture-reservation.jsonl target/release/cayenne-metastore-model run mem-tier-no-capture-reservation
+EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-no-pruned-floor.jsonl target/release/cayenne-metastore-model run mem-tier-no-pruned-floor
 ```
 
 `provider/table/tests/mem_tier_model_replay.rs` drives the real CDC apply, seal,
@@ -137,3 +141,123 @@ The control files retain historical FAIL schedules. The revised model includes
 the PK cache and reserve-ahead handout semantics; their historical labels do not
 assert a row failure under the revised model. Temporary engine mutations must
 still be detected by the same full catalog/row comparisons and then reverted.
+
+## Schema-change replay
+
+| File | Run | Content |
+|---|---|---|
+| schema.jsonl | schema | 6 witnesses + 30 walks (seed 42, 40 steps) |
+| schema-positional.jsonl | schema-positional | control: 1 FAIL + 6 REACHED witnesses |
+| schema-no-conform.jsonl | schema-no-conform | control: 1 FAIL + 6 REACHED |
+| schema-no-adopt.jsonl | schema-no-adopt | control: 1 FAIL + 3 REACHED |
+| schema-replica-commits.jsonl | schema-replica-commits | control: 1 FAIL + 4 REACHED |
+| schema-takeover-narrows.jsonl | schema-takeover-narrows | control: 1 FAIL + 6 REACHED |
+| schema-takeover-trusts-checkpoint.jsonl | schema-takeover-trusts-checkpoint | control: 1 FAIL + 6 REACHED |
+| schema-recreate-drops.jsonl | schema-recreate-drops | control: 1 FAIL + 3 REACHED |
+| schema-stale-plan.jsonl | schema-stale-plan | control: 1 FAIL + 4 REACHED |
+
+Generated serially from the repository root, starting with absent output files
+(`TRACE_JSON` appends). One model thread keeps the minimized witnesses the same
+from run to run:
+
+```sh
+cargo build --release -p cayenne-metastore-model
+export MODEL_THREADS=1
+EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/schema.jsonl target/release/cayenne-metastore-model run schema
+EXHAUST=1 WALK=42:30:40 TRACE_JSON=crates/cayenne/tests/traces/schema.jsonl target/release/cayenne-metastore-model run schema
+EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/schema-<c>.jsonl target/release/cayenne-metastore-model run schema-<c>
+```
+
+`object_native_schema_replay_test.rs` replays the traces through three real
+instances. Each has its own catalog handle, session and request log, all on one
+location. Every trace runs on `InMemory` and on a durable `LocalConditionalPut`,
+with data in files and with inlined data. The test steps the model itself,
+which the model crate exports for it (`SchemaProtocol`, `SchemaState`,
+`SchemaAction`): every trace action must be enabled in the design, the design
+must break no property, and a control's FAIL witness must break its named
+property at its last step and not before.
+
+Source schema 0 is `(id Int64, v Int32)`. Schema 1 is `(id Int64, v Int64,
+extra Utf8)`, the widening that `classify` plans. Instances 0 and 2 open with
+`SchemaEvolutionMode::Widen` and instance 1 with `Disabled`.
+
+| Action | Replay |
+|---|---|
+| `Open`, `Retry` | driven: the instance opens the catalog as `Writer` or `Replica`, as the model makes it, and creates the table. A writer registers at the model's checkpoint schema. A replica registers at its source's schema, which may be wider or narrower than the stored one. Opening a replica must leave every log head byte-identical. |
+| `TakeLease` | driven: the replica's dataset is dropped and reopened as `Writer` at the narrowest schema the instance knows of (the smaller of its bound schema and the checkpoint). A kept plan is planned again. |
+| `CommitSchema` | driven: the writer's `evolve_schema_live`. |
+| `Write` | driven: an `INSERT` of one row under the writer's schema. Under schema 1, rows with an even `id` hold a `v` above `i32::MAX`. |
+| `Follow` | driven: a replica `SELECT count(*)`, which confirms the head. |
+| `Plan`, `Run` | driven: `Plan` keeps a `SELECT *` DataFrame. `Run` first plans it again if its table's schema changed since it was planned, then executes it. A plan that outlives a widening within the query goes through `conform_scan_to_planned_schema`. |
+| `Kill` | driven: the instance's catalog, session and table are dropped. |
+| `CommitCheckpoint`, `Recreate`, source actions | counted: the runtime's checkpoint, its refusal to drop a shared copy (`handle_schema_difference`) and the source schema have no Cayenne counterpart. `Recreate` drops the failed instance's dataset. |
+
+Cayenne has no plan cache. The model's cache check is emulated in `Run` by
+planning the kept DataFrame again when its schema differs from the table's. The
+runtime's own check, `plan_matches_scanned_tables`, is covered by a runtime unit
+test and the spicescripts. After every step the replay drains the writer's
+background work (`wait_for_scan_file_statistics_persistence`,
+`drain_in_flight_maintenance`). An in-process drop cannot stop a detached commit
+the way a process kill does. Without the drain, scan-statistics persistence
+started by a check's query moved a dataset head while a replica was opening.
+
+A replica's schema is checked against the model with one exception: Cayenne
+opens a replica at the stored schema, while the model registers one at the
+runtime's checkpoint. A replica that the model has lagging (its bound is narrower
+than the committed schema and it has not followed) may therefore already hold
+the committed schema. Its rows are not queried until the model has it follow,
+because the query itself would be a follow.
+
+Effects of the controls on the real code:
+
+- `replica-commits`: the replica open commits nothing and leaves the heads
+  unchanged. With the replica guard in `reopen_table_settings` removed, the open
+  fails ("accepts no change").
+- `takeover-narrows`, `takeover-trusts-checkpoint`: the new writer registers at a
+  narrower schema and keeps the stored one.
+- `stale-plan`: the kept plan is planned again.
+- `no-adopt`: the replica in the witness opens after the commit, so it already
+  holds the committed schema. Adoption is exercised by the design replay's
+  witness 0 instead.
+- `positional`, `no-conform`: the replica opens at the stored schema and plans
+  at it, so the witness's misaligned read never happens. The design replay's
+  `Run` steps reach the conform path.
+- `recreate-drops`: the copy survives, and the instances serving it keep
+  answering. The refusal itself is the runtime's, so this witness shows only the
+  Cayenne side.
+
+## `unknown-outcome`
+
+Driver output for the `unknown-outcome` family (`unknown_outcome.rs`), replayed
+by `object_native_commit_fault_test.rs` (`data_path::unknown_outcome_replay`)
+through a real table on an object-native location over a fault store.
+
+    cargo build --release -p cayenne-metastore-model
+    EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome.jsonl target/release/cayenne-metastore-model run unknown-outcome-wait-2-exhaust
+    EXHAUST=1 WALK=42:20:40 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome.jsonl target/release/cayenne-metastore-model run unknown-outcome-wait-2-exhaust
+    EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome-stale-read.jsonl target/release/cayenne-metastore-model run unknown-outcome-stale-read-2-exhaust
+    EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome-no-fence.jsonl target/release/cayenne-metastore-model run unknown-outcome-no-fence-2-exhaust
+
+Mapping:
+
+- `Plan`: the refresh's cursor query, `SELECT id`, whose row count gives the
+  batch it plans; it must equal the model's.
+- `Commit`: `INSERT` of the planned batch's ten ids.
+- `CommitLostLanded`: the insert starts, its data commit's head write (the one
+  naming `.vortex` files) is held, head reads start failing, the held write is
+  delivered and its response dropped. The step ends once the dataset reads its
+  state back; the insert keeps waiting to learn its outcome.
+- `CommitLostInFlight`: as above, without delivering the held write.
+- `Deliver`, `Drop`: the held write is delivered (it lands or fails its
+  condition), or never is.
+- `Recover`: the faults are cleared, and the step ends once the dataset no
+  longer reads its state back.
+- `Learn`: the waiting insert returns.
+
+After every step the table must answer exactly the rows the design published,
+or, while a write waits to learn its outcome, the rows the design publishes
+once it learns; during a read-back a query may also wait. A control's FAIL
+witness must break its property in the control, while the real table keeps the
+design's guarantees: in `stale-read` the control's write learns its outcome
+during the read-back, where the real write is still waiting; in `no-fence` the
+late copy fails its condition and the table holds each batch once.

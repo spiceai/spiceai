@@ -18,16 +18,37 @@ limitations under the License.
 
 use super::{
     super::{actions, state_reader},
-    Inner, Pending, Stop, fenced_message, invalid, subject, unknown_outcome_message,
-    unresolved_commit_message,
+    Inner, Pending, Stop, Unconfirmed, UnresolvedAttempt, fenced_message, invalid, subject,
+    unknown_outcome_message, unresolved_commit_message,
 };
 use crate::{
     catalog::{CatalogError, CatalogResult, SnapshotSequenceCommit},
-    metadata::{DeleteFile, InlinedData},
+    metadata::{DeleteFile, InlinedData, SnapshotFile},
 };
 use cayenne_metastore_actions::{Action, Kind, Record, proto};
 use object_store_occ::headlog::Outcome;
 use prost::Message;
+use std::sync::Arc;
+
+/// The action that records `files` as manifest rows of `snapshot_id`, refusing a
+/// row of another table or snapshot. `upsert` replaces rows the snapshot already
+/// names instead of refusing them.
+pub(super) fn snapshot_manifest_action(
+    table_id: &str,
+    snapshot_id: &str,
+    files: &[SnapshotFile],
+    upsert: bool,
+) -> CatalogResult<Action> {
+    if files
+        .iter()
+        .any(|f| f.table_id != table_id || f.snapshot_id != snapshot_id)
+    {
+        return Err(invalid(format!(
+            "snapshot file identity does not match snapshot '{snapshot_id}' of table '{table_id}'"
+        )));
+    }
+    Ok(actions::add_files(table_id, snapshot_id, files, upsert))
+}
 
 impl Inner {
     /// Buffer an applied record with the buffers it shares a table with, or
@@ -52,6 +73,7 @@ impl Inner {
         let mut merged = Pending {
             tables: tables.clone(),
             actions: Vec::new(),
+            scopes: Vec::new(),
         };
         let mut kept = Vec::with_capacity(self.pending.len());
         for buffer in std::mem::take(&mut self.pending) {
@@ -60,9 +82,15 @@ impl Inner {
             } else {
                 merged.tables.extend(buffer.tables);
                 merged.actions.extend(buffer.actions);
+                for scope in buffer.scopes {
+                    merged.add_scope(scope);
+                }
             }
         }
         merged.actions.extend(record.actions);
+        if let Some(scope) = crate::catalog::scope_changes() {
+            merged.add_scope(scope);
+        }
         self.pending = kept;
         // Outside a deferred scope a change is durable when its method returns.
         // Inside one it waits for the scope's acknowledgement point however large
@@ -103,6 +131,11 @@ impl Inner {
     /// table owns: a position whose key names no table cannot wait for an
     /// acknowledgement point of its own.
     pub(super) async fn flush_table(&mut self, table_id: &str) -> CatalogResult<()> {
+        // Refused before the buffers are taken out: they are applied to the
+        // state already, and must stay buffered until they commit, or the
+        // state would hold changes no later commit carries.
+        self.ensure_accepting()?;
+        Self::ensure_scope_kept()?;
         let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
             .partition(|buffer| buffer.tables.contains(table_id) || buffer.tables.contains(""));
@@ -118,8 +151,18 @@ impl Inner {
             return Ok(());
         }
         self.ensure_accepting()?;
+        Self::ensure_scope_kept()?;
         let buffers = std::mem::take(&mut self.pending);
         self.publish_buffers(buffers).await
+    }
+
+    /// Refuse the acknowledgement point of a deferred scope whose buffered
+    /// changes were dropped: it would acknowledge what depends on them.
+    fn ensure_scope_kept() -> CatalogResult<()> {
+        match crate::catalog::scope_changes() {
+            Some(scope) => scope.ensure_kept(),
+            None => Ok(()),
+        }
     }
 
     /// Commit `buffers`, oldest first, as one record.
@@ -128,7 +171,20 @@ impl Inner {
         if buffers.is_empty() {
             return Ok(());
         }
+        let mut scopes = Vec::new();
+        for buffer in &buffers {
+            for scope in &buffer.scopes {
+                if !scopes.iter().any(|held| Arc::ptr_eq(held, scope)) {
+                    scopes.push(Arc::clone(scope));
+                }
+            }
+        }
         let record = Record {
+            committed_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| {
+                    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                }),
             actions: buffers
                 .into_iter()
                 .flat_map(|buffer| buffer.actions)
@@ -139,54 +195,110 @@ impl Inner {
         // further work until it is reopened from what did commit. Set before the
         // first await, so a cancelled caller leaves the log to be resolved too.
         // A replica has no writer and refuses here, before anything changes.
-        self.writer()?;
+        if let Err(error) = self.writer() {
+            // The buffers are out of the log already, so their changes are gone.
+            let message = refusal_message(&error);
+            for scope in scopes {
+                scope.dropped_by(&message);
+            }
+            return Err(error);
+        }
         self.stop = Some(Stop::Unresolved);
+        // Until the record lands, the scopes whose changes it carries learn
+        // they were dropped if the log goes on without it; a cancelled caller
+        // leaves them to the recovery too.
+        self.unconfirmed = Some(Unconfirmed {
+            scopes,
+            message: self.stop_message(Stop::Unresolved),
+            attempt: None,
+        });
         let prepared = self
             .writer_mut()?
             .prepare_group(vec![record.encode_to_vec().into()])
             .await;
         let attempt = match prepared {
             Ok(attempt) => attempt,
-            Err(error) => return Err(self.unresolved(&error.to_string())),
+            Err(error) => {
+                let error = self.unresolved(&error.to_string());
+                self.unconfirmed_by(&error);
+                return Err(error);
+            }
         };
+        // From here the attempt may land, sent by this call or a copy of it
+        // still in flight, even once this call is cancelled: the recovery
+        // reads from the head whether it did before telling the scopes.
+        if let Some(unconfirmed) = &mut self.unconfirmed {
+            unconfirmed.attempt = Some(attempt.clone());
+        }
         // Refuse subsequent mutations unless this exact attempt is accepted.
         let outcome = match self.publish(&attempt).await {
             Ok(outcome) => outcome,
-            Err(error) => return Err(self.unresolved(&error.to_string())),
+            Err(error) => {
+                self.unresolved_attempt = Some(UnresolvedAttempt { attempt, record });
+                let error = self.unresolved(&error.to_string());
+                self.unconfirmed_by(&error);
+                return Err(error);
+            }
         };
         match outcome {
             Outcome::Accepted { commit } => {
-                self.stop = None;
-                self.since_floor.push((commit, vec![record]));
-                // The commit is acknowledged whatever happens to the checkpoint: a
-                // failed one leaves the batch index to grow until a later one lands.
-                if let Err(error) = self.maybe_checkpoint().await {
-                    tracing::warn!(
-                        "Cayenne object-native catalog could not checkpoint, so its history keeps growing until a later checkpoint succeeds: {error}"
-                    );
-                }
+                self.accepted(commit, record).await;
                 Ok(())
             }
-            Outcome::Unresolved => Err(self.unresolved("the outcome was unresolved")),
+            Outcome::Unresolved => {
+                self.unresolved_attempt = Some(UnresolvedAttempt { attempt, record });
+                let error = self.unresolved("the outcome was unresolved");
+                self.unconfirmed_by(&error);
+                Err(error)
+            }
             // Another instance owns the log: normal when one takes over from
             // another, so it is reported, not raised as an error. Its reads keep
             // working once the committed state is reloaded.
             Outcome::Fenced { .. } | Outcome::Rejected => {
                 tracing::info!("{}", fenced_message(&self.dataset));
                 self.stop = Some(Stop::Fenced);
-                if let Err(error) = self.reload_committed().await {
+                let error = CatalogError::InvalidOperationNoSource {
+                    message: format!(
+                        "{} The change was not saved (the commit was {outcome:?}).",
+                        fenced_message(&self.dataset)
+                    ),
+                };
+                self.unconfirmed_by(&error);
+                // Known not to have landed: its scopes learn so at the reload.
+                if let Some(unconfirmed) = &mut self.unconfirmed {
+                    unconfirmed.attempt = None;
+                }
+                if let Err(error) = self.reload_committed(fenced_message(&self.dataset)).await {
                     tracing::debug!(
                         "{} could not reload its committed state yet, so its queries wait for a background retry: {error}",
                         subject(&self.dataset)
                     );
                 }
-                Err(CatalogError::InvalidOperationNoSource {
-                    message: format!(
-                        "{} The change was not saved (the commit was {outcome:?}).",
-                        fenced_message(&self.dataset)
-                    ),
-                })
+                Err(error)
             }
+        }
+    }
+
+    /// Record `error`, the error this commit's caller gets, as the one the
+    /// scopes it carried changes for are refused with if it does not land.
+    fn unconfirmed_by(&mut self, error: &CatalogError) {
+        if let Some(unconfirmed) = &mut self.unconfirmed {
+            unconfirmed.message = refusal_message(error);
+        }
+    }
+
+    /// Record that `record` committed as `commit`, and accept changes again. The
+    /// commit is acknowledged whatever happens to the checkpoint: a failed one
+    /// leaves the batch index to grow until a later one lands.
+    pub(super) async fn accepted(&mut self, commit: u64, record: Record) {
+        self.stop = None;
+        // The record landed with every change it carried.
+        self.unconfirmed = None;
+        self.since_floor.push((commit, vec![record]));
+        if let Err(error) = self.maybe_checkpoint().await {
+            tracing::warn!(
+                "Cayenne object-native catalog could not checkpoint, so its history keeps growing until a later checkpoint succeeds: {error}"
+            );
         }
     }
 
@@ -197,13 +309,15 @@ impl Inner {
         self.ensure_accepting()?;
         self.flush().await?;
         let record = Record {
+            committed_unix_ms: 0,
             actions: vec![action],
         };
         self.revision += 1;
-        self.reader.state.apply(&record).map_err(invalid)?;
+        self.apply_record(&record, true).map_err(invalid)?;
         self.publish_buffers(vec![Pending {
             tables: std::collections::BTreeSet::new(),
             actions: record.actions,
+            scopes: Vec::new(),
         }])
         .await
     }
@@ -216,20 +330,12 @@ impl Inner {
         let mut batch = Vec::new();
         for publication in publications {
             if !publication.files.is_empty() {
-                if publication.files.iter().any(|file| {
-                    file.table_id != publication.table_id
-                        || file.snapshot_id != publication.snapshot_id
-                }) {
-                    return Err(invalid(
-                        "a published file does not belong to the published snapshot",
-                    ));
-                }
-                batch.push(actions::add_files(
+                batch.push(snapshot_manifest_action(
                     publication.table_id,
                     publication.snapshot_id,
                     publication.files,
                     true,
-                ));
+                )?);
             }
             batch.extend(self.conflict_batch(
                 publication.delete_files.to_vec(),
@@ -463,5 +569,14 @@ impl Inner {
         CatalogError::InvalidOperationNoSource {
             message: unknown_outcome_message(&self.dataset, cause),
         }
+    }
+}
+
+/// The message a scope whose changes `error` dropped is refused with: the
+/// error's own, as its caller read it.
+fn refusal_message(error: &CatalogError) -> String {
+    match error {
+        CatalogError::InvalidOperationNoSource { message } => message.clone(),
+        other => other.to_string(),
     }
 }

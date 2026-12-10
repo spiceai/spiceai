@@ -130,7 +130,7 @@ pub enum Error {
 
     #[snafu(display(
         "Failed to register dataset {dataset_name} (s3): `refresh_mode: changes` needs `from` to name an S3 prefix, but '{}' contains a wildcard. Point `from` at the prefix that holds the objects (for example 's3://bucket/events/') and narrow it with `s3_changes_key_prefix`. See: {S3_DOCS}",
-        crate::http::v1::redact_source_credentials(from)
+        redact::redact_source_credentials(from)
     ))]
     FromIsGlob { dataset_name: String, from: String },
 
@@ -305,6 +305,12 @@ struct AppliedKeysCommitter {
 
 #[async_trait]
 impl CommitChange for AppliedKeysCommitter {
+    /// A dropped change releases its keys: the queue delivers a notification's message
+    /// again, and the next backfill reads a listed object again.
+    fn redelivered_when_dropped(&self) -> bool {
+        true
+    }
+
     async fn commit(&self) -> std::result::Result<(), CommitError> {
         self.applied.lock().commit(self.generation, &self.keys);
         self.inner.commit().await
@@ -1368,6 +1374,7 @@ fn listing_rebuild_envelope(
         batch,
         false,
         true,
+        false,
     ))
 }
 
@@ -1775,6 +1782,30 @@ mod tests {
     use s3_event_notifications::queue::QueueError;
     use std::collections::HashMap;
     use tokio::sync::{Mutex, RwLock};
+
+    /// A dropped S3 change comes back (a notification on its queue, a listed object with the
+    /// next backfill), so an index failure on it must not stop the stream.
+    #[test]
+    fn a_dropped_s3_change_is_redelivered() {
+        let applied = Arc::new(parking_lot::Mutex::new(AppliedKeySet::default()));
+        let notification = applied_keys_committer(
+            &applied,
+            0,
+            vec!["a.csv".to_string()],
+            Box::new(SqsDeleteCommitter {
+                queue: Arc::new(MockQueue::with_messages(Vec::new())),
+                receipt_handle: "r".to_string(),
+            }),
+        );
+        let listing = applied_keys_committer(
+            &applied,
+            0,
+            vec!["b.csv".to_string()],
+            Box::new(data_components::cdc::NoOpCommitter),
+        );
+        assert!(notification.redelivered_when_dropped());
+        assert!(listing.redelivered_when_dropped());
+    }
 
     const QUEUE_URL: &str = "https://sqs.us-east-1.amazonaws.com/123456789012/s3-events";
 

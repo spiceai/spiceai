@@ -131,6 +131,7 @@ jobs:
               - 'crates/runtime/tests/docker/**'
               # Every test module the source-versions filters below select.
               - 'crates/runtime/tests/postgres/**'
+              - 'crates/runtime-http/tests/postgres/**'
               - 'crates/runtime/tests/schema_evolution/**'
               - 'crates/runtime/tests/retention/**'
               - 'crates/runtime/tests/hashicorp_vault/**'
@@ -222,6 +223,12 @@ jobs:
         if: needs.check_changes.outputs.relevant_changes == 'true'
         uses: $/.github/actions/install-protoc
 
+      # liteparse-pdfium-sys's build script downloads PDFium from a GitHub release without
+      # a retry; this puts the pinned archive where it looks first.
+      - name: Set up PDFium
+        if: needs.check_changes.outputs.relevant_changes == 'true'
+        uses: $/.github/actions/setup-pdfium
+
       - name: Get RustFS credentials
         id: rustfs
         if: needs.check_changes.outputs.relevant_changes == 'true' && env.HAS_RUSTFS_ACCESS == 'true'
@@ -289,16 +296,15 @@ jobs:
           #
           # Widening the set preserves each target's test selection because this set is a
           # superset of what that target was already built with -- not because the targets
-          # are ungated. They are gated: `integration_aws_sdk` gates on
-          # `all(databricks, delta_lake)`, and `snapshot_refresh` gates its backend on
-          # `sqlite`. Every one of those features is in this set, so every gate that was
-          # satisfied before is still satisfied.
-          # `postgres`/`mysql`/`delta_lake`/`adbc`/`sqlite` is the combination
+          # are ungated. They are gated: `integration_aws_sdk` gates on `delta_lake`.
+          # Every one of those features is in this set, so
+          # every gate that was satisfied before is still satisfied.
+          # `postgres`/`mysql`/`delta_lake`/`adbc` is the combination
           # `make test-integration` runs; `adbc` compiles the `duckdb:` and DuckLake
           # source tests, which read the installed DuckDB library.
           # `debezium` compiles the `cdc_ingest` and `cdc_cayenne` Debezium tests, which
           # are gated on it and run nowhere else.
-          FEATURES="postgres,mysql,delta_lake,adbc,sqlite,spark,databricks,dynamodb,oracle,kafka,debezium,iceberg-write,snapshots,mongodb"
+          FEATURES="postgres,mysql,delta_lake,adbc,spark,databricks,dynamodb,oracle,kafka,debezium,iceberg-write,snapshots,mongodb"
           if [[ "${{ github.event.inputs.run_all_tests }}" == "true" ]]; then
             FEATURES="${FEATURES},extended_tests"
             echo "Including extended_tests"
@@ -312,14 +318,24 @@ jobs:
           # cannot reuse what the previous one built. Seven invocations paid that seven times.
           #
           # `--features` must name its owning package once more than one package is selected.
-          PKGS="-p runtime -p aws-sdk-credential-bridge -p runtime-table-partition -p data_components"
+          # `runtime-http`'s `integration` binary holds the tests that serve the HTTP API. It
+          # takes each feature of this set that it declares, so its gated tests build too.
+          PKGS=(-p runtime -p runtime-http -p aws-sdk-credential-bridge -p runtime-table-partition -p data_components)
           FEAT="$(echo "${FEATURES}" | tr ',' '\n' | sed 's|^|runtime/|' | paste -sd, -)"
+          HTTP_FEATURES="$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "runtime-http") | .features | keys[]')"
+          for f in ${FEATURES//,/ }; do
+            if grep -qx -- "${f}" <<< "${HTTP_FEATURES}"; then
+              FEAT="${FEAT},runtime-http/${f}"
+            fi
+          done
+          echo "Features: ${FEAT}"
 
-          archive all_targets cargo nextest archive ${PKGS} \
+          archive all_targets cargo nextest archive --locked "${PKGS[@]}" \
             --test integration --test retention_oom --test integration_aws_sdk \
-            --test integration_snapshot_refresh --test credential_provider \
+            --test credential_provider \
             --test partition_table_provider \
-            --features ${FEAT} --archive-file integration_tests.tar.zst
+            --features "${FEAT}" --archive-file integration_tests.tar.zst
 
           echo "--- archive size ---"
           ls -l integration_tests.tar.zst
@@ -574,10 +590,8 @@ jobs:
           AWS_DATABRICKS_DELTA_ACCESS_KEY_ID: ${{ steps.aws-databricks-delta-new.outputs.aws-access-key-id }}
           AWS_DATABRICKS_DELTA_SECRET_ACCESS_KEY: ${{ steps.aws-databricks-delta-new.outputs.aws-secret-access-key }}
           AWS_DATABRICKS_DELTA_SESSION_TOKEN: ${{ steps.aws-databricks-delta-new.outputs.aws-session-token }}
-          TEST_DATABRICKS_HOST: ${{ vars.CI_DATABRICKS_HOST }}
           NEW_DATABRICKS_HOST: ${{ vars.CI_DATABRICKS_HOST }}
           NEW_DATABRICKS_CLUSTER_ID: ${{ vars.CI_DATABRICKS_CLUSTER_ID }}
-          NEW_DATABRICKS_SQL_WAREHOUSE_ID: ${{ vars.CI_DATABRICKS_SQL_WAREHOUSE_ID }}
           DATABRICKS_OIDC_CLIENT_ID: ${{ vars.DATABRICKS_OIDC_CLIENT_ID }}
           DATABRICKS_OIDC_AUDIENCE: ${{ vars.DATABRICKS_OIDC_AUDIENCE }}
           SPICEAI_API_KEY: ${{ secrets.SPICE_SECRET_SPICEAI_TPCH_BENCHMARK_KEY }}
@@ -586,9 +600,6 @@ jobs:
           AWS_ICEBERG_SESSION_TOKEN: ${{ steps.aws-iceberg.outputs.aws-session-token }}
           AWS_ICEBERG_REGION: ${{ vars.AWS_ICEBERG_REGION }}
           AWS_ICEBERG_ACCOUNT_ID: ${{ vars.CI_AWS_ICEBERG_ACCOUNT_ID }}
-          AWS_GLUE_KEY: ${{ steps.aws-iceberg.outputs.aws-access-key-id }}
-          AWS_GLUE_SECRET: ${{ steps.aws-iceberg.outputs.aws-secret-access-key }}
-          AWS_GLUE_SESSION_TOKEN: ${{ steps.aws-iceberg.outputs.aws-session-token }}
           AWS_DYNAMODB_KEY: ${{ steps.aws-dynamodb.outputs.aws-access-key-id }}
           AWS_DYNAMODB_SECRET: ${{ steps.aws-dynamodb.outputs.aws-secret-access-key }}
           AWS_DYNAMODB_SESSION_TOKEN: ${{ steps.aws-dynamodb.outputs.aws-session-token }}
@@ -603,13 +614,10 @@ jobs:
           AWS_S3_VECTORS_SECRET: ${{ steps.aws-s3-vectors.outputs.aws-secret-access-key }}
           AWS_S3_VECTORS_SESSION_TOKEN: ${{ steps.aws-s3-vectors.outputs.aws-session-token }}
         run: |
-          # `adbc::` runs in `ADBC Integration Tests` (integration_adbc.yml), the one job that
-          # installs the SQLite ADBC driver those tests load; the `adbc` feature in this
-          # archive is here for the `duckdb:` and DuckLake source tests.
           if [ -n "$SPICE_SECRET_SPICEAI_KEY" ]; then
-            INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --partition '${{ matrix.partition }}' --archive-file ./integration_tests/integration_tests.tar.zst -E 'binary_id(=runtime::integration) - test(/^github::/) - test(/^adbc::/)'
+            INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --partition '${{ matrix.partition }}' --archive-file ./integration_tests/integration_tests.tar.zst -E '(binary_id(=runtime::integration) | binary_id(=runtime-http::integration)) - test(/^github::/)'
           else
-            INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --partition '${{ matrix.partition }}' --archive-file ./integration_tests/integration_tests.tar.zst -E 'binary_id(=runtime::integration) - test(spiceai_integration_test) - test(/^github::/) - test(/^adbc::/)'
+            INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --partition '${{ matrix.partition }}' --archive-file ./integration_tests/integration_tests.tar.zst -E '(binary_id(=runtime::integration) | binary_id(=runtime-http::integration)) - test(spiceai_integration_test) - test(/^github::/)'
           fi
 
       - name: Configure apt mirrors for the retention OOM test
@@ -794,7 +802,7 @@ jobs:
               exit 1
               ;;
           esac
-          INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --archive-file ./integration_tests/integration_tests.tar.zst -E "binary_id(=runtime::integration) & (${filter})"
+          INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --archive-file ./integration_tests/integration_tests.tar.zst -E "(binary_id(=runtime::integration) | binary_id(=runtime-http::integration)) & (${filter})"
 
   # Preserve the required check names and make the isolated GitHub lane part
   # of each result. A failed dependency must produce a failure, not a skipped
@@ -1245,8 +1253,6 @@ jobs:
       - name: Run AWS SDK integration test
         env:
           AWS_EC2_METADATA_DISABLED: true
-          DATABRICKS_OIDC_CLIENT_ID: ${{ vars.DATABRICKS_OIDC_CLIENT_ID }}
-          DATABRICKS_OIDC_AUDIENCE: ${{ vars.DATABRICKS_OIDC_AUDIENCE }}
           AWS_DATABRICKS_DELTA_ACCESS_KEY_ID: ${{ steps.aws-databricks-delta.outputs.aws-access-key-id }}
           AWS_DATABRICKS_DELTA_SECRET_ACCESS_KEY: ${{ steps.aws-databricks-delta.outputs.aws-secret-access-key }}
           AWS_DATABRICKS_DELTA_SESSION_TOKEN: ${{ steps.aws-databricks-delta.outputs.aws-session-token }}
@@ -1330,84 +1336,6 @@ jobs:
             python3 -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["value"])' \
               > "$AWS_WEB_IDENTITY_TOKEN_FILE"
           INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --archive-file ./integration_tests/integration_tests.tar.zst -E 'binary_id(=aws-sdk-credential-bridge::credential_provider)'
-
-  test-snapshot-refresh:
-    environment: ci
-    name: Snapshot Refresh Mode Integration Tests
-    needs: [build, check_changes]
-    # Slowest successful job from 2026-08-20 to 2026-09-25 (UTC): 10.9 min (run 34213792762).
-    # 60 is kept deliberately as a stuck-runner backstop, 5.5x that.
-    timeout-minutes: 60
-    if: needs.check_changes.outputs.relevant_changes == 'true'
-    permissions:
-      contents: read
-      id-token: write  # RustFS credentials
-    runs-on: spiceai-dev-runners
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 1
-
-      - name: Set up Rust
-        uses: $/.github/actions/setup-rust
-
-      - name: Get RustFS credentials
-        id: rustfs
-        if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: $/.github/actions/rustfs-credentials
-        with:
-          endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
-          duration-seconds: '3600'
-          export-env: 'false'
-
-      - name: Set up MinIO client
-        if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: $/.github/actions/setup-minio
-        with:
-          minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
-          minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
-          minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
-          minio_session_token: ${{ steps.rustfs.outputs.session-token }}
-
-      - name: Download snapshot refresh test archive from local MinIO
-        if: env.HAS_RUSTFS_ACCESS == 'true'
-        env:
-          MINIO_ENDPOINT: ${{ vars.TEST_MINIO_ENDPOINT }}
-        run: |
-          set -euo pipefail
-          : "${MINIO_ENDPOINT:?TEST_MINIO_ENDPOINT is required to download snapshot refresh test archive}"
-          mkdir -p ./integration_tests
-          bash .github/scripts/mc_cp.sh "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
-
-      - name: Download snapshot refresh test archive
-        if: env.HAS_RUSTFS_ACCESS != 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: integration-tests-archive
-          path: ./integration_tests
-
-      - name: Set up Nextest
-        uses: $/.github/actions/setup-nextest
-
-      - name: Assume the Iceberg role
-        id: aws-iceberg
-        if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ secrets.CI_AWS_ICEBERG_ROLE_ARN }}
-          role-session-name: gha-iceberg-${{ github.run_id }}
-          aws-region: us-east-1
-          output-env-credentials: false
-          output-credentials: true
-
-      - name: Run snapshot refresh integration tests
-        env:
-          AWS_EC2_METADATA_DISABLED: true
-          AWS_SNAPSHOT_KEY: ${{ steps.aws-iceberg.outputs.aws-access-key-id }}
-          AWS_SNAPSHOT_SECRET: ${{ steps.aws-iceberg.outputs.aws-secret-access-key }}
-          AWS_SNAPSHOT_SESSION_TOKEN: ${{ steps.aws-iceberg.outputs.aws-session-token }}
-        run: |
-          INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --archive-file ./integration_tests/integration_tests.tar.zst -E 'binary_id(=runtime::integration_snapshot_refresh)'
 
   test-data-components:
     environment: ci

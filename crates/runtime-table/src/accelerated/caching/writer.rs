@@ -14,8 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::AssertUnwindSafe;
 use std::sync::{
     Arc, OnceLock, Weak,
@@ -29,7 +30,7 @@ use arrow::array::{
 };
 use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow::datatypes::{DataType, Schema, SchemaRef};
-use data_components::http::provider::{HttpExec, HttpFetchCompletion};
+use data_components::http::provider::{HttpExec, HttpFetchCompletion, RequestPages};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference};
 use datafusion::datasource::TableProvider;
@@ -56,9 +57,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::task::TaskTracker;
 
 use super::{
-    CACHE_NAMESPACE_COLUMN, CACHE_WRITE_CHANNEL_CAPACITY, CACHE_WRITE_FLUSH_INTERVAL_MS,
-    CacheKeyClaim, CacheRefreshHelper, CacheWriteHealth, CacheWriteRequest, InFlightRevalidations,
-    REQUEST_KEY_COLUMNS, namespace_filter_expr, stamp_namespace_column,
+    CACHE_NAMESPACE_COLUMN, CACHE_REQUEST_COLUMN, CACHE_WRITE_CHANNEL_CAPACITY,
+    CACHE_WRITE_FLUSH_INTERVAL_MS, CacheKeyClaim, CacheRefreshHelper, CacheWriteHealth,
+    CacheWriteRequest, InFlightRevalidations, REQUEST_KEY_COLUMNS, cache_write_pages,
+    namespace_filter_expr, request_entry_key, stamp_namespace_column,
 };
 
 /// Maximum time a cache fill waits for its writer's queue admission.
@@ -283,6 +285,52 @@ pub struct CacheSinkWriter {
 struct CacheFreshness {
     revision: AtomicU64,
     claims: OnceLock<InFlightRevalidations>,
+    publications: parking_lot::Mutex<RecentPublications>,
+}
+
+/// How many recent publications [`RecentPublications`] remembers by key.
+const REMEMBERED_PUBLICATIONS: usize = 1024;
+
+/// The revision that each recently published claim key last produced, keyed by
+/// a hash of the claim key. A hash collision only reports a publication that
+/// did not happen.
+#[derive(Default)]
+struct RecentPublications {
+    order: VecDeque<(u64, u64)>,
+    latest: HashMap<u64, u64>,
+    /// The newest revision no longer remembered.
+    forgotten: u64,
+}
+
+impl RecentPublications {
+    fn record(&mut self, key: u64, revision: u64) {
+        self.latest.insert(key, revision);
+        self.order.push_back((revision, key));
+        if self.order.len() > REMEMBERED_PUBLICATIONS
+            && let Some((revision, key)) = self.order.pop_front()
+        {
+            if self.latest.get(&key) == Some(&revision) {
+                self.latest.remove(&key);
+            }
+            self.forgotten = self.forgotten.max(revision);
+        }
+    }
+
+    /// Whether `key` may have been published after revision `observed`. When a
+    /// publication after `observed` is no longer remembered, it answers yes.
+    fn published_since(&self, key: u64, observed: u64) -> bool {
+        observed < self.forgotten
+            || self
+                .latest
+                .get(&key)
+                .is_some_and(|revision| *revision > observed)
+    }
+}
+
+fn claim_key_hash(key: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl CacheFreshness {
@@ -306,24 +354,39 @@ impl CacheFreshness {
             && observation
                 .is_some_and(|revision| revision == self.revision.load(Ordering::Acquire));
     }
+
+    fn published_since(&self, key: &str, observed: u64) -> bool {
+        // A publication advances the revision before it releases its key.
+        self.revision.load(Ordering::Acquire) != observed
+            && self
+                .publications
+                .lock()
+                .published_since(claim_key_hash(key), observed)
+    }
 }
 
 /// Invalidates observations before releasing a claim, including when an
 /// accepted callback or a refused admission is dropped without invocation.
 struct CachePublication {
     freshness: Arc<CacheFreshness>,
-    _claim: CacheKeyClaim,
+    claim: CacheKeyClaim,
     _reservation: MemoryReservation,
 }
 
 impl Drop for CachePublication {
     fn drop(&mut self) {
-        let _ =
+        // Revisions are recorded in the order they are produced.
+        let mut publications = self.freshness.publications.lock();
+        let previous =
             self.freshness
                 .revision
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
                     Some(revision.saturating_add(1))
                 });
+        let revision = previous
+            .unwrap_or_else(|revision| revision)
+            .saturating_add(1);
+        publications.record(claim_key_hash(self.claim.key()), revision);
     }
 }
 
@@ -400,6 +463,19 @@ impl CacheWriteSender {
             writer
                 .freshness
                 .confirm_empty_scan(writer.scan_revision, claim);
+        }
+    }
+
+    /// Whether a write for `claim`'s key may have landed after this writer
+    /// observed storage, so an empty read planned under that observation may
+    /// have missed the write's rows. Without an observation, or for a batched
+    /// writer, it answers no.
+    pub(super) fn key_published_since_scan(&self, claim: &CacheKeyClaim) -> bool {
+        match self {
+            Self::Sink(writer) => writer
+                .scan_revision
+                .is_some_and(|observed| writer.freshness.published_since(claim.key(), observed)),
+            Self::Batched(_) => false,
         }
     }
 
@@ -601,6 +677,25 @@ impl CacheWriteSender {
         matches!(self, Self::Sink(_))
     }
 
+    /// Whether this writer may store a response from a paginated source.
+    ///
+    /// A native writer stores one only into a table that keeps
+    /// [`CACHE_REQUEST_COLUMN`]: without it, eviction and refresh would treat
+    /// each page as its own entry and could leave part of the response to be
+    /// served as though it were whole. A table created before the column was
+    /// introduced therefore caches only responses that read one page, scoped
+    /// by that page as before.
+    #[must_use]
+    pub fn stores_paginated_responses(&self) -> bool {
+        match self {
+            Self::Sink(writer) => writer
+                .schema
+                .column_with_name(CACHE_REQUEST_COLUMN)
+                .is_some(),
+            Self::Batched(_) => true,
+        }
+    }
+
     /// Send to a batched cache consumer. Native writes require `send_claimed`
     /// so exclusive scope ownership spans observation, fetch and publication.
     ///
@@ -705,6 +800,43 @@ impl CacheSinkWriter {
             })
             .collect::<Result<Vec<_>>>()?;
         let canonical = canonical_request_filters(&request.filters);
+        let entry_key = self
+            .schema
+            .column_with_name(CACHE_REQUEST_COLUMN)
+            .and_then(|_| request_entry_key(&request.filters));
+        let batches = self.stamp_request_key(entry_key.as_deref(), batches, reservation)?;
+        let pages = cache_write_pages(
+            request.pages,
+            self.schema.column_with_name(CACHE_REQUEST_COLUMN).is_some(),
+        )
+        .ok_or_else(|| {
+            DataFusionError::Plan(
+                "A cache fill that followed pages requires request grouping".into(),
+            )
+        })?;
+        let batches = if matches!(pages, RequestPages::Paginated { .. }) {
+            let filters = canonical.as_ref().ok_or_else(|| {
+                DataFusionError::Plan(
+                    "A cache fill from a paginated source requires filters that name one request"
+                        .into(),
+                )
+            })?;
+            self.select_paginated_rows(filters, batches, reservation)?
+        } else {
+            batches
+        };
+        if let Some(key) = entry_key {
+            // The same entry key scopes appends, replacements and empty
+            // replacements. Dimensional overlap between responses cannot make
+            // one entry's publication delete another entry's pages.
+            return self.scoped_batch(
+                vec![col(CACHE_REQUEST_COLUMN).eq(lit(key))],
+                &request.namespace_id,
+                request.replaces_existing,
+                batches,
+                reservation,
+            );
+        }
         if request.replaces_existing
             && canonical.is_none()
             && batches.iter().all(|batch| batch.num_rows() == 0)
@@ -714,25 +846,100 @@ impl CacheSinkWriter {
             ));
         }
         let mut filters = canonical
-            .map(|filters| {
-                filters
-                    .into_iter()
-                    .filter(|filter| {
-                        filter
-                            .column_refs()
-                            .iter()
-                            .all(|column| self.schema.column_with_name(&column.name).is_some())
-                    })
-                    .collect()
-            })
+            .map(|filters| self.stored_columns_only(filters))
             .unwrap_or(request.filters);
-        // Include omitted request dimensions from the response so replacing one
-        // query/body does not delete other responses stored under the same path.
+        // Untagged writes use the response's dimensions to complete their
+        // replacement scope, including omitted query and body dimensions.
         if let Some(first) = batches.iter().find(|batch| batch.num_rows() > 0) {
             filters.extend(CacheRefreshHelper::extract_filters_from_row(first, 0)?);
         } else {
             filters.extend(unsent_request_key_filters(&filters, &self.schema));
         }
+        self.scoped_batch(
+            filters,
+            &request.namespace_id,
+            request.replaces_existing,
+            batches,
+            reservation,
+        )
+    }
+
+    /// Keep only the pages selected by the request predicates. Each page
+    /// carries its own path and query; the lookup's SQL predicates also select
+    /// these dimensions when reading the response.
+    fn select_paginated_rows(
+        &self,
+        canonical: &[Expr],
+        batches: Vec<RecordBatch>,
+        reservation: &MemoryReservation,
+    ) -> Result<Vec<RecordBatch>> {
+        let filters = self.stored_columns_only(canonical.to_vec());
+        batches
+            .into_iter()
+            .map(|batch| {
+                let selected = rows_matching(&batch, &filters)?;
+                if selected.num_rows() < batch.num_rows() {
+                    reservation.try_grow(selected.get_array_memory_size())?;
+                }
+                Ok(selected)
+            })
+            .collect()
+    }
+
+    /// Stamp every response row with the same key used by its write scope,
+    /// including after decoding it for refresh or child initialization.
+    fn stamp_request_key(
+        &self,
+        key: Option<&str>,
+        batches: Vec<RecordBatch>,
+        reservation: &MemoryReservation,
+    ) -> Result<Vec<RecordBatch>> {
+        let Ok(index) = self.schema.index_of(CACHE_REQUEST_COLUMN) else {
+            return Ok(batches);
+        };
+        let Some(key) = key else {
+            return Ok(batches);
+        };
+        batches
+            .into_iter()
+            .map(|batch| {
+                let stamp: ArrayRef = Arc::new(arrow::array::StringArray::from_iter_values(
+                    std::iter::repeat_n(key, batch.num_rows()),
+                ));
+                reservation.try_grow(stamp.get_array_memory_size())?;
+                let mut columns = batch.columns().to_vec();
+                let target = columns.get_mut(index).ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "A cache write has no '{CACHE_REQUEST_COLUMN}' column"
+                    ))
+                })?;
+                *target = arrow::compute::cast(&stamp, target.data_type())?;
+                Ok(RecordBatch::try_new(batch.schema(), columns)?)
+            })
+            .collect()
+    }
+
+    /// Request predicates on columns this accelerator stores.
+    fn stored_columns_only(&self, filters: Vec<Expr>) -> Vec<Expr> {
+        filters
+            .into_iter()
+            .filter(|filter| {
+                filter
+                    .column_refs()
+                    .iter()
+                    .all(|column| self.schema.column_with_name(&column.name).is_some())
+            })
+            .collect()
+    }
+
+    fn scoped_batch(
+        &self,
+        mut filters: Vec<Expr>,
+        namespace_id: &str,
+        replaces_existing: bool,
+        batches: Vec<RecordBatch>,
+        reservation: &MemoryReservation,
+    ) -> Result<ChangeBatch> {
         if filters.is_empty() {
             return Err(DataFusionError::Plan(
                 "A cache replacement requires request grouping columns, not only a namespace"
@@ -744,7 +951,7 @@ impl CacheSinkWriter {
             .column_with_name(CACHE_NAMESPACE_COLUMN)
             .is_some()
         {
-            filters.push(namespace_filter_expr(&request.namespace_id));
+            filters.push(namespace_filter_expr(namespace_id));
         }
         let scope = SetKey::from_filters(Arc::clone(&self.schema), &filters)?;
         let row_bytes = batches
@@ -755,7 +962,7 @@ impl CacheSinkWriter {
         // scopes cannot overlap into one delete and one append.
         let rows = ScopedRows::try_new(scope, Arc::clone(&self.schema), batches)?;
         let lane = Some(Arc::clone(&self.append_ingress));
-        let batch = if request.replaces_existing {
+        let batch = if replaces_existing {
             ChangeBatch::Replace { rows, lane }
         } else {
             ChangeBatch::AppendScoped { rows, lane }
@@ -770,6 +977,21 @@ impl CacheSinkWriter {
         claim: Option<CacheKeyClaim>,
         completed: Option<oneshot::Sender<Result<()>>>,
     ) -> Result<()> {
+        let Some(pages) = cache_write_pages(
+            request.pages,
+            self.schema.column_with_name(CACHE_REQUEST_COLUMN).is_some(),
+        ) else {
+            tracing::debug!(
+                "Declining paginated cache population: the destination has no request grouping column"
+            );
+            // A decline owns no storage work. Dropping the claim releases it,
+            // and synchronous observers must receive the same successful no-op.
+            if let Some(completed) = completed {
+                let _ = completed.send(Ok(()));
+            }
+            return Ok(());
+        };
+        request.pages = pages;
         let mut claim = claim.ok_or_else(|| {
             DataFusionError::Internal(
                 "Native cache writes require exclusive scope ownership".into(),
@@ -803,7 +1025,7 @@ impl CacheSinkWriter {
         let last_updated_at = Arc::clone(&self.last_updated_at);
         let publication = CachePublication {
             freshness: Arc::clone(&self.freshness),
-            _claim: claim,
+            claim,
             _reservation: reservation,
         };
         let completion = Box::new(move |result: Result<()>| {
@@ -866,9 +1088,9 @@ pub(super) fn prepare_source_fetch(
 }
 
 /// Accept only request-key predicates that describe one request. This does not
-/// infer omitted dimensions or normalize HTTP metadata; a response row supplies
-/// them to the storage scope, or [`unsent_request_key_filters`] when the
-/// response is empty. Response predicates cannot authorize replacement.
+/// infer omitted dimensions or normalize HTTP metadata. These predicates
+/// identify the request for entry-key encoding and page selection. Response
+/// predicates cannot authorize replacement.
 pub(super) fn canonical_request_filters(filters: &[Expr]) -> Option<Vec<Expr>> {
     let mut values: BTreeMap<usize, Option<&str>> = BTreeMap::new();
     let mut pending: Vec<_> = filters.iter().collect();
@@ -930,11 +1152,11 @@ pub(super) fn canonical_request_filters(filters: &[Expr]) -> Option<Vec<Expr>> {
     )
 }
 
-/// The request-key columns a response row would have supplied, for a response
-/// with no rows: each column `schema` stores and `filters` leave open is pinned
-/// to `''`, which the HTTP connector stores for a request part it sends no value
-/// for. A cache fill is a single page, whose rows store the request's own path,
-/// query and body, so these complete the key its rows are stored under.
+/// Complete an untagged write's dimensional scope for a response with no rows:
+/// each column `schema` stores and `filters` leave open is pinned to `''`,
+/// which the HTTP connector stores for a request part it sends no value for. A
+/// single-page fill's rows store the request's own path, query and body, so
+/// these complete the key its rows are stored under.
 fn unsent_request_key_filters(filters: &[Expr], schema: &Schema) -> Vec<Expr> {
     REQUEST_KEY_COLUMNS
         .into_iter()
@@ -947,6 +1169,61 @@ fn unsent_request_key_filters(filters: &[Expr], schema: &Schema) -> Vec<Expr> {
         })
         .map(|name| col(name).eq(lit("")))
         .collect()
+}
+
+/// The rows of `batch` that every request predicate in `filters` selects:
+/// `column = value` or `column IS NULL`, as [`canonical_request_filters`]
+/// builds them. The batch itself when every row matches.
+fn rows_matching(batch: &RecordBatch, filters: &[Expr]) -> Result<RecordBatch> {
+    let mut selected: Option<arrow::array::BooleanArray> = None;
+    for filter in filters {
+        let matches = match filter {
+            Expr::BinaryExpr(binary) if binary.op == Operator::Eq => {
+                let (Expr::Column(column), Expr::Literal(value, _)) =
+                    (binary.left.as_ref(), binary.right.as_ref())
+                else {
+                    return Err(unsupported_request_predicate(filter));
+                };
+                let array = batch.column_by_name(&column.name).ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "A cached response has no '{}' column",
+                        column.name
+                    ))
+                })?;
+                let value = value.cast_to(array.data_type())?.to_scalar()?;
+                arrow::compute::kernels::cmp::not_distinct(array, &value)?
+            }
+            Expr::IsNull(inner) => {
+                let Expr::Column(column) = inner.as_ref() else {
+                    return Err(unsupported_request_predicate(filter));
+                };
+                let array = batch.column_by_name(&column.name).ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "A cached response has no '{}' column",
+                        column.name
+                    ))
+                })?;
+                arrow::compute::is_null(array)?
+            }
+            _ => return Err(unsupported_request_predicate(filter)),
+        };
+        selected = Some(match selected {
+            Some(selected) => arrow::compute::and(&selected, &matches)?,
+            None => matches,
+        });
+    }
+    match selected {
+        Some(selected) if selected.true_count() < batch.num_rows() => {
+            Ok(arrow::compute::filter_record_batch(batch, &selected)?)
+        }
+        _ => Ok(batch.clone()),
+    }
+}
+
+fn unsupported_request_predicate(filter: &Expr) -> DataFusionError {
+    DataFusionError::Internal(format!(
+        "A cache fill cannot select rows by the request predicate {filter}"
+    ))
 }
 
 /// Columns the HTTP connector builds a request from. It ignores predicates on
@@ -994,8 +1271,9 @@ type TrackedHttpPlan = (Arc<dyn ExecutionPlan>, HttpFetchCompletion, bool);
 
 fn tracked_http_plan(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<TrackedHttpPlan>> {
     if let Some(http) = plan.downcast_ref::<HttpExec>() {
-        // The completion token must also prove that execution did not follow
-        // another page: page metadata can describe different storage keys.
+        // The completion token also records whether the source paginates, whose
+        // rows store each page's own path and query. The writer selects the
+        // pages matching the request and stamps them with one entry key.
         let eligible = http.limit().is_none() && http.partitions().len() == 1;
         let (plan, completion) = http.for_cache_fetch();
         return Ok(Some((Arc::new(plan), completion, eligible)));
@@ -1412,8 +1690,185 @@ mod tests {
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
         CachePublication {
             freshness: Arc::clone(freshness),
-            _claim: claim,
+            claim,
             _reservation: MemoryConsumer::new("cache publication test").register(&pool),
+        }
+    }
+
+    #[tokio::test]
+    async fn caching_write_scopes_match_stamps_for_every_write_shape() {
+        use arrow::array::StringArray;
+        use arrow::datatypes::Field;
+        use runtime_acceleration::change_sink::ChangeSinkContext;
+        use runtime_acceleration::change_sink::provider::ProviderChangeSinkBackend;
+
+        for keyed in [false, true] {
+            let source_schema = Arc::new(Schema::new(vec![
+                Field::new("request_path", DataType::Utf8, false),
+                Field::new("request_query", DataType::Utf8, false),
+                Field::new("request_body", DataType::Utf8, false),
+                Field::new("content", DataType::Utf8, false),
+            ]));
+            let storage_schema = if keyed {
+                Arc::new(
+                    super::super::extend_schema_with_cache_request(
+                        "scope_test",
+                        &super::super::extend_schema_with_cache_namespace(
+                            "scope_test",
+                            &source_schema,
+                        )
+                        .expect("namespace schema"),
+                    )
+                    .expect("entry schema"),
+                )
+            } else {
+                Arc::new(
+                    super::super::extend_schema_with_cache_namespace("scope_test", &source_schema)
+                        .expect("namespace schema"),
+                )
+            };
+            let accelerator: Arc<dyn TableProvider> = Arc::new(
+                data_components::arrow::write::MemTable::try_new(
+                    Arc::clone(&storage_schema),
+                    vec![vec![]],
+                )
+                .expect("storage"),
+            );
+            let dataset = TableReference::bare("scope_test");
+            let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+            let sink = ChangeSink::new(
+                Arc::new(
+                    ProviderChangeSinkBackend::new(ChangeSinkContext::new(
+                        dataset.clone(),
+                        accelerator,
+                    ))
+                    .with_ordered_replacement(),
+                ),
+                SessionContext::new(),
+                &Handle::current(),
+                8,
+            );
+            let sender = CacheWriteSender::from_sink(
+                sink.clone(),
+                Arc::clone(&storage_schema),
+                dataset,
+                RuntimeStatus::new(),
+                Arc::new(AtomicI64::new(0)),
+                Arc::clone(&pool),
+            );
+            let CacheWriteSender::Sink(writer) = sender else {
+                panic!("native writer");
+            };
+            let filters = vec![col("request_path").eq(lit("/pages"))];
+            // The request omits query; the response's first page names cursor=2.
+            let key = r#"{"request_body":"","request_path":"/pages"}"#;
+            let expected_scope = if keyed {
+                vec![
+                    namespace_filter_expr("public"),
+                    col(CACHE_REQUEST_COLUMN).eq(lit(key)),
+                ]
+            } else {
+                vec![
+                    col("request_path").eq(lit("/pages")),
+                    col("request_query").eq(lit("cursor=2")),
+                    col("request_body").eq(lit("")),
+                    namespace_filter_expr("public"),
+                ]
+            };
+            for pages in [
+                RequestPages::Single,
+                RequestPages::Paginated {
+                    followed_pages: false,
+                },
+                RequestPages::Paginated {
+                    followed_pages: true,
+                },
+            ] {
+                for replaces_existing in [false, true] {
+                    for empty in [false, true] {
+                        let batch = if empty {
+                            RecordBatch::new_empty(Arc::clone(&source_schema))
+                        } else {
+                            RecordBatch::try_new(
+                                Arc::clone(&source_schema),
+                                vec![
+                                    Arc::new(StringArray::from(vec!["/pages"])),
+                                    Arc::new(StringArray::from(vec!["cursor=2"])),
+                                    Arc::new(StringArray::from(vec![""])),
+                                    Arc::new(StringArray::from(vec!["B"])),
+                                ],
+                            )
+                            .expect("response")
+                        };
+                        let reservation = MemoryConsumer::new("scope test").register(&pool);
+                        if !keyed && empty {
+                            continue;
+                        }
+                        let prepared = writer.prepare(
+                            CacheWriteRequest {
+                                batches: vec![batch],
+                                filters: filters.clone(),
+                                cache_key: "scope".into(),
+                                namespace_id: "public".into(),
+                                replaces_existing,
+                                pages,
+                            },
+                            &reservation,
+                            false,
+                        );
+                        if !keyed
+                            && pages
+                                == (RequestPages::Paginated {
+                                    followed_pages: true,
+                                })
+                        {
+                            assert_eq!(
+                                prepared
+                                    .expect_err("followed pages need grouping")
+                                    .to_string(),
+                                "Error during planning: A cache fill that followed pages requires request grouping"
+                            );
+                            continue;
+                        }
+                        let prepared = prepared.expect("prepare");
+                        let rows = match &prepared {
+                            ChangeBatch::Replace { rows, .. } if replaces_existing => rows,
+                            ChangeBatch::AppendScoped { rows, .. } if !replaces_existing => rows,
+                            other => panic!("unexpected write: {other:?}"),
+                        };
+                        assert_eq!(rows.scope().filters(), expected_scope);
+                        assert_eq!(prepared.num_rows(), usize::from(!empty));
+                        for batch in rows.rows().batches() {
+                            let content = batch
+                                .column_by_name("content")
+                                .expect("content")
+                                .as_any()
+                                .downcast_ref::<StringArray>()
+                                .expect("strings");
+                            assert_eq!(
+                                content.iter().collect::<Vec<_>>(),
+                                if empty { vec![] } else { vec![Some("B")] }
+                            );
+                            if !keyed {
+                                continue;
+                            }
+                            let keys = batch
+                                .column_by_name(CACHE_REQUEST_COLUMN)
+                                .expect("entry column")
+                                .as_any()
+                                .downcast_ref::<StringArray>()
+                                .expect("entry strings");
+                            assert_eq!(
+                                keys.iter().collect::<Vec<_>>(),
+                                if empty { vec![] } else { vec![Some(key)] }
+                            );
+                        }
+                    }
+                }
+            }
+            sink.close(Duration::from_secs(5))
+                .await
+                .expect("close sink");
         }
     }
 
@@ -1970,6 +2425,39 @@ mod tests {
         let map = InFlightRevalidations::default();
         drop(publication(&freshness, claim(&map, "request")));
         assert_eq!(freshness.observe(), None);
+    }
+
+    #[test]
+    fn publication_is_reported_only_for_its_own_key_after_the_observation() {
+        let freshness = Arc::new(CacheFreshness::default());
+        let map = InFlightRevalidations::default();
+        drop(publication(&freshness, claim(&map, "earlier")));
+        let observed = freshness.observe().expect("an observation");
+        assert!(!freshness.published_since("earlier", observed));
+        drop(publication(&freshness, claim(&map, "request")));
+        assert!(freshness.published_since("request", observed));
+        assert!(!freshness.published_since("other", observed));
+        assert!(!freshness.published_since("earlier", observed));
+    }
+
+    #[test]
+    fn observation_before_a_forgotten_publication_assumes_every_key_published() {
+        let freshness = Arc::new(CacheFreshness::default());
+        let map = InFlightRevalidations::default();
+        let before = freshness.observe().expect("an observation");
+        drop(publication(&freshness, claim(&map, "first")));
+        let after_first = freshness.observe().expect("an observation");
+        for index in 0..REMEMBERED_PUBLICATIONS {
+            drop(publication(
+                &freshness,
+                claim(&map, &format!("request-{index}")),
+            ));
+        }
+        // "first" is no longer remembered.
+        assert!(freshness.published_since("never published", before));
+        // Every publication after `after_first` is, so it is answered per key.
+        assert!(!freshness.published_since("never published", after_first));
+        assert!(freshness.published_since("request-0", after_first));
     }
 
     #[test]

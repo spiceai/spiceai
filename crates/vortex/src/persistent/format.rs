@@ -66,6 +66,7 @@ use vortex::expr::stats;
 use vortex::expr::stats::Stat;
 use vortex::file::EOF_SIZE;
 use vortex::file::FileStatistics;
+use vortex::file::Footer;
 use vortex::file::MAX_POSTSCRIPT_SIZE;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VORTEX_FILE_EXTENSION;
@@ -84,13 +85,21 @@ use super::cache::cache_footer;
 use super::segment_cache;
 use super::segment_cache::SharedSegmentCache;
 use super::sink::{FileWriterConfig, ShardSpec, VortexSink};
+use super::sorted_file::SortedFileOrder;
 use super::source::VortexSource;
+use super::upload::FileUpload;
+use super::upload::StagingBudget;
 use super::write_observer::VortexWriteObserver;
 use crate::PrecisionExt as _;
 use crate::convert::TryToDataFusion;
 
-pub(super) const DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES: usize =
-    MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
+/// How many bytes at the end of a file the first read of an open fetches: the
+/// postscript and, for most files, the footer.
+pub const DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
+
+/// Footers [`VortexFormat::files_attest_sorted`] reads at once when they are
+/// not cached.
+const SORTED_ATTESTATION_READ_CONCURRENCY: usize = 16;
 const DEFAULT_TARGET_FILE_SIZE_MB: usize = 128;
 
 /// Controls projection-expression pushdown into Vortex scans.
@@ -300,6 +309,25 @@ pub struct WriteShardConfig {
     /// of leaving one encoder the remainder. Bounds read off the rows being
     /// rewritten keep their split however the rows fall.
     pub range_bounds_estimated: bool,
+    /// The table's partition key: one expression per field, each written over
+    /// the table's columns. When set, every file the write produces holds rows of
+    /// exactly one value of the key, and the write observer receives that value
+    /// with the file (see [`crate::VortexWriteObserver::file_written`]). Each
+    /// open file has an encoder of its own, so `max_open_partition_files`, not
+    /// `write_concurrency`, is the write's encode fan-out, and the shard key
+    /// does not apply.
+    pub partition_by: Vec<datafusion_expr::Expr>,
+    /// Most partition files a write keeps open or finishing at once: its
+    /// concurrent encoders, which bound its encode and upload buffers. A caller
+    /// that budgets encoders across writes sets it to the encoders this write
+    /// was granted. At least 1; read only with `partition_by`.
+    pub max_open_partition_files: usize,
+    /// Most bytes of rows a write holds in memory, reserved from its memory
+    /// pool, for keys that arrive when `max_open_partition_files` are open, so a
+    /// write that interleaves more keys than that still writes each key in
+    /// large pieces rather than a file per key per batch. 0 holds none. Read
+    /// only with `partition_by`.
+    pub max_buffered_partition_bytes: usize,
 }
 
 /// Vortex implementation of a `DataFusion` [`FileFormat`].
@@ -312,7 +340,9 @@ pub struct VortexFormat {
     write_observer: Option<Arc<dyn VortexWriteObserver>>,
     segment_cache: Option<Arc<SharedSegmentCache>>,
     write_shard: Option<WriteShardConfig>,
+    sorted_files: Option<SortedFileOrder>,
     write_strategy: Option<Arc<dyn LayoutStrategy>>,
+    file_upload: FileUpload,
 }
 
 impl Debug for VortexFormat {
@@ -339,6 +369,7 @@ impl Debug for VortexFormat {
                 "write_strategy",
                 &self.write_strategy.as_ref().map(|_| "configured"),
             )
+            .field("file_upload", &self.file_upload)
             .finish_non_exhaustive()
     }
 }
@@ -524,7 +555,9 @@ impl VortexFormat {
             write_observer: None,
             segment_cache,
             write_shard: None,
+            sorted_files: None,
             write_strategy: None,
+            file_upload: FileUpload::default(),
         }
     }
 
@@ -667,6 +700,22 @@ impl VortexFormat {
         }
     }
 
+    /// The session this format reads and writes files with.
+    #[must_use]
+    pub fn session(&self) -> &VortexSession {
+        &self.session
+    }
+
+    /// `statistics` of the file `object`, adjusted by this format's access plan
+    /// provider for the rows it hides, as `infer_stats` adjusts a footer's.
+    #[must_use]
+    pub fn adjust_statistics(&self, object: &ObjectMeta, statistics: Statistics) -> Statistics {
+        match self.access_plan_provider.as_ref() {
+            Some(provider) => provider.adjust_statistics(object, statistics),
+            None => statistics,
+        }
+    }
+
     /// Returns a format whose writes report the file and file-local row position
     /// of every batch they emit, so a caller can build a row-address index during
     /// the write rather than by reading the finished files back.
@@ -692,6 +741,91 @@ impl VortexFormat {
         }
     }
 
+    /// Returns a format whose writes hold every file's rows in `order`: each
+    /// row is checked as it is written, a row out of order fails the write, and
+    /// each file's footer records the order (see
+    /// [`SortedFileOrder::attested_by`]). The write's input must already be in
+    /// `order`; splitting it across shard writers keeps each file's rows in it,
+    /// but a shard's run sort would not, so this format runs none.
+    #[must_use]
+    pub fn with_sorted_files(&self, order: SortedFileOrder) -> Self {
+        Self {
+            sorted_files: Some(order),
+            ..self.clone()
+        }
+    }
+
+    /// Whether every file in `files` attests, in its footer, that its rows are
+    /// in `order` (see [`SortedFileOrder::attested_by`]). Reads each footer from
+    /// the session's file metadata cache, opening and caching the ones it lacks,
+    /// up to [`SORTED_ATTESTATION_READ_CONCURRENCY`] at a time; returns on the
+    /// first file without the attestation. An empty `files` attests nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a footer that is not cached cannot be read.
+    pub async fn files_attest_sorted(
+        &self,
+        state: &dyn Session,
+        store: &Arc<dyn ObjectStore>,
+        files: Vec<ObjectMeta>,
+        order: &SortedFileOrder,
+    ) -> DFResult<bool> {
+        let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let mut any = false;
+        let mut checks = stream::iter(files.into_iter().map(|object| {
+            let store = Arc::clone(store);
+            let session = self.session.clone();
+            let footer_initial_read_size = self.opts.footer_initial_read_size_bytes;
+            let file_metadata_cache = Arc::clone(&file_metadata_cache);
+            let order = order.clone();
+            async move {
+                let cached = file_metadata_cache
+                    .get(&object.location)
+                    .filter(|entry| entry.is_valid_for(&object))
+                    .and_then(|entry| {
+                        entry
+                            .file_metadata
+                            .as_any()
+                            .downcast_ref::<CachedVortexMetadata>()
+                            .map(|m| order.attested_by(m.footer()))
+                    });
+                if let Some(attested) = cached {
+                    return Ok(attested);
+                }
+                let reader = Arc::new(ObjectStoreReadAt::new(
+                    store,
+                    object.location.clone(),
+                    session.handle(),
+                ));
+                let vxf = session
+                    .open_options()
+                    .with_initial_read_size(footer_initial_read_size)
+                    .with_file_size(object.size)
+                    .open_read(reader)
+                    .await
+                    .map_err(|e| {
+                        DataFusionError::Execution(format!(
+                            "Failed to open Vortex file {}: {e}",
+                            object.location
+                        ))
+                    })?;
+                let cached = Arc::new(CachedVortexMetadata::new(&vxf));
+                let attested = order.attested_by(cached.footer());
+                cache_footer(&file_metadata_cache, object, cached, "files_attest_sorted");
+                Ok::<_, DataFusionError>(attested)
+            }
+        }))
+        .buffer_unordered(SORTED_ATTESTATION_READ_CONCURRENCY);
+        while let Some(attested) = checks.next().await {
+            if !attested? {
+                return Ok(false);
+            }
+            any = true;
+        }
+        Ok(any)
+    }
+
     /// Returns a format whose writes use `strategy` in place of the writer's default layout
     /// strategy: how columns are compressed and how data blocks are sized. Scans are
     /// unaffected.
@@ -699,6 +833,15 @@ impl VortexFormat {
     pub fn with_write_strategy(&self, strategy: WriteStrategyBuilder) -> Self {
         Self {
             write_strategy: Some(strategy.build()),
+            ..self.clone()
+        }
+    }
+
+    /// Returns a format whose writes upload each file as `upload` says.
+    #[must_use]
+    pub fn with_file_upload(&self, upload: FileUpload) -> Self {
+        Self {
+            file_upload: upload,
             ..self.clone()
         }
     }
@@ -771,22 +914,65 @@ impl VortexFormat {
         self.write_shard.as_ref()
     }
 
+    /// The shard run sort, unless the write keeps its input's order: re-sorting
+    /// a shard by its key would break the order a sorted write attests.
+    fn shard_run_sort_bytes(&self, write_shard: &WriteShardConfig) -> Option<u64> {
+        if self.sorted_files.is_some() {
+            None
+        } else {
+            write_shard.run_sort_bytes
+        }
+    }
+
     /// Resolve the programmatic [`WriteShardConfig`] into a [`ShardSpec`] for
-    /// the write schema. `None` / `write_concurrency <= 1` ⇒ `Single`; an empty
-    /// key list ⇒ `RoundRobin`; otherwise `Hash` on the named columns. Unknown
-    /// column names fall back to `RoundRobin` rather than failing the write.
-    fn build_shard_spec(&self, schema: &SchemaRef, target_partitions: usize) -> ShardSpec {
+    /// the write schema. A partition key ⇒ `Partitioned`; `None` /
+    /// `write_concurrency <= 1` ⇒ `Single`; an empty key list ⇒ `RoundRobin`;
+    /// otherwise `Hash` on the named columns. Unknown shard key column names
+    /// fall back to `RoundRobin` rather than failing the write, since sharding
+    /// only spreads the encode; a partition key that does not plan over the
+    /// write schema fails the write, since its files would not be split by key.
+    fn build_shard_spec(
+        &self,
+        schema: &SchemaRef,
+        target_partitions: usize,
+    ) -> DFResult<ShardSpec> {
         let Some(write_shard) = self.write_shard.as_ref() else {
-            return ShardSpec::Single;
+            return Ok(ShardSpec::Single);
         };
+        if !write_shard.partition_by.is_empty() {
+            let df_schema = datafusion_common::DFSchema::try_from(Arc::clone(schema))?;
+            let props = datafusion_expr::execution_props::ExecutionProps::new();
+            let exprs = write_shard
+                .partition_by
+                .iter()
+                .map(|expr| {
+                    datafusion_physical_expr::create_physical_expr(
+                        expr,
+                        &df_schema,
+                        &props,
+                        &datafusion_expr::physical_planning_context::PhysicalPlanningContext::default(),
+                    )
+                    .map_err(|e| {
+                        internal_datafusion_err!(
+                            "Failed to plan the partition expression '{expr}' over the written columns: {e}"
+                        )
+                    })
+                })
+                .collect::<DFResult<Vec<_>>>()?;
+            return Ok(ShardSpec::Partitioned {
+                exprs,
+                max_open_files: write_shard.max_open_partition_files.max(1),
+                max_buffered_bytes: write_shard.max_buffered_partition_bytes,
+            });
+        }
         let partitions = write_shard
             .write_concurrency
             .clamp(1, target_partitions.max(1));
         if partitions <= 1 {
-            return ShardSpec::Single;
+            return Ok(ShardSpec::Single);
         }
         if write_shard.shard_key_columns.is_empty() {
-            return ShardSpec::RoundRobin(partitions);
+            return Ok(ShardSpec::RoundRobin(partitions));
         }
         let mut exprs: Vec<PhysicalExprRef> =
             Vec::with_capacity(write_shard.shard_key_columns.len());
@@ -802,7 +988,7 @@ impl VortexFormat {
                     "Vortex write shard key column not found in output schema; \
                      falling back to round-robin sharding (files will not be key-clustered)"
                 );
-                return ShardSpec::RoundRobin(partitions);
+                return Ok(ShardSpec::RoundRobin(partitions));
             }
         }
         // Range-partition when the caller supplied bounds: same row-wise split
@@ -816,20 +1002,20 @@ impl VortexFormat {
             && !bounds.is_empty()
             && let Some(expr) = exprs.first()
         {
-            return ShardSpec::Range {
+            return Ok(ShardSpec::Range {
                 expr: Arc::clone(expr),
                 hash_exprs: exprs,
                 bounds: bounds.clone(),
                 partitions,
-                run_sort_bytes: write_shard.run_sort_bytes,
+                run_sort_bytes: self.shard_run_sort_bytes(write_shard),
                 hash_fallback: write_shard.range_bounds_estimated,
-            };
+            });
         }
-        ShardSpec::Hash {
+        Ok(ShardSpec::Hash {
             exprs,
             partitions,
-            run_sort_bytes: write_shard.run_sort_bytes,
-        }
+            run_sort_bytes: self.shard_run_sort_bytes(write_shard),
+        })
     }
 }
 
@@ -978,8 +1164,8 @@ impl FileFormat for VortexFormat {
         let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
 
         let statistics = SpawnedTask::spawn(async move {
-            // Try to get cached metadata first
-            let cached_metadata = file_metadata_cache
+            // The cached footer, if any; otherwise open the file and cache it.
+            let cached = file_metadata_cache
                 .get(&object.location)
                 .filter(|entry| entry.is_valid_for(&object))
                 .and_then(|entry| {
@@ -988,177 +1174,41 @@ impl FileFormat for VortexFormat {
                         .as_any()
                         .downcast_ref::<CachedVortexMetadata>()
                         .map(|m| {
-                            (
-                                m.footer().dtype().clone(),
-                                m.footer().statistics().cloned(),
-                                m.footer().row_count(),
-                            )
+                            footer_statistics(&session, &object.location, m.footer(), &table_schema)
                         })
                 });
-
-            let (dtype, file_stats, row_count) = if let Some(metadata) = cached_metadata {
-                metadata
-            } else {
-                // Not cached - open the file
-                let reader = Arc::new(ObjectStoreReadAt::new(
-                    store,
-                    object.location.clone(),
-                    session.handle(),
-                ));
-
-                let vxf = session
-                    .open_options()
-                    .with_initial_read_size(opts.footer_initial_read_size_bytes)
-                    .with_file_size(object.size)
-                    .open_read(reader)
-                    .await
-                    .map_err(|e| {
-                        DataFusionError::Execution(format!(
-                            "Failed to open Vortex file {}: {e}",
-                            object.location
-                        ))
-                    })?;
-
-                // Cache the metadata
-                let cached = Arc::new(CachedVortexMetadata::new(&vxf));
-                cache_footer(&file_metadata_cache, object.clone(), cached, "infer_stats");
-
-                (
-                    vxf.dtype().clone(),
-                    vxf.file_stats().cloned(),
-                    vxf.row_count(),
-                )
-            };
-
-            if dtype.as_struct_fields_opt().is_none() {
-                return Err(DataFusionError::Execution(format!(
-                    "Failed to infer statistics for Vortex file {}: file dtype is not a struct",
-                    object.location
-                )));
+            if let Some(statistics) = cached {
+                return statistics;
             }
-
-            let num_rows = usize::try_from(row_count).map_err(|_| {
-                DataFusionError::Execution(format!(
-                    "Failed to infer statistics for Vortex file {}: row count {row_count} cannot be represented as usize",
-                    object.location
-                ))
-            })?;
-
-            // Evaluate the statistics for each column that we are able to return to DataFusion.
-            let Some(file_stats) = file_stats else {
-                // If the file has no column stats, the best we can do is return a row count.
-                return Ok::<Statistics, DataFusionError>(Statistics {
-                    num_rows: Precision::Exact(num_rows),
-                    total_byte_size: Precision::Absent,
-                    column_statistics: vec![
-                        ColumnStatistics::default();
-                        table_schema.fields().len()
-                    ],
-                });
-            };
-
-            let mut sum_of_column_byte_sizes = stats::Precision::exact(0_usize);
-            let mut column_statistics = Vec::with_capacity(table_schema.fields().len());
-
-            for field in table_schema.fields() {
-                // If the column does not exist, continue. This can happen if the schema has evolved
-                // but we have not yet updated the Vortex file.
-                let Some((stats_set, stats_dtype)) = column_stats(&file_stats, field.name()) else {
-                    // The default sets all statistics to `Precision<Absent>`.
-                    column_statistics.push(ColumnStatistics::default());
-                    continue;
-                };
-                let (stats_set, stats_dtype) = (&stats_set, &stats_dtype);
-
-                // Update the total size in bytes.
-                let column_size =
-                    stats_set.get_as::<usize>(Stat::UncompressedSizeInBytes, &PType::U64.into());
-                sum_of_column_byte_sizes = sum_of_column_byte_sizes
-                    .zip(column_size)
-                    .map(|(acc, size)| acc + size);
-
-                let target_dtype = session.arrow().from_arrow_field(field.as_ref()).map_err(|e| {
+            let reader = Arc::new(ObjectStoreReadAt::new(
+                store,
+                object.location.clone(),
+                session.handle(),
+            ));
+            let vxf = session
+                .open_options()
+                .with_initial_read_size(opts.footer_initial_read_size_bytes)
+                .with_file_size(object.size)
+                .open_read(reader)
+                .await
+                .map_err(|e| {
                     DataFusionError::Execution(format!(
-                        "Failed to infer statistics for Vortex file {}: column '{}' has no Vortex type: {e}",
-                        object.location,
-                        field.name()
+                        "Failed to open Vortex file {}: {e}",
+                        object.location
                     ))
                 })?;
-                // Float bounds and sums leave NaN out; see `bounds_account_for_nan`.
-                let bounds_usable = bounds_account_for_nan(stats_set, stats_dtype);
-                let bound = |stat: Stat| {
-                    if bounds_usable {
-                        stat_bound_to_df(
-                            stat,
-                            stats_set.get(stat),
-                            stats_dtype,
-                            &target_dtype,
-                            field.data_type(),
-                        )
-                    } else {
-                        stats::Precision::Absent
-                    }
-                };
-                let min = bound(Stat::Min);
-                let max = bound(Stat::Max);
-
-                let null_count = stats_set.get_as::<usize>(Stat::NullCount, &PType::U64.into());
-
-                // Surface the column sum from the Vortex footer (`Stat::Sum`) so
-                // whole-table `SUM`/`AVG` can be answered from metadata without a
-                // scan. We deliberately keep the sum in its *own* widened dtype
-                // (`Stat::Sum.dtype`) rather than casting down to the column's
-                // arrow type: the sum of e.g. an `Int32` column is an `Int64` in
-                // DataFusion, and narrowing here would lose width or overflow.
-                let sum = match Stat::Sum.dtype(stats_dtype) {
-                    Some(sum_dtype) if bounds_usable => scalar_stat_to_df(
-                        Stat::Sum,
-                        stats_set.get(Stat::Sum),
-                        stats_dtype,
-                        &sum_dtype,
-                    ),
-                    _ => stats::Precision::Absent,
-                };
-
-                let null_count = null_count.to_df();
-                let min_value = min.to_df();
-                let max_value = max.to_df();
-                let distinct_count = singleton_distinct_count(&min_value, &max_value, &null_count)
-                    .unwrap_or_else(|| {
-                        distinct_count_from_is_constant(stats_set.get_as::<bool>(
-                            Stat::IsConstant,
-                            &DType::Bool(Nullability::NonNullable),
-                        ))
-                    });
-                column_statistics.push(ColumnStatistics {
-                    null_count,
-                    min_value,
-                    max_value,
-                    sum_value: sum.to_df(),
-                    distinct_count,
-                    // TODO(connor): Is this correct?
-                    byte_size: column_size.to_df(),
-                });
-            }
-
-            let total_byte_size = sum_of_column_byte_sizes.to_df();
-
-            Ok::<Statistics, DataFusionError>(Statistics {
-                num_rows: Precision::Exact(num_rows),
-                total_byte_size,
-                column_statistics,
-            })
+            let cached = Arc::new(CachedVortexMetadata::new(&vxf));
+            let statistics =
+                footer_statistics(&session, &object.location, cached.footer(), &table_schema);
+            cache_footer(&file_metadata_cache, object.clone(), cached, "infer_stats");
+            statistics
         })
         .await
         .map_err(|e| {
             DataFusionError::Execution(format!("Failed to join Vortex infer_stats task: {e}"))
         })??;
 
-        if let Some(provider) = self.access_plan_provider.as_ref() {
-            Ok(provider.adjust_statistics(&object_for_adjustment, statistics))
-        } else {
-            Ok(statistics)
-        }
+        Ok(self.adjust_statistics(&object_for_adjustment, statistics))
     }
 
     async fn create_physical_plan(
@@ -1232,13 +1282,16 @@ impl FileFormat for VortexFormat {
 
         let schema = Arc::clone(conf.output_schema());
         let target_partitions = state.config().target_partitions().max(1);
-        let shard_spec = self.build_shard_spec(&schema, target_partitions);
+        let shard_spec = self.build_shard_spec(&schema, target_partitions)?;
         let sink = Arc::new(VortexSink::new(
             conf,
             schema,
             FileWriterConfig {
                 session: self.session.clone(),
                 strategy: self.write_strategy.clone(),
+                upload: self.file_upload,
+                staging_budget: StagingBudget::default(),
+                sorted: self.sorted_files.clone(),
             },
             target_file_size,
             shard_spec,
@@ -1276,6 +1329,35 @@ pub fn bounds_account_for_nan(stats: &StatsSet, dtype: &DType) -> bool {
             .get_as::<u64>(Stat::NaNCount, &PType::U64.into())
             .as_exact()
             == Some(0)
+}
+
+/// A copy of `file` whose `Inexact` min/max are marked `Exact`, for building a
+/// `FilePruner` only.
+///
+/// Vortex footer statistics are the only min/max a Vortex file carries, and Vortex
+/// defines an `Inexact` min as at most the true min and an `Inexact` max as at
+/// least the true max (a truncated string max is rounded up). Footer bounds of
+/// string and binary columns are always `Inexact`. `FilePruner` reads only `Exact`
+/// bounds, because `DataFusion` treats `Inexact` as an estimate, so it would never
+/// prune on those columns. A bound wider than the data only keeps more files.
+///
+/// Never give the result to the planner: it would answer `MIN`/`MAX` from a
+/// truncated bound.
+#[must_use]
+pub fn file_with_footer_bounds_for_pruning(file: &PartitionedFile) -> PartitionedFile {
+    let mut file = file.clone();
+    if let Some(statistics) = file.statistics.as_mut() {
+        let mut exact = (**statistics).clone();
+        for column in &mut exact.column_statistics {
+            for bound in [&mut column.min_value, &mut column.max_value] {
+                if let Precision::Inexact(value) = &*bound {
+                    *bound = Precision::Exact(value.clone());
+                }
+            }
+        }
+        *statistics = Arc::new(exact);
+    }
+    file
 }
 
 /// A `Min` or `Max` bound, tagged as the column's own Arrow type.
@@ -1415,6 +1497,134 @@ fn scalar_stat_to_df(
         .unwrap_or(stats::Precision::Absent)
 }
 
+/// The statistics [`VortexFormat`]'s `infer_stats` reports for the file at
+/// `location` whose footer is `footer`, laid out as `table_schema`, before an
+/// access plan provider adjusts them for deleted rows. A writer that has just
+/// written the file can record them without reading it back.
+///
+/// # Errors
+///
+/// The footer's type is not a struct, its row count does not fit in `usize`,
+/// or a column of `table_schema` has no Vortex type.
+pub fn footer_statistics(
+    session: &VortexSession,
+    location: &Path,
+    footer: &Footer,
+    table_schema: &Schema,
+) -> DFResult<Statistics> {
+    let dtype = footer.dtype();
+    let row_count = footer.row_count();
+    if dtype.as_struct_fields_opt().is_none() {
+        return Err(DataFusionError::Execution(format!(
+            "Failed to infer statistics for Vortex file {location}: file dtype is not a struct"
+        )));
+    }
+
+    let num_rows = usize::try_from(row_count).map_err(|_| {
+        DataFusionError::Execution(format!(
+            "Failed to infer statistics for Vortex file {location}: row count {row_count} cannot be represented as usize"
+        ))
+    })?;
+
+    // Evaluate the statistics for each column that we are able to return to DataFusion.
+    let Some(file_stats) = footer.statistics() else {
+        // If the file has no column stats, the best we can do is return a row count.
+        return Ok(Statistics {
+            num_rows: Precision::Exact(num_rows),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![ColumnStatistics::default(); table_schema.fields().len()],
+        });
+    };
+
+    let mut sum_of_column_byte_sizes = stats::Precision::exact(0_usize);
+    let mut column_statistics = Vec::with_capacity(table_schema.fields().len());
+
+    for field in table_schema.fields() {
+        // If the column does not exist, continue. This can happen if the schema has evolved
+        // but we have not yet updated the Vortex file.
+        let Some((stats_set, stats_dtype)) = column_stats(file_stats, field.name()) else {
+            // The default sets all statistics to `Precision<Absent>`.
+            column_statistics.push(ColumnStatistics::default());
+            continue;
+        };
+        let (stats_set, stats_dtype) = (&stats_set, &stats_dtype);
+
+        // Update the total size in bytes.
+        let column_size =
+            stats_set.get_as::<usize>(Stat::UncompressedSizeInBytes, &PType::U64.into());
+        sum_of_column_byte_sizes = sum_of_column_byte_sizes
+            .zip(column_size)
+            .map(|(acc, size)| acc + size);
+
+        let target_dtype = session.arrow().from_arrow_field(field.as_ref()).map_err(|e| {
+            DataFusionError::Execution(format!(
+                "Failed to infer statistics for Vortex file {location}: column '{}' has no Vortex type: {e}",
+                field.name()
+            ))
+        })?;
+        // Float bounds and sums leave NaN out; see `bounds_account_for_nan`.
+        let bounds_usable = bounds_account_for_nan(stats_set, stats_dtype);
+        let bound = |stat: Stat| {
+            if bounds_usable {
+                stat_bound_to_df(
+                    stat,
+                    stats_set.get(stat),
+                    stats_dtype,
+                    &target_dtype,
+                    field.data_type(),
+                )
+            } else {
+                stats::Precision::Absent
+            }
+        };
+        let min = bound(Stat::Min);
+        let max = bound(Stat::Max);
+
+        let null_count = stats_set.get_as::<usize>(Stat::NullCount, &PType::U64.into());
+
+        // Surface the column sum from the Vortex footer (`Stat::Sum`) so
+        // whole-table `SUM`/`AVG` can be answered from metadata without a
+        // scan. We deliberately keep the sum in its *own* widened dtype
+        // (`Stat::Sum.dtype`) rather than casting down to the column's
+        // arrow type: the sum of e.g. an `Int32` column is an `Int64` in
+        // DataFusion, and narrowing here would lose width or overflow.
+        let sum = match Stat::Sum.dtype(stats_dtype) {
+            Some(sum_dtype) if bounds_usable => {
+                scalar_stat_to_df(Stat::Sum, stats_set.get(Stat::Sum), stats_dtype, &sum_dtype)
+            }
+            _ => stats::Precision::Absent,
+        };
+
+        let null_count = null_count.to_df();
+        let min_value = min.to_df();
+        let max_value = max.to_df();
+        let distinct_count = singleton_distinct_count(&min_value, &max_value, &null_count)
+            .unwrap_or_else(|| {
+                distinct_count_from_is_constant(
+                    stats_set
+                        .get_as::<bool>(Stat::IsConstant, &DType::Bool(Nullability::NonNullable)),
+                )
+            });
+        column_statistics.push(ColumnStatistics {
+            null_count,
+            min_value,
+            max_value,
+            sum_value: sum.to_df(),
+            distinct_count,
+            // TODO(connor): Is this correct?
+            byte_size: column_size.to_df(),
+        });
+    }
+
+    let total_byte_size = sum_of_column_byte_sizes.to_df();
+
+    Ok(Statistics {
+        num_rows: Precision::Exact(num_rows),
+        total_byte_size,
+        column_statistics,
+    })
+}
+
 /// The statistics a file records for its top-level column `name`, with the column's Vortex type,
 /// or `None` if it records none.
 ///
@@ -1465,6 +1675,48 @@ mod tests {
     use crate::convert::FromDataFusion;
     use datafusion_common::arrow::datatypes::i256;
     use datafusion_physical_plan::{StatisticsArgs, StatisticsContext};
+
+    /// Pruning reads `Inexact` footer min/max as bounds; nothing else changes, and
+    /// the file the planner keeps is left as it was.
+    #[test]
+    fn footer_bounds_for_pruning_mark_only_min_max_exact() {
+        let string = |v: &str| ScalarValue::Utf8(Some(v.to_string()));
+        let column = ColumnStatistics {
+            null_count: Precision::Inexact(3),
+            min_value: Precision::Inexact(string("apple")),
+            max_value: Precision::Inexact(string("bb")),
+            sum_value: Precision::Absent,
+            distinct_count: Precision::Inexact(2),
+            byte_size: Precision::Absent,
+        };
+        let file = PartitionedFile::new("f.vortex", 100).with_statistics(Arc::new(Statistics {
+            num_rows: Precision::Inexact(10),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![column.clone()],
+        }));
+
+        let pruning = file_with_footer_bounds_for_pruning(&file);
+        let pruned_column = &pruning
+            .statistics
+            .as_ref()
+            .expect("statistics")
+            .column_statistics[0];
+        assert_eq!(pruned_column.min_value, Precision::Exact(string("apple")));
+        assert_eq!(pruned_column.max_value, Precision::Exact(string("bb")));
+        assert_eq!(pruned_column.null_count, Precision::Inexact(3));
+        assert_eq!(pruned_column.distinct_count, Precision::Inexact(2));
+        assert_eq!(
+            pruning.statistics.as_ref().expect("statistics").num_rows,
+            Precision::Inexact(10)
+        );
+        assert_eq!(
+            file.statistics
+                .as_ref()
+                .expect("statistics")
+                .column_statistics[0],
+            column
+        );
+    }
 
     /// Equal exact bounds and no null are one distinct value; anything less certain is not.
     #[test]
@@ -1921,6 +2173,7 @@ mod tests {
             range_bounds,
             run_sort_bytes: None,
             range_bounds_estimated: false,
+            ..WriteShardConfig::default()
         })
     }
 
@@ -1929,7 +2182,7 @@ mod tests {
         let schema = schema_with(&[("k", arrow_schema::DataType::Int64)]);
         let format = VortexFormat::new(VortexSession::default());
         assert!(matches!(
-            format.build_shard_spec(&schema, 8),
+            format.build_shard_spec(&schema, 8).expect("shard spec"),
             ShardSpec::Single
         ));
     }
@@ -1938,7 +2191,10 @@ mod tests {
     fn build_shard_spec_clamps_write_concurrency_to_target_partitions() {
         let schema = schema_with(&[("k", arrow_schema::DataType::Int64)]);
         // Asking for 100 shards with target_partitions=4 must clamp to 4.
-        match shard_format(100, &["k"]).build_shard_spec(&schema, 4) {
+        match shard_format(100, &["k"])
+            .build_shard_spec(&schema, 4)
+            .expect("shard spec")
+        {
             ShardSpec::Hash { partitions, .. } => assert_eq!(partitions, 4),
             _ => panic!("expected Hash with clamped partitions=4"),
         }
@@ -1949,7 +2205,9 @@ mod tests {
         let schema = schema_with(&[("k", arrow_schema::DataType::Int64)]);
         // write_concurrency 8 but target_partitions 1 → clamp to 1 → Single.
         assert!(matches!(
-            shard_format(8, &["k"]).build_shard_spec(&schema, 1),
+            shard_format(8, &["k"])
+                .build_shard_spec(&schema, 1)
+                .expect("shard spec"),
             ShardSpec::Single
         ));
     }
@@ -1958,7 +2216,9 @@ mod tests {
     fn build_shard_spec_no_keys_is_round_robin() {
         let schema = schema_with(&[("k", arrow_schema::DataType::Int64)]);
         assert!(matches!(
-            shard_format(4, &[]).build_shard_spec(&schema, 8),
+            shard_format(4, &[])
+                .build_shard_spec(&schema, 8)
+                .expect("shard spec"),
             ShardSpec::RoundRobin(4)
         ));
     }
@@ -1969,7 +2229,10 @@ mod tests {
     fn build_shard_spec_bounds_select_range() {
         let schema = schema_with(&[("k", arrow_schema::DataType::Int64)]);
         let bounds = vec![ScalarValue::Int64(Some(10)), ScalarValue::Int64(Some(20))];
-        match shard_format_with_bounds(3, &["k"], Some(bounds)).build_shard_spec(&schema, 8) {
+        match shard_format_with_bounds(3, &["k"], Some(bounds))
+            .build_shard_spec(&schema, 8)
+            .expect("shard spec")
+        {
             ShardSpec::Range {
                 partitions, bounds, ..
             } => {
@@ -1990,7 +2253,10 @@ mod tests {
             ("j", arrow_schema::DataType::Int64),
         ]);
         let bounds = vec![ScalarValue::Int64(Some(10))];
-        match shard_format_with_bounds(2, &["k", "j"], Some(bounds)).build_shard_spec(&schema, 8) {
+        match shard_format_with_bounds(2, &["k", "j"], Some(bounds))
+            .build_shard_spec(&schema, 8)
+            .expect("shard spec")
+        {
             ShardSpec::Range {
                 expr, hash_exprs, ..
             } => {
@@ -2019,7 +2285,9 @@ mod tests {
     fn build_shard_spec_key_without_bounds_hashes() {
         let schema = schema_with(&[("k", arrow_schema::DataType::Int64)]);
         assert!(matches!(
-            shard_format_with_bounds(4, &["k"], None).build_shard_spec(&schema, 8),
+            shard_format_with_bounds(4, &["k"], None)
+                .build_shard_spec(&schema, 8)
+                .expect("shard spec"),
             ShardSpec::Hash { .. }
         ));
     }
@@ -2030,7 +2298,9 @@ mod tests {
         // "missing" is absent from the schema → degrade to round-robin (warns),
         // never silently produce a Hash over a bogus column.
         assert!(matches!(
-            shard_format(4, &["missing"]).build_shard_spec(&schema, 8),
+            shard_format(4, &["missing"])
+                .build_shard_spec(&schema, 8)
+                .expect("shard spec"),
             ShardSpec::RoundRobin(4)
         ));
     }
@@ -2042,7 +2312,10 @@ mod tests {
             ("d_id", arrow_schema::DataType::Int64),
             ("payload", arrow_schema::DataType::Utf8),
         ]);
-        match shard_format(4, &["w_id", "d_id"]).build_shard_spec(&schema, 8) {
+        match shard_format(4, &["w_id", "d_id"])
+            .build_shard_spec(&schema, 8)
+            .expect("shard spec")
+        {
             ShardSpec::Hash {
                 exprs, partitions, ..
             } => {
@@ -2056,6 +2329,57 @@ mod tests {
             }
             _ => panic!("expected Hash over the composite key"),
         }
+    }
+
+    /// A partition key selects the per-key split whatever the concurrency, and
+    /// plans its expressions over the written columns by name.
+    #[test]
+    fn build_shard_spec_partition_key_selects_partitioned() {
+        let schema = schema_with(&[
+            ("payload", arrow_schema::DataType::Utf8),
+            ("tenant", arrow_schema::DataType::Utf8),
+        ]);
+        let format =
+            VortexFormat::new(VortexSession::default()).with_write_shard(WriteShardConfig {
+                write_concurrency: 1,
+                partition_by: vec![datafusion_expr::col("tenant")],
+                max_open_partition_files: 0,
+                ..WriteShardConfig::default()
+            });
+        match format.build_shard_spec(&schema, 8).expect("shard spec") {
+            ShardSpec::Partitioned {
+                exprs,
+                max_open_files,
+                max_buffered_bytes: _,
+            } => {
+                assert_eq!(exprs.len(), 1);
+                assert_eq!(exprs[0].to_string(), "tenant@1");
+                assert_eq!(max_open_files, 1, "the bound is at least one file");
+            }
+            other => panic!("expected Partitioned, got {other:?}"),
+        }
+    }
+
+    /// A partition key that names a column the write does not have fails the
+    /// write: its files would not be split by key.
+    #[test]
+    fn build_shard_spec_unplannable_partition_key_fails() {
+        let schema = schema_with(&[("payload", arrow_schema::DataType::Utf8)]);
+        let format =
+            VortexFormat::new(VortexSession::default()).with_write_shard(WriteShardConfig {
+                partition_by: vec![datafusion_expr::col("tenant")],
+                max_open_partition_files: 8,
+                ..WriteShardConfig::default()
+            });
+        let error = format
+            .build_shard_spec(&schema, 8)
+            .expect_err("a partition key over a missing column must fail");
+        assert!(
+            error.to_string().contains(
+                "Failed to plan the partition expression 'tenant' over the written columns"
+            ),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

@@ -412,11 +412,34 @@ mod tests {
         assert_eq!(typed.aws_region.as_deref(), Some("us-east-1"));
         assert_eq!(typed.aws_iam_role_source.as_deref(), Some("auto"));
         assert_eq!(typed.aws_profile.as_deref(), Some("default"));
-        assert_eq!(typed.requests_per_min_limit, 1500);
-        assert_eq!(typed.max_concurrent_invocations, 10);
+        assert_eq!(typed.requests_per_min_limit.get(), 1500);
+        assert_eq!(typed.max_concurrent_invocations.get(), 10);
         assert_eq!(typed.dimensions, Some(1024));
         assert_eq!(typed.normalize, Some(true));
         assert_eq!(typed.truncate_mode, Some(Truncation::End));
         assert!(typed.input_type.is_some());
+    }
+
+    /// With 0, no Bedrock call could ever start, so the embedding could never serve a request.
+    #[cfg(feature = "bedrock")]
+    #[tokio::test]
+    async fn bedrock_params_refuse_zero_call_limits() {
+        for key in ["max_concurrent_invocations", "requests_per_min_limit"] {
+            let Err(error) = bedrock::BedrockEmbeddingParams::try_from_params(
+                "embedding test",
+                params(&[(key, "0")]),
+                &empty_secrets(),
+            )
+            .await
+            else {
+                unreachable!("{key}: 0 must be refused");
+            };
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Invalid value for parameter '{key}': number would be zero for non-zero type"
+                )
+            );
+        }
     }
 }

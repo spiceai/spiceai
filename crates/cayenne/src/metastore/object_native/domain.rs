@@ -21,10 +21,11 @@ use super::{
         actions,
         state_reader::{self, DatasetStateReader},
     },
-    Access, Domain, Head, Inner, NativeCatalogConfig, OpenSummary, Stop, ValueChange, WriterLease,
-    fenced_message, invalid, refused_change_message, replica_change_message,
+    Access, Domain, Head, Inner, NativeCatalogConfig, OpenSummary, Stop, ValueChange,
+    fenced_message, invalid, not_writer_message, refused_change_message, replica_change_message,
     slot::{StateLease, StateSlot},
     subject,
+    unit::{OpenAs, Units},
 };
 use crate::{
     catalog::{CatalogError, CatalogResult},
@@ -33,203 +34,237 @@ use crate::{
 use arrow_schema::SchemaRef;
 use cayenne_metastore_actions::{Action, DatasetState, Kind, ObjRef, Record, proto};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
-use object_store_occ::headlog::{Collector, Group, HeadLog, Opened, Poll, Reader, Writer};
+use object_store_occ::headlog::{Collector, Group, HeadLog, Opened, Outcome, Poll, Reader, Writer};
 use parking_lot::Mutex;
 use prost::Message;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
-/// What [`WriterLease::acquire`] found this instance may do with a log.
-pub(super) enum LeaseRole {
-    /// It holds the writer lease until `valid_until` unless it renews it.
-    /// `continuous` when this process renewed a lease it already held; a
-    /// lease it created or took over may have lapsed, and been held by
-    /// another instance, since this process last wrote the log.
-    Holder {
-        valid_until: std::time::Instant,
-        continuous: bool,
-    },
-    /// Another instance, `holder` when the lease names it, holds a live one.
-    Standby { holder: Option<String> },
-}
-
-impl WriterLease {
-    fn new(
-        store: &Arc<dyn ObjectStore>,
-        prefix: &Path,
-        settings: super::LeaseSettings,
-        dataset: &str,
-    ) -> Self {
-        let identity: Arc<str> = Arc::from(
-            settings
-                .identity
-                .unwrap_or_else(util::instance_id::instance_id),
-        );
-        let holder =
-            object_store_occ::lease::Holder::new(identity, uuid::Uuid::now_v7().to_string());
-        Self {
-            lease: object_store_occ::lease::Lease::new(holder, settings.duration),
-            path: super::WriteUnit::Dataset.lease_path(prefix),
-            store: Arc::clone(store),
-            dataset: Arc::from(dataset),
-        }
-    }
-
-    /// Create, renew or take over the lease, or stand by while another
-    /// instance holds a live one. The lease generation only counts holders;
-    /// the generation in the head is what fences a former writer.
-    async fn acquire(&self) -> CatalogResult<LeaseRole> {
-        let dataset = self.dataset.as_ref();
-        // Another instance judges the lease lapsed only once the version this
-        // call writes has stayed unchanged for the lease's duration since it
-        // received it, which is after this call started.
-        let started = std::time::Instant::now();
-        let role = self
-            .lease
-            .acquire(
-                self.store.as_ref(),
-                &self.path,
-                &object_store_occ::ConflictRetry::default(),
-                |previous| async move {
-                    Ok::<_, std::convert::Infallible>(object_store_occ::lease::next_generation(
-                        previous,
-                    ))
-                },
-            )
-            .await
-            .map_err(|error| {
-                invalid(format!(
-                    "{} could not read or write its writer lease: {error}",
-                    subject(dataset)
-                ))
-            })?;
-        Ok(match role {
-            object_store_occ::lease::Role::Holder { acquired, .. } => LeaseRole::Holder {
-                valid_until: started + self.lease.duration(),
-                continuous: acquired
-                    == object_store_occ::lease::Acquired::Renewed {
-                        by_other_process: false,
-                    },
-            },
-            object_store_occ::lease::Role::Standby { holder, .. } => LeaseRole::Standby { holder },
-            object_store_occ::lease::Role::Unsupported => {
-                return Err(invalid(format!(
-                    "{} cannot hold a writer lease, because its location does not support conditional writes",
-                    subject(dataset)
-                )));
-            }
-        })
-    }
-
-    /// Hand the lease back, so another instance takes over without waiting
-    /// for it to lapse.
-    async fn release(&self) {
-        if let Err(error) = self.lease.release(self.store.as_ref(), &self.path).await {
-            tracing::debug!("Failed to hand back writer lease {}: {error}", self.path);
-        }
-    }
-
-    fn renew_every(&self) -> std::time::Duration {
-        self.lease.duration() / 3
-    }
-}
-
 impl Domain {
-    /// Renew this log's writer lease, or watch another instance's: take over
-    /// as writer once it lapses or is handed back, and become a replica when
-    /// another instance took it. Returns whether the log has a lease to keep.
-    pub(super) async fn keep_lease(&self) -> bool {
-        let Some(lease) = &self.lease else {
-            return false;
-        };
-        // The lease is read and written without the log's state: a slow lease
-        // request delays no query or commit.
-        let role = match lease.acquire().await {
-            Ok(role) => role,
-            Err(error) => {
-                // The gate closes at the lease's deadline by itself, so a
-                // writer that cannot renew sends no data write once another
-                // instance could take over; its commits are fenced by the head.
-                tracing::warn!("{error}");
-                return true;
-            }
-        };
-        let dataset = &lease.dataset;
-        match role {
-            LeaseRole::Holder {
-                valid_until,
-                continuous,
-            } => {
-                // A lease this process did not hold throughout may have been
-                // held by another instance meanwhile: close the gate before the
-                // new deadline could reopen the tables bound to its current
-                // generation, which were seeded before that instance wrote.
-                if !continuous {
-                    self.data_writes.set(false);
-                }
-                self.data_writes.hold_until(valid_until);
-                if continuous && self.data_writes.allows() {
-                    return true;
-                }
-                let mut inner = self.inner.take().await;
-                // A lease this process did not hold throughout, or a gate a
-                // failed takeover left closed: write on only from the
-                // committed state, under a head generation of its own.
-                let took_over = matches!(inner.head, Head::Replica(_)) || !continuous;
-                if matches!(inner.head, Head::Writer(_)) {
-                    self.data_writes.set(false);
-                }
-                match inner.become_writer().await {
-                    Ok(()) if took_over => {
-                        tracing::info!("{}", super::took_over_message(dataset, &inner.location()));
-                    }
-                    Ok(()) => {}
-                    Err(error) => tracing::warn!(
-                        "{} holds its writer lease but could not take the dataset over, so it keeps serving queries as a replica and retries. Cause: {error}",
-                        subject(dataset)
-                    ),
-                }
-            }
-            LeaseRole::Standby { holder } => {
-                let mut inner = self.inner.take().await;
-                if !matches!(inner.head, Head::Writer(_)) {
-                    return true;
-                }
-                match inner.reload_committed().await {
-                    Ok(()) => {
-                        tracing::info!(
-                            "{}",
-                            super::handed_over_message(dataset, holder.as_deref())
-                        );
-                    }
-                    Err(error) => {
-                        inner.stop = Some(Stop::Fenced);
-                        tracing::warn!(
-                            "{} {error}",
-                            super::handed_over_message(dataset, holder.as_deref())
-                        );
-                    }
-                }
-            }
-        }
-        true
+    /// The dataset this log holds; empty for the name registry.
+    pub(super) fn dataset_name(&self) -> &str {
+        &self.name
     }
 
-    /// Hand the writer lease back if this instance holds it.
-    pub(super) async fn release_lease(&self) {
-        let Some(lease) = &self.lease else {
+    /// Where the log is, for what it reports.
+    pub(super) async fn location(&self) -> String {
+        self.inner.take().await.location()
+    }
+
+    /// The generation this process writes the log at, while it writes it and
+    /// the log accepts changes.
+    pub(super) async fn writer_generation(&self) -> Option<u64> {
+        let inner = self.inner.take().await;
+        match &inner.head {
+            Head::Writer(writer) if inner.stop.is_none() => Some(writer.state().head.lease),
+            _ => None,
+        }
+    }
+
+    /// Take the log over as its writer at `generation`, its unit's lease
+    /// generation, from the committed state. Its data writes stay closed: the
+    /// unit opens them once every member is taken over. Returns whether this
+    /// process did not write the log before.
+    pub(super) async fn take_over_at(&self, generation: u64) -> CatalogResult<bool> {
+        let mut inner = self.inner.take().await;
+        let was_writer = matches!(inner.head, Head::Writer(_)) && inner.stop.is_none();
+        self.data_writes.set(false);
+        inner.become_writer(Some(generation)).await?;
+        self.name_unit_writer();
+        Ok(!was_writer)
+    }
+
+    /// Report `writer` as the instance that writes the log, by the identity
+    /// its lease names; `None` while it is not known.
+    pub(super) fn name_writer(&self, writer: Option<Arc<str>>) {
+        self.writer.send_if_modified(|current| {
+            let changed = *current != writer;
+            *current = writer;
+            changed
+        });
+    }
+
+    /// Name this instance for a unit renewal or takeover only while the unit
+    /// is accepted here. The check shares the watch value's lock with decline's
+    /// removal of this identity, so a renewal cannot restore it after decline.
+    pub(super) fn name_unit_writer(&self) {
+        let Some(unit) = &self.unit else {
             return;
         };
-        let inner = self.inner.take().await;
-        if matches!(inner.head, Head::Writer(_)) {
-            inner.data_writes.set(false);
-            lease.release().await;
+        self.writer.send_if_modified(|current| {
+            if unit.declined() {
+                return false;
+            }
+            let own = Some(Arc::from(unit.identity()));
+            let changed = *current != own;
+            *current = own;
+            changed
+        });
+    }
+
+    /// Stop naming this instance as the writer of the log: it no longer
+    /// writes it, and while its unit is declined no renewal reads the lease
+    /// to name the instance that does, so status would otherwise keep naming
+    /// this one. Another instance named as the writer stays named.
+    pub(super) fn forget_own_writer(&self) {
+        let Some(unit) = &self.unit else {
+            return;
+        };
+        let own = unit.identity();
+        self.writer.send_if_modified(|current| {
+            let named = current.as_deref() == Some(own);
+            if named {
+                *current = None;
+            }
+            named
+        });
+    }
+
+    /// Follow which instance writes the log, by the identity its unit's lease
+    /// names: this instance's own while it writes the log. `None` for a log
+    /// without a writer lease.
+    pub(super) fn writer_identity(&self) -> Option<tokio::sync::watch::Receiver<Option<Arc<str>>>> {
+        self.unit.as_ref().map(|_| self.writer.subscribe())
+    }
+
+    /// Another instance, `holder` when the lease names it, holds the unit:
+    /// follow its commits as a replica.
+    pub(super) async fn step_down(&self, holder: Option<&str>) {
+        self.name_writer(holder.map(Arc::from));
+        let mut inner = self.inner.take().await;
+        if !matches!(inner.head, Head::Writer(_)) {
+            return;
+        }
+        match inner.reload_committed(fenced_message(&self.name)).await {
+            Ok(()) => {
+                tracing::info!("{}", super::handed_over_message(&self.name, holder));
+            }
+            Err(error) => {
+                inner.stop = Some(Stop::Fenced);
+                tracing::warn!("{} {error}", super::handed_over_message(&self.name, holder));
+            }
         }
     }
 
-    /// How often [`Self::keep_lease`] runs, when the log has a lease.
-    pub(super) fn lease_interval(&self) -> Option<std::time::Duration> {
-        self.lease.as_ref().map(WriterLease::renew_every)
+    /// Hand writing over at a commit boundary: stop data writes, commit the
+    /// changes accepted so far, then follow the committed state as a replica.
+    /// `to` is the instance taking over, when known.
+    pub(super) async fn hand_over(&self, to: Option<&str>) {
+        let mut inner = self.inner.take().await;
+        if !matches!(inner.head, Head::Writer(_)) {
+            drop(inner);
+            self.forget_own_writer();
+            return;
+        }
+        self.data_writes.set(false);
+        self.name_writer(to.map(Arc::from));
+        if let Err(error) = inner.flush().await {
+            tracing::warn!(
+                "{} could not save its latest changes before handing writing over, so the next writer resumes its source from the last saved change. Cause: {error}",
+                subject(&self.name)
+            );
+        }
+        match inner.reload_committed(fenced_message(&self.name)).await {
+            Ok(()) => tracing::info!("{}", super::handed_over_message(&self.name, to)),
+            Err(error) => {
+                inner.stop = Some(Stop::Fenced);
+                tracing::warn!("{} {error}", super::handed_over_message(&self.name, to));
+            }
+        }
+    }
+
+    /// Record this log as a member of its unit, which renews the unit's lease
+    /// from now on and opens its data writes once every member is written.
+    pub(super) async fn join_unit(self: &Arc<Self>) {
+        if let Some(unit) = &self.unit {
+            unit.join(self).await;
+        }
+    }
+
+    /// Whether this instance declined the log's writer lease
+    /// ([`Self::decline_lease`]).
+    pub(super) fn declined(&self) -> bool {
+        self.declined.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Stop writing this log's unit, and hand its lease back if this instance
+    /// holds it, reading every member as a replica from then on: this
+    /// instance's Spicepod defines the dataset differently from its copy, so it
+    /// must not write the copy, and the instance whose definition matches takes
+    /// the unit over without waiting for its lease to lapse. A unit is written
+    /// whole or not at all, so the other members of a shared consumer's unit
+    /// are handed back with it.
+    pub(super) async fn decline_lease(&self) {
+        let Some(unit) = &self.unit else {
+            return;
+        };
+        self.declined
+            .store(true, std::sync::atomic::Ordering::Release);
+        unit.decline().await;
+    }
+
+    /// Take back a writer lease this instance declined, now, before a drop: an
+    /// explicit drop (`mode: file_create`) replaces the copy whatever it was
+    /// built from. A lease another instance holds still leaves this one a
+    /// replica, which refuses the drop.
+    pub(super) async fn reclaim_declined_lease(&self) {
+        let Some(unit) = &self.unit else {
+            return;
+        };
+        if self
+            .declined
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            unit.keep().await;
+        }
+    }
+
+    /// Write this log alone, under its dataset's own lease, for one operation
+    /// on this dataset (a drop, or the rebuild after it) while another member
+    /// keeps its unit declined here. Its data writes stay closed: the unit's
+    /// consumer is not started for some of its datasets only. Returns whether
+    /// it does; the caller then ends the operation with [`Self::end_alone`].
+    /// `false` when this instance already writes the
+    /// log, the unit is not declined by another member, or another instance
+    /// holds the dataset's lease.
+    /// # Errors
+    /// Returns an error when the lease or the log cannot be read or written.
+    pub(super) async fn write_alone(&self) -> CatalogResult<bool> {
+        let Some(unit) = &self.unit else {
+            return Ok(false);
+        };
+        if self.declined() || self.writer_generation().await.is_some() {
+            return Ok(false);
+        }
+        let prefix = self.inner.take().await.reader.prefix.clone();
+        let Some(generation) = unit.take_alone(&prefix).await? else {
+            return Ok(false);
+        };
+        if let Err(error) = self.take_over_at(generation).await {
+            unit.end_alone(self, &prefix).await;
+            return Err(error);
+        }
+        // This operation writes this member alone even while another member
+        // keeps the shared unit declined.
+        self.name_writer(Some(Arc::from(unit.identity())));
+        Ok(true)
+    }
+
+    /// End [`Self::write_alone`]: commit what it wrote, follow the log as a
+    /// replica, and hand the dataset's own lease back.
+    pub(super) async fn end_alone(&self) {
+        let Some(unit) = &self.unit else {
+            return;
+        };
+        let prefix = self.inner.take().await.reader.prefix.clone();
+        unit.end_alone(self, &prefix).await;
+    }
+
+    /// Take this log's unit again when its lease is free: this instance's
+    /// Spicepod defines the dataset as its copy records it.
+    pub(super) fn accept_lease(&self) {
+        self.declined
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// This log's part of a transaction across datasets: commit its buffered
@@ -252,7 +287,11 @@ impl Domain {
             .commit_now(Action::new(Kind::Prepare(proto::Prepare {
                 txn: txn.to_string(),
                 footprint: footprint.clone(),
-                actions: Record { actions: batch }.encode_to_vec(),
+                actions: Record {
+                    committed_unix_ms: 0,
+                    actions: batch,
+                }
+                .encode_to_vec(),
             })))
             .await?;
         Ok(footprint)
@@ -351,12 +390,156 @@ impl Domain {
             .collect()
     }
 
-    pub(super) async fn read(&self) -> CatalogResult<StateLease<'_>> {
-        let inner = self.inner.take().await;
-        match inner.stop {
-            None | Some(Stop::Replica) => Ok(inner),
-            Some(stop) => Err(inner.stopped(stop)),
+    /// The state for a read: as of the last change that returned, without
+    /// waiting for one in progress ([`StateSlot::published`]). While nothing is
+    /// published it waits for the state ([`Self::take_serving`]).
+    pub(super) async fn read(&self) -> CatalogResult<Arc<DatasetStateReader>> {
+        if let Some(published) = self.inner.published() {
+            return Ok(published);
         }
+        // A returned lease of a log that serves reads holds the state it published.
+        Ok(Arc::clone(&self.take_serving().await?.reader))
+    }
+
+    /// Initialization owns its retry loop, so it must not wait inside a read
+    /// while unresolved recovery needs the location to return. Watch lease
+    /// returns too: recovery can begin while this read waits for the state.
+    pub(super) async fn read_for_initialization(&self) -> CatalogResult<Arc<DatasetStateReader>> {
+        if let Some(published) = self.inner.published() {
+            return Ok(published);
+        }
+        Ok(Arc::clone(
+            &self.take_serving_with_retry(true).await?.reader,
+        ))
+    }
+
+    /// The state, once the log serves reads. A log stopped by a commit whose
+    /// outcome is unknown, or by another instance's takeover, serves none while
+    /// its background recovery reads its state back: the state from before the
+    /// stop may lack a commit that landed, and a write that reads it back to
+    /// learn whether its own commit landed would read that it did not and be
+    /// retried, applying the commit twice. The read waits for the recovery
+    /// instead, for up to
+    /// [`super::NativeCatalogConfig::read_back_wait`], including any wait for
+    /// the state the recovery holds, and then fails as the stopped log does.
+    /// The wait sends nothing to the store; only the recovery does.
+    async fn take_serving(&self) -> CatalogResult<StateLease<'_>> {
+        self.take_serving_with_retry(false).await
+    }
+
+    /// Keep one deadline while initialization returns unresolved recovery to its
+    /// own retry loop. Fencing keeps the same bounded wait as an ordinary read.
+    async fn take_serving_with_retry(
+        &self,
+        retry_unresolved: bool,
+    ) -> CatalogResult<StateLease<'_>> {
+        let started = tokio::time::Instant::now();
+        loop {
+            // Registered before the state is taken, so a recovery that returns
+            // the lease after this check still wakes the wait below.
+            let serving = self.inner.serving.notified();
+            tokio::pin!(serving);
+            serving.as_mut().enable();
+            let inner = self
+                .take_bounded_by_read_back(started, retry_unresolved)
+                .await?;
+            match inner.stop {
+                None | Some(Stop::Replica) => return Ok(inner),
+                Some(Stop::Unresolved) if retry_unresolved => {
+                    return Err(CatalogError::StateRecoveryPending {
+                        source: util::retry_strategy::StateRecoveryError::Pending {
+                            message: inner.stop_message(Stop::Unresolved),
+                        },
+                    });
+                }
+                Some(Stop::Unresolved | Stop::Fenced)
+                    if started.elapsed() < inner.config.read_back_wait =>
+                {
+                    let deadline = started + inner.config.read_back_wait;
+                    drop(inner);
+                    // Past the deadline the next pass fails as the stopped log does.
+                    let _past_deadline = tokio::time::timeout_at(deadline, serving).await;
+                }
+                Some(Stop::Unresolved) => {
+                    return Err(CatalogError::StateRecoveryPending {
+                        source: util::retry_strategy::StateRecoveryError::Pending {
+                            message: inner.stop_message(Stop::Unresolved),
+                        },
+                    });
+                }
+                Some(stop) => return Err(inner.stopped(stop)),
+            }
+        }
+    }
+
+    /// The state, for a read that started at `started`. A log reading its
+    /// state back may have lent its state to the recovery, which holds it
+    /// across storage requests that can hang: the wait for the state is
+    /// bounded too, and past it the read fails as the stopped log does. The log
+    /// can start reading its state back while the read waits, behind another
+    /// lease or a transaction's reservation, so each returned lease, which
+    /// publishes whether it does, checks the bound again.
+    async fn take_bounded_by_read_back(
+        &self,
+        started: tokio::time::Instant,
+        retry_unresolved: bool,
+    ) -> CatalogResult<StateLease<'_>> {
+        loop {
+            // Registered before `reading_back` is read: a lease returned after
+            // that publishes first, then notifies.
+            let returned = self.inner.available.notified();
+            tokio::pin!(returned);
+            returned.as_mut().enable();
+            let reading_back = self.inner.reading_back.lock().clone();
+            if retry_unresolved && let Some((Stop::Unresolved, message, _)) = &reading_back {
+                return Err(CatalogError::StateRecoveryPending {
+                    source: util::retry_strategy::StateRecoveryError::Pending {
+                        message: message.clone(),
+                    },
+                });
+            }
+            let deadline = reading_back.as_ref().map(|(_, _, wait)| started + *wait);
+            tokio::select! {
+                biased;
+                inner = self.inner.take() => return Ok(inner),
+                () = returned => {}
+                () = async {
+                    match deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some((Stop::Unresolved, message, _)) = &reading_back {
+                        return Err(CatalogError::StateRecoveryPending {
+                            source: util::retry_strategy::StateRecoveryError::Pending {
+                                message: message.clone(),
+                            },
+                        });
+                    }
+                    let message = reading_back.map(|(_, message, _)| message).unwrap_or_default();
+                    return Err(CatalogError::InvalidOperationNoSource { message });
+                }
+            }
+        }
+    }
+
+    /// The state for a read that must include the writer's latest commit. A
+    /// writer's published state does, so the read does not wait; a replica
+    /// takes the state and follows the writer's commits first.
+    async fn read_followed(&self) -> CatalogResult<Arc<DatasetStateReader>> {
+        if let Some(published) = self.inner.published_by_writer() {
+            return Ok(published);
+        }
+        Ok(Arc::clone(&self.take_followed().await?.reader))
+    }
+
+    /// The state, after following the writer's commits on a replica. Waits for
+    /// a stopped log as [`Self::take_serving`] does.
+    async fn take_followed(&self) -> CatalogResult<StateLease<'_>> {
+        let mut inner = self.take_serving().await?;
+        let served = inner.revision;
+        inner.follow(served).await?;
+        Ok(inner)
     }
 
     /// Create an empty log at a new prefix.
@@ -369,16 +552,20 @@ impl Domain {
         immediate: bool,
         anchor: Option<Arc<str>>,
         dataset: &str,
+        units: Option<&Arc<Units>>,
     ) -> CatalogResult<Self> {
         HeadLog::create(Arc::clone(&store), prefix.clone(), config.log)
             .await
             .map_err(invalid)?;
-        Self::open_with_config(store, prefix, config, immediate, anchor, dataset).await
+        Self::open_with_config(store, prefix, config, immediate, anchor, dataset, units).await
     }
     /// Replay committed records, then fence the previous writer with the next
     /// lease. An `immediate` log commits every change when it is made, even
     /// inside a deferred scope. Data paths under `anchor` are recorded relative
-    /// to it ([`state_reader::stored_path`]).
+    /// to it ([`state_reader::stored_path`]). Under [`Access::Leased`], the
+    /// lease of the log's unit in `units` decides whether it opens as the
+    /// writer, and its data writes open once the caller joins it to the unit
+    /// ([`Self::join_unit`]).
     /// # Errors
     /// Returns an error on invalid history, takeover conflict, or storage failure.
     pub(super) async fn open_with_config(
@@ -388,54 +575,99 @@ impl Domain {
         immediate: bool,
         anchor: Option<Arc<str>>,
         dataset: &str,
+        units: Option<&Arc<Units>>,
     ) -> CatalogResult<Self> {
-        // Under a writer lease, the lease decides whether this instance opens
-        // the log as its writer or as a replica.
-        let lease = match config.access {
-            Access::Leased(settings) => Some(WriterLease::new(&store, &prefix, settings, dataset)),
-            Access::Writer | Access::Replica => None,
+        let unit = match (config.access, units) {
+            (Access::Leased(_), Some(units)) => Some(units.unit_for(dataset, &prefix)),
+            (Access::Leased(_), None) => {
+                return Err(invalid(format!(
+                    "{} has a writer lease but no write unit",
+                    subject(dataset)
+                )));
+            }
+            (Access::Writer | Access::Replica, _) => None,
         };
+        // A grouped log records its consumer, so an instance opening it
+        // before the group is declared again still opens it in the group.
+        if unit.is_some()
+            && let Some(units) = units
+        {
+            units.record_consumer(dataset, &prefix).await?;
+        }
         let mut config = config;
-        let mut valid_until = None;
-        if let Some(lease) = &lease {
-            config.access = match lease.acquire().await? {
-                LeaseRole::Holder {
-                    valid_until: until, ..
+        let mut generation = None;
+        let mut valid_until_boot_ns = None;
+        let writer = tokio::sync::watch::Sender::new(None);
+        if let Some(unit) = &unit {
+            config.access = match unit.open_as(&prefix).await? {
+                OpenAs::Writer {
+                    generation: at,
+                    valid_until_boot_ns: until,
                 } => {
-                    valid_until = Some(until);
+                    generation = Some(at);
+                    valid_until_boot_ns = Some(until);
+                    writer.send_replace(Some(Arc::from(unit.identity())));
                     Access::Writer
                 }
-                LeaseRole::Standby { .. } => Access::Replica,
+                OpenAs::Replica { holder } => {
+                    writer.send_replace(holder);
+                    Access::Replica
+                }
             };
         }
-        let data_writes = match config.access {
-            Access::Writer => crate::catalog::DataWriteGate::open(),
-            Access::Replica | Access::Leased(_) => crate::catalog::DataWriteGate::closed(),
+        // A leased log's writes open when its unit is complete.
+        let data_writes = match (config.access, &unit) {
+            (Access::Writer, None) => crate::catalog::DataWriteGate::open(),
+            _ => crate::catalog::DataWriteGate::closed(),
         };
-        if let Some(until) = valid_until {
-            data_writes.hold_until(until);
+        if let Some(until) = valid_until_boot_ns {
+            data_writes.hold_until_boot_ns(until);
         }
-        let (inner, opened) = Inner::open(
+        if let Some(unit) = &unit {
+            data_writes.name_writers(writer.subscribe(), Arc::from(unit.identity()));
+        }
+        let (inner, opened, _) = Inner::open(
             store,
             prefix,
             config,
             immediate,
             anchor,
             Arc::from(dataset),
+            generation,
+            None,
             None,
         )
         .await?;
         let mut inner = inner;
         inner.data_writes = data_writes.clone();
+        inner.retake = if unit.is_some() {
+            super::Retake::ByLease
+        } else {
+            super::Retake::Reopen
+        };
         Ok(Self {
             opened,
             folder: String::new(),
             data_writes,
-            lease,
+            unit,
+            name: Arc::from(dataset),
+            writer,
+            declined: std::sync::atomic::AtomicBool::new(false),
+            reopens: tokio::sync::watch::Sender::new(0),
             inner: Arc::new(StateSlot {
                 available: Notify::new(),
                 reserved: std::sync::atomic::AtomicBool::new(false),
                 inner: Mutex::new(Some(inner)),
+                published: arc_swap::ArcSwapOption::empty(),
+                replica: std::sync::atomic::AtomicBool::new(false),
+                serving: Notify::new(),
+                reading_back: Mutex::new(None),
+                #[cfg(test)]
+                before_load: Mutex::new(None),
+                #[cfg(test)]
+                between_role_and_state: Mutex::new(None),
+                #[cfg(test)]
+                after_writer_gate_open: Mutex::new(None),
             }),
         })
     }
@@ -445,6 +677,34 @@ pub(super) struct Replayed {
     floor_state: DatasetState,
     since_floor: Vec<(u64, Vec<Record>)>,
 }
+/// Whether `carried`, the prepared attempt of a commit whose outcome is
+/// unknown, landed in `opened`, the history `reader` fetched from the head it
+/// read ([`Reader::attempt_landed_in`]). An attempt the history does not show
+/// landed counts as not landed: after a takeover replaced the version it was
+/// read at, here or by another writer, it can no longer land; without one, the
+/// caller's log is a replica that acknowledges nothing either way. A history
+/// that cannot answer (an attempt of another incarnation) counts the same.
+fn carried_landed(
+    dataset: &str,
+    reader: &Reader,
+    opened: &Opened,
+    carried: Option<&object_store_occ::headlog::PreparedAttempt>,
+) -> bool {
+    let Some(attempt) = carried else {
+        return false;
+    };
+    match reader.attempt_landed_in(opened, attempt) {
+        Ok(landed) => landed == Some(true),
+        Err(error) => {
+            tracing::debug!(
+                "{} could not read whether a change whose outcome was unknown landed, so the writes that changed it are told it did not: {error}",
+                subject(dataset)
+            );
+            false
+        }
+    }
+}
+
 pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
     let mut state = DatasetState::default();
     if let Some(root) = opened.checkpoint_root {
@@ -476,10 +736,31 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
     })
 }
 
+/// Most batches the head may list above its floor while a checkpoint uploads
+/// beside the commits; past this a commit waits for the upload. A head that
+/// lists fewer than twice this many batches (`HeadLogConfig::max_listed_batches`)
+/// allows half of them, so a checkpoint that does not land never exhausts it.
+const MAX_BATCHES_BEHIND_CHECKPOINT_UPLOAD: usize = 32;
+
 impl Inner {
     /// Checkpoint at the newest sealed batch once enough batches are listed. The
     /// root is the floor state with every record up to that batch end applied.
     pub(super) async fn maybe_checkpoint(&mut self) -> CatalogResult<()> {
+        if !matches!(self.head, Head::Writer(_)) {
+            return Ok(());
+        }
+        // A staged checkpoint uploads beside the commits. Its floor is recorded
+        // once the upload has finished, and publishes with the next commit;
+        // until then no other checkpoint starts. The head lists a bounded number
+        // of batches above its floor, so once an upload falls this far behind,
+        // the commit waits for it rather than let the index run out.
+        if let Some((at, upload)) = self.checkpoint_upload.take() {
+            if !upload.is_finished() && self.batches_above_floor() < self.upload_backlog_bound() {
+                self.checkpoint_upload = Some((at, upload));
+                return Ok(());
+            }
+            return self.record_checkpoint_upload(at, upload).await;
+        }
         let Head::Writer(writer) = &self.head else {
             return Ok(());
         };
@@ -513,13 +794,50 @@ impl Inner {
             }
         }
         let root = cayenne_metastore_actions::state_as_root(&self.floor_state).encode_to_vec();
-        self.writer_mut()?
-            .publish_checkpoint(at, root.into())
-            .await
-            .map_err(invalid)?;
+        let upload = tokio::spawn(
+            self.writer_mut()?
+                .stage_checkpoint(at, root.into())
+                .map_err(invalid)?,
+        );
+        // A head with no room for further batches above its floor records the
+        // checkpoint before the next commit, as if it were uploaded in line.
+        if self.batches_above_floor() >= self.upload_backlog_bound() {
+            return self.record_checkpoint_upload(at, upload).await;
+        }
+        self.checkpoint_upload = Some((at, upload));
+        Ok(())
+    }
+
+    /// Wait for the checkpoint upload at `at`, then record its floor, which
+    /// publishes with the next commit.
+    async fn record_checkpoint_upload(
+        &mut self,
+        at: u64,
+        upload: tokio::task::JoinHandle<object_store_occ::headlog::Result<()>>,
+    ) -> CatalogResult<()> {
+        upload.await.map_err(invalid)?.map_err(invalid)?;
+        self.writer_mut()?.record_checkpoint(at).map_err(invalid)?;
         self.staged_checkpoint = at;
         self.collect();
         Ok(())
+    }
+
+    /// How many batches the head may list above its floor while a checkpoint
+    /// uploads beside the commits: half of what the head can list, and at
+    /// most [`MAX_BATCHES_BEHIND_CHECKPOINT_UPLOAD`].
+    fn upload_backlog_bound(&self) -> usize {
+        (self.config.log.max_listed_batches / 2).min(MAX_BATCHES_BEHIND_CHECKPOINT_UPLOAD)
+    }
+
+    /// How many batches the head lists above the newest floor this writer has
+    /// recorded or staged.
+    fn batches_above_floor(&self) -> usize {
+        let Head::Writer(writer) = &self.head else {
+            return 0;
+        };
+        let head = &writer.state().head;
+        let floor = head.floor.max(self.staged_checkpoint);
+        head.batches.iter().filter(|&&end| end > floor).count()
     }
 
     /// Delete the objects below the floor that no reader can still need, on a
@@ -553,35 +871,106 @@ impl Inner {
                 table_name: id.to_string(),
             })
     }
-    pub(super) fn check_snapshot(&self, id: &str, expected: &str) -> CatalogResult<()> {
-        let current = &self.table(id)?.current_snapshot_id;
-        if current != expected {
-            return Err(CatalogError::SnapshotReplaced {
-                table_id: id.to_string(),
-                replaced: expected.to_string(),
-                current: current.clone(),
-            });
+    /// [`crate::catalog::ensure_snapshot_files_read`] against the manifest of
+    /// `snapshot_id` as this state holds it: one range of the table's files,
+    /// which are ordered by snapshot. The check runs when called; the returned
+    /// future yields its result, once a test's hook has run after a check that
+    /// passed, so the hook runs wherever a commit makes the check.
+    pub(super) fn check_snapshot_files_read(
+        &self,
+        id: &str,
+        snapshot_id: &str,
+        read: &[String],
+    ) -> impl Future<Output = CatalogResult<()>> + use<> {
+        let checked = self.table(id).and_then(|table| {
+            let snapshot: Arc<str> = Arc::from(snapshot_id);
+            let manifest = table
+                .files
+                .range((Arc::clone(&snapshot), Arc::from(""))..)
+                .take_while(|((file_snapshot, _), _)| **file_snapshot == *snapshot_id)
+                .map(|((_, path), entry)| (&**path, entry.size));
+            crate::catalog::ensure_snapshot_files_read(id, snapshot_id, manifest, read)
+        });
+        async move {
+            checked?;
+            #[cfg(test)]
+            crate::catalog::run_after_snapshot_check_hook(crate::catalog::SnapshotCheck::FilesRead)
+                .await;
+            Ok(())
         }
-        Ok(())
+    }
+    /// [`crate::catalog::ensure_table_state_read`] of table `id`'s protected
+    /// snapshots and inline entries against what a datalake move read. Runs and
+    /// yields as [`Self::check_snapshot_files_read`] does.
+    pub(super) fn check_table_state_read(
+        &self,
+        id: &str,
+        read: crate::catalog::DatalakeMoveRead<'_>,
+    ) -> impl Future<Output = CatalogResult<()>> + use<> {
+        use crate::catalog::{ClearedTableState, ensure_table_state_read};
+        let checked = self.table(id).and_then(|table| {
+            ensure_table_state_read(
+                id,
+                ClearedTableState::ProtectedSnapshot,
+                table.groups.keys().map(String::as_str),
+                read.protected_snapshots,
+            )?;
+            ensure_table_state_read(
+                id,
+                ClearedTableState::InlineEntry,
+                table.inlined_data.keys().map(String::as_str),
+                read.inlined,
+            )
+        });
+        async move {
+            checked?;
+            #[cfg(test)]
+            crate::catalog::run_after_snapshot_check_hook(
+                crate::catalog::SnapshotCheck::TableStateRead,
+            )
+            .await;
+            Ok(())
+        }
+    }
+    /// Fails with [`CatalogError::SnapshotReplaced`] unless table `id` points at
+    /// `expected`. Runs and yields as [`Self::check_snapshot_files_read`] does.
+    pub(super) fn check_snapshot(
+        &self,
+        id: &str,
+        expected: &str,
+    ) -> impl Future<Output = CatalogResult<()>> + use<> {
+        let checked = self.table(id).and_then(|table| {
+            if table.current_snapshot_id == expected {
+                Ok(())
+            } else {
+                Err(CatalogError::SnapshotReplaced {
+                    table_id: id.to_string(),
+                    replaced: expected.to_string(),
+                    current: table.current_snapshot_id.clone(),
+                })
+            }
+        });
+        async move {
+            checked?;
+            #[cfg(test)]
+            crate::catalog::run_after_snapshot_check_hook(crate::catalog::SnapshotCheck::Current)
+                .await;
+            Ok(())
+        }
     }
     pub(super) async fn blob(&self, bytes: &[u8]) -> CatalogResult<ObjRef> {
         // A log that accepts no change could never commit a reference to the
         // blob, so it does not upload one: a replica writes nothing.
         self.ensure_accepting()?;
-        let reference = ObjRef::of(bytes);
-        let path = self
-            .reader
-            .prefix
-            .clone()
-            .join("objects")
-            .join("blobs")
-            .join(blake3::hash(bytes).to_hex().as_str());
-        self.reader
-            .store
-            .put(&path, bytes::Bytes::copy_from_slice(bytes).into())
-            .await
-            .map_err(invalid)?;
-        Ok(reference)
+        self.blobs().put(bytes).await
+    }
+
+    /// Where this log's blobs are stored, for uploads made without its state.
+    pub(super) fn blobs(&self) -> Blobs {
+        Blobs {
+            store: Arc::clone(&self.reader.store),
+            prefix: self.reader.prefix.clone(),
+        }
     }
 
     /// The action that sets `stats`, with its blobs stored.
@@ -589,36 +978,66 @@ impl Inner {
         &self,
         stats: &TableStatistics,
     ) -> CatalogResult<Action> {
-        let blob = Some(self.blob(&stats.statistics_blob).await?);
+        let blob = self.blob(&stats.statistics_blob).await?;
         let ndv = match &stats.ndv_sketches {
             Some(bytes) => Some(self.blob(bytes).await?),
             None => None,
         };
-        Ok(Action::new(Kind::SetTableStats(proto::SetTableStats {
-            table_id: stats.table_id.clone(),
-            blob,
-            ndv,
-            num_rows: stats.num_rows,
-            exact: stats.num_rows_exact,
-        })))
+        Ok(table_stats_action(stats, blob, ndv))
     }
 
     pub(super) async fn commit(&mut self, actions: Vec<Action>) -> CatalogResult<()> {
         self.ensure_accepting()?;
+        // A scope whose earlier changes were dropped buffers nothing more: a
+        // later commit would save these without them.
+        if let Some(scope) = crate::catalog::scope_changes() {
+            scope.ensure_kept()?;
+        }
         let mut actions = actions;
         self.stamp(&mut actions);
-        let record = Record { actions };
+        let record = Record {
+            committed_unix_ms: 0,
+            actions,
+        };
         // Applied without a copy of the state. A refused record is a guard this
         // catalog's own checks should have caught, and leaves the state partly
         // changed, so the log stops until the process restarts.
         self.revision += 1;
-        if let Err(error) = self.reader.state.apply_in_place(&record) {
+        if let Err(error) = self.apply_record(&record, false) {
             self.stop = Some(Stop::Refused);
             let message = refused_change_message(&self.dataset, &error.to_string());
             tracing::error!("{message}");
             return Err(CatalogError::InvalidOperationNoSource { message });
         }
         self.buffer(record).await
+    }
+
+    /// Apply `record` to the state, copying it first while it is published for
+    /// reads. With `restore`, a refused record leaves the state as it was;
+    /// without, it leaves it partly changed.
+    pub(super) fn apply_record(
+        &mut self,
+        record: &Record,
+        restore: bool,
+    ) -> cayenne_metastore_actions::state::Result<()> {
+        let state = &mut Arc::make_mut(&mut self.reader).state;
+        if restore {
+            state.apply(record)
+        } else {
+            state.apply_in_place(record)
+        }
+    }
+
+    /// Replace the state with `state`, read back from the log.
+    fn replace_state(&mut self, state: DatasetState) {
+        self.reader = Arc::new(
+            DatasetStateReader::from_state(
+                state,
+                Arc::clone(&self.reader.store),
+                self.reader.prefix.clone(),
+            )
+            .with_anchor(self.reader.anchor.clone()),
+        );
     }
 
     /// Set the commit time on the actions that keep one.
@@ -646,6 +1065,46 @@ impl Inner {
 }
 
 impl Domain {
+    /// [`super::ObjectNativeCatalog::cacheable_files`] for a table this log holds.
+    pub(super) async fn cacheable_files(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<super::CacheableFiles>> {
+        let inner = self.inner.take().await;
+        // A replica's log is stopped for changes only; its state is what the
+        // writer committed, unless a batch failed to apply partway and the
+        // log is read again on its next follow.
+        let stopped = !matches!(inner.stop, None | Some(Stop::Replica));
+        if stopped || inner.reread || inner.has_uncommitted(table_id) || inner.reserved(table_id) {
+            return Ok(None);
+        }
+        let table = inner.table(table_id)?;
+        let size = |size: i64| u64::try_from(size).unwrap_or(0);
+        let data = table
+            .live_files()
+            .into_iter()
+            .map(|(path, (_, entry))| super::CommittedFile {
+                key: cayenne_metastore_actions::TableState::file_key(path),
+                size: size(entry.size),
+                seq: entry.max_seq,
+            })
+            .collect();
+        let deletions = table
+            .delete_files
+            .values()
+            .map(|dv| super::CommittedFile {
+                key: table.delete_file_key(dv),
+                size: size(dv.size),
+                seq: dv.seq,
+            })
+            .collect();
+        Ok(Some(super::CacheableFiles {
+            data,
+            deletions,
+            retired: table.retired.iter().cloned().collect(),
+        }))
+    }
+
     /// The runtime's bookkeeping value under `key` (a CDC position, a dataset
     /// checkpoint), kept in the catalog beside the data it describes. On a
     /// replica, the value as of the writer's latest commit: the log follows
@@ -654,10 +1113,8 @@ impl Domain {
     /// Returns an error when the catalog must be reopened, or a replica cannot
     /// read the writer's commits.
     pub async fn sidecar_value(&self, key: &str) -> CatalogResult<Option<Vec<u8>>> {
-        let mut inner = self.read().await?;
-        inner.follow().await?;
-        Ok(inner
-            .reader
+        let reader = self.read_followed().await?;
+        Ok(reader
             .state
             .positions
             .get(&(key.to_string(), String::new()))
@@ -668,10 +1125,9 @@ impl Domain {
     /// # Errors
     /// Returns an error when the catalog must be reopened.
     pub async fn sidecar_counters(&self, key: &str) -> CatalogResult<Vec<(String, i64)>> {
-        let inner = self.read().await?;
+        let reader = self.read().await?;
         let start = (key.to_string(), "\0".to_string());
-        inner
-            .reader
+        reader
             .state
             .positions
             .range(start..)
@@ -763,8 +1219,7 @@ impl Domain {
         key: &str,
         make: impl FnOnce() -> Vec<u8>,
     ) -> CatalogResult<Option<Vec<u8>>> {
-        let mut inner = self.read().await?;
-        inner.follow().await?;
+        let mut inner = self.take_followed().await?;
         let position = (key.to_string(), String::new());
         if let Some(value) = inner.reader.state.positions.get(&position) {
             return Ok(Some(value.clone()));
@@ -855,21 +1310,37 @@ impl Domain {
             Some(serde_json::to_string(&options.vortex_config).map_err(invalid)?);
         let (path, path_is_relative) =
             state_reader::stored_path(inner.reader.anchor.as_deref(), &options.base_path);
-        inner
-            .commit(vec![Action::new(Kind::CreateTable(proto::CreateTable {
-                table_id: id.clone(),
-                name: options.table_name,
-                path,
-                path_is_relative,
-                schema,
-                primary_key_json,
-                on_conflict_json: options.on_conflict.as_ref().map(ToString::to_string),
-                partition_column: options.partition_column,
-                vortex_config_json,
-                current_snapshot_id: snapshot,
-                seq: 0,
-            }))])
-            .await?;
+        let mut actions = vec![Action::new(Kind::CreateTable(proto::CreateTable {
+            table_id: id.clone(),
+            name: options.table_name,
+            path,
+            path_is_relative,
+            schema,
+            primary_key_json,
+            on_conflict_json: options.on_conflict.as_ref().map(ToString::to_string),
+            partition_column: options.partition_column,
+            vortex_config_json,
+            current_snapshot_id: snapshot,
+            seq: 0,
+        }))];
+        // In the record that creates the table, so no build ever sees the
+        // table without its spec, and one that predates the spec refuses it.
+        if let Some(fields) = &options.vortex_config.partition_spec {
+            actions.push(Action::new(Kind::SetPartitionSpec(
+                proto::SetPartitionSpec {
+                    table_id: id.clone(),
+                    fields: fields
+                        .iter()
+                        .map(|field| proto::PartitionField {
+                            name: field.name.clone(),
+                            expression: field.expression.clone(),
+                            column: field.column.clone(),
+                        })
+                        .collect(),
+                },
+            )));
+        }
+        inner.commit(actions).await?;
         Ok(id)
     }
     pub(super) async fn persist_schema(
@@ -908,6 +1379,7 @@ impl Inner {
             &table,
             options.vortex_config.memory_mode,
             options.vortex_config.settings_change,
+            options.vortex_config.verifies_data_file_digests(),
             async { Ok(self.reader.get_all_snapshot_sequences(&table.table_id)) },
             |snapshot_id| {
                 std::future::ready(Ok(self
@@ -973,6 +1445,11 @@ impl Inner {
                 configured: configured_location.unwrap_or_else(|| "<unset>".to_string()),
             });
         }
+        // Replicas serve the writer's stored settings and schema. Taking the
+        // writer lease reloads the dataset and applies this instance's options.
+        if !matches!(self.head, Head::Writer(_)) {
+            return Ok(stored.table_id);
+        }
         let original_config = serde_json::to_string(&stored.vortex_config).map_err(invalid)?;
         let original_conflict = stored.on_conflict.as_ref().map(ToString::to_string);
         let new_vc = &options.vortex_config;
@@ -1000,6 +1477,14 @@ impl Inner {
 
         // Runtime.
         stored.vortex_config.scan_concurrency = new_vc.scan_concurrency;
+        // A copy an earlier build created with the in-memory CDC tier takes the
+        // configured durability when its writer opens it, so its CDC rows become
+        // visible only once committed. A replica applies no change and commits
+        // nothing, so it keeps the stored one; it takes the configured one when
+        // it reopens as the writer.
+        if matches!(self.head, Head::Writer(_)) {
+            stored.vortex_config.cdc_durability = new_vc.cdc_durability;
+        }
         stored
             .vortex_config
             .cold_tier_location
@@ -1023,8 +1508,12 @@ impl Inner {
         }
         if !options.vortex_config.schema_evolution.is_disabled() {
             use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, classify};
+            let constraint_columns = crate::metadata::constraint_columns(
+                &stored.primary_key,
+                stored.vortex_config.partition_spec.as_deref(),
+            );
             let context = EvolutionContext {
-                constraint_columns: &stored.primary_key,
+                constraint_columns: &constraint_columns,
             };
             if let SchemaEvolution::Widening(plan) =
                 classify(&stored.schema, &options.schema, &context)
@@ -1038,7 +1527,7 @@ impl Inner {
                     table_id: stored.table_id.clone(),
                     schema: Some(schema),
                 })));
-                if plan.changes_decimal_scale() {
+                if plan.reinterprets_stored_bounds() {
                     batch.extend([
                         actions::clear_table_stats(&stored.table_id),
                         actions::remove_file_stats(&stored.table_id, proto::Select::All, &[]),
@@ -1066,10 +1555,20 @@ fn transactions_beside(prefix: &Path, registry: bool) -> Path {
 }
 
 impl Inner {
-    /// Replay the log at `prefix` and take it over with the next lease. With
-    /// `held`, the lease this process wrote under, a log that has a newer one
-    /// belongs to another instance: it is not taken over, and the error is
+    /// Replay the log at `prefix` and take it over: at `generation`, the
+    /// generation its unit's writer lease granted, or else at the head's next.
+    /// A head at or past `generation` belongs to a later lease holder, and with
+    /// `held`, the generation this process wrote under, a log at a newer one
+    /// belongs to another instance: neither is taken over, and the error is
     /// [`FENCED_ON_REOPEN`].
+    ///
+    /// `carried` is the prepared attempt of a commit whose outcome is unknown;
+    /// the third value is whether the history this open replays shows it
+    /// landed ([`carried_landed`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the log's identity, its tuning, how it is taken over and the commit it settles"
+    )]
     async fn open(
         store: Arc<dyn ObjectStore>,
         prefix: Path,
@@ -1077,15 +1576,18 @@ impl Inner {
         immediate: bool,
         anchor: Option<Arc<str>>,
         dataset: Arc<str>,
+        generation: Option<u64>,
         held: Option<u64>,
-    ) -> CatalogResult<(Self, OpenSummary)> {
+        carried: Option<&object_store_occ::headlog::PreparedAttempt>,
+    ) -> CatalogResult<(Self, OpenSummary, bool)> {
         let (reader, opened) = Reader::open(Arc::clone(&store), prefix.clone())
             .await
             .map_err(invalid)?;
+        let mut landed = carried_landed(&dataset, &reader, &opened, carried);
         let mut replayed = replay_state(opened)?;
         if config.access == Access::Replica {
             let lease = reader.state().head.lease;
-            return Ok(Self::assemble(
+            let (inner, summary) = Self::assemble(
                 store,
                 prefix,
                 config,
@@ -1093,7 +1595,8 @@ impl Inner {
                 anchor,
                 dataset,
                 (Head::Replica(Box::new(reader)), lease, replayed),
-            ));
+            );
+            return Ok((inner, summary, landed));
         }
         if let Some(held) = held
             && reader.state().head.lease > held
@@ -1102,19 +1605,32 @@ impl Inner {
                 message: FENCED_ON_REOPEN.to_string(),
             });
         }
-        let generation = reader
-            .state()
-            .head
-            .lease
-            .checked_add(1)
-            .ok_or_else(|| invalid("catalog lease exhausted"))?;
+        let generation = match generation {
+            // The head refuses a takeover at or below its generation; checked
+            // here first so a later holder's head reads as fenced, not failed.
+            Some(generation) if reader.state().head.lease >= generation => {
+                return Err(CatalogError::InvalidOperationNoSource {
+                    message: FENCED_ON_REOPEN.to_string(),
+                });
+            }
+            Some(generation) => generation,
+            None => reader
+                .state()
+                .head
+                .lease
+                .checked_add(1)
+                .ok_or_else(|| invalid("catalog lease exhausted"))?,
+        };
         let mut writer =
             Writer::take_over(Arc::clone(&store), prefix.clone(), config.log, generation)
                 .await
                 .map_err(invalid)?;
         writer.set_attempt_horizon(config.attempt_horizon);
         // Takeover fences the old writer. If it committed during replay,
-        // rebuild from that fenced head before acknowledging the open.
+        // rebuild from that fenced head before acknowledging the open. Without
+        // a commit in between, the takeover replaced the version the history
+        // was read at, so an attempt that history does not show landed can no
+        // longer land.
         if writer.state().head.commit != reader.state().head.commit
             || writer.state().head.incarnation != reader.state().head.incarnation
         {
@@ -1128,9 +1644,10 @@ impl Inner {
                     "catalog changed during takeover; reopen the catalog",
                 ));
             }
+            landed = carried_landed(&dataset, &fenced, &opened, carried);
             replayed = replay_state(opened)?;
         }
-        Ok(Self::assemble(
+        let (inner, summary) = Self::assemble(
             store,
             prefix,
             config,
@@ -1138,7 +1655,8 @@ impl Inner {
             anchor,
             dataset,
             (Head::Writer(Box::new(writer)), generation, replayed),
-        ))
+        );
+        Ok((inner, summary, landed))
     }
     /// Whether a background task has to bring this log back.
     pub(super) fn needs_recovery(&self) -> bool {
@@ -1148,8 +1666,36 @@ impl Inner {
     /// the committed state of a fenced one.
     pub(super) async fn recover(&mut self) -> CatalogResult<()> {
         match self.stop {
+            // Under a writer lease, the log follows what committed as a
+            // replica, and its unit takes every member over again at a new
+            // generation at its next renewal.
+            Some(Stop::Unresolved) if self.retake == super::Retake::ByLease => {
+                // The lease's takeover settles the attempt: it moves the head
+                // to a new generation, so a copy of it can no longer land.
+                self.unresolved_attempt = None;
+                self.reload_committed(self.stop_message(Stop::Unresolved))
+                    .await?;
+                tracing::info!(
+                    "{} read its state back after an unconfirmed change, and resumes writing once its writer lease takes it over again.",
+                    subject(&self.dataset)
+                );
+                Ok(())
+            }
             Some(Stop::Unresolved) => {
-                let held = self.writer()?.state().head.lease;
+                // The generation this writer took the log over at, not the
+                // lease in the state it last read: reading the head records its
+                // state, which may be another writer's, here or in an earlier
+                // attempt at this recovery, and the reopen must not take that
+                // generation as its own.
+                let held = self.writer()?.generation();
+                if self.resolve_unresolved_attempt(held).await? {
+                    tracing::info!(
+                        "{} read its state back after an unconfirmed change and accepts changes again.",
+                        subject(&self.dataset)
+                    );
+                    return Ok(());
+                }
+                let carried = self.carried_attempt();
                 let reopened = Self::open(
                     Arc::clone(&self.reader.store),
                     self.reader.prefix.clone(),
@@ -1157,16 +1703,41 @@ impl Inner {
                     self.immediate,
                     self.reader.anchor.clone(),
                     Arc::clone(&self.dataset),
+                    None,
                     Some(held),
+                    carried.as_ref(),
                 )
                 .await;
                 match reopened {
-                    Ok((mut reopened, _)) => {
+                    Ok((mut reopened, _, carried_landed)) => {
                         reopened.data_writes = self.data_writes.clone();
+                        reopened.retake = self.retake;
+                        // This recovery keeps running until it succeeds: a
+                        // reopened state that stops again must not start
+                        // another one when its lease returns.
+                        reopened.recovering = self.recovering;
                         // Changes buffered but never committed were never
                         // acknowledged; the reopened state is what committed.
+                        // The scopes that buffered them learn they were dropped.
+                        // The reopen took the log over at a new generation, so
+                        // the unknown commit can no longer land, and the
+                        // history it replayed tells whether it did.
+                        let message = self.stop_message(Stop::Unresolved);
+                        self.drop_unconfirmed(message, carried_landed);
                         *self = reopened;
-                        self.resolve_decided_transactions().await?;
+                        // A prepared transaction whose decision cannot be read
+                        // yet keeps the log stopped, so the next retry reopens
+                        // and resolves it again; no other path resolves a
+                        // transaction its coordinator left to this log. A
+                        // failed `Resolve` commit has stopped the log already
+                        // (unresolved, or fenced and now a replica), and that
+                        // stop stands.
+                        if let Err(error) = self.resolve_decided_transactions().await {
+                            if self.stop.is_none() {
+                                self.stop = Some(Stop::Unresolved);
+                            }
+                            return Err(error);
+                        }
                         tracing::info!(
                             "{} read its state back after an unconfirmed change and accepts changes again.",
                             subject(&self.dataset)
@@ -1178,13 +1749,60 @@ impl Inner {
                     {
                         self.stop = Some(Stop::Fenced);
                         tracing::info!("{}", fenced_message(&self.dataset));
-                        self.reload_committed().await
+                        self.reload_committed(fenced_message(&self.dataset)).await
                     }
                     Err(error) => Err(error),
                 }
             }
-            Some(Stop::Fenced) => self.reload_committed().await,
+            Some(Stop::Fenced) => self.reload_committed(fenced_message(&self.dataset)).await,
             _ => Ok(()),
+        }
+    }
+    /// Learn from the head whether the commit whose outcome stopped the log
+    /// landed: one read of the head once the store answers. `Ok(true)` when it
+    /// was accepted and the head still ends at it, at the generation `held`
+    /// this writer holds: its record is already applied, so the log accepts
+    /// changes again with nothing read back. `Ok(false)` otherwise, and the log is
+    /// reopened from what committed: no attempt is known, it was rejected or
+    /// fenced (another instance moved the head), the head no longer holds the
+    /// evidence to tell (past the horizon an attempt is never retried), or the
+    /// head has not moved. The attempt is never sent again here: its caller was
+    /// told the outcome is unknown and may have dropped what it wrote, so the
+    /// reopen takes the log over at a new generation, after which a copy of the
+    /// attempt still in flight can no longer land. `Err`, keeping the attempt,
+    /// while the head cannot be read.
+    async fn resolve_unresolved_attempt(&mut self, held: u64) -> CatalogResult<bool> {
+        let Some(unresolved) = self.unresolved_attempt.take() else {
+            return Ok(false);
+        };
+        match self.writer_mut()?.observe(&unresolved.attempt).await {
+            Ok(Some(Outcome::Accepted { commit })) => {
+                // Only a head that still ends at this commit, at the generation
+                // this writer holds, is this writer's state with the commit
+                // applied. One another writer moved since, by taking the log
+                // over or committing after it, holds changes this state lacks:
+                // the reopen reads them, and finds this writer fenced.
+                let current = &self.writer()?.state().head;
+                if current.commit != commit || current.lease != held {
+                    return Ok(false);
+                }
+                // A prepared transaction may have been decided while this log
+                // could not answer: a coordinator that could not learn this
+                // log's vote aborts and leaves it to this log. Only the reopen
+                // resolves prepared transactions from their decisions.
+                if !self.reader.state.prepared.is_empty() {
+                    return Ok(false);
+                }
+                self.accepted(commit, unresolved.record).await;
+                Ok(true)
+            }
+            Ok(None | Some(Outcome::Rejected | Outcome::Fenced { .. } | Outcome::Unresolved)) => {
+                Ok(false)
+            }
+            Err(error) => {
+                self.unresolved_attempt = Some(unresolved);
+                Err(invalid(error))
+            }
         }
     }
     /// Apply the recorded outcome of every transaction across datasets the
@@ -1225,46 +1843,106 @@ impl Inner {
         Ok(())
     }
     /// Replace the state with the log's committed state, without taking the log
-    /// over: a fenced log's reads then show only what committed.
-    pub(super) async fn reload_committed(&mut self) -> CatalogResult<()> {
+    /// over: a fenced log's reads then show only what committed. A scope whose
+    /// buffered change is dropped learns it with `message`, unless the commit
+    /// that carried it tells it more.
+    pub(super) async fn reload_committed(&mut self, message: String) -> CatalogResult<()> {
         // Another instance writes the log: send no further data write, then
         // follow its commits from what is committed now.
         self.data_writes.set(false);
-        self.reread_as_replica().await?;
-        self.pending.clear();
+        let carried = self.carried_attempt();
+        let carried_landed = self.reread_as_replica(carried.as_ref()).await?;
+        // Unless another writer's takeover fenced it, a commit the history
+        // does not show landed may still land: nothing took the log over here.
+        // Its scopes are told it did not, which changes nothing for them: this
+        // log, now a replica, refuses their acknowledgement points either way.
+        self.drop_unconfirmed(message, carried_landed);
         self.stop = Some(Stop::Replica);
         self.config.access = Access::Replica;
         Ok(())
     }
 
-    /// Take the log over as its writer, from a replica: the same open a
-    /// writer does at startup, which raises the head's generation so the
-    /// previous writer's next commit fails, then replays what committed.
-    async fn become_writer(&mut self) -> CatalogResult<()> {
+    /// Take the log over as its writer at `generation` (the head's next when
+    /// `None`): the same open a writer does at startup, which raises the
+    /// head's generation so the previous writer's next commit fails, then
+    /// replays what committed. Data writes stay as they are; whoever holds the
+    /// writer lease opens them.
+    async fn become_writer(&mut self, generation: Option<u64>) -> CatalogResult<()> {
         let mut config = self.config;
         config.access = Access::Writer;
-        let (writer, _) = Self::open(
+        let carried = self.carried_attempt();
+        let (writer, _, carried_landed) = Self::open(
             Arc::clone(&self.reader.store),
             self.reader.prefix.clone(),
             config,
             self.immediate,
             self.reader.anchor.clone(),
             Arc::clone(&self.dataset),
+            generation,
             None,
+            carried.as_ref(),
         )
         .await?;
         let mut writer = writer;
         writer.data_writes = self.data_writes.clone();
+        writer.retake = self.retake;
         writer.revision = self.revision + 1;
+        // The takeover moved the head to a new generation, so a commit whose
+        // outcome is unknown can no longer land, and the history it replayed
+        // tells whether it did.
+        self.drop_unconfirmed(not_writer_message(&self.dataset), carried_landed);
         *self = writer;
-        self.resolve_decided_transactions().await?;
-        // Data writes are allowed only once the head is this instance's.
-        self.data_writes.set(true);
-        Ok(())
+        self.resolve_decided_transactions().await
+    }
+
+    /// The prepared attempt of the commit whose outcome is unknown, if it
+    /// was prepared.
+    fn carried_attempt(&self) -> Option<object_store_occ::headlog::PreparedAttempt> {
+        self.unconfirmed
+            .as_ref()
+            .and_then(|unconfirmed| unconfirmed.attempt.clone())
+    }
+
+    /// Drop every buffered change, and the changes a commit that did not land
+    /// carried, telling each deferred scope that buffered any of them
+    /// ([`crate::catalog::ScopeChanges`]): the log goes on from what committed.
+    /// A scope learns it with the error the carrying commit's caller got, or
+    /// with `message` when no commit carried its changes.
+    ///
+    /// `carried_landed` is whether the history the log goes on from shows the
+    /// commit whose outcome is unknown landed ([`carried_landed`]): one that
+    /// landed keeps its changes, in that history, and its scopes learn
+    /// nothing. Otherwise its scopes learn their changes were dropped, as they
+    /// do when the history no longer holds the evidence. Nothing here waits,
+    /// so the scopes are told in the same step that installs that history.
+    fn drop_unconfirmed(&mut self, message: String, carried_landed: bool) {
+        let unconfirmed = self.unconfirmed.take();
+        let pending_message = unconfirmed
+            .as_ref()
+            .map_or(message, |unconfirmed| unconfirmed.message.clone());
+        for buffer in std::mem::take(&mut self.pending) {
+            for scope in buffer.scopes {
+                scope.dropped_by(&pending_message);
+            }
+        }
+        let Some(unconfirmed) = unconfirmed else {
+            return;
+        };
+        if !carried_landed {
+            for scope in unconfirmed.scopes {
+                scope.dropped_by(&unconfirmed.message);
+            }
+        }
     }
     /// The error a caller gets from a log stopped for `stop`.
     fn stopped(&self, stop: Stop) -> CatalogError {
-        let message = match stop {
+        CatalogError::InvalidOperationNoSource {
+            message: self.stop_message(stop),
+        }
+    }
+    /// What [`Self::stopped`] says.
+    pub(super) fn stop_message(&self, stop: Stop) -> String {
+        match stop {
             Stop::Unresolved => format!(
                 "{} is reading its state back after a change whose outcome is unknown, so it accepts no change until that finishes; retry shortly.",
                 subject(&self.dataset)
@@ -1272,8 +1950,7 @@ impl Inner {
             Stop::Fenced => fenced_message(&self.dataset),
             Stop::Refused => refused_change_message(&self.dataset, "see the earlier error"),
             Stop::Replica => replica_change_message(&self.dataset),
-        };
-        CatalogError::InvalidOperationNoSource { message }
+        }
     }
     /// `Err` when this log accepts no change.
     pub(super) fn ensure_accepting(&self) -> CatalogResult<()> {
@@ -1282,6 +1959,47 @@ impl Inner {
             Some(stop) => Err(self.stopped(stop)),
         }
     }
+}
+
+/// A log's content-addressed blob store. A blob is stored under the hash of
+/// its bytes and never changes, so it can be uploaded before the commit that
+/// references it; one whose commit fails is left unreferenced.
+pub(super) struct Blobs {
+    store: Arc<dyn ObjectStore>,
+    prefix: Path,
+}
+
+impl Blobs {
+    /// Store `bytes`, returning the reference a record names them by.
+    pub(super) async fn put(&self, bytes: &[u8]) -> CatalogResult<ObjRef> {
+        let reference = ObjRef::of(bytes);
+        let path = self
+            .prefix
+            .clone()
+            .join("objects")
+            .join("blobs")
+            .join(blake3::hash(bytes).to_hex().as_str());
+        self.store
+            .put(&path, bytes::Bytes::copy_from_slice(bytes).into())
+            .await
+            .map_err(invalid)?;
+        Ok(reference)
+    }
+}
+
+/// The action that sets `stats`, whose blobs are stored as `blob` and `ndv`.
+pub(super) fn table_stats_action(
+    stats: &TableStatistics,
+    blob: ObjRef,
+    ndv: Option<ObjRef>,
+) -> Action {
+    Action::new(Kind::SetTableStats(proto::SetTableStats {
+        table_id: stats.table_id.clone(),
+        blob: Some(blob),
+        ndv,
+        num_rows: stats.num_rows,
+        exact: stats.num_rows_exact,
+    }))
 }
 
 /// The refusal [`Inner::open`] returns when another instance holds a newer lease.
@@ -1320,18 +2038,25 @@ impl Inner {
                     prefix.clone(),
                     config.retain_below_floor,
                 ))),
-                reader: DatasetStateReader::from_state(state, store, prefix).with_anchor(anchor),
+                reader: Arc::new(
+                    DatasetStateReader::from_state(state, store, prefix).with_anchor(anchor),
+                ),
                 head,
                 revision: 0,
+                followed_revisions: std::collections::VecDeque::new(),
                 reread: false,
                 data_writes: crate::catalog::DataWriteGate::closed(),
                 stop,
                 recovering: false,
+                unresolved_attempt: None,
+                unconfirmed: None,
+                retake: super::Retake::Reopen,
                 dataset,
                 config,
                 floor_state,
                 since_floor,
                 staged_checkpoint: 0,
+                checkpoint_upload: None,
                 pending: Vec::new(),
                 immediate,
             },
@@ -1364,53 +2089,156 @@ impl Inner {
 
     /// On a replica, apply the commits the writer made since this log last
     /// read its head: one conditional GET when nothing changed. Returns the
-    /// log's revision afterwards. The writer's own state is always current.
-    pub(super) async fn follow(&mut self) -> CatalogResult<u64> {
+    /// log's revision afterwards, and when the writer built the oldest record
+    /// after revision `served` to commit it. The writer's own state is current
+    /// while its data-write gate is open; once the gate has closed, see
+    /// [`Self::confirm_writer_current`].
+    pub(super) async fn follow(
+        &mut self,
+        served: u64,
+    ) -> CatalogResult<crate::catalog::FollowedCommits> {
+        if matches!(self.head, Head::Writer(_)) {
+            return self.confirm_writer_current(served).await;
+        }
         let Head::Replica(reader) = &mut self.head else {
-            return Ok(self.revision);
+            return Ok(self.followed(served));
         };
         let poll = if self.reread {
             Poll::Reopen
         } else {
-            reader.poll().await.map_err(invalid)?
+            reader.poll().await.map_err(super::read_failure)?
         };
         match poll {
             Poll::Unchanged => {}
             Poll::Records(entries) => {
                 if entries.is_empty() {
-                    return Ok(self.revision);
+                    return Ok(self.followed(served));
                 }
+                let oldest =
+                    Self::oldest_committed(&entries).unwrap_or_else(|| reader.published_ms());
                 self.revision += 1;
-                if let Err(error) = Self::apply_followed(&mut self.reader.state, entries) {
+                self.note_followed_revision(oldest);
+                // Applied to a copy, so the state published for reads holds
+                // either none of the batch or all of it.
+                let mut state = self.reader.state.clone();
+                if let Err(error) = Self::apply_followed(&mut state, entries) {
                     self.reread = true;
                     return Err(error);
                 }
+                Arc::make_mut(&mut self.reader).state = state;
             }
             Poll::Reopen => {
                 // The writer checkpointed past this replica's cursor and the
                 // records in between may be collected, or a batch failed to
                 // apply after changing part of the state: read the log again.
-                self.reread_as_replica().await?;
+                self.reread_as_replica(None).await?;
                 self.reread = false;
             }
         }
-        Ok(self.revision)
+        Ok(self.followed(served))
+    }
+
+    /// A writer's state is current while its data-write gate is open: no other
+    /// instance takes the log over before the gate closes, a margin ahead of
+    /// the lease. Once it has closed (the lease lapsed before a renewal, or was
+    /// handed back) another instance may have taken over and committed, so the
+    /// writer reads the shared head: unchanged, its state is still current;
+    /// changed, it reads what committed and serves it as a replica until it
+    /// holds the lease again. A head it cannot read fails the query rather
+    /// than answer from a state it could not confirm.
+    async fn confirm_writer_current(
+        &mut self,
+        served: u64,
+    ) -> CatalogResult<crate::catalog::FollowedCommits> {
+        let Head::Writer(writer) = &self.head else {
+            return Ok(self.followed(served));
+        };
+        if self.data_writes.allows() {
+            return Ok(self.followed(served));
+        }
+        let Some(head) = writer.changed_head().await.map_err(super::read_failure)? else {
+            return Ok(self.followed(served));
+        };
+        let taken_over = head.lease > writer.state().head.lease;
+        self.reload_committed(fenced_message(&self.dataset)).await?;
+        if taken_over {
+            tracing::info!("{}", super::handed_over_message(&self.dataset, None));
+        }
+        Ok(self.followed(served))
+    }
+
+    /// When the writer built the oldest of `entries` to commit it, among records
+    /// whose writers recorded that time.
+    fn oldest_committed(entries: &[object_store_occ::headlog::RecordWithCommit]) -> Option<u64> {
+        let mut oldest = None;
+        for entry in entries {
+            for payload in Group::decode(entry.record.payload.clone()).ok()?.payloads {
+                let record = Record::decode(payload).ok()?;
+                if record.committed_unix_ms > 0 {
+                    oldest = Some(oldest.map_or(record.committed_unix_ms, |ms: u64| {
+                        ms.min(record.committed_unix_ms)
+                    }));
+                }
+            }
+        }
+        oldest
+    }
+
+    /// Remember when the writer built the current revision's oldest record to
+    /// commit it, at `oldest_ms`.
+    fn note_followed_revision(&mut self, oldest_ms: u64) {
+        if self.followed_revisions.len() >= super::FOLLOWED_REVISIONS_KEPT {
+            self.followed_revisions.pop_front();
+        }
+        self.followed_revisions
+            .push_back((self.revision, oldest_ms));
+    }
+
+    /// The revision, and when the writer built the oldest unserved record to
+    /// commit it, for a table serving revision `served`.
+    fn followed(&self, served: u64) -> crate::catalog::FollowedCommits {
+        let oldest_unserved_ms = if served == self.revision {
+            None
+        } else {
+            self.followed_revisions
+                .iter()
+                .find(|(revision, _)| *revision > served)
+                .or_else(|| self.followed_revisions.back())
+                .map(|(_, ms)| *ms)
+        };
+        crate::catalog::FollowedCommits {
+            revision: self.revision,
+            oldest_unserved_ms,
+        }
     }
 
     /// Read the committed log again from its head and follow it from there as
     /// a replica.
-    async fn reread_as_replica(&mut self) -> CatalogResult<()> {
+    /// Whether the history read shows `carried` landed ([`carried_landed`]).
+    async fn reread_as_replica(
+        &mut self,
+        carried: Option<&object_store_occ::headlog::PreparedAttempt>,
+    ) -> CatalogResult<bool> {
         let (reader, opened) =
             Reader::open(Arc::clone(&self.reader.store), self.reader.prefix.clone())
                 .await
-                .map_err(invalid)?;
+                .map_err(super::read_failure)?;
+        let landed = carried_landed(&self.dataset, &reader, &opened, carried);
+        // The records after the floor carry their commit times. Commits folded
+        // into the checkpoint are older, so a lag measured from these is a
+        // lower bound.
+        let oldest =
+            Self::oldest_committed(&opened.records).unwrap_or_else(|| reader.published_ms());
         let replayed = replay_state(opened)?;
-        self.reader.state = replayed.state;
+        self.replace_state(replayed.state);
         self.revision += 1;
+        self.note_followed_revision(oldest);
         self.floor_state = replayed.floor_state;
         self.since_floor = replayed.since_floor;
+        // An upload staged from the replaced floor state is not recorded.
+        self.checkpoint_upload = None;
         self.head = Head::Replica(Box::new(reader));
-        Ok(())
+        Ok(landed)
     }
 
     /// Apply records followed from the writer, in order.
@@ -1434,5 +2262,273 @@ impl Inner {
 fn replica_error(dataset: &str) -> CatalogError {
     CatalogError::InvalidOperationNoSource {
         message: replica_change_message(dataset),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::unit::Units;
+    use super::super::{LeaseSettings, WriteUnits};
+    use super::{Access, Arc, DatasetStateReader, Domain, NativeCatalogConfig};
+    use object_store::{ObjectStore, memory::InMemory, path::Path};
+    use parking_lot::Mutex;
+
+    const KEY: &str = "cdc-checkpoint";
+    const REPLICA_VALUE: &[u8] = b"replica-state";
+    const LATEST_VALUE: &[u8] = b"log-latest";
+
+    fn leased_config(identity: &'static str) -> NativeCatalogConfig {
+        NativeCatalogConfig {
+            access: Access::Leased(LeaseSettings {
+                duration: std::time::Duration::from_secs(60),
+                identity: Some(identity),
+                process: None,
+            }),
+            ..NativeCatalogConfig::default()
+        }
+    }
+
+    fn value(reader: &DatasetStateReader) -> Option<Vec<u8>> {
+        reader
+            .state
+            .positions
+            .get(&(KEY.to_string(), String::new()))
+            .cloned()
+    }
+
+    /// The two instances' write units, kept alive while the test runs: a unit
+    /// whose instance shut down takes nothing over.
+    struct Instances {
+        replica: Arc<Domain>,
+        _units: [Arc<Units>; 2],
+        _writer: Arc<Domain>,
+    }
+
+    fn units(store: &Arc<dyn ObjectStore>, identity: &'static str) -> Arc<Units> {
+        Units::new(
+            Arc::clone(store),
+            Path::from("leases"),
+            LeaseSettings {
+                duration: std::time::Duration::from_secs(60),
+                identity: Some(identity),
+                process: None,
+            },
+            WriteUnits::default(),
+            Arc::from("s3://bucket/state"),
+        )
+    }
+
+    /// A replica whose writer handed its lease back after committing
+    /// [`LATEST_VALUE`], while the replica still publishes [`REPLICA_VALUE`].
+    async fn replica_ready_to_take_over() -> Instances {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = Path::from("catalog");
+        let writer_units = units(&store, "writer");
+        let replica_units = units(&store, "replica");
+        let writer = Arc::new(
+            Domain::create_with_config(
+                Arc::clone(&store),
+                prefix.clone(),
+                leased_config("writer"),
+                true,
+                None,
+                "orders",
+                Some(&writer_units),
+            )
+            .await
+            .expect("create writer"),
+        );
+        writer.join_unit().await;
+        writer
+            .set_sidecar_value(KEY, Some(REPLICA_VALUE.to_vec()))
+            .await
+            .expect("record the state the replica opens");
+
+        let replica = Arc::new(
+            Domain::open_with_config(
+                store,
+                prefix,
+                leased_config("replica"),
+                true,
+                None,
+                "orders",
+                Some(&replica_units),
+            )
+            .await
+            .expect("open replica"),
+        );
+        replica.join_unit().await;
+        assert_eq!(
+            value(&replica.read().await.expect("publish replica state")),
+            Some(REPLICA_VALUE.to_vec())
+        );
+
+        writer
+            .set_sidecar_value(KEY, Some(LATEST_VALUE.to_vec()))
+            .await
+            .expect("advance the writer state");
+        writer
+            .unit
+            .as_ref()
+            .expect("a leased log has a unit")
+            .hand_over(None)
+            .await;
+        Instances {
+            replica,
+            _units: [writer_units, replica_units],
+            _writer: writer,
+        }
+    }
+
+    /// Renew the replica's unit lease, which the writer handed back, so the
+    /// replica takes every member over.
+    async fn take_over(replica: &Domain) {
+        replica
+            .unit
+            .as_ref()
+            .expect("a leased log has a unit")
+            .keep()
+            .await;
+    }
+
+    #[tokio::test]
+    async fn writer_publication_never_exposes_replica_state_as_writer_state() {
+        let instances = replica_ready_to_take_over().await;
+        let replica = &instances.replica;
+        let observed = Arc::new(Mutex::new(None));
+        let observed_in_hook = Arc::clone(&observed);
+        *replica.inner.between_role_and_state.lock() = Some(Box::new(move |slot| {
+            *observed_in_hook.lock() = Some(slot.published_by_writer().as_deref().and_then(value));
+        }));
+
+        take_over(replica).await;
+        assert_eq!(
+            observed.lock().clone(),
+            Some(None),
+            "the role transition exposed the replica's published state as writer state"
+        );
+        assert_eq!(
+            replica.sidecar_value(KEY).await.expect("read writer state"),
+            Some(LATEST_VALUE.to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn takeover_opens_data_writes_after_publishing_writer_state() {
+        let instances = replica_ready_to_take_over().await;
+        let replica = &instances.replica;
+        let observed = Arc::new(Mutex::new(None));
+        let observed_in_hook = Arc::clone(&observed);
+        let gate = replica.data_writes.clone();
+        *replica.inner.after_writer_gate_open.lock() = Some(Box::new(move |slot| {
+            *observed_in_hook.lock() =
+                Some((gate.allows(), slot.published().as_deref().and_then(value)));
+        }));
+
+        take_over(replica).await;
+        assert_eq!(
+            observed.lock().clone(),
+            Some((true, Some(LATEST_VALUE.to_vec()))),
+            "the data-write gate opened before the writer state was published"
+        );
+        assert_eq!(
+            value(&replica.read().await.expect("read published writer state")),
+            Some(LATEST_VALUE.to_vec())
+        );
+    }
+
+    /// A read waiting for the state behind a transaction's reservation, when
+    /// the reservation holder's commit leaves the log reading its state back:
+    /// the read answers within the read-back wait, with the stopped log's
+    /// error, rather than wait for the reservation to be released.
+    #[tokio::test]
+    async fn a_read_behind_a_reservation_is_bounded_once_the_log_reads_its_state_back() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let domain = Arc::new(
+            Domain::create_with_config(
+                store,
+                Path::from("catalog"),
+                NativeCatalogConfig {
+                    read_back_wait: std::time::Duration::from_millis(300),
+                    ..NativeCatalogConfig::default()
+                },
+                true,
+                None,
+                "orders",
+                None,
+            )
+            .await
+            .expect("create the log"),
+        );
+        domain
+            .set_sidecar_value(KEY, Some(LATEST_VALUE.to_vec()))
+            .await
+            .expect("commit");
+        let reservation = domain.inner.reserve().await;
+        let mut read = Box::pin(async { domain.read().await.map(|_| ()) });
+        // Polled once: the read has found the log serving and waits for the
+        // state behind the reservation.
+        assert!(
+            futures::poll!(read.as_mut()).is_pending(),
+            "the read waits behind the reservation"
+        );
+        let mut initialization = Box::pin(domain.read_for_initialization());
+        assert!(
+            futures::poll!(initialization.as_mut()).is_pending(),
+            "initialization waits while committed state is reserved"
+        );
+        {
+            // The holder's commit leaves the log reading its state back; the
+            // recovery is kept from running, as one waiting on storage would be.
+            let mut lease = domain.inner.take_reserved().await;
+            lease.stop = Some(super::super::Stop::Unresolved);
+            lease.recovering = true;
+        }
+        assert!(
+            matches!(
+                futures::poll!(initialization.as_mut()),
+                std::task::Poll::Ready(Err(crate::CatalogError::StateRecoveryPending { .. }))
+            ),
+            "initialization observes recovery beginning while it was queued"
+        );
+        let started = std::time::Instant::now();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .expect("the read answers within the read-back wait, not when the reservation ends");
+        let error = read.expect_err("the log is reading its state back");
+        assert!(
+            matches!(&error, crate::CatalogError::StateRecoveryPending { .. }),
+            "a blocked read reports typed pending recovery, not a permanent configuration error: {error}"
+        );
+        assert!(
+            error.to_string().contains("is reading its state back"),
+            "the stopped log's error: {error}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "answered after {:?}",
+            started.elapsed()
+        );
+        drop(reservation);
+
+        let fenced_message = {
+            let mut lease = domain.inner.take().await;
+            lease.stop = Some(super::super::Stop::Fenced);
+            lease.stop_message(super::super::Stop::Fenced)
+        };
+        let fenced = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            domain.read_for_initialization().await.map(|_| ())
+        })
+        .await
+        .expect("fenced initialization keeps the bounded read deadline")
+        .expect_err("the fenced state is not readable");
+        assert_eq!(
+            fenced.to_string(),
+            format!("Invalid operation: {fenced_message}")
+        );
+        assert!(matches!(
+            fenced,
+            crate::CatalogError::InvalidOperationNoSource { .. }
+        ));
     }
 }

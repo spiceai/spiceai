@@ -87,11 +87,13 @@ pub mod deletion_index;
 pub(crate) mod deletion_strategy;
 pub(crate) mod deletion_yield;
 pub mod delta_encoding;
+mod exact_decimal_cast;
 pub(crate) mod fadvise_tier;
 pub(crate) mod file_digest;
 pub(crate) mod file_pruning;
 mod first_load_pk;
 pub(crate) mod fsync_tier;
+pub(crate) mod hand_over;
 pub(crate) mod inlined_cache;
 pub(crate) mod key_conflicts;
 pub(crate) mod lookup_index;
@@ -107,6 +109,7 @@ pub(crate) mod on_conflict;
 pub mod orphan_sweep;
 pub(crate) mod overwrite;
 pub(crate) mod overwrite_postpass;
+pub mod partition_key;
 pub mod partitioned_wal;
 pub(crate) mod pk_deletion_mode;
 pub(crate) mod pk_index;
@@ -122,6 +125,7 @@ pub(crate) mod scan_file_statistics;
 #[cfg(test)]
 mod seq_shift_bench;
 pub(crate) mod sink;
+pub(crate) mod sorted_runs;
 pub(crate) mod staged_upsert;
 pub(crate) mod staging_wal;
 pub(crate) mod streaming;
@@ -150,6 +154,7 @@ pub use compaction::{
     set_compaction_runtime_env, set_compaction_runtime_handle,
 };
 pub use context::CayenneContext;
+pub use hand_over::WritePermit;
 pub use mem_tier::SlotAdvancer;
 pub use mem_tier_budget::{
     clear_global_mem_tier_pool_account, global_mem_tier_pool_account_bytes, global_mem_tier_total,
@@ -177,7 +182,7 @@ pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedSt
 pub use table::{
     CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder, FileDeletionHold,
     IndexPersistence, LastSmallFileCompactPath, LookupIndexSnapshotHold,
-    PreparedAppendSnapshotPublish, ScanViewReuse, SnapshotDirPins,
+    PreparedAppendSnapshotPublish, ScanViewReuse, SnapshotDirPins, replica_lags,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{
@@ -205,6 +210,13 @@ pub enum Error {
     /// Catalog operation failed (DB commit, sequence increment, partition ops).
     #[snafu(display("{source}"))]
     Catalog { source: CatalogError },
+
+    /// A query of a dataset in the object-native location could not read its
+    /// state or files (see [`crate::dataset_storage::QueryReadError`]).
+    #[snafu(display("{source}"))]
+    QueryRead {
+        source: crate::dataset_storage::QueryReadError,
+    },
 
     /// `DataFusion` plan/execution error (scan, sort, insert, listing table ops).
     #[snafu(transparent)]
@@ -241,6 +253,23 @@ pub enum Error {
     /// An accelerator option is incompatible with the table schema.
     #[snafu(display("Invalid configuration for table '{table}': {message}"))]
     InvalidConfiguration { table: String, message: String },
+
+    /// A table is opened with a partition key other than the one it records.
+    /// The accelerator words it for the dataset; this text names the table.
+    #[snafu(display(
+        "Failed to open table '{table}': its files are partitioned by [{}], but it is configured to partition by [{}]. A table's partition key cannot change in place, so the table must be rebuilt with the new key",
+        stored.join(", "),
+        configured.join(", ")
+    ))]
+    PartitionKeyChanged {
+        table: String,
+        /// The key the table records, as `partition_by` entries
+        /// ([`crate::metadata::partition_by_entry`]); empty when it has none.
+        stored: Vec<String>,
+        /// The key it was opened with, as `partition_by` entries; empty when it
+        /// has none.
+        configured: Vec<String>,
+    },
 
     /// A `mode: memory` (in-RAM) table reached its configured memory limit. Memory
     /// mode never spills to disk, so the write is rejected rather than silently
@@ -303,6 +332,12 @@ pub enum Error {
     /// table can be used.
     #[snafu(display("Table '{table}' may be in an inconsistent state: {message}"))]
     IncompleteWrite { table: String, message: String },
+
+    /// A transaction across datasets whose outcome Spice could not learn: it
+    /// committed on all of them or on none. The message names the datasets,
+    /// what each refuses until Spice learns the outcome, and the cause.
+    #[snafu(display("{message}"))]
+    TransactionOutcomeUnknown { message: String },
 
     /// Operation is not yet implemented.
     #[snafu(display("Unsupported operation: {operation}"))]
@@ -2741,11 +2776,11 @@ mod tests {
         if let Some((release, scan)) = parked {
             release.send(()).expect("release captured cold scan");
             let batches = scan.await.expect("old cold task");
-            let (precision, scale, first, second) = if park_refill {
-                (14, 4, 1_234_500_i128, 6_789_000_i128)
-            } else {
-                (10, 2, 12_345_i128, 67_890_i128)
-            };
+            // Both scans entered `scan` at the old schema. One parked on the
+            // manifest refill captures its view after the evolution, at the
+            // evolved schema, and is conformed back to the schema it was
+            // planned against; one parked after capturing reads the old one.
+            let (precision, scale, first, second) = (10, 2, 12_345_i128, 67_890_i128);
             let mut values = Vec::new();
             for batch in batches {
                 assert_eq!(batch.column(0).null_count(), 0);

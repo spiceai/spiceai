@@ -79,6 +79,7 @@ use crate::persistent::cache::CachedVortexMetadata;
 use crate::persistent::cache::cache_footer;
 use crate::persistent::cache::can_cache_footer_after_open;
 use crate::persistent::deferred_projection::DeferredProjectionReader;
+use crate::persistent::format::file_with_footer_bounds_for_pruning;
 use crate::persistent::key_blocks;
 use crate::persistent::reader::VortexReaderFactory;
 use crate::persistent::segment_cache::SharedSegmentCache;
@@ -268,7 +269,7 @@ impl FileOpener for VortexOpener {
                     FilePruner::try_new(
                         Arc::clone(&predicate),
                         &unified_file_schema,
-                        &file,
+                        &file_with_footer_bounds_for_pruning(&file),
                         Count::default(),
                     )
                 });
@@ -287,7 +288,7 @@ impl FileOpener for VortexOpener {
                 .with_metrics_registry(Arc::clone(&metrics_registry))
                 .with_labels(labels);
 
-            if let Some(segment_cache) = segment_cache {
+            if let Some(segment_cache) = segment_cache.as_ref() {
                 open_opts = open_opts.with_segment_cache(segment_cache.for_path(
                     Arc::clone(&object_store_url),
                     file.object_meta.location.clone(),
@@ -319,11 +320,15 @@ impl FileOpener for VortexOpener {
             // `synthetic_object_meta`) is only ever rewritten under a new
             // path, so the size-and-mtime validity check cannot serve a stale
             // footer; a listing with real store mtimes invalidates on change.
-            // Preserve the uncached open when its initial read also supplies
+            // Vortex puts complete segments covered by the initial read into a
+            // supplied segment cache before returning from `open_read`, so a
+            // cached footer can reuse those bytes. Without a segment cache,
+            // preserve the uncached open when its initial read also supplies
             // row data that a footer-only cache entry would leave out.
             if !footer_cached
                 && let Some(file_metadata_cache) = file_metadata_cache.as_ref()
-                && can_cache_footer_after_open(vxf.footer(), file.object_meta.size)
+                && (segment_cache.is_some()
+                    || can_cache_footer_after_open(vxf.footer(), file.object_meta.size))
             {
                 cache_footer(
                     file_metadata_cache,
@@ -668,7 +673,12 @@ impl FileOpener for VortexOpener {
                     // multiplies by `available_parallelism`, which reports the
                     // machine's cores rather than the share a cgroup granted, so
                     // neither the charge nor the cap would mean what it says.
-                    scan_builder = scan_builder.with_absolute_concurrency(concurrency);
+                    //
+                    // Clamped to at least 1: the field is public, so a caller can set
+                    // `Some(0)` without going through `resolve_scan_concurrency`. Vortex
+                    // panics on a zero split concurrency at our pin and, upstream, stalls
+                    // the scan instead (vortex-data/vortex#11834).
+                    scan_builder = scan_builder.with_absolute_concurrency(concurrency.max(1));
                 }
 
                 scan_builder
@@ -1321,6 +1331,39 @@ mod tests {
         let num_rows = data.iter().map(|rb| rb.num_rows()).sum::<usize>();
         assert_eq!((num_batches, num_rows), (0, 0));
 
+        Ok(())
+    }
+
+    /// A scan concurrency of 0 reaches the scan as 1 (vortex-data/vortex#11834).
+    ///
+    /// `VortexOpener::scan_concurrency` is a public `Option<usize>`, so a caller
+    /// can set `Some(0)` directly, bypassing `resolve_scan_concurrency`. Vortex
+    /// rejects or stalls on a zero split concurrency, so the opener must clamp it
+    /// to at least 1. The scan runs on its own task under a timeout, so a panic
+    /// or a stalled scan fails the test rather than hanging it.
+    #[tokio::test]
+    async fn zero_scan_concurrency_is_clamped_to_one() -> anyhow::Result<()> {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file_path = "zero_concurrency.vortex";
+        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)]))
+            .expect("test record batch should build");
+        let data_size =
+            write_arrow_to_vortex(Arc::clone(&object_store), file_path, batch.clone()).await?;
+
+        let table_schema = TableSchema::from(batch.schema());
+        let mut opener = make_opener(object_store, table_schema, None);
+        opener.scan_concurrency = Some(0);
+        let file = PartitionedFile::new(file_path.to_string(), data_size);
+
+        let scan =
+            tokio::spawn(async move { opener.open(file)?.await?.try_collect::<Vec<_>>().await });
+        let batches = tokio::time::timeout(std::time::Duration::from_secs(30), scan)
+            .await
+            .map_err(|_| anyhow::anyhow!("scan with scan_concurrency = 0 stalled"))?
+            .map_err(|err| anyhow::anyhow!("scan with scan_concurrency = 0 panicked: {err}"))??;
+
+        let num_rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert_eq!(num_rows, 3);
         Ok(())
     }
 

@@ -188,6 +188,18 @@ pub struct ReplicationParams {
     /// that depends on the hold lapsing is otherwise unreachable in under five
     /// minutes. Read from the params of whichever member opened the slot.
     pub unclaimed_reservation_grace: Duration,
+
+    /// The generated slot this dataset used before its slot was named for its
+    /// state location. `None` when there is no such slot: the dataset names its
+    /// slot explicitly (every copy shares that name), or its acceleration is
+    /// not shared through a state location.
+    ///
+    /// Internal, not a spicepod parameter. The connector sets it from
+    /// [`super::previous_slot::previous_slot_name`]. Once the location-scoped
+    /// slot is in place, attaching drops this slot if nothing consumes it, so
+    /// the source does not retain WAL for it; a rollback to the previous
+    /// release rebuilds from the source.
+    pub previous_slot: Option<String>,
 }
 
 impl ReplicationParams {
@@ -435,6 +447,21 @@ pub fn default_slot_name(dataset_name: &str) -> String {
     slot_name_for(dataset_name, util::instance_id::instance_id())
 }
 
+/// The default slot name for `dataset_name` whose acceleration instances share
+/// through the location identified by `shared_location_id`, when they do: one
+/// slot for every instance on that location, consumed by whichever writes the
+/// dataset, so adding a replica adds no slot and a takeover resumes the slot
+/// its predecessor consumed. The identity is recorded in the location itself,
+/// so every spelling of its URL names the same slot and another location never
+/// does. Without one, [`default_slot_name`]: a slot for this instance.
+#[must_use]
+pub fn default_slot_name_on(dataset_name: &str, shared_location_id: Option<&str>) -> String {
+    match shared_location_id {
+        Some(location_id) => slot_name_for(dataset_name, &format!("location:{location_id}")),
+        None => default_slot_name(dataset_name),
+    }
+}
+
 /// Build the slot name for `dataset_name` scoped to `instance_id` (the value
 /// that distinguishes one spiced instance from another sharing the same source
 /// database). Factored out as a pure function — the instance identity is passed
@@ -525,6 +552,35 @@ pub fn catalog_slot_name(catalog_name: &str) -> String {
     let catalog_hash = xxh3_short_hash_prefix(catalog_name, DATASET_HASH_LEN);
     let catalog = truncate_to_bytes(&sanitize(catalog_name), CATALOG_SLOT_NAME_PORTION_MAX);
     format!("{CATALOG_SLOT_PREFIX}{catalog}_{catalog_hash}")
+}
+
+/// Max sanitized-catalog-name bytes in a location-scoped catalog slot name:
+/// 63 − (14 prefix + 1 + 6 hash + 1 + 8 location hash) = 33.
+const CATALOG_LOCATION_SLOT_NAME_PORTION_MAX: usize =
+    CATALOG_SLOT_NAME_PORTION_MAX - 1 - SLOT_HASH_LEN;
+
+/// The replication slot of catalog `catalog_name` whose tables are shared
+/// through the state location identified by `shared_location_id`, when they
+/// are: `spice_catalog_{sanitized_catalog}_{catalog_hash}_{location_hash}`.
+///
+/// One slot for every instance on that location, consumed by whichever writes
+/// the catalog's tables, as [`default_slot_name_on`] names a dataset's. So an
+/// instance on another location, with its own copy of the tables, streams from
+/// its own slot instead of being refused this one. The identity is recorded in
+/// the location itself, so every spelling of its URL names the same slot.
+/// Without one, [`catalog_slot_name`].
+#[must_use]
+pub fn catalog_slot_name_on(catalog_name: &str, shared_location_id: Option<&str>) -> String {
+    let Some(location_id) = shared_location_id else {
+        return catalog_slot_name(catalog_name);
+    };
+    let catalog_hash = xxh3_short_hash_prefix(catalog_name, DATASET_HASH_LEN);
+    let location_hash = xxh3_short_hash(&format!("location:{location_id}"));
+    let catalog = truncate_to_bytes(
+        &sanitize(catalog_name),
+        CATALOG_LOCATION_SLOT_NAME_PORTION_MAX,
+    );
+    format!("{CATALOG_SLOT_PREFIX}{catalog}_{catalog_hash}_{location_hash}")
 }
 
 /// Truncate an ASCII identifier to at most `max_bytes` bytes. Our `sanitize`
@@ -870,6 +926,7 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
             pg_output_format: PgOutputFormat::Binary,
             unclaimed_reservation_grace:
                 crate::postgres_replication::shared::DEFAULT_UNCLAIMED_RESERVATION_GRACE,
+            previous_slot: None,
         }
     }
 
@@ -1193,6 +1250,32 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
     }
 
     #[test]
+    fn instances_sharing_a_location_share_one_default_slot() {
+        let location = "s3://bucket/spice";
+        // Every instance on the location, and every restart, names the same slot.
+        let first = default_slot_name_on("orders", Some(location));
+        assert_eq!(first, default_slot_name_on("orders", Some(location)));
+        assert_eq!(first, slot_name_for("orders", "location:s3://bucket/spice"));
+        assert_ne!(
+            first,
+            default_slot_name("orders"),
+            "a shared slot is not this instance's own"
+        );
+        // Another location, or another dataset, is another slot.
+        assert_ne!(
+            first,
+            default_slot_name_on("orders", Some("s3://other/spice"))
+        );
+        assert_ne!(first, default_slot_name_on("lineitem", Some(location)));
+        // Without a shared location: this instance's slot, as before.
+        assert_eq!(
+            default_slot_name_on("orders", None),
+            default_slot_name("orders")
+        );
+        assert!(first.len() <= PG_IDENTIFIER_MAX_BYTES, "{first}");
+    }
+
+    #[test]
     fn truncated_prefix_collisions_are_disambiguated() {
         // Two dataset names that share the first 60 characters must still
         // produce distinct default slot and publication names — the dataset
@@ -1234,6 +1317,26 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
         // ends in a 6-hex catalog-name hash and has no instance component.
         let catalog_suffix = catalog.rsplit_once('_').expect("has a suffix").1;
         assert_eq!(catalog_suffix.len(), DATASET_HASH_LEN, "got {catalog}");
+    }
+
+    #[test]
+    fn a_shared_catalog_slot_is_named_for_its_location() {
+        // No location: the slot named for the catalog alone.
+        assert_eq!(catalog_slot_name_on("pg", None), catalog_slot_name("pg"));
+        let a = catalog_slot_name_on("pg", Some("0f3c9a"));
+        // Stable for a location, distinct across locations and from the
+        // unshared name, and still a valid slot name.
+        assert_eq!(a, catalog_slot_name_on("pg", Some("0f3c9a")));
+        assert_ne!(a, catalog_slot_name_on("pg", Some("77d1e2")));
+        assert_ne!(a, catalog_slot_name("pg"));
+        assert!(
+            a.starts_with(&format!("{}_", catalog_slot_name("pg"))),
+            "got {a}"
+        );
+        validate_replication_slot_name(&a).expect("a valid slot name");
+        let long = catalog_slot_name_on(&"x".repeat(200), Some("0f3c9a"));
+        assert!(long.len() <= PG_IDENTIFIER_MAX_BYTES, "got {long}");
+        validate_replication_slot_name(&long).expect("a valid slot name");
     }
 
     #[test]

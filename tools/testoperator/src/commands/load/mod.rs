@@ -125,7 +125,7 @@ pub(crate) async fn run(args: &LoadTestArgs) -> anyhow::Result<()> {
     // Create telemetry with resource upfront, before any metrics calls
     let telemetry = super::create_telemetry_with_resource(&args.test_args.common, load_resource);
 
-    let health_monitor = HealthMonitor::spawn()?;
+    let health_monitor = HealthMonitor::spawn(spiced_instance.http_base_url())?;
 
     // Start metrics scraper if enabled
     let metrics_scraper = if args.test_args.common.scrape_spiced_metrics {
@@ -156,6 +156,7 @@ pub(crate) async fn run(args: &LoadTestArgs) -> anyhow::Result<()> {
             .with_query_executor(executor.clone())
             .with_query_executors(client_executors.clone())
             .with_validate(args.test_args.validate),
+        None,
     )
     .await?;
 
@@ -167,7 +168,7 @@ pub(crate) async fn run(args: &LoadTestArgs) -> anyhow::Result<()> {
 
     let spiced_instance = warm_up.wait().await?.end()?;
 
-    let test_duration = Duration::from_secs(args.test_args.common.duration);
+    let test_duration = args.duration.duration();
 
     // Calculate baseline duration: 10% of target time, min 1min, max 10min
     let baseline_duration_secs = (test_duration.as_secs() / 10).clamp(60, 600);
@@ -185,6 +186,7 @@ pub(crate) async fn run(args: &LoadTestArgs) -> anyhow::Result<()> {
             .with_query_executor(executor.clone())
             .with_query_executors(client_executors.clone())
             .with_validate(args.test_args.validate),
+        None,
     )
     .await?;
 
@@ -214,7 +216,7 @@ pub(crate) async fn run(args: &LoadTestArgs) -> anyhow::Result<()> {
     let load_end_condition = if args.run_until_stopped {
         EndCondition::Unlimited
     } else {
-        EndCondition::Duration(Duration::from_secs(args.test_args.common.duration))
+        EndCondition::Duration(args.duration.duration())
     };
 
     // Create streaming OTLP exporter if OTLP endpoint is configured
@@ -243,7 +245,7 @@ pub(crate) async fn run(args: &LoadTestArgs) -> anyhow::Result<()> {
     }
 
     let (query_set, test_builder) =
-        super::build_test_with_validation(&args.test_args, &app, test_builder).await?;
+        super::build_test_with_validation(&args.test_args, &app, test_builder, None).await?;
 
     // Use the same query overrides that were applied in build_test_with_validation
     let query_overrides = args

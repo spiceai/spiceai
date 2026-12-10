@@ -1,0 +1,4 @@
+# Lock: uv pip compile requirements.in --universal --python-version 3.11 --generate-hashes -o requirements.txt
+# Independent test oracles only; never linked into Spice.
+slatedb==0.18.1
+redis==8.2.0

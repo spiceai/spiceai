@@ -107,16 +107,15 @@ use connector_spark as _;
 // Same force-linkage for accelerator engines, which self-register via
 // `register_data_accelerator!` into a linkme slice of their own.
 use accelerator_cayenne as _;
-#[cfg(feature = "sqlite")]
-use accelerator_sqlite as _;
 use connector_spiceai as _;
 // The llama.cpp engine registers itself for GGUF models through `llms::register_local_chat_engine!`.
 #[cfg(feature = "llamacpp")]
 use llms_llamacpp as _;
-use opentelemetry::{KeyValue, global};
+use opentelemetry::{Key, KeyValue, global};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::metrics::periodic_reader_with_async_runtime::PeriodicReader;
+use opentelemetry_sdk::resource::{EnvResourceDetector, ResourceDetector as _};
 use otel_arrow::OtelArrowExporter;
 use podswatcher::PodsWatcher;
 use runtime::cluster::ResolvedClusterConfig;
@@ -222,6 +221,14 @@ pub enum Error {
 
     #[snafu(display("Unable to configure TLS: {source}"))]
     UnableToInitializeTls { source: Box<dyn std::error::Error> },
+
+    #[snafu(display("{source}"))]
+    UnableToConfigureAuth { source: runtime::auth::Error },
+
+    #[snafu(display(
+        "Both `runtime.allowed_hosts` and the deprecated `runtime.mcp.allowed_hosts` are set. Remove `runtime.mcp.allowed_hosts`; `runtime.allowed_hosts` applies to `/v1/mcp` as well. See https://spiceai.org/docs/reference/spicepod/runtime#allowed_hosts"
+    ))]
+    BothAllowedHostsSet,
 
     #[snafu(display("Unable to initialize tracing: {source}"))]
     UnableToInitializeTracing {
@@ -349,8 +356,8 @@ fn spawn_cpu_share_drift_task() {
 /// same way a local spicepod's does.
 pub struct AppBundle {
     pub app: Option<Arc<App>>,
-    /// Why the local `spicepod.yaml` did not load, in pods-watcher mode where
-    /// that is not fatal.
+    /// Why the local `spicepod.yaml` did not load, in pods-watcher mode on an
+    /// instance with a Cloud Connect identity, where that is not fatal.
     spicepod_load_error: Option<app::Error>,
     /// The spicepod the app was loaded from, when it came from the cloud-managed
     /// file. `None` means the runtime is serving something a deployment did not
@@ -541,7 +548,8 @@ pub async fn run(
         .with_metrics_server_opt(args.metrics, prometheus_registry.clone())
         .with_runtime_config(args.runtime.clone())
         .with_rate_limits(rate_limits)
-        .with_io_runtime(Handle::current());
+        .with_io_runtime(Handle::current())
+        .with_http_api(Arc::new(runtime_http::SpiceHttpApi));
 
     // Create MetricsReader for cluster mode to enable on-demand OTLP metrics collection
     let metrics_reader = if is_cluster_mode {
@@ -825,8 +833,8 @@ pub async fn run(
         // the executor fetches the app definition from the scheduler — same
         // as `otel_config` above. Executors emit metrics through the cluster
         // on-demand reader and inherit attribution from the scheduler-side
-        // pipeline, so the empty-resource case here is consistent with the
-        // surrounding executor config flow.
+        // pipeline, so a resource without properties here is consistent with
+        // the surrounding executor config flow.
         let resource_attributes =
             telemetry_properties(telemetry_config.get().map(|c| &c.properties));
         let metric_prefix = telemetry_config.get().and_then(|c| c.metric_prefix.clone());
@@ -955,9 +963,22 @@ pub async fn run(
         rt.init_component_metrics();
     }
 
+    // Restore control-plane-delivered secrets from the local cache and register
+    // their store BEFORE resolving API keys and loading components. Both
+    // resolve `${ secrets:… }`, so a store installed after this point would
+    // arrive too late for every API key and component that referenced one —
+    // and a value a deployment rotates reaches the components holding the old
+    // one only by loading them again, which is this path. Local files only, no
+    // control-plane round trip, so this neither blocks nor fails when the
+    // gateway is unreachable.
+    let delivered_secrets =
+        cloud_connect::restore_delivered_secrets(&rt, cloud_connect_identity.as_ref()).await;
+
     let cloned_rt = Arc::clone(&rt);
     let endpoint_auth = match app.as_ref() {
-        Some(app) => EndpointAuth::new(rt.secrets(), app).await,
+        Some(app) => EndpointAuth::new(rt.secrets(), app)
+            .await
+            .context(UnableToConfigureAuthSnafu)?,
         None => EndpointAuth::no_auth(),
     };
 
@@ -995,20 +1016,53 @@ pub async fn run(
         (false, ClientAuthMode::Request)
     ) {
         tracing::warn!(
-            "Insecure configuration: `client_auth: request` is set without `runtime.auth`. \
-             Client certificates are optional in this mode and no other authentication is \
-             configured, so a client that presents no certificate reaches the API \
-             unauthenticated — including write/DDL/DML endpoints. Use `client_auth: required` \
-             to reject certificate-less clients, or configure `runtime.auth`."
+            "`client_auth: request` is set without `runtime.auth`, so a client that presents no certificate is served as a caller without credentials: read-only on a listener beyond loopback, and the local operator on a loopback-only listener. Use `client_auth: required` to refuse clients without a certificate, or configure `runtime.auth`. See https://spiceai.org/docs/api/auth"
         );
     }
-    if let Some(app) = app.as_ref()
+    // A request without credentials writes only as the local operator, on a loopback-only
+    // listener, so the warning applies only when there is one.
+    let loopback_only_listener = util::net::is_loopback_addr(&args.runtime.http_bind_address)
+        || util::net::is_loopback_addr(&args.runtime.flight_bind_address);
+    if loopback_only_listener
+        && let Some(app) = app.as_ref()
         && let Some(warning) =
             endpoint_auth.unauthenticated_writes_warning(app, client_auth_mode.into_spicepod())
     {
         tracing::warn!("{warning}");
     }
     let endpoint_auth = endpoint_auth.with_identity_source(identity_source);
+
+    // `runtime.allowed_hosts`, and the MCP-only list it replaces.
+    if let Some(app) = app.as_ref() {
+        let mcp_allowed_hosts = app
+            .runtime
+            .mcp
+            .as_ref()
+            .and_then(|mcp| mcp.allowed_hosts.as_ref());
+        match (app.runtime.allowed_hosts.as_ref(), mcp_allowed_hosts) {
+            (Some(_), Some(_)) => return BothAllowedHostsSetSnafu.fail(),
+            (None, Some(_)) => tracing::warn!(
+                "`runtime.mcp.allowed_hosts` is deprecated and now applies to the whole HTTP API. Move its entries to `runtime.allowed_hosts`; `runtime.mcp.allowed_hosts` is removed in v2.6. See https://spiceai.org/docs/reference/spicepod/runtime#allowed_hosts"
+            ),
+            _ => {}
+        }
+    }
+    let answers_any_host = app
+        .as_ref()
+        .and_then(|app| app.runtime.effective_allowed_hosts())
+        .is_some_and(|hosts| hosts.iter().any(|host| host.trim() == "*"));
+    if !is_executor
+        && !runtime_auth_configured
+        && !matches!(client_auth_mode, ClientAuthMode::Required)
+        && !answers_any_host
+    {
+        tracing::info!(
+            "{}",
+            runtime_http::host_policy::no_authentication_message(
+                &args.runtime.http_bind_address.to_string()
+            )
+        );
+    }
 
     // Captured before `args` is moved into the server task below.
     let runtime_overrides = args.set_runtime.clone();
@@ -1029,17 +1083,6 @@ pub async fn run(
             result
         }
     });
-
-    // Restore control-plane-delivered secrets from the local cache and register
-    // their store BEFORE loading components. Component initialization is what
-    // resolves `${ secrets:… }`, so a store installed after this point would
-    // arrive too late for every component that referenced one — and a value a
-    // deployment rotates reaches the components holding the old one only by
-    // loading them again, which is this path. Local files only, no
-    // control-plane round trip, so this neither blocks nor fails when the
-    // gateway is unreachable.
-    let delivered_secrets =
-        cloud_connect::restore_delivered_secrets(&rt, cloud_connect_identity.as_ref()).await;
 
     // The connection report's two latches. The connection half is filled by the
     // control client on the first message Spice Cloud sends back; the serving
@@ -1201,6 +1244,68 @@ fn tolerates_missing_spicepod_when_cloud_managed(
 /// nothing will ever arrive to fill it.
 fn awaiting_deployed_spicepod(cloud_connect_configured: bool, error: &app::Error) -> bool {
     cloud_connect_configured && error.is_spicepod_missing()
+}
+
+/// Waits until the spicepod in `spicepod_path` loads, for a pods-watcher start
+/// whose spicepod did not, and returns it.
+///
+/// The runtime decides its endpoint authentication once, from the spicepod it
+/// starts with, and so does everything that depends on it: which routes need
+/// credentials and how a client certificate is used. A runtime that started
+/// without a spicepod would serve every endpoint without authentication until a
+/// restart, whatever `runtime.auth` the spicepod set once it loaded. So nothing
+/// is bound until the spicepod loads, and the runtime then starts as it does
+/// from a valid one.
+///
+/// The spicepod is loaded again on every change the pods watcher reports, and
+/// once more after the watch begins, so an edit made before then is not missed.
+async fn wait_for_valid_spicepod(spicepod_path: &Path, error: &app::Error) -> Result<App> {
+    tracing::warn!("{}", waiting_for_spicepod_warning(spicepod_path, error));
+    let mut watcher = PodsWatcher::new(spicepod_path);
+    let mut changes = watcher
+        .watch()
+        .await
+        .context(UnableToInitializePodsWatcherSnafu)?;
+    let mut last_error = error.to_string();
+    loop {
+        match AppBuilder::build_from_path(spicepod_path.to_path_buf()).await {
+            Ok(app) => {
+                tracing::info!("{}", spicepod_loaded_message(spicepod_path));
+                return Ok(app);
+            }
+            Err(e) => {
+                let message = e.to_string();
+                if message != last_error {
+                    tracing::warn!("{}", waiting_for_spicepod_warning(spicepod_path, &e));
+                    last_error = message;
+                }
+            }
+        }
+        if changes.recv().await.is_none() {
+            return Err(Error::GenericError {
+                reason: format!(
+                    "Stopped watching '{}' for spicepod changes before a valid spicepod.yaml loaded. Report this bug on GitHub: https://github.com/spiceai/spiceai/issues",
+                    spicepod_path.display()
+                ),
+            });
+        }
+    }
+}
+
+/// The warning a pods-watcher start logs while its spicepod does not load.
+fn waiting_for_spicepod_warning(spicepod_path: &Path, error: &app::Error) -> String {
+    format!(
+        "Failed to load the spicepod in '{}', so the runtime does not start serving until it loads. Fix spicepod.yaml and the runtime starts. Cause: {error}",
+        spicepod_path.display()
+    )
+}
+
+/// The message a pods-watcher start logs when the spicepod it waited for loads.
+fn spicepod_loaded_message(spicepod_path: &Path) -> String {
+    format!(
+        "Loaded the spicepod in '{}'; starting the runtime.",
+        spicepod_path.display()
+    )
 }
 
 /// What `build_app` decided about which spicepod this start serves, logged once
@@ -1431,11 +1536,18 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
             Some(Arc::new(app))
         }
         Err(e) => {
-            // In pods watcher mode, allow runtime to start without a valid spicepod
-            // It will load the spicepod when it becomes available
             if args.pods_watcher_enabled && args.spicepod.is_none() && !cloud_managed_state {
-                spicepod_load_error = Some(e);
-                None
+                if cloud_connect_identity.is_some() {
+                    // Cloud Connect declines the pods watcher, so nothing would
+                    // load this file: the instance starts and waits for a
+                    // deployment instead.
+                    spicepod_load_error = Some(e);
+                    None
+                } else {
+                    let mut app = wait_for_valid_spicepod(&spicepod_path, &e).await?;
+                    app.runtime = apply_overrides(app.runtime, &args.set_runtime)?;
+                    Some(Arc::new(app))
+                }
             // `take()` cannot lose a note here: the `Loaded` case returned
             // above, so what is left is either nothing or the rejection this
             // arm folds the local failure into.
@@ -1514,16 +1626,36 @@ fn telemetry_properties(properties: Option<&HashMap<String, String>>) -> Vec<Key
 
 /// The resource every exported signal describes this process with.
 ///
-/// `runtime.telemetry.properties` are applied over what `Resource::builder()`
-/// reads from the environment (`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`),
-/// so an explicit property wins over an environment attribute of the same key.
+/// Precedence, highest first: `runtime.telemetry.properties`, then the
+/// environment (`OTEL_SERVICE_NAME` over `OTEL_RESOURCE_ATTRIBUTES`), then
+/// defaults for `service.name` (`spiced`), `service.version` and
+/// `service.instance.id` (`util::instance_id`: `SPICE_INSTANCE_ID`, else the
+/// host name), so instances can be told apart.
 /// Metrics and logs share it, so a backend can join one to the other.
 fn exporter_resource(attributes: Vec<KeyValue>) -> Resource {
-    let mut builder = Resource::builder();
-    if !attributes.is_empty() {
-        builder = builder.with_attributes(attributes);
+    let from_env = EnvResourceDetector::new().detect();
+    let mut resolved = Vec::with_capacity(3 + attributes.len());
+    let service_name = env::var("OTEL_SERVICE_NAME")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            from_env
+                .get(&Key::from_static_str("service.name"))
+                .map(|name| name.to_string())
+        })
+        .unwrap_or_else(|| "spiced".to_string());
+    resolved.push(KeyValue::new("service.name", service_name));
+    let defaults = [
+        ("service.version", env!("CARGO_PKG_VERSION")),
+        ("service.instance.id", util::instance_id::instance_id()),
+    ];
+    for (key, value) in defaults {
+        if from_env.get(&Key::from_static_str(key)).is_none() {
+            resolved.push(KeyValue::new(key, value));
+        }
     }
-    builder.build()
+    resolved.extend(attributes);
+    Resource::builder().with_attributes(resolved).build()
 }
 
 /// Starts exporting logs to `exporter.endpoint` and reports the outcome.
@@ -1604,13 +1736,10 @@ fn init_metrics(
         metric_prefix,
     } = init;
 
-    // Apply user-configured `runtime.telemetry.properties` as OpenTelemetry
-    // resource attributes so they appear as dimensions/tags on every metric
-    // exported by any of the readers attached below (Prometheus scrape,
-    // cluster on-demand OTLP, OTEL push). Standard env vars such as
-    // `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` are still merged in
-    // by `Resource::builder()`; explicit attributes here take precedence over
-    // env-derived ones with the same key.
+    // Every reader attached below except the Prometheus scrape carries this
+    // resource: OTEL push, cluster on-demand OTLP, Cloud Connect and
+    // `runtime.metrics`. `exporter_resource` documents its precedence; the
+    // scrape omits resource attributes (`without_target_info`).
     let mut provider_builder =
         SdkMeterProvider::builder().with_resource(exporter_resource(resource_attributes));
 
@@ -2251,5 +2380,77 @@ mod tests {
 
         // A manifest file path resolves to itself when it exists.
         assert_eq!(local_spicepod_manifest(&manifest), Some(manifest));
+    }
+
+    const SPICEPOD_WITH_API_KEY: &str = "version: v1
+kind: Spicepod
+name: waits-for-spicepod
+runtime:
+  auth:
+    api-key:
+      enabled: true
+      keys: [k1:rw]
+";
+
+    /// A pods-watcher start whose spicepod does not load waits for it, and
+    /// returns it, `runtime.auth` included, once an edit makes it load.
+    #[tokio::test]
+    async fn a_pods_watcher_start_waits_until_its_spicepod_loads() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        // Canonical, as the working directory `spiced` watches is: the platform
+        // watcher reports canonical paths, and macOS temp directories are
+        // reached through a symlink.
+        let root = dir.path().canonicalize().expect("canonical temp dir");
+        let manifest = root.join("spicepod.yaml");
+        std::fs::write(&manifest, SPICEPOD_WITH_API_KEY.replace("keys:", "keyz:"))
+            .expect("write a spicepod.yaml with an unknown field");
+        let error = AppBuilder::build_from_path(&root)
+            .await
+            .expect_err("a spicepod with an unknown field does not load");
+
+        let wait = wait_for_valid_spicepod(&root, &error);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut wait)
+                .await
+                .is_err(),
+            "the wait ended while the spicepod still did not load"
+        );
+
+        std::fs::write(&manifest, SPICEPOD_WITH_API_KEY).expect("write a valid spicepod.yaml");
+        let app = tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("the wait ends once the spicepod loads")
+            .expect("the spicepod loads");
+        assert_eq!(app.name, "waits-for-spicepod");
+        let api_key = app
+            .runtime
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.api_key.as_ref())
+            .expect("the loaded spicepod keeps its `runtime.auth`");
+        assert!(api_key.enabled);
+        assert_eq!(api_key.keys.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_waiting_messages_name_the_directory_and_what_happens_next() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let error = missing_spicepod_error(dir.path()).await;
+
+        assert_eq!(
+            waiting_for_spicepod_warning(dir.path(), &error),
+            format!(
+                "Failed to load the spicepod in '{}', so the runtime does not start serving until it loads. Fix spicepod.yaml and the runtime starts. Cause: {error}",
+                dir.path().display()
+            )
+        );
+        assert_eq!(
+            spicepod_loaded_message(dir.path()),
+            format!(
+                "Loaded the spicepod in '{}'; starting the runtime.",
+                dir.path().display()
+            )
+        );
     }
 }

@@ -192,6 +192,14 @@ pub(crate) struct WritePolicy {
     pub(crate) fan_out: crate::provider::table::EncodeFanOut,
     pub(crate) encode_budget: EncodeBudgetUse,
     pub(crate) routing: ShardRouting,
+    /// Encode shards this write may run at most, whatever the table's write
+    /// concurrency asks for. `None` leaves the fan-out to the table.
+    pub(crate) max_shards: Option<usize>,
+    /// The caller's stream is already in the table's configured sort order, so
+    /// each file the write produces is a sorted run and is attested as one
+    /// (see `CayenneTableProvider::sorted_file_order`). A delta write sorts its
+    /// own input and needs no declaration.
+    pub(crate) sorted_input: bool,
 }
 
 /// How a sharded write assigns its input to the shard encoders.
@@ -213,6 +221,8 @@ impl WritePolicy {
         fan_out: crate::provider::table::EncodeFanOut::Sized,
         encode_budget: EncodeBudgetUse::Shared,
         routing: ShardRouting::Key,
+        max_shards: None,
+        sorted_input: false,
     };
 
     /// A load into an empty table, routed in whole batches. It writes the
@@ -232,6 +242,8 @@ impl WritePolicy {
         fan_out: crate::provider::table::EncodeFanOut::Sized,
         encode_budget: EncodeBudgetUse::Shared,
         routing: ShardRouting::Key,
+        max_shards: None,
+        sorted_input: false,
     };
 
     /// A maintenance rewrite that must emit ONE sequence of files, whatever the
@@ -241,7 +253,17 @@ impl WritePolicy {
         fan_out: crate::provider::table::EncodeFanOut::Serial,
         encode_budget: EncodeBudgetUse::Shared,
         routing: ShardRouting::Key,
+        max_shards: None,
+        sorted_input: false,
     };
+
+    /// This policy, for a stream already in the table's configured sort order.
+    pub(crate) const fn with_sorted_input(self) -> Self {
+        Self {
+            sorted_input: true,
+            ..self
+        }
+    }
 
     /// This policy, with an encode that takes no permit from the global budget.
     pub(crate) const fn without_encode_budget(self) -> Self {

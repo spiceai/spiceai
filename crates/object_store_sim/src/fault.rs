@@ -13,12 +13,18 @@
 //! | `Create`/`Cas`/`Put` | error, not applied | applied, error | captured until `deliver`/`respond` |
 //! | `MultipartComplete` | error, object absent, upload still open | applied (object present), error | captured until `deliver`/`respond` |
 //! | `MultipartBegin`/`Part`/`Abort` | error, not applied | applied, error | as `Fail` |
-//! | `Delete` (per path) | error for that path, object kept | deleted, error for that path | as `Fail` |
+//! | `Delete` (per path) | error for that path, object kept | deleted, error for that path | captured until `deliver`/`respond`; later paths of the stream wait behind it |
 //! | `Copy`/`Rename` | error, not applied | applied, error | as `Fail` |
 //! | `Get`/`GetConditional`/`Head`/`List` | error, not sent | as `Fail` | as `Fail` |
 //!
 //! A read has no side effect, so a lost response is indistinguishable from a
 //! failed request; listings report the error as their first item.
+//!
+//! `RetriedConflict` models a client that retried a write the store applied
+//! but answered with a 5xx: the retry fails its condition. A `Create` or `Cas`
+//! is applied and then answered as already existing or as a failed
+//! precondition; a put the store refused keeps its own answer. Every other
+//! operation treats it as `DropResponse`.
 //!
 //! Two more controls serve protocol replays: a read gate that holds plain GETs
 //! of chosen paths, so a reader can read a head and fetch what it lists later,
@@ -43,6 +49,8 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use super::Op;
 
 type Predicate = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+/// Matches a request by its path and, for a put, its bytes.
+type RulePredicate = Arc<dyn Fn(&Path, Option<&PutPayload>) -> bool + Send + Sync>;
 /// Async work executed immediately before a held request reaches storage.
 pub type BeforeHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 type SharedUpload = Arc<AsyncMutex<Box<dyn MultipartUpload>>>;
@@ -53,11 +61,13 @@ pub enum Fault {
     Hold,
     DropResponse,
     Fail,
+    /// Applied, then answered as the client's retry of it would be: a conflict.
+    RetriedConflict,
 }
 
 struct Rule {
     op: Op,
-    predicate: Predicate,
+    predicate: RulePredicate,
     fault: Fault,
     repeat: bool,
 }
@@ -70,6 +80,8 @@ enum Request {
         options: PutOptions,
     },
     Complete(SharedUpload),
+    /// One path of a delete stream.
+    Delete,
 }
 
 struct Held {
@@ -77,7 +89,38 @@ struct Held {
     request: Request,
     response: Option<oneshot::Sender<object_store::Result<PutResult>>>,
     first: Option<Result<PutResult, String>>,
+    /// The kind of the first delivery's refusal, for [`FaultStore::answer`].
+    first_refusal: Option<Refusal>,
     hook: Option<BeforeHook>,
+}
+
+/// A store's refusal of a conditional request, kept so it can be answered as one.
+#[derive(Clone, Copy, Debug)]
+enum Refusal {
+    AlreadyExists,
+    Precondition,
+    NotFound,
+}
+
+impl Refusal {
+    fn of(err: &object_store::Error) -> Option<Self> {
+        match err {
+            object_store::Error::AlreadyExists { .. } => Some(Self::AlreadyExists),
+            object_store::Error::Precondition { .. } => Some(Self::Precondition),
+            object_store::Error::NotFound { .. } => Some(Self::NotFound),
+            _ => None,
+        }
+    }
+
+    fn error(self, path: &Path, message: String) -> object_store::Error {
+        let path = path.to_string();
+        let source = std::io::Error::other(message).into();
+        match self {
+            Self::AlreadyExists => object_store::Error::AlreadyExists { path, source },
+            Self::Precondition => object_store::Error::Precondition { path, source },
+            Self::NotFound => object_store::Error::NotFound { path, source },
+        }
+    }
 }
 
 /// A request actually applied to storage. Injected pre-I/O failures are excluded.
@@ -131,11 +174,16 @@ struct Shared {
 
 impl Shared {
     fn fault(&self, op: Op, path: &Path) -> Option<Fault> {
+        self.fault_for(op, path, None)
+    }
+
+    /// The fault of the first rule matching `op` on `path`, with `payload` for a put.
+    fn fault_for(&self, op: Op, path: &Path, payload: Option<&PutPayload>) -> Option<Fault> {
         let mut state = self.state.lock();
         let index = state
             .rules
             .iter()
-            .position(|r| r.op == op && (r.predicate)(path))?;
+            .position(|r| r.op == op && (r.predicate)(path, payload))?;
         let fault = state.rules[index].fault;
         if !state.rules[index].repeat {
             state.rules.remove(index);
@@ -174,6 +222,7 @@ impl Shared {
                     request,
                     response: Some(sender),
                     first: None,
+                    first_refusal: None,
                     hook: None,
                 },
             );
@@ -225,6 +274,44 @@ fn lost() -> object_store::Error {
     injected("response lost after I/O")
 }
 
+/// Whether `fault` applies a request and then loses or replaces its answer.
+fn drops_response(fault: Option<Fault>) -> bool {
+    matches!(fault, Some(Fault::DropResponse | Fault::RetriedConflict))
+}
+
+/// What a client's retry of an applied conditional put `mode` to `path` reports:
+/// its condition no longer holds, because the first try changed the object.
+fn retried_conflict(path: &Path, mode: &PutMode) -> object_store::Error {
+    let source = injected("applied, then the retry of a 5xx answer failed its condition").into();
+    match mode {
+        PutMode::Create => object_store::Error::AlreadyExists {
+            path: path.to_string(),
+            source,
+        },
+        PutMode::Update(_) => object_store::Error::Precondition {
+            path: path.to_string(),
+            source,
+        },
+        PutMode::Overwrite => lost(),
+    }
+}
+
+/// Delete `path` from `inner` and log it.
+async fn delete_one(
+    inner: &Arc<dyn ObjectStore>,
+    shared: &Shared,
+    path: &Path,
+) -> object_store::Result<Path> {
+    let _guard = shared.applied.lock().await;
+    let answer = inner
+        .delete_stream(futures::stream::iter([Ok(path.clone())]).boxed())
+        .next()
+        .await
+        .unwrap_or_else(|| Err(injected("delete returned no result")));
+    shared.record(path, Op::Delete, "delete", None, &answer);
+    answer
+}
+
 /// Whether `fault` stops a request that cannot be held before it reaches storage.
 fn stops(fault: Option<Fault>) -> bool {
     matches!(fault, Some(Fault::Fail | Fault::Hold))
@@ -248,7 +335,26 @@ impl FaultStore {
     ) {
         self.shared.state.lock().rules.push(Rule {
             op,
-            predicate: Arc::new(predicate),
+            predicate: Arc::new(move |path, _| predicate(path)),
+            fault,
+            repeat: false,
+        });
+    }
+
+    /// Arm one put (`Create`, `Cas` or `Put`) whose path and bytes match
+    /// `predicate`, so a test can pick a write by what it writes. Rules are
+    /// consumed in insertion order.
+    pub fn arm_put(
+        &self,
+        op: Op,
+        predicate: impl Fn(&Path, &PutPayload) -> bool + Send + Sync + 'static,
+        fault: Fault,
+    ) {
+        self.shared.state.lock().rules.push(Rule {
+            op,
+            predicate: Arc::new(move |path, payload| {
+                payload.is_some_and(|payload| predicate(path, payload))
+            }),
             fault,
             repeat: false,
         });
@@ -258,7 +364,7 @@ impl FaultStore {
     pub fn fail_while(&self, op: Op, predicate: impl Fn(&Path) -> bool + Send + Sync + 'static) {
         self.shared.state.lock().rules.push(Rule {
             op,
-            predicate: Arc::new(predicate),
+            predicate: Arc::new(move |path, _| predicate(path)),
             fault: Fault::Fail,
             repeat: true,
         });
@@ -412,7 +518,8 @@ impl FaultStore {
 
     /// Apply the exact original request, even if already delivered: the same
     /// bytes and condition for a put, another `complete` for a multipart
-    /// completion (the inner store decides what a repeated completion does).
+    /// completion (the inner store decides what a repeated completion does),
+    /// the delete of its path for a delete.
     /// # Errors
     /// Unknown id or underlying storage failure.
     pub async fn deliver(&self, id: u64) -> object_store::Result<PutResult> {
@@ -430,13 +537,51 @@ impl FaultStore {
         let result = match request {
             Request::Put { payload, options } => self.put_inner(&path, payload, options).await,
             Request::Complete(upload) => self.shared.complete(&path, &upload).await,
+            Request::Delete => {
+                delete_one(&self.inner, &self.shared, &path)
+                    .await
+                    .map(|_| PutResult {
+                        e_tag: None,
+                        version: None,
+                    })
+            }
         };
         if let Some(held) = self.shared.state.lock().held.get_mut(&id)
             && held.first.is_none()
         {
             held.first = Some(result.as_ref().cloned().map_err(ToString::to_string));
+            held.first_refusal = result.as_ref().err().and_then(Refusal::of);
         }
         result
+    }
+
+    /// Release the first delivery's answer as the store gave it: a refused condition
+    /// (already exists, failed precondition, not found) reaches the caller as that refusal
+    /// rather than as the generic error [`Self::respond`] returns.
+    /// # Errors
+    /// Unknown id, undelivered request, or already released response.
+    pub fn answer(&self, id: u64) -> object_store::Result<()> {
+        let mut state = self.shared.state.lock();
+        let held = state
+            .held
+            .get_mut(&id)
+            .ok_or_else(|| injected("unknown request"))?;
+        let result = held
+            .first
+            .clone()
+            .ok_or_else(|| injected("not delivered"))?;
+        let refusal = held.first_refusal;
+        let path = held.path.clone();
+        let sender = held
+            .response
+            .take()
+            .ok_or_else(|| injected("response already released"))?;
+        let answer = result.map_err(|message| match refusal {
+            Some(refusal) => refusal.error(&path, message),
+            None => injected(message),
+        });
+        let _ = sender.send(answer);
+        Ok(())
     }
 
     /// Release the first delivery's response; duplicates never replace it.
@@ -541,7 +686,10 @@ impl ObjectStore for FaultStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
-        match self.shared.fault(put_op(&options.mode), path) {
+        match self
+            .shared
+            .fault_for(put_op(&options.mode), path, Some(&payload))
+        {
             Some(Fault::Fail) => {
                 self.shared
                     .state
@@ -556,11 +704,14 @@ impl ObjectStore for FaultStore {
                     .await
             }
             fault => {
+                let mode = options.mode.clone();
                 let result = self.put_inner(path, payload, options).await;
-                if fault == Some(Fault::DropResponse) {
-                    Err(lost())
-                } else {
-                    result
+                match fault {
+                    Some(Fault::DropResponse) => Err(lost()),
+                    Some(Fault::RetriedConflict) if result.is_ok() => {
+                        Err(retried_conflict(path, &mode))
+                    }
+                    _ => result,
                 }
             }
         }
@@ -607,7 +758,7 @@ impl ObjectStore for FaultStore {
             answer
         };
         let upload = answer?;
-        if fault == Some(Fault::DropResponse) {
+        if drops_response(fault) {
             // The caller never learns of the upload, so it is left open, as an
             // orphaned upload is on a real store.
             return Err(lost());
@@ -631,17 +782,16 @@ impl ObjectStore for FaultStore {
                 async move {
                     let path = path?;
                     let fault = shared.fault(Op::Delete, &path);
+                    if fault == Some(Fault::Hold) {
+                        // In flight until delivered, and answered only when
+                        // its response is released.
+                        return shared.hold(&path, Request::Delete).await.map(|_| path);
+                    }
                     if stops(fault) {
                         return Err(refused(Op::Delete));
                     }
-                    let _guard = shared.applied.lock().await;
-                    let answer = inner
-                        .delete_stream(futures::stream::iter([Ok(path.clone())]).boxed())
-                        .next()
-                        .await
-                        .unwrap_or_else(|| Err(injected("delete returned no result")));
-                    shared.record(&path, Op::Delete, "delete", None, &answer);
-                    if answer.is_ok() && fault == Some(Fault::DropResponse) {
+                    let answer = delete_one(&inner, &shared, &path).await;
+                    if answer.is_ok() && drops_response(fault) {
                         return Err(lost());
                     }
                     answer
@@ -697,7 +847,7 @@ impl ObjectStore for FaultStore {
         let mode = format!("copy from {from}: {options:?}");
         let answer = self.inner.copy_opts(from, to, options).await;
         self.shared.record(to, Op::Copy, &mode, None, &answer);
-        if answer.is_ok() && fault == Some(Fault::DropResponse) {
+        if answer.is_ok() && drops_response(fault) {
             return Err(lost());
         }
         answer
@@ -716,7 +866,7 @@ impl ObjectStore for FaultStore {
         let mode = format!("rename from {from}: {options:?}");
         let answer = self.inner.rename_opts(from, to, options).await;
         self.shared.record(to, Op::Rename, &mode, None, &answer);
-        if answer.is_ok() && fault == Some(Fault::DropResponse) {
+        if answer.is_ok() && drops_response(fault) {
             return Err(lost());
         }
         answer
@@ -764,7 +914,7 @@ impl MultipartUpload for FaultUpload {
                 Some(data),
                 &answer,
             );
-            if answer.is_ok() && fault == Some(Fault::DropResponse) {
+            if answer.is_ok() && drops_response(fault) {
                 return Err(lost());
             }
             answer
@@ -780,7 +930,7 @@ impl MultipartUpload for FaultUpload {
             }
             fault => {
                 let answer = self.shared.complete(&self.path, &self.inner).await;
-                if answer.is_ok() && fault == Some(Fault::DropResponse) {
+                if answer.is_ok() && drops_response(fault) {
                     return Err(lost());
                 }
                 answer
@@ -801,7 +951,7 @@ impl MultipartUpload for FaultUpload {
             None,
             &answer,
         );
-        if answer.is_ok() && fault == Some(Fault::DropResponse) {
+        if answer.is_ok() && drops_response(fault) {
             return Err(lost());
         }
         answer

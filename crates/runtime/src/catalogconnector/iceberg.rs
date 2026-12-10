@@ -17,9 +17,9 @@ limitations under the License.
 use super::{CatalogConnector, ConnectorComponent, ParameterSpec, Parameters};
 use crate::{
     Runtime,
+    catalogconnector::iceberg_namespace::Namespace as HttpNamespace,
     component::catalog::{Catalog, table_selector},
     dataconnector::parameters::{ConnectorParams, aws::initiate_config_with_credentials},
-    http::v1::iceberg::namespace::Namespace as HttpNamespace,
 };
 use async_trait::async_trait;
 use aws_sdk_credential_bridge::S3CredentialProvider;
@@ -338,6 +338,10 @@ pub(crate) fn map_param_name_to_iceberg_prop(param_name: &str) -> Option<Vec<Str
 impl CatalogConnector for IcebergCatalog {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn parameters(&self) -> Option<&Parameters> {
+        Some(&self.params)
     }
 
     async fn refreshable_catalog_provider(
@@ -2034,6 +2038,119 @@ mod tests {
                     .await
                     .unwrap_or_else(|err| panic!("{endpoint} must pass the check: {err}"));
             }
+        }
+    }
+
+    mod oauth2_token_renewal {
+        use super::super::get_rest_catalog;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode},
+            routing::{get, post},
+        };
+        use iceberg::{Catalog, NamespaceIdent};
+        use parking_lot::Mutex;
+        use serde_json::json;
+
+        const TOKEN_LIFETIME: Duration = Duration::from_secs(1);
+
+        /// Serves an Iceberg REST catalog that issues `OAuth2` tokens valid for
+        /// [`TOKEN_LIFETIME`] and answers `403 Forbidden` to a request carrying
+        /// an expired one.
+        async fn start_rest_catalog() -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the REST catalog listener");
+            let uri = format!(
+                "http://{}",
+                listener
+                    .local_addr()
+                    .expect("read the REST catalog address")
+            );
+            let issued: Arc<Mutex<HashMap<String, Instant>>> = Arc::default();
+            let issue = Arc::clone(&issued);
+            let app = Router::new()
+                .route(
+                    "/v1/config",
+                    get(|| async { Json(json!({"defaults": {}, "overrides": {}})) }),
+                )
+                .route(
+                    "/v1/oauth/tokens",
+                    post(move || {
+                        let issue = Arc::clone(&issue);
+                        async move {
+                            let mut issued = issue.lock();
+                            let token = format!("token-{}", issued.len() + 1);
+                            issued.insert(token.clone(), Instant::now());
+                            Json(json!({
+                                "access_token": token,
+                                "token_type": "bearer",
+                                "expires_in": TOKEN_LIFETIME.as_secs(),
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/namespaces",
+                    get(move |headers: HeaderMap| {
+                        let issued = Arc::clone(&issued);
+                        async move {
+                            let unexpired = headers
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok())
+                                .and_then(|value| value.strip_prefix("Bearer "))
+                                .and_then(|token| issued.lock().get(token).copied())
+                                .is_some_and(|at| at.elapsed() < TOKEN_LIFETIME);
+                            if unexpired {
+                                (StatusCode::OK, Json(json!({"namespaces": [["db"]]})))
+                            } else {
+                                (
+                                    StatusCode::FORBIDDEN,
+                                    Json(json!({"error": {
+                                        "message": "Invalid Token",
+                                        "type": "PermissionDeniedException",
+                                        "code": 403,
+                                    }})),
+                                )
+                            }
+                        }
+                    }),
+                );
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            uri
+        }
+
+        #[tokio::test]
+        async fn a_catalog_keeps_working_after_its_oauth2_token_expires() {
+            let catalog = get_rest_catalog(
+                start_rest_catalog().await,
+                HashMap::from([("credential".to_string(), "client:secret".to_string())]),
+                None,
+                "catalog 'ice'".to_string(),
+            )
+            .await
+            .expect("build the REST catalog");
+
+            let listed = vec![NamespaceIdent::new("db".to_string())];
+            assert_eq!(
+                catalog
+                    .list_namespaces(None)
+                    .await
+                    .expect("list namespaces with the first token"),
+                listed
+            );
+            tokio::time::sleep(TOKEN_LIFETIME + Duration::from_millis(100)).await;
+            assert_eq!(
+                catalog
+                    .list_namespaces(None)
+                    .await
+                    .expect("list namespaces after the first token expired"),
+                listed
+            );
         }
     }
 

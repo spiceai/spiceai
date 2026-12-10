@@ -17,11 +17,11 @@ help:
 install:
 	@echo "Installing Python dependencies using uv..."
 	@command -v uv >/dev/null 2>&1 || { echo "Error: uv is not installed. Run: curl -LsSf https://astral.sh/uv/install.sh | sh"; exit 1; }
-	uv pip install -r requirements.txt
+	uv pip install --require-hashes -r requirements.txt
 
 install-pip:
 	@echo "Installing Python dependencies using pip..."
-	pip install -r requirements.txt
+	pip install --require-hashes -r requirements.txt
 
 test:
 	@echo "Running Python ADBC tests using uv..."

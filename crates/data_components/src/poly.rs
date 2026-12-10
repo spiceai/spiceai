@@ -67,6 +67,12 @@ impl PolyTableProvider {
         }
     }
 
+    /// Whether schema, scan and filter pushdown all target this exact provider.
+    #[must_use]
+    pub fn routes_only_to(&self, provider: &Arc<dyn TableProvider>) -> bool {
+        Arc::ptr_eq(&self.write, provider) && Arc::ptr_eq(&self.fed, provider)
+    }
+
     fn get_federation_provider(&self) -> Option<Arc<dyn FederationProvider>> {
         self.fed
             .downcast_ref::<FederatedTableProviderAdaptor>()

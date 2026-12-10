@@ -18,6 +18,7 @@ limitations under the License.
 //! and its metrics.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -27,13 +28,57 @@ use crate::script::{LogStep, MetricCondition, MetricWait, StatusStep};
 
 use super::{Instance, POLL, Sources, namespace, one_line, settled};
 
+/// Every file under an instance's directory at a `mark-files`, by its path
+/// relative to the directory: its size and a digest of its contents.
+pub(super) type FileMarks = BTreeMap<String, (u64, u64)>;
+
+/// Files the harness itself writes in an instance's directory, which
+/// `mark-files` leaves out.
+const HARNESS_WRITTEN: &[&str] = &["spicepod.yaml", "spiced.log"];
+
+/// The size and digest of every file under `dir`, but the harness's own.
+pub(super) fn mark_files(dir: &std::path::Path) -> Result<FileMarks> {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut marks = FileMarks::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next)
+            .with_context(|| format!("Failed to list {}", next.display()))?
+        {
+            let path = entry?.path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(dir) else {
+                continue;
+            };
+            let relative = relative.to_string_lossy().into_owned();
+            if HARNESS_WRITTEN.contains(&relative.as_str()) {
+                continue;
+            }
+            let contents = std::fs::read(&path)
+                .with_context(|| format!("Failed to read {}", path.display()))?;
+            let mut hasher = DefaultHasher::new();
+            hasher.write(&contents);
+            let size = std::fs::metadata(&path)
+                .with_context(|| format!("Failed to read {}", path.display()))?
+                .len();
+            marks.insert(relative, (size, hasher.finish()));
+        }
+    }
+    Ok(marks)
+}
+
 /// Checks the files under `dir` by their paths relative to it: each
-/// `contains` pattern matches one, and no `lacks` pattern matches any.
+/// `contains` pattern matches one, no `lacks` pattern matches any, and each
+/// file of `unchanged` is still there with the size and digest it had then.
 pub(super) fn assert_files(
     dir: &std::path::Path,
     contains: &[regex::Regex],
     lacks: &[regex::Regex],
     lacks_dirs: &[regex::Regex],
+    unchanged: Option<&FileMarks>,
 ) -> Result<String> {
     let mut files = Vec::new();
     // Directories, empty ones included, as `<relative path>/`.
@@ -70,6 +115,21 @@ pub(super) fn assert_files(
             problems.push(format!("/{pattern}/ matches directory {found}"));
         }
     }
+    if let Some(marked) = unchanged {
+        let now = mark_files(dir)?;
+        for (file, then) in marked {
+            match now.get(file) {
+                None => problems.push(format!("{file} is gone")),
+                Some(current) if current != then => {
+                    problems.push(format!(
+                        "{file} changed ({} bytes, then {})",
+                        current.0, then.0
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+    }
     // The directory goes after ` --- `, which an expected failure's signature
     // leaves out, since it differs between runs and machines.
     ensure!(
@@ -93,6 +153,29 @@ pub(super) async fn assert_log(instance: &Instance, step: &LogStep) -> Result<St
     }
 }
 
+/// The most matched lines a failed log check lists.
+const LISTED_LINES: usize = 20;
+
+/// One log problem followed by the lines it matched, indented, so a ledger
+/// entry's `with` can read which datasets or keys they name. Still one problem.
+fn with_listed(problem: String, matched: &[&str]) -> String {
+    let mut text = problem;
+    // Whole lines: a value a ledger entry's `with` reads may lie anywhere in one.
+    for line in matched.iter().take(LISTED_LINES) {
+        text.push_str("\n  ");
+        text.push_str(&one_line(line, usize::MAX));
+    }
+    if matched.len() > LISTED_LINES {
+        let _ = write!(
+            text,
+            "\n  … and {} {}",
+            matched.len() - LISTED_LINES,
+            crate::ledger::UNLISTED_LINES
+        );
+    }
+    text
+}
+
 pub(super) fn check_log(path: &std::path::Path, step: &LogStep) -> Result<String> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read {}", path.display()))?;
@@ -114,15 +197,28 @@ pub(super) fn check_log(path: &std::path::Path, step: &LogStep) -> Result<String
         }
     }
     for pattern in &step.lacks {
-        if let Some(l) = lines.iter().find(|l| pattern.is_match(l)) {
-            problems.push(format!("/{pattern}/ matched: {}", one_line(l, 300)));
+        let matched: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| pattern.is_match(l))
+            .collect();
+        if !matched.is_empty() {
+            problems.push(with_listed(format!("/{pattern}/ matched:"), &matched));
         }
     }
     for (pattern, count) in &step.count {
-        let seen = lines.iter().filter(|l| pattern.is_match(l)).count();
-        if !count.holds(seen) {
-            problems.push(format!(
-                "/{pattern}/ matched {seen} lines, expected {count}"
+        let matched: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| pattern.is_match(l))
+            .collect();
+        if !count.holds(matched.len()) {
+            problems.push(with_listed(
+                format!(
+                    "/{pattern}/ matched {} lines, expected {count}",
+                    matched.len()
+                ),
+                &matched,
             ));
         }
     }
@@ -244,10 +340,14 @@ pub(super) async fn wait_metric(
 ) -> Result<String> {
     let started = Instant::now();
     let read = |text: &str, name: &str| metric_value(text, name, &w.labels);
-    let baseline = match &w.condition {
-        MetricCondition::IncreasedBy {
-            since: Some(mark), ..
-        } => read(
+    // The conditions on a rise report it, from the mark or the step's start.
+    let (rise, since) = match &w.condition {
+        MetricCondition::IncreasedBy { since, .. } => (true, since.as_deref()),
+        MetricCondition::IncreasedAtMost { since, .. } => (true, Some(since.as_str())),
+        _ => (false, None),
+    };
+    let baseline = match since {
+        Some(mark) => read(
             instance
                 .metric_marks
                 .get(mark)
@@ -255,7 +355,7 @@ pub(super) async fn wait_metric(
             &w.name,
         )
         .unwrap_or(0.0),
-        _ => read(&instance.spiced.metrics().await?, &w.name).unwrap_or(0.0),
+        None => read(&instance.spiced.metrics().await?, &w.name).unwrap_or(0.0),
     };
     let mut round = 0u32;
     let mut last_drive = Instant::now();
@@ -280,6 +380,11 @@ pub(super) async fn wait_metric(
         let text = instance.spiced.metrics().await?;
         let value = read(&text, &w.name);
         let met = match (&w.condition, value) {
+            (MetricCondition::IncreasedAtMost { amount, since }, v) => {
+                rose_at_most(&w.name, v, baseline, *amount, since)?;
+                true
+            }
+            (MetricCondition::Absent, value) => value.is_none(),
             (_, None) => false,
             (MetricCondition::Above(x), Some(v)) => v > *x,
             (MetricCondition::Below(x), Some(v)) => v < *x,
@@ -298,7 +403,11 @@ pub(super) async fn wait_metric(
                 (v - baseline - amount).abs() <= f64::EPSILON
             }
         };
-        let last = format!("{} = {value:?}", w.name);
+        let last = if rise {
+            rise_text(&w.name, value, baseline, since)
+        } else {
+            format!("{} = {value:?}", w.name)
+        };
         if met {
             return Ok(if round > 0 {
                 format!("{last} after {round} rounds")
@@ -314,6 +423,36 @@ pub(super) async fn wait_metric(
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// Fails unless the series rose by at most `amount` from `baseline`, an
+/// absent series counting as 0.
+fn rose_at_most(
+    name: &str,
+    value: Option<f64>,
+    baseline: f64,
+    amount: f64,
+    since: &str,
+) -> Result<()> {
+    let now = value.unwrap_or(0.0);
+    let delta = now - baseline;
+    ensure!(
+        delta <= amount + f64::EPSILON,
+        "{name} rose by {delta} since `mark-metrics: {since}` (from {baseline} to {now}), more than {amount}"
+    );
+    Ok(())
+}
+
+/// A series and its rise since the mark, or since the step started, with an
+/// absent series shown as such and counted as 0.
+fn rise_text(name: &str, value: Option<f64>, baseline: f64, since: Option<&str>) -> String {
+    let now = value.map_or_else(|| "absent".to_string(), |v| format!("= {v}"));
+    let delta = value.unwrap_or(0.0) - baseline;
+    let from = since.map_or_else(
+        || "since the step started".to_string(),
+        |mark| format!("since `mark-metrics: {mark}`"),
+    );
+    format!("{name} {now} ({delta:+} {from})")
 }
 
 /// Checks a dataset's status until its timing is satisfied; returns what it saw.
@@ -356,6 +495,14 @@ pub(super) async fn assert_status(instance: &mut Instance, step: &StatusStep) ->
             for field in &step.lacks {
                 ensure!(!set(field), "expected no `{field}`, saw {info}");
             }
+            for (field, want) in &step.fields {
+                let want = instance.sql(want)?;
+                let seen = info.get(field).and_then(Value::as_str);
+                ensure!(
+                    seen == Some(want.as_str()),
+                    "expected `{field}` to be '{want}', saw {info}"
+                );
+            }
             Ok::<_, anyhow::Error>(seen)
         }
         .await;
@@ -370,7 +517,81 @@ pub(super) async fn assert_status(instance: &mut Instance, step: &StatusStep) ->
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::metric_value;
+    use super::{check_log, metric_value, rise_text, rose_at_most};
+    use crate::script::{LineCount, LogStep, Timing};
+
+    /// A failed log check is still one problem per pattern, so its first line
+    /// (a ledger signature) does not change, and it lists the lines each
+    /// pattern matched, which a ledger entry's `with` reads. The lines are a
+    /// rebuild and its reloads, copied from a `spiced.log`.
+    #[test]
+    fn a_failed_log_check_lists_what_it_matched_under_one_problem_each() {
+        // The first rebuild line names its dataset past the first 300
+        // characters: every matched line is listed whole, the first included.
+        let long_first = format!(
+            "2026-12-03T13:24:24.700000Z  WARN data_components::postgres_replication::shared: {} Dataset 'late' will have its acceleration rebuilt from the source\n",
+            "x".repeat(320)
+        );
+        let log = long_first
+            + concat!(
+                "2026-12-03T13:24:24.724892Z  WARN data_components::postgres_replication::shared: Dataset 'orders' will have its acceleration rebuilt from the source before changes are applied, which re-reads the whole table\n",
+                "2026-12-03T13:24:24.769135Z  WARN data_components::postgres_replication::shared: Dataset 's2' will have its acceleration rebuilt from the source before changes are applied, which re-reads the whole table\n",
+                "2026-12-03T13:24:24.798504Z  INFO runtime_table::accelerated::refresh_task: Loaded 200 rows (3.12 kiB) for dataset s2 in 29ms.\n",
+                "2026-12-03T13:24:24.810674Z  WARN data_components::postgres_replication::shared: Dataset 's1' will have its acceleration rebuilt from the source before changes are applied, which re-reads the whole table\n",
+                "2026-12-03T13:24:24.836792Z  INFO runtime_table::accelerated::refresh_task: Loaded 200 rows (3.12 kiB) for dataset s1 in 26ms.\n",
+            );
+        let path = std::env::temp_dir().join(format!(
+            "spicescript-check-log-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::write(&path, log).expect("write the log");
+        let regex = |p: &str| regex::Regex::new(p).expect("regex");
+        let step = |lacks: Vec<regex::Regex>, count: Vec<(regex::Regex, LineCount)>| LogStep {
+            clean: false,
+            allow: Vec::new(),
+            contains: Vec::new(),
+            lacks,
+            count,
+            timing: Timing::Once,
+        };
+        let rebuild = check_log(
+            &path,
+            &step(
+                vec![regex("will have its acceleration rebuilt from the source")],
+                Vec::new(),
+            ),
+        )
+        .expect_err("the rebuild lines fail `lacks`")
+        .to_string();
+        let reload = check_log(
+            &path,
+            &step(
+                Vec::new(),
+                vec![(regex("Loaded [0-9]+ rows"), LineCount::Exactly(0))],
+            ),
+        )
+        .expect_err("the reload lines fail `count`")
+        .to_string();
+        std::fs::remove_file(&path).expect("remove the log");
+        assert!(rebuild.starts_with("1 log problem in "), "{rebuild}");
+        assert!(reload.starts_with("1 log problem in "), "{reload}");
+        for dataset in ["'late'", "'orders'", "'s2'", "'s1'"] {
+            assert!(
+                rebuild.contains(&format!("Dataset {dataset} will have")),
+                "{rebuild}"
+            );
+        }
+        assert!(reload.contains("matched 2 lines, expected 0"), "{reload}");
+        for dataset in ["s2", "s1"] {
+            assert!(
+                reload.contains(&format!("for dataset {dataset} in")),
+                "{reload}"
+            );
+        }
+    }
 
     #[test]
     fn metric_labels_are_read_as_quoted_escaped_values() {
@@ -405,6 +626,36 @@ mod tests {
         assert_eq!(
             metric_value(exposition, "m", &with(&[("dataset", "orders")])),
             None
+        );
+    }
+
+    #[test]
+    fn a_rise_is_bounded_with_an_absent_series_counted_as_zero() {
+        // Absent at the mark and now, absent at the mark only, and at the bound.
+        rose_at_most("reads", None, 0.0, 0.0, "m").expect("absent at both ends rose by 0");
+        rose_at_most("reads", Some(3.0), 0.0, 3.0, "m").expect("a rise of 3 is at most 3");
+        rose_at_most("reads", Some(10.0), 10.0, 0.0, "m").expect("no rise is at most 0");
+        let err = rose_at_most("reads", Some(14.0), 10.0, 3.0, "m")
+            .expect_err("a rise of 4 is more than 3");
+        assert_eq!(
+            err.to_string(),
+            "reads rose by 4 since `mark-metrics: m` (from 10 to 14), more than 3"
+        );
+    }
+
+    #[test]
+    fn a_rise_is_shown_beside_the_value() {
+        assert_eq!(
+            rise_text("reads", Some(14.0), 10.0, Some("before")),
+            "reads = 14 (+4 since `mark-metrics: before`)"
+        );
+        assert_eq!(
+            rise_text("reads", None, 0.0, Some("before")),
+            "reads absent (+0 since `mark-metrics: before`)"
+        );
+        assert_eq!(
+            rise_text("reads", Some(2.5), 0.5, None),
+            "reads = 2.5 (+2 since the step started)"
         );
     }
 }

@@ -24,7 +24,7 @@ use crate::{
     Runtime,
     component::catalog::{Catalog, table_selector},
     dataconnector::parameters::ConnectorParams,
-    parameters::ExposedParamLookup,
+    parameters::{ExposedParamLookup, Parameters},
 };
 use async_trait::async_trait;
 use data_components::RefreshableCatalogProvider;
@@ -99,6 +99,10 @@ impl DuckLakeCatalog {
 impl CatalogConnector for DuckLakeCatalog {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn parameters(&self) -> Option<&Parameters> {
+        Some(&self.params.parameters)
     }
 
     async fn refreshable_catalog_provider(

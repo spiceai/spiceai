@@ -84,6 +84,10 @@ pub struct ChunkedSearchIndex {
     /// is open therefore evicts nothing and leaves that row's previous chunks searchable; #13727
     /// owns scoping the suppression to the replacing write's own batches.
     replace_window: Arc<AtomicBool>,
+    /// Set by [`Index::replica_has_no_stream`]: every write replays committed rows, whose
+    /// per-chunk vectors are passed through to the inner index (flattened alongside the chunks)
+    /// so it can reuse them instead of embedding every chunk again.
+    replica: Arc<AtomicBool>,
     /// Set once [`Self::remove_superseded_chunks`] has told the user that the inner index cannot
     /// remove the chunks a shorter text no longer produces, so the write path says it once per
     /// index rather than on every write. Shared by clones for the same reason as
@@ -150,6 +154,10 @@ impl Index for ChunkedSearchIndex {
         self.inner.on_write_failed().await
     }
 
+    async fn truncate(&self) -> Result<(), DataFusionError> {
+        self.inner.truncate().await
+    }
+
     async fn on_write_complete(&self) -> Result<(), DataFusionError> {
         self.replace_window.store(false, Ordering::Release);
         self.inner.on_write_complete().await
@@ -207,6 +215,15 @@ impl Index for ChunkedSearchIndex {
 
     fn requires_rebuild(&self) -> bool {
         self.inner.requires_rebuild()
+    }
+
+    fn follows_committed_accelerator(&self) -> bool {
+        self.inner.follows_committed_accelerator()
+    }
+
+    fn replica_has_no_stream(&self) {
+        self.replica.store(true, Ordering::Release);
+        self.inner.replica_has_no_stream();
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -402,6 +419,7 @@ impl ChunkedSearchIndex {
             inner,
             chunker,
             replace_window: Arc::new(AtomicBool::new(false)),
+            replica: Arc::new(AtomicBool::new(false)),
             superseded_chunks_unreachable_warned: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -707,8 +725,20 @@ impl ChunkedSearchIndex {
             .enumerate()
             .filter_map(|(i, arr)| {
                 let field = schema.field(i).clone();
-                if field.name() == &self.embedding_col_name || field.name() == &self.offset_col_name
-                {
+                if field.name() == &self.embedding_col_name {
+                    // A replica passes the committed per-chunk vectors through, one per chunk,
+                    // so the inner index can reuse them; otherwise they are recomputed.
+                    if !self.replica.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    return flatten_saved_chunk_vectors(arr, group_repeats).map(|flat| {
+                        Ok((
+                            Field::new(field.name(), flat.data_type().clone(), true),
+                            flat,
+                        ))
+                    });
+                }
+                if field.name() == &self.offset_col_name {
                     return None;
                 }
                 let result = if i == search_field_idx {
@@ -756,6 +786,32 @@ impl ChunkedSearchIndex {
             .context(WriteFailedConstructRecordBatchSnafu)
             .boxed()
     }
+}
+
+/// The committed per-chunk vectors of `saved` (one list of chunk vectors per row) flattened to
+/// one vector per chunk, or `None` when they do not line up with this write's chunks: a row
+/// whose list is null or holds a different number of vectors than it now has chunks, or a value
+/// type other than a fixed-size list of `f32`.
+fn flatten_saved_chunk_vectors(saved: &ArrayRef, repeats: &[usize]) -> Option<ArrayRef> {
+    let list = saved.as_any().downcast_ref::<ListArray>()?;
+    if list.len() != repeats.len() {
+        return None;
+    }
+    if !matches!(list.value_type(), DataType::FixedSizeList(inner, _) if inner.data_type() == &DataType::Float32)
+    {
+        return None;
+    }
+    for (row, &chunks) in repeats.iter().enumerate() {
+        // A null row must also span no values, or the flat slice below would shift.
+        let saved_chunks = usize::try_from(list.value_length(row)).ok()?;
+        if saved_chunks != chunks || (list.is_null(row) && saved_chunks != 0) {
+            return None;
+        }
+    }
+    let offsets = list.value_offsets();
+    let start = usize::try_from(*offsets.first()?).ok()?;
+    let end = usize::try_from(*offsets.last()?).ok()?;
+    Some(list.values().slice(start, end - start))
 }
 
 /// Group consecutive input rows into slices `(start, length)` such that each slice's
@@ -1242,6 +1298,10 @@ impl Index for ChunkedVectorIndex {
         self.delegate.on_write_failed().await
     }
 
+    async fn truncate(&self) -> Result<(), DataFusionError> {
+        self.delegate.truncate().await
+    }
+
     async fn on_write_complete(&self) -> Result<(), DataFusionError> {
         self.delegate.on_write_complete().await
     }
@@ -1285,6 +1345,15 @@ impl Index for ChunkedVectorIndex {
 
     fn requires_rebuild(&self) -> bool {
         self.inner.requires_rebuild()
+    }
+
+    fn follows_committed_accelerator(&self) -> bool {
+        self.inner.follows_committed_accelerator()
+    }
+
+    fn replica_has_no_stream(&self) {
+        // The delegate wraps the same inner index and records the replica for chunked writes.
+        self.delegate.replica_has_no_stream();
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1569,6 +1638,8 @@ mod tests {
         group_remainder_unsupported: bool,
         /// Member batches handed to [`Index::delete_group_remainder`].
         remainders: std::sync::Mutex<Vec<RecordBatch>>,
+        /// How many times [`Index::truncate`] was called.
+        truncates: AtomicUsize,
     }
 
     impl RecordingInner {
@@ -1589,6 +1660,7 @@ mod tests {
                 listings: AtomicUsize::new(0),
                 group_remainder_unsupported: false,
                 remainders: std::sync::Mutex::new(Vec::new()),
+                truncates: AtomicUsize::new(0),
             }
         }
 
@@ -1673,6 +1745,10 @@ mod tests {
         }
         async fn delete_by_keys(&self, keys: RecordBatch) -> DataFusionResult<()> {
             self.deleted.lock().expect("mutex").push(keys);
+            Ok(())
+        }
+        async fn truncate(&self) -> DataFusionResult<()> {
+            self.truncates.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         fn deletes_by_partial_key(&self) -> bool {
@@ -1888,6 +1964,26 @@ mod tests {
             chunker(),
         );
         assert!(fatal.write_complete_failure_is_fatal());
+    }
+
+    /// A CDC truncate reaches the index a chunked wrapper holds, so its entries go too.
+    #[tokio::test]
+    async fn chunked_indexes_forward_a_truncate() {
+        let chunker = || Arc::new(DelimChunker { delim: ' ' }) as Arc<dyn Chunker>;
+
+        let inner = Arc::new(RecordingInner::new("content"));
+        ChunkedSearchIndex::new(Arc::clone(&inner) as Arc<dyn SearchIndex>, chunker())
+            .truncate()
+            .await
+            .expect("truncate");
+        assert_eq!(inner.truncates.load(Ordering::SeqCst), 1);
+
+        let inner = Arc::new(RecordingInner::new("content"));
+        ChunkedVectorIndex::new(Arc::clone(&inner) as Arc<dyn VectorIndex>, chunker())
+            .truncate()
+            .await
+            .expect("truncate");
+        assert_eq!(inner.truncates.load(Ordering::SeqCst), 1);
     }
 
     /// The start-fatality flag has to forward on its own, not ride along with the

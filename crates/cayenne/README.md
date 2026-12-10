@@ -17,7 +17,7 @@ Cayenne provides a lakehouse format that enables efficient CRUD operations on co
 - **Sequence-based ordering** (Iceberg-style) for correct delete/insert visibility across snapshots.
 - **Partitioning** via composite partition keys (with cross-partition atomic-commit coordination in the runtime).
 - **PK conflict detection opt-out** (`cayenne_pk_conflict_detection: none`) for sources that enforce PK uniqueness when no row reaches the table twice. A full or append refresh does not guarantee that: an append without a `time_column` re-appends stored rows, and #14883 covers both with a `time_column`. The runtime refuses it on datasets that rewrite stored keys: `refresh_mode: changes`, and writable datasets whose writes go to Cayenne (`write_mode: write_back`, `write_mode: acceleration`, or a `sink` source). A table created with `none` keeps it; reopening it with `auto` is refused until the acceleration is rebuilt (one restart with `mode: file_create`, plus `write_mode: write_through` for a write-back dataset).
-- **MERGE DML** and **DDL** (`CREATE TABLE`, `DROP TABLE`, `CREATE SCHEMA`) handlers behind the `partition-table-provider` feature, for direct SQL DDL/DML against a Cayenne catalog.
+- **MERGE DML** and **DDL** (`CREATE TABLE`, `DROP TABLE`, `CREATE SCHEMA`) handlers, for direct SQL DDL/DML against a Cayenne catalog.
 - **Snapshot engine** (`CayenneSnapshotEngine` in the runtime) that exports a per-dataset metastore "slice" (versioned JSON) so snapshots are portable across nodes with different data directories and never archive raw `cayenne.db*` files.
 - **Logical and physical optimizer rules** that surface Cayenne-friendly join shapes for HTAP workloads (predicate transitive closure for non-key dim filters, dynamic-filter sharing across same-source scans, anti/semi-join sort-merge rewrite above a 10M-row build side, in-list-to-range rewrite).
 
@@ -213,7 +213,7 @@ pub trait MetadataCatalog: Send + Sync {
     async fn clear_insert_records(&self, table_id: &str) -> CatalogResult<()>;
 
     // Snapshot sequences (drives protected-snapshot filtering)
-    async fn set_snapshot_sequence(&self, table_id: &str, snapshot_id: &str, seq: i64) -> CatalogResult<()>;
+    async fn set_snapshot_sequence(&self, table_id: &str, snapshot_id: &str, seq: i64, files: Option<&[SnapshotFile]>) -> CatalogResult<()>;
     async fn get_all_snapshot_sequences(&self, table_id: &str) -> CatalogResult<HashMap<String, i64>>;
     async fn clear_snapshot_sequence(&self, table_id: &str, snapshot_id: &str) -> CatalogResult<()>;
 
@@ -474,9 +474,7 @@ The runtime engine (`CayenneSnapshotEngine`) excludes `cayenne.db`, `cayenne.db-
 
 `CayenneCatalogProvider` implements DataFusion's `CatalogProvider` directly, surfacing a Cayenne metadata catalog as a SQL catalog (`from: cayenne` in a spicepod). Schemas (namespaces) are created dynamically through DDL; there are no default `public` schemas. Tables are addressed as `<catalog>.<namespace>.<table>` and the namespace is stored as a prefix on the metadata table name so it survives restarts. `data_dir` and `metadata_dir` default to `{spice_data_base_path}/cayenne_{catalog_name}/data` and `.../metadata` respectively.
 
-### 10. DDL and MERGE (`ddl/`, feature-gated)
-
-Behind the `partition-table-provider` feature flag:
+### 10. DDL and MERGE (`ddl/`)
 
 - `CayenneDdlHandler` implements `CatalogDdlHandler` and produces physical plans (`CayenneCreateTableExec`, `CayenneDropTableExec`, `CayenneCreateSchemaExec`) so `CREATE TABLE`, `DROP TABLE`, and `CREATE SCHEMA` work directly against a Cayenne catalog.
 - `CayenneDmlHandler` implements `CatalogDmlHandler` and overlays `MERGE INTO` (other DML operations use DataFusion's defaults). MERGE compiles into `CayenneMergeExec` which performs the join, then drives the standard delete + insert paths on the Cayenne table.
@@ -688,7 +686,7 @@ Cayenne shares some shape with the [DuckLake v1.0 specification](https://ducklak
 - CDC apply pipelining with debounced post-write maintenance
 - Protected-snapshot scan routing for upsert correctness
 - Portable per-dataset metastore-slice snapshots
-- DDL + MERGE handlers (behind the `partition-table-provider` feature)
+- DDL + MERGE handlers
 - Cayenne-aware optimizer rules for HTAP / chbench workloads
 
 ### Not implemented (and not currently planned)

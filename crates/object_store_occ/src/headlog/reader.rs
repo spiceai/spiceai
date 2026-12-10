@@ -9,8 +9,8 @@ use object_store::{GetOptions, ObjectStore, ObjectStoreExt, path::Path};
 use prost::Message;
 
 use super::{
-    Batch, Head, HeadState, Result, decode_head, decode_record, invalid, load_checkpoint, numbered,
-    read_head, spilled_path,
+    Batch, Error, Head, HeadState, PreparedAttempt, Result, decode_head, decode_record, invalid,
+    load_checkpoint, numbered, read_head_at, spilled_path,
 };
 
 /// Default bound on a reader's concurrent GETs (batches and spilled payloads).
@@ -26,7 +26,11 @@ pub struct RecordWithCommit {
 /// Replay starts at the root (if any), then applies these records in order.
 #[derive(Debug)]
 pub struct Opened {
+    /// The head this history was fetched from, with its version.
+    pub state: HeadState,
     pub checkpoint_root: Option<Bytes>,
+    /// The attempts the checkpoint lists as accepted at or below the floor.
+    pub checkpoint_attempts: Vec<Vec<u8>>,
     pub floor: u64,
     pub records: Vec<RecordWithCommit>,
 }
@@ -46,6 +50,9 @@ pub struct Reader {
     prefix: Path,
     state: HeadState,
     concurrency: usize,
+    /// When the head this reader is at was written, as Unix milliseconds on
+    /// the store's clock (its `LastModified`).
+    published_ms: u64,
 }
 
 impl Reader {
@@ -69,7 +76,7 @@ impl Reader {
         if concurrency == 0 {
             return invalid("read concurrency must be at least 1");
         }
-        let mut state = read_head(store.as_ref(), &prefix).await?;
+        let (mut state, mut published_ms) = read_head_at(store.as_ref(), &prefix).await?;
         let mut retries = 0;
         loop {
             match load(store.as_ref(), &prefix, &state, concurrency).await {
@@ -80,6 +87,7 @@ impl Reader {
                             prefix,
                             state,
                             concurrency,
+                            published_ms,
                         },
                         opened,
                     ));
@@ -88,13 +96,15 @@ impl Reader {
                 // since, a collector deleted it below the newer floor: open
                 // from the newer head. Otherwise it is missing, an error.
                 Err(error) if retries < OPEN_RETRIES && is_not_found(&error) => {
-                    let latest = read_head(store.as_ref(), &prefix).await?;
+                    let (latest, latest_published_ms) =
+                        read_head_at(store.as_ref(), &prefix).await?;
                     if latest.head.incarnation != state.head.incarnation
                         || latest.head.floor <= state.head.floor
                     {
                         return Err(error);
                     }
                     state = latest;
+                    published_ms = latest_published_ms;
                     retries += 1;
                 }
                 Err(error) => return Err(error),
@@ -105,6 +115,66 @@ impl Reader {
     #[must_use]
     pub fn state(&self) -> &HeadState {
         &self.state
+    }
+
+    /// Whether `attempt` landed, read from `opened`, a history this reader
+    /// fetched when it opened, and the head it was fetched from, whether or not
+    /// the reader has polled since, without reading the store again, by the rules
+    /// [`super::Writer::commit`] settles an attempt by: `Some(true)` when the
+    /// record at the commit the attempt targeted is its own, or the checkpoint
+    /// past that commit lists it; `Some(false)` when another record holds that
+    /// commit, or the head it was fetched from had moved off the version the
+    /// attempt replaces without it; `None` while that head was still at that
+    /// version, so the attempt could yet land, and below the floor when the
+    /// checkpoint does not list it (past the attempt horizon, where the log no
+    /// longer holds the evidence). A caller that replaced that version after
+    /// this reader opened, as a takeover does, knows such an attempt can no
+    /// longer land.
+    /// # Errors
+    /// An attempt prepared for another log or for a log of another
+    /// incarnation, and a history without the record at the commit the attempt
+    /// targeted, return an error.
+    pub fn attempt_landed_in(
+        &self,
+        opened: &Opened,
+        attempt: &PreparedAttempt,
+    ) -> Result<Option<bool>> {
+        if attempt.prefix != self.prefix.as_ref() {
+            return invalid("attempt belongs to another log");
+        }
+        let head = &opened.state.head;
+        if head.incarnation != attempt.incarnation {
+            return invalid("log incarnation changed");
+        }
+        let Some(target) = attempt.base_commit.checked_add(1) else {
+            return invalid("attempt targets no commit");
+        };
+        if target <= head.floor {
+            return Ok(opened
+                .checkpoint_attempts
+                .contains(&attempt.attempt_id)
+                .then_some(true));
+        }
+        if head.commit >= target {
+            let record = opened
+                .records
+                .iter()
+                .find(|entry| entry.commit == target)
+                .ok_or_else(|| Error::Invalid {
+                    reason: "resolution record missing".into(),
+                })?;
+            return Ok(Some(record.record.attempt_id == attempt.attempt_id));
+        }
+        let replaced = attempt.e_tag != opened.state.version.e_tag
+            || attempt.version != opened.state.version.version;
+        Ok((replaced || head.commit != attempt.base_commit).then_some(false))
+    }
+
+    /// When the head this reader is at was written, as Unix milliseconds on
+    /// the store's clock: the publication time of the newest commit it has read.
+    #[must_use]
+    pub fn published_ms(&self) -> u64 {
+        self.published_ms
     }
 
     /// Conditional GET; fetch batches only if the cursor is behind the window.
@@ -124,6 +194,8 @@ impl Reader {
             Err(object_store::Error::NotModified { .. }) => return Ok(Poll::Unchanged),
             Err(error) => return Err(error.into()),
         };
+        let published_ms =
+            u64::try_from(result.meta.last_modified.timestamp_millis()).unwrap_or_default();
         let state = decode_head(result).await?;
         if state.head.incarnation != self.state.head.incarnation
             || state.head.commit < self.state.head.commit
@@ -145,6 +217,7 @@ impl Reader {
         let records =
             resolve_spilled(self.store.as_ref(), &self.prefix, records, self.concurrency).await?;
         self.state = state;
+        self.published_ms = published_ms;
         Ok(Poll::Records(records))
     }
 }
@@ -176,16 +249,22 @@ async fn load(
         } else {
             load_checkpoint(store, prefix, head)
                 .await
-                .map(|c| Some(c.root))
+                .map(|c| Some((c.root, c.attempts)))
         }
     };
     let records = async {
         let records = records_since(store, prefix, head, head.floor, concurrency).await?;
         resolve_spilled(store, prefix, records, concurrency).await
     };
-    let (checkpoint_root, records) = futures::try_join!(checkpoint, records)?;
+    let (checkpoint, records) = futures::try_join!(checkpoint, records)?;
+    let (checkpoint_root, checkpoint_attempts) = checkpoint
+        .map_or((None, Vec::new()), |(root, attempts)| {
+            (Some(root), attempts)
+        });
     Ok(Opened {
+        state: state.clone(),
         checkpoint_root,
+        checkpoint_attempts,
         floor: head.floor,
         records,
     })

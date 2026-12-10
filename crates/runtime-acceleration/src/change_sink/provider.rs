@@ -416,7 +416,6 @@ impl ProviderChangeSinkBackend {
                 &self.context.dataset_name.to_string(),
             )? {
                 self.delete_filter(filter, ctx).await?;
-                delete_index_keys(&self.context, batch, chunk, false).await?;
             }
         }
         self.metrics.fixed_cost("durable_delete_apply", apply_start);
@@ -466,6 +465,7 @@ impl ChangeSinkBackend for ProviderChangeSinkBackend {
             deferred_durability: false,
             deferred_deletes: false,
             schema_evolution: self.schema_evolution,
+            coalesces_while_publishing: false,
         }
     }
 
@@ -543,9 +543,14 @@ pub fn partitioned_widening_refusal(dataset: &str, change: &str) -> String {
          but a partitioned Cayenne acceleration cannot evolve its schema in place, so the change was refused \
          rather than applied lossily. No part of the batch was applied and the source keeps its position, \
          so the acceleration still holds every row it held before it. \
-         Under `mode: file_update`, `mode: file_create` and `mode: memory`, restart Spice to apply it: the acceleration comes back \
-         rebuilt against the new schema — dropped and recreated, started from an empty directory, or never persisted at all. \
-         Under all three that restart rebuilds the schema, but it reloads the rows only where the source can replay them. \
+         Under `mode: file_create`, restart Spice to apply it: the acceleration comes back rebuilt against the new \
+         schema, started from an empty directory, unless the dataset bootstraps from an acceleration snapshot, which \
+         restores the old schema. \
+         Under `mode: file_update` a restart drops and recreates it the same way only when a dataset checkpoint records \
+         the schema the restart compares against; a change-stream dataset writes one only when it creates or loads an \
+         acceleration snapshot (a Spice Enterprise feature). Without a checkpoint the restart reopens the stored table, as under \
+         `mode: file` below. \
+         A restart that rebuilds the acceleration rebuilds the schema, but it reloads the rows only where the source can replay them. \
          Where the connector takes an initial-snapshot setting — `pg_replication_initial_snapshot`, \
          `mysql_replication_initial_snapshot` and `dynamodb_replication_initial_snapshot` — \
          set it to `always` before restarting if the acceleration has to come back with its history — it is the only value \
@@ -601,8 +606,11 @@ fn primary_key_batch(
     Ok(RecordBatch::try_new(key_schema, arrays)?)
 }
 
-/// Native deletes bypass accelerator index wrappers; provider deletes do not.
-/// Both must also maintain source-side external indexes.
+/// Delete the primary keys of `rows` from the accelerator's own indexes after a
+/// native delete, which bypasses the index wrappers a provider delete goes through.
+///
+/// Source-side indexes are not touched: the change stream that carried the batch
+/// maintains them, in the order of its rows.
 ///
 /// # Errors
 /// Returns an error if primary-key projection fails. Individual index deletion
@@ -611,9 +619,8 @@ pub async fn delete_index_keys(
     context: &ChangeSinkContext,
     batch: &CdcBatch,
     rows: &[usize],
-    include_accelerator: bool,
 ) -> Result<()> {
-    let indexes = change_indexes(context, true, include_accelerator);
+    let indexes = accelerator_indexes(context);
     if indexes.is_empty() {
         return Ok(());
     }
@@ -628,30 +635,17 @@ pub async fn delete_index_keys(
 /// delete, which bypasses the index wrappers a provider delete goes through.
 /// `keys` holds the table's primary-key columns.
 pub async fn delete_accelerator_index_keys(context: &ChangeSinkContext, keys: &RecordBatch) {
-    let indexes = change_indexes(context, false, true);
+    let indexes = accelerator_indexes(context);
     if !indexes.is_empty() {
         delete_keys_from_indexes(context, indexes, keys).await;
     }
 }
 
-fn change_indexes(
-    context: &ChangeSinkContext,
-    include_external: bool,
-    include_accelerator: bool,
-) -> ChangeIndexes {
-    let mut indexes: ChangeIndexes = if include_external {
-        (context.external_indexes)()
-    } else {
-        ChangeIndexes::new()
-    };
-    if include_accelerator {
-        indexes.extend(
-            spice_table::nodes(context.table.as_ref(), LayerWalk::Read)
-                .flat_map(SpiceTable::indexes)
-                .map(Arc::clone),
-        );
-    }
-    indexes
+fn accelerator_indexes(context: &ChangeSinkContext) -> ChangeIndexes {
+    spice_table::nodes(context.table.as_ref(), LayerWalk::Read)
+        .flat_map(SpiceTable::indexes)
+        .map(Arc::clone)
+        .collect()
 }
 
 /// Best effort: a failing index is logged and the rest are still maintained.

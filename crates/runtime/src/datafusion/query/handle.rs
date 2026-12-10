@@ -761,7 +761,7 @@ impl QueryHandle {
         // inside attribute to the correct subscriber. Integration
         // tests that rely on `set_default` (thread-local) must
         // explicitly propagate the dispatcher through the test future
-        // (see `crates/runtime/tests/cluster/distributed_task_history.rs`).
+        // (see `crates/runtime-http/tests/cluster/distributed_task_history.rs`).
         let span_for_record = parent_span.clone();
         let scheduler_for_cancel = Arc::clone(&scheduler);
         let cancel_job_id = job_id.clone();

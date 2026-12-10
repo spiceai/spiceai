@@ -285,7 +285,12 @@ impl ClusterServiceImpl {
     async fn first_unready_accelerated_table(&self) -> Option<TableReference> {
         let app = self.app.read().await.clone();
         let app = app?;
-        super::partition::first_unready_accelerated_table(&app, self.datafusion.as_ref()).await
+        super::partition::first_unready_accelerated_table(
+            &app,
+            self.datafusion.as_ref(),
+            &self.datafusion.runtime_status(),
+        )
+        .await
     }
 
     /// Whether the app declares any accelerated, partitioned table. When it does
@@ -992,7 +997,22 @@ impl ClusterService for ClusterServiceImpl {
             // executor so a reconnecting or failed-over executor recovers its
             // existing assignments. On a cold start this is empty; the first
             // assignment cycle assigns and pushes shortly after.
+            let status = self.datafusion.runtime_status();
             for table_ref in super::partition::accelerated_tables(app).keys() {
+                // A dataset that failed to load has no table to encode its
+                // partitions against, and this executor cannot load them
+                // either; the readiness gate above skips it the same way. A
+                // dataset in `Error` whose table is still registered keeps
+                // its assignments.
+                if super::partition::dataset_failed_to_load(
+                    &status,
+                    self.datafusion.as_ref(),
+                    table_ref,
+                )
+                .await
+                {
+                    continue;
+                }
                 let Some(metadata) = partition_store.get_cached_table_metadata(table_ref) else {
                     continue;
                 };
@@ -1560,7 +1580,6 @@ pub(crate) async fn evaluate_acked_tables_readiness(datafusion: &DataFusion) {
 /// for Cayenne tables are forwarded to the executor.
 pub(crate) async fn discover_cayenne_tables(datafusion: &DataFusion) -> Vec<TableReference> {
     use crate::datafusion::cayenne_ddl::is_cayenne_catalog;
-    use cayenne::CayenneSchemaProvider;
 
     let mut tables = Vec::new();
     let mut seen = HashSet::new();
@@ -1577,25 +1596,11 @@ pub(crate) async fn discover_cayenne_tables(datafusion: &DataFusion) -> Vec<Tabl
             };
 
             // Prefer metadata-catalog discovery to avoid relying on in-memory schema cache.
-            if let Some(cayenne_schema) = schema.downcast_ref::<CayenneSchemaProvider>() {
-                let namespace_prefix = format!("{}/", cayenne_schema.namespace());
-                match cayenne_schema.metadata_catalog().list_table_names().await {
-                    Ok(all_table_names) => {
-                        for full_name in all_table_names {
-                            let Some(short_name) = full_name.strip_prefix(&namespace_prefix) else {
-                                continue;
-                            };
-                            // Listing the metadata catalog reaches tables the
-                            // catalog's include/exclude withheld, which the
-                            // schema provider itself never registered.
-                            if !cayenne_schema.selects_table(short_name) {
-                                continue;
-                            }
-                            let key = (
-                                catalog_name.clone(),
-                                schema_name.clone(),
-                                short_name.to_string(),
-                            );
+            if let Some(cayenne_schema) = data_accelerator_api::engine_metadata_schema(&schema) {
+                match cayenne_schema.selected_table_names().await {
+                    Ok(short_names) => {
+                        for short_name in short_names {
+                            let key = (catalog_name.clone(), schema_name.clone(), short_name);
                             if seen.insert(key.clone()) {
                                 tables.push(TableReference::full(key.0, key.1, key.2));
                             }
@@ -1657,13 +1662,22 @@ fn encode_batches_to_ipc(batches: &[RecordBatch]) -> Result<Vec<u8>, arrow::erro
 /// The app definition executors receive, and whose secret references they may expand.
 /// It leaves out `runtime.auth` (API keys) and `runtime.tls` (the public endpoints'
 /// private key): an executor builds its endpoint auth and TLS from its own config.
+/// It also leaves out the `params` of each secret store, which hold the credentials
+/// the scheduler uses to reach the store: an executor reads every secret through
+/// the scheduler and needs only the store names.
 fn executor_app_definition(app: &App) -> App {
     let mut app = app.clone();
     app.runtime.auth = None;
     app.runtime.tls = None;
+    for secret in &mut app.secrets {
+        secret.params = None;
+    }
     for spicepod in &mut app.spicepods {
         spicepod.runtime.auth = None;
         spicepod.runtime.tls = None;
+        for secret in &mut spicepod.secrets {
+            secret.params = None;
+        }
     }
     app
 }
@@ -2101,7 +2115,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_app_definition_omits_runtime_auth_and_tls_key() {
+    async fn get_app_definition_omits_runtime_auth_tls_key_and_secret_store_params() {
         let dir = tempfile::tempdir().expect("temp dir should be created");
         std::fs::write(
             dir.path().join("spicepod.yaml"),
@@ -2119,6 +2133,11 @@ mod tests {
                  enabled: true\n    \
                  certificate: test-certificate\n    \
                  key: tls-private-test-key\n\
+             secrets:\n  \
+               - from: hashicorp_vault:myapp/config\n    \
+                 name: vault\n    \
+                 params:\n      \
+                   hashicorp_vault_token: vault-store-test-token\n\
              datasets:\n  \
                - from: memory:data\n    \
                  name: orders\n",
@@ -2139,7 +2158,11 @@ mod tests {
             .into_inner()
             .app_json;
 
-        for credential in ["cluster-test-key", "tls-private-test-key"] {
+        for credential in [
+            "cluster-test-key",
+            "tls-private-test-key",
+            "vault-store-test-token",
+        ] {
             assert!(
                 !app_json.contains(credential),
                 "app definition must not carry {credential}: {app_json}"
@@ -2149,6 +2172,18 @@ mod tests {
             serde_json::from_str(&app_json).expect("app definition should deserialize");
         assert_eq!(definition.datasets.len(), 1);
         assert_eq!(definition.datasets[0].name, "orders");
+        let spicepod_stores = definition.spicepods.iter().flat_map(|pod| &pod.secrets);
+        let stores: Vec<_> = definition
+            .secrets
+            .iter()
+            .chain(spicepod_stores)
+            .map(|store| (&*store.name, &*store.from, store.params.is_none()))
+            .collect();
+        assert_eq!(
+            stores,
+            [("vault", "hashicorp_vault:myapp/config", true); 2],
+            "executors build their secret stores from the store names, without params: {app_json}"
+        );
         shutdown.cancel();
     }
 
@@ -2371,6 +2406,55 @@ mod tests {
             .expect_err("a key only runtime.auth references must not expand");
 
         assert_eq!(err.code(), tonic::Code::NotFound);
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn expand_secret_denies_key_referenced_only_by_a_secret_store() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        std::fs::write(
+            dir.path().join("spicepod.yaml"),
+            "version: v1\n\
+             kind: Spicepod\n\
+             name: store_app\n\
+             secrets:\n  \
+               - from: hashicorp_vault:myapp/config\n    \
+                 name: vault\n    \
+                 params:\n      \
+                   hashicorp_vault_token: ${ secrets:VAULT_TOKEN }\n\
+             datasets:\n  \
+               - from: memory:data\n    \
+                 name: orders\n    \
+                 params:\n      \
+                   pg_pass: ${ secrets:PG_PASS }\n",
+        )
+        .expect("spicepod should be written");
+        let app = AppBuilder::build_from_path(dir.path())
+            .await
+            .expect("spicepod should load");
+        let secrets = secrets_with(&[("PG_PASS", "correct-horse"), ("VAULT_TOKEN", "store-token")]);
+        let service = make_test_service_with(Some(Arc::new(app)), secrets).await;
+        let (mut client, shutdown) = serve_test_service(service).await;
+
+        let err = client
+            .expand_secret(Request::new(ExpandSecretRequest {
+                executor_id: "executor-1".to_string(),
+                key: "VAULT_TOKEN".to_string(),
+                store: String::new(),
+            }))
+            .await
+            .expect_err("a key only a secret store's params reference must not expand");
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        let response = client
+            .expand_secret(Request::new(ExpandSecretRequest {
+                executor_id: "executor-1".to_string(),
+                key: "PG_PASS".to_string(),
+                store: String::new(),
+            }))
+            .await
+            .expect("a key a dataset references still expands");
+        assert_eq!(response.into_inner().value, "correct-horse");
         shutdown.cancel();
     }
 
@@ -3000,5 +3084,97 @@ mod tests {
         for (got, want) in decoded.iter().zip(batches.iter()) {
             assert_eq!(got, want);
         }
+    }
+
+    /// An executor's initial allocation returns its stored assignments of a
+    /// dataset in `Error` whose table is still registered (a failed refresh,
+    /// for example), and leaves out those of a dataset that never registered
+    /// (its load was refused), whose partitions cannot be encoded.
+    #[tokio::test]
+    async fn initial_allocation_leaves_out_only_a_dataset_with_no_table() {
+        use runtime_cluster::metadata::{PartitionMetadata, TablePartitionMetadata};
+        let serving = TableReference::bare("serving");
+        let refused = TableReference::bare("refused");
+        let mut builder = AppBuilder::new("test");
+        for table in [&serving, &refused] {
+            let mut dataset = Dataset::new("memory:data", table.table());
+            dataset.acceleration = Some(spicepod::acceleration::Acceleration {
+                enabled: true,
+                partition_by: vec![spicepod::partitioning::PartitionedBy {
+                    name: "region".to_string(),
+                    expression: "region".to_string(),
+                }],
+                ..spicepod::acceleration::Acceleration::default()
+            });
+            builder = builder.with_dataset(dataset);
+        }
+        let service = make_test_service_with(Some(Arc::new(builder.build())), Secrets::new()).await;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "region",
+            DataType::Utf8,
+            true,
+        )]));
+        service
+            .datafusion
+            .ctx
+            .register_table(
+                serving.clone(),
+                Arc::new(MemTable::try_new(schema, vec![vec![]]).expect("table")),
+            )
+            .expect("register table");
+        let store = service.executor_registry.accelerations_partition_store();
+        for table in [&serving, &refused] {
+            service.datafusion.runtime_status().update_dataset(
+                table,
+                runtime_status::ComponentStatus::Error(Some("refresh failed".to_string())),
+            );
+            store
+                .initialize_metadata(table, vec!["region".to_string()])
+                .await
+                .expect("initialize metadata");
+            let mut metadata = TablePartitionMetadata::new(table, 1000, vec!["region".to_string()]);
+            let mut partition = PartitionMetadata::new(
+                [("region".to_string(), Some("east".to_string()))]
+                    .into_iter()
+                    .collect(),
+            );
+            partition.assign_to("exec1".to_string(), 1000);
+            metadata.add_partition(partition);
+            store
+                .write_metadata(table, metadata)
+                .await
+                .expect("write metadata");
+        }
+        store.refresh().await.expect("refresh");
+
+        let response = service
+            .allocate_initial_partitions(Request::new(AllocateInitialPartitionsRequest {
+                executor_url: "http://127.0.0.1:1".to_string(),
+                executor_id: "exec1".to_string(),
+                process_id: "ffffffff-ffff-7fff-bfff-ffffffffffff".to_string(),
+            }))
+            .await
+            .expect("initial allocation succeeds")
+            .into_inner();
+
+        let expected = runtime_cluster::metadata::partition_value_to_bytes(
+            [("region".to_string(), Some("east".to_string()))]
+                .into_iter()
+                .collect(),
+            &serving,
+            service.datafusion.as_ref(),
+        )
+        .await
+        .expect("encode");
+        assert_eq!(
+            response.table_partitions.keys().collect::<Vec<_>>(),
+            vec!["serving"],
+            "{response:?}"
+        );
+        assert_eq!(
+            response.table_partitions["serving"].items,
+            vec![expected.to_vec()]
+        );
     }
 }

@@ -503,6 +503,26 @@ pub(crate) struct RowCountExactnessTaintingDeletionSink {
     pub(crate) inner: Arc<dyn DeletionSink>,
 }
 
+/// The outermost sink of a user `DELETE`: it admits the delete as one write
+/// (`super::hand_over`) and runs the sinks it wraps within it, so what they
+/// change before the inner delete (the row count's exactness) and after it
+/// (the in-memory tier) is part of the write a take-over waits for.
+pub(crate) struct AdmittedDeletionSink {
+    pub(crate) table: CayenneTableProvider,
+    pub(crate) inner: Arc<dyn DeletionSink>,
+}
+
+#[async_trait]
+impl DeletionSink for AdmittedDeletionSink {
+    async fn delete_from(
+        &self,
+        context: Arc<TaskContext>,
+    ) -> std::result::Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        let permit = self.table.admit_write()?;
+        permit.within(self.inner.delete_from(context)).await
+    }
+}
+
 #[async_trait]
 impl DeletionSink for RowCountExactnessTaintingDeletionSink {
     async fn delete_from(
@@ -684,11 +704,17 @@ impl DeletionSink for InlineAwareDeletionSink {
         let _write_guard = if super::write_lock_held::is_held() {
             None
         } else if self.table.key_tombstones_wait_for_staged_appends() {
-            Some(self.table.lock_write_after_staged_appends().await?)
+            Some(
+                self.table
+                    .lock_write_after_staged_appends("the delete or update")
+                    .await?,
+            )
         } else {
             Some(self.table.write_lock_arc().lock_owned().await)
         };
         self.table.ensure_publication_outcome_known()?;
+        // The delete runs until this drops (`super::hand_over`).
+        let _permit = self.table.admit_write()?;
         self.table.mark_maintained_aggregates_stale();
         if position_based {
             // As `PkKeysetInvalidatingDeletionSink` does before a delete it cannot
@@ -745,6 +771,13 @@ impl DeletionSink for InlineAwareDeletionSink {
             let awaiting_publish = self
                 .table
                 .hold_replaced_inlined_entries(&inline_rewrite.replaced);
+            if let Some(prepared) = &mut prepared_file_delete {
+                prepared.catalog_commit_started(
+                    self.table.metadata_catalog(),
+                    self.table.table_id(),
+                    Some(self.table.publication_outcome_flag()),
+                );
+            }
             if let Err(error) = self
                 .table
                 .metadata_catalog()
@@ -760,6 +793,9 @@ impl DeletionSink for InlineAwareDeletionSink {
                 )
                 .await
             {
+                if let Some(prepared) = &mut prepared_file_delete {
+                    prepared.catalog_commit_returned_error();
+                }
                 self.table
                     .release_replaced_inlined_entries(&awaiting_publish);
                 return Err(Box::new(error));
@@ -1212,6 +1248,17 @@ impl PkDeletionSnapshot {
             Self::PositionBased => 0,
             Self::Int64Pk { tombstones } => tombstones.delete_len(),
             Self::RowConverterBased { tombstones } => tombstones.delete_len(),
+        }
+    }
+
+    /// Whether this snapshot may hold a deletion at or below sequence `seq`,
+    /// erring toward `true` (see `DeletionIndex::holds_delete_at_or_below`).
+    /// `false` for `PositionBased`, matching `delete_len`.
+    pub(crate) fn holds_delete_at_or_below(&self, seq: i64) -> bool {
+        match self {
+            Self::PositionBased => false,
+            Self::Int64Pk { tombstones } => tombstones.holds_delete_at_or_below(seq),
+            Self::RowConverterBased { tombstones } => tombstones.holds_delete_at_or_below(seq),
         }
     }
 

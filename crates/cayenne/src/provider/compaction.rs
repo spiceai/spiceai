@@ -100,6 +100,22 @@ static WHOLE_TABLE_RECLAIM_BUDGET: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
     ))
 });
 
+/// One seq-prefix bake at a time in the process.
+///
+/// A bake re-encodes a table's settled protected prefix — hundreds of megabytes
+/// and tens of seconds on a large table — and tables written alike reach their
+/// bake triggers together: two overlapping bakes measured 30 and 52 s while
+/// ingest halved and query P99 rose five-fold. The next table's bake runs on a
+/// later compaction tick instead. Separate from [`COMPACTION_BUDGET`], which a
+/// background pass already holds when it reaches the bake.
+static BAKE_BUDGET: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+
+/// The process-wide budget a seq-prefix bake draws on. See [`BAKE_BUDGET`].
+#[must_use]
+pub(crate) fn bake_budget() -> Arc<Semaphore> {
+    Arc::clone(&BAKE_BUDGET)
+}
+
 /// The process-wide budget an `auto` table's whole-table reclaim draws on. See
 /// [`WHOLE_TABLE_RECLAIM_BUDGET`].
 #[must_use]
@@ -121,6 +137,33 @@ pub(crate) async fn run_holding_compaction_permit<F: Future>(pass: F) -> F::Outp
     BACKGROUND_PASS_HOLDS_COMPACTION_PERMIT
         .scope((), pass)
         .await
+}
+
+tokio::task_local! {
+    /// Set inside [`run_noting_declines_for_a_writer`] by a protected-snapshot
+    /// subset pass that declined because a writer held `write_lock`
+    /// ([`note_declined_for_a_writer`]). Scoped to one trigger run, so a decline
+    /// by another pass of the same table (the periodic compactor's) is not read
+    /// as this run's.
+    static DECLINED_FOR_A_WRITER: std::cell::Cell<bool>;
+}
+
+/// Run `pass`, returning its output and whether a protected-snapshot subset pass
+/// inside it declined because a writer held `write_lock`.
+pub(crate) async fn run_noting_declines_for_a_writer<F: Future>(pass: F) -> (F::Output, bool) {
+    DECLINED_FOR_A_WRITER
+        .scope(std::cell::Cell::new(false), async move {
+            let output = pass.await;
+            (output, DECLINED_FOR_A_WRITER.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+/// Record, for an enclosing [`run_noting_declines_for_a_writer`], that a
+/// protected-snapshot subset pass declined because a writer held `write_lock`.
+/// Outside one it records nothing.
+pub(crate) fn note_declined_for_a_writer() {
+    let _ = DECLINED_FOR_A_WRITER.try_with(|declined| declined.set(true));
 }
 
 /// Whether the running pass is a background compaction pass holding a compaction
@@ -278,6 +321,47 @@ where
     spawn_on(handle.as_ref(), future)
 }
 
+/// [`spawn_compaction`] for a pass that may be asked for outside any runtime, as
+/// from a destructor: with no dedicated compaction runtime and no current
+/// runtime it spawns on `fallback`, and with none of them it drops `future`
+/// unrun and returns `None` rather than panicking.
+///
+/// Only a multi-thread `fallback` is used. Its workers run the pass with no
+/// thread driving the runtime, whereas a current-thread runtime runs a task only
+/// while a thread is inside its `block_on`. The runtime a table was opened on may
+/// be idle, its `block_on` returned and nothing driving it, so a pass spawned
+/// there would wait unpolled, keeping the write-driven task claimed and every
+/// drain of the table waiting for it.
+pub(crate) fn try_spawn_compaction<F>(
+    fallback: Option<&Handle>,
+    future: F,
+) -> Option<JoinHandle<F::Output>>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    Some(compaction_spawn_runtime(fallback)?.spawn(future))
+}
+
+/// The runtime [`try_spawn_compaction`] spawns on with this `fallback`, or
+/// `None` when it would skip the pass.
+pub(crate) fn compaction_spawn_runtime(fallback: Option<&Handle>) -> Option<Handle> {
+    COMPACTION_RUNTIME
+        .read()
+        .clone()
+        .or_else(|| Handle::try_current().ok())
+        .or_else(|| {
+            fallback
+                .filter(|runtime| {
+                    matches!(
+                        runtime.runtime_flavor(),
+                        tokio::runtime::RuntimeFlavor::MultiThread
+                    )
+                })
+                .cloned()
+        })
+}
+
 /// Wait for active Vortex-producing Cayenne maintenance passes to finish.
 ///
 /// Runtime shutdown uses this before the dedicated compaction Tokio runtime is
@@ -373,14 +457,14 @@ impl CompactionTiers {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Tier {
     Small,
     Mid,
 }
 
 impl Tier {
-    fn classify(size_bytes: u64, tiers: &CompactionTiers) -> Option<Self> {
+    pub(crate) fn classify(size_bytes: u64, tiers: &CompactionTiers) -> Option<Self> {
         if size_bytes < tiers.small_max_bytes {
             Some(Self::Small)
         } else if size_bytes < tiers.mid_max_bytes {
@@ -532,6 +616,82 @@ fn pick_from_bucket<P: Clone>(
     })
 }
 
+/// The files a small-file pass over a partitioned table merges, once its files
+/// as a whole qualify `tier` as an unpartitioned table's would
+/// ([`pick_candidates`]): files of `tier` from each key that has at least two of
+/// them, so every key merged is left with fewer files. Merged with a key's lone
+/// file, the rows would be split back into a file of that key no larger than
+/// its input, and the next pass would pick it again.
+///
+/// `groups` holds each key's files. Keys with the most files of `tier` go
+/// first, each its smallest files first, taking at most `max_files` files and
+/// at most `max_bytes` (the pass an unpartitioned table with these files would
+/// run). As in [`pick_candidates`], the pass's first `max_files_per_pick` files
+/// are taken whatever their bytes, so a key whose files are larger than the
+/// unpartitioned pass's (which merged files that no key holds two of) still
+/// merges; a pass never merges more than the unpartitioned picker merges at
+/// most, `max_files_per_pick` files of the tier, plus files within `max_bytes`.
+/// A key that would add fewer than two files is skipped. `None` when no key has
+/// two files of `tier`. Pure function — no IO.
+#[must_use]
+pub(crate) fn pick_keyed_candidates<P>(
+    groups: impl IntoIterator<Item = Vec<FileEntry<P>>>,
+    tier: Tier,
+    max_files: usize,
+    max_bytes: u64,
+    cfg: &CompactionPickerConfig,
+) -> Option<CompactionCandidate<P>> {
+    let mut groups: Vec<(u64, Vec<FileEntry<P>>)> = groups
+        .into_iter()
+        .filter_map(|group| {
+            let mut files: Vec<FileEntry<P>> = group
+                .into_iter()
+                .filter(|entry| Tier::classify(entry.size_bytes, &cfg.tiers) == Some(tier))
+                .collect();
+            (files.len() >= 2).then(|| {
+                files.sort_by_key(|entry| entry.size_bytes);
+                let bytes = files.iter().map(|entry| entry.size_bytes).sum();
+                (bytes, files)
+            })
+        })
+        .collect();
+    groups.sort_by_key(|(bytes, files)| (std::cmp::Reverse(files.len()), *bytes));
+    let max_files = max_files.max(2);
+    // `max_files_per_pick` is at least two, so the first key always merges.
+    let unbounded_files = cfg.max_files_per_pick.min(max_files);
+    let mut paths = Vec::new();
+    let mut total_bytes = 0_u64;
+    for (_, files) in groups {
+        if max_files.saturating_sub(paths.len()) < 2 {
+            break;
+        }
+        let mut picked = Vec::new();
+        let mut picked_bytes = 0_u64;
+        for entry in files {
+            let count = paths.len() + picked.len();
+            let bytes = total_bytes
+                .saturating_add(picked_bytes)
+                .saturating_add(entry.size_bytes);
+            if count >= max_files || (count >= unbounded_files && bytes > max_bytes) {
+                break;
+            }
+            picked_bytes = picked_bytes.saturating_add(entry.size_bytes);
+            picked.push(entry.path);
+        }
+        // One file of a key merges with nothing: its rows come back unchanged.
+        if picked.len() < 2 {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(picked_bytes);
+        paths.extend(picked);
+    }
+    (!paths.is_empty()).then_some(CompactionCandidate {
+        tier,
+        paths,
+        total_bytes,
+    })
+}
+
 /// [`pick_candidates`] for a table with no primary key: when no tier qualifies, the Small tier
 /// still does once it holds a full pick of files (`max_files_per_pick`), whatever their bytes.
 /// Pure function — no IO.
@@ -655,6 +815,18 @@ pub(crate) trait CompactionRunner: Send + Sync {
     fn background_interval_hint(&self) -> Option<Duration> {
         None
     }
+
+    /// Called once when the background compactor's task ends on its own while
+    /// the runner still lives: its compaction semaphore closed, a pass
+    /// panicked, or its runtime dropped the task, polled or not. The runner
+    /// hands what only the compactor's ticks would have retried to its other
+    /// schedulers. [`BackgroundCompactor::is_running`] already reads `false`
+    /// when this is called. Not called when the compactor is dropped, which
+    /// shuts it down, or once the runner is gone, which also stops it. Called
+    /// from the task's drop, so it must not block or need a current runtime;
+    /// as the compactor's runtime shuts down, a pass it spawns on that runtime
+    /// is cancelled with it.
+    fn periodic_compaction_stopped(&self);
 }
 
 /// Maximum protected-snapshot merge passes a single table runs per wake-up
@@ -680,6 +852,37 @@ const MAX_DRAIN_PASSES_PER_WAKE: usize = 64;
 pub(crate) struct BackgroundCompactor {
     handle: Option<tokio::task::JoinHandle<()>>,
     shutdown: Arc<Notify>,
+    running: Arc<AtomicBool>,
+    runner: Weak<dyn CompactionRunner>,
+}
+
+/// Marks a background compactor stopped when its task ends, however it ends:
+/// its runner dropped, its semaphore closed, shut down, a pass panicked, or the
+/// task aborted or dropped with its runtime. It is built before the task is
+/// spawned and moved into the task's future, so a task dropped before its first
+/// poll drops it too. It clears the running flag, and when the task ended on
+/// its own, it then tells a runner that still lives
+/// ([`CompactionRunner::periodic_compaction_stopped`]). A compactor that was
+/// dropped cleared the flag first, so a shut-down task tells no one.
+struct StopOnExit {
+    running: Arc<AtomicBool>,
+    runner: Weak<dyn CompactionRunner>,
+    /// The runner the current wake upgraded, held until the task sleeps again,
+    /// so a task that ends mid-wake tells its runner even when its own
+    /// reference is the runner's last.
+    current: Option<Arc<dyn CompactionRunner>>,
+}
+
+impl Drop for StopOnExit {
+    fn drop(&mut self) {
+        let current = self.current.take();
+        if !self.running.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(runner) = current.or_else(|| self.runner.upgrade()) {
+            runner.periodic_compaction_stopped();
+        }
+    }
 }
 
 impl BackgroundCompactor {
@@ -696,25 +899,37 @@ impl BackgroundCompactor {
 
         let shutdown = Arc::new(Notify::new());
         let shutdown_task = Arc::clone(&shutdown);
+        let running = Arc::new(AtomicBool::new(true));
+        let stop_on_exit = StopOnExit {
+            running: Arc::clone(&running),
+            runner: Weak::clone(&runner),
+            current: None,
+        };
+        let task_runner = Weak::clone(&runner);
 
         // Spawn onto the dedicated compaction runtime (low priority, isolated
         // from the query and refresh runtimes) when one has been injected;
         // otherwise fall back to the ambient runtime.
         let handle = spawn_compaction(async move {
+            let mut stop_on_exit = stop_on_exit;
             // The interval is re-read from the runner each wake so the dynamic
             // auto-tuner can widen/tighten the compaction cadence at runtime
             // (defaults to the spawn-time interval when no hint is given).
             let mut current = interval;
             'wake: loop {
+                // Let go of the last wake's runner before sleeping, so the task
+                // never keeps its provider alive between wakes.
+                stop_on_exit.current = None;
                 tokio::select! {
                     () = tokio::time::sleep(current) => {}
                     () = shutdown_task.notified() => break,
                 }
 
-                let Some(runner) = runner.upgrade() else {
+                let Some(runner) = task_runner.upgrade() else {
                     // Provider dropped — task exits naturally.
                     break;
                 };
+                stop_on_exit.current = Some(Arc::clone(&runner));
 
                 // Per-wake hook: the dynamic auto-tuning control step (+metrics).
                 // Runs before draining and before re-reading the interval so a
@@ -749,11 +964,14 @@ impl BackgroundCompactor {
                     let _permit = tokio::select! {
                         biased;
                         () = shutdown_task.notified() => break 'wake,
-                        acquired = Arc::clone(&semaphore).acquire_owned() => match acquired {
-                            Ok(permit) => permit,
+                        acquired = Arc::clone(&semaphore).acquire_owned() => {
                             // Semaphore closed — provider tree shutting down.
-                            Err(_) => break 'wake,
-                        },
+                            // The runner may outlive it: `StopOnExit` tells it.
+                            let Ok(permit) = acquired else {
+                                break 'wake;
+                            };
+                            permit
+                        }
                     };
                     // Attribute the wait for a compaction slot: a high value means
                     // peer tables saturate the fleet-wide semaphore, starving this
@@ -796,7 +1014,18 @@ impl BackgroundCompactor {
         Some(Self {
             handle: Some(handle),
             shutdown,
+            running,
+            runner,
         })
+    }
+
+    /// Whether the compactor's task still runs, and so will run its runner's
+    /// trigger at a later tick. It stops when its runner is dropped, read as
+    /// stopped at once, before the task's next wake finds it gone; when its
+    /// compaction semaphore closes; when a pass panics; when it is shut down;
+    /// or when its runtime drops the task.
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst) && self.runner.strong_count() > 0
     }
 }
 
@@ -862,6 +1091,9 @@ fn spawn_compactor_drain_thread(handle: JoinHandle<()>) {
 
 impl Drop for BackgroundCompactor {
     fn drop(&mut self) {
+        // Read as stopped from now on, so the task's `StopOnExit` tells no one:
+        // a compactor shut down by its owner has not stopped on its own.
+        self.running.store(false, Ordering::SeqCst);
         // Signal the loop to stop after its current pass.
         self.shutdown.notify_one();
         let Some(handle) = self.handle.take() else {
@@ -1121,6 +1353,175 @@ impl Drop for BackgroundColdTierPromoter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A partitioned pass merges only keys holding two or more files of the
+    /// tier, most first and each smallest first, up to the unpartitioned pass's
+    /// files and, past the first `max_files_per_pick` files, its bytes; a key
+    /// whose files would pass the bytes is skipped for a smaller one, and a key's
+    /// lone file, or its files of another tier, never.
+    #[test]
+    fn a_keyed_pass_merges_keys_with_two_files_of_the_tier_most_first() {
+        const MIB: u64 = 1024 * 1024;
+        // Target 64 MiB: small below 16 MiB, mid below 64 MiB.
+        let cfg = CompactionPickerConfig::new(8, 32, 64 * MIB);
+        // The same tiers, four files a pick: files past the fourth count bytes.
+        let pick_four = CompactionPickerConfig::new(8, 4, 64 * MIB);
+        let key = |name: &'static str, sizes: &[u64]| -> Vec<FileEntry<String>> {
+            sizes
+                .iter()
+                .enumerate()
+                .map(|(index, size)| FileEntry {
+                    path: format!("{name}{index}"),
+                    size_bytes: *size,
+                })
+                .collect()
+        };
+        let groups = || {
+            vec![
+                key("lone", &[MIB]),
+                key("pair", &[2 * MIB, MIB]),
+                key("five", &[5 * MIB, 4 * MIB, 3 * MIB, 2 * MIB, MIB]),
+                key("mixed", &[MIB, 20 * MIB, 30 * MIB]),
+                key("heavy", &[15 * MIB, 15 * MIB, 15 * MIB]),
+            ]
+        };
+        let paths = |candidate: Option<CompactionCandidate<String>>| {
+            let candidate = candidate.expect("a key has two small files");
+            (candidate.tier, candidate.paths, candidate.total_bytes)
+        };
+
+        // Room for every key with two small files: most first, smallest first.
+        assert_eq!(
+            paths(pick_keyed_candidates(
+                groups(),
+                Tier::Small,
+                32,
+                u64::MAX,
+                &cfg
+            )),
+            (
+                Tier::Small,
+                [
+                    "five4", "five3", "five2", "five1", "five0", "heavy0", "heavy1", "heavy2",
+                    "pair1", "pair0"
+                ]
+                .map(String::from)
+                .to_vec(),
+                15 * MIB + 45 * MIB + 3 * MIB,
+            ),
+        );
+        // Six files: the first key, then no room for another key's two.
+        assert_eq!(
+            paths(pick_keyed_candidates(
+                groups(),
+                Tier::Small,
+                6,
+                u64::MAX,
+                &cfg
+            ))
+            .1,
+            ["five4", "five3", "five2", "five1", "five0"]
+                .map(String::from)
+                .to_vec(),
+        );
+        // Within a full pick, files are taken whatever their bytes.
+        assert_eq!(
+            paths(pick_keyed_candidates(groups(), Tier::Small, 32, MIB, &cfg)).2,
+            63 * MIB,
+        );
+        // Past a pick of four, a byte budget the heavy key would pass: it is
+        // skipped for the pair.
+        assert_eq!(
+            paths(pick_keyed_candidates(
+                groups(),
+                Tier::Small,
+                32,
+                20 * MIB,
+                &pick_four
+            )),
+            (
+                Tier::Small,
+                [
+                    "five4", "five3", "five2", "five1", "five0", "pair1", "pair0"
+                ]
+                .map(String::from)
+                .to_vec(),
+                18 * MIB,
+            ),
+        );
+        // The first four files are taken whatever their bytes, and no more.
+        assert_eq!(
+            paths(pick_keyed_candidates(
+                groups(),
+                Tier::Small,
+                32,
+                MIB,
+                &pick_four
+            )),
+            (
+                Tier::Small,
+                ["five4", "five3", "five2", "five1"]
+                    .map(String::from)
+                    .to_vec(),
+                10 * MIB,
+            ),
+        );
+        // Thousands of keys with one tiny file each (which the unpartitioned pass
+        // would merge, 16 MiB of them) and one key with 256 files just under the
+        // small bound: the pass merges a full pick of that key's files, not all
+        // 256 (16 GiB).
+        let wide = CompactionPickerConfig::new(8, 32, 256 * MIB);
+        let mut many: Vec<Vec<FileEntry<String>>> = (0..4096)
+            .map(|index| {
+                vec![FileEntry {
+                    path: format!("tiny{index}"),
+                    size_bytes: 4 * 1024,
+                }]
+            })
+            .collect();
+        many.push(
+            (0..256)
+                .map(|index| FileEntry {
+                    path: format!("big{index}"),
+                    size_bytes: 63 * MIB,
+                })
+                .collect(),
+        );
+        let (tier, picked, bytes) = paths(pick_keyed_candidates(
+            many,
+            Tier::Small,
+            4096,
+            16 * MIB,
+            &wide,
+        ));
+        assert_eq!(tier, Tier::Small);
+        assert_eq!(picked.len(), 32, "a full pick of the big key's files");
+        assert!(picked.iter().all(|path| path.starts_with("big")));
+        assert_eq!(bytes, 32 * 63 * MIB);
+        // Mid: only the mixed key holds two mid files.
+        assert_eq!(
+            paths(pick_keyed_candidates(
+                groups(),
+                Tier::Mid,
+                32,
+                u64::MAX,
+                &cfg
+            ))
+            .1,
+            ["mixed1", "mixed2"].map(String::from).to_vec(),
+        );
+        // No key holds two: nothing to merge.
+        assert!(
+            pick_keyed_candidates(
+                vec![key("a", &[MIB]), key("b", &[MIB])],
+                Tier::Small,
+                32,
+                u64::MAX,
+                &cfg
+            )
+            .is_none()
+        );
+    }
 
     fn entries(sizes: &[u64]) -> Vec<FileEntry<String>> {
         sizes
@@ -1465,6 +1866,8 @@ mod tests {
     struct CountingRunner {
         name: String,
         calls: Arc<std::sync::atomic::AtomicU32>,
+        ticks: Arc<std::sync::atomic::AtomicU32>,
+        stopped: Arc<std::sync::atomic::AtomicU32>,
     }
 
     #[async_trait::async_trait]
@@ -1478,6 +1881,15 @@ mod tests {
         fn compaction_target_name(&self) -> &str {
             &self.name
         }
+
+        fn on_background_tick(&self) {
+            self.ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn periodic_compaction_stopped(&self) {
+            self.stopped
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1486,6 +1898,8 @@ mod tests {
         let runner = Arc::new(CountingRunner {
             name: "test_table".to_string(),
             calls: Arc::clone(&calls),
+            ticks: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            stopped: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         });
 
         let weak: Weak<dyn CompactionRunner> =
@@ -1532,6 +1946,8 @@ mod tests {
         fn compaction_target_name(&self) -> &str {
             &self.name
         }
+
+        fn periodic_compaction_stopped(&self) {}
     }
 
     /// Dropping the compactor while a compaction is in flight must let it finish
@@ -1586,10 +2002,285 @@ mod tests {
         let runner = Arc::new(CountingRunner {
             name: "test_table".to_string(),
             calls: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            ticks: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            stopped: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         });
         let weak: Weak<dyn CompactionRunner> =
             Arc::downgrade(&runner) as Weak<dyn CompactionRunner>;
         let semaphore = Arc::new(Semaphore::new(1));
         assert!(BackgroundCompactor::spawn(weak, Duration::ZERO, semaphore).is_none());
+    }
+
+    /// What a [`CountingRunner`] counted: triggers run, ticks, and stop calls.
+    struct RunnerCounts {
+        calls: Arc<std::sync::atomic::AtomicU32>,
+        ticks: Arc<std::sync::atomic::AtomicU32>,
+        stopped: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl RunnerCounts {
+        fn read(&self) -> (u32, u32, u32) {
+            use std::sync::atomic::Ordering::SeqCst;
+            (
+                self.calls.load(SeqCst),
+                self.ticks.load(SeqCst),
+                self.stopped.load(SeqCst),
+            )
+        }
+    }
+
+    fn counting_runner(name: &str) -> (Arc<CountingRunner>, RunnerCounts) {
+        use std::sync::atomic::AtomicU32;
+        let counts = RunnerCounts {
+            calls: Arc::new(AtomicU32::new(0)),
+            ticks: Arc::new(AtomicU32::new(0)),
+            stopped: Arc::new(AtomicU32::new(0)),
+        };
+        let runner = Arc::new(CountingRunner {
+            name: name.to_string(),
+            calls: Arc::clone(&counts.calls),
+            ticks: Arc::clone(&counts.ticks),
+            stopped: Arc::clone(&counts.stopped),
+        });
+        (runner, counts)
+    }
+
+    /// Runner whose compaction trigger panics; counts the stop calls it gets.
+    struct PanickingRunner {
+        stopped: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    #[async_trait::async_trait]
+    impl CompactionRunner for PanickingRunner {
+        async fn run_compaction_trigger(&self) -> Result<bool, String> {
+            panic!("a compaction pass panicked");
+        }
+
+        fn compaction_target_name(&self) -> &'static str {
+            "panicking_runner"
+        }
+
+        fn periodic_compaction_stopped(&self) {
+            self.stopped
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Whether `compactor`'s task has ended.
+    fn task_ended(compactor: &BackgroundCompactor) -> bool {
+        compactor
+            .handle
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+    }
+
+    /// Yield to the other tasks, up to 1,000 times, until `done` holds; report
+    /// whether it does.
+    async fn yields_until(mut done: impl FnMut() -> bool) -> bool {
+        for _ in 0..1_000 {
+            if done() {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+        done()
+    }
+
+    /// A compactor whose compaction semaphore closes while its runner lives
+    /// ends, reads as stopped, and tells its runner once. The test holds the
+    /// semaphore's only permit, so the tick that wakes waits on it and runs no
+    /// trigger.
+    #[tokio::test(start_paused = true)]
+    async fn a_compactor_whose_semaphore_closes_stops_and_tells_its_runner_once() {
+        let (runner, counts) = counting_runner("closed_semaphore");
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is open");
+        let compactor = BackgroundCompactor::spawn(
+            Arc::downgrade(&runner) as Weak<dyn CompactionRunner>,
+            Duration::from_secs(1),
+            Arc::clone(&semaphore),
+        )
+        .expect("a compactor with a non-zero interval spawns");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let woke = yields_until(|| counts.read().1 == 1).await;
+        let blocked = !yields_until(|| task_ended(&compactor)).await;
+        let running_while_blocked = compactor.is_running();
+        semaphore.close();
+        let ended = yields_until(|| task_ended(&compactor)).await;
+        drop(permit);
+        assert_eq!(
+            (
+                (woke, blocked, running_while_blocked),
+                ended,
+                compactor.is_running(),
+                counts.read()
+            ),
+            ((true, true, true), true, false, (0, 1, 1)),
+            "a closed semaphore ends the compactor, which tells its runner once"
+        );
+    }
+
+    /// A compactor whose runner is dropped between wakes reads as stopped at
+    /// once, before its task wakes to find the runner gone; the task then ends
+    /// at that wake and tells no one. Between wakes the task holds no
+    /// reference to its runner.
+    #[tokio::test(start_paused = true)]
+    async fn a_compactor_reads_as_stopped_once_its_runner_drops_and_tells_no_one() {
+        let (runner, counts) = counting_runner("dropped_runner");
+        let compactor = BackgroundCompactor::spawn(
+            Arc::downgrade(&runner) as Weak<dyn CompactionRunner>,
+            Duration::from_secs(1),
+            Arc::new(Semaphore::new(1)),
+        )
+        .expect("a compactor with a non-zero interval spawns");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let woke = yields_until(|| counts.read().0 == 1).await;
+        let let_go = yields_until(|| Arc::strong_count(&runner) == 1).await;
+        let running_before = compactor.is_running();
+        drop(runner);
+        let at_the_drop = (compactor.is_running(), task_ended(&compactor));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let ended = yields_until(|| task_ended(&compactor)).await;
+        assert_eq!(
+            (
+                (woke, let_go, running_before),
+                at_the_drop,
+                ended,
+                compactor.is_running(),
+                counts.read()
+            ),
+            ((true, true, true), (false, false), true, false, (1, 1, 0)),
+            "a dropped runner reads as a stopped compactor before the task notices, \
+             and no one is told"
+        );
+    }
+
+    /// A compactor whose semaphore closes while its wake holds the runner's
+    /// last reference still tells the runner: the test drops its own
+    /// reference once the wake has upgraded its runner and waits on the permit
+    /// the test holds.
+    #[tokio::test(start_paused = true)]
+    async fn a_compactor_tells_its_runner_it_stopped_while_holding_the_runners_last_reference() {
+        let (runner, counts) = counting_runner("last_reference");
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is open");
+        let compactor = BackgroundCompactor::spawn(
+            Arc::downgrade(&runner) as Weak<dyn CompactionRunner>,
+            Duration::from_secs(1),
+            Arc::clone(&semaphore),
+        )
+        .expect("a compactor with a non-zero interval spawns");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let woke = yields_until(|| counts.read().1 == 1).await;
+        drop(runner);
+        let running_on_the_wakes_reference = compactor.is_running();
+        semaphore.close();
+        let ended = yields_until(|| task_ended(&compactor)).await;
+        drop(permit);
+        assert_eq!(
+            (
+                (woke, running_on_the_wakes_reference),
+                ended,
+                compactor.is_running(),
+                counts.read()
+            ),
+            ((true, true), true, false, (0, 1, 1)),
+            "a compactor that stops mid-wake tells the runner it holds, even its last \
+             reference"
+        );
+    }
+
+    /// A compactor dropped while its runner lives, as the loser of two spawns
+    /// for one table is, shuts down and tells no one: it did not stop on its
+    /// own.
+    #[tokio::test(start_paused = true)]
+    async fn a_compactor_dropped_while_its_runner_lives_tells_no_one() {
+        let (runner, counts) = counting_runner("dropped_compactor");
+        let mut compactor = BackgroundCompactor::spawn(
+            Arc::downgrade(&runner) as Weak<dyn CompactionRunner>,
+            Duration::from_secs(1),
+            Arc::new(Semaphore::new(1)),
+        )
+        .expect("a compactor with a non-zero interval spawns");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let woke = yields_until(|| counts.read().0 == 1).await;
+        // Keep the task's handle, so the test sees the task end; the drop
+        // still signals the shutdown.
+        let handle = compactor
+            .handle
+            .take()
+            .expect("a spawned compactor holds its task's handle");
+        drop(compactor);
+        let ended = yields_until(|| handle.is_finished()).await;
+        assert_eq!(
+            (woke, ended, counts.read(), Arc::strong_count(&runner)),
+            (true, true, (1, 1, 0), 1),
+            "a dropped compactor shuts down without telling its live runner"
+        );
+    }
+
+    /// A compactor whose pass panics while its runner lives ends, reads as
+    /// stopped, and tells its runner once.
+    #[tokio::test(start_paused = true)]
+    async fn a_compactor_whose_pass_panics_stops_and_tells_its_runner_once() {
+        let stopped = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let runner = Arc::new(PanickingRunner {
+            stopped: Arc::clone(&stopped),
+        });
+        let compactor = BackgroundCompactor::spawn(
+            Arc::downgrade(&runner) as Weak<dyn CompactionRunner>,
+            Duration::from_secs(1),
+            Arc::new(Semaphore::new(1)),
+        )
+        .expect("a compactor with a non-zero interval spawns");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let ended = yields_until(|| task_ended(&compactor)).await;
+        assert_eq!(
+            (
+                ended,
+                compactor.is_running(),
+                stopped.load(std::sync::atomic::Ordering::SeqCst)
+            ),
+            (true, false, 1),
+            "a panicked pass ends the compactor, which tells its runner once"
+        );
+    }
+
+    /// A compactor whose runtime drops its task before the task's first poll
+    /// reads as stopped and tells its runner once: its stop guard is built
+    /// before the task is spawned and moved into the task, so dropping the
+    /// unpolled task drops the guard.
+    #[test]
+    fn a_compactor_dropped_unpolled_with_its_runtime_stops_and_tells_its_runner_once() {
+        let (runner, counts) = counting_runner("dropped_unpolled");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a current-thread runtime builds");
+        let compactor = {
+            let _entered = runtime.enter();
+            BackgroundCompactor::spawn(
+                Arc::downgrade(&runner) as Weak<dyn CompactionRunner>,
+                Duration::from_secs(1),
+                Arc::new(Semaphore::new(1)),
+            )
+            .expect("a compactor with a non-zero interval spawns")
+        };
+        let running_before = compactor.is_running();
+        drop(runtime);
+        let after = (compactor.is_running(), counts.read());
+        drop(compactor);
+        assert_eq!(
+            (running_before, after),
+            (true, (false, (0, 0, 1))),
+            "a compactor dropped unpolled with its runtime reads as stopped and tells \
+             its runner once"
+        );
     }
 }

@@ -28,6 +28,10 @@ pub struct SearchTestArgs {
     #[clap(flatten)]
     pub(crate) common: CommonArgs,
 
+    /// The number of clients to run simultaneously. Each client will send a query, wait for a response, then send another query.
+    #[arg(long, default_value = "1")]
+    pub(crate) concurrency: usize,
+
     /// A parameterized SQL search pipeline: a path to a file that exists, or the SQL text. When
     /// set, each test query is sent to `POST /v1/sql` with this SQL, not to `POST /v1/search`. The
     /// SQL can use the named parameters `:query` (the query text) and `:limit` (the result limit).
@@ -35,6 +39,12 @@ pub struct SearchTestArgs {
     /// must be in rank order. A value that ends with `.sql` or has no whitespace must be a file.
     #[arg(long, value_name = "FILE_OR_SQL", value_parser = SqlPipelineArg::parse)]
     pub(crate) sql_pipeline: Option<SqlPipelineArg>,
+
+    /// Record the per-query metrics at every rank cutoff from 1 to the primary cutoff (10), not
+    /// only at the primary cutoff. This multiplies the number of per-query metric points by the
+    /// primary cutoff.
+    #[arg(long)]
+    pub(crate) per_query_all_k: bool,
 }
 
 /// The `--sql-pipeline` value: a file that holds the SQL, or the SQL text itself.

@@ -327,7 +327,7 @@ When upgrading, ensure all these tests pass. If adding a new patch to a fork, ad
 
 | Patch/Feature              | Test Location               | What It Verifies                            |
 | -------------------------- | --------------------------- | ------------------------------------------- |
-| mTLS cluster communication | `crates/runtime/tests/tls/` | Secure scheduler-executor connections       |
+| mTLS cluster communication | `crates/runtime-http/tests/tls/` | Secure scheduler-executor connections       |
 | UDF synchronization        | Cluster mode tests          | UDFs available across distributed executors |
 | Catalog synchronization    | Cluster mode tests          | Tables visible across cluster               |
 
@@ -344,8 +344,7 @@ When upgrading, ensure all these tests pass. If adding a new patch to a fork, ad
 | -------------------- | -------------------------------- | ------------------------------- |
 | PostgreSQL connector | `crates/runtime/tests/postgres/` | PostgreSQL table provider works |
 | MySQL connector      | `crates/runtime/tests/mysql/`    | MySQL table provider works      |
-| SQLite connector     | `crates/runtime/tests/sqlite/`   | SQLite table provider works     |
-| DuckDB connector     | `crates/runtime/tests/duckdb/`   | DuckDB table provider works     |
+| DuckDB connector     | `test/spicescript/duckdb-connector.yaml` | DuckDB table provider works     |
 
 ### Vortex (`spiceai/vortex`)
 
@@ -359,31 +358,23 @@ When upgrading, ensure all these tests pass. If adding a new patch to a fork, ad
 | Patch/Feature                  | Test Location                       | What It Verifies                   |
 | ------------------------------ | ----------------------------------- | ---------------------------------- |
 | Iceberg-DataFusion integration | `crates/runtime/tests/iceberg/`     | Iceberg table scans via DataFusion |
-| Glue catalog support           | `crates/runtime/tests/glue/`        | AWS Glue Iceberg catalog           |
-| REST catalog support           | `crates/runtime/tests/iceberg_api/` | Iceberg REST catalog               |
+| Glue catalog support           | `test/spicescript/live/glue.yaml`   | AWS Glue Iceberg catalog           |
+| REST catalog support           | `crates/runtime-http/tests/iceberg_api/` | Iceberg REST catalog               |
 
 ### Arrow-RS (`spiceai/arrow-rs`)
 
 | Patch/Feature         | Test Location                  | What It Verifies            |
 | --------------------- | ------------------------------ | --------------------------- |
-| Arrow IPC / Flight    | `crates/runtime/tests/flight/` | Arrow Flight protocol       |
+| Arrow IPC / Flight    | `crates/runtime-http/tests/flight/` | Arrow Flight protocol       |
 | Parquet read/write    | All accelerator tests          | Parquet file operations     |
 | Core array operations | All tests                      | Fundamental data operations |
-
-### DuckDB-RS (`spiceai/duckdb-rs`)
-
-| Patch/Feature       | Test Location                       | What It Verifies              |
-| ------------------- | ----------------------------------- | ----------------------------- |
-| DuckDB accelerator  | `crates/runtime/tests/duckdb/`      | DuckDB as acceleration engine |
-| Arrow compatibility | `crates/runtime/tests/rehydration/` | Arrow<->DuckDB data transfer  |
-| Connection pooling  | DuckDB accelerator tests            | Concurrent DuckDB access      |
 
 ### Delta Kernel (`spiceai/delta-kernel-rs`)
 
 | Patch/Feature    | Test Location                             | What It Verifies               |
 | ---------------- | ----------------------------------------- | ------------------------------ |
 | Delta Lake reads | `crates/runtime/tests/delta_lake/`        | Reading Delta tables           |
-| Databricks Delta | `crates/runtime/tests/databricks_delta*/` | Databricks-hosted Delta tables |
+| Databricks Delta | `test/spicescript/live/databricks-{delta-lake,catalog}.yaml` | Databricks-hosted Delta tables |
 
 ### Snowflake-RS (`spiceai/snowflake-rs`)
 
@@ -396,21 +387,20 @@ When upgrading, ensure all these tests pass. If adding a new patch to a fork, ad
 | Patch/Feature    | Test Location                             | What It Verifies                       |
 | ---------------- | ----------------------------------------- | -------------------------------------- |
 | Spark connector  | `crates/runtime/tests/spark/`             | Spark table provider via Spark Connect |
-| Databricks Spark | `crates/runtime/tests/databricks_spark*/` | Databricks-hosted Spark                |
+| Databricks Spark | `test/spicescript/live/databricks-spark-connect.yaml` | Databricks-hosted Spark |
 
 ### Rusqlite (`spiceai/rusqlite`)
 
 | Patch/Feature      | Test Location                   | What It Verifies              |
 | ------------------ | ------------------------------- | ----------------------------- |
-| SQLite accelerator | `crates/runtime/tests/sqlite/`  | SQLite as acceleration engine |
 | Cayenne metastore  | `crates/runtime/tests/cayenne/` | SQLite metadata storage       |
 
 ### Candle (`spiceai/candle`)
 
 | Patch/Feature        | Test Location                           | What It Verifies             |
 | -------------------- | --------------------------------------- | ---------------------------- |
-| ML model inference   | `crates/runtime/tests/models/`          | Local ML model execution     |
-| Embedding generation | `crates/runtime/tests/models/search.rs` | Vector embeddings for search |
+| ML model inference   | `crates/runtime-http/tests/models/`          | Local ML model execution     |
+| Embedding generation | `crates/runtime-http/tests/models/search.rs` | Vector embeddings for search |
 
 ## Common API Changes Reference
 
