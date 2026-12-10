@@ -23,11 +23,12 @@ use arrow_schema::SchemaRef;
 use arrow_tools::schema::schema_difference;
 use async_trait::async_trait;
 use datafusion::{
-    catalog::TableProvider,
+    catalog::{CatalogProviderList, TableProvider},
     common::TableReference,
-    datasource::ViewTable,
+    datasource::{ViewTable, provider_as_source, source_as_provider},
     error::{DataFusionError, Result},
-    logical_expr::LogicalPlan,
+    execution::SessionState,
+    logical_expr::{LogicalPlan, logical_plan::TableScan},
     prelude::SessionContext,
 };
 use runtime_acceleration::dataset_checkpoint::DatasetCheckpointer;
@@ -40,7 +41,7 @@ use snafu::ResultExt;
 use spicepod::component::embeddings::ColumnEmbeddingConfig;
 use std::collections::HashSet;
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -74,70 +75,222 @@ pub(crate) fn get_view_dependencies(
     tables
 }
 
-/// A Spicepod view that follows the schemas of the tables it reads.
+/// A Spicepod view that follows the tables it reads.
 ///
-/// A dataset's schema can change while the view stays registered: a live
-/// schema evolution from a change stream widens a column on the writer, and a
-/// replica takes up the schema its writer committed. A plan built when the view
-/// was registered still reads the old column types, and a query of the view
-/// then fails on the difference in schemas. So whenever a table the plan scans
-/// no longer has the columns the plan was built against, the plan is resolved
-/// again over the tables as they are now, keeping the view's columns: every
-/// scan is rebuilt from its table and every node above it recomputes its
-/// schema. A plan that cannot be resolved again (a column it reads is gone) is
-/// kept, and queries of the view fail as they would have.
+/// A plan holds the table each of its scans resolved when it was built. The
+/// table registered under a name can be replaced while the view stays
+/// registered: a change of writer replaces a shared acceleration's table, and
+/// the table it replaced can stop changing. A table's schema can also change in
+/// place: a live schema evolution from a change stream widens a column on the
+/// writer, and a replica takes up the schema its writer committed. So whenever
+/// a table the plan scans was replaced, or no longer has the columns the plan
+/// was built against, the plan is resolved again over the tables registered
+/// now, keeping the view's columns: every scan is rebuilt from its table and
+/// every node above it recomputes its schema. A plan that cannot be resolved
+/// again over a changed schema (a column it reads is gone) is kept, and
+/// queries of the view fail as they would have. One that cannot be resolved
+/// over a replacement fails queries of the view with the reason, rather than
+/// read the table it replaced.
 #[derive(Debug)]
 pub(crate) struct SchemaFollowingView {
     current: parking_lot::RwLock<Arc<ViewTable>>,
+    name: TableReference,
     definition: Option<String>,
+    tables: RegisteredTables,
 }
 
 impl SchemaFollowingView {
-    pub(crate) fn new(plan: LogicalPlan, definition: Option<String>) -> Self {
+    pub(crate) fn new(
+        plan: LogicalPlan,
+        name: TableReference,
+        definition: Option<String>,
+        session: &SessionState,
+    ) -> Self {
+        let tables = RegisteredTables::of(session, &plan);
         Self {
             current: parking_lot::RwLock::new(Arc::new(ViewTable::new(plan, definition.clone()))),
+            name,
             definition,
+            tables,
         }
     }
 
-    /// The view's plan over the tables' current schemas.
-    fn current(&self) -> Arc<ViewTable> {
+    /// The view's plan over the tables registered now, with their current schemas.
+    fn current(&self) -> Result<Arc<ViewTable>> {
         let view = Arc::clone(&self.current.read());
-        if crate::datafusion::plan_matches_scanned_tables(view.logical_plan()) {
-            return view;
+        let replaced = self.tables.replaced_scan(view.logical_plan());
+        if replaced.is_none() && crate::datafusion::plan_matches_scanned_tables(view.logical_plan())
+        {
+            return Ok(view);
         }
-        match resolve_scans_again(view.logical_plan()) {
+        match resolve_scans_again(view.logical_plan(), &self.tables) {
             Ok(plan) => {
                 let resolved = Arc::new(ViewTable::new(plan, self.definition.clone()));
                 *self.current.write() = Arc::clone(&resolved);
-                resolved
+                Ok(resolved)
             }
             Err(error) => {
+                if let Some(table) = replaced {
+                    return Err(DataFusionError::Plan(replaced_table_message(
+                        &self.name, &table, &error,
+                    )));
+                }
                 tracing::debug!(
-                    "Keeping the plan of view {:?}: it cannot be resolved over the current schemas of its tables: {error}",
-                    self.definition
+                    "Keeping the plan of view '{}': it cannot be resolved over the current schemas of its tables: {error}",
+                    self.name
                 );
-                view
+                Ok(view)
             }
         }
     }
 }
 
-/// `plan` with every table scan rebuilt from its table's current schema, and
-/// every node above recomputing its schema from its inputs.
-fn resolve_scans_again(plan: &LogicalPlan) -> Result<LogicalPlan> {
+/// The error a query of view `view` fails with when its plan cannot be
+/// resolved over the table that replaced `table`.
+fn replaced_table_message(
+    view: &TableReference,
+    table: &TableReference,
+    cause: &DataFusionError,
+) -> String {
+    format!(
+        "Failed to plan view '{view}' over the tables it reads, so queries of the view fail. '{table}' was replaced, and the view's SQL may read columns that the tables no longer have. Update the view's SQL to match them. For details, visit: https://spiceai.org/docs/components/views. Cause: {cause}"
+    )
+}
+
+/// Finds the table registered now under a name a plan scans.
+#[derive(Debug)]
+struct RegisteredTables {
+    /// Weak: a view is itself registered in these catalogs.
+    catalogs: Weak<dyn CatalogProviderList>,
+    default_catalog: String,
+    default_schema: String,
+    /// The addresses of the tables the plan's table function scans read. Such
+    /// a scan carries the function's bare name, which a table can share, so it
+    /// never follows a replacement. The plan holds each of these tables, so no
+    /// address is reused.
+    function_scans: HashSet<usize>,
+}
+
+/// The address of `table`, which identifies it while it is held.
+fn address(table: &Arc<dyn TableProvider>) -> usize {
+    Arc::as_ptr(table).cast::<()>().addr()
+}
+
+impl RegisteredTables {
+    /// The tables registered in `session`'s catalogs. A scan in `plan` is a
+    /// table function's when its bare name is a table function's and it does
+    /// not read the table registered under that name.
+    fn of(session: &SessionState, plan: &LogicalPlan) -> Self {
+        use datafusion::common::tree_node::TreeNodeRecursion;
+        let options = session.config_options();
+        let mut tables = Self {
+            catalogs: Arc::downgrade(session.catalog_list()),
+            default_catalog: options.catalog.default_catalog.clone(),
+            default_schema: options.catalog.default_schema.clone(),
+            function_scans: HashSet::new(),
+        };
+        let functions: HashSet<String> = session
+            .table_functions()
+            .keys()
+            .map(|name| name.to_lowercase())
+            .collect();
+        let mut function_scans = HashSet::new();
+        let _ = plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node
+                && matches!(scan.table_name, TableReference::Bare { .. })
+                && functions.contains(&scan.table_name.table().to_lowercase())
+                && let Ok(table) = source_as_provider(&scan.source)
+                && tables
+                    .registered(&scan.table_name)
+                    .is_none_or(|registered| address(&registered) != address(&table))
+            {
+                function_scans.insert(address(&table));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        tables.function_scans = function_scans;
+        tables
+    }
+
+    /// The table registered under `name` now, from a schema that holds its
+    /// tables in memory: a lookup in any other may have to wait.
+    fn registered(&self, name: &TableReference) -> Option<Arc<dyn TableProvider>> {
+        let name = name
+            .clone()
+            .resolve(&self.default_catalog, &self.default_schema);
+        let schema = self
+            .catalogs
+            .upgrade()?
+            .catalog(&name.catalog)?
+            .schema(&name.schema)?;
+        runtime_execution_plans::sync_table::resolve_table_sync(schema.as_ref(), &name.table)
+    }
+
+    /// The table `scan` reads instead of the one it resolved, when another
+    /// has been registered under its name since.
+    fn replacement(&self, scan: &TableScan) -> Option<Arc<dyn TableProvider>> {
+        let resolved = source_as_provider(&scan.source).ok()?;
+        if self.function_scans.contains(&address(&resolved)) {
+            return None;
+        }
+        let registered = self.registered(&scan.table_name)?;
+        (address(&registered) != address(&resolved)).then_some(registered)
+    }
+
+    /// The name of a table `plan` scans that has been replaced, if any.
+    fn replaced_scan(&self, plan: &LogicalPlan) -> Option<TableReference> {
+        use datafusion::common::tree_node::TreeNodeRecursion;
+        let mut replaced = None;
+        let _ = plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node
+                && self.replacement(scan).is_some()
+            {
+                replaced = Some(scan.table_name.clone());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        replaced
+    }
+}
+
+/// `plan` with every table scan rebuilt from the table registered under its
+/// name now and that table's current schema, and every node above recomputing
+/// its schema from its inputs.
+fn resolve_scans_again(plan: &LogicalPlan, tables: &RegisteredTables) -> Result<LogicalPlan> {
     use datafusion::common::tree_node::Transformed;
     use datafusion::logical_expr::logical_plan::TableScanBuilder;
     plan.clone()
         .transform_up_with_subqueries(|node| match node {
-            LogicalPlan::TableScan(scan) => Ok(Transformed::yes(LogicalPlan::TableScan(
-                TableScanBuilder::new(scan.table_name, scan.source)
-                    .with_projection(scan.projection)
-                    .with_filters(scan.filters)
-                    .with_fetch(scan.fetch)
-                    .with_statistics_requests(scan.statistics_requests)
-                    .build()?,
-            ))),
+            LogicalPlan::TableScan(scan) => {
+                let (source, projection) = if let Some(table) = tables.replacement(&scan) {
+                    // A projection names columns by position in the replaced
+                    // table: the replacement's positions come from their names.
+                    let current = table.schema();
+                    let projection = scan
+                        .projection
+                        .is_some()
+                        .then(|| {
+                            scan.projected_schema
+                                .fields()
+                                .iter()
+                                .map(|field| current.index_of(field.name()))
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                        .transpose()?;
+                    (provider_as_source(table), projection)
+                } else {
+                    (scan.source, scan.projection)
+                };
+                Ok(Transformed::yes(LogicalPlan::TableScan(
+                    TableScanBuilder::new(scan.table_name, source)
+                        .with_projection(projection)
+                        .with_filters(scan.filters)
+                        .with_fetch(scan.fetch)
+                        .with_statistics_requests(scan.statistics_requests)
+                        .build()?,
+                )))
+            }
             other => Ok(Transformed::yes(other.recompute_schema()?)),
         })
         .map(|transformed| transformed.data)
@@ -146,7 +299,11 @@ fn resolve_scans_again(plan: &LogicalPlan) -> Result<LogicalPlan> {
 #[async_trait]
 impl TableProvider for SchemaFollowingView {
     fn schema(&self) -> SchemaRef {
-        self.current().schema()
+        // A view that cannot read its tables keeps its columns; its queries fail.
+        match self.current() {
+            Ok(view) => view.schema(),
+            Err(_) => self.current.read().schema(),
+        }
     }
 
     fn table_type(&self) -> datafusion::datasource::TableType {
@@ -154,9 +311,9 @@ impl TableProvider for SchemaFollowingView {
     }
 
     fn get_logical_plan(&self) -> Option<std::borrow::Cow<'_, LogicalPlan>> {
-        Some(std::borrow::Cow::Owned(
-            self.current().logical_plan().clone(),
-        ))
+        // Without a plan to inline, a query scans the view, which returns the error.
+        let view = self.current().ok()?;
+        Some(std::borrow::Cow::Owned(view.logical_plan().clone()))
     }
 
     fn get_table_definition(&self) -> Option<&str> {
@@ -167,7 +324,7 @@ impl TableProvider for SchemaFollowingView {
         &self,
         filters: &[&datafusion::logical_expr::Expr],
     ) -> Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
-        self.current().supports_filters_pushdown(filters)
+        self.current()?.supports_filters_pushdown(filters)
     }
 
     async fn scan(
@@ -177,7 +334,9 @@ impl TableProvider for SchemaFollowingView {
         filters: &[datafusion::logical_expr::Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        self.current().scan(state, projection, filters, limit).await
+        self.current()?
+            .scan(state, projection, filters, limit)
+            .await
     }
 }
 
@@ -189,9 +348,15 @@ pub(crate) async fn prepare_view(
     // Keep the spellings of float tokens the planned `f64` literals lose, as the
     // query planner does, so a view filtering a decimal column on such a literal
     // matches what its SQL says.
+    let session = ctx.state();
     let plan = runtime_datafusion::analyzer_rule::exact_float_decimal_cast::FloatLiteralSpellings::collect(statement)
-        .retain(ctx.state().statement_to_plan(statement.clone()).await?)?;
-    let view_table = SchemaFollowingView::new(plan, Some(view.sql.to_string()));
+        .retain(session.statement_to_plan(statement.clone()).await?)?;
+    let view_table = SchemaFollowingView::new(
+        plan,
+        view.name.clone(),
+        Some(view.sql.to_string()),
+        &session,
+    );
     let mut tbl_provider = Arc::new(view_table) as Arc<dyn TableProvider>;
 
     // Add any embedding columns (and vector engine, if applicable)
@@ -377,5 +542,209 @@ impl RefreshSource for ViewRefreshSource {
         )
         .await
         .ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SchemaFollowingView, replaced_table_message};
+    use arrow::array::{Int32Array, Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::{
+        catalog::{TableFunctionImpl, TableProvider},
+        common::TableReference,
+        datasource::MemTable,
+        error::{DataFusionError, Result},
+        logical_expr::Expr,
+        prelude::SessionContext,
+    };
+    use runtime_datafusion::schema_provider::SpiceSchemaProvider;
+    use std::sync::Arc;
+
+    fn items(ids: &[i32]) -> Arc<dyn TableProvider> {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(ids.to_vec()))],
+        )
+        .expect("batch");
+        Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("table"))
+    }
+
+    /// A context whose default schema overwrites a table registered again
+    /// under its name, as Spice's schemas do.
+    fn context() -> SessionContext {
+        let ctx = SessionContext::new();
+        ctx.catalog("datafusion")
+            .expect("default catalog")
+            .register_schema("public", Arc::new(SpiceSchemaProvider::new()))
+            .expect("schema");
+        ctx
+    }
+
+    async fn register_view(ctx: &SessionContext, name: &str, sql: &str) {
+        let session = ctx.state();
+        let plan = session.create_logical_plan(sql).await.expect("plan");
+        let view = SchemaFollowingView::new(
+            plan,
+            TableReference::bare(name),
+            Some(sql.to_string()),
+            &session,
+        );
+        ctx.register_table(name, Arc::new(view))
+            .expect("register view");
+    }
+
+    async fn view_rows(ctx: &SessionContext) -> i64 {
+        let batches = ctx
+            .sql("SELECT count(*) FROM item_view")
+            .await
+            .expect("query")
+            .collect()
+            .await
+            .expect("collect");
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count")
+            .value(0)
+    }
+
+    #[tokio::test]
+    async fn a_view_reads_the_table_registered_in_place_of_the_one_it_planned_against() {
+        let ctx = context();
+        ctx.register_table("items", items(&[1, 2]))
+            .expect("register");
+        register_view(&ctx, "item_view", "SELECT id FROM items").await;
+
+        ctx.register_table("items", items(&[1, 2, 3]))
+            .expect("replace");
+
+        assert_eq!(
+            view_rows(&ctx).await,
+            3,
+            "the view reads the replacement table"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_view_reads_a_table_replaced_while_the_view_was_planned() {
+        let ctx = context();
+        ctx.register_table("items", items(&[1, 2]))
+            .expect("register");
+        let session = ctx.state();
+        let plan = session
+            .create_logical_plan("SELECT id FROM items")
+            .await
+            .expect("plan");
+        ctx.register_table("items", items(&[1, 2, 3]))
+            .expect("replace");
+        let view =
+            SchemaFollowingView::new(plan, TableReference::bare("item_view"), None, &session);
+        ctx.register_table("item_view", Arc::new(view))
+            .expect("register view");
+
+        assert_eq!(view_rows(&ctx).await, 3, "the view reads the replacement");
+    }
+
+    #[tokio::test]
+    async fn a_view_fails_rather_than_read_a_replaced_table_its_sql_cannot_read() {
+        let ctx = context();
+        ctx.register_table("items", items(&[1, 2]))
+            .expect("register");
+        register_view(&ctx, "item_view", "SELECT id FROM items").await;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "other",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+        )
+        .expect("batch");
+        ctx.register_table(
+            "items",
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("table")),
+        )
+        .expect("replace");
+
+        let result = match ctx.sql("SELECT count(*) FROM item_view").await {
+            Ok(frame) => frame.collect().await.map(|_| ()),
+            Err(error) => Err(error),
+        };
+        let Err(error) = result else {
+            panic!("a query of the view read the replaced table");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to plan view 'item_view' over the tables it reads"),
+            "{error}"
+        );
+    }
+
+    #[derive(Debug)]
+    struct Ids;
+
+    impl TableFunctionImpl for Ids {
+        fn call(&self, _args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
+            Ok(items(&[1, 2, 3]))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_table_function_scan_never_reads_the_table_sharing_its_name() {
+        let ctx = context();
+        ctx.register_udtf("items", Arc::new(Ids));
+        ctx.register_table("items", items(&[1])).expect("register");
+        register_view(&ctx, "item_view", "SELECT id FROM LATERAL items()").await;
+
+        assert_eq!(
+            view_rows(&ctx).await,
+            3,
+            "the view reads the function's rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_view_of_a_view_never_reads_the_table_sharing_a_table_functions_name() {
+        let ctx = context();
+        ctx.register_udtf("items", Arc::new(Ids));
+        ctx.register_table("items", items(&[1])).expect("register");
+        register_view(&ctx, "inner_view", "SELECT id FROM LATERAL items()").await;
+        register_view(&ctx, "item_view", "SELECT id FROM inner_view").await;
+
+        assert_eq!(
+            view_rows(&ctx).await,
+            3,
+            "the view reads the function's rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_view_of_a_table_sharing_a_table_functions_name_reads_its_replacement() {
+        let ctx = context();
+        ctx.register_udtf("items", Arc::new(Ids));
+        ctx.register_table("items", items(&[1])).expect("register");
+        register_view(&ctx, "item_view", "SELECT id FROM items").await;
+        ctx.register_table("items", items(&[1, 2]))
+            .expect("replace");
+
+        assert_eq!(view_rows(&ctx).await, 2, "the view reads the replacement");
+    }
+
+    #[test]
+    fn replaced_table_message_names_the_view_the_table_and_the_cause() {
+        assert_eq!(
+            replaced_table_message(
+                &TableReference::bare("item_view"),
+                &TableReference::bare("items"),
+                &DataFusionError::Plan("No field named v".to_string()),
+            ),
+            "Failed to plan view 'item_view' over the tables it reads, so queries of the view fail. 'items' was replaced, and the view's SQL may read columns that the tables no longer have. Update the view's SQL to match them. For details, visit: https://spiceai.org/docs/components/views. Cause: Error during planning: No field named v"
+        );
     }
 }

@@ -802,6 +802,12 @@ impl DynamicUrlSchemaProvider {
     pub fn new(inner: Arc<dyn SchemaProvider>, factory: Arc<SpiceUrlTableFactory>) -> Self {
         Self { inner, factory }
     }
+
+    /// The schema provider this one wraps, which holds the registered tables.
+    #[must_use]
+    pub fn inner(&self) -> &Arc<dyn SchemaProvider> {
+        &self.inner
+    }
 }
 
 #[async_trait]
