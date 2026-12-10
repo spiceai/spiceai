@@ -1,0 +1,95 @@
+name: results-cache-directives
+duration: 24s
+description: >
+  The SQL results cache keys a parameterized query by each parameter's type as
+  well as its value: a Float64 1.0 and the Int64 with the same bits get their
+  own entries. It honors the request's Cache-Control directives: with
+  `only-if-cached` a miss answers 504 without running the query or storing a
+  result, and a cached entry is a HIT; with `min-fresh=N` an entry is served
+  only while it stays fresh N more seconds, so an older or expired entry is a
+  MISS. A result larger than `runtime.query.memory_limit` streams every row
+  and is not cached, since the copy kept for the cache counts against the
+  query memory pool.
+
+sources:
+  lake: { kind: files }
+
+variants:
+  plan-key: {}
+  sql-key: { spicepod: { runtime: { caching: { sql_results: { cache_key_type: sql } } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: results-cache-directives
+  runtime:
+    query: { memory_limit: 256MiB }
+    caching:
+      sql_results:
+        enabled: true
+        max_size: 1GiB
+        item_ttl: 4s
+  datasets:
+    - from: 'file://${sources.lake.path}/t/'
+      name: t
+      params: { file_format: parquet }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+
+steps:
+  # 2,000,000 rows of about 160 bytes: over 256 MiB as one result.
+  - generate:
+      lake:
+        table: t
+        rows: 2000000
+        seed: 11
+        format: parquet
+        files: 8
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: txt, text: [150, 150] }
+  - start: { ready-timeout: 300s }
+
+  # Float64 1.0 and Int64 4607182418800017408 have the same 64 bits. Over
+  # HTTP, since the harness sends a YAML 1.0 Flight parameter as an integer.
+  - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql": "SELECT $1 AS w", "parameters": [1.0]}' }
+    expect: { status: 200, body-contains: '"w":1.0' }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql": "SELECT $1 AS w", "parameters": [4607182418800017408]}' }
+    expect: { status: 200, body-contains: '"w":4607182418800017408' }
+
+  # only-if-cached: a miss is 504 and leaves nothing cached; a hit is served.
+  - http: { path: /v1/sql, body: SELECT count(*) AS n FROM t WHERE id % 3 = 0, headers: { Cache-Control: only-if-cached } }
+    expect: { status: 504, lacks-headers: [results-cache-status] }
+  - http: { path: /v1/sql, body: SELECT count(*) AS n FROM t WHERE id % 3 = 0 }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":666666' }
+  - http: { path: /v1/sql, body: SELECT count(*) AS n FROM t WHERE id % 3 = 0, headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":666666' }
+
+  # min-fresh: a new entry is fresh for 3 more seconds; one 2 s old is not,
+  # and neither is one past item_ttl. Neither is served stale.
+  - http: { path: /v1/sql, body: SELECT count(*) AS n FROM t WHERE id % 5 = 0 }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":400000' }
+  - http: { path: /v1/sql, body: SELECT count(*) AS n FROM t WHERE id % 5 = 0, headers: { Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":400000' }
+  - sleep: 2s
+  - http: { path: /v1/sql, body: SELECT count(*) AS n FROM t WHERE id % 5 = 0, headers: { Cache-Control: min-fresh=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":400000' }
+  - http: { path: /v1/sql, body: SELECT count(*) AS n FROM t WHERE id % 7 = 0 }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":285714' }
+  - sleep: 5s
+  - http: { path: /v1/sql, body: SELECT count(*) AS n FROM t WHERE id % 7 = 0, headers: { Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":285714' }
+
+  # A result over the memory limit: every row, and not cached.
+  - http: { path: /v1/sql, body: 'SELECT id, txt FROM t' }
+    expect:
+      status: 200
+      headers: { results-cache-status: MISS }
+      json: [{ pointer: '', type: array, length: 2000000 }]
+  - http: { path: /v1/sql, body: 'SELECT id, txt FROM t' }
+    expect:
+      status: 200
+      headers: { results-cache-status: MISS }
+      json: [{ pointer: '', type: array, length: 2000000 }]
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS d, min(id) AS lo, max(id) AS hi FROM t
+    expect: { rows: [['2000000', '2000000', '1', '2000000']] }
+  - assert-log: { lacks: [ResourcesExhausted, panicked] }
