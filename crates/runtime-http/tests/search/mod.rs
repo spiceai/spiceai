@@ -1005,6 +1005,276 @@ async fn search_writes_each_primary_key_in_key_column_order() -> Result<(), anyh
         .await
 }
 
+/// The members of one JSON object, in the order the body lists them. A parsed `Value` would not
+/// show the order: its maps need not keep it.
+struct Members(Vec<(String, Value)>);
+
+impl Members {
+    fn names(&self) -> Vec<&str> {
+        self.0.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    fn get(&self, name: &str) -> Option<&Value> {
+        self.0.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+}
+
+impl<'de> Deserialize<'de> for Members {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MembersVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for MembersVisitor {
+            type Value = Members;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Members, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = access.next_entry::<String, Value>()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+
+        deserializer.deserialize_map(MembersVisitor)
+    }
+}
+
+/// One `/v1/search` result, with its objects' members in the order the body lists them.
+#[derive(Deserialize)]
+struct OrderedMatch {
+    matches: Members,
+    #[serde(default = "no_members")]
+    data: Members,
+    primary_key: Members,
+}
+
+fn no_members() -> Members {
+    Members(Vec::new())
+}
+
+#[derive(Deserialize)]
+struct OrderedResults {
+    results: Vec<OrderedMatch>,
+}
+
+/// `/v1/search` writes each result's `matches` in the dataset's column order, the values under
+/// each column in the order of the searches that found them (vector search, then full-text
+/// search), and `data` in the order the request lists `additional_columns`, over HTTP from a
+/// running runtime.
+///
+/// The dataset's columns are (id, zq, answer, alpha, zeta). `answer` has a chunked vector search
+/// and a full-text search, and `zq` a full-text search. The searches run vector first, so the
+/// order they find columns in is (answer, zq), which is also name order: only column order gives
+/// (zq, answer). The request asks for (zeta, alpha), the reverse of both column and name order.
+/// Each of the 32 rows is its own object, so a per-row hash order passes by chance with odds of
+/// 2^-32 for each of the three.
+#[tokio::test]
+async fn search_writes_data_and_matches_in_column_order() -> Result<(), anyhow::Error> {
+    const ROWS: usize = 32;
+    let _tracing = init_tracing(None);
+
+    let dir = tempfile::tempdir()?;
+    let jsonl = dir.path().join("docs.jsonl");
+    let answer = |i: usize| {
+        format!("common answer {i} one two three four five six seven eight nine ten eleven twelve")
+    };
+    let rows: String = (0..ROWS)
+        .map(|i| {
+            format!(
+                "{}\n",
+                json!({"id": i, "zq": format!("common question {i}"), "answer": answer(i),
+                       "alpha": format!("a{i}"), "zeta": format!("z{i}")})
+            )
+        })
+        .collect();
+    std::fs::write(&jsonl, rows)?;
+    let mut dataset =
+        spicepod::component::dataset::Dataset::new(format!("file://{}", jsonl.display()), "docs");
+    let mut embedding =
+        spicepod::semantic::ColumnLevelEmbeddingConfig::model("m2v").with_row_id("id");
+    embedding.chunking = Some(spicepod::component::embeddings::EmbeddingChunkConfig {
+        enabled: true,
+        target_chunk_size: 8,
+        overlap_size: 0,
+        trim_whitespace: false,
+    });
+    dataset.columns = vec![
+        spicepod::semantic::Column::new("zq").with_full_text_search(
+            spicepod::semantic::FullTextSearchConfig::enabled().with_row_id("id"),
+        ),
+        spicepod::semantic::Column::new("answer")
+            .with_embedding(embedding)
+            .with_full_text_search(
+                spicepod::semantic::FullTextSearchConfig::enabled().with_row_id("id"),
+            ),
+    ];
+    dataset.acceleration = Some(Acceleration {
+        enabled: true,
+        engine: Some("cayenne".to_string()),
+        mode: Mode::Memory,
+        refresh_mode: Some(spicepod::acceleration::RefreshMode::Full),
+        ..Acceleration::default()
+    });
+
+    test_request_context()
+        .scope(async {
+            let app = AppBuilder::new("search_data_and_matches_order")
+                .with_embedding(Embeddings::new("model2vec:minishlab/potion-base-2M", "m2v"))
+                .with_dataset(dataset)
+                .build();
+            let api_config = start_app(app).await?;
+            let base_url = format!("http://{}", api_config.http_bind_address);
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            let body = http_post(
+                &format!("{base_url}/v1/search"),
+                &json!({"datasets": ["docs"], "text": "common", "limit": ROWS,
+                        "additional_columns": ["zeta", "alpha"]})
+                .to_string(),
+                headers,
+            )
+            .await?;
+
+            let results = serde_json::from_str::<OrderedResults>(&body)
+                .with_context(|| format!("the search response parses: {body}"))?
+                .results;
+            assert_eq!(results.len(), ROWS, "{body}");
+            let mut ids = Vec::with_capacity(ROWS);
+            for result in &results {
+                let id = result
+                    .primary_key
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .with_context(|| format!("a result has an id: {body}"))?;
+                let i = usize::try_from(id)?;
+                ids.push(i);
+                assert_eq!(result.matches.names(), ["zq", "answer"], "row {i}: {body}");
+                assert_eq!(
+                    result.matches.get("zq"),
+                    Some(&json!([format!("common question {i}")])),
+                    "row {i}: {body}"
+                );
+                // The vector search's chunk of the answer, then the full-text search's whole
+                // answer.
+                let found = result
+                    .matches
+                    .get("answer")
+                    .and_then(Value::as_array)
+                    .with_context(|| format!("row {i} has answer matches: {body}"))?;
+                assert_eq!(found.len(), 2, "row {i}: {body}");
+                assert_eq!(found[1], json!(answer(i)), "row {i}: {body}");
+                let chunk = found[0]
+                    .as_str()
+                    .with_context(|| format!("row {i}'s chunk is text: {body}"))?;
+                assert!(
+                    chunk != answer(i)
+                        && !chunk.trim().is_empty()
+                        && answer(i).contains(chunk.trim()),
+                    "row {i}: expected a chunk of {:?} first, got {chunk:?}",
+                    answer(i)
+                );
+                assert_eq!(result.data.names(), ["zeta", "alpha"], "row {i}: {body}");
+                assert_eq!(result.data.get("zeta"), Some(&json!(format!("z{i}"))));
+                assert_eq!(result.data.get("alpha"), Some(&json!(format!("a{i}"))));
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, (0..ROWS).collect::<Vec<_>>(), "{body}");
+            Ok(())
+        })
+        .await
+}
+
+/// `/v1/search` writes a NULL component of a composite `primary_key` as `null`, in its place in
+/// the key column order, over HTTP from a running runtime, so every result names every key
+/// column. The key is (k, id); rows 2 and 5 have no `k`. Vector search finds every row.
+#[tokio::test]
+async fn search_writes_a_null_primary_key_component_as_null() -> Result<(), anyhow::Error> {
+    const ROWS: usize = 8;
+    const NULL_KEYS: [usize; 2] = [2, 5];
+    let _tracing = init_tracing(None);
+
+    let dir = tempfile::tempdir()?;
+    let jsonl = dir.path().join("docs.jsonl");
+    let rows: String = (0..ROWS)
+        .map(|i| {
+            let k = if NULL_KEYS.contains(&i) {
+                Value::Null
+            } else {
+                json!(format!("k{i}"))
+            };
+            format!(
+                "{}\n",
+                json!({"id": i, "k": k, "answer": format!("shared answer number {i}")})
+            )
+        })
+        .collect();
+    std::fs::write(&jsonl, rows)?;
+    let mut dataset =
+        spicepod::component::dataset::Dataset::new(format!("file://{}", jsonl.display()), "docs");
+    dataset.columns = vec![
+        spicepod::semantic::Column::new("answer").with_embedding(
+            spicepod::semantic::ColumnLevelEmbeddingConfig::model("m2v")
+                .with_row_id("k")
+                .with_row_id("id"),
+        ),
+    ];
+    dataset.acceleration = Some(Acceleration {
+        enabled: true,
+        engine: Some("cayenne".to_string()),
+        mode: Mode::Memory,
+        refresh_mode: Some(spicepod::acceleration::RefreshMode::Full),
+        ..Acceleration::default()
+    });
+
+    test_request_context()
+        .scope(async {
+            let app = AppBuilder::new("search_null_primary_key_component")
+                .with_embedding(Embeddings::new("model2vec:minishlab/potion-base-2M", "m2v"))
+                .with_dataset(dataset)
+                .build();
+            let api_config = start_app(app).await?;
+            let base_url = format!("http://{}", api_config.http_bind_address);
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            let body = http_post(
+                &format!("{base_url}/v1/search"),
+                &json!({"datasets": ["docs"], "text": "shared answer", "limit": ROWS}).to_string(),
+                headers,
+            )
+            .await?;
+
+            // The raw body, not a parsed `Value`, whose maps need not keep the order.
+            let results = serde_json::from_str::<Value>(&body)?
+                .get("results")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            assert_eq!(results, ROWS, "{body}");
+            for i in 0..ROWS {
+                let expected = if NULL_KEYS.contains(&i) {
+                    format!(r#""primary_key":{{"k":null,"id":{i}}}"#)
+                } else {
+                    format!(r#""primary_key":{{"k":"k{i}","id":{i}}}"#)
+                };
+                assert_eq!(
+                    body.matches(&expected).count(),
+                    1,
+                    "row {i}: expected {expected} once in {body}"
+                );
+            }
+            Ok(())
+        })
+        .await
+}
+
 /// Sanitize file paths in physical plans for deterministic snapshots.
 /// Replaces absolute file paths with placeholders.
 fn sanitize_cayenne_file_paths(plan: &str) -> String {

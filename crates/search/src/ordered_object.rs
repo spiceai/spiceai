@@ -14,6 +14,7 @@ limitations under the License.
 //! A JSON object that keeps its members in the order they were read.
 
 use std::fmt;
+use std::marker::PhantomData;
 
 use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap;
@@ -25,16 +26,22 @@ use serde_json::Value;
 const MAX_RESERVED_MEMBERS: usize = 64;
 
 /// A JSON object that serializes its members in the order they were read or inserted, such as a
-/// search result's primary key in primary-key column order.
+/// search result's primary key in primary-key column order. `V` is the type of its values.
 ///
 /// It holds a few members per row, built once per result row and read rarely, so the members
 /// are a `Vec`: building it hashes nothing and allocates once. A member read again under the
 /// same name replaces the earlier value in place, as a map would. Finding a member scans the
 /// members, so it is meant for small objects such as these, not as a general-purpose map.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct OrderedJsonObject(Vec<(String, Value)>);
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderedJsonObject<V = Value>(Vec<(String, V)>);
 
-impl OrderedJsonObject {
+impl<V> Default for OrderedJsonObject<V> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<V> OrderedJsonObject<V> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -47,15 +54,23 @@ impl OrderedJsonObject {
 
     /// The value of the member named `key`.
     #[must_use]
-    pub fn get(&self, key: &str) -> Option<&Value> {
+    pub fn get(&self, key: &str) -> Option<&V> {
         self.0
             .iter()
             .find(|(name, _)| name == key)
             .map(|(_, value)| value)
     }
 
+    /// The value of the member named `key`, to change in place.
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+        self.0
+            .iter_mut()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
+    }
+
     /// The members, in order.
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &V)> {
         self.0.iter().map(|(name, value)| (name, value))
     }
 
@@ -64,8 +79,13 @@ impl OrderedJsonObject {
         self.0.iter().map(|(name, _)| name)
     }
 
+    /// The values, in member order.
+    pub fn into_values(self) -> impl Iterator<Item = V> {
+        self.0.into_iter().map(|(_, value)| value)
+    }
+
     /// Appends a member, or replaces the value of the member already named `key` where it is.
-    pub fn insert(&mut self, key: String, value: Value) {
+    pub fn insert(&mut self, key: String, value: V) {
         match self.0.iter_mut().find(|(name, _)| *name == key) {
             Some((_, existing)) => *existing = value,
             None => self.0.push((key, value)),
@@ -73,8 +93,18 @@ impl OrderedJsonObject {
     }
 }
 
-impl FromIterator<(String, Value)> for OrderedJsonObject {
-    fn from_iter<I: IntoIterator<Item = (String, Value)>>(members: I) -> Self {
+impl<V> IntoIterator for OrderedJsonObject<V> {
+    type Item = (String, V);
+    type IntoIter = std::vec::IntoIter<(String, V)>;
+
+    /// The members, in order.
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<V> FromIterator<(String, V)> for OrderedJsonObject<V> {
+    fn from_iter<I: IntoIterator<Item = (String, V)>>(members: I) -> Self {
         let mut object = Self::default();
         for (key, value) in members {
             object.insert(key, value);
@@ -83,7 +113,7 @@ impl FromIterator<(String, Value)> for OrderedJsonObject {
     }
 }
 
-impl Serialize for OrderedJsonObject {
+impl<V: Serialize> Serialize for OrderedJsonObject<V> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(self.0.len()))?;
         for (key, value) in &self.0 {
@@ -93,12 +123,12 @@ impl Serialize for OrderedJsonObject {
     }
 }
 
-impl<'de> Deserialize<'de> for OrderedJsonObject {
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for OrderedJsonObject<V> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ObjectVisitor;
+        struct ObjectVisitor<V>(PhantomData<V>);
 
-        impl<'de> Visitor<'de> for ObjectVisitor {
-            type Value = OrderedJsonObject;
+        impl<'de, V: Deserialize<'de>> Visitor<'de> for ObjectVisitor<V> {
+            type Value = OrderedJsonObject<V>;
 
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                 formatter.write_str("a JSON object")
@@ -107,14 +137,14 @@ impl<'de> Deserialize<'de> for OrderedJsonObject {
             fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
                 let reserve = access.size_hint().unwrap_or(0).min(MAX_RESERVED_MEMBERS);
                 let mut object = OrderedJsonObject(Vec::with_capacity(reserve));
-                while let Some((key, value)) = access.next_entry::<String, Value>()? {
+                while let Some((key, value)) = access.next_entry::<String, V>()? {
                     object.insert(key, value);
                 }
                 Ok(object)
             }
         }
 
-        deserializer.deserialize_map(ObjectVisitor)
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
     }
 }
 

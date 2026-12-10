@@ -26,7 +26,6 @@ use indexmap::IndexMap;
 use repl::util::{Spinner, create_editor_with_history, save_history};
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, ensure};
-use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
 
 const EMPTY_QUERY_MESSAGE: &str = "A search query is required. Pass one as `spice search 'QUERY'`, or pipe queries on stdin. See: https://spiceai.org/docs";
@@ -118,15 +117,17 @@ struct SearchRequest {
 /// A single search match result.
 #[derive(Debug, Deserialize, Serialize)]
 struct SearchMatch {
-    matches: HashMap<String, StringOrSlice>,
+    /// In the order the server sent, which is the dataset's column order.
+    matches: IndexMap<String, StringOrSlice>,
     #[serde(rename = "_score", alias = "score")]
     score: f64,
     dataset: String,
     /// In the order the server sent, which is the dataset's primary-key column order.
     #[serde(default)]
     primary_key: IndexMap<String, serde_json::Value>,
+    /// In the order the server sent, which is the order the request lists the columns.
     #[serde(default)]
-    data: HashMap<String, serde_json::Value>,
+    data: IndexMap<String, serde_json::Value>,
 }
 
 /// Response from the search endpoint.
@@ -415,9 +416,19 @@ fn display_results(response: &SearchResponse, output: OutputFormat) -> Result<()
         return write_json(response);
     }
 
+    match results_table(response) {
+        Some(table) => println!("{table}"),
+        None => println!("No results."),
+    }
+    Ok(())
+}
+
+/// The results as a table, or `None` when there are none. Columns of the key and of the data
+/// are listed in the order the server sent them: the dataset's primary-key column order, and the
+/// order the request lists the additional columns.
+fn results_table(response: &SearchResponse) -> Option<TableOutput> {
     if response.results.is_empty() {
-        println!("No results.");
-        return Ok(());
+        return None;
     }
 
     let mut pk_names: Vec<String> = Vec::new();
@@ -434,8 +445,6 @@ fn display_results(response: &SearchResponse, output: OutputFormat) -> Result<()
             }
         }
     }
-    pk_names.sort();
-    data_names.sort();
 
     let mut headers = vec!["Rank"];
     if !pk_names.is_empty() {
@@ -480,12 +489,11 @@ fn display_results(response: &SearchResponse, output: OutputFormat) -> Result<()
         table.add_row(row);
     }
 
-    println!("{table}");
-    Ok(())
+    Some(table)
 }
 
 /// Format match text, truncating to first 3 lines.
-fn format_matches(matches: &HashMap<String, StringOrSlice>) -> String {
+fn format_matches(matches: &IndexMap<String, StringOrSlice>) -> String {
     let mut texts: Vec<String> = Vec::new();
 
     for (col, values) in matches {
@@ -621,6 +629,28 @@ mod tests {
             written.contains(&expected),
             "expected {expected} in {written}"
         );
+    }
+
+    /// The table lists the key, the matches and the data in the order the server sent them,
+    /// which here differs from name order in each of the three.
+    #[test]
+    fn table_keeps_the_order_the_server_sent() {
+        let response = serde_json::from_str::<SearchResponse>(
+            r#"{"results":[{"matches":{"question":["Q"],"answer":["A1","A2"]},"_score":1.0,"dataset":"d","primary_key":{"question":"q1","id":1},"data":{"zeta":1,"alpha":2}}],"duration_ms":1}"#,
+        )
+        .expect("search response deserializes");
+
+        let table = results_table(&response)
+            .expect("one result makes a table")
+            .to_string();
+
+        for expected in [
+            r#""q1", 1"#,
+            "question: Q; answer: A1; answer: A2",
+            "zeta=1, alpha=2",
+        ] {
+            assert!(table.contains(expected), "expected {expected} in {table}");
+        }
     }
 
     #[test]
