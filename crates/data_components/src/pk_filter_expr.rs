@@ -30,16 +30,9 @@ use std::sync::Arc;
 
 use arrow::array::{Array, RecordBatch};
 use arrow::datatypes::{DataType, SchemaRef};
-use datafusion::common::{Column, ScalarValue};
-use datafusion::logical_expr::{Expr, lit};
+use datafusion::common::ScalarValue;
+use datafusion::logical_expr::{Expr, ident, lit};
 use snafu::prelude::*;
-
-/// The column expression for a primary-key column named `name`, taken as written.
-/// `col(name)` would parse it as SQL and lowercase `Id` to `id`, which the table lacks.
-#[must_use]
-pub fn key_column(name: &str) -> Expr {
-    Expr::Column(Column::from_name(name))
-}
 
 /// Build `pk_col IN (v1, v2, ...)` from a list of `ScalarValue` literals.
 ///
@@ -50,7 +43,7 @@ pub fn build_pk_in_list(pk_name: &str, values: Vec<ScalarValue>) -> Option<Expr>
         return None;
     }
     let literals: Vec<Expr> = values.into_iter().map(|v| Expr::Literal(v, None)).collect();
-    Some(key_column(pk_name).in_list(literals, false))
+    Some(ident(pk_name).in_list(literals, false))
 }
 
 /// Build a balanced OR tree of AND-equality conjunctions for composite PKs.
@@ -69,7 +62,7 @@ pub fn build_composite_pk_filter(rows: &[Vec<(&str, ScalarValue)>]) -> Option<Ex
     for row in rows {
         let eq_exprs: Vec<Expr> = row
             .iter()
-            .map(|(col_name, val)| key_column(col_name).eq(Expr::Literal(val.clone(), None)))
+            .map(|(col_name, val)| ident(*col_name).eq(Expr::Literal(val.clone(), None)))
             .collect();
         // Return None if any row produces no equalities (empty row).
         row_conditions.push(balanced_binary(eq_exprs, Expr::and)?);
@@ -218,7 +211,7 @@ pub fn build_pk_in_list_from_batch(
         .map(|&row| pk_value_at_row(data, row, primary_key))
         .collect::<Result<Vec<_>>>()?;
 
-    Ok(key_column(primary_key).in_list(values, false))
+    Ok(ident(primary_key).in_list(values, false))
 }
 
 /// Builds equality expressions for composite primary key deletes at a given row.
@@ -233,7 +226,7 @@ pub fn get_delete_where_expr_from_batch(
 
     for primary_key in primary_keys {
         let expr_val = pk_value_at_row(data, row, &primary_key)?;
-        delete_where_exprs.push(key_column(&primary_key).eq(expr_val));
+        delete_where_exprs.push(ident(primary_key).eq(expr_val));
     }
 
     Ok(delete_where_exprs)
@@ -246,6 +239,7 @@ mod tests {
         ArrayRef, Date32Array, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
     };
     use arrow::datatypes::{Field, Schema, TimeUnit};
+    use datafusion::common::Column;
     use std::sync::Arc;
 
     fn make_int64_batch(values: &[i64]) -> RecordBatch {
