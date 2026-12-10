@@ -958,25 +958,10 @@ fn attach_cache_headers(
     if let Some(df_ext) = request_context.extension::<DataFusionContextExtension>() {
         let df = df_ext.datafusion();
         if let Some(cache_provider) = df.results_cache_provider()
-            && let Some(stale_duration) = cache_provider.stale_while_revalidate_ttl()
+            && let Some(cache_control_value) = cache_provider.cache_control()
+            && let Ok(header_value) = HeaderValue::from_str(&cache_control_value)
         {
-            // When serving stale content, set max-age=0 to indicate the response is not fresh
-            // The Results-Cache-Status header will indicate STALE
-            let max_age = if results_cache_status == CacheStatus::CacheStaleWhileRevalidate {
-                0
-            } else {
-                cache_provider.ttl().as_secs()
-            };
-
-            let cache_control_value = format!(
-                "max-age={}, stale-while-revalidate={}",
-                max_age,
-                stale_duration.as_secs()
-            );
-
-            if let Ok(header_value) = HeaderValue::from_str(&cache_control_value) {
-                headers.insert(CACHE_CONTROL, header_value);
-            }
+            headers.insert(CACHE_CONTROL, header_value);
         }
     }
 }
