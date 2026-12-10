@@ -27,6 +27,7 @@ use crate::{
 use rand::RngExt;
 use runtime::{Runtime, auth::EndpointAuth, config::Config};
 use runtime_auth::{HttpAuth, api_key::ApiKeyAuth};
+use runtime_request_context::SPICE_INSTANCE_ID_HEADER;
 use spicepod::component::runtime::ApiKey;
 
 const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -134,6 +135,11 @@ async fn test_http_auth() -> Result<(), anyhow::Error> {
                 .expect("valid response");
             assert!(!response.status().is_success());
             assert_eq!(response.status().as_u16(), 401);
+            assert_eq!(
+                response.headers().get(SPICE_INSTANCE_ID_HEADER),
+                None,
+                "a caller without credentials must not learn the instance"
+            );
 
             // Test valid API key
             let response = http_client
@@ -144,6 +150,14 @@ async fn test_http_auth() -> Result<(), anyhow::Error> {
                 .expect("valid response");
             assert!(response.status().is_success());
             assert_eq!(response.status().as_u16(), 200);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(SPICE_INSTANCE_ID_HEADER)
+                    .and_then(|value| value.to_str().ok()),
+                Some(util::instance_id::instance_id()),
+                "an authenticated caller learns the instance"
+            );
 
             // Test invalid API key
             let response = http_client
@@ -154,6 +168,11 @@ async fn test_http_auth() -> Result<(), anyhow::Error> {
                 .expect("valid response");
             assert!(!response.status().is_success());
             assert_eq!(response.status().as_u16(), 401);
+            assert_eq!(
+                response.headers().get(SPICE_INSTANCE_ID_HEADER),
+                None,
+                "a caller with an invalid key must not learn the instance"
+            );
 
             Ok(())
         })

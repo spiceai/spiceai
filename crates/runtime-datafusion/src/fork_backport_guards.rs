@@ -770,3 +770,115 @@ async fn similar_to_matches_the_whole_string_with_sql_wildcards() {
         "{error}"
     );
 }
+
+/// Runs upstream's reproducer for apache/datafusion#24891 once: a grouped
+/// `COUNT(DISTINCT …)` whose hash `RepartitionExec` has two inputs and a memory
+/// pool small enough that both spill to the same output partition. Returns the
+/// rows it answers and the spills its `RepartitionExec`s made.
+async fn grouped_count_distinct_through_a_spilling_repartition()
+-> datafusion::error::Result<(usize, usize)> {
+    use std::sync::Arc;
+
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::execution::session_state::SessionStateBuilder;
+    use datafusion::physical_plan::{collect, repartition::RepartitionExec};
+
+    let runtime = RuntimeEnvBuilder::new()
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
+        )
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024)))
+        .build_arc()?;
+    // Two inputs give each spill pool two concurrent writers; small batches
+    // reach the spill path many times while no spill file grows large enough
+    // to rotate.
+    let config = get_df_default_config()
+        .with_target_partitions(2)
+        .with_batch_size(64);
+    let ctx = SessionContext::new_with_state(
+        SessionStateBuilder::new()
+            .with_config(config)
+            .with_runtime_env(runtime)
+            .with_default_features()
+            .build(),
+    );
+    for statement in [
+        "CREATE TABLE trace_events AS SELECT v % 13 AS g, \
+         CASE WHEN v % 29 = 0 THEN NULL ELSE md5(CAST(v % 337 AS VARCHAR)) END AS trace_id \
+         FROM generate_series(1, 40000) AS t(v)",
+        "CREATE VIEW tv AS SELECT g, arrow_cast(trace_id, 'Utf8View') AS trace_id FROM trace_events",
+    ] {
+        ctx.sql(statement).await?.collect().await?;
+    }
+    let plan = ctx
+        .sql("SELECT g, count(DISTINCT trace_id) AS n FROM tv GROUP BY g")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    let mut spills = 0;
+    plan.transform_down(|node| {
+        if node.is::<RepartitionExec>() {
+            spills += node
+                .metrics()
+                .and_then(|metrics| metrics.spill_count())
+                .unwrap_or(0);
+        }
+        Ok(Transformed::no(node))
+    })?;
+    Ok((
+        batches
+            .iter()
+            .map(arrow::array::RecordBatch::num_rows)
+            .sum(),
+        spills,
+    ))
+}
+
+/// spiceai/datafusion#327, a backport of apache/datafusion#24891. A spilling
+/// `RepartitionExec` whose spill pool holds two open files read only the
+/// oldest one, so it waited forever, with no error, for a batch that sat in
+/// the newer one. In Spice that stops a Cayenne compaction pass, and the
+/// refreshes queued behind it, once the compaction pool keeps headroom for
+/// the scan and the repartition spills instead of failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_spilling_repartition_finishes_when_two_inputs_spill_at_once() {
+    const ATTEMPTS: usize = 12;
+    let mut attempts_that_spilled = 0;
+    for attempt in 0..ATTEMPTS {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            grouped_count_distinct_through_a_spilling_repartition(),
+        )
+        .await
+        {
+            Err(elapsed) => panic!(
+                "attempt {attempt}: the grouped COUNT(DISTINCT) never finished ({elapsed}); \
+                 the RepartitionExec spill pool deadlocked"
+            ),
+            Ok(Ok((rows, spills))) => {
+                assert_eq!(rows, 13, "attempt {attempt}: wrong row count");
+                if spills > 0 {
+                    attempts_that_spilled += 1;
+                }
+            }
+            // The pool is far too small for the query, so a greedy pool can
+            // refuse an aggregate's allocation while the repartition holds it.
+            // That is the limit working, not the hang this guards.
+            Ok(Err(error))
+                if matches!(
+                    error.find_root(),
+                    datafusion::error::DataFusionError::ResourcesExhausted(_)
+                ) => {}
+            Ok(Err(error)) => panic!("attempt {attempt}: the query failed: {error}"),
+        }
+    }
+    assert!(
+        attempts_that_spilled > 0,
+        "no attempt in {ATTEMPTS} spilled from its RepartitionExec, so this no longer \
+         reaches the code it guards"
+    );
+}
