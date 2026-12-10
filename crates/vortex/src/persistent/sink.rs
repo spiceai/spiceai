@@ -4362,12 +4362,6 @@ mod tests {
             },
         )
         .await
-        .map(|files| {
-            files
-                .into_iter()
-                .map(|file| (file.path, file.summary))
-                .collect()
-        })
     }
 
     /// An [`object_store::ObjectStore`] that delegates to `inner` but fails
