@@ -846,6 +846,31 @@ impl ObjectNativeCatalog {
             .iter()
             .any(|(_, footprint)| footprint.iter().any(|table| table == table_id))
     }
+    /// Publish the protected snapshot's files and index run together.
+    pub(crate) async fn publish_protected_with_full_text_run(
+        &self,
+        snapshot_id: &str,
+        sequence: i64,
+        files: &[crate::metadata::SnapshotFile],
+        run: &crate::metadata::IndexRunRecord,
+    ) -> CatalogResult<()> {
+        self.for_table(&run.table_id)
+            .publish_protected_with_full_text_run(snapshot_id, sequence, files, run)
+            .await
+    }
+
+    /// Name the append's data files and full-text run in one fenced record.
+    pub(crate) async fn append_with_full_text_run(
+        &self,
+        snapshot_id: &str,
+        files: &[crate::metadata::SnapshotFile],
+        run: &crate::metadata::IndexRunRecord,
+    ) -> CatalogResult<()> {
+        self.for_table(&run.table_id)
+            .append_with_full_text_run(snapshot_id, files, run)
+            .await
+    }
+
     /// Register a lookup-index run over the data files `files`, persisted at
     /// `run_key` (relative to the table's directory), unless one of them is
     /// gone or the file is retired. `in_flight` names the files this

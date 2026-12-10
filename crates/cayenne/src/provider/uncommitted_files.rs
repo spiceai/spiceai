@@ -59,6 +59,7 @@ use vortex::session::VortexSession;
 use vortex_datafusion::VortexWriteObserver;
 
 use super::table::LiveSchema;
+use crate::full_text_index::Observed;
 use crate::metadata::RecordedFileStatistics;
 
 /// Files written into snapshot directories and not yet named by a commit, by
@@ -93,6 +94,7 @@ struct HeldFile {
     size: u64,
     /// The footer statistics its writer computed, for its commit to record.
     statistics: Option<RecordedFileStatistics>,
+    full_text: Option<Observed>,
 }
 
 /// What discarding a write at final keys leaves to delete.
@@ -120,7 +122,11 @@ impl UncommittedFiles {
         size: u64,
         statistics: Option<RecordedFileStatistics>,
     ) {
-        let held = HeldFile { size, statistics };
+        let held = HeldFile {
+            size,
+            statistics,
+            full_text: None,
+        };
         if let Some(write) = self.final_key_writes.lock().get_mut(snapshot_id) {
             write.files.insert(name.to_string(), held);
             return;
@@ -130,6 +136,38 @@ impl UncommittedFiles {
             .entry(snapshot_id.to_string())
             .or_default()
             .insert(name.to_string(), held);
+    }
+
+    /// Attach the full-text observer's result to this closed data file.
+    pub(crate) fn note_full_text(&self, snapshot: &str, name: &str, full_text: Observed) {
+        if let Some(file) = self
+            .final_key_writes
+            .lock()
+            .get_mut(snapshot)
+            .and_then(|write| write.files.get_mut(name))
+        {
+            file.full_text = Some(full_text);
+        } else if let Some(file) = self
+            .by_snapshot
+            .lock()
+            .get_mut(snapshot)
+            .and_then(|files| files.get_mut(name))
+        {
+            file.full_text = Some(full_text);
+        }
+    }
+
+    /// Full-text input for a file this write still holds, including any observer error.
+    pub(crate) fn full_text(&self, snapshot: &str, name: &str) -> Option<Observed> {
+        if let Some(write) = self.final_key_writes.lock().get(snapshot) {
+            return write.files.get(name)?.full_text.clone();
+        }
+        self.by_snapshot
+            .lock()
+            .get(snapshot)?
+            .get(name)?
+            .full_text
+            .clone()
     }
 
     /// The footer statistics the writer of `name`, a data file still held,

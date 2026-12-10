@@ -539,7 +539,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::OverwriteManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
@@ -548,7 +548,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 new_snapshot_id,
                 inlined,
                 delete_files,
-                files,
+                manifest,
                 table_statistics,
             )
             .await

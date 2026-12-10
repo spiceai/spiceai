@@ -193,10 +193,19 @@ impl CayenneStagedUpsert {
             .table
             .new_protected_snapshot_manifest(&self.new_snapshot_id, publish.snapshot_sequence)
             .await?;
+        let full_text_run = self
+            .table
+            .stage_full_text_run(
+                &self.new_snapshot_id,
+                &self.new_snapshot_id,
+                &self.table.uncommitted_files().files(&self.new_snapshot_id),
+            )
+            .await?;
         Ok(PreparedTxnCommit {
             table: self.table,
             new_snapshot_id: self.new_snapshot_id,
             manifest,
+            full_text_run,
             validated_keys: self.validated_keys,
             stats: self.stats,
             row_count: self.row_count,
@@ -307,12 +316,14 @@ pub struct PreparedTxnCommit {
     /// the snapshot live, so no crash leaves its files named but never live.
     /// Empty for a table outside the object-native location.
     manifest: Vec<crate::metadata::SnapshotFile>,
+    full_text_run: Option<crate::metadata::IndexRunRecord>,
 }
 
 impl PreparedTxnCommit {
     pub(crate) fn catalog_publication(&self) -> Option<crate::catalog::CatalogPublication<'_>> {
         self.publish.catalog_publication().map(|mut publication| {
             publication.files = &self.manifest;
+            publication.full_text_run = self.full_text_run.as_ref();
             if self.table.is_durable_write_back() {
                 publication.dirty_pk_bytes = self
                     .validated_keys

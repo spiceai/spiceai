@@ -2973,6 +2973,7 @@ fn protected_snapshot<'a>(
         pending_durable_flips: &[],
         dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
         files: &[],
+        full_text_run: None,
     }
 }
 
