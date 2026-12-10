@@ -6,7 +6,8 @@ description: >
   `Amount > 50` loads and its table answers as PostgreSQL does, a SQL function
   whose body reads its argument `Lat` registers and returns the value one
   reading `lat` does, and a SQL table function returning a column `Total`
-  registers, in Cayenne file and object-native mode.
+  registers, in Cayenne file and object-native mode. A function body reads
+  operators as Spice SQL does: `x ^ y` is exponentiation, as in PostgreSQL.
 
 sources:
   src: { kind: postgres }
@@ -51,6 +52,10 @@ spicepod:
       kind: table
       body: SELECT x * 2 AS Total FROM args
       signature: { args: [{ name: x, type: int64 }], returns: [{ name: Total, type: int64 }] }
+    - name: caret
+      from: sql
+      body: x ^ y
+      signature: { args: [{ name: x, type: int64 }, { name: y, type: int64 }], returns: int64 }
 
 defaults:
   expect: { oracle: src }
@@ -70,3 +75,7 @@ steps:
     expect: { rows: [['42']] }
   - query: SELECT "Total" FROM total_mixed(21)
     expect: { rows: [['42']] }
+  - query: SELECT 3 ^ 2 AS v
+    expect: { rows: [['9']] }
+  - query: SELECT caret(3, 2) AS v
+    expect: { rows: [['9']] }
