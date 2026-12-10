@@ -82,6 +82,11 @@ pub enum WaitOutcome {
 struct ComponentState {
     status: ComponentStatus,
     notifier: Option<watch::Sender<ComponentStatus>>,
+    /// The dataset or view of a `dataset:` or `view:` entry. Its key holds the
+    /// name as `Display` writes it, which does not parse back to the same
+    /// reference for every name: a quoted `"Mixed"` would read back lowercased,
+    /// and a quoted `"a.b"` as two parts.
+    table: Option<TableReference>,
 }
 
 /// When a dataset was last refreshed and when its next scheduled refresh is due.
@@ -149,6 +154,16 @@ pub enum WriterKnown {
     /// The dataset's acceleration is not built yet, so whether it is shared,
     /// and with which writer, is not known.
     Unknown,
+}
+
+/// The dataset or view of a `dataset:` or `view:` status entry, named by `key`
+/// without its prefix. An entry made only by a wait has no recorded reference;
+/// its key is read back with its identifiers as written.
+fn table_of_entry(key: &str, state: &ComponentState) -> TableReference {
+    state
+        .table
+        .clone()
+        .unwrap_or_else(|| TableReference::parse_str_normalized(key, true))
 }
 
 /// The refusal of a write (a SQL write or a push-CDC request) sent to an
@@ -263,8 +278,19 @@ impl RuntimeStatus {
 
     /// Updates the status of a component (by its full `kind:name` key) and tracks
     /// if it has ever been ready.
-    #[expect(clippy::needless_pass_by_value)]
     pub fn update_component_status(&self, component_name: &str, status: ComponentStatus) {
+        self.set_component_status(component_name, status, None);
+    }
+
+    /// [`Self::update_component_status`], recording the dataset or view the
+    /// entry is for when `table` is given.
+    #[expect(clippy::needless_pass_by_value)]
+    fn set_component_status(
+        &self,
+        component_name: &str,
+        status: ComponentStatus,
+        table: Option<TableReference>,
+    ) {
         let mut statuses = self
             .statuses
             .write()
@@ -274,6 +300,9 @@ impl RuntimeStatus {
             Entry::Occupied(mut e) => {
                 let state = e.get_mut();
                 state.status = status.clone();
+                if table.is_some() {
+                    state.table = table;
+                }
                 if let Some(tx) = &state.notifier {
                     // send_replace stores the new value even when no receivers exist.
                     tx.send_replace(status.clone());
@@ -283,6 +312,7 @@ impl RuntimeStatus {
                 e.insert(ComponentState {
                     status: status.clone(),
                     notifier: None,
+                    table,
                 });
             }
         }
@@ -533,7 +563,7 @@ impl RuntimeStatus {
         }
         let ds_name = dataset.to_string();
         let metric_value = status.discriminant();
-        self.update_component_status(&format!("dataset:{ds_name}"), status);
+        self.set_component_status(&format!("dataset:{ds_name}"), status, Some(dataset.clone()));
         runtime_metrics::datasets::STATUS
             .record(metric_value, &[KeyValue::new("dataset", ds_name)]);
     }
@@ -613,10 +643,10 @@ impl RuntimeStatus {
         runtime_metrics::rerankers::STATUS
             .record(metric_value, &[KeyValue::new("model", model_name)]);
     }
-    pub fn update_view(&self, view_name: &TableReference, status: ComponentStatus) {
-        let view_name = view_name.to_string();
+    pub fn update_view(&self, view: &TableReference, status: ComponentStatus) {
+        let view_name = view.to_string();
         let metric_value = status.discriminant();
-        self.update_component_status(&format!("view:{view_name}"), status);
+        self.set_component_status(&format!("view:{view_name}"), status, Some(view.clone()));
         runtime_metrics::views::STATUS.record(metric_value, &[KeyValue::new("view", view_name)]);
     }
 
@@ -834,19 +864,19 @@ impl RuntimeStatus {
     /// Keys are the `model_name`, not the format from [`RuntimeStatus::get_all_statuses`] (i.e. `model:<model_name>`).
     #[must_use]
     pub fn get_model_statuses(&self) -> HashMap<String, ComponentStatus> {
-        self.get_statuses_of_prefix("model:")
+        self.get_statuses_of_prefix("model:", |name, _| name.to_string())
     }
 
     /// Returns the status of all registered catalogs.
     #[must_use]
     pub fn get_catalog_statuses(&self) -> HashMap<String, ComponentStatus> {
-        self.get_statuses_of_prefix("catalog:")
+        self.get_statuses_of_prefix("catalog:", |name, _| name.to_string())
     }
 
     /// Returns the status of all registered datasets.
     #[must_use]
     pub fn get_dataset_statuses(&self) -> HashMap<TableReference, ComponentStatus> {
-        self.get_statuses_of_prefix("dataset:")
+        self.get_statuses_of_prefix("dataset:", table_of_entry)
     }
 
     /// Returns the current status of a single dataset, if registered.
@@ -938,19 +968,23 @@ impl RuntimeStatus {
     /// Returns the status of all registered views.
     #[must_use]
     pub fn get_view_statuses(&self) -> HashMap<TableReference, ComponentStatus> {
-        self.get_statuses_of_prefix("view:")
+        self.get_statuses_of_prefix("view:", table_of_entry)
     }
 
     /// Returns the status of all registered workers.
     #[must_use]
     pub fn get_worker_statuses(&self) -> HashMap<String, ComponentStatus> {
-        self.get_statuses_of_prefix("worker:")
+        self.get_statuses_of_prefix("worker:", |name, _| name.to_string())
     }
 
     #[must_use]
-    fn get_statuses_of_prefix<S>(&self, prefix: &'static str) -> HashMap<S, ComponentStatus>
+    fn get_statuses_of_prefix<S>(
+        &self,
+        prefix: &'static str,
+        key: impl Fn(&str, &ComponentState) -> S,
+    ) -> HashMap<S, ComponentStatus>
     where
-        S: for<'a> From<&'a str> + Eq + std::hash::Hash,
+        S: Eq + std::hash::Hash,
     {
         let statuses = match self.statuses.read() {
             Ok(guard) => guard,
@@ -961,7 +995,7 @@ impl RuntimeStatus {
             .iter()
             .filter_map(|(k, state)| {
                 k.strip_prefix(prefix)
-                    .map(|name| (name.into(), state.status.clone()))
+                    .map(|name| (key(name, state), state.status.clone()))
             })
             .collect()
     }
@@ -1021,6 +1055,7 @@ impl RuntimeStatus {
                 e.insert(ComponentState {
                     status: ComponentStatus::Initializing,
                     notifier: Some(tx),
+                    table: None,
                 });
                 rx
             }
@@ -1211,6 +1246,41 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// Each dataset's and view's status is found under its own name, quoted
+    /// names that hold capitals, dots, dashes or quotes included.
+    #[test]
+    fn statuses_are_found_under_each_name_as_written() {
+        let status = RuntimeStatus::new();
+        let names = [
+            TableReference::bare("Mixed"),
+            TableReference::bare("\"Mixed\""),
+            TableReference::partial("Shop", "Events"),
+            TableReference::bare("a.b"),
+            TableReference::partial("shop", "my-table"),
+            TableReference::bare("plain"),
+        ];
+        for name in &names {
+            status.update_dataset(name, ComponentStatus::Refreshing);
+            status.update_view(name, ComponentStatus::Refreshing);
+        }
+        let datasets = status.get_dataset_statuses();
+        let views = status.get_view_statuses();
+        assert_eq!(datasets.len(), names.len());
+        assert_eq!(views.len(), names.len());
+        for name in &names {
+            assert_eq!(
+                datasets.get(name),
+                Some(&ComponentStatus::Refreshing),
+                "dataset {name}"
+            );
+            assert_eq!(
+                views.get(name),
+                Some(&ComponentStatus::Refreshing),
+                "view {name}"
+            );
+        }
+    }
 
     #[test]
     fn write_refused_off_writer_message_names_the_writer() {

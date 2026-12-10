@@ -45,7 +45,8 @@ use datafusion::{
 };
 use futures::StreamExt;
 use snafu::prelude::*;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::Instant;
 
 use crate::component::dataset::{DatasetSpec, acceleration::RefreshMode};
 use crate::datafusion::{SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA};
@@ -194,6 +195,22 @@ impl CdcIngestHandle {
 static REGISTRY: std::sync::LazyLock<DashMap<ResolvedTableReference, CdcIngestHandle>> =
     std::sync::LazyLock::new(DashMap::new);
 
+/// Wakes the pushes that wait for a change stream to start each time a push
+/// target is registered.
+static REGISTERED: Notify = Notify::const_new();
+
+/// What a push does when no change stream is registered for its dataset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnNotRegistered {
+    /// Fail at once with [`Error::NotRegistered`].
+    Fail,
+    /// Wait, within the push's time budget, for the dataset's change stream
+    /// to start, and fail with [`Error::ChannelClosed`] if it does not. For a
+    /// dataset this instance writes: after it takes over a shared
+    /// acceleration, its change stream starts only once the dataset reloads.
+    Wait,
+}
+
 /// Resolves a dataset name the way SQL does: `orders`, `public.orders` and
 /// `spice.public.orders` name one dataset, and `archive.orders` another.
 #[must_use]
@@ -211,6 +228,24 @@ pub fn lookup(dataset_name: &str) -> Option<CdcIngestHandle> {
 
 fn register_handle(dataset_name: &str, handle: CdcIngestHandle) {
     REGISTRY.insert(registry_key(dataset_name), handle);
+    REGISTERED.notify_waiters();
+}
+
+/// The push target registered for `dataset_name`, waiting until `deadline` for
+/// one to be registered.
+async fn lookup_by(dataset_name: &str, deadline: Instant) -> Option<CdcIngestHandle> {
+    loop {
+        // Enabled before the lookup, so a registration between the lookup and
+        // the wait still wakes it.
+        let mut registered = std::pin::pin!(REGISTERED.notified());
+        registered.as_mut().enable();
+        if let Some(handle) = lookup(dataset_name) {
+            return Some(handle);
+        }
+        if tokio::time::timeout_at(deadline, registered).await.is_err() {
+            return None;
+        }
+    }
 }
 
 /// Remove this dataset's registry entry, but only where the stored handle is
@@ -605,16 +640,30 @@ impl TableProvider for CdcIngestTable {
     }
 }
 
-/// Public helper used by the HTTP layer.
+/// Public helper used by the HTTP layer. One time budget bounds the wait for
+/// the change stream that `on_not_registered` allows together with the wait
+/// for capacity and the apply.
 pub async fn ingest_http_body(
     dataset_name: &str,
     content_type: Option<&str>,
     body: &[u8],
     avro_schema_header: Option<String>,
+    on_not_registered: OnNotRegistered,
 ) -> Result<usize> {
-    let handle = lookup(dataset_name).context(NotRegisteredSnafu {
-        dataset: dataset_name.to_string(),
-    })?;
+    let deadline = Instant::now() + DEFAULT_APPLY_TIMEOUT;
+    let handle = match on_not_registered {
+        OnNotRegistered::Fail => lookup(dataset_name).context(NotRegisteredSnafu {
+            dataset: dataset_name.to_string(),
+        })?,
+        OnNotRegistered::Wait => {
+            lookup_by(dataset_name, deadline)
+                .await
+                .context(ChannelClosedSnafu {
+                    dataset: dataset_name.to_string(),
+                })?
+        }
+    };
+    let timeout = deadline.saturating_duration_since(Instant::now());
 
     let format = content_type
         .and_then(CdcFormat::from_content_type)
@@ -647,13 +696,7 @@ pub async fn ingest_http_body(
         let first_non_ws = body.iter().find(|b| !b.is_ascii_whitespace());
         if matches!(first_non_ws, Some(&b'{' | &b'[')) {
             return handle
-                .ingest(
-                    dataset_name,
-                    CdcFormat::Json,
-                    body,
-                    None,
-                    DEFAULT_APPLY_TIMEOUT,
-                )
+                .ingest(dataset_name, CdcFormat::Json, body, None, timeout)
                 .await;
         }
         return UnsupportedFormatSnafu {
@@ -663,13 +706,7 @@ pub async fn ingest_http_body(
     }
 
     handle
-        .ingest(
-            dataset_name,
-            format,
-            body,
-            avro_schema_header,
-            DEFAULT_APPLY_TIMEOUT,
-        )
+        .ingest(dataset_name, format, body, avro_schema_header, timeout)
         .await
 }
 
@@ -806,9 +843,136 @@ mod tests {
 
     #[tokio::test]
     async fn not_registered_returns_error() {
-        let err = ingest_http_body("missing_ds", Some("application/json"), b"{}", None)
-            .await
-            .expect_err("should fail");
+        let err = ingest_http_body(
+            "missing_ds",
+            Some("application/json"),
+            b"{}",
+            None,
+            OnNotRegistered::Fail,
+        )
+        .await
+        .expect_err("should fail");
         assert!(matches!(err, Error::NotRegistered { .. }));
+    }
+
+    /// A push that arrives before its dataset's change stream starts, as one
+    /// sent to an instance that has just taken a shared acceleration over,
+    /// waits for the stream and is applied once it starts.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_waiting_for_its_change_stream_is_applied_once_it_starts() {
+        let dataset = "test_starting_stream";
+        let body = br#"{"before":null,"after":{"id":1,"name":"a"},"op":"c","ts_ms":1,"source":{}}"#;
+        let push = tokio::spawn(ingest_http_body(
+            dataset,
+            Some("application/json"),
+            body,
+            None,
+            OnNotRegistered::Wait,
+        ));
+        let handle = |tx| CdcIngestHandle {
+            schema: Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, true),
+                Field::new("name", DataType::Utf8, true),
+            ])),
+            primary_keys: vec!["id".to_string()],
+            schema_registry_url: None,
+            avro_schema_json: None,
+            tx,
+        };
+        // The paused clock advances only once every task is idle, so the push
+        // has looked for its stream and is waiting when the sleep ends.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let waited = !push.is_finished();
+
+        // Another dataset's stream starting does not end the wait.
+        let (other_tx, _other_rx) = mpsc::channel::<IngestWork>(1);
+        register_handle("test_other_stream", handle(other_tx));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let waited_past_other = !push.is_finished();
+
+        let (tx, mut rx) = mpsc::channel::<IngestWork>(1);
+        register_handle(dataset, handle(tx));
+        // Bounded, so a push that never reaches the stream fails the test
+        // instead of hanging it.
+        let rows = match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+            Ok(Some(work)) => {
+                let rows = work.batch.record.num_rows();
+                work.result_tx.send(Ok(())).expect("ack");
+                Some(rows)
+            }
+            Ok(None) | Err(_) => None,
+        };
+        let applied = push.await.expect("join");
+        unregister_handle(dataset);
+        unregister_handle("test_other_stream");
+
+        assert!(waited, "the push waits for its change stream");
+        assert!(waited_past_other, "the push waits for its own stream");
+        assert_eq!(rows, Some(1), "the push reaches the change stream");
+        assert_eq!(applied.expect("push applied"), 1);
+    }
+
+    /// The wait for a change stream and the apply share one time budget: a push
+    /// whose stream starts late has only the rest of it for the apply.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_that_waited_for_its_change_stream_has_the_rest_of_its_budget_to_apply() {
+        let dataset = "test_late_stream";
+        let started = Instant::now();
+        let push = tokio::spawn(ingest_http_body(
+            dataset,
+            Some("application/json"),
+            br#"{"before":null,"after":{"id":1},"op":"c","ts_ms":1,"source":{}}"#,
+            None,
+            OnNotRegistered::Wait,
+        ));
+        let waited = DEFAULT_APPLY_TIMEOUT / 3;
+        tokio::time::sleep(waited).await;
+        let (tx, mut rx) = mpsc::channel::<IngestWork>(1);
+        register_handle(
+            dataset,
+            CdcIngestHandle {
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+                primary_keys: vec!["id".to_string()],
+                schema_registry_url: None,
+                avro_schema_json: None,
+                tx,
+            },
+        );
+        // The change stream takes the push and never acknowledges it.
+        let work = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+        let result = push.await.expect("join");
+        let elapsed = started.elapsed();
+        unregister_handle(dataset);
+
+        assert!(
+            matches!(work, Ok(Some(_))),
+            "the push reaches the change stream"
+        );
+        assert!(
+            matches!(&result, Err(Error::ApplyTimeout { dataset: d }) if d == dataset),
+            "{result:?}"
+        );
+        assert_eq!(elapsed, DEFAULT_APPLY_TIMEOUT);
+    }
+
+    /// A push whose change stream does not start within its time budget fails
+    /// as a stopped stream, which the HTTP layer answers with a retryable 503.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_whose_change_stream_never_starts_fails_as_stopped() {
+        let started = Instant::now();
+        let err = ingest_http_body(
+            "test_never_started_stream",
+            Some("application/json"),
+            b"{}",
+            None,
+            OnNotRegistered::Wait,
+        )
+        .await
+        .expect_err("no change stream starts");
+        assert_eq!(started.elapsed(), DEFAULT_APPLY_TIMEOUT);
+        assert!(
+            matches!(&err, Error::ChannelClosed { dataset } if dataset == "test_never_started_stream"),
+            "{err:?}"
+        );
     }
 }
