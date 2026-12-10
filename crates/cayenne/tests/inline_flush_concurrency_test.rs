@@ -1186,6 +1186,108 @@ async fn parallel_scans_read_each_row_once_while_flushes_publish(
     Ok(())
 }
 
+/// A flush whose future is dropped after it staged its file and before its
+/// metastore commit leaves its entries inline, and the next flush writes their
+/// rows again. The first flush's staged file must never be published beside
+/// the second's: every row is read once, and again after a reopen recovers
+/// whatever the first flush left. For a table without a primary key.
+async fn a_flush_cancelled_before_its_commit_leaves_no_second_copy_of_a_later_flush(
+    fixture: common::TestFixture,
+) -> TestResult {
+    use cayenne::provider::InlineFlushStep;
+
+    let schema = logs_schema();
+    let runtime_env = SessionContext::new().runtime_env();
+    let name = "flush_cancelled_before_commit".to_string();
+    let table = Arc::new(
+        fixture
+            .data_store
+            .create(
+                Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                Arc::clone(&runtime_env),
+                CreateTableOptions {
+                    table_name: name.clone(),
+                    schema: logs_schema(),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: fixture.data_store.base_path(&name),
+                    partition_column: None,
+                    vortex_config: no_background_flush_config(),
+                },
+            )
+            .await?,
+    );
+    let table_id = table.table_id().to_string();
+    for append in 0..3 {
+        let start = append * ROWS_PER_APPEND;
+        common::insert_batch(&table, logs_batch(&schema, start..start + ROWS_PER_APPEND)).await?;
+    }
+    let entries = fixture.catalog.get_inlined_data_count(&table_id).await?;
+
+    let mut hold = table.hold_inline_flush_at(InlineFlushStep::Commit).await;
+    let flush = tokio::spawn({
+        let table = Arc::clone(&table);
+        async move { table.checkpoint_inlined_data().await.map(|_| ()) }
+    });
+    tokio::time::timeout(FLUSH_STEP_WITHIN, hold.wait_until_reached())
+        .await
+        .map_err(|_| "the flush never reached its commit step")??;
+    flush.abort();
+    assert!(
+        flush.await.is_err_and(|error| error.is_cancelled()),
+        "the flush is cancelled at its commit step"
+    );
+    drop(hold);
+    assert_eq!(
+        fixture.catalog.get_inlined_data_count(&table_id).await?,
+        entries,
+        "precondition: the cancelled flush committed nothing"
+    );
+
+    table.checkpoint_inlined_data().await?;
+    assert_eq!(
+        fixture.catalog.get_inlined_data_count(&table_id).await?,
+        0,
+        "precondition: the second flush committed"
+    );
+    assert_eq!(
+        scan_rows(Arc::clone(&table)).await?,
+        expected_rows(0..3_000),
+        "every row is read once after the second flush"
+    );
+
+    drop(table);
+    let reopened = reopen_logs_table(&fixture, &name, runtime_env).await?;
+    assert_eq!(
+        scan_rows(Arc::clone(&reopened)).await?,
+        expected_rows(0..3_000),
+        "after a reopen every row is read once"
+    );
+    common::insert_batch(&reopened, logs_batch(&schema, 5_000..5_010)).await?;
+    let mut expected = expected_rows(0..3_000);
+    expected.extend(expected_rows(5_000..5_010));
+    assert_eq!(scan_rows(reopened).await?, expected, "and it takes writes");
+    Ok(())
+}
+
+#[test]
+fn a_flush_cancelled_before_its_commit_leaves_no_second_copy_of_a_later_flush_sqlite()
+-> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::Sqlite,
+        a_flush_cancelled_before_its_commit_leaves_no_second_copy_of_a_later_flush,
+    )
+}
+
+#[test]
+fn a_flush_cancelled_before_its_commit_leaves_no_second_copy_of_a_later_flush_object_native()
+-> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        a_flush_cancelled_before_its_commit_leaves_no_second_copy_of_a_later_flush,
+    )
+}
+
 /// Inline caps that admit every append and never make a background flush due,
 /// so a test drives every flush itself.
 fn no_background_flush_config() -> VortexConfig {
