@@ -1522,6 +1522,26 @@ fn split_by_partition(
 /// staged until the whole write has succeeded, and then they are published
 /// together (`publish_staged_files`); on any error every staged file is
 /// aborted, so nothing of the write is visible.
+/// The next batch of a partitioned write's input. While it waits for one, it
+/// records the files that finish and gives back the encoders their slots no
+/// longer need, so an input that stalls holds none the write does not use, and
+/// a file that fails ends the write without waiting for more input.
+async fn next_input(
+    data: &mut SendableRecordBatchStream,
+    files: &mut PartitionFiles<'_, '_>,
+) -> DFResult<Option<RecordBatch>> {
+    loop {
+        if files.finishing.is_empty() {
+            return data.next().await.transpose();
+        }
+        match futures::future::select(data.next(), files.finishing.next()).await {
+            futures::future::Either::Left((batch, _)) => return batch.transpose(),
+            futures::future::Either::Right((Some(done), _)) => files.finished(done)?,
+            futures::future::Either::Right((None, _)) => {}
+        }
+    }
+}
+
 async fn write_partitioned_files(
     write: PartitionedWrite<'_>,
     mut data: SendableRecordBatchStream,
@@ -1549,7 +1569,7 @@ async fn write_partitioned_files(
     let mut files = PartitionFiles::new(&write);
 
     let outcome: DFResult<()> = async {
-        while let Some(batch) = data.next().await.transpose()? {
+        while let Some(batch) = next_input(&mut data, &mut files).await? {
             // Collect files that finished meanwhile, so their errors surface
             // early and their slots free up without waiting.
             files.collect_finished()?;
@@ -1702,10 +1722,23 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
         while let Some(Some(done)) = self.finishing.next().now_or_never() {
             record_finished_partition_file(done, &mut self.staged, &mut self.compression_estimate)?;
         }
+        self.give_back_unused();
+        Ok(())
+    }
+
+    /// Record a file that finished while the write waited for its input, and
+    /// give back the encoder its slot no longer needs.
+    fn finished(&mut self, done: FinishedPartitionFile) -> DFResult<()> {
+        record_finished_partition_file(done, &mut self.staged, &mut self.compression_estimate)?;
+        self.give_back_unused();
+        Ok(())
+    }
+
+    /// Give back the encoders taken for slots no file uses now.
+    fn give_back_unused(&mut self) {
         while self.open.len() + self.finishing.len() < self.slots && self.taken.give_back_one() {
             self.slots -= 1;
         }
-        Ok(())
     }
 
     /// Whether a file can open without closing another.
@@ -1723,7 +1756,11 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
     /// takes none. Nor does it take one while the least recently written open
     /// file has gone a whole round of the open keys without a row: that key has
     /// likely moved on, as keys do in rows ordered by time, so its file is
-    /// closed to make room instead.
+    /// closed to make room instead. A key whose rows all arrive in one slice
+    /// never shows that: until a key returns, keys that each arrive once cannot
+    /// be told from the first round of keys that interleave, whose files closed
+    /// early would each hold one slice. So they take an encoder each, up to
+    /// `max_encoders`, and past it the least recently written file is closed.
     fn free_slot(&mut self) -> bool {
         if self.has_free_slot() {
             return true;
@@ -7756,6 +7793,151 @@ mod tests {
             encoders.taken(),
             1,
             "one encoder, for the key that arrives while the one before it may still have rows"
+        );
+        assert_eq!(encoders.held(), 0, "the write gave back every encoder");
+        Ok(())
+    }
+
+    /// Keys that each arrive in one batch take an encoder for each new key up
+    /// to the write's ceiling, and no more: a key seen once cannot be told from
+    /// the first round of keys that interleave, whose files closed early would
+    /// each hold one batch. Past the ceiling the least recently written file is
+    /// closed to make room, and the write gives every encoder back by its end.
+    #[tokio::test]
+    async fn keys_that_each_arrive_in_one_batch_take_encoders_only_up_to_the_ceiling()
+    -> anyhow::Result<()> {
+        const BATCHES: usize = 16;
+        const ROWS: usize = 256;
+        const MAX_ENCODERS: usize = 4;
+        let key_of = |batch: usize, _row: usize| i64::try_from(batch).expect("batch fits i64");
+        let ctx = TestSessionContext::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let k: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let encoders = Arc::new(CountedEncoders::default());
+        let files = run_partitioned_write_growing(
+            &pool,
+            ctx.store.clone(),
+            batches_to_stream(
+                Arc::clone(&schema),
+                key_batches(&schema, BATCHES, ROWS, &key_of),
+            ),
+            vec![k],
+            1,
+            Growth {
+                max_encoders: MAX_ENCODERS,
+                encoders: Some(Arc::clone(&encoders) as Arc<dyn super::PartitionEncoders>),
+            },
+            0,
+            WriteExtras::default(),
+        )
+        .await?;
+        let keys = assert_key_files(
+            &ctx,
+            &files,
+            i64::try_from(BATCHES)?,
+            BATCHES,
+            ROWS,
+            &key_of,
+        )
+        .await?;
+        assert_eq!(keys.len(), BATCHES, "one file per key");
+        assert_eq!(
+            encoders.taken(),
+            MAX_ENCODERS - 1,
+            "an encoder for each new key until the write holds its ceiling"
+        );
+        assert_eq!(encoders.held(), 0, "the write gave back every encoder");
+        Ok(())
+    }
+
+    /// A write whose input waits after a file it took an encoder for finished
+    /// gives that encoder back while it waits, not when the next batch
+    /// arrives, so a stalled input holds none it does not use.
+    #[tokio::test]
+    async fn a_write_gives_back_a_finished_files_encoder_while_its_input_waits()
+    -> anyhow::Result<()> {
+        const ROWS: usize = 256;
+        const KEYS: usize = 4;
+        async fn wait_until(what: &str, done: impl Fn() -> bool) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+        let ctx = TestSessionContext::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let batch_of = |key: usize| {
+            key_batches(&schema, 1, ROWS, &|_, _| {
+                i64::try_from(key).expect("key fits i64")
+            })
+            .remove(0)
+        };
+        // A key's file rolls once it holds a second batch.
+        let target = super::batch_uncompressed_bytes(&batch_of(0))? + 1;
+        let (send, receive) = tokio::sync::mpsc::channel(KEYS);
+        let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::StreamExt::map(
+                tokio_stream::wrappers::ReceiverStream::new(receive),
+                Ok::<RecordBatch, datafusion_common::DataFusionError>,
+            ),
+        ));
+        let k: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let encoders = Arc::new(CountedEncoders::default());
+        let write = {
+            let store = ctx.store.clone();
+            let encoders = Arc::clone(&encoders) as Arc<dyn super::PartitionEncoders>;
+            tokio::spawn(async move {
+                run_partitioned_write_growing(
+                    &pool,
+                    store,
+                    input,
+                    vec![k],
+                    1,
+                    Growth {
+                        max_encoders: 64,
+                        encoders: Some(encoders),
+                    },
+                    PARTITION_HOLD_BYTES,
+                    WriteExtras {
+                        target_file_size: Some(target),
+                        ..WriteExtras::default()
+                    },
+                )
+                .await
+            })
+        };
+        for key in 0..KEYS {
+            send.send(batch_of(key)).await?;
+        }
+        wait_until(
+            "premise: the write takes an encoder for each key past the first",
+            || encoders.held() == KEYS - 1,
+        )
+        .await;
+        // The first key's second batch rolls its file; then the input waits.
+        send.send(batch_of(0)).await?;
+        wait_until(
+            "the write gives back the encoder its finished file freed while its input waits",
+            || encoders.held() == KEYS - 2,
+        )
+        .await;
+        assert_eq!(encoders.taken(), KEYS - 1, "the waiting write took no more");
+        drop(send);
+        let files = write.await??;
+        assert_eq!(
+            files.len(),
+            KEYS,
+            "one file per key, the first finished early with both its batches"
         );
         assert_eq!(encoders.held(), 0, "the write gave back every encoder");
         Ok(())

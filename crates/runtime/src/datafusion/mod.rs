@@ -3672,7 +3672,7 @@ impl DataFusion {
         // its place behind earlier appends.
         // The schema the table writes now: an in-place schema change keeps the
         // provider, so the one registration saw may be out of date.
-        let keys = append_coalescer::row_keys(&grouping, &table_provider.schema(), data);
+        let keys = append_row_keys(grouping, table_provider.schema(), Arc::clone(data)).await;
         let mut queued = queue.enqueue(
             table_reference.clone(),
             Arc::clone(table_provider),
@@ -8378,6 +8378,32 @@ async fn insert_batches(
         .await
         .map_err(|error| InsertFailure::new(InsertStage::Execute, find_datafusion_root(error)))?;
     Ok(())
+}
+
+/// The keys an append joins a group by ([`append_coalescer::row_keys`]),
+/// computed on the CPU pool: evaluating a partition key such as `date_trunc`
+/// over an append's rows, or converting its columns, can hold a thread for
+/// milliseconds, which would stall every task on an async worker. An append
+/// whose keys could not be computed is written alone, with every check the
+/// write makes.
+async fn append_row_keys(
+    grouping: Arc<AppendGrouping>,
+    table: SchemaRef,
+    data: Arc<Vec<RecordBatch>>,
+) -> append_coalescer::RowKeys {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    rayon::spawn(move || {
+        let keys = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            append_coalescer::row_keys(&grouping, &table, &data)
+        }));
+        // The receiver is gone only when the append was cancelled; nothing
+        // waits for its keys.
+        let _ = send.send(keys);
+    });
+    match receive.await {
+        Ok(Ok(keys)) => keys,
+        Ok(Err(_)) | Err(_) => append_coalescer::RowKeys::Alone,
+    }
 }
 
 /// The error `write_data` returns for an insert into `table_reference` that failed.

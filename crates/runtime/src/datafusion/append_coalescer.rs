@@ -496,9 +496,10 @@ fn member_keys(grouping: &AppendGrouping, table: &Schema, data: &[RecordBatch]) 
 }
 
 /// The bytes an append brings to a group, as the accelerator writes them: its
-/// buffers, and for a string or binary column of views, its values laid out
-/// once per row, as the table stores them. A view may share its bytes with
-/// every row, so its buffers can be a small part of what the write holds.
+/// buffers, and for strings or binary values held as views, at any depth, its
+/// values laid out once per row, as the table stores them. A view may share
+/// its bytes with every row, so its buffers can be a small part of what the
+/// write holds.
 pub(crate) fn append_bytes(data: &[RecordBatch]) -> usize {
     data.iter()
         .map(|batch| {
@@ -512,17 +513,51 @@ pub(crate) fn append_bytes(data: &[RecordBatch]) -> usize {
         .fold(0, usize::saturating_add)
 }
 
-/// The bytes of the values of a string or binary `column` of views, counted
-/// once per row that holds them; zero for any other column.
+/// The bytes of the string or binary values `column` holds as views, in it or
+/// in a struct, list, map or other array it nests them in, counted once per row
+/// that holds them; zero when it holds none. A list or map is counted for every
+/// value its child holds, which for a sliced one can be more than its rows
+/// hold, so an append is counted larger than it is, never smaller.
 fn view_value_bytes(column: &ArrayRef) -> usize {
     use arrow::array::AsArray;
     use arrow::datatypes::DataType;
     let lengths = match column.data_type() {
         DataType::Utf8View => column.as_string_view().lengths().map(u64::from).sum(),
         DataType::BinaryView => column.as_binary_view().lengths().map(u64::from).sum(),
+        nested if holds_views(nested) => column
+            .to_data()
+            .child_data()
+            .iter()
+            .filter(|child| holds_views(child.data_type()))
+            .map(|child| {
+                let child = arrow::array::make_array(child.clone());
+                u64::try_from(view_value_bytes(&child)).unwrap_or(u64::MAX)
+            })
+            .fold(0, u64::saturating_add),
         _ => 0_u64,
     };
     usize::try_from(lengths).unwrap_or(usize::MAX)
+}
+
+/// Whether `data_type` holds strings or binary values as views, at any depth.
+fn holds_views(data_type: &arrow::datatypes::DataType) -> bool {
+    use arrow::datatypes::DataType;
+    match data_type {
+        DataType::Utf8View | DataType::BinaryView => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _) => holds_views(field.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| holds_views(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| holds_views(field.data_type())),
+        DataType::Dictionary(_, values) => holds_views(values),
+        DataType::RunEndEncoded(_, values) => holds_views(values.data_type()),
+        _ => false,
+    }
 }
 
 /// `batch` as the accelerator writes it to `table`, for the checks an append
@@ -843,6 +878,107 @@ mod tests {
             kind_of_keys(&["id", "s"], &table, &shared),
             "alone",
             "keyed or not"
+        );
+    }
+
+    /// Views nested in a struct, a list or a map are counted at their size as
+    /// written too: an append whose nested strings, laid out as the table
+    /// stores them, exceed its share of a group is written alone, as one whose
+    /// top-level strings do, and one whose nested strings fit joins a group.
+    #[test]
+    fn an_append_is_sized_as_written_with_its_nested_strings() {
+        use arrow::array::{Array, ArrayRef, ListArray, MapArray, StringViewArray, StructArray};
+        use arrow::buffer::OffsetBuffer;
+        use arrow::datatypes::Fields;
+
+        const ROWS: usize = 8_192;
+        let shared = |bytes: usize| -> ArrayRef {
+            let text = "x".repeat(bytes);
+            let mut strings = arrow::array::StringViewBuilder::new().with_deduplicate_strings();
+            for _ in 0..ROWS {
+                strings.append_value(&text);
+            }
+            Arc::new(strings.finish())
+        };
+        let one_per_row = || OffsetBuffer::<i32>::from_lengths(std::iter::repeat_n(1, ROWS));
+        let in_struct = |strings: ArrayRef| -> ArrayRef {
+            Arc::new(StructArray::new(
+                Fields::from(vec![Field::new("s", DataType::Utf8View, true)]),
+                vec![strings],
+                None,
+            ))
+        };
+        let in_list = |strings: ArrayRef| -> ArrayRef {
+            Arc::new(ListArray::new(
+                Arc::new(Field::new_list_field(DataType::Utf8View, true)),
+                one_per_row(),
+                strings,
+                None,
+            ))
+        };
+        let in_map = |strings: ArrayRef| -> ArrayRef {
+            let entries = StructArray::new(
+                Fields::from(vec![
+                    Field::new("keys", DataType::Utf8View, false),
+                    Field::new("values", DataType::Utf8View, true),
+                ]),
+                vec![Arc::new(StringViewArray::from(vec!["k"; ROWS])), strings],
+                None,
+            );
+            Arc::new(MapArray::new(
+                Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+                one_per_row(),
+                entries,
+                None,
+                false,
+            ))
+        };
+        let nestings: [(&str, &dyn Fn(ArrayRef) -> ArrayRef); 3] =
+            [("struct", &in_struct), ("list", &in_list), ("map", &in_map)];
+        let mut kinds = Vec::with_capacity(nestings.len());
+        for (nesting, nest) in nestings {
+            let batch = |bytes: usize| {
+                let nested = nest(shared(bytes));
+                let ids: Vec<i64> = (0..i64::try_from(ROWS).expect("rows")).collect();
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![
+                        Field::new("id", DataType::Int64, true),
+                        Field::new("value", DataType::Int64, false),
+                        Field::new("n", nested.data_type().clone(), true),
+                    ])),
+                    vec![
+                        Arc::new(Int64Array::from(ids.clone())),
+                        Arc::new(Int64Array::from(ids)),
+                        nested,
+                    ],
+                )
+                .expect("batch")
+            };
+            let fitting = vec![batch(256)];
+            let table = fitting[0].schema();
+            let shared = vec![batch(64 * 1024)];
+            assert!(
+                shared
+                    .iter()
+                    .map(RecordBatch::get_array_memory_size)
+                    .sum::<usize>()
+                    < super::MEMBER_MAX_BYTES,
+                "{nesting}: premise: the append's buffers are within its share of a group"
+            );
+            kinds.push((
+                nesting,
+                kind_of_keys(&[], &table, &fitting),
+                kind_of_keys(&[], &table, &shared),
+            ));
+        }
+        assert_eq!(
+            kinds,
+            [
+                ("struct", "unkeyed", "alone"),
+                ("list", "unkeyed", "alone"),
+                ("map", "unkeyed", "alone"),
+            ],
+            "rows whose nested strings fit join a group; an append whose nested strings, laid out as written, exceed its share of a group is written alone"
         );
     }
 

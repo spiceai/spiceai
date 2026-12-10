@@ -551,9 +551,11 @@ async fn acquire_from(
 /// before it is free, so taking a free one never overtakes a write that waits.
 /// It leaves the last [`maintenance_permit_reserve`] permits free, so one
 /// write's extra encoders never take the permits another table's next write
-/// needs to start. It takes the reserve along with its permit and hands the
-/// reserve straight back, so finding the reserve free and taking the permit
-/// are one step: writes taking at once never leave less than the reserve.
+/// needs to start, and a maintenance write's leave the last permit of the
+/// maintenance share free, so another table's maintenance write can start
+/// too. It takes what it leaves along with its permit and hands it straight
+/// back, so finding it free and taking the permit are one step: writes taking
+/// at once never leave less.
 fn try_acquire_one(budget: &EncodeBudget, class: WriteClass) -> Option<EncodePermits> {
     if budget.retired.load(Ordering::Acquire) {
         return None;
@@ -566,11 +568,14 @@ fn try_acquire_one(budget: &EncodeBudget, class: WriteClass) -> Option<EncodePer
     let with_reserve = u32::try_from(maintenance_permit_reserve(total) + 1).ok()?;
     let gate = match class {
         WriteClass::Delta => None,
-        WriteClass::Maintenance => Some(
-            Arc::clone(&budget.maintenance_gate)
-                .try_acquire_owned()
-                .ok()?,
-        ),
+        WriteClass::Maintenance => {
+            let mut with_last = Arc::clone(&budget.maintenance_gate)
+                .try_acquire_many_owned(2)
+                .ok()?;
+            let gate = with_last.split(1)?;
+            drop(with_last);
+            Some(gate)
+        }
     };
     let mut reserve = Arc::clone(&budget.semaphore)
         .try_acquire_many_owned(with_reserve)
@@ -1115,6 +1120,61 @@ mod tests {
                 drop(taken);
                 drop(held);
             }
+        }
+    }
+
+    /// A maintenance write's extra encoders leave the last permit of the
+    /// maintenance share free, so another table's maintenance write can still
+    /// start: of the writes taking one at once while two are free, exactly
+    /// one gets it, and none takes the last; a delta write is not held to the
+    /// share.
+    #[tokio::test]
+    async fn maintenance_writes_taking_at_once_leave_another_room_to_start() {
+        const TOTAL: usize = 16;
+        const TAKERS: usize = 8;
+        let gate_cap = maintenance_gate_cap(TOTAL);
+        for trial in 0..200 {
+            let b = budget(TOTAL);
+            let held = Arc::clone(&b.maintenance_gate)
+                .try_acquire_many_owned(u32::try_from(gate_cap - 2).expect("permits"))
+                .expect("hold all of the maintenance share but two");
+            let start = std::sync::Barrier::new(TAKERS);
+            let taken = std::thread::scope(|scope| {
+                let takers: Vec<_> = (0..TAKERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            try_acquire_one(&b, WriteClass::Maintenance)
+                        })
+                    })
+                    .collect();
+                takers
+                    .into_iter()
+                    .map(|taker| taker.join().expect("taker thread"))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(
+                (
+                    taken.iter().filter(|permit| permit.is_some()).count(),
+                    b.maintenance_gate.available_permits()
+                ),
+                (1, 1),
+                "trial {trial}: one maintenance write takes a permit, and the last one of the share stays free"
+            );
+            assert!(
+                try_acquire_one(&b, WriteClass::Delta).is_some(),
+                "trial {trial}: a delta write takes one outside the maintenance share"
+            );
+            let next = tokio::time::timeout(
+                Duration::from_secs(5),
+                acquire_from(&b, 1, WriteClass::Maintenance),
+            )
+            .await
+            .expect("another table's maintenance write starts")
+            .expect("permits");
+            drop(next);
+            drop(taken);
+            drop(held);
         }
     }
 
