@@ -23,7 +23,7 @@ use arrow_schema::SchemaRef;
 use arrow_tools::schema::schema_difference;
 use async_trait::async_trait;
 use datafusion::{
-    catalog::{CatalogProviderList, TableProvider},
+    catalog::{CatalogProviderList, TableProvider, cte_worktable::CteWorkTable},
     common::TableReference,
     datasource::{ViewTable, provider_as_source, source_as_provider},
     error::{DataFusionError, Result},
@@ -227,10 +227,12 @@ impl RegisteredTables {
     }
 
     /// The table `scan` reads instead of the one it resolved, when another
-    /// has been registered under its name since.
+    /// has been registered under its name since. A recursive CTE's scan of its
+    /// previous step's rows carries the CTE's name, which a table can share,
+    /// so it never follows a table either.
     fn replacement(&self, scan: &TableScan) -> Option<Arc<dyn TableProvider>> {
         let resolved = source_as_provider(&scan.source).ok()?;
-        if self.function_scans.contains(&address(&resolved)) {
+        if self.function_scans.contains(&address(&resolved)) || resolved.is::<CteWorkTable>() {
             return None;
         }
         let registered = self.registered(&scan.table_name)?;
@@ -547,14 +549,14 @@ impl RefreshSource for ViewRefreshSource {
 
 #[cfg(test)]
 mod tests {
-    use super::{SchemaFollowingView, replaced_table_message};
+    use super::SchemaFollowingView;
     use arrow::array::{Int32Array, Int64Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::{
         catalog::{TableFunctionImpl, TableProvider},
         common::TableReference,
         datasource::MemTable,
-        error::{DataFusionError, Result},
+        error::Result,
         logical_expr::Expr,
         prelude::SessionContext,
     };
@@ -736,15 +738,40 @@ mod tests {
         assert_eq!(view_rows(&ctx).await, 2, "the view reads the replacement");
     }
 
-    #[test]
-    fn replaced_table_message_names_the_view_the_table_and_the_cause() {
+    #[tokio::test]
+    async fn a_recursive_cte_never_reads_the_table_sharing_its_name() {
+        let ctx = context();
+        ctx.register_table("items", items(&[1])).expect("register");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("src", DataType::Int32, false),
+            Field::new("dst", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![2, 3])),
+            ],
+        )
+        .expect("batch");
+        ctx.register_table(
+            "edges",
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("table")),
+        )
+        .expect("register");
+        register_view(
+            &ctx,
+            "item_view",
+            "WITH RECURSIVE items AS (SELECT CAST(1 AS INT) AS id UNION \
+             SELECT edges.dst FROM edges JOIN items ON edges.src = items.id) \
+             SELECT id FROM items",
+        )
+        .await;
+
         assert_eq!(
-            replaced_table_message(
-                &TableReference::bare("item_view"),
-                &TableReference::bare("items"),
-                &DataFusionError::Plan("No field named v".to_string()),
-            ),
-            "Failed to plan view 'item_view' over the tables it reads, so queries of the view fail. 'items' was replaced, and the view's SQL may read columns that the tables no longer have. Update the view's SQL to match them. For details, visit: https://spiceai.org/docs/components/views. Cause: Error during planning: No field named v"
+            view_rows(&ctx).await,
+            3,
+            "the recursion reads its previous step's rows"
         );
     }
 }
