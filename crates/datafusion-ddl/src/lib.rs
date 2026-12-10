@@ -40,12 +40,14 @@ limitations under the License.
 
 pub mod analyzer;
 pub mod arrow_type;
+pub mod create_table_as;
 pub mod extension_store;
 pub mod handler;
 pub mod helpers;
 
 pub use analyzer::{DdlAnalyzerRule, DdlExtensionNode, DdlExtensionPlanner, DdlNodeOp};
 pub use arrow_type::arrow_datatype_to_sql;
+pub use create_table_as::plan_create_table_as;
 pub use extension_store::{
     CreateTableStatementExtension, DatasetOptions, DdlExtensionStore, SharedDdlExtensionStore,
     new_shared_store, parse_acceleration_options, parse_dataset_options, parse_ddl_table_options,

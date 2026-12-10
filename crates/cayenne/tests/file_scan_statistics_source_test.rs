@@ -1082,6 +1082,21 @@ async fn scan_file_statistics_counters_match_the_store_and_the_metastore_object_
     })
     .await?;
     let faults = faults.expect("the fixture wraps its store");
+    let checkpoint_dataset = format!("/datasets/{SINGLE_FLIGHT_TABLE}-");
+    faults.arm(
+        object_store_sim::Op::Create,
+        move |path| {
+            let path = path.as_ref();
+            path.contains(&checkpoint_dataset)
+                && path.contains("/checkpoints/")
+                && path
+                    .rsplit('/')
+                    .next()
+                    .and_then(|name| name.parse::<u64>().ok())
+                    .is_some_and(|commit| commit > 0)
+        },
+        object_store_sim::fault::Fault::Hold,
+    );
     let (table_id, writer, writer_ctx) = write_multi_file_table(&fixture).await?;
     delete_first_ids(&writer, &writer_ctx).await?;
     fixture
@@ -1105,10 +1120,27 @@ async fn scan_file_statistics_counters_match_the_store_and_the_metastore_object_
             )
             .await?,
     );
+    let setup_checkpoint =
+        tokio::time::timeout(std::time::Duration::from_secs(30), faults.wait_held(None)).await?;
     let commits_before = fixture
         .object_native_head_commit(SINGLE_FLIGHT_TABLE)
         .await?;
-    let logged_before = faults.log().len();
+    // Setup commits upload a checkpoint beside later commits. Complete that
+    // captured setup write before measuring writes made by the cold scans.
+    let setup_log_start = faults.log().len();
+    faults.deliver(setup_checkpoint).await?;
+    faults.respond(setup_checkpoint)?;
+    let setup_log = faults.log();
+    assert_eq!(
+        setup_log[setup_log_start..]
+            .iter()
+            .filter(|op| op.op == object_store_sim::Op::Create
+                && op.path.as_ref().contains("/checkpoints/"))
+            .count(),
+        1,
+        "the captured setup checkpoint was applied before the scan baseline"
+    );
+    let logged_before = setup_log.len();
     let cold =
         futures::future::try_join_all((0..CONCURRENT_SCANS).map(|_| plan_statistics(&table, &ctx)))
             .await?;

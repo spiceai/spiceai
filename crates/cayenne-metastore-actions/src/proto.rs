@@ -64,6 +64,55 @@ pub struct FileEntry {
     /// an earlier build recorded, or 0, and the file's scans read its footer.
     #[prost(message, optional, tag = "7")]
     pub stats: Option<RecordedStats>,
+    /// The partition values every row of the file shares, one per field of
+    /// its table's partition spec ([`SetPartitionSpec`]). Absent when the
+    /// file's rows were not split by partition: a reader then treats the file
+    /// as holding any partition and never skips it on these values.
+    #[prost(message, optional, tag = "8")]
+    pub partition: Option<PartitionValues>,
+}
+
+/// The values of a data file's partition fields.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Message)]
+pub struct PartitionValues {
+    /// One value per field of the table's partition spec, in the spec's
+    /// order, each in the typed partition-key encoding (`v1.<type>.n` for
+    /// NULL, `v1.<type>.v<hex>` otherwise).
+    #[prost(string, repeated, tag = "1")]
+    pub values: Vec<String>,
+}
+
+/// One field of a table's partition spec: an `acceleration.partition_by`
+/// entry.
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
+pub struct PartitionField {
+    /// The entry's name.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// The entry's SQL expression over one column.
+    #[prost(string, tag = "2")]
+    pub expression: String,
+    /// The column the expression reads. Its type is part of the spec: a value
+    /// hashed or truncated at one width is not the value at another, so the
+    /// column is never widened in place.
+    #[prost(string, tag = "3")]
+    pub column: String,
+}
+
+/// A table's partition spec: the fields whose values each of its data files
+/// records in [`FileEntry::partition`]. The spec is part of the table's
+/// identity: it is set while the table holds no rows, and never changed.
+///
+/// A reader that predates this action decodes it with no kind and refuses the
+/// dataset, so no build serves or rewrites a partitioned table while ignoring
+/// the per-file values.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SetPartitionSpec {
+    #[prost(string, tag = "1")]
+    pub table_id: String,
+    /// The fields, in `partition_by` order; never empty.
+    #[prost(message, repeated, tag = "2")]
+    pub fields: Vec<PartitionField>,
 }
 
 /// A data file's footer statistics as its writer recorded them.
@@ -570,7 +619,7 @@ pub enum Outcome {
 pub struct Action {
     #[prost(
         oneof = "action::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42, 43"
     )]
     pub kind: Option<action::Kind>,
 }
@@ -665,6 +714,9 @@ pub mod action {
         /// every entry and statistics row that names them.
         #[prost(message, tag = "42")]
         ForgetRetired(super::FileKeys),
+        /// The table's partition spec.
+        #[prost(message, tag = "43")]
+        SetPartitionSpec(super::SetPartitionSpec),
     }
 }
 
@@ -721,6 +773,7 @@ impl Action {
             Kind::AddPartition(a) => &a.table_id,
             Kind::Unconverted(a) => &a.table_id,
             Kind::RetireFiles(a) | Kind::ForgetRetired(a) => &a.table_id,
+            Kind::SetPartitionSpec(a) => &a.table_id,
             Kind::AdvanceSourcePosition(_) | Kind::Prepare(_) | Kind::Resolve(_) => return None,
         })
     }
@@ -772,6 +825,7 @@ impl Action {
                 Kind::Resolve(_) => "Resolve",
                 Kind::RetireFiles(_) => "RetireFiles",
                 Kind::ForgetRetired(_) => "ForgetRetired",
+                Kind::SetPartitionSpec(_) => "SetPartitionSpec",
             },
         }
     }

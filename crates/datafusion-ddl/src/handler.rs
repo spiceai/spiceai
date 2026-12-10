@@ -27,7 +27,7 @@ use std::sync::Arc;
 use arrow::datatypes::Schema;
 use datafusion::catalog::CatalogProviderList;
 use datafusion::common::TableReference;
-use datafusion::error::Result as DFResult;
+use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
 
@@ -117,6 +117,32 @@ pub trait CatalogDdlHandler: fmt::Debug + Send + Sync {
         catalog_list: Arc<dyn CatalogProviderList>,
         session_state: &SessionState,
     ) -> DFResult<Arc<dyn ExecutionPlan>>;
+
+    /// Produce an [`ExecutionPlan`] for `CREATE TABLE ... AS <query>`, where `query` is
+    /// the physical plan of the query whose rows the new table receives.
+    ///
+    /// The default refuses the statement. A handler that supports it writes the rows,
+    /// for example with [`crate::plan_create_table_as`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the handler does not support the statement or cannot plan
+    /// the table's creation.
+    fn create_table_as_exec(
+        &self,
+        params: CreateTableParams,
+        _query: Arc<dyn ExecutionPlan>,
+        _catalog_list: Arc<dyn CatalogProviderList>,
+        _session_state: &SessionState,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        Err(DataFusionError::NotImplemented(format!(
+            "Failed to create table '{}.{}.{}' ({}): CREATE TABLE ... AS SELECT is not supported in this catalog. Create the table with CREATE TABLE, then load it with INSERT INTO ... SELECT.",
+            params.catalog_name,
+            params.schema_name,
+            params.table_name,
+            self.name()
+        )))
+    }
 
     /// Produce an [`ExecutionPlan`] that drops the described table.
     ///

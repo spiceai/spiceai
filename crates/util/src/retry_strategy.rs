@@ -18,6 +18,19 @@ use std::time::Duration;
 
 pub use backoff::backoff::Backoff;
 
+/// A read cannot use durable state until background reconciliation finishes.
+/// This marks retrying the read as safe; it never authorizes replaying the
+/// write whose outcome reconciliation is determining.
+#[derive(Debug, snafu::Snafu)]
+pub enum StateRecoveryError {
+    /// Background reconciliation has not yet published readable state.
+    #[snafu(display("{message}"))]
+    Pending {
+        /// Why the read cannot proceed yet.
+        message: String,
+    },
+}
+
 /// Backoff strategy method
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackoffMethod {
