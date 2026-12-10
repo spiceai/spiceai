@@ -46,6 +46,17 @@ pub fn get_current_datafusion(context: &Arc<RequestContext>) -> Arc<DataFusion> 
     }
 }
 
+/// The `Cache-Control` value for results-cache responses, or `None` when the
+/// results cache is off or has no stale-while-revalidate window.
+#[must_use]
+pub fn results_cache_control(context: &RequestContext) -> Option<String> {
+    context
+        .extension::<DataFusionContextExtension>()?
+        .datafusion()
+        .results_cache_provider()?
+        .cache_control()
+}
+
 impl Extension for DataFusionContextExtension {
     fn as_any(&self) -> &dyn std::any::Any {
         self

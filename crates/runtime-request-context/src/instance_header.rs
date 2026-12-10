@@ -33,10 +33,9 @@ static INSTANCE_ID_HEADER_VALUE: LazyLock<Option<HeaderValue>> =
 /// The header value for `instance_id`, or `None`, after one warning, when it
 /// cannot be sent as a header value.
 fn instance_id_header_value(instance_id: &str) -> Option<HeaderValue> {
-    // `HeaderValue::from_str` alone also takes non-ASCII bytes, a tab, and
-    // whitespace at either end, so the value is checked against the stricter
-    // rules first.
-    if let Some(Ok(value)) = is_sendable(instance_id).then(|| HeaderValue::from_str(instance_id)) {
+    if is_sendable(instance_id)
+        && let Ok(value) = HeaderValue::from_str(instance_id)
+    {
         Some(value)
     } else {
         tracing::warn!("{}", invalid_instance_id_message(instance_id));
@@ -44,8 +43,8 @@ fn instance_id_header_value(instance_id: &str) -> Option<HeaderValue> {
     }
 }
 
-/// Whether `value` is a field value both HTTP/2 and gRPC ASCII metadata accept:
-/// not empty, printable ASCII (gRPC's `1*( %x20-%x7E )`, so no tab), and no
+/// Whether `value` is a field value both HTTP/2 and gRPC ASCII metadata accept,
+/// which `HeaderValue::from_str` alone does not check: not empty, printable ASCII (gRPC's `1*( %x20-%x7E )`, so no tab), and no
 /// space at either end (RFC 9113 §8.2.1 makes a response with one malformed).
 fn is_sendable(value: &str) -> bool {
     !value.is_empty()
@@ -120,13 +119,16 @@ mod tests {
 
     #[test]
     fn attach_names_this_instance() {
+        // The instance ID comes from the test's environment, so an ID that
+        // cannot be sent leaves the header out.
+        let instance_id = util::instance_id::instance_id();
         let mut headers = HeaderMap::new();
         attach_instance_id(&mut headers);
         assert_eq!(
             headers
                 .get(SPICE_INSTANCE_ID_HEADER)
                 .map(|value| value.to_str().expect("ascii")),
-            Some(util::instance_id::instance_id())
+            is_sendable(instance_id).then_some(instance_id)
         );
     }
 }

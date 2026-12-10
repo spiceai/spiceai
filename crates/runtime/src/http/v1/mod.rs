@@ -97,7 +97,7 @@ use futures::{Stream, StreamExt};
 use runtime_auth::AuthPrincipalRef;
 use runtime_request_context::{AsyncMarker, CacheNamespace, RequestContext};
 
-use crate::datafusion::request_context_extension::DataFusionContextExtension;
+use crate::datafusion::request_context_extension::results_cache_control;
 #[cfg(feature = "openapi")]
 use utoipa::{
     openapi::{
@@ -1125,16 +1125,10 @@ fn attach_cache_headers(
         append_vary(headers, "Cookie");
     }
 
-    // Add Cache-Control response header with stale-while-revalidate if configured
-    // Access the DataFusion instance to get the pre-parsed cache configuration
-    if let Some(df_ext) = request_context.extension::<DataFusionContextExtension>() {
-        let df = df_ext.datafusion();
-        if let Some(cache_provider) = df.results_cache_provider()
-            && let Some(cache_control_value) = cache_provider.cache_control()
-            && let Ok(header_value) = HeaderValue::from_str(&cache_control_value)
-        {
-            headers.insert(CACHE_CONTROL, header_value);
-        }
+    if let Some(cache_control) = results_cache_control(request_context)
+        && let Ok(value) = HeaderValue::from_str(&cache_control)
+    {
+        headers.insert(CACHE_CONTROL, value);
     }
 }
 

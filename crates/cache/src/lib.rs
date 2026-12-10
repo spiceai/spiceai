@@ -1273,23 +1273,26 @@ impl QueryResultsCacheProvider {
     }
 
     /// The `Cache-Control` value for a query response, when a
-    /// stale-while-revalidate window is configured: `max-age` is `item_ttl` and
-    /// `stale-while-revalidate` is the window, in whole seconds.
+    /// stale-while-revalidate window is configured: `max-age` is `item_ttl`,
+    /// and `stale-while-revalidate` runs from there to the end of the window,
+    /// in whole seconds.
     ///
     /// `max-age` is `item_ttl` for a `STALE` response too. With its `Age`, a
     /// recipient then reads it as `Age - item_ttl` seconds stale, inside the
     /// window, as the cache served it (RFC 9111 §4.2, RFC 5861 §3); `max-age=0`
     /// would read as `Age` seconds stale, past the window.
+    ///
+    /// The window ends at `item_ttl` plus `stale_while_revalidate_ttl`, rounded
+    /// down as `Age` is, so the `Age` of a result the cache still serves never
+    /// passes it. Rounding the two durations down one by one could end it a
+    /// second early.
     #[must_use]
     pub fn cache_control(&self) -> Option<String> {
-        self.stale_while_revalidate_ttl
-            .map(|stale_while_revalidate| {
-                format!(
-                    "max-age={}, stale-while-revalidate={}",
-                    self.ttl.as_secs(),
-                    stale_while_revalidate.as_secs()
-                )
-            })
+        self.stale_while_revalidate_ttl.map(|_| {
+            let max_age = self.ttl.as_secs();
+            let stale_while_revalidate = self.max_servable_age.as_secs().saturating_sub(max_age);
+            format!("max-age={max_age}, stale-while-revalidate={stale_while_revalidate}")
+        })
     }
 
     #[must_use]
@@ -1768,6 +1771,42 @@ mod tests {
             "refresh evicts dependent plans"
         );
         assert_eq!(search_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// RFC 5861 §3: a recipient may serve a stale response while its `Age` is
+    /// at most `max-age + stale-while-revalidate`. The cache serves a result
+    /// until `item_ttl + stale_while_revalidate_ttl` after its query started, and
+    /// `Age` counts whole seconds rounded down, so the window must reach the
+    /// rounded-down sum.
+    #[test]
+    fn cache_control_window_covers_every_age_the_cache_serves() {
+        let cache_control = |item_ttl: &str, stale_while_revalidate_ttl: Option<&str>| {
+            QueryResultsCacheProvider::try_new(
+                &SQLResultsCacheConfig {
+                    item_ttl: Some(item_ttl.to_string()),
+                    stale_while_revalidate_ttl: stale_while_revalidate_ttl.map(str::to_string),
+                    ..Default::default()
+                },
+                Box::new([]),
+            )
+            .expect("valid provider")
+            .cache_control()
+        };
+        assert_eq!(
+            cache_control("1s", Some("5m")).as_deref(),
+            Some("max-age=1, stale-while-revalidate=300")
+        );
+        // Served until 3.2s, so `Age` reaches 3: 1 + 2.
+        assert_eq!(
+            cache_control("1.6s", Some("1.6s")).as_deref(),
+            Some("max-age=1, stale-while-revalidate=2")
+        );
+        // Served until 0.9s, so `Age` stays 0.
+        assert_eq!(
+            cache_control("0.5s", Some("0.4s")).as_deref(),
+            Some("max-age=0, stale-while-revalidate=0")
+        );
+        assert_eq!(cache_control("1s", None), None);
     }
 
     /// Read-start age prevents storing results dead on arrival.
