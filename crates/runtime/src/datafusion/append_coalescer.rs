@@ -422,8 +422,9 @@ pub(crate) fn row_keys(
 /// The encoded value of `grouping.key` in each row of `data`, to keep appends
 /// that share one out of a group, or `None` when the append cannot join a group
 /// and is written alone: a column of `grouping.non_null` is missing or holds a
-/// null, which the accelerator refuses, and in a group that one append's row
-/// would fail every member.
+/// null, which the accelerator refuses, or the partition key fails on one of its
+/// rows ([`computes_partition_key`]), and in a group that one append's row would
+/// fail every member.
 fn member_keys(
     grouping: &AppendGrouping,
     schema: &SchemaRef,
@@ -439,6 +440,9 @@ fn member_keys(
             .iter()
             .any(|&index| batch.column(index).null_count() > 0)
     }) {
+        return None;
+    }
+    if !computes_partition_key(&grouping.partition_key, schema, data) {
         return None;
     }
     if grouping.key.is_empty() {
@@ -471,6 +475,43 @@ fn member_keys(
     Some(RowKeys::Keyed(keys))
 }
 
+/// Whether every expression of `partition_key` computes a value for every row
+/// of `data`, as the accelerator does for each row it writes: planned over the
+/// append's own columns with the default execution properties, which is how
+/// the write plans them over the columns it writes. One that cannot be planned
+/// over them counts as failing. True when there is no partition key.
+fn computes_partition_key(
+    partition_key: &[datafusion::logical_expr::Expr],
+    schema: &SchemaRef,
+    data: &[RecordBatch],
+) -> bool {
+    if partition_key.is_empty() {
+        return true;
+    }
+    let Ok(df_schema) = datafusion::common::DFSchema::try_from(Arc::clone(schema)) else {
+        return false;
+    };
+    let props = datafusion::execution::context::ExecutionProps::new();
+    let planning =
+        datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext::default();
+    let Ok(exprs) = partition_key
+        .iter()
+        .map(|expr| {
+            datafusion::physical_expr::create_physical_expr(expr, &df_schema, &props, &planning)
+        })
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    data.iter().all(|batch| {
+        exprs.iter().all(|expr| {
+            expr.evaluate(batch)
+                .and_then(|value| value.into_array(batch.num_rows()))
+                .is_ok()
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -491,6 +532,7 @@ mod tests {
         AppendGrouping {
             key: key.iter().map(ToString::to_string).collect(),
             non_null: non_null.iter().map(ToString::to_string).collect(),
+            partition_key: Arc::from([]),
         }
     }
 

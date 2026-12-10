@@ -457,6 +457,12 @@ pub struct AppendGrouping {
     /// append with a null in one is written alone: in a group, the accelerator
     /// refusing it would fail every member.
     pub non_null: Arc<[String]>,
+    /// The partition key the accelerator computes for every row it writes,
+    /// one expression per `partition_by` entry; empty when it is not
+    /// partitioned. An append whose rows one of them fails on, as a cast of a
+    /// value that does not convert does, is written alone: in a group, the
+    /// write failing on it would fail every member.
+    pub partition_key: Arc<[datafusion::logical_expr::Expr]>,
 }
 
 impl std::fmt::Debug for AcceleratedTable {

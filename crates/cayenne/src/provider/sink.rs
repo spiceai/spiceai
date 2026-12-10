@@ -193,6 +193,15 @@ impl DataSink for CayenneDataSink {
     }
 }
 
+/// Whether the insert running in `context` must be written as one write, all of
+/// its rows committed or none ([`datafusion_dml::InsertAsOneWrite`]).
+fn inserts_as_one_write(context: &TaskContext) -> bool {
+    context
+        .session_config()
+        .get_extension::<datafusion_dml::InsertAsOneWrite>()
+        .is_some()
+}
+
 /// What [`CayenneDataSink::write_all_admitted`] did with the input.
 enum AdmittedWrite {
     /// Wrote it, as one write: the rows it wrote.
@@ -411,13 +420,15 @@ impl CayenneDataSink {
             Err(versioned_append_refused(self.table.table_name()))
         } else if let Some(interval) = self.context.stream_publish_interval()
             && self.table.key_resolver()?.is_none()
+            && !inserts_as_one_write(context)
             && !self.is_unkeyed_load_into_empty_table().await
         {
             // A keyed conflict-policy write is one statement: validation must
             // finish before any part is visible. An unkeyed load into an empty
             // table is written as one append too (see
-            // `is_unkeyed_load_into_empty_table`). Other streams may publish in
-            // segments to bound latency.
+            // `is_unkeyed_load_into_empty_table`), as are rows their caller
+            // holds and acknowledges together (`InsertAsOneWrite`). Other
+            // streams may publish in segments to bound latency.
             // Append path with bounded publish latency: cut the input stream
             // into age/size-bounded segments and run a complete
             // prepare→stage→publish write per segment, so rows on a long-lived
@@ -1132,6 +1143,99 @@ mod tests {
             visible_rows(&ctx, &provider).await,
             3,
             "the published segment stays visible"
+        );
+    }
+
+    /// An insert of rows its caller holds and acknowledges together is never
+    /// published in parts: rows that waited past the publish interval are not
+    /// visible while it runs, and an error at its end leaves none stored, so a
+    /// caller that sends them again stores each once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_insert_as_one_write_publishes_no_part_when_it_fails() {
+        const INTERVAL_MS: u64 = 100;
+        let ctx = SessionContext::new();
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = format!("{}/metadata", temp_dir.path().to_str().expect("path"));
+        let data_dir = format!("{}/data", temp_dir.path().to_str().expect("path"));
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir");
+        let connection_string = format!("sqlite://{metadata_dir}/cayenne.db");
+        let catalog = Arc::new(CayenneCatalog::new(connection_string).expect("catalog"))
+            as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog init");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let vortex_config = VortexConfig {
+            stream_publish_interval_ms: INTERVAL_MS,
+            ..VortexConfig::default()
+        };
+        let context = CayenneContext::new(&vortex_config, ctx.runtime_env(), "one_write");
+        let sink_context = Arc::clone(&context);
+        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .with_context(context)
+            .create(CreateTableOptions {
+                table_name: "one_write".to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: data_dir,
+                partition_column: None,
+                vortex_config,
+            })
+            .await
+            .expect("table created");
+        // A stored row, so an unmarked append would take the segmented path.
+        append_rows(
+            &provider,
+            &sink_context,
+            &schema,
+            &ctx,
+            vec![int64_batch(&schema, vec![100])],
+        )
+        .await
+        .expect("seed");
+
+        let stream_schema = Arc::clone(&schema);
+        let batches = futures::stream::unfold(0_i64, move |i| {
+            let schema = Arc::clone(&stream_schema);
+            async move {
+                match i {
+                    0 => Some((Ok(int64_batch(&schema, vec![1, 2])), 1)),
+                    1 => {
+                        tokio::time::sleep(std::time::Duration::from_millis(INTERVAL_MS * 10))
+                            .await;
+                        Some((
+                            Err(DataFusionError::Execution("connection closed".to_string())),
+                            2,
+                        ))
+                    }
+                    _ => None,
+                }
+            }
+        });
+        let stream = Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), batches));
+        let sink = CayenneDataSink::new(
+            provider.clone_for_write(),
+            InsertOp::Append,
+            Arc::clone(&schema),
+            Arc::clone(&sink_context),
+        );
+        let config = ctx
+            .copied_config()
+            .with_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
+        let task_ctx = Arc::new(
+            datafusion_execution::TaskContext::from(&ctx.state()).with_session_config(config),
+        );
+        let write = tokio::spawn(async move { sink.write_all(stream, &task_ctx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(INTERVAL_MS * 5)).await;
+        assert_eq!(
+            visible_rows(&ctx, &provider).await,
+            1,
+            "no part of the insert is visible while it runs, past its publish interval"
+        );
+        write.await.expect("join").expect_err("the input failed");
+        assert_eq!(
+            visible_rows(&ctx, &provider).await,
+            1,
+            "the failed insert stored none of its rows"
         );
     }
 

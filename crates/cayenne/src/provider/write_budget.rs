@@ -291,13 +291,16 @@ fn forget_or_owe(sem: &Semaphore, owed: &AtomicUsize, delta: usize) {
 /// live budget converges to its cap as in-flight encodes finish, without ever
 /// having re-added capacity.
 fn drain_owed(sem: &Semaphore, owed: &AtomicUsize) {
-    let pending = owed.load(Ordering::Acquire);
-    if pending == 0 {
+    // Claim the whole debt before forgetting any of it, so two writes draining
+    // at once never both forget the same permits: the second claims nothing.
+    // What could not be forgotten yet is owed again.
+    let claimed = owed.swap(0, Ordering::AcqRel);
+    if claimed == 0 {
         return;
     }
-    let forgot = sem.forget_permits(pending);
-    if forgot > 0 {
-        owed.fetch_sub(forgot, Ordering::AcqRel);
+    let forgot = sem.forget_permits(claimed);
+    if forgot < claimed {
+        owed.fetch_add(claimed - forgot, Ordering::AcqRel);
     }
 }
 
@@ -522,6 +525,78 @@ async fn acquire_from(
         &[telemetry::KeyValue::new("class", class_label)],
     );
     Some(EncodePermits { main, _gate: gate })
+}
+
+/// One more encode permit, in `class`, for a write that holds permits already:
+/// taken only if one is free now beyond the budget's reserve, else `None`.
+///
+/// It never waits, so a write that takes permits this way never waits for some
+/// while holding others, and the module's argument against a hold-and-wait
+/// cycle still holds. A permit another write releases goes to a waiting write
+/// before it is free, so taking a free one never overtakes a write that waits.
+/// It leaves the last [`maintenance_permit_reserve`] permits free, so one
+/// write's extra encoders never take the permits another table's next write
+/// needs to start. Writes taking at once can each see the reserve free and
+/// take one, so it holds within as many permits as writes take together.
+fn try_acquire_one(budget: &EncodeBudget, class: WriteClass) -> Option<EncodePermits> {
+    // Permits a lowered cap still owes are forgotten first, so a write never
+    // takes one the cap no longer allows.
+    drain_owed(&budget.semaphore, &budget.pending_forget);
+    drain_owed(&budget.maintenance_gate, &budget.pending_gate_forget);
+    let total = budget.total.load(Ordering::Acquire);
+    if budget.semaphore.available_permits() <= maintenance_permit_reserve(total) {
+        return None;
+    }
+    let gate = match class {
+        WriteClass::Delta => None,
+        WriteClass::Maintenance => Some(
+            Arc::clone(&budget.maintenance_gate)
+                .try_acquire_owned()
+                .ok()?,
+        ),
+    };
+    let main = Arc::clone(&budget.semaphore).try_acquire_owned().ok()?;
+    Some(EncodePermits { main, _gate: gate })
+}
+
+/// The encoders a write of a partitioned table takes beyond the permits it was
+/// granted: one permit of the process-wide budget, in the write's class, for
+/// each key file it opens past them, while one is free (see
+/// [`vortex_datafusion::PartitionEncoders`]).
+///
+/// A write splits its rows into one file per key, so the files it keeps open
+/// decide how many keys it encodes and uploads side by side, not how many files
+/// it writes. Its permits are sized before it sees a key, from its bytes, so
+/// it takes more as keys arrive rather than reserving encoders for keys it may
+/// never meet. A process with no budget installed gates no write, and hands out
+/// an encoder whenever asked.
+#[derive(Debug)]
+pub(crate) struct PartitionEncoderBudget {
+    class: WriteClass,
+}
+
+impl PartitionEncoderBudget {
+    pub(crate) fn new(class: WriteClass) -> Self {
+        Self { class }
+    }
+
+    fn try_take_from(
+        &self,
+        budget: Option<&EncodeBudget>,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        let Some(budget) = budget else {
+            return Some(Box::new(()));
+        };
+        try_acquire_one(budget, self.class)
+            .map(|permits| Box::new(permits) as Box<dyn std::any::Any + Send>)
+    }
+}
+
+impl vortex_datafusion::PartitionEncoders for PartitionEncoderBudget {
+    fn try_take(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        let budget = GLOBAL_ENCODE_BUDGET.read().clone();
+        self.try_take_from(budget.as_ref())
+    }
 }
 
 #[cfg(test)]
@@ -880,5 +955,124 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(500), &mut pending)
             .await
             .expect("the queued write proceeds once permits release");
+    }
+
+    /// A write takes one more permit only while one is free beyond the
+    /// budget's reserve, in its class: a delta write from the budget, a
+    /// maintenance write also from the maintenance share. Each permit returns
+    /// when its holder drops it, and a permit a waiting write is owed is never
+    /// taken from it.
+    #[tokio::test]
+    async fn a_partitioned_write_takes_one_more_permit_only_while_one_is_free() {
+        const TOTAL: usize = 8;
+        let reserve = maintenance_permit_reserve(TOTAL);
+        let b = budget(TOTAL);
+        let granted = acquire_from(&b, 2, WriteClass::Delta)
+            .await
+            .expect("the write's own permits");
+        let delta = PartitionEncoderBudget::new(WriteClass::Delta);
+        let mut taken = Vec::new();
+        while let Some(permit) = delta.try_take_from(Some(&b)) {
+            taken.push(permit);
+        }
+        assert_eq!(
+            taken.len(),
+            TOTAL - 2 - reserve,
+            "the write takes every free permit but the {reserve} reserved"
+        );
+        assert_eq!(b.semaphore.available_permits(), reserve);
+        taken.pop();
+        assert_eq!(
+            b.semaphore.available_permits(),
+            reserve + 1,
+            "a permit taken returns when dropped"
+        );
+
+        // A write waiting for more permits than are free is owed the next ones
+        // released: the free ones are not taken from it.
+        let waiting = acquire_from(&b, reserve + 2, WriteClass::Delta);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+                .await
+                .is_err(),
+            "premise: the second write waits for {} permits",
+            reserve + 2
+        );
+        assert!(
+            delta.try_take_from(Some(&b)).is_none(),
+            "a permit a waiting write is owed is not taken"
+        );
+        drop(taken);
+        drop(granted);
+        let second_write = tokio::time::timeout(Duration::from_secs(5), &mut waiting)
+            .await
+            .expect("the waiting write gets its permits")
+            .expect("permits");
+        drop(second_write);
+
+        // A maintenance write takes from the maintenance share as well, so it
+        // takes none once that share is held, even with permits free beyond
+        // the reserve.
+        let gate_cap = maintenance_gate_cap(TOTAL);
+        let maintenance_write = acquire_from(&b, gate_cap, WriteClass::Maintenance)
+            .await
+            .expect("the whole maintenance share");
+        let maintenance = PartitionEncoderBudget::new(WriteClass::Maintenance);
+        assert!(
+            maintenance.try_take_from(Some(&b)).is_none(),
+            "the maintenance share is held"
+        );
+        drop(maintenance_write);
+        assert!(
+            maintenance.try_take_from(Some(&b)).is_some(),
+            "a maintenance write takes one once its share is free"
+        );
+    }
+
+    /// Writes draining a shrunk budget's debt at once forget exactly the debt:
+    /// the budget ends at its new cap, owes nothing, and a write can take every
+    /// permit of it.
+    #[test]
+    fn concurrent_drains_forget_a_shrunk_budgets_debt_once() {
+        const TOTAL: usize = 64;
+        const CAP: usize = 8;
+        const DRAINERS: usize = 8;
+        for trial in 0..200 {
+            let b = budget(TOTAL);
+            let held = Arc::clone(&b.semaphore)
+                .try_acquire_many_owned(u32::try_from(TOTAL).expect("permits"))
+                .expect("hold the whole budget");
+            b.shrink_to(CAP);
+            assert_eq!(b.pending_forget.load(Ordering::Acquire), TOTAL - CAP);
+            drop(held);
+            let start = std::sync::Barrier::new(DRAINERS);
+            std::thread::scope(|scope| {
+                for _ in 0..DRAINERS {
+                    scope.spawn(|| {
+                        start.wait();
+                        drain_owed(&b.semaphore, &b.pending_forget);
+                    });
+                }
+            });
+            assert_eq!(
+                (
+                    b.semaphore.available_permits(),
+                    b.pending_forget.load(Ordering::Acquire)
+                ),
+                (CAP, 0),
+                "trial {trial}: the budget ends at its cap and owes nothing"
+            );
+        }
+    }
+
+    /// Without a budget installed no write is gated, so an encoder is always
+    /// handed out.
+    #[test]
+    fn without_a_budget_a_partitioned_write_takes_an_encoder_whenever_it_asks() {
+        let delta = PartitionEncoderBudget::new(WriteClass::Delta);
+        for _ in 0..64 {
+            assert!(delta.try_take_from(None).is_some());
+        }
     }
 }

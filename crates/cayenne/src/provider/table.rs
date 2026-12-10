@@ -16589,11 +16589,29 @@ impl CayenneTableProvider {
                 // The range bounds beyond the last shard are dropped by the sink,
                 // so a narrower write keeps the ascending prefix of the split.
                 config.write_concurrency = config.write_concurrency.min(encode_shards);
-                // A partitioned write's encoders are its open files: it keeps no
-                // more open than the shards it paid for, and holds the rows of
-                // the keys that must wait (see `MAX_BUFFERED_PARTITION_BYTES`).
+                // A partitioned write's encoders are its open files: it starts
+                // with no more open than the shards it paid for. A write that
+                // takes its permits from the budget takes one more there for
+                // each key it meets past those, while one is free and within
+                // its shard bound; one exempt from the budget keeps to what it
+                // has. Either holds the rows of the keys that must wait (see
+                // `MAX_BUFFERED_PARTITION_BYTES`).
                 config.max_open_partition_files =
                     config.max_open_partition_files.min(partition_encoders);
+                config.max_partition_encoders = config
+                    .max_partition_encoders
+                    .min(max_shards.unwrap_or(usize::MAX));
+                config.partition_encoders = (!config.partition_by.is_empty()
+                    && matches!(
+                        encode_budget,
+                        super::delta_encoding::EncodeBudgetUse::Shared
+                    )
+                    && !self.context.is_coupled_writer())
+                .then(|| {
+                    Arc::new(super::write_budget::PartitionEncoderBudget::new(
+                        write_class,
+                    )) as Arc<dyn vortex_datafusion::PartitionEncoders>
+                });
                 config
             });
         let write_format = match super::delta_encoding::strategy_builder_for_level(encoding_level) {
@@ -17929,10 +17947,13 @@ impl CayenneTableProvider {
     ) -> Option<WriteShardConfig> {
         // A partitioned table's every write splits its rows by key, whatever
         // its size, so each file it writes holds one key and records it. Each
-        // open file has an encoder of its own, so the write keeps open as many
-        // files as the encode shards it is sized for; the write path narrows
-        // that to the shards its encode permits pay for, as it narrows an
-        // unpartitioned write's `write_concurrency`.
+        // open file has an encoder of its own, so the write starts with as many
+        // files open as the encode shards it is sized for; the write path
+        // narrows that to the shards its encode permits pay for, as it narrows
+        // an unpartitioned write's `write_concurrency`. Past those it takes an
+        // encoder for each key it meets, while one is free, up to
+        // `partition_encoder_ceiling`: its file count is its key count however
+        // many are open, so an open file costs an encoder, never a file.
         if let Some(key) = self.partition_key.as_ref() {
             return Some(WriteShardConfig {
                 partition_by: key.write_exprs(),
@@ -17942,6 +17963,8 @@ impl CayenneTableProvider {
                     estimated_bytes,
                     fan_out,
                 ),
+                max_partition_encoders: self
+                    .partition_encoder_ceiling(session_target_partitions, fan_out),
                 max_buffered_partition_bytes: MAX_BUFFERED_PARTITION_BYTES,
                 ..WriteShardConfig::default()
             });
@@ -17980,8 +18003,40 @@ impl CayenneTableProvider {
             range_bounds_estimated: false,
             partition_by: Vec::new(),
             max_open_partition_files: 0,
+            max_partition_encoders: 0,
+            partition_encoders: None,
             max_buffered_partition_bytes: 0,
         })
+    }
+
+    /// Most files a write of this partitioned table keeps open at once by
+    /// taking an encoder for each key past those it was granted: the table's
+    /// `cayenne_write_concurrency` when one is set, else the write's own
+    /// partition count (the host's cores for a write free to fan out, 1 for one
+    /// its caller keeps to one file sequence), within the process's encode
+    /// ceiling. A write that runs beside many like it
+    /// ([`EncodeFanOut::PerCaller`]) keeps to one.
+    ///
+    /// The default is wider than an unpartitioned write's
+    /// (`snapshot_write_concurrency`), which stays narrow because each shard
+    /// it adds writes files of its own. A partitioned write writes a file per
+    /// key however many it keeps open, so a wider one writes no more files: it
+    /// encodes and uploads more keys at once. The process-wide budget still
+    /// bounds the encoders every write holds together.
+    pub(super) fn partition_encoder_ceiling(
+        &self,
+        session_target_partitions: usize,
+        fan_out: EncodeFanOut,
+    ) -> usize {
+        if matches!(fan_out, EncodeFanOut::PerCaller) {
+            return 1;
+        }
+        let ceiling = cpu_budget::cpu_budget().cayenne_write_concurrency_ceiling();
+        self.context
+            .write_concurrency()
+            .unwrap_or(session_target_partitions)
+            .min(ceiling)
+            .max(1)
     }
 
     /// The clustering key for intra-write sharding: the configured

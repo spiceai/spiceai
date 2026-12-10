@@ -46,3 +46,15 @@ pub use handler::{CatalogDmlHandler, DeleteParams, InsertParams, MergeParams, Up
 pub use helpers::dml_count_output_schema;
 pub use node::{DmlExtensionNode, DmlNodeOp};
 pub use planner::DmlExtensionPlanner;
+
+/// Marks an insert, in its session's configuration, whose rows arrived as one
+/// request and are all in hand: the table writes them as one write, committed
+/// whole or not at all.
+///
+/// Without it a table may publish a long insert stream in parts as its rows
+/// arrive, so they become queryable before it ends, and an error after a part
+/// leaves that part stored. For rows the caller holds, which it acknowledges
+/// or fails together, a stored part followed by an error would have the caller
+/// send them again and store that part twice.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InsertAsOneWrite;

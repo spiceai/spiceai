@@ -3725,7 +3725,6 @@ impl DataFusion {
         insert_batches(
             Arc::clone(table_provider),
             self.ctx.state(),
-            self.ctx.task_ctx(),
             Arc::clone(schema),
             data.as_ref().clone(),
             overwrite,
@@ -3755,7 +3754,6 @@ impl DataFusion {
         turn: tokio::sync::OwnedMutexGuard<()>,
     ) {
         let state = self.ctx.state();
-        let task_ctx = self.ctx.task_ctx();
         let datafusion = self.datafusion_ref.get().cloned();
         let append_coalescer::AppendGroup {
             provider,
@@ -3771,7 +3769,6 @@ impl DataFusion {
             let result = insert_batches(
                 Arc::clone(&provider),
                 state,
-                task_ctx,
                 Arc::clone(&schema),
                 batches,
                 InsertOp::Append,
@@ -4914,6 +4911,7 @@ impl DataFusion {
             &acceleration_settings,
             &source_table_provider,
             &accelerated_table_provider,
+            &self.ctx,
         ) {
             accelerated_table_builder.groups_appends_by(grouping);
         }
@@ -8345,16 +8343,21 @@ fn partition_expr_from_table_provider(table_provider: &Arc<dyn TableProvider>) -
     None
 }
 
-/// Insert `batches` into `provider` as one statement.
+/// Insert `batches` into `provider` as one statement, and one write: the rows
+/// are all in hand, and their callers are told one outcome for all of them, so
+/// the table commits them whole or not at all ([`datafusion_dml::InsertAsOneWrite`]).
 async fn insert_batches(
     provider: Arc<dyn TableProvider>,
-    state: SessionState,
-    task_ctx: Arc<TaskContext>,
+    mut state: SessionState,
     schema: SchemaRef,
     batches: Vec<RecordBatch>,
     overwrite: InsertOp,
 ) -> std::result::Result<(), append_coalescer::InsertFailure> {
     use append_coalescer::{InsertFailure, InsertStage};
+    state
+        .config_mut()
+        .set_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
+    let task_ctx = Arc::new(TaskContext::from(&state));
     let insert_stream: datafusion::execution::SendableRecordBatchStream = Box::pin(
         datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
             schema,
@@ -8488,10 +8491,19 @@ fn accelerated_table_of<T>(
 /// How concurrent appends to a dataset may be written together, or `None` when
 /// its appends must each be written alone (see [`append_coalescer`]).
 ///
-/// Only an unpartitioned, file-backed Cayenne acceleration: it keeps the last
+/// Only a file-backed Cayenne acceleration that is one table: it keeps the last
 /// arrival of a key within one append as across appends, and counts the copies an
 /// append repeats itself as superseded, so a group whose members share no key
-/// stores and counts what the members would one after another.
+/// stores and counts what the members would one after another. A `partition_by`
+/// dataset is one table when its files each hold one key and record it: a write
+/// splits its rows by key into files it commits together, so a group is one
+/// write like any other. Such a table is the engine table its write path
+/// reaches through the layers registration wraps it in. A dataset whose keys
+/// are child tables is not: an append is split by key into writes of separate
+/// tables, so each append is written alone. A partitioned group computes its
+/// partition key for every row, so the key's expressions keep an append whose
+/// rows they fail on out of groups, as `non_null` keeps out an append with a
+/// null the table refuses.
 ///
 /// The key is the one the table resolves: the primary key the opened
 /// acceleration reports, which is its stored one even when it kept that through a
@@ -8505,13 +8517,30 @@ fn append_grouping(
     acceleration: &Acceleration,
     source: &FederatedTable,
     accelerator: &Arc<dyn TableProvider>,
+    ctx: &SessionContext,
 ) -> Option<AppendGrouping> {
-    if acceleration.engine != Engine::Cayenne
-        || matches!(acceleration.mode, Mode::Memory)
-        || !acceleration.partition_by.is_empty()
-    {
+    if acceleration.engine != Engine::Cayenne || matches!(acceleration.mode, Mode::Memory) {
         return None;
     }
+    let partition_key: Vec<datafusion::logical_expr::Expr> = if acceleration.partition_by.is_empty()
+    {
+        Vec::new()
+    } else {
+        data_accelerator_api::hooks::find_engine_store(
+            accelerator.as_ref(),
+            spice_table::LayerWalk::Write,
+        )?;
+        let schema = datafusion::common::DFSchema::try_from(accelerator.schema()).ok()?;
+        runtime_table_partition::expression::partition_by_expressions(
+            &acceleration.partition_by,
+            ctx,
+            &schema,
+        )
+        .ok()?
+        .into_iter()
+        .map(|partition| partition.expression)
+        .collect()
+    };
     let stored: Vec<String> = accelerator
         .constraints()
         .map(|constraints| {
@@ -8548,6 +8577,7 @@ fn append_grouping(
     Some(AppendGrouping {
         key: key.into(),
         non_null: non_null.into(),
+        partition_key: partition_key.into(),
     })
 }
 

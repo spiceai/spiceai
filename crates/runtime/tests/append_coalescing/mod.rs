@@ -83,8 +83,46 @@ fn make_dataset(name: &str, dir: &Path, keyed: bool, params: &[(&str, &str)]) ->
     dataset
 }
 
+/// A `sink` dataset partitioned by `partition_by`, accelerated by Cayenne in file
+/// mode, keyed on `id` when `keyed`. Under the object-native metastore
+/// ([`object_native_runtime`]) it is one table whose files each hold one key;
+/// under the SQLite metastore each key is a child table.
+fn make_partitioned_dataset(name: &str, dir: &Path, keyed: bool, partition_by: &str) -> Dataset {
+    let mut dataset = make_dataset(name, dir, keyed, &[]);
+    if let Some(acceleration) = dataset.acceleration.as_mut() {
+        acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
+            name: "key".to_string(),
+            expression: partition_by.to_string(),
+        }];
+    }
+    dataset
+}
+
+/// A runtime whose Cayenne datasets keep their state in the object-native
+/// metastore at `state_dir`.
+fn object_native_runtime(state_dir: &Path) -> spicepod::component::runtime::Runtime {
+    spicepod::component::runtime::Runtime {
+        params: HashMap::from([("cayenne_vnext".to_string(), "enabled".to_string())]),
+        state: Some(spicepod::component::runtime::RuntimeState {
+            location: format!("file://{}", state_dir.display()),
+            params: None,
+        }),
+        ..Default::default()
+    }
+}
+
 async fn start_runtime(datasets: Vec<Dataset>) -> Arc<Runtime> {
+    start_runtime_with(None, datasets).await
+}
+
+async fn start_runtime_with(
+    runtime: Option<spicepod::component::runtime::Runtime>,
+    datasets: Vec<Dataset>,
+) -> Arc<Runtime> {
     let mut app = AppBuilder::new("append_coalescing");
+    if let Some(runtime) = runtime {
+        app = app.with_runtime(runtime);
+    }
     for dataset in datasets {
         app = app.with_dataset(dataset);
     }
@@ -611,6 +649,204 @@ async fn an_append_dropped_while_queued_is_never_written() {
     let mut expected = [seed, rows_of(1..=10, 1)].concat();
     expected.sort_unstable();
     assert_eq!(stored_rows(&rt, "cancelled").await, expected);
+
+    rt.shutdown().await;
+}
+
+/// A partitioned dataset in the object-native metastore is one table whose
+/// files each hold one key, so its appends are written together like an
+/// unpartitioned dataset's. Appends that share a key keep the last-queued copy
+/// of it, as the same appends written one after another do, though the key's
+/// row moves to another partition: here every append writes its own `value`,
+/// the partition key.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn appends_to_a_partitioned_one_table_dataset_are_written_together() {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    register_test_connectors().await;
+    let rt = start_runtime_with(
+        Some(object_native_runtime(&dir.path().join("state"))),
+        vec![
+            make_partitioned_dataset("tagged", dir.path(), true, "value"),
+            make_partitioned_dataset("tagged_serial", dir.path(), true, "value"),
+            make_partitioned_dataset("tagged_unkeyed", dir.path(), false, "value"),
+        ],
+    )
+    .await;
+    let coalesced = TableReference::bare("tagged");
+    let serial = TableReference::bare("tagged_serial");
+
+    // As in `later_queued_append_wins_each_key_it_shares_with_an_earlier_one`:
+    // the first append is written alone, the other three together.
+    let seed = [rows_of(1000..=1009, 0), vec![(5, 0)]].concat();
+    let appends = vec![
+        rows_of(1..=300, 1),
+        rows_of(200..=500, 2),
+        rows_of(600..=650, 3),
+        [rows_of(1..=50, 4), vec![(700, 70), (700, 71)]].concat(),
+    ];
+    for table in [&coalesced, &serial] {
+        append(&rt, table, &seed).await.expect("seed");
+    }
+    let (turn, handles) = queue_appends(&rt, &coalesced, appends.clone()).await;
+    for result in release(turn, handles).await {
+        result.expect("queued append");
+    }
+    let (queued, groups, members) = rt.datafusion().append_queue_counts(&coalesced);
+    assert_eq!(
+        (queued, groups, members),
+        (0, 2, 4),
+        "the first append was written alone and the other three together"
+    );
+    // The oracle: the same appends, each written alone, one after another.
+    for rows in &appends {
+        append(&rt, &serial, rows).await.expect("serial append");
+    }
+    let (_, groups, members) = rt.datafusion().append_queue_counts(&serial);
+    assert_eq!(groups, members, "no oracle append shared a write");
+    let expected = last_copy_of_each_key(std::iter::once(&seed).chain(&appends));
+    assert_eq!(
+        expected.len(),
+        562,
+        "1..=500, 600..=650, 700, and 10 seeded"
+    );
+    assert_eq!(expected.iter().find(|row| row.0 == 5), Some(&(5, 4)));
+    assert_eq!(expected.iter().find(|row| row.0 == 250), Some(&(250, 2)));
+    assert_eq!(stored_rows(&rt, "tagged_serial").await, expected);
+    assert_eq!(stored_rows(&rt, "tagged").await, expected);
+    // A filter on the partition key reads the rows of that key.
+    let value_two = expected.iter().filter(|row| row.1 == 2).count();
+    assert!(
+        value_two > 0,
+        "premise: the second append's partition holds rows"
+    );
+    let batches = run_query(&rt, "SELECT count(*) FROM tagged WHERE value = 2")
+        .await
+        .expect("count one partition");
+    let counted = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("count column")
+        .value(0);
+    assert_eq!(usize::try_from(counted).expect("count"), value_two);
+
+    // Without a key every append keeps all its rows, and eight queued appends
+    // of eight partitions are one write.
+    let unkeyed = TableReference::bare("tagged_unkeyed");
+    append(&rt, &unkeyed, &[(-2, -2)]).await.expect("seed");
+    let appends: Vec<Rows> = (0..8)
+        .map(|writer| {
+            [
+                rows_of(writer * 100..=writer * 100 + 99, writer),
+                vec![(-1, -1), (-1, -1)],
+            ]
+            .concat()
+        })
+        .collect();
+    let (turn, handles) = queue_appends(&rt, &unkeyed, appends.clone()).await;
+    for result in release(turn, handles).await {
+        result.expect("queued append");
+    }
+    let (_, groups, members) = rt.datafusion().append_queue_counts(&unkeyed);
+    assert_eq!(
+        (groups, members),
+        (1, 8),
+        "the eight appends were written as one"
+    );
+    let mut expected: Rows = std::iter::once(vec![(-2, -2)])
+        .chain(appends)
+        .flatten()
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(expected.len(), 817);
+    assert_eq!(stored_rows(&rt, "tagged_unkeyed").await, expected);
+
+    rt.shutdown().await;
+}
+
+/// An append whose rows the partition key fails on is written alone and fails
+/// alone, so the appends queued around it are still written together and
+/// stored. Here the key divides by `value`, which one append holds 0 in.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn an_append_whose_partition_key_fails_is_written_alone() {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    register_test_connectors().await;
+    let rt = start_runtime_with(
+        Some(object_native_runtime(&dir.path().join("state"))),
+        vec![make_partitioned_dataset(
+            "divided",
+            dir.path(),
+            false,
+            "1000 / value",
+        )],
+    )
+    .await;
+    let table = TableReference::bare("divided");
+    let seed = rows_of(1000..=1001, 5);
+    append(&rt, &table, &seed).await.expect("seed");
+
+    let appends = vec![
+        rows_of(1..=10, 1),
+        rows_of(11..=20, 2),
+        rows_of(21..=30, 0),
+        rows_of(31..=40, 3),
+        rows_of(41..=50, 4),
+    ];
+    let (turn, handles) = queue_appends(&rt, &table, appends.clone()).await;
+    let results = release(turn, handles).await;
+    let failed: Vec<bool> = results.iter().map(Result::is_err).collect();
+    assert_eq!(
+        failed,
+        [false, false, true, false, false],
+        "only the append dividing by zero failed: {results:?}"
+    );
+    let (_, groups, members) = rt.datafusion().append_queue_counts(&table);
+    assert_eq!(
+        (groups, members),
+        (3, 5),
+        "the two appends before it were written together, it alone, and the two after it together"
+    );
+    let mut expected: Rows = [
+        seed,
+        appends[0].clone(),
+        appends[1].clone(),
+        appends[3].clone(),
+        appends[4].clone(),
+    ]
+    .concat();
+    expected.sort_unstable();
+    assert_eq!(stored_rows(&rt, "divided").await, expected);
+
+    rt.shutdown().await;
+}
+
+/// A partitioned dataset in the SQLite metastore keeps each key in a child
+/// table, and its appends are each written alone.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn appends_to_a_dataset_partitioned_into_child_tables_are_written_alone() {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    register_test_connectors().await;
+    let rt = start_runtime(vec![make_partitioned_dataset(
+        "children",
+        dir.path(),
+        false,
+        "value",
+    )])
+    .await;
+    let table = TableReference::bare("children");
+    assert!(
+        rt.datafusion().hold_append_turn(&table).await.is_none(),
+        "a dataset partitioned into child tables writes each append alone"
+    );
+    let rows = [rows_of(1..=10, 1), rows_of(11..=20, 2)].concat();
+    append(&rt, &table, &rows).await.expect("append");
+    assert_eq!(stored_rows(&rt, "children").await, rows);
 
     rt.shutdown().await;
 }
