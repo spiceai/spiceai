@@ -145,6 +145,20 @@ async fn http_returns_the_trace_id_for_a_query_and_for_a_failure() -> Result<(),
                 "a path that matches no route must not name the instance"
             );
 
+            for probe in ["/health", "/v1/ready"] {
+                let response = Client::new()
+                    .get(format!("{base_url}{probe}"))
+                    .send()
+                    .await
+                    .expect("the request reaches the runtime");
+                assert!(response.status().is_success(), "{probe}: {}", response.status());
+                assert_eq!(
+                    response.headers().get(SPICE_INSTANCE_ID_HEADER),
+                    None,
+                    "{probe} is open to anyone, so it must not name the instance"
+                );
+            }
+
             let refused_origin = Client::new()
                 .post(format!("{base_url}/v1/sql"))
                 .header(reqwest::header::ORIGIN, "https://evil.example")
