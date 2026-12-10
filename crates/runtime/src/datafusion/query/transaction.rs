@@ -42,7 +42,7 @@ limitations under the License.
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
-use cache::result::CacheStatus;
+use cache::result::CacheOutcome;
 use data_accelerator_api::{AcceleratedStore, EngineTransaction, TransactionCommitError};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, ParamValues, TableReference};
@@ -62,9 +62,9 @@ use crate::datafusion::DataFusion;
 use crate::egress::{CollectError, collect_reserved};
 
 /// The result of a committed transaction: the final statement's batches and
-/// cache status, or `None` for a body that produced no result (bare COMMIT).
+/// cache outcome, or `None` for a body that produced no result (bare COMMIT).
 pub struct TransactionOutcome {
-    pub result: Option<(Vec<RecordBatch>, CacheStatus)>,
+    pub result: Option<(Vec<RecordBatch>, CacheOutcome)>,
     /// The query memory pool's reservation for `result`'s batches.
     pub reservation: MemoryReservation,
 }
@@ -209,7 +209,7 @@ pub async fn run_transaction(
     let parameters = normalize_transaction_parameters(parameters);
     let handle = prepare_transaction(df, statements, parameters.as_ref()).await?;
 
-    let mut last: Option<(Vec<RecordBatch>, CacheStatus)> = None;
+    let mut last: Option<(Vec<RecordBatch>, CacheOutcome)> = None;
     let reservation =
         MemoryConsumer::new("transaction_result").register(&df.ctx.runtime_env().memory_pool);
     let statement_count = statements.len();
@@ -223,7 +223,7 @@ pub async fn run_transaction(
                 }
             };
 
-        let cache_status = query_res.cache_status;
+        let cache_outcome = query_res.cache_outcome();
         // Every statement must run to completion so its writes stage and any error
         // (including a gate abort) surfaces before the next statement — and before
         // COMMIT. Only the FINAL statement's batches are kept: its result can be
@@ -235,7 +235,7 @@ pub async fn run_transaction(
             match collect_reserved(query_res.into_record_batch_stream(), &reservation).await {
                 Ok(batches) => reservation
                     .try_grow(render_bytes(&batches))
-                    .map(|()| last = Some((batches, cache_status)))
+                    .map(|()| last = Some((batches, cache_outcome)))
                     .map_err(TransactionError::ResultTooLarge),
                 Err(CollectError::Refused(e)) => Err(TransactionError::ResultTooLarge(e)),
                 Err(CollectError::Stream(e)) => Err(TransactionError::Stream(e)),

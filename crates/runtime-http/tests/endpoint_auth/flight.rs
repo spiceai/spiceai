@@ -24,15 +24,47 @@ use crate::{
     init_tracing,
     utils::{register_test_connectors, test_request_context, wait_until_true},
 };
-use arrow_flight::{error::FlightError, flight_service_client::FlightServiceClient};
+use arrow_flight::{
+    FlightDescriptor,
+    error::FlightError,
+    flight_service_client::FlightServiceClient,
+    sql::{CommandStatementQuery, ProstMessageExt},
+};
+use prost::Message as _;
 use rand::RngExt;
 use repl::cache_control;
 use runtime::{Runtime, auth::EndpointAuth, config::Config};
 use runtime_auth::{FlightBasicAuth, api_key::ApiKeyAuth};
+use runtime_request_context::SPICE_INSTANCE_ID_HEADER;
 use spicepod::component::runtime::ApiKey;
-use tonic::transport::Channel;
+use tonic::{Request, metadata::MetadataMap, transport::Channel};
 
 const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+/// A `GetFlightInfo` for `SELECT 1`, sent with `api_key` as a bearer token, if any.
+fn get_flight_info_request(api_key: Option<&str>) -> Request<FlightDescriptor> {
+    let command = CommandStatementQuery {
+        query: "SELECT 1".to_string(),
+        transaction_id: None,
+    };
+    let mut request = Request::new(FlightDescriptor::new_cmd(command.as_any().encode_to_vec()));
+    if let Some(api_key) = api_key {
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {api_key}")
+                .parse()
+                .expect("a bearer token is valid metadata"),
+        );
+    }
+    request
+}
+
+/// The `spice-instance-id` response metadata, if any.
+fn instance_id_metadata(metadata: &MetadataMap) -> Option<String> {
+    metadata
+        .get(SPICE_INSTANCE_ID_HEADER)
+        .map(|value| value.to_str().expect("an instance id is ASCII").to_string())
+}
 
 #[tokio::test]
 async fn test_flight_auth() -> Result<(), anyhow::Error> {
@@ -97,6 +129,7 @@ async fn test_flight_auth() -> Result<(), anyhow::Error> {
                 .await
                 .expect("to connect to flight endpoint");
             let client = FlightServiceClient::new(channel);
+            let mut flight_client = client.clone();
 
             let result = repl::get_records(
                 client.clone(),
@@ -124,6 +157,29 @@ async fn test_flight_auth() -> Result<(), anyhow::Error> {
                     assert_eq!(status.code(), tonic::Code::Unauthenticated);
                 }
                 _ => panic!("expected tonic error"),
+            }
+
+            // Only an authenticated call learns which instance served it.
+            let this_instance = Some(util::instance_id::instance_id().to_string());
+            let authenticated = flight_client
+                .get_flight_info(get_flight_info_request(Some("valid")))
+                .await
+                .expect("an authenticated call succeeds");
+            assert_eq!(
+                instance_id_metadata(authenticated.metadata()),
+                this_instance
+            );
+            for api_key in [None, Some("invalid")] {
+                let refused = flight_client
+                    .get_flight_info(get_flight_info_request(api_key))
+                    .await
+                    .expect_err("a call without valid credentials is refused");
+                assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+                assert_eq!(
+                    instance_id_metadata(refused.metadata()),
+                    None,
+                    "a caller without valid credentials must not learn the instance: {refused}"
+                );
             }
 
             Ok(())
