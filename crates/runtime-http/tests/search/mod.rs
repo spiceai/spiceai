@@ -1091,15 +1091,14 @@ async fn search_writes_data_and_matches_in_column_order() -> Result<(), anyhow::
         let lead = if vector_only(i) { "other" } else { "common" };
         format!("{lead} answer {i} one two three four five six seven eight nine ten eleven twelve")
     };
-    let rows: String = (0..ROWS)
+    let rows = (0..ROWS)
         .map(|i| {
-            format!(
-                "{}\n",
-                json!({"id": i, "zq": format!("common question {i}"), "answer": answer(i),
-                       "alpha": format!("a{i}"), "zeta": format!("z{i}")})
-            )
+            json!({"id": i, "zq": format!("common question {i}"), "answer": answer(i),
+                   "alpha": format!("a{i}"), "zeta": format!("z{i}")})
+            .to_string()
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .join("\n");
     std::fs::write(&jsonl, rows)?;
     let mut dataset =
         spicepod::component::dataset::Dataset::new(format!("file://{}", jsonl.display()), "docs");
@@ -1213,19 +1212,17 @@ async fn search_writes_a_null_primary_key_component_as_null() -> Result<(), anyh
 
     let dir = tempfile::tempdir()?;
     let jsonl = dir.path().join("docs.jsonl");
-    let rows: String = (0..ROWS)
+    let rows = (0..ROWS)
         .map(|i| {
             let k = if NULL_KEYS.contains(&i) {
                 Value::Null
             } else {
                 json!(format!("k{i}"))
             };
-            format!(
-                "{}\n",
-                json!({"id": i, "k": k, "answer": format!("shared answer number {i}")})
-            )
+            json!({"id": i, "k": k, "answer": format!("shared answer number {i}")}).to_string()
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .join("\n");
     std::fs::write(&jsonl, rows)?;
     let mut dataset =
         spicepod::component::dataset::Dataset::new(format!("file://{}", jsonl.display()), "docs");
