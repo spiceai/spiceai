@@ -634,6 +634,12 @@ test('a sign-off is read from its whole summary', async () => {
     ['Signed off by Jane (Contractor) — lint+test passed in 10s', 'release/2.4', 'pass'],
     // A line break cannot end the summary early or stop the step.
     ['lint+test passed\nsecond line', 'trunk', 'fail'],
+    // A mark that cannot be read leaves no summary: the note after it is not one.
+    ['Signed off by Jane (C) (checks not run, base trunk) — lint+test passed', 'trunk', 'fail'],
+    ['Signed off by Jane (C) (checks not run, base trunk) — no Rust changes vs release/2.4 (lint/test skipped)',
+      'release/2.4', 'fail'],
+    ['Signed off by alice (checks not run, base release/2.4) in 5s — lint+test passed', 'release/2.4', 'fail'],
+    ['Signed off by Jane (C) (checks not verified locally) — lint+test passed', 'trunk', 'fail'],
   ];
   for (const [description, baseRef, expected] of cases) {
     const result = await runScript({

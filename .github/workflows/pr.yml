@@ -421,7 +421,8 @@ jobs:
             // and bases come from the whole SUMMARY or the mark, never from the NOTE,
             // which may quote any of this wording. A status from before signers' names
             // were cleaned may hold a parenthesis in SIGNER, which cannot hide a
-            // summary, since an em dash ends SIGNER.
+            // summary, since an em dash ends SIGNER. A mark that is not where the
+            // second shape puts it cannot be read, and leaves no SUMMARY either.
             // - 'unverified': it attests without running the checks (`scripts/signoff
             //   --no-verify`, the honor-system path in docs/dev/ci_signoff.md), and the
             //   signer vouches for the change against the base it names. After a
@@ -454,6 +455,9 @@ jobs:
               // Before statuses named a base.
               if (NOT_VERIFIED.test(text)) {
                 return { kind: 'unverified', bases: [] };
+              }
+              if (/\(checks not /.test(text.split('—', 1)[0])) {
+                return { kind: 'unknown', bases: [] };
               }
               const summary = SUMMARY.exec(text)[1];
               if (/no Rust changes|lint\/test skipped/.test(summary)) {
