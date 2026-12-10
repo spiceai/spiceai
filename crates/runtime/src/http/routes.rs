@@ -624,6 +624,10 @@ pub(crate) fn routes(
     authenticated_router =
         authenticated_router.route_layer(RequestBodyLimitLayer::new(DEFAULT_REQUEST_BODY_LIMIT));
 
+    // Inside the auth and mTLS layers added below, so only a caller they admitted learns the
+    // instance; the probe routes merged in later are open to anyone and never name it.
+    authenticated_router = authenticated_router.route_layer(middleware::from_fn(name_instance));
+
     // If we have an auth layer, add it to the authenticated router
     if let Some(auth_layer) = auth_layer {
         tracing::info!("Enabled API key authentication on HTTP routes");
@@ -739,11 +743,6 @@ async fn track_metrics(
             let response = next.run(req).await;
             let (mut parts, body) = response.into_parts();
             runtime_request_context::attach_trace_id(&mut parts.headers, &request_context);
-            // A caller authentication refused never proved who it is, so it
-            // does not learn which instance answered.
-            if parts.status != http::StatusCode::UNAUTHORIZED {
-                runtime_request_context::attach_instance_id(&mut parts.headers);
-            }
             let body = axum::body::Body::new(util::cancel_guard_body::CancelGuardBody::new(
                 body,
                 cancel_guard,
@@ -1255,6 +1254,17 @@ async fn check_shutdown(
     }
 
     next.run(req).await
+}
+
+/// Names the instance that served a response on a route that requires authentication.
+///
+/// A 401 from an inner layer (such as `/v1/mcp` without `runtime.auth`) still names no instance.
+async fn name_instance(req: axum::http::Request<Body>, next: Next) -> axum::response::Response {
+    let mut response = next.run(req).await;
+    if response.status() != http::StatusCode::UNAUTHORIZED {
+        runtime_request_context::attach_instance_id(response.headers_mut());
+    }
+    response
 }
 
 /// Reject a request with 401 unless the runtime has an authentication provider attached.
