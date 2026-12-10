@@ -784,7 +784,17 @@ async fn partitioned_table_keeps_live_files_and_evicts_retired_ones() {
     }
 
     write(&written, rows(1_000, 1_049), InsertOp::Overwrite).await;
-    assert_eq!(replica.sum("orders").await, expected(1_000, 1_049));
+    // The replica already served a view above, which it may reuse within its
+    // view lag; once the lag has passed it serves the overwrite exactly.
+    crate::common::serves_within_lag(
+        std::time::Instant::now(),
+        cayenne::CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG,
+        &expected(1, 99),
+        &expected(1_000, 1_049),
+        || replica.sum("orders"),
+        "the replica after the overwrite",
+    )
+    .await;
     let new = writer.data_files(&written, &data_url).await;
     assert_eq!(new.len(), 3, "a data file under each key: {new:?}");
     read_through(&replica, &cache, &new).await;
