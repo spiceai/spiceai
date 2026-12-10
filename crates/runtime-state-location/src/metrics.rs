@@ -129,7 +129,7 @@ impl StateStoreMetrics {
             read_bytes: meter
                 .u64_counter("state_store_read_bytes_total")
                 .with_description(
-                    "Bytes a feature received from the state location in object reads, counted as the reader takes them.",
+                    "Object bytes a feature read from the state location.",
                 )
                 .with_unit("By")
                 .build(),
@@ -155,8 +155,8 @@ impl StateStoreMetrics {
         }
     }
 
-    /// Publishes the counters at zero for every metered feature, except one that
-    /// publishes them only once it is used.
+    /// Publishes the counters at zero for every metered feature, except those that
+    /// publish them only once they are used.
     fn publish_counters_at_zero(&self) {
         for feature in StateFeature::ALL
             .into_iter()
@@ -262,10 +262,11 @@ impl Request {
 /// with a local file counts its whole range when it returns, since the reader
 /// reads the file itself. `get_ranges` counts the bytes it returns; a store that
 /// reads ranges close together in one request, as S3 does, also transfers the
-/// gaps between them, which are not counted. A put counts
-/// its payload, and a multipart upload each part, once the store has stored it; a
-/// write the store refuses or fails counts nothing. A `head`, list, copy or
-/// rename moves no object bytes through the feature and counts nothing.
+/// gaps between them, which are not counted. A put counts its payload, and a
+/// multipart upload each part, once the store has stored it, so an upload that
+/// aborts counts the parts stored before it; a put or part the store refuses or
+/// fails counts nothing. A `head`, list, copy or rename moves no object bytes
+/// through the feature and counts nothing.
 #[derive(Debug)]
 struct MeteredStore {
     inner: Arc<dyn ObjectStore>,
@@ -318,7 +319,8 @@ impl MeteredStore {
         .boxed()
     }
 
-    /// `result` with its object bytes counted as the reader takes them.
+    /// `result` with its object bytes counted: a stream's chunks as the reader
+    /// takes them, a local file's range now.
     fn counted(&self, result: GetResult) -> GetResult {
         let Some(metrics) = self.metrics.get() else {
             return result;
@@ -920,16 +922,17 @@ mod tests {
         inner.put(&path, object()).await.expect("put the object");
         let store = recorded.store_over(inner, StateFeature::Snapshots);
 
-        let ranges = [0..10, 5..15, 500..600, 990..1000];
+        // The last range runs 10 bytes past the end of the 1000-byte object, so
+        // the store returns 10 bytes for it, not the 20 asked for.
+        let ranges = [0..10, 5..15, 500..600, 990..1010];
         let got = store.get_ranges(&path, &ranges).await.expect("get_ranges");
         let bytes = object_bytes();
-        let expected: Vec<&[u8]> = ranges
-            .iter()
-            .map(|range| {
-                &bytes[usize::try_from(range.start).expect("small")
-                    ..usize::try_from(range.end).expect("small")]
-            })
-            .collect();
+        let expected = [
+            &bytes[0..10],
+            &bytes[5..15],
+            &bytes[500..600],
+            &bytes[990..],
+        ];
         assert_eq!(got.iter().map(AsRef::as_ref).collect::<Vec<_>>(), expected);
         assert_eq!(recorded.read_bytes("snapshots"), Some(10 + 10 + 100 + 10));
     }
