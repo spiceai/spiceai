@@ -4025,6 +4025,10 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             && run.failure.is_empty()
             && run.mode.contains("deep")
             && matches!(name, "second crash" | "second full rewrite committed"))
+        || (run.family == "mem-tier"
+            && run.failure.is_empty()
+            && !run.mode.contains("sqlite")
+            && name == "cancel after staging")
         || intent_required
         || added_required
         || standby_required

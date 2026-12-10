@@ -1153,7 +1153,11 @@ table reload. The table first commits everything it buffered
 (`registry.rs::reopen_table_once_readable`), then reloads from what committed,
 and the source replays from its last acknowledged position. A full rewrite in
 progress belongs to the table being replaced, and the model does not draw two
-tables, so `Cancel` is not enabled while one is in progress.
+tables, so `Cancel` is not enabled while one is in progress. `Cancel` and
+`Crash` draw on one shared budget: each ends with the same reload from committed
+state, so a separate budget for each would multiply the graph without reaching
+a new kind of recovery. Each run must reach `cancel after staging` (a cancel
+that drops staged changes), except the SQLite runs, whose engine stages none.
 
 All six mutations are based on `mem-tier-seal-delete-only`. Five are negative
 controls: they keep requiring their named downstream failure even if exhaustive
@@ -1187,9 +1191,8 @@ again after that delete writes no tombstone of its own. With one bake,
 `mem-tier-seal-delete-only-deep` and `mem-tier-seal-delete-only-sqlite-deep` run
 the same protocols with two crash/recoveries and two full-rewrite attempts. A
 second of each is reachable, and each alone multiplies the graph several times
-over: together about 200 million states in 215 s and 53 million in 61 s on an
-M-series Mac, against 14 million in 19 s and 4 million in 5 s for the default
-runs. They are not in `quick`, so a pull request does not run them; `all` (the
+over: about 91 million states in 94 s and 27 million in 59 s on an M-series
+Mac, against 6.6 million in 5 s and 2.2 million in 2 s for the default runs. They are not in `quick`, so a pull request does not run them; `all` (the
 scheduled run) does. Each must reach `second crash` and `second full rewrite
 committed`.
 
@@ -1214,7 +1217,12 @@ sequences. State identity includes the live catalog, a separately materialized
 durable catalog, the pending actions and all protocol/visibility/witness state.
 Historical record grouping is audit-only: histories with identical state in all
 those fields have identical successors and property verdicts, so their old record
-boundaries are excluded from equality/hashing. The trace API keeps the actual
+boundaries are excluded from equality/hashing. Witness flags that mark a single
+step (a floor raised by this step's tag, a checkpoint flushed, a stage crashed)
+are cleared at the start of every step, so two histories that differ only in
+an earlier event share one state; `full rewrite interleaves apply` stays set
+until its rewrite ends, because it marks an overlap rather than one step. The
+trace API keeps the actual
 path's records and folds them independently to check the materialized durable
 catalog on every replayed step. Every scan keeps physical multiplicity, including identical copies.
 The safety properties are unchanged: live rows equal the source outside recovery;

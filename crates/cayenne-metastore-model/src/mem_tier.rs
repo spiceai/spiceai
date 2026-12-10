@@ -645,14 +645,14 @@ impl Model for Protocol {
         }
         // A table flush is idempotent, including after an early publication.
         actions.push(Action::Flush);
-        if state.crashes < self.repeats() {
+        if state.crashes + state.cancels < self.repeats() {
             actions.push(Action::Crash);
         }
         // A full rewrite in progress belongs to the table being replaced; this
         // model does not draw two tables, so it cancels only without one.
         if state.capture.as_ref().is_some_and(cancel_reloads)
             && state.rewrite.is_none()
-            && state.cancels < self.repeats()
+            && state.crashes + state.cancels < self.repeats()
         {
             actions.push(Action::Cancel);
         }
@@ -705,6 +705,17 @@ impl Model for Protocol {
             return None;
         }
         let mut next = state.clone();
+        // Witnesses of a single transition hold only in the state it reaches,
+        // so states that differ only in an earlier event still merge.
+        next.floor_raised_tag = false;
+        // An apply during a full rewrite counts until that rewrite ends.
+        next.rewrite_interleaved &= state.rewrite.is_some();
+        next.rewrite_preserved = false;
+        next.flushed_checkpoint = false;
+        next.crashed_stage = false;
+        next.recovered_shadow = false;
+        next.checkpointed_reinsert = false;
+        next.cancelled_staged = false;
         match action {
             Action::Upsert(key, value) => {
                 if state.replay.is_none() {
