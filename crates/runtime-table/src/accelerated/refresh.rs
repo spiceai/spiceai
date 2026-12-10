@@ -3133,6 +3133,30 @@ mod tests {
         let (_refresher, refresh_completion, trigger, open, entered, refresh_handle) =
             started_gated_refresher().await;
 
+        // A full refresher with no checkpoint schedules a startup refresh, which
+        // races a trigger sent now. Let it finish with the gate open first, so
+        // the refresh the gate holds below is the one this test triggers, and
+        // its id is issued before the waiters are taken.
+        open.send_replace(true);
+        assert_eq!(
+            timeout(Duration::from_secs(5), refresh_completion.any().wait())
+                .await
+                .expect("the startup refresh completes"),
+            crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered,
+            "the startup refresh succeeds"
+        );
+        open.send_replace(false);
+        let settled = refresh_completion.completed_requests();
+        assert_eq!(
+            refresh_completion.issued_requests(),
+            settled,
+            "no refresh may be pending once the startup refresh has completed"
+        );
+
+        // Taken before the trigger, so it is answered by the triggered refresh
+        // itself: how the test knows that refresh finished without polling.
+        let first_done = refresh_completion.next();
+
         // Trigger the first refresh and wait until it is inside the source scan,
         // where the gate holds it. It cannot complete from here.
         let mut entered_rx = entered.subscribe();
@@ -3144,30 +3168,39 @@ mod tests {
 
         // Independent waiters, both taken with that refresh in flight: one to
         // prove it does not answer them, one left for the refresh triggered
-        // afterwards. `first_done` is how the test knows the first refresh
-        // finished without polling for it.
+        // afterwards.
         let in_flight_waiter = refresh_completion.next();
         let next_request_waiter = refresh_completion.next();
-        let first_done = refresh_completion.any();
         assert_eq!(
-            refresh_completion.completed_requests(),
-            0,
-            "the gate must hold the first refresh open until its waiters are taken"
+            (
+                refresh_completion.issued_requests(),
+                refresh_completion.completed_requests()
+            ),
+            (settled + 1, settled),
+            "the held refresh must be the triggered one, numbered before its waiters were taken and not yet complete"
         );
 
         open.send_replace(true);
-        timeout(Duration::from_secs(5), first_done.wait())
-            .await
-            .expect("the released refresh completes");
+        assert_eq!(
+            timeout(Duration::from_secs(5), first_done.wait())
+                .await
+                .expect("the released refresh completes"),
+            crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered,
+            "the released refresh succeeds"
+        );
 
         let _ = timeout(Duration::from_millis(500), in_flight_waiter.wait())
             .await
             .expect_err("a refresh already running when the waiter was taken must not answer it");
 
         trigger.send(None).await.expect("trigger is accepted");
-        timeout(Duration::from_secs(5), next_request_waiter.wait())
-            .await
-            .expect("the refresh requested after the waiter must answer it");
+        assert_eq!(
+            timeout(Duration::from_secs(5), next_request_waiter.wait())
+                .await
+                .expect("the refresh requested after the waiter must answer it"),
+            crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered,
+            "the refresh requested after the waiter succeeds"
+        );
 
         drop(refresh_handle);
     }
