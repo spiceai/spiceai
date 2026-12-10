@@ -1445,6 +1445,11 @@ impl TryFrom<StagingWalRecord> for StagingWal {
                 "a staging WAL names inline entries if and only if it is an inline flush's",
             );
         }
+        // Recovery decides an inline flush's commit by its files: with none
+        // named, every manifest would name them all.
+        if inline_flush && record.staged_files.is_empty() {
+            return Err("an inline flush's staging WAL names no staged file");
+        }
         let target_kind = match record.target_kind {
             StagingWalRecordKind::CurrentSnapshot | StagingWalRecordKind::InlineFlush => {
                 StagingWalTargetKind::CurrentSnapshot
@@ -3284,5 +3289,19 @@ mod record_tests {
                 "{refused}"
             );
         }
+    }
+
+    #[test]
+    fn an_inline_flush_record_that_names_no_file_is_refused() {
+        let refused = serde_json::from_str::<StagingWal>(
+            r#"{"table_name":"logs","target_snapshot":"s1","target_kind":"inline_flush","staged_files":[],"created_at":"t","replaces_inlined":["e1"]}"#,
+        )
+        .expect_err("an inline flush's record that names no staged file");
+        assert!(
+            refused
+                .to_string()
+                .contains("an inline flush's staging WAL names no staged file"),
+            "{refused}"
+        );
     }
 }

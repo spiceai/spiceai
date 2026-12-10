@@ -25,17 +25,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
 
-/// The warning for a flush whose commit reported an error although it
-/// committed: its rows are in the data file and no longer buffered.
-pub(crate) fn flush_committed_despite_error_warning(
-    dataset: &str,
-    error: &impl std::fmt::Display,
-) -> String {
-    format!(
-        "Dataset '{dataset}': moving recently written rows into a data file reported an error, but the move completed, so every row is stored exactly once and no action is needed. If this message repeats, check the free space and health of the volume that holds the dataset's acceleration. Cause: {error}"
-    )
-}
-
 /// The warning for an automatic checkpoint pass that failed: the rows it was
 /// moving stay buffered, and the next write starts another pass.
 pub(crate) fn checkpoint_failed_warning(dataset: &str, error: &impl std::fmt::Display) -> String {
@@ -169,15 +158,7 @@ impl InlineFlushHold {
 
 #[cfg(test)]
 mod tests {
-    use super::{checkpoint_failed_warning, flush_committed_despite_error_warning};
-
-    #[test]
-    fn the_committed_despite_error_warning_names_the_dataset_and_says_no_action_is_needed() {
-        assert_eq!(
-            flush_committed_despite_error_warning("otel_logs", &"disk I/O error"),
-            "Dataset 'otel_logs': moving recently written rows into a data file reported an error, but the move completed, so every row is stored exactly once and no action is needed. If this message repeats, check the free space and health of the volume that holds the dataset's acceleration. Cause: disk I/O error"
-        );
-    }
+    use super::checkpoint_failed_warning;
 
     #[test]
     fn the_checkpoint_failed_warning_names_the_dataset_its_impact_and_the_docs() {

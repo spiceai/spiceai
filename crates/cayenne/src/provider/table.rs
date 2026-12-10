@@ -51114,25 +51114,28 @@ impl CayenneTableProvider {
         }
         .await;
         if let Err(error) = committed {
-            // The commit may have landed though it reported a failure; the
-            // snapshot's registered sequence says whether it did.
+            // The commit landed exactly when the snapshot is registered at its
+            // sequence. Landed, the in-memory view is out of step with it, so the
+            // publication drops unsettled and the table refuses until it reloads.
             match self
                 .catalog
                 .get_snapshot_sequence(&table_id, snapshot_id)
                 .await
             {
-                Ok(Some(registered)) if registered == sequence_number => {
-                    tracing::warn!(
-                        "{}",
-                        super::inline_flush::flush_committed_despite_error_warning(
-                            &self.table_metadata.table_name,
-                            &error
-                        )
-                    );
-                }
+                Ok(Some(registered)) if registered == sequence_number => return Err(error),
                 Ok(_) => {
+                    // The rows stay inline for a later flush. In the
+                    // object-native location the files are only no longer held,
+                    // and none is deleted: a commit that lists them may still
+                    // land after this read, as one a catalog under a writer
+                    // lease reads back without taking its log over. The orphan
+                    // sweep reclaims those no commit lists.
                     publication.not_committed();
-                    self.discard_inline_flush_snapshot(snapshot_id).await;
+                    if self.data_in_object_native_location() {
+                        self.uncommitted_files.forget(snapshot_id);
+                    } else {
+                        self.discard_inline_flush_snapshot(snapshot_id).await;
+                    }
                     return Err(error);
                 }
                 Err(read_error) => {
@@ -51160,6 +51163,8 @@ impl CayenneTableProvider {
         // Its durable half rode the commit as insert records.
         self.upgrade_flushed_pk_tombstones_in_memory(&flushed_int64_pks, sequence_number);
         self.clear_flushed_inline_state(capture);
+        #[cfg(test)]
+        self.run_test_inline_flush_pre_listing_hook().await;
         self.refresh_listing_table_under_held_fence().await?;
         // The flush moved every captured row to a file, but the keyset still tags
         // those rows `Inlined`. Without this flip a later upsert will lead to
@@ -51313,37 +51318,49 @@ impl CayenneTableProvider {
                             .commit_pending_for(&table_id)
                             .await
                             .map_err(|source| Error::Catalog { source }),
-                        Err(source) => Err(self.current_snapshot_commit_error(source)),
+                        // Refused when it was checked: nothing landed, and the
+                        // rows stay inline for a later flush.
+                        Err(source @ crate::catalog::CatalogError::SnapshotReplaced { .. }) => {
+                            publication.not_committed();
+                            self.discard_inline_flush_staging(staging_snapshot_id).await;
+                            return Err(self.current_snapshot_commit_error(source));
+                        }
+                        Err(source) => Err(Error::Catalog { source }),
                     }
                 }
             }
         };
         if let Err(error) = committed {
-            // The commit may have landed though it reported a failure; whether
-            // the captured entries are still there says whether it did.
-            match self.inline_entries_remaining(&capture.entry_ids).await {
-                Ok(0) => {
-                    tracing::warn!(
-                        "{}",
-                        super::inline_flush::flush_committed_despite_error_warning(
-                            &self.table_metadata.table_name,
-                            &error
-                        )
-                    );
-                }
-                Ok(remaining) if remaining == capture.entry_ids.len() => {
+            // The commit landed exactly when the manifest names every file it
+            // records, whose names are unique to this write. Landed, the
+            // in-memory view is out of step with it, so the publication drops
+            // unsettled and the table refuses until it reloads; recovery then
+            // finishes a staged file's move.
+            let recorded: Vec<&str> = if final_key_directory.is_some() {
+                final_key_files
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect()
+            } else {
+                encoded_names.iter().map(String::as_str).collect()
+            };
+            match self
+                .manifest_names_every_file(&target_snapshot_id, recorded.into_iter())
+                .await
+            {
+                Ok(true) => return Err(error),
+                Ok(false) => {
+                    // The rows stay inline for a later flush. A file at its final
+                    // key is only no longer held, and not deleted: a commit that
+                    // lists it may still land after this read, as one a catalog
+                    // under a writer lease reads back without taking its log
+                    // over. The orphan sweep reclaims those no commit lists. A
+                    // staged file's commit is local and has failed.
                     publication.not_committed();
-                    self.discard_inline_flush_staging(staging_snapshot_id).await;
+                    if final_key_directory.is_none() {
+                        self.discard_inline_flush_staging(staging_snapshot_id).await;
+                    }
                     return Err(error);
-                }
-                Ok(remaining) => {
-                    return Err(self.inline_flush_outcome_unknown(
-                        &error,
-                        &format!(
-                            "{remaining} of the {} entries it flushes are still inline",
-                            capture.entry_ids.len()
-                        ),
-                    ));
                 }
                 Err(read_error) => {
                     return Err(self.inline_flush_outcome_unknown(&error, &read_error));
@@ -51452,18 +51469,6 @@ impl CayenneTableProvider {
     async fn staged_data_files(&self, staging_snapshot_id: &str) -> Result<Vec<(String, u64)>> {
         self.list_snapshot_files_with_sizes_local(staging_snapshot_id)
             .await
-    }
-
-    /// How many of `entry_ids` are still in the inline corpus.
-    async fn inline_entries_remaining(&self, entry_ids: &[String]) -> Result<usize> {
-        let present: HashSet<String> = self
-            .catalog
-            .get_inlined_data(&self.table_metadata.table_id)
-            .await?
-            .into_iter()
-            .map(|entry| entry.inlined_id)
-            .collect();
-        Ok(entry_ids.iter().filter(|id| present.contains(*id)).count())
     }
 
     /// A flush whose commit outcome could not be learned: its staged files are
