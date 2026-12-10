@@ -52,10 +52,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# `#[cfg(test)]`, then any attributes or blank (comment-stripped) lines, then `mod name {`.
+# `#[cfg(test)]`, then only blank (comment-stripped) lines or attributes, then `mod name {`.
 TEST_MODULE = re.compile(
     r"^\s*#\[cfg\((?:test|all\(test\b[^\n]*)\)\]\s*\n"
-    r"(?:(?!\s*(?:pub(?:\([^)]*\))?\s+)?(?:mod|fn|use|struct|enum|impl|const|static|type)\b)[^\n]*\n){0,20}?"
+    r"(?:[ \t]*\n|[ \t]*#\[[^\[\]]*\][ \t]*\n)*"
     r"\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{",
     re.M,
 )
@@ -75,6 +75,8 @@ PARSES_SQL = re.compile(r"\.(?:parse_sql_expr|sql|sql_with_options|create_logica
 KEEPS_CASE = re.compile(r"enable_ident_normalization\s*=\s*false")
 FN_ITEM = re.compile(r"\bfn\s+(\w+)")
 TEST_ATTR = re.compile(r"#\[(?:tokio::)?test\b|#\[cfg\(test\)\]")
+# The attributes written directly above an item, then its qualifiers (`pub async`).
+ITEM_PREFIX = re.compile(r"((?:\s*#\[[^\[\]]*\])*)\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?$")
 
 
 def is_test_path(rel: Path) -> bool:
@@ -194,7 +196,7 @@ def default_session_parses(code: str):
         owner = next((f for f in reversed(fns) if f.start() < m.start()), None)
         if owner is not None:
             end = next((f.start() for f in fns if f.start() > owner.start()), len(code))
-            attrs = code[max(0, owner.start() - 300) : owner.start()].rsplit("}", 1)[-1]
+            attrs = ITEM_PREFIX.search(code[max(0, owner.start() - 2000) : owner.start()]).group(1)
             if TEST_ATTR.search(attrs) or KEEPS_CASE.search(code[owner.start() : end]):
                 continue
         yield m.start(), f"{m.group(0)}: builds a session that lowercases names in a file that parses SQL"

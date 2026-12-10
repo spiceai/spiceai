@@ -77,6 +77,18 @@ class FlaggedTest(unittest.TestCase):
         )
         self.assertEqual(self.flagged(text), [2])
 
+    def test_production_mod_after_test_item(self):
+        # Only attributes may sit between `#[cfg(test)]` and a test module; production code after
+        # a `#[cfg(test)]` item stays checked.
+        for item in ("trait T {}", "macro_rules! m { () => {} }", "pub(crate) async fn h() {}", "use a::b;"):
+            with self.subTest(item=item):
+                text = f'#[cfg(test)]\n{item}\nmod x {{\n    fn p() {{ SessionContext::new().sql("x"); }}\n}}\n'
+                self.assertEqual(self.flagged(text), [4])
+
+    def test_test_attribute_on_other_item_nearby(self):
+        text = '#[cfg(test)]\nuse a::b;\nfn p() {\n    SessionContext::new().sql("x");\n}\n'
+        self.assertEqual(self.flagged(text), [4])
+
     def test_session_that_turns_lowercasing_on(self):
         text = (
             "fn parse(sql: &str) {\n    let mut c = SessionConfig::new();\n"
