@@ -250,6 +250,18 @@ async fn peak_open_files_sized(
     peak
 }
 
+/// The installed budget's free and total permits, both main and maintenance:
+/// once a write returns, it holds none, those it was granted included.
+fn budget_permits() -> (u64, u64, u64) {
+    let snapshot =
+        crate::provider::write_budget::encode_budget_snapshot().expect("a budget is installed");
+    (
+        snapshot.available,
+        snapshot.total,
+        snapshot.maintenance_gate_available,
+    )
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partitioned_write_keeps_open_only_the_files_its_encode_permits_pay_for() {
     struct InstalledBudget;
@@ -354,6 +366,11 @@ async fn a_partitioned_write_keeps_open_only_the_files_its_encode_permits_pay_fo
         peak, GRANTED,
         "a delta write granted {GRANTED} encode permits encodes {GRANTED} keys at once"
     );
+    let free_after_write = budget_permits();
+    assert_eq!(
+        free_after_write.0, free_after_write.1,
+        "the write gave back every permit it was granted: {free_after_write:?}"
+    );
 
     // A small write starts with one permit. It takes more for its keys only
     // from what is free beyond the budget's reserve, which a budget this small
@@ -384,6 +401,11 @@ async fn a_partitioned_write_keeps_open_only_the_files_its_encode_permits_pay_fo
         peak, WIDER_BUDGET_GROWS_TO,
         "a small delta write takes the permits a {WIDER_BUDGET}-permit budget has beyond its reserve"
     );
+    let free_after_write = budget_permits();
+    assert_eq!(
+        free_after_write.0, free_after_write.1,
+        "the write gave back every permit it was granted or took: {free_after_write:?}"
+    );
     assert!(
         WIDER_BUDGET_GROWS_TO < sized,
         "premise: the reserve, not the write concurrency, stops it"
@@ -406,5 +428,15 @@ async fn a_partitioned_write_keeps_open_only_the_files_its_encode_permits_pay_fo
     assert_eq!(
         peak, maintenance,
         "a maintenance write granted {maintenance} encode permits encodes {maintenance} keys at once"
+    );
+    assert_eq!(
+        budget_permits(),
+        (
+            u64::try_from(GRANTED).expect("permits"),
+            u64::try_from(GRANTED).expect("permits"),
+            u64::try_from(crate::provider::write_budget::maintenance_gate_cap(GRANTED))
+                .expect("permits"),
+        ),
+        "the maintenance write gave back every permit it was granted, of both semaphores"
     );
 }

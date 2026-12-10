@@ -150,6 +150,7 @@ struct EncodeBudget {
 }
 
 /// Permits held for one write's encode, released together on drop.
+#[derive(Debug)]
 pub(crate) struct EncodePermits {
     main: OwnedSemaphorePermit,
     _gate: Option<OwnedSemaphorePermit>,
@@ -565,7 +566,9 @@ fn try_acquire_one(budget: &EncodeBudget, class: WriteClass) -> Option<EncodePer
 /// The encoders a write of a partitioned table takes beyond the permits it was
 /// granted: one permit of the process-wide budget, in the write's class, for
 /// each key file it opens past them, while one is free (see
-/// [`vortex_datafusion::PartitionEncoders`]).
+/// [`vortex_datafusion::PartitionEncoders`]). It holds the permits the write
+/// was granted as well, which its file writers keep with it, so a write
+/// cancelled while they encode gives none back until they stop.
 ///
 /// A write splits its rows into one file per key, so the files it keeps open
 /// decide how many keys it encodes and uploads side by side, not how many files
@@ -576,11 +579,15 @@ fn try_acquire_one(budget: &EncodeBudget, class: WriteClass) -> Option<EncodePer
 #[derive(Debug)]
 pub(crate) struct PartitionEncoderBudget {
     class: WriteClass,
+    _granted: Option<EncodePermits>,
 }
 
 impl PartitionEncoderBudget {
-    pub(crate) fn new(class: WriteClass) -> Self {
-        Self { class }
+    pub(crate) fn new(class: WriteClass, granted: Option<EncodePermits>) -> Self {
+        Self {
+            class,
+            _granted: granted,
+        }
     }
 
     fn try_take_from(
@@ -973,7 +980,7 @@ mod tests {
         let granted = acquire_from(&b, 2, WriteClass::Delta)
             .await
             .expect("the write's own permits");
-        let delta = PartitionEncoderBudget::new(WriteClass::Delta);
+        let delta = PartitionEncoderBudget::new(WriteClass::Delta, None);
         let mut taken = Vec::new();
         while let Some(permit) = delta.try_take_from(Some(&b)) {
             taken.push(permit);
@@ -1021,7 +1028,7 @@ mod tests {
         let maintenance_write = acquire_from(&b, gate_cap, WriteClass::Maintenance)
             .await
             .expect("the whole maintenance share");
-        let maintenance = PartitionEncoderBudget::new(WriteClass::Maintenance);
+        let maintenance = PartitionEncoderBudget::new(WriteClass::Maintenance, None);
         assert!(
             maintenance.try_take_from(Some(&b)).is_none(),
             "the maintenance share is held"
@@ -1116,7 +1123,7 @@ mod tests {
     /// handed out.
     #[test]
     fn without_a_budget_a_partitioned_write_takes_an_encoder_whenever_it_asks() {
-        let delta = PartitionEncoderBudget::new(WriteClass::Delta);
+        let delta = PartitionEncoderBudget::new(WriteClass::Delta, None);
         for _ in 0..64 {
             assert!(delta.try_take_from(None).is_some());
         }

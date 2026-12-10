@@ -406,30 +406,30 @@ fn same_provider(a: &Arc<dyn TableProvider>, b: &Arc<dyn TableProvider>) -> bool
 
 /// The key values `data` brings to a group: [`RowKeys::Alone`] when it is too
 /// large to share a write or [`member_keys`] finds rows it cannot group.
-pub(crate) fn row_keys(
-    grouping: &AppendGrouping,
-    schema: &SchemaRef,
-    data: &[RecordBatch],
-) -> RowKeys {
+pub(crate) fn row_keys(grouping: &AppendGrouping, data: &[RecordBatch]) -> RowKeys {
     let rows: usize = data.iter().map(RecordBatch::num_rows).sum();
     let bytes: usize = data.iter().map(RecordBatch::get_array_memory_size).sum();
     if rows > MEMBER_MAX_ROWS || bytes > MEMBER_MAX_BYTES {
         return RowKeys::Alone;
     }
-    member_keys(grouping, schema, data).unwrap_or(RowKeys::Alone)
+    member_keys(grouping, data).unwrap_or(RowKeys::Alone)
 }
 
 /// The encoded value of `grouping.key` in each row of `data`, to keep appends
 /// that share one out of a group, or `None` when the append cannot join a group
-/// and is written alone: a column of `grouping.non_null` is missing or holds a
-/// null, which the accelerator refuses, or the partition key fails on one of its
-/// rows ([`computes_partition_key`]), and in a group that one append's row would
-/// fail every member.
-fn member_keys(
-    grouping: &AppendGrouping,
-    schema: &SchemaRef,
-    data: &[RecordBatch],
-) -> Option<RowKeys> {
+/// and is written alone because one of its rows would fail the write, and in a
+/// group would fail every member: a batch does not cast to the accelerator's
+/// schema, as it casts every batch it writes; a column of `grouping.non_null` is
+/// missing or holds a null, which the accelerator refuses; or the partition key
+/// fails on a row ([`computes_partition_key`]). The keys are read from the rows
+/// as cast, which are the rows the accelerator writes.
+fn member_keys(grouping: &AppendGrouping, data: &[RecordBatch]) -> Option<RowKeys> {
+    let schema = &grouping.schema;
+    let data = data
+        .iter()
+        .map(|batch| arrow_tools::record_batch::try_cast_to(batch.clone(), Arc::clone(schema)).ok())
+        .collect::<Option<Vec<RecordBatch>>>()?;
+    let data = data.as_slice();
     let non_null = grouping
         .non_null
         .iter()
@@ -476,10 +476,10 @@ fn member_keys(
 }
 
 /// Whether every expression of `partition_key` computes a value for every row
-/// of `data`, as the accelerator does for each row it writes: planned over the
-/// append's own columns with the default execution properties, which is how
-/// the write plans them over the columns it writes. One that cannot be planned
-/// over them counts as failing. True when there is no partition key.
+/// of `data`, as the accelerator does for each row it writes: planned over
+/// `schema`, the columns it writes, with the default execution properties, as
+/// the write plans them. One that cannot be planned over them counts as
+/// failing. True when there is no partition key.
 fn computes_partition_key(
     partition_key: &[datafusion::logical_expr::Expr],
     schema: &SchemaRef,
@@ -533,6 +533,7 @@ mod tests {
             key: key.iter().map(ToString::to_string).collect(),
             non_null: non_null.iter().map(ToString::to_string).collect(),
             partition_key: Arc::from([]),
+            schema: schema(),
         }
     }
 
@@ -583,7 +584,7 @@ mod tests {
         rows: &[(Option<i64>, i64)],
     ) -> QueuedAppend {
         let data = vec![batch(rows)];
-        let keys = row_keys(&grouping(&["id"], &["id"]), &schema(), &data);
+        let keys = row_keys(&grouping(&["id"], &["id"]), &data);
         let guard = Arc::new(tokio::sync::RwLock::new(())).read_owned().await;
         queue.enqueue(
             TableReference::bare("t"),
@@ -723,27 +724,24 @@ mod tests {
     #[test]
     fn rows_with_a_null_key_are_written_alone() {
         let data = vec![batch(&[(Some(1), 10), (None, 20)])];
+        assert_eq!(row_keys(&grouping(&["id"], &["id"]), &data), RowKeys::Alone);
         assert_eq!(
-            row_keys(&grouping(&["id"], &["id"]), &schema(), &data),
-            RowKeys::Alone
-        );
-        assert_eq!(
-            row_keys(&grouping(&["missing"], &["missing"]), &schema(), &data),
+            row_keys(&grouping(&["missing"], &["missing"]), &data),
             RowKeys::Alone,
             "a key column the rows lack keeps them out of groups too"
         );
         assert_eq!(
-            row_keys(&grouping(&[], &[]), &schema(), &data),
+            row_keys(&grouping(&[], &[]), &data),
             RowKeys::Unkeyed,
             "a dataset without a key groups any rows"
         );
         assert_eq!(
-            row_keys(&grouping(&["value"], &["value", "id"]), &schema(), &data),
+            row_keys(&grouping(&["value"], &["value", "id"]), &data),
             RowKeys::Alone,
             "a null in a column another possible key names keeps the rows out too"
         );
         assert_eq!(
-            row_keys(&grouping(&[], &["id"]), &schema(), &data),
+            row_keys(&grouping(&[], &["id"]), &data),
             RowKeys::Alone,
             "even when the grouping key is empty"
         );

@@ -3670,7 +3670,7 @@ impl DataFusion {
         // An append too large to share a write, or with rows the accelerator
         // refuses, is still queued, in a group of its own, so that it too keeps
         // its place behind earlier appends.
-        let keys = append_coalescer::row_keys(&grouping, schema, data);
+        let keys = append_coalescer::row_keys(&grouping, data);
         let mut queued = queue.enqueue(
             table_reference.clone(),
             Arc::clone(table_provider),
@@ -8512,8 +8512,11 @@ fn accelerated_table_of<T>(
 /// otherwise the source's. A key other than the one the table resolves would only
 /// let a key two members share into the superseded count; the rows stored are the
 /// same. A null, though, fails the whole write, so every column any of these keys
-/// names, and every column the table holds as NOT NULL, keeps an append with a
-/// null in it out of groups.
+/// names keeps an append with a null in it out of groups.
+///
+/// The accelerator casts every batch it is given to its schema, so an append is
+/// cast to it before it joins a group: one with a value the table refuses is
+/// written alone, and the keys of the others are read from the rows they write.
 fn append_grouping(
     acceleration: &Acceleration,
     source: &FederatedTable,
@@ -8569,20 +8572,8 @@ fn append_grouping(
     } else {
         from_source.clone()
     };
-    let required: Vec<String> = accelerator
-        .schema()
-        .fields()
-        .iter()
-        .filter(|field| !field.is_nullable())
-        .map(|field| field.name().clone())
-        .collect();
     let mut non_null: Vec<String> = Vec::new();
-    for column in stored
-        .into_iter()
-        .chain(requested)
-        .chain(from_source)
-        .chain(required)
-    {
+    for column in stored.into_iter().chain(requested).chain(from_source) {
         if !non_null.contains(&column) {
             non_null.push(column);
         }
@@ -8591,6 +8582,7 @@ fn append_grouping(
         key: key.into(),
         non_null: non_null.into(),
         partition_key: partition_key.into(),
+        schema: accelerator.schema(),
     })
 }
 

@@ -16495,7 +16495,7 @@ impl CayenneTableProvider {
         // deadlocks the demux against the permit holders (see `write_budget`
         // module docs; spiceai/spiceai#11818).
         let encode_permit_wait_start = Instant::now();
-        let encode_permits = match encode_budget {
+        let mut encode_permits = match encode_budget {
             super::delta_encoding::EncodeBudgetUse::Shared => {
                 super::write_budget::acquire_encode_permits(
                     shard_count,
@@ -16608,8 +16608,11 @@ impl CayenneTableProvider {
                     )
                     && !self.context.is_coupled_writer())
                 .then(|| {
+                    // The write's file writers hold its permits from here on,
+                    // so they outlast the encoders they pay for.
                     Arc::new(super::write_budget::PartitionEncoderBudget::new(
                         write_class,
+                        encode_permits.take(),
                     )) as Arc<dyn vortex_datafusion::PartitionEncoders>
                 });
                 config

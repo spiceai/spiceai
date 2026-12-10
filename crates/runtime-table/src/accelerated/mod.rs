@@ -453,9 +453,10 @@ pub struct AppendGrouping {
     /// The columns the accelerator keeps one row per value of; empty when it
     /// keeps every row. No two appends written together share a value of them.
     pub key: Arc<[String]>,
-    /// Every column the accelerator may refuse a null in, `key` among them. An
-    /// append with a null in one is written alone: in a group, the accelerator
-    /// refusing it would fail every member.
+    /// Every column the accelerator may refuse a null in although `schema`
+    /// allows one: the columns of `key`, and of the other keys it may resolve.
+    /// An append with a null in one is written alone: in a group, the
+    /// accelerator refusing it would fail every member.
     pub non_null: Arc<[String]>,
     /// The partition key the accelerator computes for every row it writes,
     /// one expression per `partition_by` entry; empty when it is not
@@ -463,6 +464,12 @@ pub struct AppendGrouping {
     /// value that does not convert does, is written alone: in a group, the
     /// write failing on it would fail every member.
     pub partition_key: Arc<[datafusion::logical_expr::Expr]>,
+    /// The schema the accelerator writes. It casts every batch it is given to
+    /// this schema first, and a value that does not cast, such as a null in a
+    /// NOT NULL column or a decimal too wide for its column, fails the write.
+    /// An append whose batches do not cast is written alone, and the key and
+    /// partition key of one that does are read from its batches as cast.
+    pub schema: SchemaRef,
 }
 
 impl std::fmt::Debug for AcceleratedTable {

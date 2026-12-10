@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use app::AppBuilder;
-use arrow::array::{Int64Array, RecordBatch};
+use arrow::array::{Decimal128Array, Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::TableReference;
 use runtime::Runtime;
@@ -824,113 +824,153 @@ async fn an_append_whose_partition_key_fails_is_written_alone() {
     rt.shutdown().await;
 }
 
-/// Append `rows` to `table` under a schema whose `value` may be null.
-fn spawn_nullable_append(
-    rt: &Arc<Runtime>,
-    table: &TableReference,
-    rows: Vec<(i64, Option<i64>)>,
-) -> tokio::task::JoinHandle<anyhow::Result<()>> {
-    let rt = Arc::clone(rt);
-    let table = table.clone();
-    tokio::spawn(async move {
-        let schema: SchemaRef = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("value", DataType::Int64, true),
-        ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from(
-                    rows.iter().map(|row| row.0).collect::<Vec<_>>(),
-                )),
-                Arc::new(Int64Array::from(
-                    rows.iter().map(|row| row.1).collect::<Vec<_>>(),
-                )),
-            ],
-        )
-        .expect("batch");
-        rt.datafusion()
-            .write_data(
-                &table,
-                DataUpdate {
-                    schema,
-                    data: vec![batch],
-                    update_type: UpdateType::Append,
-                },
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!("{error}"))
-    })
+/// A row of a dataset with an `amount` column: `(id, value, amount)`.
+type PricedRow = (i64, Option<i64>, i128);
+
+/// A batch of `rows` whose `value` may be null when `value_nullable`, with
+/// `amount` as a decimal of `amount_precision` digits.
+fn priced_batch(rows: &[PricedRow], value_nullable: bool, amount_precision: u8) -> RecordBatch {
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("value", DataType::Int64, value_nullable),
+        Field::new("amount", DataType::Decimal128(amount_precision, 0), true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(
+                rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+            )),
+            Arc::new(
+                Decimal128Array::from(rows.iter().map(|row| row.2).collect::<Vec<_>>())
+                    .with_precision_and_scale(amount_precision, 0)
+                    .expect("amount precision"),
+            ),
+        ],
+    )
+    .expect("batch")
 }
 
-/// An append with a null in a column the table holds as NOT NULL is written
-/// alone, so it fails on its own and the appends queued with it are stored:
-/// in a table partitioned by that column, and in one that is not partitioned.
+async fn write_batch(
+    rt: &Runtime,
+    table: &TableReference,
+    batch: RecordBatch,
+) -> anyhow::Result<()> {
+    rt.datafusion()
+        .write_data(
+            table,
+            DataUpdate {
+                schema: batch.schema(),
+                data: vec![batch],
+                update_type: UpdateType::Append,
+            },
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+/// An append with a row the table refuses to store is written alone, so it
+/// fails on its own and the appends queued with it are stored: a null in a
+/// column the table holds as NOT NULL, or an `amount` too large for the
+/// table's decimal, which the appends' wider decimal can hold. In a table
+/// partitioned by `value`, and in one that is not partitioned.
+#[cfg(not(windows))]
 #[tokio::test]
-async fn an_append_with_a_null_the_table_refuses_is_written_alone() {
+async fn an_append_with_a_row_the_table_refuses_is_written_alone() {
     let _tracing = init_tracing(Some("integration=debug,info"));
     let dir = tempfile::tempdir().expect("temp dir");
     register_test_connectors().await;
     let rt = start_runtime_with(
         Some(object_native_runtime(&dir.path().join("state"))),
         vec![
-            make_partitioned_dataset("required_partitioned", dir.path(), false, "value"),
-            make_dataset("required", dir.path(), false, &[]),
+            make_partitioned_dataset("refusing_partitioned", dir.path(), false, "value"),
+            make_dataset("refusing", dir.path(), false, &[]),
         ],
     )
     .await;
-    for name in ["required_partitioned", "required"] {
+    for name in ["refusing_partitioned", "refusing"] {
         let table = TableReference::bare(name);
-        // The first append's schema, with `value` NOT NULL, is the table's.
-        let seed = rows_of(1000..=1001, 5);
-        append(&rt, &table, &seed).await.expect("seed");
-
-        let some = |rows: Rows| -> Vec<(i64, Option<i64>)> {
-            rows.into_iter()
-                .map(|(id, value)| (id, Some(value)))
-                .collect()
-        };
-        let appends = [
-            some(rows_of(1..=10, 1)),
-            some(rows_of(11..=20, 2)),
-            (21..=30).map(|id| (id, None)).collect(),
-            some(rows_of(31..=40, 3)),
-            some(rows_of(41..=50, 4)),
-        ];
-        let turn = rt
-            .datafusion()
-            .hold_append_turn(&table)
+        // The first append's schema is the table's: `value` NOT NULL, and
+        // `amount` a decimal of three digits.
+        let seed: Vec<PricedRow> = (1000..=1001).map(|id| (id, Some(5), 1)).collect();
+        write_batch(&rt, &table, priced_batch(&seed, false, 3))
             .await
-            .expect("appends to the dataset are written together");
-        let mut handles = Vec::with_capacity(appends.len());
-        for (queued, rows) in appends.iter().cloned().enumerate() {
-            handles.push(spawn_nullable_append(&rt, &table, rows));
-            wait_for_queued(&rt, &table, queued + 1).await;
-        }
-        let results = release(turn, handles).await;
-        let failed: Vec<bool> = results.iter().map(Result::is_err).collect();
-        assert_eq!(
-            failed,
-            [false, false, true, false, false],
-            "{name}: only the append with nulls failed: {results:?}"
-        );
-        let (_, groups, members) = rt.datafusion().append_queue_counts(&table);
-        assert_eq!(
-            (groups, members),
-            (3, 5),
-            "{name}: the two appends before it were written together, it alone, and the two after it together"
-        );
-        let mut expected: Rows = seed;
-        for (index, rows) in appends.iter().enumerate() {
-            if index != 2 {
-                expected.extend(
-                    rows.iter()
-                        .map(|&(id, value)| (id, value.expect("only the third append has nulls"))),
-                );
+            .expect("seed");
+        let rows = |ids: std::ops::RangeInclusive<i64>, value: Option<i64>, amount: i128| {
+            ids.map(|id| (id, value, amount))
+                .collect::<Vec<PricedRow>>()
+        };
+        let rounds = [
+            (
+                "a null value",
+                [
+                    rows(1..=10, Some(1), 1),
+                    rows(11..=20, Some(2), 1),
+                    rows(21..=30, None, 1),
+                    rows(31..=40, Some(3), 1),
+                    rows(41..=50, Some(4), 1),
+                ],
+            ),
+            (
+                "an amount of five digits",
+                [
+                    rows(51..=60, Some(5), 1),
+                    rows(61..=70, Some(6), 1),
+                    rows(71..=80, Some(7), 12_345),
+                    rows(81..=90, Some(8), 1),
+                    rows(91..=100, Some(9), 1),
+                ],
+            ),
+        ];
+        let mut expected: Rows = seed
+            .iter()
+            .map(|&(id, value, _)| (id, value.expect("seed value")))
+            .collect();
+        for (round, (refused, appends)) in rounds.iter().enumerate() {
+            let turn = rt
+                .datafusion()
+                .hold_append_turn(&table)
+                .await
+                .expect("appends to the dataset are written together");
+            let mut handles = Vec::with_capacity(appends.len());
+            for (queued, rows) in appends.iter().enumerate() {
+                let writer = Arc::clone(&rt);
+                let written = table.clone();
+                let batch = priced_batch(rows, true, 5);
+                handles.push(tokio::spawn(async move {
+                    write_batch(&writer, &written, batch).await
+                }));
+                wait_for_queued(&rt, &table, queued + 1).await;
             }
+            let results = release(turn, handles).await;
+            let failed: Vec<bool> = results.iter().map(Result::is_err).collect();
+            assert_eq!(
+                failed,
+                [false, false, true, false, false],
+                "{name}: only the append with {refused} failed: {results:?}"
+            );
+            let (_, groups, members) = rt.datafusion().append_queue_counts(&table);
+            let rounds_done = u64::try_from(round + 1).expect("round");
+            assert_eq!(
+                (groups, members),
+                (3 * rounds_done, 5 * rounds_done),
+                "{name}: the two appends before the one with {refused} were written together, \
+                 it alone, and the two after it together"
+            );
+            for (index, rows) in appends.iter().enumerate() {
+                if index != 2 {
+                    expected.extend(
+                        rows.iter()
+                            .map(|&(id, value, _)| (id, value.expect("a stored value"))),
+                    );
+                }
+            }
+            expected.sort_unstable();
+            assert_eq!(stored_rows(&rt, name).await, expected, "{name}: {refused}");
         }
-        expected.sort_unstable();
-        assert_eq!(stored_rows(&rt, name).await, expected, "{name}");
     }
 
     rt.shutdown().await;
@@ -952,13 +992,42 @@ async fn appends_to_a_dataset_partitioned_into_child_tables_are_written_alone() 
     )])
     .await;
     let table = TableReference::bare("children");
+    // A sink dataset is registered by its first append.
+    let first = rows_of(1..=10, 1);
+    append(&rt, &table, &first).await.expect("first append");
+    assert_eq!(
+        stored_rows(&rt, "children").await,
+        first,
+        "premise: the first append registered the dataset"
+    );
     assert!(
         rt.datafusion().hold_append_turn(&table).await.is_none(),
         "a dataset partitioned into child tables writes each append alone"
     );
-    let rows = [rows_of(1..=10, 1), rows_of(11..=20, 2)].concat();
-    append(&rt, &table, &rows).await.expect("append");
-    assert_eq!(stored_rows(&rt, "children").await, rows);
+    let appends = [
+        rows_of(11..=20, 2),
+        rows_of(21..=30, 3),
+        rows_of(31..=40, 1),
+    ];
+    let handles: Vec<_> = appends
+        .iter()
+        .map(|rows| spawn_append(&rt, &table, rows.clone()))
+        .collect();
+    for handle in handles {
+        tokio::time::timeout(Duration::from_mins(1), handle)
+            .await
+            .expect("the append finished")
+            .expect("append task")
+            .expect("append");
+    }
+    assert_eq!(
+        rt.datafusion().append_queue_counts(&table),
+        (0, 0, 0),
+        "no append waited to be written with another"
+    );
+    let mut expected: Rows = [first, appends.concat()].concat();
+    expected.sort_unstable();
+    assert_eq!(stored_rows(&rt, "children").await, expected);
 
     rt.shutdown().await;
 }
