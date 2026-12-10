@@ -577,6 +577,11 @@ fn try_acquire_one(budget: &EncodeBudget, class: WriteClass) -> Option<EncodePer
         .ok()?;
     let main = reserve.split(1)?;
     drop(reserve);
+    // Checked again once the permit is held: a budget replaced while it was
+    // being taken gives it back, so none is claimed after its replacement.
+    if budget.retired.load(Ordering::Acquire) {
+        return None;
+    }
     Some(EncodePermits {
         main,
         _gate: gate,

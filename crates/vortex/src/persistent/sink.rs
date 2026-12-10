@@ -2022,6 +2022,10 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
             .into_iter()
             .map(|staged| staged.file)
             .collect();
+        // The rows held for keys with no file are never written: their memory
+        // goes back before the write waits for its writers to stop.
+        self.held.clear();
+        self.reservation.free();
         // Aborted encoders resolve at once. One that finished staging before
         // its abort landed holds an upload, aborted with the rest.
         while let Some(done) = self.finishing.next().await {
@@ -2035,8 +2039,6 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
                 staged.push(file);
             }
         }
-        self.held.clear();
-        self.reservation.free();
         // Every writer has stopped, so the encoders taken for them go back
         // before the uploads are aborted, however long that takes. The ones
         // the write was granted stay until it ends ([`PartitionEncoders`]).
