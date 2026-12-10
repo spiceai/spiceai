@@ -55,6 +55,21 @@ class FlaggedTest(unittest.TestCase):
     def test_glob_import(self):
         self.assertEqual(self.flagged("use datafusion::prelude::*;\nfn f(n: &str) { col(n); }\n"), [2])
 
+    def test_rewritten_literal_in_test_module(self):
+        for literal in ['"User_Id"', '"\\"Id\\""', '"t.`id`"', '" id"']:
+            with self.subTest(literal=literal):
+                text = DF + f"#[cfg(test)]\nmod tests {{\n    fn t() {{ col({literal}); }}\n}}\n"
+                self.assertEqual(self.flagged(text), [4])
+
+    def test_rewritten_literal_in_test_file(self):
+        self.assertEqual([line for line, _ in guard.findings(DF + 'fn t() { col("Id"); }\n', test_file=True)], [2])
+
+    def test_default_session_parses_sql(self):
+        for session in ("util::session_state::session_context()", "SessionContext::new()"):
+            with self.subTest(session=session):
+                text = f"fn parse(sql: &str, s: &DFSchema) {{\n    let ctx = {session};\n    ctx.parse_sql_expr(sql, s);\n}}\n"
+                self.assertEqual(self.flagged(text), [1])
+
 
 class NotFlaggedTest(unittest.TestCase):
     def flagged(self, text):
@@ -84,13 +99,31 @@ class NotFlaggedTest(unittest.TestCase):
     def test_ident(self):
         self.assertEqual(self.flagged(DF + "fn f(n: &str) { ident(n); }\n"), [])
 
+    def test_test_code_keeps_lowercase_and_runtime_names(self):
+        text = DF + '#[cfg(test)]\nmod tests {\n    fn t(n: &str) { col(n); col("id"); col("a\\"b"); col("col-st"); }\n}\n'
+        self.assertEqual(self.flagged(text), [])
+
+    def test_case_preserving_session(self):
+        text = "fn parse(sql: &str, s: &DFSchema) {\n    let ctx = util::session_state::user_sql_session_context();\n    ctx.parse_sql_expr(sql, s);\n}\n"
+        self.assertEqual(self.flagged(text), [])
+
+    def test_default_session_in_test_fn(self):
+        text = "#[tokio::test]\nasync fn t() {\n    let ctx = SessionContext::new();\n    ctx.sql(\"SELECT 1\");\n}\n"
+        self.assertEqual(self.flagged(text), [])
+
     def test_comment(self):
         self.assertEqual(self.flagged(DF + "// col(n) lowercases\nfn f() {}\n"), [])
 
 
 class PathTest(unittest.TestCase):
     def test_test_paths_are_skipped(self):
-        for name in ("crates/a/tests/x.rs", "crates/a/benches/x.rs", "crates/a/src/tests.rs", "crates/a/src/x_tests.rs"):
+        for name in (
+            "crates/a/tests/x.rs",
+            "crates/a/benches/x.rs",
+            "crates/a/examples/x.rs",
+            "crates/a/src/tests.rs",
+            "crates/a/src/x_tests.rs",
+        ):
             self.assertTrue(guard.is_test_path(Path(name)), name)
         self.assertFalse(guard.is_test_path(Path("crates/a/src/x.rs")))
 

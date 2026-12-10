@@ -22,7 +22,7 @@ limitations under the License.
 //! [`ColumnarValue`] arguments are packed into a [`RecordBatch`] that
 //! matches that schema and the physical expression is evaluated.
 //!
-//! Parsing uses a fresh [`SessionContext`], which registers standard
+//! Parsing uses a fresh, case-preserving [`SessionContext`], which registers standard
 //! `DataFusion` scalar functions (math, string, datetime, etc.).
 //!
 //! The beta surface supports scalar and complex Arrow types, including lists,
@@ -197,7 +197,7 @@ pub fn build_scalar_udf(decl: &Function, body: &str) -> Result<Arc<ScalarUDF>> {
     let arrow_schema = Arc::new(Schema::new(fields));
     let df_schema = DFSchema::try_from(arrow_schema.as_ref().clone()).context(BuildSchemaSnafu)?;
 
-    let ctx = util::session_state::session_context();
+    let ctx = util::session_state::user_sql_session_context();
 
     let logical_expr = ctx
         .parse_sql_expr(body, &df_schema)

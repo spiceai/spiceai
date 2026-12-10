@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Keep DataFusion `col()` away from column names that come from data.
+"""Keep names users write (columns, Spicepod SQL) from being lowercased.
 
 `col(name)` parses `name` as a SQL identifier: it lowercases it (`Id` becomes `id`)
 and splits it on `.` (`a.b` becomes column `b` of relation `a`). A name that comes
@@ -20,14 +20,25 @@ from a schema, a Spicepod or a user must keep its exact spelling, or a query on 
 column such as `Id` fails with "No field named id". Build it with `ident(name)`, or
 with `Expr::Column(column)` when you already hold a `Column`.
 
-In non-test code, a DataFusion `col()` call may only take a string literal with no
-uppercase letters. Not checked: test code (`#[cfg(test)]` modules, `tests/`,
-`benches/`, `tests.rs`, `*_tests.rs`), `crates/vendor/`, the physical-plan
-`col(name, &schema)`, and other crates' own `col` (Vortex) unless the file imports
-DataFusion's `col` or a DataFusion `prelude`/`logical_expr`/`expr_fn` glob.
+Rules:
 
-Known gap: `.into()` and `Column::from(String)` (which also parse the name), and
-names formatted into SQL text, are not detected.
+- Non-test code: a DataFusion `col()` call takes only a lowercase literal,
+  optionally qualified (`col("t.id")`).
+- Test code (`#[cfg(test)]` modules, `tests/`, `benches/`, `tests.rs`, `*_tests.rs`):
+  a `col()` literal is one `col()` keeps as written. `col("Id")` in a test builds
+  the lowercased column the code under test may wrongly build too, so both agree
+  and the bug passes.
+- Non-test code: a function that parses SQL (`parse_sql_expr`, `.sql(`) does not
+  build its session from DataFusion's defaults (`SessionContext::new()`,
+  `util::session_state::session_context()`), which lowercase unquoted names. Spice
+  SQL keeps them, so a Spicepod filter or function body naming `Amount` must too:
+  use `util::session_state::user_sql_session_context()`.
+
+Examples count as test code. Not checked: `crates/vendor/`, the physical-plan `col(name, &schema)`, other crates'
+own `col` (Vortex) unless the file imports DataFusion's `col` or a DataFusion
+`prelude`/`logical_expr`/`expr_fn` glob, `.into()` and `Column::from(String)`
+(which also parse the name), names formatted into SQL text, and a default session
+built in one function and used to parse SQL in another.
 
 Usage: check_column_names.py
 """
@@ -50,6 +61,13 @@ BARE_COL = re.compile(r"(?<![\w.:])col\(")
 # sees `col()` keep as written. Anything else it rewrites: it lowercases, unquotes `"x"`/`` `x` ``,
 # trims spaces, cuts at `--`, and keeps five or more parts unsplit.
 LITERAL_OK = re.compile(r'^"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*){0,3}"$')
+STRING_LITERAL = re.compile(r'^"(?:[^"\\]|\\.)*"$')
+DEFAULT_SESSION = re.compile(
+    r"session_state::session_context\(\)|SessionContext::new\(\)|session_state::session_config\(\)|SessionConfig::new\(\)"
+)
+PARSES_SQL = re.compile(r"\.(?:parse_sql_expr|sql)\(")
+FN_ITEM = re.compile(r"\bfn\s+\w+")
+TEST_ATTR = re.compile(r"#\[(?:tokio::)?test\b")
 
 
 def is_test_path(rel: Path) -> bool:
@@ -57,6 +75,7 @@ def is_test_path(rel: Path) -> bool:
     return (
         "tests" in parts[:-1]
         or "benches" in parts[:-1]
+        or "examples" in parts[:-1]
         or rel.name in {"tests.rs", "test_utils.rs"}
         or rel.stem.endswith("_tests")
         or rel.stem.endswith("_test")
@@ -66,6 +85,27 @@ def is_test_path(rel: Path) -> bool:
 def production_text(text: str) -> str:
     match = TEST_MODULE.search(text)
     return text[: match.start()] if match else text
+
+
+def test_start(text: str, test_file: bool) -> int:
+    """Offset where test code starts: 0 for a test file, the first test module otherwise."""
+    if test_file:
+        return 0
+    match = TEST_MODULE.search(text)
+    return match.start() if match else len(text)
+
+
+def col_rewrites_literal(arg: str) -> bool:
+    """Whether `col()` turns this string literal into a name other than the one written."""
+    if not STRING_LITERAL.match(arg):
+        return False
+    name = arg[1:-1]
+    return (
+        re.search(r"[A-Z]|(?:^|\.)\\?[\"`]", name) is not None
+        or name != name.strip()
+        or "--" in name
+        or name.count(".") >= 4
+    )
 
 
 def strip_line_comment(line: str) -> str:
@@ -123,10 +163,7 @@ def has_top_level_comma(arg: str) -> bool:
     return False
 
 
-def findings(text: str) -> list[tuple[int, str]]:
-    code = strip_comments(production_text(text))
-    in_scope = datafusion_col_in_scope(code)
-    out = []
+def col_calls(code: str, in_scope: bool):
     patterns = [QUALIFIED_COL] + ([BARE_COL] if in_scope else [])
     seen = set()
     for pattern in patterns:
@@ -138,10 +175,33 @@ def findings(text: str) -> list[tuple[int, str]]:
             arg = call_argument(code, paren).strip().rstrip(",").rstrip()
             if has_top_level_comma(arg):  # physical `col(name, &schema)`
                 continue
-            if LITERAL_OK.match(arg):
-                continue
-            line = code.count("\n", 0, m.start()) + 1
-            out.append((line, re.sub(r"\s+", " ", arg)[:90]))
+            yield m.start(), arg
+
+
+def default_session_parses(code: str):
+    starts = [m.start() for m in FN_ITEM.finditer(code)] + [len(code)]
+    for begin, end in zip(starts, starts[1:]):
+        body = code[begin:end]
+        attrs = code[max(0, begin - 200) : begin]
+        if TEST_ATTR.search(attrs.rsplit("}", 1)[-1]):
+            continue
+        if DEFAULT_SESSION.search(body) and PARSES_SQL.search(body) and "enable_ident_normalization" not in body:
+            yield begin, body[: body.index("(")] if "(" in body else body[:40]
+
+
+def findings(text: str, test_file: bool = False) -> list[tuple[int, str]]:
+    code = strip_comments(text)
+    split = test_start(code, test_file)
+    line_of = lambda pos: code.count("\n", 0, pos) + 1  # noqa: E731
+    out = []
+    for pos, arg in col_calls(code, datafusion_col_in_scope(code[:split])):
+        if pos < split and not LITERAL_OK.match(arg):
+            out.append((line_of(pos), f"col({re.sub(r'\\s+', ' ', arg)[:90]})"))
+    for pos, arg in col_calls(code, datafusion_col_in_scope(code)):
+        if pos >= split and col_rewrites_literal(arg):
+            out.append((line_of(pos), f"col({arg}) in a test"))
+    for pos, name in default_session_parses(code[:split]):
+        out.append((line_of(pos), f"{name}: parses SQL with a session that lowercases names"))
     return out
 
 
@@ -150,22 +210,22 @@ def main(argv: list[str]) -> int:
     for base in ("crates", "bin", "tools"):
         for path in sorted((ROOT / base).rglob("*.rs")):
             rel = path.relative_to(ROOT)
-            if rel.parts[:2] == ("crates", "vendor") or "target" in rel.parts or is_test_path(rel):
+            if rel.parts[:2] == ("crates", "vendor") or "target" in rel.parts:
                 continue
-            for line, arg in findings(path.read_text(encoding="utf-8")):
-                problems.append(f"{rel}:{line}: col({arg})")
+            for line, what in findings(path.read_text(encoding="utf-8"), is_test_path(rel)):
+                problems.append(f"{rel}:{line}: {what}")
     for problem in problems:
         print(f"error: {problem}", file=sys.stderr)
     if problems:
         print(
-            f"\n{len(problems)} DataFusion col() call(s) take a column name that is not a lowercase literal. "
-            "col() lowercases the name and splits it on '.', so `Id` becomes `id`. "
-            "Fix: use `ident(name)` (datafusion::logical_expr::ident) for a name as written, "
-            "or `Expr::Column(column)` for a `Column`.",
+            f"\n{len(problems)} place(s) lowercase a name a user wrote, so `Id` becomes `id` and the column is not found. "
+            "Fix: build a column with `ident(name)` (datafusion::logical_expr::ident), or `Expr::Column(column)` "
+            "for a `Column`; parse a user's SQL with `util::session_state::user_sql_session_context()`. "
+            "See scripts/check_column_names.py.",
             file=sys.stderr,
         )
         return 1
-    print("Column names: no DataFusion col() call takes a runtime or mixed-case name")
+    print("Column names: no code lowercases a name a user wrote")
     return 0
 
 
