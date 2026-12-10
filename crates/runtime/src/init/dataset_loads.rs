@@ -43,7 +43,10 @@ limitations under the License.
 //! its files were released. `supersede` then waits for the restore to finish or
 //! fail, and the load stops before it registers the dataset.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use datafusion::common::{ResolvedTableReference, TableReference};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -51,9 +54,20 @@ use tokio_util::sync::CancellationToken;
 
 use crate::datafusion::resolve_table_reference;
 
-#[derive(Default)]
 pub(crate) struct DatasetLoads {
     loads: parking_lot::Mutex<HashMap<ResolvedTableReference, Entry>>,
+    // Only needed until startup takes its app snapshot. Applies after that
+    // point are serialized with startup dispatch by the runtime's apply lock.
+    before_startup: parking_lot::Mutex<Option<HashSet<ResolvedTableReference>>>,
+}
+
+impl Default for DatasetLoads {
+    fn default() -> Self {
+        Self {
+            loads: parking_lot::Mutex::new(HashMap::new()),
+            before_startup: parking_lot::Mutex::new(Some(HashSet::new())),
+        }
+    }
 }
 
 struct Entry {
@@ -75,6 +89,9 @@ pub(crate) struct DatasetLoad {
     name: ResolvedTableReference,
     attempt_lock: Arc<Mutex<()>>,
     token: CancellationToken,
+    /// An apply kept the previous dataset's registration until this load can
+    /// initialize its replacement. Other same-name tables do not qualify.
+    pub(crate) retains_registration: bool,
 }
 
 impl DatasetLoads {
@@ -97,7 +114,28 @@ impl DatasetLoads {
             name,
             attempt_lock: Arc::clone(&entry.attempt_lock),
             token: entry.token.clone(),
+            retains_registration: false,
         }
+    }
+
+    /// Queues a replacement for a registered dataset from the previous app.
+    pub(crate) fn begin_replacing(self: &Arc<Self>, name: &TableReference) -> DatasetLoad {
+        let mut load = self.begin(name);
+        load.retains_registration = true;
+        load
+    }
+
+    /// Takes the names an apply touched before startup obtained the apply lock.
+    /// The caller holds that lock through startup initialization and dispatch.
+    pub(crate) fn take_before_startup(&self) -> HashSet<ResolvedTableReference> {
+        self.before_startup.lock().take().unwrap_or_default()
+    }
+
+    /// Whether a load has already been queued, including one still retrying.
+    pub(crate) fn is_active(&self, name: &TableReference) -> bool {
+        self.loads
+            .lock()
+            .contains_key(&resolve_table_reference(name.clone()))
     }
 
     /// Stops every running load of `name`, and returns once none of them is
@@ -107,6 +145,9 @@ impl DatasetLoads {
     /// no-op returning `false` when `name` has no load running.
     pub(crate) async fn supersede(&self, name: &TableReference) -> bool {
         let name = resolve_table_reference(name.clone());
+        if let Some(before_startup) = self.before_startup.lock().as_mut() {
+            before_startup.insert(name.clone());
+        }
         let Some((attempt_lock, token)) = self
             .loads
             .lock()

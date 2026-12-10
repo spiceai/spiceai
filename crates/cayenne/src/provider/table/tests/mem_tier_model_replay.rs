@@ -522,7 +522,7 @@ async fn initial(disk: &Disk, catalog: Arc<dyn MetadataCatalog>) -> Arc<CayenneT
         .await
         .expect("genesis sequence");
     assert_eq!(sequence, 1);
-    table
+    let (_, outcome) = table
         .fold_inline_into_new_snapshot(
             single_batch_stream(batch(&[(0, 1), (1, 2)])),
             sequence,
@@ -532,6 +532,8 @@ async fn initial(disk: &Disk, catalog: Arc<dyn MetadataCatalog>) -> Arc<CayenneT
         )
         .await
         .expect("genesis snapshot");
+    // The fold published the snapshot; nothing else of a flush follows here.
+    outcome.disarm();
     catalog
         .commit_pending_for(table.table_id())
         .await

@@ -126,6 +126,9 @@ pub struct PreparedOverwrite {
     /// [`Self::finish`] to publish. Unset when the caller committed through
     /// [`Self::apply_in_txn`], which records no statistics.
     committed_statistics: OnceLock<Option<TableStatistics>>,
+    /// The overwrite's admission as a write of its table, held until it is
+    /// published or rolled back (see [`super::hand_over`]).
+    _permit: super::hand_over::WritePermit,
 }
 
 impl std::fmt::Debug for PreparedOverwrite {
@@ -703,6 +706,7 @@ impl CayenneTableProvider {
         let write_guard = self
             .lock_write_after_staged_appends("the full refresh or INSERT OVERWRITE")
             .await?;
+        let permit = self.admit_write()?;
         // Also hold `mem_checkpoint_lock` until the overwrite is published or
         // rolled back. A checkpoint or seal of the in-memory CDC tier takes only
         // this lock at one shard, and the rows it would make durable are rows this
@@ -749,6 +753,7 @@ impl CayenneTableProvider {
                     manifest: None,
                     full_text_run: None,
                     committed_statistics: OnceLock::new(),
+                    _permit: permit,
                 });
             }
             OverwriteAdmission::Fallback(stream) => stream,
@@ -1037,6 +1042,7 @@ impl CayenneTableProvider {
             manifest,
             full_text_run,
             committed_statistics: OnceLock::new(),
+            _permit: permit,
         })
     }
 
@@ -1199,6 +1205,11 @@ impl CayenneTableProvider {
         let policy = WritePolicy {
             fan_out: EncodeFanOut::PerCaller,
             routing: ShardRouting::Key,
+            // The survivors arrive out of order (see above), whatever order
+            // the replace was written in. A maintenance fold therefore writes
+            // no sorted run; a delta fold sorts its survivors as every delta
+            // write does.
+            sorted_input: false,
             ..write.write_policy
         };
         let in_flight = if self.context().is_coupled_writer() {
@@ -1356,9 +1367,10 @@ impl vortex_datafusion::VortexWriteObserver for FileStatsObserver {
         file_path: &object_store::path::Path,
         size: u64,
         footer: &vortex::file::Footer,
+        partition: Option<&[datafusion::scalar::ScalarValue]>,
     ) {
         if let Some(inner) = &self.inner {
-            inner.file_written(file_path, size, footer);
+            inner.file_written(file_path, size, footer, partition);
         }
     }
 
