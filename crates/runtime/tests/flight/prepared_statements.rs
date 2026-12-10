@@ -1495,14 +1495,16 @@ mod flight_prepared_statements {
                     Ok::<_, anyhow::Error>((
                         rows_of(&results),
                         header("results-cache-status"),
+                        header("x-cache"),
                         header("cache-control"),
                         header("age"),
                     ))
                 };
 
-                let (rows, status, cache_control, age) = run().await?;
+                let (rows, status, x_cache, cache_control, age) = run().await?;
                 assert_eq!(rows, vec![2, 3]);
                 assert_eq!(status.as_deref(), Some("MISS"));
+                assert_eq!(x_cache.as_deref(), Some("Miss from spiceai"));
                 assert_eq!(cache_control.as_deref(), Some(CACHE_CONTROL));
                 assert_eq!(age, None, "a result the query just produced has no `age`");
 
@@ -1510,9 +1512,10 @@ mod flight_prepared_statements {
                 // window. The sleep is the behavior under test (TTL expiry).
                 tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
 
-                let (rows, status, cache_control, age) = run().await?;
+                let (rows, status, x_cache, cache_control, age) = run().await?;
                 assert_eq!(rows, vec![2, 3]);
                 assert_eq!(status.as_deref(), Some("STALE"));
+                assert_eq!(x_cache.as_deref(), Some("Hit from spiceai"));
                 assert_eq!(cache_control.as_deref(), Some(CACHE_CONTROL));
                 let age: u64 = age.expect("a stale result has an `age`").parse()?;
                 assert!(

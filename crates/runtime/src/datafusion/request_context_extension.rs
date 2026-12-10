@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 use super::DataFusion;
+use cache::result::CacheOutcome;
 use runtime_request_context::{Extension, RequestContext};
 use std::sync::Arc;
 
@@ -46,15 +47,18 @@ pub fn get_current_datafusion(context: &Arc<RequestContext>) -> Arc<DataFusion> 
     }
 }
 
-/// The `Cache-Control` value for results-cache responses, or `None` when the
-/// results cache is off or has no stale-while-revalidate window.
-#[must_use]
-pub fn results_cache_control(context: &RequestContext) -> Option<String> {
-    context
-        .extension::<DataFusionContextExtension>()?
-        .datafusion()
-        .results_cache_provider()?
-        .cache_control()
+/// Writes what the results cache did into a query response's headers, HTTP or
+/// Arrow Flight, with the `Cache-Control` of the results cache serving
+/// `context`. See [`CacheOutcome::attach_headers`].
+pub fn attach_results_cache_headers(
+    headers: &mut http::HeaderMap,
+    cache: CacheOutcome,
+    context: &RequestContext,
+) {
+    let results_cache = context
+        .extension::<DataFusionContextExtension>()
+        .and_then(|extension| extension.datafusion().results_cache_provider());
+    cache.attach_headers(headers, results_cache.as_deref());
 }
 
 impl Extension for DataFusionContextExtension {

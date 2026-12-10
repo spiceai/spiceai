@@ -84,10 +84,7 @@ use datafusion::execution::{
     memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation},
 };
 use headers_accept::Accept;
-use http::{
-    HeaderValue,
-    header::{AGE, CACHE_CONTROL, CONTENT_TYPE},
-};
+use http::{HeaderValue, header::CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use snafu::ResultExt;
@@ -97,7 +94,7 @@ use futures::{Stream, StreamExt};
 use runtime_auth::AuthPrincipalRef;
 use runtime_request_context::{AsyncMarker, CacheNamespace, RequestContext};
 
-use crate::datafusion::request_context_extension::results_cache_control;
+use crate::datafusion::request_context_extension::attach_results_cache_headers;
 #[cfg(feature = "openapi")]
 use utoipa::{
     openapi::{
@@ -1084,18 +1081,7 @@ fn attach_cache_headers(
     user_key_specified: bool,
     request_context: &RequestContext,
 ) {
-    let results_cache_status = cache.status;
-    if let Some(val) = status_to_x_cache_value(results_cache_status) {
-        headers.insert("X-Cache", val);
-    }
-
-    if let Some(val) = results_cache_status.to_header_string() {
-        headers.insert("Results-Cache-Status", HeaderValue::from_static(val));
-    }
-
-    if let Some(age) = cache.age_header_secs() {
-        headers.insert(AGE, HeaderValue::from(age));
-    }
+    attach_results_cache_headers(headers, cache, request_context);
 
     // Surface the cache scope so callers can tell whether a MISS came
     // from per-user isolation (a coworker's cached entry is not visible)
@@ -1124,12 +1110,6 @@ fn attach_cache_headers(
         append_vary(headers, "X-API-Key");
         append_vary(headers, "Cookie");
     }
-
-    if let Some(cache_control) = results_cache_control(request_context)
-        && let Ok(value) = HeaderValue::from_str(&cache_control)
-    {
-        headers.insert(CACHE_CONTROL, value);
-    }
 }
 
 /// Append `field` to the `Vary` response header, preserving any prior
@@ -1153,17 +1133,6 @@ pub(super) fn append_vary(headers: &mut HeaderMap, field: &'static str) {
         return;
     }
     headers.insert(VARY, HeaderValue::from_static(field));
-}
-
-/// This is the legacy cache header, preserved for backwards compatibility.
-fn status_to_x_cache_value(results_cache_status: CacheStatus) -> Option<HeaderValue> {
-    match results_cache_status {
-        CacheStatus::CacheHit | CacheStatus::CacheStaleWhileRevalidate => {
-            "Hit from spiceai".parse().ok()
-        }
-        CacheStatus::CacheMiss => "Miss from spiceai".parse().ok(),
-        CacheStatus::CacheDisabled | CacheStatus::CacheBypass => None,
-    }
 }
 
 /// Converts a vector of `RecordBatch` to a JSON string.
@@ -1225,6 +1194,7 @@ mod tests {
     use arrow::array::{ArrayRef, Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::scalar::ScalarValue;
+    use http::header::AGE;
     use std::sync::Arc;
 
     use crate::{
@@ -1441,16 +1411,6 @@ mod tests {
             redacted.contains("<AWSAccessKeyId>***</AWSAccessKeyId>"),
             "{redacted}"
         );
-    }
-
-    /// A query the results cache refuses (e.g. one calling `random()` or
-    /// `now()`) reports `CacheDisabled`, which must emit no `X-Cache` or
-    /// `Results-Cache-Status` header rather than a misleading HIT/MISS.
-    #[test]
-    fn disabled_results_cache_emits_no_cache_status_headers() {
-        assert!(status_to_x_cache_value(CacheStatus::CacheDisabled).is_none());
-        assert!(CacheStatus::CacheDisabled.to_header_string().is_none());
-        assert_eq!(CacheStatus::CacheHit.to_header_string(), Some("HIT"));
     }
 
     /// `/v1/sql` must let clients distinguish outcomes by status code: a

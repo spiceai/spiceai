@@ -3414,6 +3414,7 @@ dependencies = [
  "datafusion",
  "fundu",
  "futures",
+ "http 1.4.1",
  "moka",
  "opentelemetry",
  "parking_lot",
