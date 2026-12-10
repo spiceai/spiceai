@@ -1,0 +1,229 @@
+# A sidecar puts as much of a query as it can into one Substrait fragment per
+# federation context: the upstream endpoint as written, with the credentials
+# it is reached with. Tables in one context fuse into one fragment, with their
+# joins, aggregates, sorts and limits. Tables in different contexts, and the
+# sidecar's own accelerated tables, are read separately and joined in the
+# sidecar. EXPLAIN shows each fragment as one `SubstraitExec`, and the
+# upstream counts each fragment as one Substrait `DoGet`. A plan of several
+# fragments, or with local operators above one, is explained over HTTP here:
+# EXPLAIN of such a plan fails over Flight on a sidecar (see
+# known-failing/sidecar/sidecar-flight-explain.yaml).
+name: sidecar-placement
+duration: 5s
+description: >
+  Through a sidecar, a join, aggregate and limit over two upstream datasets
+  goes upstream as one fragment; a join with a dataset accelerated in the
+  sidecar sends only the remote part; datasets on the same upstream with a
+  different endpoint string or a different API key are read as separate
+  fragments; limits and filters move into a fragment only where the answer
+  stays the same. Every answer is PostgreSQL's.
+
+sources:
+  src: { kind: postgres }
+
+# The upstream accelerates PostgreSQL into Cayenne (partitioned across the
+# executors under --cluster) and requires one of two API keys.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-placement-upstream
+  runtime:
+    auth:
+      api-key:
+        enabled: true
+        keys: [placement-key-one, placement-key-two]
+  datasets:
+    - from: 'postgres:public.orders'
+      name: orders
+      params: '${sources.src.params}'
+      acceleration: { enabled: true, engine: cayenne, mode: file, primary_key: id }
+    - from: 'postgres:public.customers'
+      name: customers
+      params: '${sources.src.params}'
+      acceleration: { enabled: true, engine: cayenne, mode: file, primary_key: id }
+
+# `orders` and `customers` share one context. `customers_lh` names the same
+# upstream as `localhost`, and `customers_k2` presents the other key. `regions`
+# is the sidecar's own: read from PostgreSQL and accelerated in the sidecar,
+# and unknown to the upstream.
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-placement-app
+    datasets:
+      - from: spice.ai:orders
+        name: orders
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: placement-key-one }
+      - from: spice.ai:customers
+        name: customers
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: placement-key-one }
+      - from: spice.ai:customers
+        name: customers_lh
+        params: { spiceai_endpoint: 'http://localhost:${instance.flight_port}', spiceai_api_key: placement-key-one }
+      - from: spice.ai:customers
+        name: customers_k2
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: placement-key-two }
+      - from: 'postgres:public.regions'
+        name: regions
+        params: '${sources.src.params}'
+        acceleration: { enabled: true, engine: cayenne, mode: memory }
+
+defaults:
+  api-key: placement-key-one
+  expect: { oracle: src }
+
+steps:
+  - generate:
+      src:
+        table: customers
+        rows: 300
+        seed: 31
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: name, text: [4, 16] }
+          - { name: region, choice: [north, south, east, west], nulls: 0.1 }
+          - { name: tier, int: [1, 3], nulls: 0.2 }
+  - generate:
+      src:
+        table: orders
+        rows: 5000
+        seed: 32
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: customer_id, int: [1, 320], nulls: 0.05 }
+          - { name: amount, decimal: { range: [0, 1000], scale: 2 } }
+          - { name: status, choice: [open, shipped, returned] }
+  - source-exec:
+      src: |
+        CREATE TABLE regions (name text PRIMARY KEY, manager text NOT NULL);
+        INSERT INTO regions VALUES ('north', 'ana'), ('south', 'bo'), ('east', 'ana');
+        CREATE VIEW customers_lh AS SELECT * FROM customers;
+        CREATE VIEW customers_k2 AS SELECT * FROM customers;
+  - start: {}
+  - assert-status: { dataset: regions, status: Ready }
+    eventually: 30s
+
+  # One context: the join, the aggregate, the sort and the limit are all one
+  # fragment, and nothing runs in the sidecar.
+  - mark-metrics: fused
+    on: upstream
+  - query: SELECT c.region, count(*) AS n, sum(o.amount) AS total FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY c.region ORDER BY total DESC LIMIT 2
+    sent:
+      - { place: [], whole_plan: true, fragment: SubstraitExec, sent: true, count: 1 }
+      - { place: [], whole_plan: true, fragment: HashJoinExec, sent: false }
+      - { place: [], whole_plan: true, fragment: AggregateExec, sent: false }
+      - { place: [], whole_plan: true, fragment: SortExec, sent: false }
+  - wait-metric: { name: flight_requests, labels: { method: do_get, command: statement_substrait_plan }, increased-by: 1, since: fused, timeout: 30s }
+    on: upstream
+
+  # A dataset accelerated in the sidecar stays there: the remote part
+  # (orders joined to customers) is one fragment, and the sidecar joins it to
+  # its own rows, which the upstream does not have, so a fragment naming
+  # `regions` would fail there.
+  - query: SELECT name FROM regions
+    on: upstream
+    expect-error: true
+  - mark-metrics: mixed
+    on: upstream
+  - query: SELECT r.manager, count(*) AS n, sum(o.amount) AS total FROM orders o JOIN customers c ON o.customer_id = c.id JOIN regions r ON c.region = r.name GROUP BY r.manager
+  - wait-metric: { name: flight_requests, labels: { method: do_get, command: statement_substrait_plan }, increased-by: 1, since: mixed, timeout: 30s }
+    on: upstream
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'EXPLAIN SELECT r.manager, count(*) AS n, sum(o.amount) AS total FROM orders o JOIN customers c ON o.customer_id = c.id JOIN regions r ON c.region = r.name GROUP BY r.manager' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /1/plan_type, equals: physical_plan }
+        - { pointer: /1/plan, matches: '(SubstraitExec[\s\S]*){1}' }
+        - { pointer: /1/plan, matches: '(SubstraitExec[\s\S]*){2}', count: 0 }
+        - { pointer: /1/plan, matches: 'HashJoinExec[\s\S]*SubstraitExec' }
+        - { pointer: /1/plan, matches: CayenneAccelerationExec }
+  - mark-metrics: mixed-filter
+    on: upstream
+  - query: SELECT c.name, r.manager FROM customers c JOIN regions r ON c.region = r.name WHERE c.tier IS NULL
+  - wait-metric: { name: flight_requests, labels: { method: do_get, command: statement_substrait_plan }, increased-by: 1, since: mixed-filter, timeout: 30s }
+    on: upstream
+
+  # The same upstream named another way, or reached with another key, is
+  # another context: one fragment each, joined in the sidecar.
+  - mark-metrics: endpoints
+    on: upstream
+  - query: SELECT c.region, count(*) AS n, sum(o.amount) AS total FROM orders o JOIN customers_lh c ON o.customer_id = c.id GROUP BY c.region
+  - wait-metric: { name: flight_requests, labels: { method: do_get, command: statement_substrait_plan }, increased-by: 2, since: endpoints, timeout: 30s }
+    on: upstream
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'EXPLAIN SELECT c.region, count(*) AS n, sum(o.amount) AS total FROM orders o JOIN customers_lh c ON o.customer_id = c.id GROUP BY c.region' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /1/plan_type, equals: physical_plan }
+        - { pointer: /1/plan, matches: '(SubstraitExec[\s\S]*){2}' }
+        - { pointer: /1/plan, matches: '(SubstraitExec[\s\S]*){3}', count: 0 }
+        - { pointer: /1/plan, matches: HashJoinExec }
+  - mark-metrics: credentials
+    on: upstream
+  - query: SELECT c.region, count(*) AS n, sum(o.amount) AS total FROM orders o JOIN customers_k2 c ON o.customer_id = c.id GROUP BY c.region
+  - wait-metric: { name: flight_requests, labels: { method: do_get, command: statement_substrait_plan }, increased-by: 2, since: credentials, timeout: 30s }
+    on: upstream
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'EXPLAIN SELECT c.region, count(*) AS n, sum(o.amount) AS total FROM orders o JOIN customers_k2 c ON o.customer_id = c.id GROUP BY c.region' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /1/plan_type, equals: physical_plan }
+        - { pointer: /1/plan, matches: '(SubstraitExec[\s\S]*){2}' }
+        - { pointer: /1/plan, matches: '(SubstraitExec[\s\S]*){3}', count: 0 }
+        - { pointer: /1/plan, matches: HashJoinExec }
+  - query: SELECT count(*) AS n FROM customers c JOIN customers_lh l ON c.id = l.id JOIN customers_k2 k ON c.id = k.id
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'EXPLAIN SELECT count(*) AS n FROM customers c JOIN customers_lh l ON c.id = l.id JOIN customers_k2 k ON c.id = k.id' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /1/plan_type, equals: physical_plan }
+        - { pointer: /1/plan, matches: '(SubstraitExec[\s\S]*){3}' }
+        - { pointer: /1/plan, matches: '(SubstraitExec[\s\S]*){4}', count: 0 }
+
+  # Limits and filters across contexts move only where the answer stays the
+  # same. A LIMIT over a LEFT (RIGHT) JOIN may also limit the preserved side,
+  # never the NULL-supplying one: the logical plan has the outer limit and the
+  # preserved side's, and no third.
+  - query: SELECT count(*) AS n FROM (SELECT o.id FROM orders o LEFT JOIN customers_k2 c ON o.customer_id = c.id LIMIT 10) AS t
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'EXPLAIN SELECT o.id, c.name FROM orders o LEFT JOIN customers_k2 c ON o.customer_id = c.id LIMIT 10' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /0/plan_type, equals: logical_plan }
+        - { pointer: /0/plan, matches: '(Limit: skip=0, fetch=10[\s\S]*){2}' }
+        - { pointer: /0/plan, matches: '(Limit: skip=0, fetch=10[\s\S]*){3}', count: 0 }
+        - { pointer: /0/plan, matches: 'Limit: skip=0, fetch=10\s+Federated\s+Projection: o\.id' }
+  - query: SELECT count(*) AS n FROM (SELECT c.id FROM orders o RIGHT JOIN customers_k2 c ON o.customer_id = c.id LIMIT 10) AS t
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'EXPLAIN SELECT o.id, c.name FROM orders o RIGHT JOIN customers_k2 c ON o.customer_id = c.id LIMIT 10' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /0/plan_type, equals: logical_plan }
+        - { pointer: /0/plan, matches: '(Limit: skip=0, fetch=10[\s\S]*){2}' }
+        - { pointer: /0/plan, matches: '(Limit: skip=0, fetch=10[\s\S]*){3}', count: 0 }
+        - { pointer: /0/plan, matches: 'Limit: skip=0, fetch=10\s+Federated\s+Projection: c\.id' }
+  # A limit inside one side applies to that side alone.
+  - query: SELECT o.id, o.customer_id, c.name FROM (SELECT * FROM orders ORDER BY id LIMIT 10) o LEFT JOIN customers_k2 c ON o.customer_id = c.id
+  - query: SELECT o.id, c.name FROM orders o LEFT JOIN (SELECT * FROM customers_k2 ORDER BY id LIMIT 5) c ON o.customer_id = c.id WHERE o.id <= 60
+  # A top-k over a join across contexts is taken after the join.
+  - query: SELECT o.id, o.amount, c.name FROM orders o JOIN customers_k2 c ON o.customer_id = c.id ORDER BY o.amount DESC, o.id LIMIT 5
+  - query: SELECT o.id, c.name FROM orders o LEFT JOIN customers_k2 c ON o.customer_id = c.id ORDER BY o.id LIMIT 7 OFFSET 3
+  # A condition on the NULL-supplying side in ON keeps unmatched rows; the
+  # same condition in WHERE drops them.
+  - query: SELECT o.id, c.name FROM orders o LEFT JOIN customers_k2 c ON o.customer_id = c.id AND c.tier = 1 WHERE o.id <= 60
+  - query: SELECT o.id, c.name FROM orders o LEFT JOIN customers_k2 c ON o.customer_id = c.id WHERE c.tier = 1 AND o.id <= 60
+  - query: SELECT count(*) AS n, count(c.id) AS matched FROM orders o FULL JOIN customers_lh c ON o.customer_id = c.id
+  # In one context, a top-k with an offset, and a distinct count, are each
+  # part of the one fragment.
+  - query: SELECT id, amount FROM orders ORDER BY amount DESC, id LIMIT 5 OFFSET 2
+    sent:
+      - { place: [], whole_plan: true, fragment: SubstraitExec, sent: true, count: 1 }
+      - { place: [], whole_plan: true, fragment: 'Limit: skip=2, fetch=5', sent: true }
+      - { place: [], whole_plan: true, fragment: SortExec, sent: false }
+  - query: SELECT status, count(DISTINCT customer_id) AS customers FROM orders WHERE amount > 500 GROUP BY status
+    sent:
+      - { place: [], whole_plan: true, fragment: SubstraitExec, sent: true, count: 1 }
+      - { place: [], whole_plan: true, fragment: AggregateExec, sent: false }

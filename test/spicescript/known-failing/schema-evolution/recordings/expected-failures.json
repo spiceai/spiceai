@@ -223,6 +223,24 @@
       "may-pass": true
     }
   ],
+  "sidecar-schema-drift": [
+    {
+      "run": "sidecar-schema-drift",
+      "who": "default",
+      "key": "query: SELECT * FROM drift ORDER BY id #3",
+      "kind": "other",
+      "signature": "the oracle returned 3 columns (id, a, c) but Spice returned 2 (id, a)",
+      "group": "schema-evolution"
+    },
+    {
+      "run": "sidecar-schema-drift",
+      "who": "default",
+      "key": "query: SELECT * FROM drift ORDER BY id #4",
+      "kind": "other",
+      "signature": "an expected row has 3 cells but Spice returned 2 columns",
+      "group": "schema-evolution"
+    }
+  ],
   "view-redefined-after-restart": [
     {
       "run": "view-redefined-after-restart",

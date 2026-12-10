@@ -1,0 +1,93 @@
+# On a sidecar, EXPLAIN over Flight fails for a plan with more than one
+# Substrait fragment, or with operators the sidecar runs above a fragment:
+# an IN or NOT IN subquery, a join with a dataset accelerated in the sidecar,
+# a join across two federation contexts. The error names a column of the
+# query, or `plan_type`, as missing from the EXPLAIN output schema. The same
+# EXPLAIN over HTTP (`/v1/sql`) answers, as does EXPLAIN over Flight of a plan
+# that is one fragment, and every query answers.
+name: sidecar-flight-explain
+duration: 4s
+description: >
+  On a sidecar, EXPLAIN over Flight shows the Substrait fragments of IN and
+  NOT IN subqueries, of a join with a dataset accelerated in the sidecar, and
+  of a join across two API keys, as EXPLAIN over HTTP does.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-flight-explain-upstream
+  runtime:
+    auth:
+      api-key:
+        enabled: true
+        keys: [explain-key-one, explain-key-two]
+  datasets:
+    - { from: 'postgres:public.orders', name: orders, params: '${sources.src.params}' }
+    - { from: 'postgres:public.customers', name: customers, params: '${sources.src.params}' }
+
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-flight-explain-app
+    datasets:
+      - from: spice.ai:orders
+        name: orders
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: explain-key-one }
+      - from: spice.ai:customers
+        name: customers
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: explain-key-one }
+      - from: spice.ai:customers
+        name: customers_k2
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: explain-key-two }
+      - from: 'postgres:public.regions'
+        name: regions
+        params: '${sources.src.params}'
+        acceleration: { enabled: true, engine: cayenne, mode: memory }
+
+defaults:
+  api-key: explain-key-one
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE customers (id integer PRIMARY KEY, name text, region text);
+        CREATE TABLE orders (id integer PRIMARY KEY, customer_id integer);
+        CREATE TABLE regions (name text PRIMARY KEY, manager text);
+        INSERT INTO customers SELECT i, 'c' || i, CASE WHEN i % 2 = 0 THEN 'north' ELSE 'south' END FROM generate_series(1, 20) AS i;
+        INSERT INTO orders SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 15 END FROM generate_series(1, 100) AS i;
+        INSERT INTO regions VALUES ('north', 'ana'), ('south', 'bo');
+        CREATE VIEW customers_k2 AS SELECT * FROM customers;
+  - start: {}
+  - assert-status: { dataset: regions, status: Ready }
+    eventually: 30s
+  # Every query answers through the sidecar.
+  - query: SELECT count(*) AS n FROM customers WHERE id IN (SELECT customer_id FROM orders)
+  - query: SELECT count(*) AS n FROM customers WHERE id NOT IN (SELECT customer_id FROM orders)
+  - query: SELECT r.manager, count(*) AS n FROM customers c JOIN regions r ON c.region = r.name GROUP BY r.manager
+  - query: SELECT c.region, count(*) AS n FROM orders o JOIN customers_k2 c ON o.customer_id = c.id GROUP BY c.region
+  # A plan that is one fragment explains over Flight.
+  - explain: SELECT c.region, count(*) AS n FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY c.region
+    contains: SubstraitExec
+  # Over HTTP, each of the others explains.
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'EXPLAIN SELECT count(*) AS n FROM customers WHERE id IN (SELECT customer_id FROM orders)' }
+    expect: { status: 200, body-contains: SubstraitExec }
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'EXPLAIN SELECT count(*) AS n FROM customers WHERE id NOT IN (SELECT customer_id FROM orders)' }
+    expect: { status: 200, body-contains: SubstraitExec }
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'EXPLAIN SELECT r.manager, count(*) AS n FROM customers c JOIN regions r ON c.region = r.name GROUP BY r.manager' }
+    expect: { status: 200, body-contains: SubstraitExec }
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'EXPLAIN SELECT c.region, count(*) AS n FROM orders o JOIN customers_k2 c ON o.customer_id = c.id GROUP BY c.region' }
+    expect: { status: 200, body-contains: SubstraitExec }
+  # Over Flight, each of them must too.
+  - explain: SELECT count(*) AS n FROM customers WHERE id IN (SELECT customer_id FROM orders)
+    contains: SubstraitExec
+  - explain: SELECT count(*) AS n FROM customers WHERE id NOT IN (SELECT customer_id FROM orders)
+    contains: SubstraitExec
+  - explain: SELECT r.manager, count(*) AS n FROM customers c JOIN regions r ON c.region = r.name GROUP BY r.manager
+    contains: SubstraitExec
+  - explain: SELECT c.region, count(*) AS n FROM orders o JOIN customers_k2 c ON o.customer_id = c.id GROUP BY c.region
+    contains: SubstraitExec

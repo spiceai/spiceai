@@ -1,0 +1,80 @@
+# Startup checks for `--role sidecar`, on a `spiced` that is itself the
+# sidecar (no upstream is needed): the role arguments are checked before
+# anything starts, a Spicepod has no `runtime.mode`, and the CPU budget caps a
+# sidecar at 4 cores and defaults local target partitions to 1 unless the
+# Spicepod sets them. `spiced-args` cannot change between steps, so the matrix
+# chooses them: `role` is the `--role` value, `extra` one more argument.
+name: sidecar-config-startup
+duration: 2s
+description: >
+  `--role cluster` is refused with the possible values; `--role sidecar` with
+  `--scheduler-address` is refused with the message that names the fix; a
+  Spicepod with `runtime.mode: sidecar` is refused as an unknown field. A
+  sidecar started with `--cpu-cores all` runs on 4 cores with a warning that
+  quotes the setting, runs local queries in 1 target partition, and runs them
+  in the partitions `runtime.query.target_partitions` sets instead.
+
+matrix:
+  role: [cluster, sidecar]
+  extra: ['--cpu-cores=all', '--scheduler-address=https://127.0.0.1:50052']
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-config-startup
+  views:
+    - name: nums
+      sql: SELECT v, v % 7 AS k FROM (SELECT unnest(range(1, 211)) AS v)
+
+defaults:
+  spiced-args: [--role, '${matrix.role}', '${matrix.extra}']
+
+steps:
+  # clap refuses the value before it checks anything else.
+  - start:
+      exits: "invalid value 'cluster' for '--role <ROLE>'\\s+\\[possible values: server, sidecar, scheduler, executor\\]"
+    when: { role: cluster }
+  - start:
+      exits: 'error: `--scheduler-address` joins a cluster as an executor and cannot be used with `--role sidecar`\. Remove `--scheduler-address`, or use `--role executor`\.'
+    when: { role: sidecar, extra: '--scheduler-address=https://127.0.0.1:50052' }
+
+  # The role is a command-line choice: `runtime.mode` is not a Spicepod field.
+  - start:
+      patch: { spicepod: { runtime: { mode: sidecar } } }
+      exits: 'unknown field `mode`, expected one of'
+    when: { role: sidecar, extra: '--cpu-cores=all' }
+
+  # `all` asks for every core this host has; a sidecar takes 4 and says why.
+  # (On a host with 4 cores or fewer, `all` asks for no more than the cap.)
+  - start: { patch: { spicepod: { runtime: { mode: null } } } }
+    when: { role: sidecar, extra: '--cpu-cores=all' }
+  - assert-log:
+      count:
+        'Starting as a sidecar\. Remote Spice reads use Substrait plans created locally\.': 1
+        'WARN cpu_budget: `--cpu-cores all` asks for \d+ cores, more than the 4 cores a sidecar may use, so this sidecar runs on 4 cores\.': 1
+        'CPU budget: 4 cores \(source: the sidecar maximum of 4 cores;': 1
+        'runtime\.query\.target_partitions not set; sized from the CPU budget target_partitions=1': 1
+    when: { role: sidecar, extra: '--cpu-cores=all' }
+  - query: SHOW datafusion.execution.target_partitions
+    expect: { rows: [[datafusion.execution.target_partitions, '1']] }
+    when: { role: sidecar, extra: '--cpu-cores=all' }
+  # One partition: the aggregate needs no repartition.
+  - explain: SELECT k, count(*) AS n FROM nums GROUP BY k
+    omits: [RepartitionExec]
+    when: { role: sidecar, extra: '--cpu-cores=all' }
+  - query: SELECT k, count(*) AS n FROM nums GROUP BY k ORDER BY k
+    expect: { rows: [['0', '30'], ['1', '30'], ['2', '30'], ['3', '30'], ['4', '30'], ['5', '30'], ['6', '30']] }
+    when: { role: sidecar, extra: '--cpu-cores=all' }
+
+  # An explicit setting wins over the sidecar default.
+  - restart: { patch: { spicepod: { runtime: { query: { target_partitions: 3 } } } } }
+    when: { role: sidecar, extra: '--cpu-cores=all' }
+  - query: SHOW datafusion.execution.target_partitions
+    expect: { rows: [[datafusion.execution.target_partitions, '3']] }
+    when: { role: sidecar, extra: '--cpu-cores=all' }
+  - explain: SELECT k, count(*) AS n FROM nums GROUP BY k
+    contains: ['RepartitionExec: partitioning=Hash([k@0], 3)']
+    when: { role: sidecar, extra: '--cpu-cores=all' }
+  - query: SELECT k, count(*) AS n FROM nums GROUP BY k ORDER BY k
+    expect: { rows: [['0', '30'], ['1', '30'], ['2', '30'], ['3', '30'], ['4', '30'], ['5', '30'], ['6', '30']] }
+    when: { role: sidecar, extra: '--cpu-cores=all' }

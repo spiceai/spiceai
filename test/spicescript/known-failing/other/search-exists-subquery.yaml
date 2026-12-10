@@ -1,0 +1,52 @@
+# Known failing: on a server, `text_search` or `vector_search` filtered by an
+# uncorrelated EXISTS subquery fails with an internal error: "task N panicked
+# with message "primitive array"". The searches without the filter answer.
+# Move this script to test/spicescript/ once it passes.
+name: search-exists-subquery
+duration: 4s
+description: >
+  A text_search or vector_search filtered by an EXISTS subquery over a table
+  with rows returns every row the search returns, as PostgreSQL says it
+  should.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: search-exists-subquery
+  embeddings:
+    - from: model2vec:minishlab/potion-base-2M
+      name: potion
+  datasets:
+    - from: postgres:public.docs
+      name: docs
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+          embeddings: [{ from: potion, row_id: [id] }]
+    - { from: 'postgres:public.other_t', name: other_t, params: '${sources.src.params}' }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: { file: ../../seed/search-postgres.sql }
+  - source-exec: { src: "CREATE TABLE other_t (id int PRIMARY KEY); INSERT INTO other_t VALUES (1), (2), (3);" }
+  - start: { ready-timeout: 300s }
+  - query: SELECT count(*) AS n FROM text_search(docs, 'fox')
+    oracle-sql: SELECT count(*) FROM docs WHERE fox > 0 AND body IS NOT NULL
+  # Fails: "primitive array".
+  - query: SELECT count(*) AS n FROM text_search(docs, 'fox') WHERE EXISTS (SELECT 1 FROM other_t)
+    oracle-sql: SELECT count(*) FROM docs WHERE fox > 0 AND body IS NOT NULL AND EXISTS (SELECT 1 FROM other_t)
+  - query: SELECT id FROM text_search(docs, 'fox') WHERE EXISTS (SELECT 1 FROM other_t)
+    oracle-sql: SELECT id FROM docs WHERE fox > 0 AND body IS NOT NULL AND EXISTS (SELECT 1 FROM other_t)
+  - query: SELECT count(*) AS n FROM vector_search(docs, 'fox')
+    oracle-sql: SELECT count(*) FROM docs WHERE body IS NOT NULL
+  # Fails: "primitive array".
+  - query: SELECT count(*) AS n FROM vector_search(docs, 'fox') WHERE EXISTS (SELECT 1 FROM other_t)
+    oracle-sql: SELECT count(*) FROM docs WHERE body IS NOT NULL AND EXISTS (SELECT 1 FROM other_t)
