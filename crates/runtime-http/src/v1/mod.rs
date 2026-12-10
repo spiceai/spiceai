@@ -1105,6 +1105,7 @@ mod tests {
     fn read_only_refusals_answer_forbidden() {
         for message in [
             "Error during planning: Insert Into operations are not allowed in read-only SQL context.",
+            "Error during planning: Insert Into operations are not allowed in read-only SQL context: the request uses a read-only API key. Retry with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`). See https://spiceai.org/docs/api/auth",
             "Error during planning: INSERT operations are not allowed for a request without credentials, which this runtime serves read-only because it reached Spice over the network or through a proxy and `runtime.auth` is not configured. Configure `runtime.auth` with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`) and send it with the request. See https://spiceai.org/docs/api/auth",
             "Execution error: remote function 'remote_rows' needs write access, and the request has no credentials, which this runtime serves read-only because it reached Spice over the network or through a proxy and `runtime.auth` is not configured. Configure `runtime.auth` with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`) and send it with the request. See https://spiceai.org/docs/api/auth",
         ] {

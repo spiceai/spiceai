@@ -10,6 +10,8 @@ description: >
   dataset cannot initialize its replacement, and while startup is still
   initializing, take effect once the store is back (#17008). A later change
   supersedes a replacement that is still retrying.
+  A location whose bucket does not exist, or a wrong `s3_secret`, fails the
+  dataset with an error that names the `runtime.state` setting to fix.
 
 sources:
   src: { kind: postgres }
@@ -197,3 +199,53 @@ steps:
   - query: SELECT count(*) AS n FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'items'
     expect: { rows: [['0']] }
     consistently: 10s
+
+  # A location whose bucket does not exist: the dataset fails to load, and its
+  # error names `runtime.state.location`, says the bucket does not exist and
+  # how to fix it, with no Rust debug value or internal vocabulary.
+  - stop: {}
+  - start:
+      ready: false
+      patch:
+        spicepod:
+          runtime: { state: { location: 's3://${sources.lake.bucket}-absent/state/' } }
+          datasets:
+            - from: postgres:public.items
+              name: items
+              params: ${sources.src.params}
+              acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+          views: []
+  # The path under test ran: the store refused the probe because the bucket is missing.
+  - assert-log: { contains: ['NoSuchBucket'] }
+    eventually: 60s
+  - assert-status: { dataset: items, status: Error }
+    eventually: 60s
+  - http: { path: /v1/datasets, query: { status: 'true' } }
+    expect:
+      status: 200
+      body-lacks: ['ConditionalWriteSupport', 'Invalid head log']
+      json:
+        - { pointer: /0/name, equals: items }
+        - { pointer: /0/error_message, matches: '`runtime\.state\.location`' }
+        - { pointer: /0/error_message, matches: "bucket '[^']+-absent' does not exist" }
+  - assert-log: { lacks: ['ConditionalWriteSupport \{'] }
+
+  # The right bucket with a wrong `s3_secret`: the error names the settings to fix.
+  - stop: {}
+  - start:
+      ready: false
+      patch:
+        spicepod:
+          runtime: { state: { location: 's3://${sources.lake.bucket}/state/', params: { s3_secret: not-the-secret } } }
+  # The path under test ran: the store refused the signature.
+  - assert-log: { contains: ['SignatureDoesNotMatch'] }
+    eventually: 60s
+  - assert-status: { dataset: items, status: Error }
+    eventually: 60s
+  - http: { path: /v1/datasets, query: { status: 'true' } }
+    expect:
+      status: 200
+      json:
+        - { pointer: /0/name, equals: items }
+        - { pointer: /0/error_message, matches: '`runtime\.state\.params`' }
+        - { pointer: /0/error_message, matches: '`s3_secret`' }

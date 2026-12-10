@@ -9,7 +9,10 @@ description: >
   instead, and the release's copy is left exactly as it was: a rollback to the
   release serves it and catches up from the source. One dataset is named
   `cayenne` and kept at the default path, where its directory shares
-  `.spice/data/cayenne/` with the object-native store.
+  `.spice/data/cayenne/` with the object-native store. A change-capture
+  dataset whose sort key the binary under test tunes differently from the
+  source's table statistics applies that setting in place, without a warning
+  that it keeps an unchanged schema.
   (Snapshots are not in release builds, so they are not covered here.)
 
 matrix:
@@ -74,6 +77,17 @@ spicepod:
       # Its data at the default path, `.spice/data/cayenne/`; one `spiced` keeps
       # one Cayenne metastore directory, so it shares the others'.
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h, params: { cayenne_metadata_dir: '${instance.dir}/meta' } }
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+        on_conflict: { id: upsert }
+        params: { cayenne_file_path: '${instance.dir}/orders', cayenne_metadata_dir: '${instance.dir}/meta' }
 
 defaults:
   expect: { oracle: src }
@@ -85,6 +99,8 @@ steps:
         INSERT INTO items SELECT g, CASE WHEN g % 3 = 0 THEN 'a' ELSE 'b' END, g * 1.5 FROM generate_series(1, 3000) g;
         CREATE TABLE events (id int PRIMARY KEY, ts timestamptz NOT NULL, v int);
         INSERT INTO events SELECT g, TIMESTAMPTZ '2100-01-01 00:00Z' + g * INTERVAL '1 minute', g FROM generate_series(1, 1000) g;
+        CREATE TABLE orders (id bigint PRIMARY KEY, status text NOT NULL, updated_at timestamptz NOT NULL);
+        INSERT INTO orders SELECT g, 'new', TIMESTAMPTZ '2026-01-01 00:00Z' + g * INTERVAL '1 second' FROM generate_series(1, 1000) g;
   - start: {}
   - query: SELECT * FROM part
     oracle-sql: SELECT * FROM items
@@ -95,6 +111,11 @@ steps:
     oracle-sql: SELECT id, kind, price FROM items WHERE id = 1234
   - query: SELECT * FROM cayenne
     oracle-sql: SELECT * FROM items
+  - query: SELECT * FROM orders
+    eventually: 60s
+  # The table statistics autovacuum gathers in production, which the binary
+  # under test tunes sort keys from.
+  - source-exec: { src: ANALYZE }
 
   # Up on the binary under test, over the same files.
   - stop: {}
@@ -121,6 +142,16 @@ steps:
     except: object-native
   - assert-files: { unchanged-since: release-copy, contains: ['^\.spice/data/cayenne/v1/datasets/'] }
     only: object-native
+  # On SQLite the binary under test tunes a different sort key for `orders` and
+  # applies it to the release's acceleration in place. A sort key is a setting,
+  # not a schema, so no dataset warns that it keeps its schema.
+  - assert-log:
+      contains: ["Applied the changed acceleration settings of dataset 'orders' to its existing acceleration in place \\(.*`cayenne_sort_columns`"]
+    eventually: 60s
+    except: object-native
+  - query: SELECT * FROM orders
+    eventually: 60s
+  - assert-log: { lacks: ["Dataset '[^']+' keeps the schema its existing acceleration was built with"] }
   - query: SELECT * FROM cayenne
     oracle-sql: SELECT * FROM items
   - query: SELECT * FROM part

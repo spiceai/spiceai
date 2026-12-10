@@ -41,7 +41,11 @@ variants:
   a:
     spicepod:
       runtime: { state: { params: { s3_endpoint: '${sources.lake.endpoint}' } } }
-    env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' }
+    # Writer-lease renewals log their repeated failures at DEBUG, which a check
+    # below looks for.
+    env:
+      SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20'
+      SPICED_LOG: 'info,cayenne::metastore::object_native::unit=debug'
   b: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
   c: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
 
@@ -425,6 +429,31 @@ steps:
     expect: { rows: [['8', '8']] }
     eventually: 90s
     only: b
+  # A says what the lost location costs it: for each unit it writes, that it
+  # stops writing once the lease lapses; for each unit it follows, once, that
+  # it cannot take over writing, and its later failed renewals of that unit
+  # only at DEBUG (one of which is required here, so a unit did fail again).
+  - assert-log:
+      contains:
+        - "WARN .*Dataset '[^']+' \\(cayenne\\) could not renew its writer lease in the state location, so this instance stops writing once the lease lapses"
+        - "WARN .*could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops"
+        - "DEBUG .*could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops"
+      count:
+        "WARN .*Dataset 'orders' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 'd1' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 'd2' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 'd3' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 'd4' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 'd5' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 'd6' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 's1' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 's2' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 'unloaded' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*The change source consumer 'postgres slot onr_shared' of datasets 's1', 's2' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*The Cayenne object-native metastore could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+      lacks: ["Invalid operation: .*could not read or write its writer lease"]
+    eventually: 60s
+    only: a
   # A reaches the location again, follows B and C, and asks for its share back.
   - source-exec: { lake: proxy-enable }
     only: a
@@ -448,6 +477,13 @@ steps:
   - assert-log: { lacks: 'will have its acceleration rebuilt from the source.*rebuild_cause="([^a]|a[^c])' }
   - assert-log: { lacks: 'will have its acceleration rebuilt from the source.*rebuild_cause="acknowledged_past"' }
   - assert-log: { lacks: "shared replication member detached; its last applied LSN" }
+  # A gave datasets up both ways: on request, and by losing the location. Its
+  # line for that names both causes rather than assert another instance took
+  # the dataset over.
+  - assert-log:
+      contains: ["INFO .*Dataset '[^']+' stopped consuming PostgreSQL replication slot '[^']+', because this instance no longer writes it: another Spice instance took it over, or this instance could not renew its writer lease in the state location in time"]
+      lacks: ["because another Spice instance writes it now"]
+    only: a
   # Moving a dataset reads nothing from its source: the instance taking over
   # resumes from what the location holds. Only A's first load read the nine
   # change-stream datasets; `unloaded`, refreshed in full, never loads.

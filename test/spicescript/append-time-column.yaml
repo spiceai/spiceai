@@ -8,6 +8,8 @@ description: >
   the stored one when the dataset has a primary key with upsert. An append
   after a load whose 50,000 rows share one timestamp stays fast: the rows at
   the high-water mark are not compared with the new rows one by one.
+  Without `time_format`, a timestamptz time column fails to load with an error
+  that says the format defaulted to 'timestamp' and names the fix.
 
 sources:
   src: { kind: postgres }
@@ -115,3 +117,14 @@ steps:
   - query: SELECT * FROM same_ts
   - query: SELECT count(*), count(DISTINCT id) FROM same_ts
     oracle-sql: SELECT count(*), count(DISTINCT id) FROM same_ts
+
+  # Without `time_format`, a timestamptz time column does not match the default
+  # format, so the dataset fails to load, naming the fix; its error says the
+  # format defaulted, never that the Spicepod configured it.
+  - restart: { ready: false, patch: { datasets: { same_ts: { time_format: null } } } }
+    only: no-key
+  - assert-status: { dataset: same_ts, status: Error, message-contains: "`time_format` is not set, so it defaults to 'timestamp'. Set `time_format` to `timestamptz`." }
+    eventually: 60s
+    only: no-key
+  - assert-log: { lacks: ["`time_format` is configured as 'timestamp'"] }
+    only: no-key
