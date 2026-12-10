@@ -738,40 +738,59 @@ mod tests {
         assert_eq!(view_rows(&ctx).await, 2, "the view reads the replacement");
     }
 
-    #[tokio::test]
-    async fn a_recursive_cte_never_reads_the_table_sharing_its_name() {
-        let ctx = context();
-        ctx.register_table("items", items(&[1])).expect("register");
+    fn edges(pairs: &[(i32, i32)]) -> Arc<dyn TableProvider> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("src", DataType::Int32, false),
             Field::new("dst", DataType::Int32, false),
         ]));
+        let (src, dst): (Vec<i32>, Vec<i32>) = pairs.iter().copied().unzip();
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Int32Array::from(vec![1, 2])),
-                Arc::new(Int32Array::from(vec![2, 3])),
+                Arc::new(Int32Array::from(src)),
+                Arc::new(Int32Array::from(dst)),
             ],
         )
         .expect("batch");
-        ctx.register_table(
-            "edges",
-            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("table")),
-        )
-        .expect("register");
-        register_view(
-            &ctx,
-            "item_view",
-            "WITH RECURSIVE items AS (SELECT CAST(1 AS INT) AS id UNION \
-             SELECT edges.dst FROM edges JOIN items ON edges.src = items.id) \
-             SELECT id FROM items",
-        )
-        .await;
+        Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("table"))
+    }
+
+    /// The ids reachable from 1 over `edges`, in a CTE named like the table
+    /// `items`.
+    const REACHABLE_ITEMS: &str = "WITH RECURSIVE items AS (SELECT CAST(1 AS INT) AS id UNION \
+         SELECT edges.dst FROM edges JOIN items ON edges.src = items.id) \
+         SELECT id FROM items";
+
+    #[tokio::test]
+    async fn a_recursive_cte_never_reads_the_table_sharing_its_name() {
+        let ctx = context();
+        ctx.register_table("items", items(&[1])).expect("register");
+        ctx.register_table("edges", edges(&[(1, 2), (2, 3)]))
+            .expect("register");
+        register_view(&ctx, "item_view", REACHABLE_ITEMS).await;
 
         assert_eq!(
             view_rows(&ctx).await,
             3,
             "the recursion reads its previous step's rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recursive_cte_reads_a_replaced_table() {
+        let ctx = context();
+        ctx.register_table("items", items(&[1])).expect("register");
+        ctx.register_table("edges", edges(&[(1, 2), (2, 3)]))
+            .expect("register");
+        register_view(&ctx, "item_view", REACHABLE_ITEMS).await;
+
+        ctx.register_table("edges", edges(&[(1, 2), (2, 3), (3, 4)]))
+            .expect("replace");
+
+        assert_eq!(
+            view_rows(&ctx).await,
+            4,
+            "the recursion reads the replacement table"
         );
     }
 }
