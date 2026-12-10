@@ -180,7 +180,6 @@ async fn a_catalog_table_with_a_same_size_damaged_data_file_is_not_loaded() -> T
 
     // `CREATE TABLE IF NOT EXISTS` re-registers an existing table it finds
     // missing from the schema; it refuses the damaged one too.
-    #[cfg(feature = "partition-table-provider")]
     {
         use cayenne::ddl::operations::{CreateTableParams, create_table};
         let error = create_table(

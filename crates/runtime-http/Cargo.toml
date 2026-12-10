@@ -137,7 +137,7 @@ ballista-executor = { workspace = true }
 ballista-scheduler = { workspace = true }
 base64.workspace = true
 bollard = "0.18.1"
-cayenne = { path = "../cayenne", features = ["partition-table-provider"] }
+cayenne = { path = "../cayenne" }
 connector-abfs = { path = "../data-connectors/connector-abfs" }
 connector-adbc = { path = "../data-connectors/connector-adbc" }
 connector-clickhouse = { path = "../data-connectors/connector-clickhouse" }
