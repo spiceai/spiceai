@@ -5,6 +5,7 @@
   "ordering-window-join-semantics": 12,
   "refresh-api-overrides": 6,
   "sidecar-append-stream": 35,
+  "sidecar-append-stream-keyed": 4,
   "sidecar-cluster": 129,
   "sidecar-parameterized-lookups": 6,
   "sidecar-substrait-field-metadata": 3

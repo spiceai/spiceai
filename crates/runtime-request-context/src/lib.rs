@@ -20,6 +20,8 @@ pub mod cache_namespace;
 pub use cache_namespace::*;
 pub mod context;
 pub use context::*;
+pub mod instance_header;
+pub use instance_header::*;
 pub mod protocol;
 pub use protocol::*;
 pub mod user_agent;

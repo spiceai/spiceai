@@ -8,7 +8,7 @@ mod flight_prepared_statements {
     use futures::TryStreamExt as _;
     use runtime_auth::{FlightBasicAuth, api_key::ApiKeyAuth};
     use spicepod::component::{caching::SQLResultsCacheConfig, runtime::ApiKey};
-    use tonic::transport::Channel;
+    use tonic::{metadata::MetadataMap, transport::Channel};
 
     use crate::{
         flight::{
@@ -529,9 +529,20 @@ mod flight_prepared_statements {
 
     async fn execute_prepared_statement(
         client: &mut FlightSqlServiceClient<Channel>,
-        mut prepared_stmt: PreparedStatement<Channel>,
+        prepared_stmt: PreparedStatement<Channel>,
         parameters: RecordBatch,
     ) -> Result<Vec<RecordBatch>, anyhow::Error> {
+        let (results, _metadata) =
+            execute_prepared_statement_with_metadata(client, prepared_stmt, parameters).await?;
+        Ok(results)
+    }
+
+    /// The results and the `DoGet` response metadata of a prepared statement.
+    async fn execute_prepared_statement_with_metadata(
+        client: &mut FlightSqlServiceClient<Channel>,
+        mut prepared_stmt: PreparedStatement<Channel>,
+        parameters: RecordBatch,
+    ) -> Result<(Vec<RecordBatch>, MetadataMap), anyhow::Error> {
         prepared_stmt.set_parameters(parameters)?;
         let flight_info = prepared_stmt.execute().await?;
 
@@ -544,9 +555,10 @@ mod flight_prepared_statements {
             .ok_or_else(|| anyhow::anyhow!("No ticket in endpoint"))?;
 
         let stream = client.do_get(ticket.clone()).await?;
+        let metadata = stream.headers().clone();
         let results: Vec<RecordBatch> = stream.try_collect().await?;
 
-        Ok(results)
+        Ok((results, metadata))
     }
 
     /// A bound `Date64` parameter keeps its time of day: as a `DATE` it would be
@@ -1425,6 +1437,90 @@ mod flight_prepared_statements {
                      served a result older than item_ttl asked for -- the revalidation could not \
                      re-execute because its bound values were dropped when the query was rebuilt \
                      from its SQL text"
+                );
+
+                Ok(())
+            })
+            .await
+    }
+
+    /// A result served stale keeps `max-age` at `item_ttl` beside its `Age`, as
+    /// a fresh one does, so a recipient reads it as `Age - max-age` seconds
+    /// stale, inside `stale-while-revalidate` (RFC 9111 §4.2, RFC 5861 §3).
+    /// `max-age=0` would read as `Age` seconds stale.
+    #[tokio::test]
+    async fn a_stale_prepared_statement_result_keeps_max_age_at_item_ttl()
+    -> Result<(), anyhow::Error> {
+        let _tracing = init_tracing(Some("integration=debug,info"));
+
+        test_request_context()
+            .scope(async {
+                const SQL: &str = "SELECT a FROM my_table WHERE a >= $1 ORDER BY a";
+                const CACHE_CONTROL: &str = "max-age=1, stale-while-revalidate=300";
+
+                let auth = Arc::new(ApiKeyAuth::new(vec![ApiKey::parse_str("valid:rw")]))
+                    as Arc<dyn FlightBasicAuth + Send + Sync>;
+                let (channel, _df) = start_spice_test_app_with_cache(
+                    Some(auth),
+                    SQLResultsCacheConfig {
+                        enabled: true,
+                        item_ttl: Some("1s".to_string()),
+                        stale_while_revalidate_ttl: Some("5m".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                let mut put_client = create_flight_client(channel.clone(), Some("valid"))?;
+                write_record_batches(&mut put_client, vec![test_record_batch()?]).await?;
+                let mut client = FlightSqlServiceClient::new(channel);
+                client.handshake("", "valid").await?;
+
+                let mut run = async || {
+                    let statement = get_prepared_statement(&mut client, SQL).await?;
+                    let parameters = create_param_batch(
+                        vec![("$1", arrow::datatypes::DataType::Int32, false)],
+                        vec![Arc::new(Int32Array::from(vec![2])) as ArrayRef],
+                    )?;
+                    let (results, metadata) = execute_prepared_statement_with_metadata(
+                        &mut client,
+                        statement,
+                        parameters,
+                    )
+                    .await?;
+                    let header = |name: &str| {
+                        metadata
+                            .get(name)
+                            .map(|value| value.to_str().expect("ASCII metadata").to_string())
+                    };
+                    Ok::<_, anyhow::Error>((
+                        rows_of(&results),
+                        header("results-cache-status"),
+                        header("x-cache"),
+                        header("cache-control"),
+                        header("age"),
+                    ))
+                };
+
+                let (rows, status, x_cache, cache_control, age) = run().await?;
+                assert_eq!(rows, vec![2, 3]);
+                assert_eq!(status.as_deref(), Some("MISS"));
+                assert_eq!(x_cache.as_deref(), Some("Miss from spiceai"));
+                assert_eq!(cache_control.as_deref(), Some(CACHE_CONTROL));
+                assert_eq!(age, None, "a result the query just produced has no `age`");
+
+                // Age the entry past `item_ttl` into the stale-while-revalidate
+                // window. The sleep is the behavior under test (TTL expiry).
+                tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+
+                let (rows, status, x_cache, cache_control, age) = run().await?;
+                assert_eq!(rows, vec![2, 3]);
+                assert_eq!(status.as_deref(), Some("STALE"));
+                assert_eq!(x_cache.as_deref(), Some("Hit from spiceai"));
+                assert_eq!(cache_control.as_deref(), Some(CACHE_CONTROL));
+                let age: u64 = age.expect("a stale result has an `age`").parse()?;
+                assert!(
+                    (1..=301).contains(&age),
+                    "a stale result is past `item_ttl` and inside the window: age {age}"
                 );
 
                 Ok(())

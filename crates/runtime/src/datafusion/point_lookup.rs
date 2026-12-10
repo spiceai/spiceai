@@ -994,11 +994,68 @@ mod tests {
         assert_lean_matches_full(&ctx, "SELECT region, name FROM hidden WHERE region = 1").await;
     }
 
-    /// Hands every table to the cluster's scan rewrite as `partitions` partitions, each read
-    /// through the table itself and serving the given `region` values (none: the whole table).
+    type PartitionList = Vec<(
+        Arc<dyn datafusion::catalog::TableProvider>,
+        Vec<runtime_datafusion::analyzer_rule::PartitionValue>,
+    )>;
+
+    /// Hands each table to the cluster's scan rewrite as one partition per entry of `regions`,
+    /// serving those `region` values (none: the whole table). Each partition holds only its own
+    /// rows, as an executor's does: release/2.4's rewrite passes a partition's `region` filter to
+    /// its provider, which a `MemTable` does not apply.
     struct Partitions {
-        ctx: SessionContext,
         regions: Vec<Vec<i32>>,
+        tables: std::collections::HashMap<String, PartitionList>,
+    }
+
+    impl Partitions {
+        /// Builds the partitions of `tables` from `ctx` before the rewrite is installed on it.
+        async fn new(ctx: &SessionContext, regions: Vec<Vec<i32>>, tables: &[&str]) -> Self {
+            let mut partitioned = std::collections::HashMap::new();
+            for &table in tables {
+                let source = ctx.table_provider(table).await.expect("registered table");
+                let mut partitions = PartitionList::new();
+                for values in &regions {
+                    let provider = if values.is_empty() {
+                        Arc::clone(&source)
+                    } else {
+                        let list = values
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let rows = ctx
+                            .sql(&format!("SELECT * FROM {table} WHERE region IN ({list})"))
+                            .await
+                            .expect("partition query")
+                            .collect()
+                            .await
+                            .expect("partition rows");
+                        let mut memtable = MemTable::try_new(source.schema(), vec![rows])
+                            .expect("partition table");
+                        if let Some(constraints) = source.constraints() {
+                            memtable = memtable.with_constraints(constraints.clone());
+                        }
+                        Arc::new(memtable) as Arc<dyn datafusion::catalog::TableProvider>
+                    };
+                    let values = values
+                        .iter()
+                        .map(|region| {
+                            std::collections::HashMap::from([(
+                                "region".to_string(),
+                                Some(region.to_string()),
+                            )])
+                        })
+                        .collect();
+                    partitions.push((provider, values));
+                }
+                partitioned.insert(table.to_string(), partitions);
+            }
+            Self {
+                regions,
+                tables: partitioned,
+            }
+        }
     }
 
     impl std::fmt::Debug for Partitions {
@@ -1014,26 +1071,12 @@ mod tests {
             &self,
             table: &datafusion::common::TableReference,
             _schema: &datafusion::arrow::datatypes::SchemaRef,
-        ) -> Vec<(
-            Arc<dyn datafusion::catalog::TableProvider>,
-            Vec<runtime_datafusion::analyzer_rule::PartitionValue>,
-        )> {
-            let provider = futures::executor::block_on(self.ctx.table_provider(table.clone()))
-                .expect("the partitioned table is registered");
-            self.regions
+        ) -> PartitionList {
+            self.tables
+                .get(table.table())
+                .unwrap_or_else(|| panic!("no partitions built for {table}"))
                 .iter()
-                .map(|regions| {
-                    let values = regions
-                        .iter()
-                        .map(|region| {
-                            std::collections::HashMap::from([(
-                                "region".to_string(),
-                                Some(region.to_string()),
-                            )])
-                        })
-                        .collect();
-                    (Arc::clone(&provider), values)
-                })
+                .map(|(provider, values)| (Arc::clone(provider), values.clone()))
                 .collect()
         }
 
@@ -1055,10 +1098,7 @@ mod tests {
         ] {
             let ctx = context();
             let rule = runtime_datafusion::analyzer_rule::PartitionedTableScanRewrite::new(
-                Arc::new(Partitions {
-                    ctx: ctx.clone(),
-                    regions: regions.clone(),
-                }),
+                Arc::new(Partitions::new(&ctx, regions.clone(), &["unkeyed", "keyed"]).await),
                 &ctx,
             );
             ctx.add_analyzer_rule(Arc::new(rule));

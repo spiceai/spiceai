@@ -738,12 +738,12 @@ async fn handle_nsql_query(
 
                 match query_result {
                     Ok(result) => {
-                        let cache_status = result.cache_status;
+                        let cache = result.cache_outcome();
                         match result.collect_batches().await {
                             Ok(data) => {
                                 return to_http_response(
                                     data,
-                                    cache_status,
+                                    cache,
                                     ResponseMimeType::from_accept_header(accept.as_ref()),
                                     ResponseMetadata::empty().with_sql(&cleaned_query),
                                 )
