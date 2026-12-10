@@ -794,7 +794,7 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
 
     let table_id = table.table_id().to_string();
     let table_url = url::Url::parse(&data_url).expect("table URL");
-    let table_root = Path::from(table_url.path()).child(table_id.as_str());
+    let table_root = Path::from(table_url.path()).join(table_id.as_str());
     let index_key = FullTextColumn {
         name: "body",
         analyzer: "test-whitespace-v1",
