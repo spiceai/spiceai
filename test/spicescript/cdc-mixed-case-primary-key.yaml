@@ -1,0 +1,65 @@
+name: cdc-mixed-case-primary-key
+duration: 30s
+description: >
+  MySQL CDC keeps accelerated tables equal to the source when the primary key
+  column has uppercase letters (`Id`, and composite `Sid` + `Id`), as it does
+  for a lowercase key, in Cayenne file mode and object-native mode.
+
+sources:
+  src: { kind: mysql }
+
+variants:
+  file: {}
+  object-native: { spicepod: { runtime: { params: { cayenne_vnext: enabled } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cdc-mixed-case-primary-key
+  datasets:
+    - from: mysql:lower_pk
+      name: lower_pk
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: mysql:upper_pk
+      name: upper_pk
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: Id }
+    - from: mysql:composite_pk
+      name: composite_pk
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: "(Sid, Id)" }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE lower_pk (id int PRIMARY KEY, v int);
+        CREATE TABLE upper_pk (`Id` int PRIMARY KEY, v int);
+        CREATE TABLE composite_pk (`Sid` int, `Id` int, v int, PRIMARY KEY (`Sid`, `Id`));
+        INSERT INTO lower_pk VALUES (1, 1), (2, 2), (3, 3);
+        INSERT INTO upper_pk VALUES (1, 1), (2, 2), (3, 3);
+        INSERT INTO composite_pk VALUES (1, 1, 1), (1, 2, 2), (2, 1, 3);
+  - start: {}
+  - query: SELECT id, v FROM lower_pk ORDER BY id
+    eventually: 60s
+  - query: SELECT * FROM upper_pk ORDER BY 1
+    eventually: 60s
+  - query: SELECT * FROM composite_pk ORDER BY 1, 2
+    eventually: 60s
+  - source-exec:
+      src: |
+        UPDATE lower_pk SET v = 20 WHERE id = 2;
+        DELETE FROM lower_pk WHERE id = 3;
+        UPDATE upper_pk SET v = 20 WHERE `Id` = 2;
+        DELETE FROM upper_pk WHERE `Id` = 3;
+        UPDATE composite_pk SET v = 20 WHERE `Sid` = 1 AND `Id` = 2;
+        DELETE FROM composite_pk WHERE `Sid` = 2 AND `Id` = 1;
+  - query: SELECT id, v FROM lower_pk ORDER BY id
+    eventually: 30s
+  - query: SELECT * FROM upper_pk ORDER BY 1
+    eventually: 30s
+  - query: SELECT * FROM composite_pk ORDER BY 1, 2
+    eventually: 30s

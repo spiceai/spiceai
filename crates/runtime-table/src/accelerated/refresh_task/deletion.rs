@@ -92,7 +92,7 @@ where
         })
         .collect::<crate::accelerated::Result<Vec<_>>>()?;
 
-    Ok(col(primary_key).in_list(values, false))
+    Ok(pk_filter_expr::key_column(primary_key).in_list(values, false))
 }
 
 #[cfg(test)]
