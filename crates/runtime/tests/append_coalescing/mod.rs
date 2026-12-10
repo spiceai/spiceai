@@ -31,8 +31,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use app::AppBuilder;
-use arrow::array::{Decimal128Array, Int64Array, RecordBatch};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::array::{Decimal128Array, Int64Array, RecordBatch, TimestampMicrosecondArray};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::common::TableReference;
 use runtime::Runtime;
 use runtime::dataupdate::{DataUpdate, UpdateType};
@@ -766,12 +766,125 @@ async fn appends_to_a_partitioned_one_table_dataset_are_written_together() {
     rt.shutdown().await;
 }
 
+/// A row of a dataset partitioned by month: `(id, value, at)`, `at` in
+/// microseconds since the epoch.
+type TimedRow = (i64, i64, i64);
+
+fn timed_batch(rows: &[TimedRow]) -> RecordBatch {
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("value", DataType::Int64, false),
+        Field::new(
+            "at",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            false,
+        ),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(
+                rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+            )),
+            Arc::new(TimestampMicrosecondArray::from(
+                rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .expect("batch")
+}
+
 /// An append whose rows the partition key fails on is written alone and fails
 /// alone, so the appends queued around it are still written together and
-/// stored. Here the key divides by `value`, which one append holds 0 in.
+/// stored. Here the key truncates a microsecond timestamp to its month, which
+/// converts it to nanoseconds first and so fails for a time past what a
+/// nanosecond timestamp can hold, as one append's is.
 #[cfg(not(windows))]
 #[tokio::test]
 async fn an_append_whose_partition_key_fails_is_written_alone() {
+    // 2026-01-01T00:00:00Z, and 9999-12-31T00:00:00Z, which in nanoseconds
+    // overflows an i64.
+    const DAY_US: i64 = 86_400_000_000;
+    const IN_2026_US: i64 = 1_767_225_600_000_000;
+    const IN_9999_US: i64 = 253_402_214_400_000_000;
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    register_test_connectors().await;
+    let rt = start_runtime_with(
+        Some(object_native_runtime(&dir.path().join("state"))),
+        vec![make_partitioned_dataset(
+            "monthly",
+            dir.path(),
+            false,
+            "date_trunc('month', at)",
+        )],
+    )
+    .await;
+    let table = TableReference::bare("monthly");
+    let rows = |ids: std::ops::RangeInclusive<i64>, value: i64, at: i64| {
+        ids.map(|id| (id, value, at)).collect::<Vec<TimedRow>>()
+    };
+    let seed = rows(1000..=1001, 5, IN_2026_US);
+    write_batch(&rt, &table, timed_batch(&seed))
+        .await
+        .expect("seed");
+
+    let appends = [
+        rows(1..=10, 1, IN_2026_US),
+        rows(11..=20, 2, IN_2026_US + DAY_US),
+        rows(21..=30, 3, IN_9999_US),
+        rows(31..=40, 4, IN_2026_US + 2 * DAY_US),
+        rows(41..=50, 5, IN_2026_US),
+    ];
+    let turn = rt
+        .datafusion()
+        .hold_append_turn(&table)
+        .await
+        .expect("appends to a dataset partitioned by month are written together");
+    let mut handles = Vec::with_capacity(appends.len());
+    for (queued, rows) in appends.iter().enumerate() {
+        let writer = Arc::clone(&rt);
+        let written = table.clone();
+        let batch = timed_batch(rows);
+        handles.push(tokio::spawn(async move {
+            write_batch(&writer, &written, batch).await
+        }));
+        wait_for_queued(&rt, &table, queued + 1).await;
+    }
+    let results = release(turn, handles).await;
+    let failed: Vec<bool> = results.iter().map(Result::is_err).collect();
+    assert_eq!(
+        failed,
+        [false, false, true, false, false],
+        "only the append in the year 9999 failed: {results:?}"
+    );
+    let (_, groups, members) = rt.datafusion().append_queue_counts(&table);
+    assert_eq!(
+        (groups, members),
+        (3, 5),
+        "the two appends before it were written together, it alone, and the two after it together"
+    );
+    let mut expected: Rows = [&seed, &appends[0], &appends[1], &appends[3], &appends[4]]
+        .into_iter()
+        .flatten()
+        .map(|&(id, value, _)| (id, value))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(stored_rows(&rt, "monthly").await, expected);
+
+    rt.shutdown().await;
+}
+
+/// A dataset partitioned by an expression the runtime does not compute before
+/// an append joins a group, as one dividing by a column, writes each append
+/// alone: the append whose rows the key fails on fails alone, and every other
+/// one is stored.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn appends_to_a_dataset_partitioned_by_any_other_expression_are_written_alone() {
     let _tracing = init_tracing(Some("integration=debug,info"));
     let dir = tempfile::tempdir().expect("temp dir");
     register_test_connectors().await;
@@ -786,36 +899,49 @@ async fn an_append_whose_partition_key_fails_is_written_alone() {
     )
     .await;
     let table = TableReference::bare("divided");
+    // A sink dataset is registered by its first append.
     let seed = rows_of(1000..=1001, 5);
     append(&rt, &table, &seed).await.expect("seed");
+    assert!(
+        rt.datafusion().hold_append_turn(&table).await.is_none(),
+        "a dataset partitioned by a division writes each append alone"
+    );
 
-    let appends = vec![
+    let appends = [
         rows_of(1..=10, 1),
         rows_of(11..=20, 2),
         rows_of(21..=30, 0),
         rows_of(31..=40, 3),
-        rows_of(41..=50, 4),
     ];
-    let (turn, handles) = queue_appends(&rt, &table, appends.clone()).await;
-    let results = release(turn, handles).await;
-    let failed: Vec<bool> = results.iter().map(Result::is_err).collect();
+    let handles: Vec<_> = appends
+        .iter()
+        .map(|rows| spawn_append(&rt, &table, rows.clone()))
+        .collect();
+    let mut failed = Vec::with_capacity(handles.len());
+    for handle in handles {
+        failed.push(
+            tokio::time::timeout(Duration::from_mins(1), handle)
+                .await
+                .expect("the append finished")
+                .expect("append task")
+                .is_err(),
+        );
+    }
     assert_eq!(
         failed,
-        [false, false, true, false, false],
-        "only the append dividing by zero failed: {results:?}"
+        [false, false, true, false],
+        "only the append dividing by zero failed"
     );
-    let (_, groups, members) = rt.datafusion().append_queue_counts(&table);
     assert_eq!(
-        (groups, members),
-        (3, 5),
-        "the two appends before it were written together, it alone, and the two after it together"
+        rt.datafusion().append_queue_counts(&table),
+        (0, 0, 0),
+        "no append waited to be written with another"
     );
     let mut expected: Rows = [
         seed,
         appends[0].clone(),
         appends[1].clone(),
         appends[3].clone(),
-        appends[4].clone(),
     ]
     .concat();
     expected.sort_unstable();

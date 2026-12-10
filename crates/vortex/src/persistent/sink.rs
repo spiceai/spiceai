@@ -93,13 +93,20 @@ use crate::persistent::upload::StagingBudget;
 ///
 /// Every file writer of the write holds the value it takes encoders from until
 /// the writer stops, so what that value holds for the write, such as the
-/// encoders the write was granted, outlasts every writer it pays for.
+/// encoders the write was granted, outlasts every writer it pays for, until
+/// the write releases it ([`Self::release_granted`]).
 pub trait PartitionEncoders: Send + Sync + std::fmt::Debug {
     /// One more encoder, held until the value returned is dropped, or `None`
     /// when none is free now. Never waits: the write asking holds encoders
     /// already, and a write that waits for more while holding some could wait
     /// on a write that waits for its.
     fn try_take(&self) -> Option<Box<dyn std::any::Any + Send>>;
+
+    /// Give back what this holds for the write besides the encoders it took,
+    /// such as the encoders it was granted. The write calls it once every file
+    /// writer it started has stopped, before it publishes its files or cleans
+    /// them up, which encode nothing.
+    fn release_granted(&self);
 }
 
 /// How [`VortexSink`] fans a single input stream into N concurrent file writers.
@@ -1994,12 +2001,21 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
         while let Some(done) = self.finishing.next().await {
             record_finished_partition_file(done, &mut self.staged, &mut self.compression_estimate)?;
         }
-        // Every file is encoded and staged, so the encoders taken for them go
-        // back before the write publishes, which encodes nothing.
+        // Every file is encoded and staged, and every writer has stopped.
+        self.give_back_encoders();
+        Ok(())
+    }
+
+    /// Give back every encoder of the write, those it took and those it was
+    /// granted. Only once every file writer it started has stopped: the
+    /// publishing and cleanup that follow encode nothing.
+    fn give_back_encoders(&mut self) {
         while self.taken.give_back_one() {
             self.slots = self.slots.saturating_sub(1);
         }
-        Ok(())
+        if let Some(encoders) = self.write.encoders.as_ref() {
+            encoders.release_granted();
+        }
     }
 
     /// Stop every encoder and abort every file the write staged. Nothing of
@@ -2019,13 +2035,16 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
                 staged.push(file);
             }
         }
+        for (_, file) in self.open.drain() {
+            if let Ok(Ok(file)) = file.writer.task.await {
+                staged.push(file);
+            }
+        }
         self.held.clear();
         self.reservation.free();
-        abort_failed_write(
-            self.open.drain().map(|(_, file)| file.writer).collect(),
-            staged,
-        )
-        .await;
+        // Every writer has stopped, so the uploads are aborted without them.
+        self.give_back_encoders();
+        abort_staged_files(staged).await;
     }
 }
 
@@ -7489,7 +7508,7 @@ mod tests {
         /// The encoders the write was granted before it took any, as a budget
         /// that holds them for the write keeps them: given back when the
         /// budget is dropped.
-        _grant: Option<CountedEncoder>,
+        grant: std::sync::Mutex<Option<CountedEncoder>>,
     }
 
     /// One encoder [`CountedEncoders`] handed out; it counts itself returned
@@ -7514,6 +7533,15 @@ mod tests {
     }
 
     impl super::PartitionEncoders for CountedEncoders {
+        fn release_granted(&self) {
+            drop(
+                self.grant
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take(),
+            );
+        }
+
         fn try_take(&self) -> Option<Box<dyn std::any::Any + Send>> {
             use std::sync::atomic::Ordering::SeqCst;
             if self
@@ -7773,10 +7801,10 @@ mod tests {
         let encoders: Arc<dyn super::PartitionEncoders> = Arc::new(CountedEncoders {
             held: Arc::clone(&held),
             running_at_return: probe.clone(),
-            _grant: Some(CountedEncoder {
+            grant: std::sync::Mutex::new(Some(CountedEncoder {
                 held: Arc::clone(&granted),
                 running_at_return: probe,
-            }),
+            })),
             ..CountedEncoders::default()
         });
         let write = tokio::spawn(async move {
@@ -7838,16 +7866,18 @@ mod tests {
         Ok(())
     }
 
-    /// A partitioned write gives back the encoders it took once its files are
-    /// encoded, before it publishes them: publishing encodes nothing.
+    /// A partitioned write gives back its encoders, those it was granted and
+    /// those it took, once its files are encoded, before it publishes them:
+    /// publishing encodes nothing.
     #[tokio::test]
-    async fn a_partitioned_write_gives_back_the_encoders_it_took_before_it_publishes()
-    -> anyhow::Result<()> {
+    async fn a_partitioned_write_gives_back_its_encoders_before_it_publishes() -> anyhow::Result<()>
+    {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        let held = Arc::new(AtomicUsize::new(0));
+        // The grant counts in `held` with the encoders taken.
+        let held = Arc::new(AtomicUsize::new(1));
         let taken = Arc::new(AtomicUsize::new(0));
         let events = Arc::new(UploadEvents {
-            watch_at_publish: Some(Arc::clone(&held)),
+            watch: Some(Arc::clone(&held)),
             ..UploadEvents::default()
         });
         let store: Arc<dyn object_store::ObjectStore> = Arc::new(RecordingStore {
@@ -7877,6 +7907,10 @@ mod tests {
                 encoders: Some(Arc::new(CountedEncoders {
                     held: Arc::clone(&held),
                     taken: Arc::clone(&taken),
+                    grant: std::sync::Mutex::new(Some(CountedEncoder {
+                        held: Arc::clone(&held),
+                        running_at_return: None,
+                    })),
                     ..CountedEncoders::default()
                 })),
             },
@@ -7894,8 +7928,103 @@ mod tests {
         assert_eq!(
             events.most_at_publish.load(SeqCst),
             0,
-            "the write held encoders it took while it published"
+            "the write held encoders while it published"
         );
+        Ok(())
+    }
+
+    /// A partitioned write that fails after it staged files gives back the
+    /// encoders it was granted once its file writers have stopped, before it
+    /// aborts the uploads of the files it staged.
+    #[tokio::test]
+    async fn a_failed_partitioned_write_gives_back_its_encoders_before_it_cleans_up()
+    -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let held = Arc::new(AtomicUsize::new(1));
+        let events = Arc::new(UploadEvents {
+            watch: Some(Arc::clone(&held)),
+            ..UploadEvents::default()
+        });
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(RecordingStore {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            events: Arc::clone(&events),
+            fail_complete: None,
+            fail_start: None,
+            block_starts: None,
+        });
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let k: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        // Every file rolls at its first rows, and the input fails only once a
+        // file's upload has its part, so the write has staged files when it
+        // fails.
+        let staging = Arc::clone(&events);
+        let failure = futures::stream::once(async move {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while staging.part_sizes().is_empty() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            // Let the writers whose parts were sent finish staging.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Err(datafusion_common::DataFusionError::Execution(
+                "injected input failure".to_string(),
+            ))
+        });
+        let input = futures::StreamExt::chain(
+            futures::stream::iter(
+                interleaved_key_batches(&schema, 4, 2, 64)
+                    .into_iter()
+                    .map(Ok),
+            ),
+            failure,
+        );
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let written = run_partitioned_write_growing(
+            &pool,
+            store,
+            Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), input)),
+            vec![k],
+            1,
+            Growth {
+                max_encoders: 8,
+                encoders: Some(Arc::new(CountedEncoders {
+                    held: Arc::clone(&held),
+                    grant: std::sync::Mutex::new(Some(CountedEncoder {
+                        held: Arc::clone(&held),
+                        running_at_return: None,
+                    })),
+                    ..CountedEncoders::default()
+                })),
+            },
+            PARTITION_HOLD_BYTES,
+            WriteExtras {
+                target_file_size: Some(1),
+                ..WriteExtras::default()
+            },
+        )
+        .await;
+        match written {
+            Err(error) => assert!(
+                error.to_string().contains("injected input failure"),
+                "the write failed with its input: {error}"
+            ),
+            Ok(files) => panic!(
+                "the write succeeded though its input failed: {} files",
+                files.len()
+            ),
+        }
+        assert!(
+            events.aborts() > 0,
+            "premise: the write aborted the uploads of files it staged"
+        );
+        assert_eq!(
+            events.most_at_abort.load(SeqCst),
+            0,
+            "the write held encoders while it aborted the uploads of its staged files"
+        );
+        assert_eq!(held.load(SeqCst), 0, "the write gave back every encoder");
         Ok(())
     }
 
@@ -8360,17 +8489,25 @@ mod tests {
         aborts: std::sync::atomic::AtomicUsize,
         puts: std::sync::atomic::AtomicUsize,
         part_sizes: std::sync::Mutex<Vec<usize>>,
-        /// When set, each publication records in `most_at_publish` the most
-        /// this held as the file was published.
-        watch_at_publish: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        /// When set, each publication records in `most_at_publish`, and each
+        /// abort of an upload in `most_at_abort`, the most this held then.
+        watch: Option<Arc<std::sync::atomic::AtomicUsize>>,
         most_at_publish: std::sync::atomic::AtomicUsize,
+        most_at_abort: std::sync::atomic::AtomicUsize,
     }
 
     impl UploadEvents {
         fn published(&self) {
             use std::sync::atomic::Ordering::SeqCst;
-            if let Some(watched) = self.watch_at_publish.as_ref() {
+            if let Some(watched) = self.watch.as_ref() {
                 self.most_at_publish.fetch_max(watched.load(SeqCst), SeqCst);
+            }
+        }
+
+        fn aborted(&self) {
+            use std::sync::atomic::Ordering::SeqCst;
+            if let Some(watched) = self.watch.as_ref() {
+                self.most_at_abort.fetch_max(watched.load(SeqCst), SeqCst);
             }
         }
 
@@ -8483,6 +8620,7 @@ mod tests {
         }
 
         async fn abort(&mut self) -> object_store::Result<()> {
+            self.events.aborted();
             self.events
                 .aborts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

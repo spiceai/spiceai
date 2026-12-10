@@ -8501,9 +8501,12 @@ fn accelerated_table_of<T>(
 /// reaches through the layers registration wraps it in. A dataset whose keys
 /// are child tables is not: an append is split by key into writes of separate
 /// tables, so each append is written alone. A partitioned group computes its
-/// partition key for every row, so the key's expressions keep an append whose
-/// rows they fail on out of groups, as `non_null` keeps out an append with a
-/// null the table refuses.
+/// partition key for every row of an append before the append joins, so the
+/// key's expressions keep an append whose rows they fail on out of groups, as
+/// `non_null` keeps out an append with a null the table refuses. Only a key
+/// cheap and bounded to compute there is
+/// ([`append_coalescer::partition_key_is_bounded`]); a dataset partitioned by
+/// any other expression writes each append alone.
 ///
 /// The key is the one the table resolves: the primary key the opened
 /// acceleration reports, which is its stored one even when it kept that through a
@@ -8535,15 +8538,23 @@ fn append_grouping(
             spice_table::LayerWalk::Write,
         )?;
         let schema = datafusion::common::DFSchema::try_from(accelerator.schema()).ok()?;
-        runtime_table_partition::expression::partition_by_expressions(
-            &acceleration.partition_by,
-            ctx,
-            &schema,
-        )
-        .ok()?
-        .into_iter()
-        .map(|partition| partition.expression)
-        .collect()
+        let partition_key: Vec<datafusion::logical_expr::Expr> =
+            runtime_table_partition::expression::partition_by_expressions(
+                &acceleration.partition_by,
+                ctx,
+                &schema,
+            )
+            .ok()?
+            .into_iter()
+            .map(|partition| partition.expression)
+            .collect();
+        if !partition_key
+            .iter()
+            .all(|expr| append_coalescer::partition_key_is_bounded(expr, &schema))
+        {
+            return None;
+        }
+        partition_key
     };
     let stored: Vec<String> = accelerator
         .constraints()

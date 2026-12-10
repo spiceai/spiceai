@@ -475,6 +475,45 @@ fn member_keys(grouping: &AppendGrouping, data: &[RecordBatch]) -> Option<RowKey
     Some(RowKeys::Keyed(keys))
 }
 
+/// Whether a group may compute the partition key `expr` for an append before
+/// the append joins it: a key whose value for a row is no larger than a fixed
+/// width or the row's own value, so computing it on the caller is cheap and
+/// bounded. That is a column, `date_trunc` with a literal unit over a
+/// timestamp, or `bucket` with a literal count, of such a key. Any other
+/// expression, such as one whose output can grow past its input or whose result
+/// depends on its input's type rather than its value, is not computed there.
+pub(crate) fn partition_key_is_bounded(
+    expr: &datafusion::logical_expr::Expr,
+    schema: &datafusion::common::DFSchema,
+) -> bool {
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::{Expr, ExprSchemable};
+    match expr {
+        Expr::Column(_) => true,
+        Expr::Alias(alias) => partition_key_is_bounded(&alias.expr, schema),
+        Expr::ScalarFunction(function) => match (function.func.name(), function.args.as_slice()) {
+            ("date_trunc", [Expr::Literal(unit, _), value]) => {
+                matches!(
+                    unit,
+                    ScalarValue::Utf8(Some(_))
+                        | ScalarValue::Utf8View(Some(_))
+                        | ScalarValue::LargeUtf8(Some(_))
+                ) && matches!(
+                    value.get_type(schema),
+                    Ok(arrow::datatypes::DataType::Timestamp(_, _))
+                ) && partition_key_is_bounded(value, schema)
+            }
+            ("bucket", [Expr::Literal(count, _), value]) => {
+                count.data_type().is_integer()
+                    && !count.is_null()
+                    && partition_key_is_bounded(value, schema)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Whether every expression of `partition_key` computes a value for every row
 /// of `data`, as the accelerator does for each row it writes: planned over
 /// `schema`, the columns it writes, with the default execution properties, as
@@ -527,6 +566,66 @@ mod tests {
         AppendQueue, FreeTurn, InsertFailure, InsertStage, QueuedAppend, RowKeys, row_keys,
     };
     use crate::accelerated::AppendGrouping;
+
+    /// Partition keys a group computes before an append joins are bounded in
+    /// what they allocate; any other expression is not computed there, so a
+    /// dataset partitioned by one writes each append alone.
+    #[test]
+    fn only_bounded_partition_keys_are_computed_before_an_append_joins() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(
+            runtime_datafusion_udfs::bucket::Bucket::new(),
+        ));
+        let schema = datafusion::common::DFSchema::try_from(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new(
+                "at",
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),
+                false,
+            ),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("v", DataType::Int64, true),
+        ]))
+        .expect("schema");
+        let bounded = |sql: &str| {
+            let partition = runtime_table_partition::expression::partition_by_expressions(
+                &[spicepod::partitioning::PartitionedBy {
+                    name: "key".to_string(),
+                    expression: sql.to_string(),
+                }],
+                &ctx,
+                &schema,
+            )
+            .unwrap_or_else(|error| panic!("parse '{sql}': {error}"));
+            super::partition_key_is_bounded(&partition[0].expression, &schema)
+        };
+        for sql in [
+            "s",
+            "v",
+            "date_trunc('hour', ts)",
+            "date_trunc('day', at)",
+            "bucket(16, s)",
+            "bucket(8, date_trunc('day', ts))",
+        ] {
+            assert!(bounded(sql), "'{sql}' is computed before an append joins");
+        }
+        for sql in [
+            "1000 / v",
+            "CAST(s AS BIGINT)",
+            "repeat(s, 65536)",
+            "upper(s)",
+            "arrow_typeof(s)",
+        ] {
+            assert!(
+                !bounded(sql),
+                "'{sql}' is not computed before an append joins"
+            );
+        }
+    }
 
     fn grouping(key: &[&str], non_null: &[&str]) -> AppendGrouping {
         AppendGrouping {
