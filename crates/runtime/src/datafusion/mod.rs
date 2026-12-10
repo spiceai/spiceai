@@ -3672,13 +3672,13 @@ impl DataFusion {
         // its place behind earlier appends.
         // The schema the table writes now: an in-place schema change keeps the
         // provider, so the one registration saw may be out of date.
-        let keys = append_row_keys(grouping, table_provider.schema(), Arc::clone(data)).await;
+        let measured = measure_append(grouping, table_provider.schema(), data).await;
         let mut queued = queue.enqueue(
             table_reference.clone(),
             Arc::clone(table_provider),
             Arc::clone(schema),
             Arc::clone(data),
-            keys,
+            measured,
             rebind_guard,
         );
         loop {
@@ -8380,29 +8380,43 @@ async fn insert_batches(
     Ok(())
 }
 
-/// The keys an append joins a group by ([`append_coalescer::row_keys`]),
-/// computed on the CPU pool: evaluating a partition key such as `date_trunc`
-/// over an append's rows, or converting its columns, can hold a thread for
-/// milliseconds, which would stall every task on an async worker. An append
-/// whose keys could not be computed is written alone, with every check the
-/// write makes.
-async fn append_row_keys(
+/// The keys an append joins a group by and its size as written
+/// ([`append_coalescer::measure_append`]), computed on the CPU pool: evaluating
+/// a partition key such as `date_trunc` over an append's rows, converting its
+/// columns, or counting the views it nests can hold a thread for milliseconds,
+/// which would stall every task on an async worker. The job holds the rows only
+/// weakly, so an append cancelled while its job waits for a thread keeps none
+/// of them alive, and its job does no work. An append whose keys could not be
+/// computed is written alone, with every check the write makes, and counted
+/// larger than any group, which it never joins.
+async fn measure_append(
     grouping: Arc<AppendGrouping>,
     table: SchemaRef,
-    data: Arc<Vec<RecordBatch>>,
-) -> append_coalescer::RowKeys {
+    data: &Arc<Vec<RecordBatch>>,
+) -> append_coalescer::MeasuredAppend {
+    let rows = Arc::downgrade(data);
     let (send, receive) = tokio::sync::oneshot::channel();
     rayon::spawn(move || {
-        let keys = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            append_coalescer::row_keys(&grouping, &table, &data)
+        if send.is_closed() {
+            return;
+        }
+        let Some(data) = rows.upgrade() else {
+            return;
+        };
+        let measured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            append_coalescer::measure_append(&grouping, &table, &data)
         }));
+        drop(data);
         // The receiver is gone only when the append was cancelled; nothing
         // waits for its keys.
-        let _ = send.send(keys);
+        let _ = send.send(measured);
     });
     match receive.await {
-        Ok(Ok(keys)) => keys,
-        Ok(Err(_)) | Err(_) => append_coalescer::RowKeys::Alone,
+        Ok(Ok(measured)) => measured,
+        Ok(Err(_)) | Err(_) => append_coalescer::MeasuredAppend {
+            keys: append_coalescer::RowKeys::Alone,
+            bytes: usize::MAX,
+        },
     }
 }
 
@@ -9283,6 +9297,53 @@ mod tests {
     use crate::builder::RuntimeBuilder;
 
     use super::*;
+
+    /// An append cancelled while the job measuring it waits for a CPU thread
+    /// keeps none of its rows alive: the job holds them only weakly, and does
+    /// no work once it runs.
+    #[test]
+    fn a_cancelled_append_leaves_no_rows_with_its_waiting_job() {
+        let threads = rayon::current_num_threads();
+        let gate = Arc::new(parking_lot::RwLock::new(()));
+        let held = gate.write();
+        let started = Arc::new(std::sync::Barrier::new(threads + 1));
+        for _ in 0..threads {
+            let gate = Arc::clone(&gate);
+            let started = Arc::clone(&started);
+            rayon::spawn(move || {
+                started.wait();
+                drop(gate.read());
+            });
+        }
+        started.wait();
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+        let data = Arc::new(vec![
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+            )
+            .expect("batch"),
+        ]);
+        let rows = Arc::downgrade(&data);
+        let grouping = Arc::new(AppendGrouping {
+            key: Arc::from([]),
+            non_null: Arc::from([]),
+            partition_key: Arc::from([]),
+        });
+        let mut measuring = Box::pin(measure_append(grouping, schema, &data));
+        assert!(
+            futures::FutureExt::now_or_never(&mut measuring).is_none(),
+            "premise: the job waits for a CPU thread"
+        );
+        drop(measuring);
+        drop(data);
+        let kept = rows.upgrade().is_some();
+        drop(held);
+        assert!(
+            !kept,
+            "the cancelled append's rows are freed while its job waits"
+        );
+    }
 
     /// The dataset's source is named without the credentials its URL carries.
     #[test]

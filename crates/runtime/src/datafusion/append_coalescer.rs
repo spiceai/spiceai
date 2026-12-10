@@ -109,10 +109,18 @@ pub(crate) enum RowKeys {
     Unkeyed,
     /// The append is written in a group of its own, still in queue order: it is
     /// too large to share a write, or holds rows the accelerator refuses (see
-    /// [`row_keys`]), which in a group would fail every member.
+    /// [`measure_append`]), which in a group would fail every member.
     Alone,
     /// The encoded key of each row.
     Keyed(HashSet<Box<[u8]>>),
+}
+
+/// An append's keys with its size as written ([`append_bytes`]), which bounds
+/// the groups it may join; see [`measure_append`].
+#[derive(Debug)]
+pub(crate) struct MeasuredAppend {
+    pub(crate) keys: RowKeys,
+    pub(crate) bytes: usize,
 }
 
 /// A dataset's turn to write, taken without waiting.
@@ -254,19 +262,19 @@ impl AppendQueue {
         Arc::clone(&self.turn).lock_owned().await
     }
 
-    /// Queue an append's rows to be written with the appends around it. `keys`
-    /// are [`member_keys`]' answer for the rows.
+    /// Queue an append's rows to be written with the appends around it.
+    /// `measured` is [`measure_append`]'s answer for the rows.
     pub(crate) fn enqueue(
         self: &Arc<Self>,
         table_reference: TableReference,
         provider: Arc<dyn TableProvider>,
         schema: SchemaRef,
         data: Arc<Vec<RecordBatch>>,
-        keys: RowKeys,
+        measured: MeasuredAppend,
         rebind_guard: OwnedRwLockReadGuard<()>,
     ) -> QueuedAppend {
         let rows = data.iter().map(RecordBatch::num_rows).sum();
-        let bytes = append_bytes(&data);
+        let MeasuredAppend { keys, bytes } = measured;
         let (claimed_tx, claimed_rx) = oneshot::channel();
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let id = {
@@ -404,14 +412,22 @@ fn same_provider(a: &Arc<dyn TableProvider>, b: &Arc<dyn TableProvider>) -> bool
     std::ptr::eq(Arc::as_ptr(a).cast::<()>(), Arc::as_ptr(b).cast::<()>())
 }
 
-/// The key values `data` brings to a group: [`RowKeys::Alone`] when it is too
-/// large to share a write or [`member_keys`] finds rows it cannot group.
-pub(crate) fn row_keys(grouping: &AppendGrouping, table: &Schema, data: &[RecordBatch]) -> RowKeys {
+/// The key values `data` brings to a group, with its size as written, counted
+/// once for both: [`RowKeys::Alone`] when it is too large to share a write or
+/// [`member_keys`] finds rows it cannot group.
+pub(crate) fn measure_append(
+    grouping: &AppendGrouping,
+    table: &Schema,
+    data: &[RecordBatch],
+) -> MeasuredAppend {
     let rows: usize = data.iter().map(RecordBatch::num_rows).sum();
-    if rows > MEMBER_MAX_ROWS || append_bytes(data) > MEMBER_MAX_BYTES {
-        return RowKeys::Alone;
-    }
-    member_keys(grouping, table, data).unwrap_or(RowKeys::Alone)
+    let bytes = append_bytes(data);
+    let keys = if rows > MEMBER_MAX_ROWS || bytes > MEMBER_MAX_BYTES {
+        RowKeys::Alone
+    } else {
+        member_keys(grouping, table, data).unwrap_or(RowKeys::Alone)
+    };
+    MeasuredAppend { keys, bytes }
 }
 
 /// The encoded value of `grouping.key` in each row of `data`, to keep appends
@@ -728,9 +744,14 @@ mod tests {
     use datafusion::error::DataFusionError;
 
     use super::{
-        AppendQueue, FreeTurn, InsertFailure, InsertStage, QueuedAppend, RowKeys, row_keys,
+        AppendQueue, FreeTurn, InsertFailure, InsertStage, MeasuredAppend, QueuedAppend, RowKeys,
+        append_bytes, measure_append,
     };
     use crate::accelerated::AppendGrouping;
+
+    fn row_keys(grouping: &AppendGrouping, table: &Schema, data: &[RecordBatch]) -> RowKeys {
+        measure_append(grouping, table, data).keys
+    }
 
     /// Partition keys a group computes before an append joins are bounded in
     /// what they allocate; any other expression is not computed there, so a
@@ -1070,14 +1091,14 @@ mod tests {
         rows: &[(Option<i64>, i64)],
     ) -> QueuedAppend {
         let data = vec![batch(rows)];
-        let keys = row_keys(&grouping(&["id"], &["id"]), &schema(), &data);
+        let measured = measure_append(&grouping(&["id"], &["id"]), &schema(), &data);
         let guard = Arc::new(tokio::sync::RwLock::new(())).read_owned().await;
         queue.enqueue(
             TableReference::bare("t"),
             Arc::clone(provider),
             schema(),
             Arc::new(data),
-            keys,
+            measured,
             guard,
         )
     }
@@ -1187,12 +1208,16 @@ mod tests {
         let table = provider();
         let first = enqueue(&queue, &table, &[(Some(1), 10)]).await;
         let data = vec![batch(&[(None, 20)])];
+        let bytes = append_bytes(&data);
         let alone = queue.enqueue(
             TableReference::bare("t"),
             Arc::clone(&table),
             schema(),
             Arc::new(data),
-            RowKeys::Alone,
+            MeasuredAppend {
+                keys: RowKeys::Alone,
+                bytes,
+            },
             Arc::new(tokio::sync::RwLock::new(())).read_owned().await,
         );
         let third = enqueue(&queue, &table, &[(Some(3), 30)]).await;
