@@ -44,8 +44,9 @@ fn instance_id_header_value(instance_id: &str) -> Option<HeaderValue> {
 }
 
 /// Whether `value` is a field value both HTTP/2 and gRPC ASCII metadata accept,
-/// which `HeaderValue::from_str` alone does not check: not empty, printable ASCII (gRPC's `1*( %x20-%x7E )`, so no tab), and no
-/// space at either end (RFC 9113 §8.2.1 makes a response with one malformed).
+/// which `HeaderValue::from_str` alone does not check: not empty, printable
+/// ASCII (gRPC's `1*( %x20-%x7E )`, so no tab), and no space at either end
+/// (RFC 9113 §8.2.1 makes a response with one malformed).
 fn is_sendable(value: &str) -> bool {
     !value.is_empty()
         && !value.starts_with(' ')

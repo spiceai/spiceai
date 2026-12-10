@@ -15,15 +15,12 @@ limitations under the License.
 */
 
 use bytes::Bytes;
-use cache::result::{CacheOutcome, CacheStatus};
-use tonic::{
-    Response,
-    metadata::{Ascii, MetadataValue},
-};
+use cache::result::CacheOutcome;
+use tonic::Response;
 
 use runtime_request_context::{AsyncMarker, Protocol, RequestContext};
 
-use crate::datafusion::request_context_extension::results_cache_control;
+use crate::datafusion::request_context_extension::attach_results_cache_headers;
 
 /// The trace id as a `FlightInfo.app_metadata` payload:
 /// `{"trace_id":"<32 hex characters>"}`.
@@ -38,100 +35,17 @@ pub(crate) fn trace_id_app_metadata(trace_id: &str) -> Bytes {
     Bytes::from(serde_json::json!({ "trace_id": trace_id }).to_string())
 }
 
+/// Writes what the results cache did into a Flight response's metadata, as
+/// HTTP writes it into response headers.
 pub fn attach_cache_metadata<T>(
     response: &mut Response<T>,
     cache: CacheOutcome,
     context: &RequestContext,
 ) {
-    let results_cache_status = cache.status;
-    if let Some(val) = status_to_x_cache_value(results_cache_status) {
-        response.metadata_mut().insert("x-cache", val);
-    }
-
-    if let Some(val) = status_to_results_cache_value(results_cache_status) {
-        response.metadata_mut().insert("results-cache-status", val);
-    }
-
-    if let Some(val) = age_metadata_value(cache) {
-        response.metadata_mut().insert("age", val);
-    }
-
-    if let Some(cache_control) = results_cache_control(context)
-        && let Ok(value) = cache_control.parse()
-    {
-        response.metadata_mut().insert("cache-control", value);
-    }
-}
-
-/// This is the legacy cache header, preserved for backwards compatibility.
-fn status_to_x_cache_value(results_cache_status: CacheStatus) -> Option<MetadataValue<Ascii>> {
-    match results_cache_status {
-        CacheStatus::CacheHit | CacheStatus::CacheStaleWhileRevalidate => {
-            "Hit from spiceai".parse().ok()
-        }
-        CacheStatus::CacheMiss => "Miss from spiceai".parse().ok(),
-        CacheStatus::CacheDisabled | CacheStatus::CacheBypass => None,
-    }
-}
-
-fn status_to_results_cache_value(
-    results_cache_status: CacheStatus,
-) -> Option<MetadataValue<Ascii>> {
-    match results_cache_status {
-        CacheStatus::CacheHit => "HIT".parse().ok(),
-        CacheStatus::CacheMiss => "MISS".parse().ok(),
-        CacheStatus::CacheBypass => "BYPASS".parse().ok(),
-        CacheStatus::CacheStaleWhileRevalidate => "STALE".parse().ok(),
-        CacheStatus::CacheDisabled => None,
-    }
-}
-
-/// The `age` metadata of a result served from the cache: whole seconds.
-fn age_metadata_value(cache: CacheOutcome) -> Option<MetadataValue<Ascii>> {
-    cache.age_header_secs().map(MetadataValue::from)
+    attach_results_cache_headers(response.metadata_mut().as_mut(), cache, context);
 }
 
 pub(crate) async fn set_flightsql_protocol() {
     let request_context = RequestContext::current(AsyncMarker::new().await);
     request_context.update_protocol(Protocol::FlightSQL);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A query the results cache refuses (e.g. one calling `random()` or
-    /// `now()`) reports `CacheDisabled`, which must emit no cache metadata
-    /// rather than a misleading HIT/MISS.
-    #[test]
-    fn disabled_results_cache_emits_no_metadata() {
-        assert!(status_to_results_cache_value(CacheStatus::CacheDisabled).is_none());
-        assert!(status_to_x_cache_value(CacheStatus::CacheDisabled).is_none());
-        assert_eq!(
-            status_to_results_cache_value(CacheStatus::CacheHit)
-                .expect("HIT")
-                .to_str()
-                .expect("ascii"),
-            "HIT"
-        );
-    }
-
-    #[test]
-    fn age_metadata_is_whole_seconds_on_hit_and_stale_only() {
-        let age = |status, millis| {
-            age_metadata_value(CacheOutcome {
-                status,
-                age: Some(std::time::Duration::from_millis(millis)),
-            })
-            .map(|value| value.to_str().expect("ascii").to_string())
-        };
-        assert_eq!(age(CacheStatus::CacheHit, 742_900).as_deref(), Some("742"));
-        assert_eq!(
-            age(CacheStatus::CacheStaleWhileRevalidate, 1_500).as_deref(),
-            Some("1")
-        );
-        assert_eq!(age(CacheStatus::CacheMiss, 1_500), None);
-        assert_eq!(age(CacheStatus::CacheBypass, 1_500), None);
-        assert_eq!(age(CacheStatus::CacheDisabled, 1_500), None);
-    }
 }
