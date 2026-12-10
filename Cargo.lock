@@ -21108,6 +21108,7 @@ dependencies = [
  "serde_json",
  "sqllogictest",
  "sqlparser",
+ "tempfile",
  "tokio",
  "tonic",
  "yaml",
