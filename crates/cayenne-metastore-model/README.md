@@ -1154,9 +1154,10 @@ table reload. The table first commits everything it buffered
 and the source replays from its last acknowledged position. A full rewrite in
 progress belongs to the table being replaced, and the model does not draw two
 tables, so `Cancel` is not enabled while one is in progress. `Cancel` and
-`Crash` draw on one shared budget: each ends with the same reload from committed
-state, so a separate budget for each would multiply the graph without reaching
-a new kind of recovery. Each run must reach `cancel after staging` (a cancel
+`Crash` draw on one shared budget, because each ends with the same reload from
+committed state. That narrows the default runs, which allow one of the two per
+history: a cancel followed by a crash is explored only by the deep runs, whose
+budget of two covers every pair. Each run must reach `cancel after staging` (a cancel
 that drops staged changes), except the SQLite runs, whose engine stages none.
 
 All six mutations are based on `mem-tier-seal-delete-only`. Five are negative
