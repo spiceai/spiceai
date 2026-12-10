@@ -53,7 +53,8 @@ use prost::Message;
 use snafu::{Snafu, ensure};
 
 use crate::proto::{
-    Action, ColdEntry, DvEntry, FileEntry, FileStat, ObjRef, Record, Select, action::Kind,
+    Action, ColdEntry, DvEntry, FileEntry, FileStat, ObjRef, PartitionField, Record, Select,
+    action::Kind,
 };
 
 /// Why a record could not be applied: a guard failed or an action referred to
@@ -148,6 +149,9 @@ pub struct TableState {
     pub insert_records: SharedMap<Vec<u8>, i64>,
     pub pending_write_back: SharedMap<Vec<u8>, i64>,
     pub partitions: SharedMap<String, Partition>,
+    /// The table's partition spec (`SetPartitionSpec`): the fields whose values
+    /// each data file may record. `None` for an unpartitioned table.
+    pub partition_spec: Option<Arc<[PartitionField]>>,
     /// Keys of the files that left the live set and are not yet deleted: the
     /// durable retirement record. The record that takes a file out of the live
     /// set retires it: [`DatasetState::apply`] adds the keys live before the
@@ -550,6 +554,23 @@ impl DatasetState {
                 let snapshot: Arc<str> = Arc::from(a.snapshot_id.as_str());
                 for file in &a.files {
                     let key: FileKey = (Arc::clone(&snapshot), Arc::from(file.path.as_str()));
+                    if let Some(partition) = &file.partition {
+                        let fields = table.partition_spec.as_ref().map_or(0, |spec| spec.len());
+                        ensure!(
+                            fields > 0 && partition.values.len() == fields,
+                            GuardSnafu {
+                                action: name,
+                                table_id: a.table_id.clone(),
+                                guard: format!(
+                                    "file {} of snapshot {} records {} partition values for a \
+                                     spec of {fields} fields",
+                                    key.1,
+                                    key.0,
+                                    partition.values.len()
+                                ),
+                            }
+                        );
+                    }
                     ensure!(
                         a.upsert || !table.files.contains_key(&key),
                         GuardSnafu {
@@ -910,6 +931,38 @@ impl DatasetState {
                         .retain(|(snapshot, path), _| !gone(snapshot, path));
                 }
             }
+            Kind::SetPartitionSpec(a) => {
+                let table = self.table(name, &a.table_id)?;
+                let guard = |guard: &'static str| GuardSnafu {
+                    action: name,
+                    table_id: a.table_id.clone(),
+                    guard,
+                };
+                ensure!(
+                    !a.fields.is_empty(),
+                    guard("a partition spec has at least one field")
+                );
+                ensure!(
+                    a.fields.iter().all(|field| !field.column.is_empty()),
+                    guard("a partition field names the column it reads")
+                );
+                if let Some(spec) = &table.partition_spec {
+                    // The same spec again, as a checkpoint states it, changes nothing.
+                    ensure!(
+                        **spec == *a.fields,
+                        guard("the partition spec is never changed once set")
+                    );
+                } else {
+                    // Rows already stored were not split by these fields.
+                    ensure!(
+                        table.files.is_empty()
+                            && table.inlined_data.is_empty()
+                            && table.cold.is_empty(),
+                        guard("a partition spec is set only while the table holds no rows")
+                    );
+                    table.partition_spec = Some(Arc::from(a.fields.as_slice()));
+                }
+            }
             Kind::Prepare(a) => self.prepare(a)?,
             Kind::Resolve(a) => {
                 let footprint: BTreeSet<String> = a.footprint.iter().cloned().collect();
@@ -988,6 +1041,7 @@ impl DatasetState {
                     Kind::CreateTable(_)
                         | Kind::DropTable(_)
                         | Kind::Unconverted(_)
+                        | Kind::SetPartitionSpec(_)
                         | Kind::Prepare(_)
                         | Kind::Resolve(_)
                 )
@@ -1015,8 +1069,8 @@ impl DatasetState {
 mod tests {
     use super::*;
     use crate::proto::{
-        AddFiles, AdvanceSeq, AdvanceSourcePosition, CreateTable, Prepare, Resolve, TableRef,
-        Unconverted,
+        AddFiles, AdvanceSeq, AdvanceSourcePosition, CreateTable, PartitionValues, Prepare,
+        Resolve, SetPartitionSpec, TableRef, Unconverted,
     };
 
     /// The obviously atomic apply: every action on a copy, kept only if all apply.
@@ -1041,7 +1095,7 @@ mod tests {
 
     fn random_action(rng: &mut Lcg) -> Action {
         let table_id = format!("t{}", rng.below(4));
-        let kind = match rng.below(9) {
+        let kind = match rng.below(10) {
             0 => Kind::CreateTable(CreateTable {
                 table_id,
                 name: format!("n{}", rng.below(5)),
@@ -1056,6 +1110,10 @@ mod tests {
                     .map(|_| FileEntry {
                         path: format!("f{}", rng.below(12)),
                         rows: 1,
+                        // Values for a spec of one or two fields, or none.
+                        partition: (rng.below(3) == 0).then(|| PartitionValues {
+                            values: (0..=rng.below(2)).map(|i| format!("v{i}")).collect(),
+                        }),
                         ..FileEntry::default()
                     })
                     .collect(),
@@ -1105,6 +1163,16 @@ mod tests {
                     actions: inner.encode_to_vec(),
                 })
             }
+            8 => Kind::SetPartitionSpec(SetPartitionSpec {
+                table_id,
+                fields: (0..rng.below(3))
+                    .map(|i| PartitionField {
+                        name: format!("p{i}"),
+                        expression: format!("e{}", rng.below(2)),
+                        column: format!("c{}", rng.below(2)),
+                    })
+                    .collect(),
+            }),
             _ => {
                 let other = format!("t{}", rng.below(4));
                 let mut footprint = vec![table_id, other];
@@ -1620,6 +1688,179 @@ mod tests {
             .apply(&one(resolve("x", &["a"], true)))
             .expect("resolve after the checkpoint");
         assert_eq!(rebuilt.tables["a"].seq, 5);
+    }
+
+    fn spec(table_id: &str, fields: &[(&str, &str)]) -> Action {
+        Action::new(Kind::SetPartitionSpec(SetPartitionSpec {
+            table_id: table_id.into(),
+            fields: fields
+                .iter()
+                .map(|(name, expression)| PartitionField {
+                    name: (*name).into(),
+                    expression: (*expression).into(),
+                    column: "c".into(),
+                })
+                .collect(),
+        }))
+    }
+
+    fn tagged(table_id: &str, snapshot: &str, path: &str, values: &[&str]) -> Action {
+        Action::new(Kind::AddFiles(AddFiles {
+            table_id: table_id.into(),
+            snapshot_id: snapshot.into(),
+            files: vec![FileEntry {
+                path: path.into(),
+                rows: 1,
+                partition: Some(PartitionValues {
+                    values: values.iter().map(ToString::to_string).collect(),
+                }),
+                ..FileEntry::default()
+            }],
+            upsert: false,
+        }))
+    }
+
+    const HOUR: (&str, &str) = ("hour", "date_trunc('hour', timestamp)");
+    const TENANT: (&str, &str) = ("tenant", "bucket(64, tenant_id)");
+
+    /// A partition spec is set while the table holds no rows, states the same
+    /// fields again without change (as a checkpoint does), and is never
+    /// changed, emptied or added to a table that already holds rows, whose
+    /// files were not split by its fields.
+    #[test]
+    fn a_partition_spec_is_set_while_the_table_is_empty_and_never_changed() {
+        let mut state = DatasetState::default();
+        state
+            .apply(&Record {
+                committed_unix_ms: 0,
+                actions: vec![create_at("t"), spec("t", &[HOUR, TENANT])],
+            })
+            .expect("a spec in the record that creates the table");
+        state
+            .apply(&one(spec("t", &[HOUR, TENANT])))
+            .expect("the same spec again");
+        let fields = state.tables["t"]
+            .partition_spec
+            .as_deref()
+            .map(|fields| fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>());
+        assert_eq!(fields, Some(vec!["hour", "tenant"]));
+        let set = state.clone();
+
+        for (fields, expected) in [
+            (&[HOUR][..], "the partition spec is never changed once set"),
+            (
+                &[TENANT, HOUR][..],
+                "the partition spec is never changed once set",
+            ),
+            (&[][..], "a partition spec has at least one field"),
+        ] {
+            let outcome = state.apply(&one(spec("t", fields)));
+            assert!(refused_as(&outcome, expected), "{fields:?}: {outcome:?}");
+        }
+        assert_eq!(state, set);
+
+        state.apply(&one(create_at("v"))).expect("create v");
+        let unnamed_column = Action::new(Kind::SetPartitionSpec(SetPartitionSpec {
+            table_id: "v".into(),
+            fields: vec![PartitionField {
+                name: "hour".into(),
+                expression: "date_trunc('hour', ts)".into(),
+                column: String::new(),
+            }],
+        }));
+        let outcome = state.apply(&one(unnamed_column));
+        assert!(
+            refused_as(&outcome, "a partition field names the column it reads"),
+            "{outcome:?}"
+        );
+        assert_eq!(state.tables["v"].partition_spec, None);
+
+        state.apply(&one(create_at("u"))).expect("create u");
+        state
+            .apply(&one(files("u", "s", &["a"])))
+            .expect("an unsplit file");
+        let late = state.apply(&one(spec("u", &[HOUR])));
+        assert!(
+            refused_as(
+                &late,
+                "a partition spec is set only while the table holds no rows"
+            ),
+            "{late:?}"
+        );
+        assert_eq!(state.tables["u"].partition_spec, None);
+    }
+
+    /// A file records exactly one value per field of its table's spec; a table
+    /// with no spec takes no values, and a file with none (rows not split by
+    /// partition) is accepted and kept without values.
+    #[test]
+    fn a_file_records_one_value_per_field_of_its_tables_spec() {
+        let mut state = DatasetState::default();
+        state.apply(&one(create_at("plain"))).expect("create plain");
+        let unpartitioned = state.apply(&one(tagged("plain", "s", "a", &["v1.i64.v31"])));
+        assert!(
+            refused_as(
+                &unpartitioned,
+                "file a of snapshot s records 1 partition values for a spec of 0 fields"
+            ),
+            "{unpartitioned:?}"
+        );
+
+        state
+            .apply(&Record {
+                committed_unix_ms: 0,
+                actions: vec![create_at("t"), spec("t", &[HOUR, TENANT])],
+            })
+            .expect("create t");
+        let values = ["v1.ts_ns.v31", "v1.i64.v37"];
+        state
+            .apply(&one(tagged("t", "s", "a", &values)))
+            .expect("one value per field");
+        let short = state.apply(&one(tagged("t", "s", "b", &values[..1])));
+        assert!(
+            refused_as(
+                &short,
+                "file b of snapshot s records 1 partition values for a spec of 2 fields"
+            ),
+            "{short:?}"
+        );
+        state
+            .apply(&one(files("t", "s", &["c"])))
+            .expect("a file with no values");
+
+        let table = &state.tables["t"];
+        let recorded = |path: &str| {
+            table
+                .files
+                .get(&(Arc::from("s"), Arc::from(path)))
+                .map(|file| file.partition.clone())
+        };
+        assert_eq!(
+            recorded("a"),
+            Some(Some(PartitionValues {
+                values: values.iter().map(ToString::to_string).collect()
+            }))
+        );
+        assert_eq!(recorded("b"), None, "the refused file is not stored");
+        assert_eq!(recorded("c"), Some(None));
+    }
+
+    /// The spec is part of a table's identity, so a transaction across
+    /// datasets, which may change only data, cannot carry it.
+    #[test]
+    fn a_prepared_transaction_cannot_set_a_partition_spec() {
+        let mut state = DatasetState::default();
+        state.apply(&one(create("a"))).expect("create a");
+        let outcome = state.apply(&one(prepare("x", &["a"], vec![spec("a", &[HOUR])])));
+        assert!(
+            refused_as(
+                &outcome,
+                "SetPartitionSpec changes a table of its footprint and no table's identity"
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(state.tables["a"].partition_spec, None);
+        assert!(state.prepared.is_empty());
     }
 
     /// Applying in place restores what a refused record changed: after every

@@ -202,6 +202,9 @@ jobs:
         with:
           username: ${{ vars.DOCKERHUB_ORGANIZATION }}
 
+      - name: Configure apt mirrors
+        uses: $/.github/actions/configure-apt
+
       - name: Install the AWS CLI
         uses: $/.github/actions/install-aws-cli
 
