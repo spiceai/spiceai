@@ -99,18 +99,62 @@ use datafusion_table_providers::util::on_conflict::OnConflict;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-test_with_backends!(json_keys_over_files_and_inline_rows);
-test_with_backends!(json_keys_over_files_and_memory_tier);
-test_with_backends!(json_keys_over_a_table_widened_after_its_files);
-test_with_backends!(json_keys_stored_by_every_write_path);
-test_with_backends!(json_keys_stored_in_cold_tier_files);
-test_with_backends!(json_key_answers_stored_in_some_files_and_not_others);
-test_with_backends!(json_key_group_by_reads_stored_dictionaries);
-test_with_backends!(json_key_group_by_reads_dictionaries_of_values_in_runs);
-test_with_backends!(plain_group_by_reads_stored_dictionaries);
-test_with_backends!(plain_group_by_reads_stored_dictionaries_without_cached_footers);
-test_with_backends!(plain_group_by_keeps_its_column_statistics);
-test_with_backends!(plain_group_by_keeps_a_maintained_aggregate);
+/// Registers `test_fn` on the object-native metastore, the only one whose tables
+/// store JSON key columns and write repeating strings as dictionaries, with its
+/// location on local disk so the checks below can open a table's data files
+/// ([`TestFixture::local_data_dir`]). The generated test is named
+/// `<test_fn>_object_native`.
+macro_rules! test_on_object_native {
+    ($test_fn:ident) => {
+        paste::paste! {
+            #[test]
+            fn [<$test_fn _object_native>]() -> Result<(), String> {
+                common::run_object_native_on_local_disk_blocking($test_fn)
+            }
+        }
+    };
+}
+
+test_on_object_native!(json_keys_over_files_and_inline_rows);
+test_on_object_native!(json_keys_over_files_and_memory_tier);
+test_on_object_native!(json_keys_over_a_table_widened_after_its_files);
+test_on_object_native!(json_keys_stored_by_every_write_path);
+test_with_backends!(cold_tier_files_of_a_sqlite_table_store_no_json_keys);
+test_on_object_native!(json_key_answers_stored_in_some_files_and_not_others);
+test_on_object_native!(json_key_group_by_reads_stored_dictionaries);
+test_on_object_native!(json_key_group_by_reads_dictionaries_of_values_in_runs);
+test_on_object_native!(plain_group_by_reads_stored_dictionaries);
+test_on_object_native!(plain_group_by_reads_stored_dictionaries_without_cached_footers);
+test_on_object_native!(plain_group_by_keeps_its_column_statistics);
+test_on_object_native!(plain_group_by_keeps_a_maintained_aggregate);
+
+/// `CayenneTableProviderBuilder::new` for a table in `fixture`'s data store.
+fn builder_on(
+    fixture: &TestFixture,
+    catalog: Arc<dyn MetadataCatalog>,
+    runtime_env: Arc<RuntimeEnv>,
+) -> CayenneTableProviderBuilder {
+    match &fixture.data_store.config {
+        Some(config) => common::table_builder_on_store(catalog, runtime_env, config.clone()),
+        None => CayenneTableProviderBuilder::new(catalog, runtime_env),
+    }
+}
+
+/// `CayenneTableProvider::create_table` over `fixture`'s catalog, for a table in
+/// its data store.
+async fn create_table(
+    fixture: &TestFixture,
+    options: CreateTableOptions,
+    runtime_env: Arc<RuntimeEnv>,
+) -> TestResult<CayenneTableProvider> {
+    Ok(builder_on(
+        fixture,
+        Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+        runtime_env,
+    )
+    .create(options)
+    .await?)
+}
 
 /// Queries over table `{t}`, each compared across the three ways it is run.
 const QUERIES: &[&str] = &[
@@ -316,14 +360,14 @@ fn plain_rows(
 async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestResult {
     let schema = plain_schema();
     let create = |name: &str| {
-        CayenneTableProvider::create_table(
-            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+        create_table(
+            &fixture,
             CreateTableOptions {
                 table_name: name.to_string(),
                 schema: Arc::clone(&schema),
                 primary_key: vec![],
                 on_conflict: None,
-                base_path: fixture.data_path.join(name).to_string_lossy().to_string(),
+                base_path: fixture.data_store.base_path(name),
                 partition_column: None,
                 vortex_config: VortexConfig {
                     compaction_background_interval_ms: 3_600_000,
@@ -336,10 +380,12 @@ async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestR
     // The encoding of each chunk of `column` in the files under the table
     // directory `name` that are not in `before`.
     let encodings_of = |name: &str, column: &str, before: &BTreeSet<PathBuf>| {
-        let dir = fixture.data_path.join(name);
+        let name = name.to_string();
         let column = column.to_string();
         let before = before.clone();
+        let fixture = &fixture;
         async move {
+            let dir = fixture.local_data_dir(&name).await?;
             let mut encodings = BTreeSet::new();
             for path in vortex_files(&dir).await? {
                 if before.contains(&path) {
@@ -463,10 +509,11 @@ async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestR
         );
         RecordBatch::try_new(Arc::clone(&schema), columns)?
     };
-    let before: BTreeSet<PathBuf> = vortex_files(&fixture.data_path.join("plain_dictionaries"))
-        .await?
-        .into_iter()
-        .collect();
+    let before: BTreeSet<PathBuf> =
+        vortex_files(&fixture.local_data_dir("plain_dictionaries").await?)
+            .await?
+            .into_iter()
+            .collect();
     common::insert_batch(&table, distinct.clone()).await?;
     let encodings = encodings_of("plain_dictionaries", "service", &before).await?;
     assert!(
@@ -524,7 +571,7 @@ async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestR
         RecordBatch::try_new(Arc::clone(&schema), columns)?
     };
     let before: BTreeSet<PathBuf> =
-        vortex_files(&fixture.data_path.join("plain_dictionaries_large"))
+        vortex_files(&fixture.local_data_dir("plain_dictionaries_large").await?)
             .await?
             .into_iter()
             .collect();
@@ -592,14 +639,14 @@ async fn plain_group_by_reads_stored_dictionaries_without_cached_footers(
     let schema = plain_schema();
     let writer_env = Arc::new(RuntimeEnv::default());
     let table = Arc::new(
-        CayenneTableProvider::create_table(
-            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+        create_table(
+            &fixture,
             CreateTableOptions {
                 table_name: name.to_string(),
                 schema: Arc::clone(&schema),
                 primary_key: vec![],
                 on_conflict: None,
-                base_path: fixture.data_path.join(name).to_string_lossy().to_string(),
+                base_path: fixture.data_store.base_path(name),
                 partition_column: None,
                 vortex_config: VortexConfig {
                     compaction_background_interval_ms: 3_600_000,
@@ -615,7 +662,7 @@ async fn plain_group_by_reads_stored_dictionaries_without_cached_footers(
     let second = plain_rows(3000..6000, 62, &owned(&SERVICES_SECOND))?;
     common::insert_batch(&table, first.clone()).await?;
     common::insert_batch(&table, second.clone()).await?;
-    let files = vortex_files(&fixture.data_path.join(name)).await?;
+    let files = vortex_files(&fixture.local_data_dir(name).await?).await?;
     assert_eq!(
         files.len(),
         2,
@@ -661,7 +708,8 @@ async fn plain_group_by_reads_stored_dictionaries_without_cached_footers(
     catalog.init().await?;
     let reader_env = Arc::new(RuntimeEnv::default());
     let reopened = Arc::new(
-        CayenneTableProviderBuilder::new(
+        builder_on(
+            &fixture,
             Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
             Arc::clone(&reader_env),
         )
@@ -733,14 +781,14 @@ async fn plain_group_by_keeps_its_column_statistics(fixture: TestFixture) -> Tes
 
     let schema = plain_schema();
     let create = |name: &str| {
-        CayenneTableProvider::create_table(
-            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+        create_table(
+            &fixture,
             CreateTableOptions {
                 table_name: name.to_string(),
                 schema: Arc::clone(&schema),
                 primary_key: vec![],
                 on_conflict: None,
-                base_path: fixture.data_path.join(name).to_string_lossy().to_string(),
+                base_path: fixture.data_store.base_path(name),
                 partition_column: None,
                 vortex_config: VortexConfig {
                     compaction_background_interval_ms: 3_600_000,
@@ -765,7 +813,7 @@ async fn plain_group_by_keeps_its_column_statistics(fixture: TestFixture) -> Tes
     joined.drain_in_flight_maintenance().await?;
     for column in ["service", "level"] {
         let mut encodings = BTreeSet::new();
-        for path in vortex_files(&fixture.data_path.join("grouped_statistics")).await? {
+        for path in vortex_files(&fixture.local_data_dir("grouped_statistics").await?).await? {
             for chunk in column_chunks(&path)
                 .await?
                 .get(column)
@@ -1130,7 +1178,8 @@ async fn plain_group_by_keeps_a_maintained_aggregate(fixture: TestFixture) -> Te
 
     let schema = plain_schema();
     let table = Arc::new(
-        CayenneTableProviderBuilder::new(
+        builder_on(
+            &fixture,
             Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
             shared_runtime_env(),
         )
@@ -1149,11 +1198,7 @@ async fn plain_group_by_keeps_a_maintained_aggregate(fixture: TestFixture) -> Te
             on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
                 "id".to_string(),
             ]))),
-            base_path: fixture
-                .data_path
-                .join("plain_maintained")
-                .to_string_lossy()
-                .to_string(),
+            base_path: fixture.data_store.base_path("plain_maintained"),
             partition_column: None,
             vortex_config: VortexConfig {
                 cdc_durability: CdcDurability::Memory,
@@ -1177,7 +1222,7 @@ async fn plain_group_by_keeps_a_maintained_aggregate(fixture: TestFixture) -> Te
         "precondition: the rows must move into files"
     );
     let mut encodings = BTreeSet::new();
-    for path in vortex_files(&fixture.data_path.join("plain_maintained")).await? {
+    for path in vortex_files(&fixture.local_data_dir("plain_maintained").await?).await? {
         for chunk in column_chunks(&path)
             .await?
             .get("service")
@@ -1994,14 +2039,14 @@ fn oracle(schema: &SchemaRef, batches: Vec<RecordBatch>) -> TestResult<MemTable>
 async fn json_keys_over_files_and_inline_rows(fixture: TestFixture) -> TestResult {
     let schema = base_schema();
     let table = Arc::new(
-        CayenneTableProvider::create_table(
-            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+        create_table(
+            &fixture,
             CreateTableOptions {
                 table_name: "json_keys_inline".to_string(),
                 schema: Arc::clone(&schema),
                 primary_key: vec![],
                 on_conflict: None,
-                base_path: fixture.data_path.to_string_lossy().to_string(),
+                base_path: fixture.data_store.base_path("json_keys_inline"),
                 partition_column: None,
                 vortex_config: VortexConfig::default(),
             },
@@ -2040,7 +2085,8 @@ async fn json_keys_over_files_and_inline_rows(fixture: TestFixture) -> TestResul
 async fn json_keys_over_files_and_memory_tier(fixture: TestFixture) -> TestResult {
     let schema = base_schema();
     let table = Arc::new(
-        CayenneTableProviderBuilder::new(
+        builder_on(
+            &fixture,
             Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
             shared_runtime_env(),
         )
@@ -2051,11 +2097,7 @@ async fn json_keys_over_files_and_memory_tier(fixture: TestFixture) -> TestResul
             on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
                 "id".to_string(),
             ]))),
-            base_path: fixture
-                .data_path
-                .join("json_keys_memory")
-                .to_string_lossy()
-                .to_string(),
+            base_path: fixture.data_store.base_path("json_keys_memory"),
             partition_column: None,
             vortex_config: VortexConfig {
                 cdc_durability: CdcDurability::Memory,
@@ -2091,7 +2133,8 @@ async fn json_keys_over_files_and_memory_tier(fixture: TestFixture) -> TestResul
         QUERIES,
     )
     .await?;
-    let stored = assert_stored_columns_exact(&fixture.data_path.join("json_keys_memory")).await?;
+    let stored =
+        assert_stored_columns_exact(&fixture.local_data_dir("json_keys_memory").await?).await?;
     assert!(
         !stored.storing.is_empty(),
         "the checkpoint's file must store key columns: {stored:?}"
@@ -2116,14 +2159,14 @@ async fn json_keys_over_a_table_widened_after_its_files(fixture: TestFixture) ->
     let schema = base_schema();
     let widened = widened_schema();
     let table = Arc::new(
-        CayenneTableProvider::create_table(
-            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+        create_table(
+            &fixture,
             CreateTableOptions {
                 table_name: "json_keys_widened".to_string(),
                 schema: Arc::clone(&schema),
                 primary_key: vec![],
                 on_conflict: None,
-                base_path: fixture.data_path.to_string_lossy().to_string(),
+                base_path: fixture.data_store.base_path("json_keys_widened"),
                 partition_column: None,
                 vortex_config: VortexConfig::default(),
             },
@@ -2723,16 +2766,15 @@ async fn assert_served_scan_reads_stored_values(
 async fn json_keys_stored_by_every_write_path(fixture: TestFixture) -> TestResult {
     let schema = base_schema();
     let widened = widened_schema();
-    let base_path = fixture.data_path.join("json_keys_writes");
     let table = Arc::new(
-        CayenneTableProvider::create_table(
-            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+        create_table(
+            &fixture,
             CreateTableOptions {
                 table_name: "json_keys_writes".to_string(),
                 schema: Arc::clone(&schema),
                 primary_key: vec![],
                 on_conflict: None,
-                base_path: base_path.to_string_lossy().to_string(),
+                base_path: fixture.data_store.base_path("json_keys_writes"),
                 partition_column: None,
                 vortex_config: VortexConfig {
                     // Two small files are a compaction's pick, whatever their bytes.
@@ -2746,6 +2788,7 @@ async fn json_keys_stored_by_every_write_path(fixture: TestFixture) -> TestResul
         )
         .await?,
     );
+    let base_path = fixture.local_data_dir("json_keys_writes").await?;
     let table_id = fixture
         .catalog
         .get_table("json_keys_writes")
@@ -2939,11 +2982,11 @@ async fn json_keys_stored_by_every_write_path(fixture: TestFixture) -> TestResul
     .await
 }
 
-/// Rows the warm tier promotes to cold-tier files, which store key and answer
-/// columns as every warm write does: the rewrite answers as the oracle does over
-/// them, each stored column is exact, and the served scan reads stored answers
-/// from the cold files.
-async fn json_keys_stored_in_cold_tier_files(fixture: TestFixture) -> TestResult {
+/// Rows the warm tier of a table on the SQLite metastore promotes to cold-tier
+/// files, which store no key or answer columns, as the files of the builds
+/// before them: the rewrite answers as the oracle does over them, and the
+/// served scan reads no stored answer.
+async fn cold_tier_files_of_a_sqlite_table_store_no_json_keys(fixture: TestFixture) -> TestResult {
     let schema = base_schema();
     let cold_dir = fixture.temp_dir.path().join("json_keys_cold_tier");
     tokio::fs::create_dir_all(&cold_dir).await?;
@@ -3013,12 +3056,8 @@ async fn json_keys_stored_in_cold_tier_files(fixture: TestFixture) -> TestResult
     .await?;
     let stored = assert_stored_columns_exact(&cold_dir).await?;
     assert!(
-        stored.files >= 1 && !stored.answering.is_empty(),
-        "the cold files must store answer columns: {stored:?}"
-    );
-    assert!(
-        stored.dictionaries > 0 && stored.packed_answers > 0,
-        "no stored column of the cold files was held to its encoding: {stored:?}"
+        stored.files >= 1 && stored.storing.is_empty() && stored.answering.is_empty(),
+        "the cold files of a table on the SQLite metastore must store no JSON key column: {stored:?}"
     );
     // The served status query reads stored answers, and only the cold files hold
     // rows.
@@ -3027,9 +3066,9 @@ async fn json_keys_stored_in_cold_tier_files(fixture: TestFixture) -> TestResult
     let before = table.json_key_stored_answer_reads();
     sorted_rows(&served, &STATUS_BY_PATH.replace("{t}", "t")).await?;
     let read = table.json_key_stored_answer_reads() - before;
-    assert!(
-        read >= 1,
-        "the served scan read no stored answer from the cold files: {stored:?}"
+    assert_eq!(
+        read, 0,
+        "the served scan read stored answers from cold files that store none: {stored:?}"
     );
     Ok(())
 }
@@ -3041,16 +3080,15 @@ async fn json_keys_stored_in_cold_tier_files(fixture: TestFixture) -> TestResult
 /// file's answers and the second's text.
 async fn json_key_answers_stored_in_some_files_and_not_others(fixture: TestFixture) -> TestResult {
     let schema = base_schema();
-    let base_path = fixture.data_path.join("json_key_answers_mixed");
     let table = Arc::new(
-        CayenneTableProvider::create_table(
-            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+        create_table(
+            &fixture,
             CreateTableOptions {
                 table_name: "json_key_answers_mixed".to_string(),
                 schema: Arc::clone(&schema),
                 primary_key: vec![],
                 on_conflict: None,
-                base_path: base_path.to_string_lossy().to_string(),
+                base_path: fixture.data_store.base_path("json_key_answers_mixed"),
                 partition_column: None,
                 vortex_config: VortexConfig {
                     compaction_background_interval_ms: 3_600_000,
@@ -3061,6 +3099,7 @@ async fn json_key_answers_stored_in_some_files_and_not_others(fixture: TestFixtu
         )
         .await?,
     );
+    let base_path = fixture.local_data_dir("json_key_answers_mixed").await?;
     let table_id = fixture
         .catalog
         .get_table("json_key_answers_mixed")
@@ -3159,16 +3198,15 @@ async fn json_key_group_by_reads_dictionaries_of_values_in_runs(
 ) -> TestResult {
     let schema = base_schema();
     let name = "json_key_runs";
-    let base_path = fixture.data_path.join(name);
     let table = Arc::new(
-        CayenneTableProvider::create_table(
-            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+        create_table(
+            &fixture,
             CreateTableOptions {
                 table_name: name.to_string(),
                 schema: Arc::clone(&schema),
                 primary_key: vec![],
                 on_conflict: None,
-                base_path: base_path.to_string_lossy().to_string(),
+                base_path: fixture.data_store.base_path(name),
                 partition_column: None,
                 vortex_config: VortexConfig {
                     compaction_background_interval_ms: 3_600_000,
@@ -3179,6 +3217,7 @@ async fn json_key_group_by_reads_dictionaries_of_values_in_runs(
         )
         .await?,
     );
+    let base_path = fixture.local_data_dir(name).await?;
     // Two appends of six exports of 5,000 records each: every 8,192-row block
     // holds two or three runs of a few pods.
     let first = rows(&schema, 0..30_000, &resource_documents(0, 6, 5_000), None)?;
@@ -3239,14 +3278,14 @@ async fn json_key_group_by_reads_dictionaries_of_values_in_runs(
 async fn json_key_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestResult {
     let schema = base_schema();
     let create = |name: &str| {
-        CayenneTableProvider::create_table(
-            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+        create_table(
+            &fixture,
             CreateTableOptions {
                 table_name: name.to_string(),
                 schema: Arc::clone(&schema),
                 primary_key: vec![],
                 on_conflict: None,
-                base_path: fixture.data_path.join(name).to_string_lossy().to_string(),
+                base_path: fixture.data_store.base_path(name),
                 partition_column: None,
                 vortex_config: VortexConfig {
                     compaction_background_interval_ms: 3_600_000,

@@ -1327,12 +1327,14 @@ async fn test_large_inline_entry_is_stored_compressed(
 
     drop(table);
     let ctx2 = SessionContext::new();
-    let reopened = cayenne::CayenneTableProviderBuilder::new(
-        Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
-        ctx2.runtime_env(),
-    )
-    .open("rt_compressed")
-    .await?;
+    let reopened = fixture
+        .data_store
+        .open(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            ctx2.runtime_env(),
+            "rt_compressed",
+        )
+        .await?;
     ctx2.register_table("rt_compressed", Arc::new(reopened))?;
     let got = collect_sorted(&ctx2, "SELECT id, body FROM rt_compressed ORDER BY id").await?;
     let got_ids = got
