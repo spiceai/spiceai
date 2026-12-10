@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+# Copyright 2024-2026 The Spice.ai OSS Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Tests for check_column_names.py: each rule fails on the input it guards."""
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_column_names as guard  # noqa: E402
+
+DF = "use datafusion::logical_expr::col;\n"
+
+
+class FlaggedTest(unittest.TestCase):
+    def flagged(self, text):
+        return [line for line, _ in guard.findings(text)]
+
+    def test_variable_argument(self):
+        self.assertEqual(self.flagged(DF + "fn f(n: &str) { col(n); }\n"), [2])
+
+    def test_uppercase_literal(self):
+        self.assertEqual(self.flagged(DF + 'fn f() { col("Id"); }\n'), [2])
+
+    def test_column_argument(self):
+        self.assertEqual(self.flagged(DF + "fn f(c: Column) { col(c); }\n"), [2])
+
+    def test_qualified_call_without_import(self):
+        self.assertEqual(self.flagged("fn f(n: &str) { datafusion::logical_expr::col(n); }\n"), [1])
+
+    def test_multi_line_call(self):
+        self.assertEqual(self.flagged(DF + "fn f(n: &str) {\n    col(\n        n,\n    );\n}\n"), [3])
+
+    def test_call_after_url_literal_on_same_line(self):
+        self.assertEqual(self.flagged(DF + 'fn f(n: &str) { let u = "s3://b"; col(n); }\n'), [2])
+
+    def test_glob_import(self):
+        self.assertEqual(self.flagged("use datafusion::prelude::*;\nfn f(n: &str) { col(n); }\n"), [2])
+
+
+class NotFlaggedTest(unittest.TestCase):
+    def flagged(self, text):
+        return guard.findings(text)
+
+    def test_lowercase_literal(self):
+        self.assertEqual(self.flagged(DF + 'fn f() { col("id"); }\n'), [])
+
+    def test_physical_two_argument_col(self):
+        self.assertEqual(self.flagged(DF + "fn f(n: &str, s: &Schema) { col(n, s); }\n"), [])
+
+    def test_cfg_all_test_module(self):
+        self.assertEqual(
+            self.flagged(DF + '#[cfg(all(test, feature = "x"))]\nmod tests {\n    fn f(n: &str) { col(n); }\n}\n'), []
+        )
+
+    def test_test_module(self):
+        text = DF + "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn b(n: &str) { col(n); }\n}\n"
+        self.assertEqual(self.flagged(text), [])
+
+    def test_other_crates_col(self):
+        self.assertEqual(self.flagged("use vortex::expr::col;\nfn f(n: &str) { col(n); }\n"), [])
+
+    def test_ident(self):
+        self.assertEqual(self.flagged(DF + "fn f(n: &str) { ident(n); }\n"), [])
+
+    def test_comment(self):
+        self.assertEqual(self.flagged(DF + "// col(n) lowercases\nfn f() {}\n"), [])
+
+
+class PathTest(unittest.TestCase):
+    def test_test_paths_are_skipped(self):
+        for name in ("crates/a/tests/x.rs", "crates/a/benches/x.rs", "crates/a/src/tests.rs", "crates/a/src/x_tests.rs"):
+            self.assertTrue(guard.is_test_path(Path(name)), name)
+        self.assertFalse(guard.is_test_path(Path("crates/a/src/x.rs")))
+
+
+if __name__ == "__main__":
+    unittest.main()

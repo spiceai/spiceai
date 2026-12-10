@@ -1,0 +1,73 @@
+name: acceleration-dml-mixed-case
+duration: 5s
+description: >
+  On a Cayenne acceleration whose column names have uppercase letters (`Id`,
+  `Val`, `CreatedAt`), UPDATE, an UPDATE of the key, and DELETE change the rows
+  PostgreSQL changes for the same statements, and time retention on
+  `CreatedAt` keeps the rows inside the period and the rows with no time, in
+  Cayenne file, object-native and memory mode.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  cayenne-file: cayenne-file
+  cayenne-file-object-native: cayenne-file-object-native
+  cayenne-memory: cayenne-memory
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: acceleration-dml-mixed-case
+  datasets:
+    - from: postgres:public.mixed
+      name: mixed
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, refresh_mode: full, write_mode: acceleration, primary_key: Id }
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      time_column: CreatedAt
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        refresh_mode: full
+        retention_period: 30d
+        retention_check_enabled: true
+        retention_check_interval: 1s
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE mixed ("Id" bigint PRIMARY KEY, "Val" bigint NOT NULL, "Name" text);
+        INSERT INTO mixed VALUES (1, 100, 'a'), (2, 200, 'b'), (3, 300, 'c'), (4, 400, 'd');
+        CREATE TABLE model AS SELECT * FROM mixed;
+        CREATE TABLE events ("Id" bigint, "CreatedAt" timestamptz);
+        INSERT INTO events VALUES (1, now()), (2, now() - interval '60 days'), (3, NULL);
+  - start: {}
+  - query: 'SELECT * FROM mixed ORDER BY 1'
+    oracle-sql: 'SELECT * FROM model ORDER BY 1'
+    eventually: 30s
+
+  - spice-exec: 'UPDATE mixed SET "Val" = "Val" + 1 WHERE "Id" = 1'
+  - source-exec: { src: 'UPDATE model SET "Val" = "Val" + 1 WHERE "Id" = 1' }
+  - query: 'SELECT * FROM mixed ORDER BY 1'
+    oracle-sql: 'SELECT * FROM model ORDER BY 1'
+
+  - spice-exec: 'UPDATE mixed SET "Id" = 10 WHERE "Id" = 3'
+  - source-exec: { src: 'UPDATE model SET "Id" = 10 WHERE "Id" = 3' }
+  - query: 'SELECT * FROM mixed ORDER BY 1'
+    oracle-sql: 'SELECT * FROM model ORDER BY 1'
+
+  - spice-exec: 'DELETE FROM mixed WHERE "Id" = 2'
+  - source-exec: { src: 'DELETE FROM model WHERE "Id" = 2' }
+  - query: 'SELECT * FROM mixed ORDER BY 1'
+    oracle-sql: 'SELECT * FROM model ORDER BY 1'
+
+  - query: 'SELECT "Id", "CreatedAt" IS NULL AS no_time FROM events ORDER BY 1'
+    oracle-sql: 'SELECT "Id", "CreatedAt" IS NULL AS no_time FROM events WHERE "CreatedAt" >= now() - interval ''30 days'' OR "CreatedAt" IS NULL ORDER BY 1'
+    eventually: 30s

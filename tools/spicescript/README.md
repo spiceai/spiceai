@@ -983,15 +983,18 @@ Spice's own readers. For example:
       table: orders
       rows: 2000000
       seed: 7
-      primary-key: o_id
+      primary-key: OrderId
       columns:                                     # a list: the table keeps this order
-        - { name: o_id,   sequence: 1 }
+        - { name: OrderId, sequence: 1 }
         - { name: cust,   int: [1, 50000] }
         - { name: status, choice: [O, F, P] }
         - { name: total,  decimal: { range: [0, 10000], scale: 2 }, nulls: 0.01 }
         - { name: placed, timestamp: ['2024-01-01', '2025-01-01'] }
         - { name: note,   text: [5, 40], nulls: 0.1 }
 ```
+
+The generator quotes column names in each source's dialect (double quotes,
+backticks for MySQL and ClickHouse), so `OrderId` keeps its case.
 
 Kinds: `sequence`, `int`, `bigint`, `float`, `decimal`, `choice`, `text`,
 `bool` (probability of true), `date`, `timestamp`; any column takes `nulls`.

@@ -55712,7 +55712,7 @@ impl TableProvider for CayenneTableProvider {
             if let Some(expr) = assignment_by_col.get(col_name.as_str()) {
                 proj_exprs.push((*expr).clone().alias(col_name));
             } else {
-                proj_exprs.push(datafusion_expr::col(col_name));
+                proj_exprs.push(datafusion_expr::ident(col_name));
             }
         }
         plan = datafusion_expr::LogicalPlanBuilder::from(plan)
