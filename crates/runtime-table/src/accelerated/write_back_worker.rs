@@ -84,7 +84,7 @@ limitations under the License.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow::array::{Array, ArrayRef};
 use arrow::record_batch::RecordBatch;
@@ -98,6 +98,7 @@ use datafusion::scalar::ScalarValue;
 use opentelemetry::KeyValue;
 use parking_lot::Mutex;
 use runtime_metrics::acceleration as metrics;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use util::fibonacci_backoff::FibonacciBackoffBuilder;
 use util::tracers::SpacedTracer;
@@ -115,6 +116,13 @@ const CLAIM_BATCH: usize = 1024;
 /// Idle poll interval when the dirty set is empty (not a failure — the error
 /// backoff must not grow on empty polls).
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the backlog gauge re-counts when nothing signalled a change. A
+/// backstop only: a commit and a delivery each signal the gauge, so this bounds
+/// how long a change that signalled nothing (a failed count, a marker written
+/// outside a commit this process saw) stays unpublished.
+const BACKLOG_RECOUNT_INTERVAL: Duration = Duration::from_secs(10);
+/// How often the backlog gauge retries a count that failed.
+const BACKLOG_RECOUNT_RETRY: Duration = Duration::from_secs(1);
 /// How often a delivery stall repeats its explanation. Long enough that a stall
 /// does not flood the log at the poll interval, short enough that an operator
 /// reading logs finds the reason without waiting.
@@ -196,9 +204,84 @@ pub(crate) struct WriteBackWorker {
     /// why the backlog is not falling, so the message repeats on an interval
     /// rather than once.
     withheld_tracer: SpacedTracer,
-    /// The backlog gauge's label set, built once.
+    /// Publishes the backlog gauge. Cloned into the gauge task [`Self::run`]
+    /// drives next to delivery, so the gauge never waits on a delivery attempt.
+    gauge: BacklogGauge,
+    /// Wakes the gauge task after a delivery pass that may have cleared markers.
+    backlog_changed: Arc<Notify>,
+}
+
+/// Publishes one dataset's `dataset_acceleration_write_back_pending_keys`.
+///
+/// The gauge is a count of the durable `cayenne_pending_write_back` markers,
+/// taken from the catalog, never a number the delivery loop keeps. A commit
+/// records its markers and signals; a delivery clears markers and signals; each
+/// signal makes [`Self::keep_current`] re-count. Delivery is a separate loop
+/// because one attempt can block for the source's connection-pool timeout, and
+/// the gauge must read the backlog (not zero) for that whole time.
+#[derive(Clone)]
+struct BacklogGauge {
+    provider: Arc<CayenneTableProvider>,
+    dataset_name: String,
+    /// The gauge's label set, built once.
     dataset_labels: [KeyValue; 1],
-    gauge_owner: Arc<WriteBackGaugeOwner>,
+    owner: Arc<WriteBackGaugeOwner>,
+}
+
+impl BacklogGauge {
+    /// Publish an already-known undelivered-marker backlog for this dataset.
+    fn publish(&self, pending: i64) {
+        let owners = WRITE_BACK_GAUGE_OWNERS.lock();
+        if !owners.is_current(&self.dataset_name, &self.owner) {
+            return;
+        }
+        metrics::WRITE_BACK_PENDING_KEYS.record(pending, &self.dataset_labels);
+    }
+
+    /// Count this dataset's undelivered markers and publish them.
+    ///
+    /// A delivery that can never succeed surfaces only as a backlog that never
+    /// falls, so the count is taken whatever delivery is doing — that is the state
+    /// the gauge exists to make visible.
+    async fn count_and_publish(&self) -> bool {
+        match self.provider.dirty_key_count().await {
+            Ok(pending) => {
+                self.publish(pending);
+                true
+            }
+            Err(e) => {
+                tracing::debug!(
+                    dataset = %self.dataset_name,
+                    error = %e,
+                    "durable write-back: could not read the undelivered-marker backlog for the gauge"
+                );
+                false
+            }
+        }
+    }
+
+    /// Keep the gauge equal to the durable backlog until aborted.
+    ///
+    /// Counts once on start, so a backlog that survived a restart is visible
+    /// before the first delivery attempt returns, then again on every signal.
+    /// `Notify::notify_one` leaves a permit when no one is waiting, so a commit
+    /// that lands mid-count triggers another count rather than being lost, and
+    /// the count that follows a commit always sees that commit's markers: they are
+    /// durable before the commit signals.
+    async fn keep_current(self, commits: Arc<Notify>, delivered: Arc<Notify>) {
+        loop {
+            let wait = if self.count_and_publish().await {
+                BACKLOG_RECOUNT_INTERVAL
+            } else {
+                BACKLOG_RECOUNT_RETRY
+            };
+            tokio::select! {
+                () = commits.notified() => {}
+                () = delivered.notified() => {}
+                () = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
 }
 
 impl WriteBackWorker {
@@ -211,7 +294,7 @@ impl WriteBackWorker {
     pub(crate) fn start(mut self) -> JoinHandle<()> {
         WRITE_BACK_GAUGE_OWNERS
             .lock()
-            .register(&self.dataset_name, &self.gauge_owner);
+            .register(&self.dataset_name, &self.gauge.owner);
         tokio::spawn(async move { self.run().await })
     }
 
@@ -272,58 +355,66 @@ impl WriteBackWorker {
             }
         }
 
+        let provider = Arc::new(provider);
+
         Ok(Self {
             claim_after: None,
             unreadable_first_pages: 0,
             withheld_tracer: SpacedTracer::new(WITHHELD_WARNING_INTERVAL),
-            provider: Arc::new(provider),
             federated,
             deliverer,
             pk_column,
-            dataset_labels: [KeyValue::new("dataset", dataset_name.clone())],
+            gauge: BacklogGauge {
+                provider: Arc::clone(&provider),
+                dataset_labels: [KeyValue::new("dataset", dataset_name.clone())],
+                dataset_name: dataset_name.clone(),
+                owner: Arc::new(WriteBackGaugeOwner),
+            },
+            backlog_changed: Arc::new(Notify::new()),
+            provider,
             dataset_name,
-            gauge_owner: Arc::new(WriteBackGaugeOwner),
         })
     }
 
+    /// Run delivery and the backlog gauge side by side until aborted.
+    ///
+    /// Side by side, not in sequence: a delivery attempt against an unreachable
+    /// source blocks for the connection-pool timeout, and the gauge has to keep
+    /// reporting the durable backlog through that wait. The gauge is also woken by
+    /// every committed write-back transaction, so it reads the new markers at
+    /// commit time.
     async fn run(&mut self) {
+        let commits = self.provider.write_back_commit_signal();
+        let gauge = self
+            .gauge
+            .clone()
+            .keep_current(commits, Arc::clone(&self.backlog_changed));
+        tokio::join!(gauge, self.deliver_forever());
+    }
+
+    async fn deliver_forever(&mut self) {
         // Infinite Fibonacci backoff on delivery ERRORS (delivery must never
         // permanently give up). Rebuilt after every successful pass so a
         // transient failure never leaves us stuck at a long delay, and never
         // advanced by an empty poll (an empty dirty set is not a failure).
         let mut backoff = FibonacciBackoffBuilder::new().max_retries(None).build();
-        let mut last_backlog_sample = None;
         loop {
             match self.deliver_batch().await {
                 Ok(pass) => {
                     // Success — reset the error backoff.
                     backoff = FibonacciBackoffBuilder::new().max_retries(None).build();
-                    if pass.claimed == 0 && pass.claimed_from_oldest {
-                        // Nothing claimed from the oldest marker on, which proves
-                        // the dirty set is empty — publish that without paying
-                        // for a count.
-                        self.publish_backlog(0);
-                        last_backlog_sample = Some(Instant::now());
-                        tokio::time::sleep(POLL_INTERVAL).await;
-                    } else if pass.claimed < CLAIM_BATCH || pass.delivered == 0 {
+                    if pass.delivered > 0 {
+                        // Delivered markers are cleared; the gauge re-counts.
+                        self.backlog_changed.notify_one();
+                    }
+                    if pass.claimed < CLAIM_BATCH || pass.delivered == 0 {
                         // The dirty set is drained, or this pass delivered nothing
                         // of what it claimed. Idle-poll either way — NOT an error,
                         // so the backoff stays reset, and a pass that delivers
                         // nothing must not spin: paging markers it cannot deliver
                         // at full tilt would burn a query, a scan and a plan per
                         // iteration for no delivery.
-                        if self.count_and_publish_backlog().await {
-                            last_backlog_sample = Some(Instant::now());
-                        }
                         tokio::time::sleep(POLL_INTERVAL).await;
-                    } else if last_backlog_sample
-                        .is_none_or(|sampled_at| sampled_at.elapsed() >= POLL_INTERVAL)
-                    {
-                        // A count scans the remaining dirty set, so sample at
-                        // most once per poll interval while full batches drain.
-                        if self.count_and_publish_backlog().await {
-                            last_backlog_sample = Some(Instant::now());
-                        }
                     }
                 }
                 Err(e) => {
@@ -333,42 +424,10 @@ impl WriteBackWorker {
                         error = %e,
                         "durable write-back delivery failed; retrying in {delay:?}"
                     );
-                    if self.count_and_publish_backlog().await {
-                        last_backlog_sample = Some(Instant::now());
-                    }
+                    // A pass can fail after clearing part of its claim.
+                    self.backlog_changed.notify_one();
                     tokio::time::sleep(delay).await;
                 }
-            }
-        }
-    }
-
-    /// Publish an already-known undelivered-marker backlog for this dataset.
-    fn publish_backlog(&self, pending: i64) {
-        let owners = WRITE_BACK_GAUGE_OWNERS.lock();
-        if !owners.is_current(&self.dataset_name, &self.gauge_owner) {
-            return;
-        }
-        metrics::WRITE_BACK_PENDING_KEYS.record(pending, &self.dataset_labels);
-    }
-
-    /// Count this dataset's undelivered markers and publish them.
-    ///
-    /// A delivery that can never succeed surfaces only as a backlog that never
-    /// falls, so the failing pass has to publish it too — that is the state the
-    /// gauge exists to make visible.
-    async fn count_and_publish_backlog(&self) -> bool {
-        match self.provider.dirty_key_count().await {
-            Ok(pending) => {
-                self.publish_backlog(pending);
-                true
-            }
-            Err(e) => {
-                tracing::debug!(
-                    dataset = %self.dataset_name,
-                    error = %e,
-                    "durable write-back: could not read the undelivered-marker backlog for the gauge"
-                );
-                false
             }
         }
     }
@@ -387,6 +446,7 @@ impl WriteBackWorker {
                 self.unreadable_first_pages = 0;
             }
             return Ok(PassOutcome {
+                #[cfg(test)]
                 claimed_from_oldest,
                 claimed: 0,
                 delivered: 0,
@@ -550,6 +610,7 @@ impl WriteBackWorker {
             None
         };
         Ok(PassOutcome {
+            #[cfg(test)]
             claimed_from_oldest,
             claimed: claimed.len(),
             delivered: deliverable.len(),
@@ -560,10 +621,10 @@ impl WriteBackWorker {
 impl Drop for WriteBackWorker {
     fn drop(&mut self) {
         let mut owners = WRITE_BACK_GAUGE_OWNERS.lock();
-        if owners.unregister(&self.dataset_name, &self.gauge_owner) {
+        if owners.unregister(&self.dataset_name, &self.gauge.owner) {
             // No live worker owns these labels. Synchronous gauges retain their
             // last value, so clear the removed dataset's stale backlog.
-            metrics::WRITE_BACK_PENDING_KEYS.record(0, &self.dataset_labels);
+            metrics::WRITE_BACK_PENDING_KEYS.record(0, &self.gauge.dataset_labels);
         }
     }
 }
@@ -587,6 +648,7 @@ fn pk_in_filter(pk_col: &str, values: &ArrayRef) -> DataFusionResult<Expr> {
 struct PassOutcome {
     /// Whether the claim started at the oldest marker rather than resuming past
     /// a page an earlier pass could not deliver.
+    #[cfg(test)]
     claimed_from_oldest: bool,
     /// Markers claimed.
     claimed: usize,
@@ -1043,10 +1105,22 @@ mod deliverer_tests {
         // backlog gauge; the owner stays unregistered rather than mutating the
         // process-wide owner stack from a test, and `Drop` treats an unregistered
         // owner as owning nothing.
+        make_named_worker("orders", provider, deliverer, federated)
+    }
+
+    /// As [`make_worker_with_federated`], for a dataset with its own name: the
+    /// gauge is process-wide and labelled by dataset, so a test that publishes it
+    /// needs a label no other test uses.
+    fn make_named_worker(
+        dataset_name: &str,
+        provider: CayenneTableProvider,
+        deliverer: Option<Arc<dyn WriteBackDeliverer>>,
+        federated: Arc<dyn TableProvider>,
+    ) -> WriteBackWorker {
         WriteBackWorker::new(
             provider,
             Arc::new(FederatedTable::new_unchecked(federated)),
-            "orders".to_string(),
+            dataset_name.to_string(),
             deliverer,
         )
         .expect("the fixture's key must be one the worker can deliver on")
@@ -1338,5 +1412,179 @@ mod deliverer_tests {
             remaining.is_empty(),
             "so no marker is stranded behind the cursor"
         );
+    }
+
+    /// A deliverer whose attempts wait on a gate and then succeed: stands in for a
+    /// source that cannot be reached, where one attempt blocks for the connection
+    /// pool's acquire timeout (30s) before failing.
+    struct GatedDeliverer {
+        gate: tokio::sync::Semaphore,
+        entered: std::sync::atomic::AtomicUsize,
+        delivered: std::sync::atomic::AtomicUsize,
+    }
+
+    impl GatedDeliverer {
+        fn closed() -> Arc<Self> {
+            Arc::new(Self {
+                gate: tokio::sync::Semaphore::new(0),
+                entered: std::sync::atomic::AtomicUsize::new(0),
+                delivered: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn open(&self) {
+            self.gate.add_permits(usize::MAX >> 4);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WriteBackDeliverer for GatedDeliverer {
+        fn conflict_key(&self) -> &[String] {
+            static KEY: std::sync::LazyLock<Vec<String>> =
+                std::sync::LazyLock::new(|| vec!["id".to_string()]);
+            &KEY
+        }
+
+        async fn deliver_upserts(
+            &self,
+            rows: Vec<RecordBatch>,
+            _read: data_connector_api::write_back::ReadFence,
+        ) -> DeliveryResult {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let _permit = self.gate.acquire().await.expect("gate stays open");
+            self.delivered.fetch_add(
+                rows.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                Ordering::SeqCst,
+            );
+            Ok(())
+        }
+    }
+
+    /// The published `dataset_acceleration_write_back_pending_keys` for `dataset`,
+    /// or `None` while nothing has been published for it.
+    fn published_backlog(dataset: &str) -> Option<i64> {
+        let registry = crate::accelerated::refresh_task::test_prometheus_registry();
+        for family in registry.gather() {
+            if family.name() != "dataset_acceleration_write_back_pending_keys" {
+                continue;
+            }
+            for series in family.get_metric() {
+                if series
+                    .get_label()
+                    .iter()
+                    .any(|label| label.name() == "dataset" && label.value() == dataset)
+                {
+                    #[expect(clippy::cast_possible_truncation)]
+                    return Some(series.get_gauge().value() as i64);
+                }
+            }
+        }
+        None
+    }
+
+    /// Wait until the gauge for `dataset` reads `expected`, failing after `within`.
+    async fn wait_for_backlog(dataset: &str, expected: i64, within: std::time::Duration) {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let seen = published_backlog(dataset);
+            if seen == Some(expected) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the gauge for {dataset} read {seen:?} instead of {expected} within {within:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The bug: the gauge was published only when a delivery attempt returned, and
+    /// an attempt against an unreachable source blocks for the pool's acquire
+    /// timeout, so it read 0 for that long after commits that were not delivered.
+    ///
+    /// Here the first delivery attempt is held open the whole time. The gauge must
+    /// still read the committed markers right after each commit, and fall to zero
+    /// once the held delivery completes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_gauge_counts_committed_markers_while_delivery_is_blocked() {
+        const DATASET: &str = "wb_gauge_commit_time";
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let provider = new_provider(&temp_dir).await;
+        let deliverer = GatedDeliverer::closed();
+        let worker = make_named_worker(
+            DATASET,
+            provider.clone_for_write_operations(),
+            Some(Arc::clone(&deliverer) as Arc<dyn WriteBackDeliverer>),
+            Arc::new(MemTable::try_new(orders_schema(), vec![vec![]]).expect("mem table")),
+        );
+        let handle = worker.start();
+        let quickly = std::time::Duration::from_secs(5);
+
+        wait_for_backlog(DATASET, 0, quickly).await;
+
+        insert_row(&provider, 1, "a").await;
+        wait_for_backlog(DATASET, 1, quickly).await;
+        insert_row(&provider, 2, "b").await;
+        insert_row(&provider, 3, "c").await;
+        wait_for_backlog(DATASET, 3, quickly).await;
+        // Delivery polls once a second; hold the check until an attempt is
+        // actually blocked in the source, then read the gauge again.
+        let deadline = tokio::time::Instant::now() + quickly;
+        while deliverer.entered.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "delivery never reached the source"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            published_backlog(DATASET),
+            Some(3),
+            "the gauge still reads the backlog while a delivery attempt is blocked"
+        );
+        assert_eq!(
+            deliverer.delivered.load(Ordering::SeqCst),
+            0,
+            "nothing was delivered yet"
+        );
+
+        deliverer.open();
+        wait_for_backlog(DATASET, 0, quickly).await;
+        assert_eq!(
+            deliverer.delivered.load(Ordering::SeqCst),
+            3,
+            "the three committed rows were delivered"
+        );
+
+        handle.abort();
+    }
+
+    /// A backlog that survives a restart is visible at start, before the first
+    /// delivery attempt (which can block for the pool timeout) returns.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_backlog_left_by_a_previous_run_is_published_at_start() {
+        const DATASET: &str = "wb_gauge_restart";
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let provider = new_provider(&temp_dir).await;
+        insert_row(&provider, 1, "a").await;
+        insert_row(&provider, 2, "b").await;
+
+        let deliverer = GatedDeliverer::closed();
+        let worker = make_named_worker(
+            DATASET,
+            provider.clone_for_write_operations(),
+            Some(Arc::clone(&deliverer) as Arc<dyn WriteBackDeliverer>),
+            Arc::new(MemTable::try_new(orders_schema(), vec![vec![]]).expect("mem table")),
+        );
+        let handle = worker.start();
+
+        wait_for_backlog(DATASET, 2, std::time::Duration::from_secs(5)).await;
+        assert_eq!(deliverer.delivered.load(Ordering::SeqCst), 0);
+
+        deliverer.open();
+        wait_for_backlog(DATASET, 0, std::time::Duration::from_secs(5)).await;
+
+        handle.abort();
     }
 }
