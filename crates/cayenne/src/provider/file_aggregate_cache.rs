@@ -1064,7 +1064,10 @@ mod tests {
             .unprovable(&a, &range(1))
             .expect("a's files, under the range they were found under");
         assert!(known.contains("a3.vortex", 1));
-        assert!(!known.contains("a3.vortex", 2), "another size is another file");
+        assert!(
+            !known.contains("a3.vortex", 2),
+            "another size is another file"
+        );
         assert!(!known.contains("b3.vortex", 1));
         assert!(
             seen.unprovable(&a, &range(2)).is_none(),

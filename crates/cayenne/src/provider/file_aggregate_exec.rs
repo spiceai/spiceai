@@ -199,12 +199,16 @@ impl Admission {
     fn consult(&self) -> bool {
         self.cache.consult(&self.shape, &self.ranges, |unprovable| {
             vortex_scan(&self.scan).is_some_and(|(config, _)| {
-                config.file_groups.iter().flat_map(FileGroup::iter).all(|split| {
-                    unprovable.contains(
-                        file_name(&split.object_meta.location),
-                        split.object_meta.size,
-                    )
-                })
+                config
+                    .file_groups
+                    .iter()
+                    .flat_map(FileGroup::iter)
+                    .all(|split| {
+                        unprovable.contains(
+                            file_name(&split.object_meta.location),
+                            split.object_meta.size,
+                        )
+                    })
             })
         })
     }
@@ -1022,9 +1026,9 @@ async fn classify_files(
         let known: Vec<bool> = files
             .iter()
             .map(|file| {
-                known.as_ref().is_some_and(|known| {
-                    known.contains(file_name(&file.location), file.size)
-                })
+                known
+                    .as_ref()
+                    .is_some_and(|known| known.contains(file_name(&file.location), file.size))
             })
             .collect();
         let object_store = context
