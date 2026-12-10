@@ -1803,3 +1803,217 @@ async fn a_nested_loop_join_over_the_memory_limit_fails_instead_of_spilling() {
         assert!(error.contains("Resources exhausted"), "{sql}: {error}");
     }
 }
+
+/// Runs upstream's reproducer for apache/datafusion#24891 once: a grouped
+/// `COUNT(DISTINCT …)` whose hash `RepartitionExec` has two inputs and a memory
+/// pool small enough that both spill to the same output partition. Returns the
+/// rows it answers and the spills its `RepartitionExec`s made.
+async fn grouped_count_distinct_through_a_spilling_repartition()
+-> datafusion::error::Result<(usize, usize)> {
+    use std::sync::Arc;
+
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::execution::session_state::SessionStateBuilder;
+    use datafusion::physical_plan::{collect, repartition::RepartitionExec};
+
+    let runtime = RuntimeEnvBuilder::new()
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
+        )
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024)))
+        .build_arc()?;
+    // Two inputs give each spill pool two concurrent writers; small batches
+    // reach the spill path many times while no spill file grows large enough
+    // to rotate.
+    let config = get_df_default_config()
+        .with_target_partitions(2)
+        .with_batch_size(64);
+    let ctx = SessionContext::new_with_state(
+        SessionStateBuilder::new()
+            .with_config(config)
+            .with_runtime_env(runtime)
+            .with_default_features()
+            .build(),
+    );
+    for statement in [
+        "CREATE TABLE trace_events AS SELECT v % 13 AS g, \
+         CASE WHEN v % 29 = 0 THEN NULL ELSE md5(CAST(v % 337 AS VARCHAR)) END AS trace_id \
+         FROM generate_series(1, 40000) AS t(v)",
+        "CREATE VIEW tv AS SELECT g, arrow_cast(trace_id, 'Utf8View') AS trace_id FROM trace_events",
+    ] {
+        ctx.sql(statement).await?.collect().await?;
+    }
+    let plan = ctx
+        .sql("SELECT g, count(DISTINCT trace_id) AS n FROM tv GROUP BY g")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    let mut spills = 0;
+    plan.transform_down(|node| {
+        if node.is::<RepartitionExec>() {
+            spills += node
+                .metrics()
+                .and_then(|metrics| metrics.spill_count())
+                .unwrap_or(0);
+        }
+        Ok(Transformed::no(node))
+    })?;
+    Ok((
+        batches
+            .iter()
+            .map(arrow::array::RecordBatch::num_rows)
+            .sum(),
+        spills,
+    ))
+}
+
+/// spiceai/datafusion#326, a backport of apache/datafusion#24891. A spilling
+/// `RepartitionExec` whose spill pool holds two open files read only the
+/// oldest one, so it waited forever, with no error, for a batch that sat in
+/// the newer one. In Spice that stops a Cayenne compaction pass, and the
+/// refreshes queued behind it, once the compaction pool keeps headroom for
+/// the scan and the repartition spills instead of failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_spilling_repartition_finishes_when_two_inputs_spill_at_once() {
+    const ATTEMPTS: usize = 12;
+    let mut attempts_that_spilled = 0;
+    for attempt in 0..ATTEMPTS {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            grouped_count_distinct_through_a_spilling_repartition(),
+        )
+        .await
+        {
+            Err(elapsed) => panic!(
+                "attempt {attempt}: the grouped COUNT(DISTINCT) never finished ({elapsed}); \
+                 the RepartitionExec spill pool deadlocked"
+            ),
+            Ok(Ok((rows, spills))) => {
+                assert_eq!(rows, 13, "attempt {attempt}: wrong row count");
+                if spills > 0 {
+                    attempts_that_spilled += 1;
+                }
+            }
+            // The pool is far too small for the query, so a greedy pool can
+            // refuse an aggregate's allocation while the repartition holds it.
+            // That is the limit working, not the hang this guards.
+            Ok(Err(error))
+                if matches!(
+                    error.find_root(),
+                    datafusion::error::DataFusionError::ResourcesExhausted(_)
+                ) => {}
+            Ok(Err(error)) => panic!("attempt {attempt}: the query failed: {error}"),
+        }
+    }
+    assert!(
+        attempts_that_spilled > 0,
+        "no attempt in {ATTEMPTS} spilled from its RepartitionExec, so this no longer \
+         reaches the code it guards"
+    );
+}
+
+/// spiceai/datafusion#325, the fork's fix for apache/datafusion#25233. When
+/// `GroupValuesColumn` emitted its first groups, compacting the hash table's
+/// collision lists could overwrite a list it had not visited yet, so two keys
+/// claimed one group and later rows were aggregated into the wrong group. This
+/// interns random three-column keys with frequent hash collisions, emits a
+/// random prefix of the groups now and then, and checks every key keeps its
+/// own group and every emitted row is the key that group was given.
+#[test]
+fn group_values_column_keeps_every_group_after_emitting_its_first_groups() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, Int64Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::EmitTo;
+    use datafusion::physical_plan::aggregates::group_values::GroupValues;
+    use datafusion::physical_plan::aggregates::group_values::multi_group_by::GroupValuesColumn;
+
+    /// A xorshift generator, so every seed replays the same keys.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::Int64, true),
+        Field::new("c", DataType::Int64, true),
+    ]));
+    for seed in 1..=50_u64 {
+        let mut rng = Rng(seed);
+        let mut group_values =
+            GroupValuesColumn::<false>::try_new(Arc::clone(&schema)).expect("group values build");
+        // The key each live group was given, by group index.
+        let mut groups: Vec<Vec<ScalarValue>> = vec![];
+        for step in 0..30 {
+            let rows = usize::try_from(rng.below(200)).expect("fits");
+            let columns: Vec<ArrayRef> = (0..3)
+                .map(|_| {
+                    Arc::new(Int64Array::from_iter((0..rows).map(
+                        |_| match rng.below(3) {
+                            0 => None,
+                            value => Some(i64::try_from(value).expect("fits")),
+                        },
+                    ))) as ArrayRef
+                })
+                .collect();
+            let mut ids = vec![];
+            group_values
+                .intern(&columns, &mut ids)
+                .expect("interning succeeds");
+            let known = groups.len();
+            let mut new_groups: HashMap<usize, Vec<ScalarValue>> = HashMap::new();
+            for (row, &id) in ids.iter().enumerate() {
+                let key: Vec<ScalarValue> = columns
+                    .iter()
+                    .map(|column| ScalarValue::try_from_array(column, row).expect("in range"))
+                    .collect();
+                if let Some(existing) = groups.iter().position(|group| *group == key) {
+                    assert_eq!(
+                        id, existing,
+                        "seed {seed} step {step}: live group {key:?} got another index"
+                    );
+                } else {
+                    assert!(
+                        id >= known,
+                        "seed {seed} step {step}: new key {key:?} reused a live group"
+                    );
+                    assert_eq!(
+                        new_groups.entry(id).or_insert_with(|| key.clone()),
+                        &key,
+                        "seed {seed} step {step}: two new keys share group {id}"
+                    );
+                }
+            }
+            for id in known..known + new_groups.len() {
+                groups.push(new_groups.remove(&id).expect("new group indexes are dense"));
+            }
+            assert_eq!(group_values.len(), groups.len(), "seed {seed} step {step}");
+            if !groups.is_empty() && rng.below(4) == 0 {
+                let first = 1 + usize::try_from(rng.below(groups.len() as u64)).expect("fits");
+                let emitted = group_values
+                    .emit(EmitTo::First(first))
+                    .expect("emitting succeeds");
+                for (row, key) in groups.drain(..first).enumerate() {
+                    let got: Vec<ScalarValue> = emitted
+                        .iter()
+                        .map(|column| ScalarValue::try_from_array(column, row).expect("in range"))
+                        .collect();
+                    assert_eq!(got, key, "seed {seed} step {step}: emitted group {row}");
+                }
+            }
+        }
+    }
+}
