@@ -4769,7 +4769,12 @@ impl DataAccelerator for CayenneAccelerator {
     }
 
     fn prepare_append(&self, batches: &[arrow::array::RecordBatch]) {
-        cayenne::provider::prepared_append::prepare_on_compute_pool(batches);
+        // A prepared payload is a compressed write-buffer entry, which only a
+        // table on the object-native metastore stores: until one opens there,
+        // preparing it would be work no write takes.
+        if self.native_catalog.get().is_some() {
+            cayenne::provider::prepared_append::prepare_on_compute_pool(batches);
+        }
     }
 
     fn begin_transaction(&self) -> Arc<dyn data_accelerator_api::EngineTransaction> {

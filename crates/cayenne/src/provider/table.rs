@@ -26479,6 +26479,9 @@ impl CayenneTableProvider {
     )> {
         use datafusion::execution::memory_pool::MemoryConsumer;
 
+        if !self.writes_object_native_formats() {
+            return Ok((data, None, Vec::new()));
+        }
         let candidates = json_shred::StoredJsonKeys::candidates(write_schema, &self.table_schema());
         if candidates.is_empty() {
             return Ok((data, None, Vec::new()));
@@ -32884,6 +32887,16 @@ impl CayenneTableProvider {
     /// in the commit that adds it, so its scans read those and persist none:
     /// only a table in the object-native location reports every file it writes.
     pub(crate) fn records_file_statistics(&self) -> bool {
+        self.data_in_object_native_location()
+    }
+
+    /// Whether this table writes the formats only a table on the object-native
+    /// metastore holds: JSON key columns stored in its data files after its own
+    /// ([`json_shred`]), and write-buffer entries stored compressed
+    /// ([`crate::inline_payload`]). A table on the SQLite metastore, which is
+    /// deprecated, writes neither, so its data files and metastore keep the
+    /// formats of the builds before them.
+    pub(crate) fn writes_object_native_formats(&self) -> bool {
         self.data_in_object_native_location()
     }
 
@@ -43937,7 +43950,11 @@ impl CayenneTableProvider {
         // (`prepared_append`), or several appends this write joins, bring the
         // batches the entry decodes to, its stream length and its payload, made
         // from exactly these batches.
-        let prepared = super::prepared_append::take(batches).await;
+        let prepared = if self.writes_object_native_formats() {
+            super::prepared_append::take(batches).await
+        } else {
+            None
+        };
         let (stored, ipc_len, ipc_bytes) = if let Some(prepared) = prepared {
             (
                 prepared.batches,
@@ -43977,7 +43994,10 @@ impl CayenneTableProvider {
         // grows with the entry's size.
         let ipc_bytes = match ipc_bytes {
             PayloadState::Ready(payload) => payload,
-            PayloadState::Raw(ipc_bytes) => self.compress_inline_payload(ipc_bytes).await?,
+            PayloadState::Raw(ipc_bytes) if self.writes_object_native_formats() => {
+                self.compress_inline_payload(ipc_bytes).await?
+            }
+            PayloadState::Raw(ipc_bytes) => ipc_bytes,
         };
 
         // The rewrite below reads the inline view readers see, so an inline
@@ -54481,15 +54501,15 @@ impl CayenneTableProvider {
         // not used. Footer I/O below stays outside the lock.
         //
         // Recorded statistics are used only when laid out as this scan's schema:
-        // bounds decode by the scan's column types. They record no dictionary
-        // columns: a planner learns those from the file's footer once a scan has
-        // read it (`files_store_dictionary`).
+        // bounds decode by the scan's column types. Neither kind records which
+        // columns the file stores as dictionaries: a planner learns those from the
+        // file's footer once a scan has read it (`files_store_dictionary`).
         let recorded_with_files = self.records_file_statistics();
-        let (restored, dictionary_columns) =
+        let restored =
             if written_since_open || table_schema.as_ref() != self.table_schema().as_ref() {
-                (None, None)
+                None
             } else if recorded_with_files {
-                let restored = part_file
+                part_file
                     .extensions
                     .get::<RecordedFileStatistics>()
                     .filter(|recorded| {
@@ -54503,11 +54523,9 @@ impl CayenneTableProvider {
                             table_schema,
                             recorded.rows,
                         )
-                    });
-                (restored, None)
+                    })
             } else {
-                let persisted = self
-                    .catalog
+                self.catalog
                     .get_snapshot_file_statistics(
                         &self.table_metadata.table_id,
                         request.snapshot_id,
@@ -54519,27 +54537,14 @@ impl CayenneTableProvider {
                     .filter(|persisted| {
                         table_schema.as_ref() == self.table_schema().as_ref()
                             && persisted.file_size_bytes == file_size_bytes
-                    });
-                match persisted {
-                    // A row that does not record which columns the file stores as
-                    // dictionaries is stale too: the planner needs them without the
-                    // footer, so they are read from it below and the row is
-                    // rewritten.
-                    Some(SnapshotFileStatistics {
-                        statistics_blob,
-                        num_rows,
-                        dictionary_columns: Some(dictionary_columns),
-                        ..
-                    }) => (
+                    })
+                    .and_then(|persisted| {
                         crate::stats::restore_persisted_statistics(
-                            &statistics_blob,
+                            &persisted.statistics_blob,
                             table_schema,
-                            num_rows,
-                        ),
-                        Some(dictionary_columns),
-                    ),
-                    Some(_) | None => (None, None),
-                }
+                            persisted.num_rows,
+                        )
+                    })
             };
         if let Some(restored) = restored
             // A blob written before NaN was accounted for has its float bounds
@@ -54555,9 +54560,6 @@ impl CayenneTableProvider {
             && crate::stats::blob_carries_per_column_byte_sizes(&restored.statistics)
         {
             self.scan_file_statistics_flights.record_persisted_hit();
-            if let Some(dictionary_columns) = &dictionary_columns {
-                self.record_file_dictionary_columns(part_file, dictionary_columns);
-            }
             // A writer records its file's statistics with no deletion applied, so
             // they are adjusted here as a footer read's are; a row a scan
             // persisted was adjusted when that scan read the footer.
@@ -54622,7 +54624,6 @@ impl CayenneTableProvider {
                     file_size_bytes,
                     num_rows,
                     statistics_blob: blob,
-                    dictionary_columns,
                 },
                 request.generation,
                 Arc::clone(table_schema),
@@ -54636,8 +54637,8 @@ impl CayenneTableProvider {
     /// The columns the file whose statistics `request` collects stores as
     /// dictionaries, read from its footer: the one the runtime's footer cache
     /// holds, where reading the file's statistics put it, else read from the
-    /// file. `None` when the footer cannot be read, which leaves them unrecorded
-    /// and the persisted row stale, so a later collection reads them again.
+    /// file. `None` when the footer cannot be read, which leaves them for a later
+    /// scan of the file to learn.
     async fn footer_dictionary_columns(
         &self,
         request: &ScanFileStatisticsRequest<'_>,
@@ -62271,7 +62272,6 @@ mod tests {
                 file_size_bytes: i64::try_from(files[0].1).unwrap_or(i64::MAX),
                 num_rows: 50,
                 statistics_blob: Vec::new(),
-                dictionary_columns: None,
             })
             .await
             .expect("seed source stats-cache row");
@@ -97581,6 +97581,7 @@ mod tests {
                 ViewScanFor::Query {
                     read_deadline: None,
                 },
+                &[],
             )
             .await
             .expect("plan the captured view");

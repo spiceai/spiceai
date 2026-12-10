@@ -2363,7 +2363,7 @@ pub struct CreateTableOptions {
 /// `file_size_bytes` no longer matches the object store metadata.
 ///
 /// Consumers must treat these values as optimization hints only.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SnapshotFileStatistics {
     /// Table this stats entry belongs to (`UUIDv7`)
     pub table_id: String,
@@ -2378,19 +2378,14 @@ pub struct SnapshotFileStatistics {
     /// Serialized Vortex `FileStatistics` flatbuffer bytes (per-column min, max,
     /// and null count)
     pub statistics_blob: Vec<u8>,
-    /// The top-level columns the file stores as dictionaries in every chunk,
-    /// read from its footer's layout tree when the row was written, so a
-    /// planner can tell which string columns a scan may return as dictionaries
-    /// without the file's footer. `None` when the row did not record them, which
-    /// a reader treats as stale: it reads the footer again and rewrites the row.
-    pub dictionary_columns: Option<Vec<DictionaryColumn>>,
 }
 
 /// A top-level column a data file stores as dictionaries in every chunk, and
-/// the most values any one of those dictionaries holds. The count is recorded
-/// rather than whether it is small enough for a scan to return the column as a
-/// dictionary, so changing that limit leaves no recorded answer stale.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// the most values any one of those dictionaries holds, as a scan learns them
+/// from the file's footer. The count is kept rather than whether it is small
+/// enough for a scan to return the column as a dictionary, so changing that
+/// limit leaves no answer a table holds stale.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictionaryColumn {
     /// The column's name in the file.
     pub name: String,
