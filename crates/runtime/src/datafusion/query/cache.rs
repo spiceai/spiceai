@@ -197,6 +197,9 @@ pub(super) struct ServableEntry {
     cache_status: CacheStatus,
     /// Whether serving the entry must start a background revalidation.
     revalidate: bool,
+    /// How old the entry was when `cache_status` was decided: the `Age` the
+    /// response reports, so a HIT never shows an age of `item_ttl` or more.
+    age: std::time::Duration,
 }
 
 /// How age is judged when deciding whether a cached result may still be served.
@@ -278,6 +281,7 @@ fn apply_age_eligibility(
         tracing::debug!("Cache entry is past its eligible age, treating as cache miss");
         return false;
     }
+    entry.age = now.saturating_duration_since(entry.cached_result.read_started_at);
     if matches!(policy, StalePolicy::Window(_) | StalePolicy::AnyAge)
         && entry.cached_result.is_stale(ttl, now)
     {
@@ -344,6 +348,7 @@ async fn find_servable_entry(
         cached_result,
         cache_status: CacheStatus::CacheHit,
         revalidate: false,
+        age: std::time::Duration::ZERO,
     };
     Ok(apply_age_eligibility(
         &mut entry,
@@ -1159,6 +1164,7 @@ impl Query {
             cached_result,
             cache_status,
             revalidate,
+            age,
         } = entry;
 
         if revalidate {
@@ -1200,7 +1206,8 @@ impl Query {
         });
 
         Served::Hit {
-            result: QueryResult::from_cached_raw(records, cached_result.schema.arc(), cache_status),
+            result: QueryResult::from_cached_raw(records, cached_result.schema.arc(), cache_status)
+                .with_cache_age(Some(age)),
             tracker,
         }
     }
@@ -1740,6 +1747,7 @@ mod tests {
             ),
             cache_status: CacheStatus::CacheHit,
             revalidate: false,
+            age: Duration::ZERO,
         }
     }
 
@@ -1760,6 +1768,7 @@ mod tests {
             ),
             cache_status: CacheStatus::CacheHit,
             revalidate: false,
+            age: Duration::ZERO,
         }
     }
 
@@ -1851,6 +1860,7 @@ mod tests {
         ));
         assert!(!entry.revalidate);
         assert_eq!(entry.cache_status, CacheStatus::CacheHit);
+        assert_eq!(entry.age, Duration::from_millis(500));
     }
 
     #[test]
@@ -1867,6 +1877,7 @@ mod tests {
         ));
         assert!(entry.revalidate);
         assert_eq!(entry.cache_status, CacheStatus::CacheStaleWhileRevalidate);
+        assert_eq!(entry.age, Duration::from_millis(1_500));
     }
 
     #[test]

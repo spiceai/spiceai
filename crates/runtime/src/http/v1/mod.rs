@@ -47,7 +47,6 @@ use crate::{
             Error as QueryError, QueryBuilder, TransactionError, error_code::ErrorCode,
             is_cancellation_error, is_timeout_error, json_array_writer, run_transaction,
             schema_has_union_columns, single_line, transaction_statements, write_to_json_string,
-            write_to_json_value,
         },
     },
     egress::{EgressAccount, collect_reserved},
@@ -73,7 +72,7 @@ use axum::{
 use axum_extra::TypedHeader;
 use bytes::Bytes;
 use cache::result::{
-    CacheStatus,
+    CacheOutcome, CacheStatus,
     query::{QueryResult, QueryResultSource, SendableCachedRawStream},
 };
 use csv::Writer;
@@ -84,10 +83,7 @@ use datafusion::execution::{
     memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation},
 };
 use headers_accept::Accept;
-use http::{
-    HeaderValue,
-    header::{CACHE_CONTROL, CONTENT_TYPE},
-};
+use http::{HeaderValue, header::CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use snafu::ResultExt;
@@ -97,7 +93,7 @@ use futures::{Stream, StreamExt};
 use runtime_auth::AuthPrincipalRef;
 use runtime_request_context::{AsyncMarker, CacheNamespace, RequestContext};
 
-use crate::datafusion::request_context_extension::DataFusionContextExtension;
+use crate::datafusion::request_context_extension::attach_results_cache_headers;
 #[cfg(feature = "openapi")]
 use utoipa::{
     openapi::{
@@ -592,16 +588,13 @@ async fn query_result_to_http_response(
     format: ResponseMimeType,
     memory_pool: Arc<dyn MemoryPool>,
 ) -> Response {
+    let cache = query_res.cache_outcome();
     match query_res.into_source() {
-        QueryResultSource::CachedRaw {
-            data,
-            schema,
-            cache_status,
-        } => {
-            query_raw_stream_to_http_response(data, schema, cache_status, format, memory_pool).await
+        QueryResultSource::CachedRaw { data, schema, .. } => {
+            query_raw_stream_to_http_response(data, schema, cache, format, memory_pool).await
         }
-        QueryResultSource::Stream { data, cache_status } => {
-            query_stream_to_http_response(data, cache_status, format, memory_pool).await
+        QueryResultSource::Stream { data, .. } => {
+            query_stream_to_http_response(data, cache, format, memory_pool).await
         }
     }
 }
@@ -613,7 +606,7 @@ async fn query_result_to_http_response(
 /// response path.
 async fn query_stream_to_http_response(
     mut data_stream: SendableRecordBatchStream,
-    cache_status: CacheStatus,
+    cache: CacheOutcome,
     format: ResponseMimeType,
     memory_pool: Arc<dyn MemoryPool>,
 ) -> Response {
@@ -623,7 +616,7 @@ async fn query_stream_to_http_response(
     // schema property, so decide it before pulling any batch.
     if !matches!(format, ResponseMimeType::Json) || schema_has_union_columns(&data_stream.schema())
     {
-        return buffered_sql_response(data_stream, cache_status, format, &memory_pool).await;
+        return buffered_sql_response(data_stream, cache, format, &memory_pool).await;
     }
 
     // Pull the first batch eagerly so the common immediate-execution error still
@@ -636,7 +629,7 @@ async fn query_stream_to_http_response(
         None => None,
     };
 
-    let headers = response_headers(format, cache_status).await;
+    let headers = response_headers(format, cache).await;
     let account = EgressAccount::register(&memory_pool, "http_egress");
     let body = Body::from_stream(json_array_body_stream(first, data_stream, account));
     streamed_response(headers, body)
@@ -659,8 +652,8 @@ async fn transaction_to_http_response(
         Ok(outcome) => match outcome.result {
             // Return the final statement's result (for the canonical gate+write
             // shape, the write's row-count summary).
-            Some((batches, cache_status)) => {
-                render_reserved(batches, outcome.reservation, cache_status, format).await
+            Some((batches, cache)) => {
+                render_reserved(batches, outcome.reservation, cache, format).await
             }
             None => (StatusCode::OK, "COMMIT").into_response(),
         },
@@ -775,7 +768,7 @@ fn sql_error_response(message: String, kind: SqlErrorKind) -> Response {
 /// fails the query with 503.
 async fn buffered_sql_response<S, B>(
     data_stream: S,
-    cache_status: CacheStatus,
+    cache: CacheOutcome,
     format: ResponseMimeType,
     memory_pool: &Arc<dyn MemoryPool>,
 ) -> Response
@@ -791,7 +784,7 @@ where
     if let Err(e) = reservation.try_grow(rendered_bytes(format, &data)) {
         return buffered_error_response(&e);
     }
-    render_reserved(data, reservation, cache_status, format).await
+    render_reserved(data, reservation, cache, format).await
 }
 
 /// The bytes rendering `data` as `format` adds beyond its batches: the padded
@@ -809,10 +802,10 @@ fn rendered_bytes(format: ResponseMimeType, data: &[RecordBatch]) -> usize {
 async fn render_reserved(
     data: Vec<RecordBatch>,
     reservation: MemoryReservation,
-    cache_status: CacheStatus,
+    cache: CacheOutcome,
     format: ResponseMimeType,
 ) -> Response {
-    let response = to_http_response(data, cache_status, format, ResponseMetadata::empty())
+    let response = to_http_response(data, cache, format, ResponseMetadata::empty())
         .await
         .into_response();
     drop(reservation);
@@ -902,12 +895,12 @@ impl std::fmt::Write for CellExtent {
 async fn query_raw_stream_to_http_response(
     mut data_stream: SendableCachedRawStream,
     schema: SchemaRef,
-    cache_status: CacheStatus,
+    cache: CacheOutcome,
     format: ResponseMimeType,
     memory_pool: Arc<dyn MemoryPool>,
 ) -> Response {
     if !matches!(format, ResponseMimeType::Json) || schema_has_union_columns(&schema) {
-        return buffered_sql_response(data_stream, cache_status, format, &memory_pool).await;
+        return buffered_sql_response(data_stream, cache, format, &memory_pool).await;
     }
 
     let first = match data_stream.next().await {
@@ -918,7 +911,7 @@ async fn query_raw_stream_to_http_response(
         None => None,
     };
 
-    let headers = response_headers(format, cache_status).await;
+    let headers = response_headers(format, cache).await;
     let account = EgressAccount::register(&memory_pool, "http_egress");
     let body = Body::from_stream(json_array_body_from_batches(first, data_stream, account));
     streamed_response(headers, body)
@@ -1033,7 +1026,7 @@ pub async fn run_sql_with_read_only(
 // Converts a buffered query result to an HTTP response.
 pub async fn to_http_response(
     data: Vec<RecordBatch>,
-    cache_status: CacheStatus,
+    cache: CacheOutcome,
     format: ResponseMimeType,
     meta: ResponseMetadata,
 ) -> (StatusCode, HeaderMap, String) {
@@ -1057,17 +1050,13 @@ pub async fn to_http_response(
         }
     };
 
-    (
-        StatusCode::OK,
-        response_headers(format, cache_status).await,
-        body,
-    )
+    (StatusCode::OK, response_headers(format, cache).await, body)
 }
 
 /// Builds the content-type + cache-metadata headers for a query response. These
-/// are computable before the body since `cache_status` is known once the query
+/// are computable before the body since the cache outcome is known once the query
 /// starts producing rows, so they can precede a streamed body.
-async fn response_headers(format: ResponseMimeType, cache_status: CacheStatus) -> HeaderMap {
+async fn response_headers(format: ResponseMimeType, cache: CacheOutcome) -> HeaderMap {
     let mut headers = HeaderMap::new();
     let request_context = RequestContext::current(AsyncMarker::new().await);
 
@@ -1077,7 +1066,7 @@ async fn response_headers(format: ResponseMimeType, cache_status: CacheStatus) -
 
     attach_cache_headers(
         &mut headers,
-        cache_status,
+        cache,
         request_context.client_supplied_cache_key().is_some(),
         &request_context,
     );
@@ -1087,17 +1076,11 @@ async fn response_headers(format: ResponseMimeType, cache_status: CacheStatus) -
 
 fn attach_cache_headers(
     headers: &mut HeaderMap,
-    results_cache_status: CacheStatus,
+    cache: CacheOutcome,
     user_key_specified: bool,
     request_context: &RequestContext,
 ) {
-    if let Some(val) = status_to_x_cache_value(results_cache_status) {
-        headers.insert("X-Cache", val);
-    }
-
-    if let Some(val) = results_cache_status.to_header_string() {
-        headers.insert("Results-Cache-Status", HeaderValue::from_static(val));
-    }
+    attach_results_cache_headers(headers, cache, request_context);
 
     // Surface the cache scope so callers can tell whether a MISS came
     // from per-user isolation (a coworker's cached entry is not visible)
@@ -1126,33 +1109,6 @@ fn attach_cache_headers(
         append_vary(headers, "X-API-Key");
         append_vary(headers, "Cookie");
     }
-
-    // Add Cache-Control response header with stale-while-revalidate if configured
-    // Access the DataFusion instance to get the pre-parsed cache configuration
-    if let Some(df_ext) = request_context.extension::<DataFusionContextExtension>() {
-        let df = df_ext.datafusion();
-        if let Some(cache_provider) = df.results_cache_provider()
-            && let Some(stale_duration) = cache_provider.stale_while_revalidate_ttl()
-        {
-            // When serving stale content, set max-age=0 to indicate the response is not fresh
-            // The Results-Cache-Status header will indicate STALE
-            let max_age = if results_cache_status == CacheStatus::CacheStaleWhileRevalidate {
-                0
-            } else {
-                cache_provider.ttl().as_secs()
-            };
-
-            let cache_control_value = format!(
-                "max-age={}, stale-while-revalidate={}",
-                max_age,
-                stale_duration.as_secs()
-            );
-
-            if let Ok(header_value) = HeaderValue::from_str(&cache_control_value) {
-                headers.insert(CACHE_CONTROL, header_value);
-            }
-        }
-    }
 }
 
 /// Append `field` to the `Vary` response header, preserving any prior
@@ -1176,17 +1132,6 @@ pub(super) fn append_vary(headers: &mut HeaderMap, field: &'static str) {
         return;
     }
     headers.insert(VARY, HeaderValue::from_static(field));
-}
-
-/// This is the legacy cache header, preserved for backwards compatibility.
-fn status_to_x_cache_value(results_cache_status: CacheStatus) -> Option<HeaderValue> {
-    match results_cache_status {
-        CacheStatus::CacheHit | CacheStatus::CacheStaleWhileRevalidate => {
-            "Hit from spiceai".parse().ok()
-        }
-        CacheStatus::CacheMiss => "Miss from spiceai".parse().ok(),
-        CacheStatus::CacheDisabled | CacheStatus::CacheBypass => None,
-    }
 }
 
 /// Converts a vector of `RecordBatch` to a JSON string.
@@ -1224,22 +1169,32 @@ fn arrow_to_vnd_sql_json_v1(
 
     let schema_json = if let Some(batch) = data.first() {
         // Use built-in Arrow JSON schema representation: https://github.com/apache/arrow/blob/main/docs/source/format/Integration.rst#json-test-data-format
-        serde_json::to_value(batch.schema())?
+        serde_json::to_string(batch.schema().as_ref())?
     } else {
-        serde_json::json!({})
+        "{}".to_string()
     };
 
-    let mut result = json!({
-        "row_count": row_count,
-        "schema": schema_json,
-        "data": write_to_json_value(data)?,
-    });
+    // Splice the Arrow JSON rows into the envelope as text. Parsing them into
+    // a `serde_json::Value` first turns every DECIMAL into an `f64`, which
+    // rounds a value with more than about 17 significant digits
+    // (`9999999999999999.99` becomes `1e+16`), while the default JSON format,
+    // which writes the same rows, keeps every digit.
+    let rows = write_to_json_string(data)?;
+    let mut body = String::with_capacity(rows.len() + schema_json.len() + 64);
+    body.push_str(r#"{"row_count":"#);
+    body.push_str(&row_count.to_string());
+    body.push_str(r#","schema":"#);
+    body.push_str(&schema_json);
+    body.push_str(r#","data":"#);
+    body.push_str(&rows);
 
     if let Some(sql) = meta.sql {
-        result["sql"] = serde_json::Value::String(sql);
+        body.push_str(r#","sql":"#);
+        body.push_str(&serde_json::to_string(&sql)?);
     }
+    body.push('}');
 
-    serde_json::to_string(&result).boxed()
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -1248,6 +1203,7 @@ mod tests {
     use arrow::array::{ArrayRef, Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::scalar::ScalarValue;
+    use http::header::AGE;
     use std::sync::Arc;
 
     use crate::{
@@ -1464,16 +1420,6 @@ mod tests {
             redacted.contains("<AWSAccessKeyId>***</AWSAccessKeyId>"),
             "{redacted}"
         );
-    }
-
-    /// A query the results cache refuses (e.g. one calling `random()` or
-    /// `now()`) reports `CacheDisabled`, which must emit no `X-Cache` or
-    /// `Results-Cache-Status` header rather than a misleading HIT/MISS.
-    #[test]
-    fn disabled_results_cache_emits_no_cache_status_headers() {
-        assert!(status_to_x_cache_value(CacheStatus::CacheDisabled).is_none());
-        assert!(CacheStatus::CacheDisabled.to_header_string().is_none());
-        assert_eq!(CacheStatus::CacheHit.to_header_string(), Some("HIT"));
     }
 
     /// `/v1/sql` must let clients distinguish outcomes by status code: a
@@ -1837,6 +1783,70 @@ mod tests {
         );
     }
 
+    /// A DECIMAL in the vnd JSON envelope keeps every digit, exactly as in the
+    /// default JSON format (the envelope used to round it through an `f64`).
+    #[test]
+    fn vnd_json_v1_keeps_decimal_digits() {
+        use arrow::array::Decimal128Array;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("amt", DataType::Decimal128(18, 2), true),
+            Field::new("big", DataType::Decimal128(38, 10), true),
+        ]));
+        let amt = Decimal128Array::from(vec![Some(999_999_999_999_999_999_i128), None, Some(-1)])
+            .with_precision_and_scale(18, 2)
+            .expect("valid decimal");
+        let big = Decimal128Array::from(vec![
+            Some(99_999_999_999_999_999_999_999_999_999_999_999_999_i128),
+            None,
+            Some(1_234_567_890_123_456_789_i128),
+        ])
+        .with_precision_and_scale(38, 10)
+        .expect("valid decimal");
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(amt),
+                Arc::new(big),
+            ],
+        )
+        .expect("to create batch");
+
+        let body = arrow_to_vnd_sql_json_v1(
+            std::slice::from_ref(&batch),
+            ResponseMetadata::empty().with_sql("SELECT 1"),
+        )
+        .expect("to convert");
+
+        assert!(body.starts_with(r#"{"row_count":3,"schema":{"#), "{body}");
+        assert!(
+            body.contains(
+                r#""data":[{"id":1,"amt":9999999999999999.99,"big":9999999999999999999999999999.9999999999},"#
+            ),
+            "{body}"
+        );
+        assert!(body.contains(r#"{"id":2,"amt":null,"big":null}"#), "{body}");
+        assert!(
+            body.contains(r#"{"id":3,"amt":-0.01,"big":123456789.0123456789}"#),
+            "{body}"
+        );
+        assert!(body.ends_with(r#","sql":"SELECT 1"}"#), "{body}");
+
+        // The rows are the same text the default JSON format writes.
+        let rows = arrow_to_json(std::slice::from_ref(&batch)).expect("to convert");
+        assert!(body.contains(&format!(r#""data":{rows},"sql""#)), "{body}");
+        serde_json::from_str::<serde_json::Value>(&body).expect("valid JSON");
+    }
+
+    /// An empty result has an empty schema and no rows.
+    #[test]
+    fn vnd_json_v1_empty_result() {
+        let body = arrow_to_vnd_sql_json_v1(&[], ResponseMetadata::empty()).expect("to convert");
+        assert_eq!(body, r#"{"row_count":0,"schema":{},"data":[]}"#);
+    }
+
     /// The chunked `/v1/sql` JSON body must be byte-identical to the buffered
     /// `arrow_to_json` output across multi-batch, empty, and NULL cases.
     #[tokio::test]
@@ -1913,7 +1923,7 @@ mod tests {
         ));
         let response = query_stream_to_http_response(
             data,
-            CacheStatus::CacheMiss,
+            CacheStatus::CacheMiss.into(),
             ResponseMimeType::Json,
             pool,
         )
@@ -2090,7 +2100,7 @@ mod tests {
             }
             let (expected_status, _, expected_body) = to_http_response(
                 batches.clone(),
-                CacheStatus::CacheHit,
+                CacheStatus::CacheHit.into(),
                 format,
                 ResponseMetadata::empty(),
             )
@@ -2163,5 +2173,98 @@ mod tests {
                     .sum::<usize>()
             );
         }
+    }
+
+    /// A result served from the results cache over HTTP says how old it is with
+    /// `Age`; a miss, which was not served from the cache, sends none.
+    #[tokio::test]
+    async fn a_served_hit_carries_its_age() {
+        use ::cache::{Caching, QueryResultsCacheProvider};
+        use http_body_util::BodyExt;
+        use runtime_request_context::{CacheControl, CacheKeyType, Protocol};
+        use spicepod::component::caching::SQLResultsCacheConfig;
+
+        let results_cache_config = SQLResultsCacheConfig {
+            item_ttl: Some("10m".to_string()),
+            ..Default::default()
+        };
+        let cache_provider =
+            QueryResultsCacheProvider::try_new(&results_cache_config, Box::new([]))
+                .expect("valid cache provider");
+        let df = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                tokio::runtime::Handle::current(),
+            )
+            .with_caching(Arc::new(
+                Caching::new().with_results_cache(Arc::new(cache_provider)),
+            ))
+            .build(),
+        );
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .expect("valid record batch");
+        let table = datafusion::datasource::MemTable::try_new(schema, vec![vec![batch]])
+            .expect("valid mem table");
+        df.ctx
+            .register_table(
+                datafusion::common::TableReference::bare("served_over_http"),
+                Arc::new(table),
+            )
+            .expect("should register table");
+
+        let request_context = Arc::new(
+            RequestContext::builder(Protocol::Internal)
+                .with_cache_control(CacheControl::Cache(CacheKeyType::Default))
+                .build(),
+        );
+        let respond = || {
+            Arc::clone(&request_context).scope(sql_to_http_response(
+                Arc::clone(&df),
+                Arc::from("SELECT id FROM served_over_http ORDER BY id"),
+                None,
+                ResponseMimeType::Json,
+                false,
+            ))
+        };
+        let header = |response: &Response, name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        };
+
+        let miss = respond().await;
+        assert_eq!(
+            header(&miss, "results-cache-status").as_deref(),
+            Some("MISS")
+        );
+        assert_eq!(
+            header(&miss, AGE.as_str()),
+            None,
+            "a miss was not served from the cache"
+        );
+        miss.into_body()
+            .collect()
+            .await
+            .expect("the miss to be read in full, which stores it");
+
+        let hit = respond().await;
+        assert_eq!(header(&hit, "results-cache-status").as_deref(), Some("HIT"));
+        // Served at once, well inside `item_ttl`: under a second old.
+        assert_eq!(header(&hit, AGE.as_str()).as_deref(), Some("0"));
+        let body = hit
+            .into_body()
+            .collect()
+            .await
+            .expect("the hit to be read in full")
+            .to_bytes();
+        assert_eq!(body.as_ref(), br#"[{"id":1},{"id":2},{"id":3}]"#);
     }
 }

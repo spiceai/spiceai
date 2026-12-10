@@ -591,8 +591,9 @@ async fn test_sort_rewrite_orders_nulls_and_duplicates_across_files_impl(
     table.sort_and_rewrite_data(64 * 1024).await?;
     table.sort_and_rewrite_data(64 * 1024).await?;
 
-    // One partition reads the snapshot's files in order as a single stream, so
-    // this is the physical order the rewrite wrote.
+    // A sorted table's scan gives each file its own partition, in key order.
+    // Reading the partitions one after another, rather than merged, gives the
+    // physical order the rewrite wrote.
     let ctx = SessionContext::new_with_config(
         datafusion::prelude::SessionConfig::new().with_target_partitions(1),
     );
@@ -600,13 +601,13 @@ async fn test_sort_rewrite_orders_nulls_and_duplicates_across_files_impl(
         "sort_nulls_files",
         Arc::clone(&table) as Arc<dyn TableProvider>,
     )?;
-    let batches = ctx
+    let partitions = ctx
         .sql("SELECT k, id FROM sort_nulls_files")
         .await?
-        .collect()
+        .collect_partitioned()
         .await?;
     let mut got: Vec<(Option<i64>, i64)> = Vec::new();
-    for batch in &batches {
+    for batch in partitions.iter().flatten() {
         let k = batch
             .column(0)
             .as_any()
