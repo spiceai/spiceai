@@ -914,8 +914,8 @@ async fn dynamic_filter_batch_probes_the_lookup_index() {
 /// zero rows even though no per-file access-plan provider is needed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn indexed_miss_has_zero_scan_and_join_statistics() {
-    use datafusion::physical_plan::{StatisticsArgs, StatisticsContext, collect, displayable};
     use datafusion::logical_expr::{ident, lit};
+    use datafusion::physical_plan::{StatisticsArgs, StatisticsContext, collect, displayable};
     use datafusion_common::stats::Precision;
 
     const TABLE: &str = "svc_indexed_miss_stats";
