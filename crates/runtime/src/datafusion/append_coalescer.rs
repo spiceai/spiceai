@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow::array::{ArrayRef, RecordBatch};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{Schema, SchemaRef};
 use arrow_row::{RowConverter, SortField};
 use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
@@ -406,29 +406,38 @@ fn same_provider(a: &Arc<dyn TableProvider>, b: &Arc<dyn TableProvider>) -> bool
 
 /// The key values `data` brings to a group: [`RowKeys::Alone`] when it is too
 /// large to share a write or [`member_keys`] finds rows it cannot group.
-pub(crate) fn row_keys(grouping: &AppendGrouping, data: &[RecordBatch]) -> RowKeys {
+pub(crate) fn row_keys(grouping: &AppendGrouping, table: &Schema, data: &[RecordBatch]) -> RowKeys {
     let rows: usize = data.iter().map(RecordBatch::num_rows).sum();
     let bytes: usize = data.iter().map(RecordBatch::get_array_memory_size).sum();
     if rows > MEMBER_MAX_ROWS || bytes > MEMBER_MAX_BYTES {
         return RowKeys::Alone;
     }
-    member_keys(grouping, data).unwrap_or(RowKeys::Alone)
+    member_keys(grouping, table, data).unwrap_or(RowKeys::Alone)
 }
 
 /// The encoded value of `grouping.key` in each row of `data`, to keep appends
 /// that share one out of a group, or `None` when the append cannot join a group
 /// and is written alone because one of its rows would fail the write, and in a
-/// group would fail every member: a batch does not cast to the accelerator's
-/// schema, as it casts every batch it writes; a column of `grouping.non_null` is
-/// missing or holds a null, which the accelerator refuses; or the partition key
-/// fails on a row ([`computes_partition_key`]). The keys are read from the rows
-/// as cast, which are the rows the accelerator writes.
-fn member_keys(grouping: &AppendGrouping, data: &[RecordBatch]) -> Option<RowKeys> {
-    let schema = &grouping.schema;
+/// group would fail every member, or because checking it would cost more than
+/// its share of a group: a batch does not convert to `table`, the schema the
+/// accelerator converts every batch it writes to ([`as_written`]); a column of
+/// `grouping.non_null` is missing or holds a null, which the accelerator
+/// refuses; the partition key fails on a row ([`computes_partition_key`]); or
+/// its key values would encode to more than [`MEMBER_MAX_BYTES`]. The keys are
+/// read from the rows as written.
+fn member_keys(grouping: &AppendGrouping, table: &Schema, data: &[RecordBatch]) -> Option<RowKeys> {
     let data = data
         .iter()
-        .map(|batch| arrow_tools::record_batch::try_cast_to(batch.clone(), Arc::clone(schema)).ok())
+        .map(|batch| as_written(table, batch))
         .collect::<Option<Vec<RecordBatch>>>()?;
+    let Some(schema) = data.first().map(RecordBatch::schema) else {
+        return Some(if grouping.key.is_empty() {
+            RowKeys::Unkeyed
+        } else {
+            RowKeys::Keyed(HashSet::new())
+        });
+    };
+    let schema = &schema;
     let data = data.as_slice();
     let non_null = grouping
         .non_null
@@ -453,6 +462,15 @@ fn member_keys(grouping: &AppendGrouping, data: &[RecordBatch]) -> Option<RowKey
         .iter()
         .map(|column| schema.index_of(column).ok())
         .collect::<Option<Vec<usize>>>()?;
+    let mut key_bytes = 0_u64;
+    for batch in data {
+        for &index in &indices {
+            key_bytes = key_bytes.saturating_add(encoded_bytes(batch.column(index))?);
+        }
+    }
+    if key_bytes > u64::try_from(MEMBER_MAX_BYTES).unwrap_or(u64::MAX) {
+        return None;
+    }
     let converter = RowConverter::new(
         indices
             .iter()
@@ -473,6 +491,129 @@ fn member_keys(grouping: &AppendGrouping, data: &[RecordBatch]) -> Option<RowKey
         keys.extend(rows.iter().map(|row| Box::<[u8]>::from(row.as_ref())));
     }
     Some(RowKeys::Keyed(keys))
+}
+
+/// `batch` as the accelerator writes it to `table`, for the checks an append
+/// takes before it joins a group, without copying its values; or `None` when
+/// one of its values would fail the write's conversion, or the check cannot
+/// tell without copying them.
+///
+/// A column of the table's type is kept as it is. A fixed-width column of
+/// another type, such as a decimal of another precision or a timestamp of
+/// another unit, is converted, which costs no more than the column, and a value
+/// the conversion refuses fails the check. A string or binary column of
+/// another layout, such as `Utf8View` for `Utf8`, is kept as it is: converting
+/// it copies every value, as many times as rows share it, and it fails only
+/// when its values exceed what the table's 32-bit offsets hold, which their
+/// lengths tell. A column the append lacks is written as nulls. A null in a
+/// NOT NULL column, or a column of any other type to convert, fails the check.
+fn as_written(table: &Schema, batch: &RecordBatch) -> Option<RecordBatch> {
+    let mut fields = Vec::with_capacity(table.fields().len());
+    let mut columns = Vec::with_capacity(table.fields().len());
+    for field in table.fields() {
+        let Some(column) = batch.column_by_name(field.name()) else {
+            if field.is_nullable() {
+                continue;
+            }
+            return None;
+        };
+        if !field.is_nullable() && column.null_count() > 0 {
+            return None;
+        }
+        let written = if column.data_type() == field.data_type() {
+            Arc::clone(column)
+        } else if same_layout_family(column.data_type(), field.data_type()) {
+            if matches!(
+                field.data_type(),
+                arrow::datatypes::DataType::Utf8 | arrow::datatypes::DataType::Binary
+            ) && value_bytes(column)? > u64::from(i32::MAX.unsigned_abs())
+            {
+                return None;
+            }
+            Arc::clone(column)
+        } else if column.data_type().primitive_width().is_some()
+            && field.data_type().primitive_width().is_some()
+        {
+            arrow::compute::cast_with_options(
+                column,
+                field.data_type(),
+                &arrow::compute::CastOptions {
+                    safe: false,
+                    ..arrow::compute::CastOptions::default()
+                },
+            )
+            .ok()?
+        } else {
+            return None;
+        };
+        fields.push(arrow::datatypes::Field::new(
+            field.name(),
+            written.data_type().clone(),
+            true,
+        ));
+        columns.push(written);
+    }
+    RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(fields)),
+        columns,
+        &arrow::array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .ok()
+}
+
+/// Whether `a` and `b` hold the same values in different layouts: both
+/// strings or both binary, with 32-bit, 64-bit or view offsets.
+fn same_layout_family(a: &arrow::datatypes::DataType, b: &arrow::datatypes::DataType) -> bool {
+    use arrow::datatypes::DataType::{Binary, BinaryView, LargeBinary, LargeUtf8, Utf8, Utf8View};
+    matches!(
+        (a, b),
+        (Utf8 | LargeUtf8 | Utf8View, Utf8 | LargeUtf8 | Utf8View)
+            | (
+                Binary | LargeBinary | BinaryView,
+                Binary | LargeBinary | BinaryView
+            )
+    )
+}
+
+/// The bytes of the values of a string or binary `column`, counted once per
+/// row that holds them, or `None` for any other type.
+fn value_bytes(column: &ArrayRef) -> Option<u64> {
+    use arrow::array::AsArray;
+    use arrow::datatypes::DataType;
+    let span = |first: i64, last: i64| u64::try_from(last.saturating_sub(first)).ok();
+    match column.data_type() {
+        DataType::Utf8View => Some(column.as_string_view().lengths().map(u64::from).sum()),
+        DataType::BinaryView => Some(column.as_binary_view().lengths().map(u64::from).sum()),
+        DataType::Utf8 => {
+            let offsets = column.as_string::<i32>().value_offsets();
+            span(i64::from(*offsets.first()?), i64::from(*offsets.last()?))
+        }
+        DataType::LargeUtf8 => {
+            let offsets = column.as_string::<i64>().value_offsets();
+            span(*offsets.first()?, *offsets.last()?)
+        }
+        DataType::Binary => {
+            let offsets = column.as_binary::<i32>().value_offsets();
+            span(i64::from(*offsets.first()?), i64::from(*offsets.last()?))
+        }
+        DataType::LargeBinary => {
+            let offsets = column.as_binary::<i64>().value_offsets();
+            span(*offsets.first()?, *offsets.last()?)
+        }
+        _ => None,
+    }
+}
+
+/// An upper bound on the bytes the values of a key `column` encode to, or
+/// `None` when its type has none cheap to tell, as a dictionary, whose values
+/// encode once per row that refers to them.
+fn encoded_bytes(column: &ArrayRef) -> Option<u64> {
+    if let Some(width) = column.data_type().primitive_width() {
+        return u64::try_from(column.len().saturating_mul(width.saturating_add(1))).ok();
+    }
+    let values = value_bytes(column)?;
+    // Each value encodes with a few bytes of framing besides.
+    values.checked_add(u64::try_from(column.len().saturating_mul(8)).ok()?)
 }
 
 /// Whether a group may compute the partition key `expr` for an append before
@@ -627,12 +768,94 @@ mod tests {
         }
     }
 
+    /// A table of `id`, `value` and a string `s`.
+    fn table_with_strings() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("value", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, true),
+        ]))
+    }
+
+    /// `rows` rows whose `s` is one string of `bytes` bytes, stored once and
+    /// viewed by every row.
+    fn shared_string_batch(rows: usize, bytes: usize) -> RecordBatch {
+        let text = "x".repeat(bytes);
+        let mut strings = arrow::array::StringViewBuilder::new().with_deduplicate_strings();
+        for _ in 0..rows {
+            strings.append_value(&text);
+        }
+        let ids: Vec<i64> = (0..i64::try_from(rows).expect("rows")).collect();
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, true),
+                Field::new("value", DataType::Int64, false),
+                Field::new("s", DataType::Utf8View, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(ids.clone())),
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(strings.finish()),
+            ],
+        )
+        .expect("batch")
+    }
+
+    /// How `row_keys` lets an append join a group, without its keys, which
+    /// may be large: `alone`, `unkeyed`, or `keyed`.
+    fn kind_of_keys(key: &[&str], table: &SchemaRef, data: &[RecordBatch]) -> &'static str {
+        let grouping = AppendGrouping {
+            key: key.iter().map(ToString::to_string).collect(),
+            non_null: key.iter().map(ToString::to_string).collect(),
+            partition_key: Arc::from([]),
+        };
+        match row_keys(&grouping, table, data) {
+            RowKeys::Alone => "alone",
+            RowKeys::Unkeyed => "unkeyed",
+            RowKeys::Keyed(_) => "keyed",
+        }
+    }
+
+    /// An append is checked against the table's schema without copying its
+    /// values: strings of another layout are checked only for what the
+    /// table's 32-bit offsets hold, and an append whose key values would take
+    /// more than its share of a group is written alone.
+    #[test]
+    fn an_append_is_checked_without_copying_its_strings() {
+        const ROWS: usize = 8_192;
+        let table = table_with_strings();
+        let modest = vec![shared_string_batch(ROWS, 64 * 1024)];
+        assert!(
+            modest
+                .iter()
+                .map(RecordBatch::get_array_memory_size)
+                .sum::<usize>()
+                < super::MEMBER_MAX_BYTES,
+            "premise: the append is within its share of a group"
+        );
+        assert_eq!(
+            kind_of_keys(&[], &table, &modest),
+            "unkeyed",
+            "rows whose strings fit the table's offsets join a group"
+        );
+        assert_eq!(
+            kind_of_keys(&["id", "s"], &table, &modest),
+            "alone",
+            "an append whose key values take more than its share of a group is written alone"
+        );
+        let huge = vec![shared_string_batch(ROWS, 300 * 1024)];
+        assert_eq!(
+            kind_of_keys(&[], &table, &huge),
+            "alone",
+            "strings past what the table's 32-bit offsets hold fail the write, so the append is written alone"
+        );
+    }
+
     fn grouping(key: &[&str], non_null: &[&str]) -> AppendGrouping {
         AppendGrouping {
             key: key.iter().map(ToString::to_string).collect(),
             non_null: non_null.iter().map(ToString::to_string).collect(),
             partition_key: Arc::from([]),
-            schema: schema(),
         }
     }
 
@@ -683,7 +906,7 @@ mod tests {
         rows: &[(Option<i64>, i64)],
     ) -> QueuedAppend {
         let data = vec![batch(rows)];
-        let keys = row_keys(&grouping(&["id"], &["id"]), &data);
+        let keys = row_keys(&grouping(&["id"], &["id"]), &schema(), &data);
         let guard = Arc::new(tokio::sync::RwLock::new(())).read_owned().await;
         queue.enqueue(
             TableReference::bare("t"),
@@ -823,24 +1046,27 @@ mod tests {
     #[test]
     fn rows_with_a_null_key_are_written_alone() {
         let data = vec![batch(&[(Some(1), 10), (None, 20)])];
-        assert_eq!(row_keys(&grouping(&["id"], &["id"]), &data), RowKeys::Alone);
         assert_eq!(
-            row_keys(&grouping(&["missing"], &["missing"]), &data),
+            row_keys(&grouping(&["id"], &["id"]), &schema(), &data),
+            RowKeys::Alone
+        );
+        assert_eq!(
+            row_keys(&grouping(&["missing"], &["missing"]), &schema(), &data),
             RowKeys::Alone,
             "a key column the rows lack keeps them out of groups too"
         );
         assert_eq!(
-            row_keys(&grouping(&[], &[]), &data),
+            row_keys(&grouping(&[], &[]), &schema(), &data),
             RowKeys::Unkeyed,
             "a dataset without a key groups any rows"
         );
         assert_eq!(
-            row_keys(&grouping(&["value"], &["value", "id"]), &data),
+            row_keys(&grouping(&["value"], &["value", "id"]), &schema(), &data),
             RowKeys::Alone,
             "a null in a column another possible key names keeps the rows out too"
         );
         assert_eq!(
-            row_keys(&grouping(&[], &["id"]), &data),
+            row_keys(&grouping(&[], &["id"]), &schema(), &data),
             RowKeys::Alone,
             "even when the grouping key is empty"
         );

@@ -103,9 +103,12 @@ pub trait PartitionEncoders: Send + Sync + std::fmt::Debug {
     fn try_take(&self) -> Option<Box<dyn std::any::Any + Send>>;
 
     /// Give back what this holds for the write besides the encoders it took,
-    /// such as the encoders it was granted. The write calls it once every file
-    /// writer it started has stopped, before it publishes its files or cleans
-    /// them up, which encode nothing.
+    /// such as the encoders it was granted. A write that fails calls it once
+    /// every file writer it started has stopped, before it aborts the uploads
+    /// of the files it staged. A write that succeeds does not: it holds what it
+    /// was granted until it ends, so while its staged files wait to be
+    /// published, the writes waiting so, and the bytes they hold, stay within
+    /// the budget.
     fn release_granted(&self);
 }
 
@@ -2001,20 +2004,18 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
         while let Some(done) = self.finishing.next().await {
             record_finished_partition_file(done, &mut self.staged, &mut self.compression_estimate)?;
         }
-        // Every file is encoded and staged, and every writer has stopped.
-        self.give_back_encoders();
+        // Every file is encoded and staged, and every writer has stopped, so
+        // the encoders taken for them go back before the write publishes. The
+        // ones it was granted stay until it ends ([`PartitionEncoders`]).
+        self.give_back_taken();
         Ok(())
     }
 
-    /// Give back every encoder of the write, those it took and those it was
-    /// granted. Only once every file writer it started has stopped: the
-    /// publishing and cleanup that follow encode nothing.
-    fn give_back_encoders(&mut self) {
+    /// Give back the encoders the write took. Only once every file writer it
+    /// started has stopped.
+    fn give_back_taken(&mut self) {
         while self.taken.give_back_one() {
             self.slots = self.slots.saturating_sub(1);
-        }
-        if let Some(encoders) = self.write.encoders.as_ref() {
-            encoders.release_granted();
         }
     }
 
@@ -2043,7 +2044,10 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
         self.held.clear();
         self.reservation.free();
         // Every writer has stopped, so the uploads are aborted without them.
-        self.give_back_encoders();
+        self.give_back_taken();
+        if let Some(encoders) = self.write.encoders.as_ref() {
+            encoders.release_granted();
+        }
         abort_staged_files(staged).await;
     }
 }
@@ -7866,12 +7870,13 @@ mod tests {
         Ok(())
     }
 
-    /// A partitioned write gives back its encoders, those it was granted and
-    /// those it took, once its files are encoded, before it publishes them:
-    /// publishing encodes nothing.
+    /// A partitioned write gives back the encoders it took once its files are
+    /// encoded, before it publishes them, which encodes nothing. The ones it
+    /// was granted it holds until it ends, so the writes publishing at once,
+    /// and the staged bytes they hold, stay within the budget.
     #[tokio::test]
-    async fn a_partitioned_write_gives_back_its_encoders_before_it_publishes() -> anyhow::Result<()>
-    {
+    async fn a_partitioned_write_gives_back_the_encoders_it_took_before_it_publishes()
+    -> anyhow::Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         // The grant counts in `held` with the encoders taken.
         let held = Arc::new(AtomicUsize::new(1));
@@ -7927,8 +7932,8 @@ mod tests {
         );
         assert_eq!(
             events.most_at_publish.load(SeqCst),
-            0,
-            "the write held encoders while it published"
+            1,
+            "the write holds only the encoder it was granted while it publishes"
         );
         Ok(())
     }
@@ -7957,28 +7962,21 @@ mod tests {
             Field::new("v", DataType::Int64, false),
         ]));
         let k: PhysicalExprRef = Arc::new(Column::new("k", 0));
-        // Every file rolls at its first rows, and the input fails only once a
-        // file's upload has its part, so the write has staged files when it
-        // fails.
-        let staging = Arc::clone(&events);
-        let failure = futures::stream::once(async move {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while staging.part_sizes().is_empty() && std::time::Instant::now() < deadline {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            // Let the writers whose parts were sent finish staging.
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            Err(datafusion_common::DataFusionError::Execution(
-                "injected input failure".to_string(),
-            ))
-        });
+        // Every file rolls at its first rows, and the write has one slot, no
+        // encoder to take and no room to hold rows, so each key waits for the
+        // file before it to be staged: the write has staged files when its
+        // input fails.
         let input = futures::StreamExt::chain(
             futures::stream::iter(
                 interleaved_key_batches(&schema, 4, 2, 64)
                     .into_iter()
                     .map(Ok),
             ),
-            failure,
+            futures::stream::once(async {
+                Err(datafusion_common::DataFusionError::Execution(
+                    "injected input failure".to_string(),
+                ))
+            }),
         );
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
         let written = run_partitioned_write_growing(
@@ -7990,6 +7988,7 @@ mod tests {
             Growth {
                 max_encoders: 8,
                 encoders: Some(Arc::new(CountedEncoders {
+                    free: Some(0),
                     held: Arc::clone(&held),
                     grant: std::sync::Mutex::new(Some(CountedEncoder {
                         held: Arc::clone(&held),
@@ -7998,7 +7997,7 @@ mod tests {
                     ..CountedEncoders::default()
                 })),
             },
-            PARTITION_HOLD_BYTES,
+            0,
             WriteExtras {
                 target_file_size: Some(1),
                 ..WriteExtras::default()

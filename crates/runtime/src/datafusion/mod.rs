@@ -3670,7 +3670,9 @@ impl DataFusion {
         // An append too large to share a write, or with rows the accelerator
         // refuses, is still queued, in a group of its own, so that it too keeps
         // its place behind earlier appends.
-        let keys = append_coalescer::row_keys(&grouping, data);
+        // The schema the table writes now: an in-place schema change keeps the
+        // provider, so the one registration saw may be out of date.
+        let keys = append_coalescer::row_keys(&grouping, &table_provider.schema(), data);
         let mut queued = queue.enqueue(
             table_reference.clone(),
             Arc::clone(table_provider),
@@ -8517,9 +8519,10 @@ fn accelerated_table_of<T>(
 /// same. A null, though, fails the whole write, so every column any of these keys
 /// names keeps an append with a null in it out of groups.
 ///
-/// The accelerator casts every batch it is given to its schema, so an append is
-/// cast to it before it joins a group: one with a value the table refuses is
-/// written alone, and the keys of the others are read from the rows they write.
+/// The accelerator converts every batch it is given to its schema, so an append
+/// is checked against that schema, read when the append is queued, before it
+/// joins a group: one with a value the table refuses is written alone, and the
+/// keys of the others are read from the rows they write.
 fn append_grouping(
     acceleration: &Acceleration,
     source: &FederatedTable,
@@ -8593,7 +8596,6 @@ fn append_grouping(
         key: key.into(),
         non_null: non_null.into(),
         partition_key: partition_key.into(),
-        schema: accelerator.schema(),
     })
 }
 

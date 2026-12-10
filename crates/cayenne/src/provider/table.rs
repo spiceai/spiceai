@@ -16463,8 +16463,11 @@ impl CayenneTableProvider {
         // simultaneous CDC writes across a fleet of tables would otherwise sum and
         // oversubscribe the machine. Acquire this write's
         // shard permits from the process-global budget before sharding the
-        // encode, held until the write completes. No-op (ungated) when no budget
-        // is installed (unit tests, embedders). See `write_budget`.
+        // encode, held until the write completes. A partitioned write hands them
+        // to its encoder budget, which its file writers hold too, so a write
+        // cancelled while they encode keeps them until they stop. No-op
+        // (ungated) when no budget is installed (unit tests, embedders). See
+        // `write_budget`.
         let shard_count = self
             .snapshot_shard_count(
                 target_partitions,

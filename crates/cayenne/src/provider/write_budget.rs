@@ -568,8 +568,9 @@ fn try_acquire_one(budget: &EncodeBudget, class: WriteClass) -> Option<EncodePer
 /// each key file it opens past them, while one is free (see
 /// [`vortex_datafusion::PartitionEncoders`]). It holds the permits the write
 /// was granted as well, which its file writers keep with it, so a write
-/// cancelled while they encode gives none back until they stop, and a write
-/// that has encoded every file gives them back before it publishes.
+/// cancelled while they encode gives none back until they stop. A write that
+/// fails gives them back once its writers stop; one that succeeds holds them
+/// until it ends.
 ///
 /// A write splits its rows into one file per key, so the files it keeps open
 /// decide how many keys it encodes and uploads side by side, not how many files
