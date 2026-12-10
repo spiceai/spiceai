@@ -411,62 +411,103 @@ jobs:
               return signoff?.state === 'success' ? signoff : undefined;
             }
 
-            // A sign-off that skipped the Rust checks found no Rust-affecting change
-            // against the base branches its status names ("no Rust changes vs trunk or
-            // release/2.4 (lint/test skipped)", SIGNOFF_CHECK_SUMMARY in
-            // scripts/signoff). That covers the pull request only while its base is one
-            // of them: after a retarget the diff Attestation's own no-Rust check reads
-            // is against a branch the sign-off never compared, and reaching this step
-            // means that check did not fast-track the pull request. A sign-off that ran
-            // the Rust checks checked the whole tree, so its base does not matter. Nor
-            // does one that attests without running them here (`scripts/signoff
-            // --no-verify`, with or without `--note`): that is the honor-system path in
-            // docs/dev/ci_signoff.md, where the signer vouches for the commit itself.
-            // Returns the bases a skipped sign-off names, [] when its status says it
-            // skipped but cannot be read (a truncated description), or null when the
-            // checks ran.
-            function skippedBases(description) {
+            // What a successful sign-off's status says it checked, read from its
+            // description (scripts/signoff):
+            // - 'unverified': it attests without running the checks (`scripts/signoff
+            //   --no-verify`, the honor-system path in docs/dev/ci_signoff.md), and the
+            //   signer vouches for the change against the base it names ("(checks not
+            //   run, base trunk)", unverified_status_desc). After a retarget the pull
+            //   request can hold changes the signer never saw. Read first: the mark
+            //   comes before the note, and a note may quote any other kind's wording.
+            // - 'skipped': it skipped the Rust checks, finding no Rust-affecting change
+            //   against the bases it names ("no Rust changes vs trunk or release/2.4
+            //   (lint/test skipped)", SIGNOFF_CHECK_SUMMARY). After a retarget, the diff
+            //   Attestation's own no-Rust check reads is against a branch the sign-off
+            //   never compared, and reaching this step means that check did not
+            //   fast-track the pull request.
+            // - 'ran': it ran the Rust checks ("lint+test passed") over the whole tree,
+            //   so its base does not matter.
+            // A sign-off of the first two kinds covers only the bases it names. One
+            // whose bases cannot be read (a truncated description, or an unverified one
+            // from before the status named its base) names none, and a status that
+            // says none of these is 'unknown' and names none either: both fail closed.
+            function signedFor(description) {
               const text = description ?? '';
-              if (!/no Rust changes|lint\/test skipped/.test(text)) {
-                return null;
+              const unverified = /\(checks not run, base (\S+)\)/.exec(text);
+              if (unverified) {
+                return { kind: 'unverified', bases: [unverified[1]] };
               }
-              const named = /no Rust changes vs (\S+(?: or \S+)*) \(lint\/test skipped\)/.exec(text);
-              if (named) {
-                return named[1].split(' or ');
+              if (/\(checks not verified locally\)/.test(text)) {
+                return { kind: 'unverified', bases: [] };
               }
-              // A sign-off from before the status named its bases diffed against
-              // trunk alone.
-              if (/no Rust changes \(lint\/test skipped\)/.test(text)) {
-                return ['trunk'];
+              if (/no Rust changes|lint\/test skipped/.test(text)) {
+                const named = /no Rust changes vs (\S+(?: or \S+)*) \(lint\/test skipped\)/.exec(text);
+                if (named) {
+                  return { kind: 'skipped', bases: named[1].split(' or ') };
+                }
+                // A sign-off from before the status named its bases diffed against
+                // trunk alone.
+                if (/no Rust changes \(lint\/test skipped\)/.test(text)) {
+                  return { kind: 'skipped', bases: ['trunk'] };
+                }
+                return { kind: 'skipped', bases: [] };
               }
-              return [];
+              if (/lint\+test passed/.test(text)) {
+                return { kind: 'ran', bases: null };
+              }
+              return { kind: 'unknown', bases: [] };
             }
+
+            const quoted = (bases) => bases.map((base) => `'${base}'`).join(' or ');
 
             // Whether the sign-off on `sha` covers the pull request's current base;
             // fails Attestation when it does not.
             function coversBase(signoff, sha) {
-              const bases = skippedBases(signoff.description);
-              if (bases === null) {
+              const { kind, bases } = signedFor(signoff.description);
+              if (kind === 'ran') {
                 return true;
               }
               if (bases.includes(baseRef)) {
                 core.notice(
-                  `The sign-off on ${sha} skipped the Rust checks with no Rust-affecting ` +
-                  `change against ${bases.map((base) => `'${base}'`).join(' or ')}, which ` +
-                  `includes this pull request's base '${baseRef}'.`
+                  kind === 'unverified'
+                    ? `The sign-off on ${sha} attests without running the checks, for ` +
+                      `this pull request's base '${baseRef}'.`
+                    : `The sign-off on ${sha} skipped the Rust checks with no Rust-affecting ` +
+                      `change against ${quoted(bases)}, which includes this pull request's ` +
+                      `base '${baseRef}'.`
                 );
                 return true;
               }
-              const checked = bases.length > 0
-                ? `found no Rust-affecting change against ${bases.map((base) => `'${base}'`).join(' or ')}`
-                : 'does not name the base branches it compared against';
-              core.setFailed(
-                `The sign-off on ${sha} skipped the Rust checks because it ${checked}, but ` +
-                `this pull request's base is '${baseRef}', and it changes Rust-affecting ` +
-                `files against that base (or that could not be checked). Run make signoff ` +
-                `on the pushed HEAD so it compares against '${baseRef}'. See ` +
-                `docs/dev/ci_signoff.md.`
-              );
+              if (kind === 'skipped') {
+                const checked = bases.length > 0
+                  ? `found no Rust-affecting change against ${quoted(bases)}`
+                  : 'does not name the base branches it compared against';
+                core.setFailed(
+                  `The sign-off on ${sha} skipped the Rust checks because it ${checked}, but ` +
+                  `this pull request's base is '${baseRef}', and it changes Rust-affecting ` +
+                  `files against that base (or that could not be checked). Run make signoff ` +
+                  `on the pushed HEAD so it compares against '${baseRef}'. See ` +
+                  `docs/dev/ci_signoff.md.`
+                );
+              } else if (kind === 'unverified') {
+                const signedBase = bases.length > 0
+                  ? `was signed for the base ${quoted(bases)}`
+                  : 'does not name the base branch it was signed for';
+                core.setFailed(
+                  `The sign-off on ${sha} attests without running the checks and ` +
+                  `${signedBase}, but this pull request's base is '${baseRef}', so the ` +
+                  `pull request can hold changes the signer did not vouch for. Sign off ` +
+                  `again on the pushed HEAD: make signoff, or scripts/signoff --no-verify, ` +
+                  `which names the current base. See docs/dev/ci_signoff.md.`
+                );
+              } else {
+                core.setFailed(
+                  `The sign-off on ${sha} does not say whether it ran the checks or which ` +
+                  `base branch it was signed for, so it cannot cover this pull request's ` +
+                  `base '${baseRef}'. Run make signoff on the pushed HEAD. See ` +
+                  `docs/dev/ci_signoff.md.`
+                );
+              }
               return false;
             }
 

@@ -879,6 +879,44 @@ success_status_desc() {
   printf '%s' "$summary"
 }
 
+# A sign-off that attests without running the checks (--no-verify), cut to fit
+# the cap with the base it was signed for whole. The signer vouches for the
+# change against the pull request's base, and after a retarget the pull request
+# can hold changes they never saw, so Attestation reads the base from the
+# `(checks not run, base <branch>)` mark (pr.yml, `Inspect developer sign-off`)
+# and rejects the sign-off once the pull request's base is another. A mark cut
+# short fails it the same way, so the mark is the one part never cut. What gives
+# way first is the note (cut at a word, or dropped), then the `via` attribution,
+# then the signer's name. Counted in the same units as the slice in
+# post_commit_status, as success_status_desc is.
+unverified_status_desc() {
+  local user="$1" via="$2" base="$3" note="$4"
+  local mark="(checks not run, base ${base})"
+  local candidate core="$mark"
+  for candidate in "Signed off by ${user}${via} ${mark}" "Signed off by ${user} ${mark}"; do
+    if ((${#candidate} <= STATUS_DESC_MAX_CHARS)); then
+      core="$candidate"
+      break
+    fi
+  done
+  if [[ -n "$note" ]]; then
+    local budget=$((STATUS_DESC_MAX_CHARS - ${#core} - 3))
+    if ((budget <= 0)); then
+      note=""
+    elif ((${#note} > budget)); then
+      note="${note:0:budget}"
+      # A word boundary, never a slice inside a multi-byte character (see
+      # failure_status_desc); a note with no space left in it is dropped.
+      case "$note" in
+        *" "*) note="${note% *}" ;;
+        *) note="" ;;
+      esac
+    fi
+    [[ -z "$note" ]] || core+=" — ${note}"
+  fi
+  printf '%s' "$core"
+}
+
 # Post a commit status for STATUS_CONTEXT. Used for pending/failure on remote
 # runs and the final success attestation.
 #
@@ -2529,11 +2567,16 @@ cmd_signoff() {
     fi
     elapsed=$(( $(date +%s) - start ))
     description=$(success_status_desc "$user" "$via" "$SIGNOFF_CHECK_SUMMARY" "$elapsed" "$note")
-  elif [[ -n "$note" ]]; then
-    # The note says where the checks ran instead, e.g. scripts/signoff-batch.
-    description="Signed off by ${user}${via} — ${note}"
   else
-    description="Signed off by ${user}${via} (checks not verified locally)"
+    # The signer vouches for the change against the pull request's base, so the
+    # status names it. The note says where the checks ran instead, e.g.
+    # scripts/signoff-batch.
+    resolve_lint_base_branch "$revision"
+    # A mark that cannot fit is cut, and Attestation cannot read a cut one.
+    local mark="(checks not run, base ${LINT_BASE_BRANCH})"
+    ((${#mark} <= STATUS_DESC_MAX_CHARS)) \
+      || fail "the base branch '${LINT_BASE_BRANCH}' is too long to name in GitHub's ${STATUS_DESC_MAX_CHARS}-character status, so Attestation could not match a sign-off that skips the checks to it. Run make signoff, which runs them."
+    description=$(unverified_status_desc "$user" "$via" "$LINT_BASE_BRANCH" "$note")
   fi
 
   post_commit_status "$repo" "$sha" success "$description" \
@@ -3394,8 +3437,8 @@ Developers:
   scripts/signoff -f           Sign off even with a dirty/unpushed tree
   scripts/signoff --no-verify  Sign off without running checks (honor system)
   scripts/signoff --note TEXT  Add TEXT to the sign-off description; with
-                               --no-verify it replaces "(checks not verified
-                               locally)", so say where the checks ran
+                               --no-verify it follows "(checks not run, base
+                               BRANCH)", so say where the checks ran
   scripts/signoff verify [--skip-targeted] [--verdict-file FILE]
                                Run the checks on HEAD, post no status. HEAD need
                                not be pushed (see scripts/signoff-batch). With

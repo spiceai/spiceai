@@ -39,6 +39,9 @@ const SIGNED = 'd'.repeat(40);
 const MIDDLE = 'e'.repeat(40);
 const TREE = 'f'.repeat(40);
 
+/** What scripts/signoff posts for a sign-off that ran the Rust checks. */
+const RAN_CHECKS = 'Signed off by lukekim — lint+test passed in 4418s';
+
 /** The `attestation:` job's lines, so a step name elsewhere in the file can't match. */
 function attestationJob(workflow) {
   const lines = workflow.split('\n');
@@ -190,7 +193,9 @@ async function runScript({
         getCombinedStatusForRef: async ({ ref }) => {
           reads.push(ref);
           const entry = statuses[ref];
-          const { state, description = `sign-off reported ${state}` } =
+          // A bare state stands for what scripts/signoff posts: a success that ran
+          // the checks, or a failure.
+          const { state, description = state === 'success' ? RAN_CHECKS : `sign-off reported ${state}` } =
             typeof entry === 'object' ? entry : { state: entry };
           return {
             data: {
@@ -518,6 +523,122 @@ test('an inherited sign-off that skipped against the current base is inherited',
   const result = await runScript({
     script: inspectScript,
     statuses: { [SIGNED]: skipped('trunk or release/2.4') },
+    commits: { [HEAD]: [SIGNED, BASE] },
+    baseRef: 'release/2.4',
+  });
+  assert.deepEqual(result.failed, []);
+  assert.equal(result.outputs.inheritance_candidate, 'true');
+  assert.equal(result.outputs.signed_sha, SIGNED);
+});
+
+// --- An unverified sign-off covers only the base it was signed for ---------
+
+// `scripts/signoff --no-verify` attests without running the checks: the signer
+// vouches for the change against the pull request's base, which the status
+// names. A pull request retargeted after that sign-off can hold changes the
+// signer never saw.
+const notRun = (base, note = '') => ({
+  state: 'success',
+  description: `Signed off by lukekim (checks not run, base ${base})${note ? ` — ${note}` : ''}`,
+});
+
+test('an unverified sign-off for trunk fails a pull request retargeted to a release branch', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [HEAD]: notRun('trunk') },
+    baseRef: 'release/2.4',
+  });
+  assert.equal(result.failed.length, 1);
+  assert.equal(
+    result.failed[0],
+    `The sign-off on ${HEAD} attests without running the checks and was signed for the ` +
+      "base 'trunk', but this pull request's base is 'release/2.4', so the pull request " +
+      'can hold changes the signer did not vouch for. Sign off again on the pushed HEAD: ' +
+      'make signoff, or scripts/signoff --no-verify, which names the current base. See ' +
+      'docs/dev/ci_signoff.md.'
+  );
+  assert.deepEqual(result.notices, []);
+  assert.deepEqual(result.outputs, {});
+});
+
+test('an unverified sign-off for a feature branch fails a pull request retargeted to trunk', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [HEAD]: notRun('feature-search', 'lint+test passed in batch with #2 #3') },
+    baseRef: 'trunk',
+  });
+  assert.equal(result.failed.length, 1);
+  assert.match(result.failed[0], /was signed for the base 'feature-search', but this pull request's base is 'trunk'/);
+});
+
+test('an unverified sign-off for the current base passes and records it', async () => {
+  for (const [base, note] of [['trunk', ''], ['release/2.4', 'lint+test passed in batch with #2 #3']]) {
+    // eslint-disable-next-line no-await-in-loop
+    const result = await runScript({ script: inspectScript, statuses: { [HEAD]: notRun(base, note) }, baseRef: base });
+    assert.deepEqual(result.failed, [], base);
+    assert.equal(result.notices.length, 2, base);
+    assert.equal(
+      result.notices[0],
+      `The sign-off on ${HEAD} attests without running the checks, for this pull request's base '${base}'.`
+    );
+    assert.match(result.notices[1], /^Signed off by claudespice: Signed off by lukekim \(checks not run, base /);
+  }
+});
+
+test("a note cannot widen an unverified sign-off's base", async () => {
+  // The mark comes before the note, and the note quotes the other kinds' wording.
+  for (const note of [
+    'lint+test passed in 4418s',
+    'no Rust changes vs trunk or release/2.4 (lint/test skipped)',
+    '(checks not run, base release/2.4)',
+  ]) {
+    // eslint-disable-next-line no-await-in-loop
+    const result = await runScript({ script: inspectScript, statuses: { [HEAD]: notRun('trunk', note) }, baseRef: 'release/2.4' });
+    assert.equal(result.failed.length, 1, note);
+    assert.match(result.failed[0], /was signed for the base 'trunk', but this pull request's base is 'release\/2\.4'/, note);
+  }
+});
+
+test('an unverified sign-off from before the status named its base fails closed', async () => {
+  const legacy = { state: 'success', description: 'Signed off by lukekim (checks not verified locally)' };
+  for (const baseRef of ['trunk', 'release/2.4']) {
+    // eslint-disable-next-line no-await-in-loop
+    const result = await runScript({ script: inspectScript, statuses: { [HEAD]: legacy }, baseRef });
+    assert.equal(result.failed.length, 1, baseRef);
+    assert.match(result.failed[0], new RegExp(`attests without running the checks and does not name the base branch it was signed for, but this pull request's base is '${baseRef.replace('/', '\\/')}'`));
+  }
+});
+
+test('a sign-off whose status says neither which checks ran nor its base fails closed', async () => {
+  // An unverified sign-off from before the status named its base, with a note
+  // that replaced the mark, reads like this.
+  const noted = { state: 'success', description: 'Signed off by lukekim — ran on the lab box' };
+  const result = await runScript({ script: inspectScript, statuses: { [HEAD]: noted }, baseRef: 'trunk' });
+  assert.equal(result.failed.length, 1);
+  assert.equal(
+    result.failed[0],
+    `The sign-off on ${HEAD} does not say whether it ran the checks or which base branch it ` +
+      "was signed for, so it cannot cover this pull request's base 'trunk'. Run make signoff " +
+      'on the pushed HEAD. See docs/dev/ci_signoff.md.'
+  );
+});
+
+test('an inherited unverified sign-off for another base cannot be inherited', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [SIGNED]: notRun('trunk') },
+    commits: { [HEAD]: [SIGNED, BASE] },
+    baseRef: 'release/2.4',
+  });
+  assert.equal(result.failed.length, 1);
+  assert.match(result.failed[0], new RegExp(`^The sign-off on ${SIGNED} attests without running the checks`));
+  assert.deepEqual(result.outputs, {});
+});
+
+test('an inherited unverified sign-off for the current base is inherited', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [SIGNED]: notRun('release/2.4') },
     commits: { [HEAD]: [SIGNED, BASE] },
     baseRef: 'release/2.4',
   });

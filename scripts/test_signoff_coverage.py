@@ -529,12 +529,50 @@ inherits = "dev"
         self.assertFalse((self.root / "target").exists(), "checks ran without a recordable verdict")
         self.assertNotIn("verdict=success", (out / "verdict").read_text())
 
-    def test_note_replaces_the_unverified_suffix(self):
+    # The base an unverified sign-off was signed for, as pr.yml's `Inspect
+    # developer sign-off` step reads it from the first 140 characters.
+    ATTESTATION_NOT_RUN = re.compile(r"\(checks not run, base (\S+)\)")
+
+    def test_unverified_sign_off_names_trunk_without_a_pull_request(self):
+        result = self.signoff(args=("-f", "--no-verify"))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.root / "status").read_text().strip(), "success")
+        self.assertEqual((self.root / "description").read_text().strip(),
+                         "Signed off by audit (checks not run, base trunk)")
+        self.assertFalse((self.root / "target").exists(), "an unverified sign-off ran the checks")
+
+    def test_unverified_sign_off_names_the_pull_requests_base(self):
+        self.pull_request_into("release/1.0")
         result = self.signoff(args=("-f", "--no-verify", "--note", "verified in batch abc"))
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual((self.root / "status").read_text().strip(), "success")
         self.assertEqual((self.root / "description").read_text().strip(),
-                         "Signed off by audit — verified in batch abc")
+                         "Signed off by audit (checks not run, base release/1.0) — verified in batch abc")
+
+    def test_unverified_sign_off_cuts_a_long_note_before_the_base(self):
+        base = "release/2.4-long-term-support-for-enterprise"
+        self.pull_request_into(base)
+        note = "lint+test passed in batch with #17246 #17247 #17248 #17249 #17250 #17251 #17252"
+        result = self.signoff(env={"SIGNOFF_ACTOR": "a" * 39},
+                              args=("-f", "--no-verify", "--note", note))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        description = (self.root / "description").read_text().rstrip("\n")
+        self.assertLessEqual(len(description), 140, description)
+        kept = re.fullmatch(rf"Signed off by a{{39}} \(checks not run, base {re.escape(base)}\) — (.+)",
+                            description)
+        self.assertIsNotNone(kept, description)
+        # Cut at a word, never inside one.
+        self.assertTrue(note.startswith(kept.group(1) + " "), description)
+        self.assertEqual(self.ATTESTATION_NOT_RUN.search(description[:140]).group(1), base)
+
+    def test_unverified_sign_off_refuses_a_base_too_long_to_name(self):
+        base = "release/" + "long-lived-maintenance-" * 5 + "branch"
+        self.assertGreater(len(f"(checks not run, base {base})"), 140)
+        self.pull_request_into(base)
+        result = self.signoff(args=("-f", "--no-verify"))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f"the base branch '{base}' is too long to name", result.stdout)
+        self.assertFalse((self.root / "status").exists(), result.stdout)
 
     def test_targeted_steps_select_members_that_share_a_name(self):
         self.write("Cargo.toml", '[workspace]\nresolver = "2"\n'
