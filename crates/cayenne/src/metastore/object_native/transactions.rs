@@ -846,6 +846,46 @@ impl ObjectNativeCatalog {
             .iter()
             .any(|(_, footprint)| footprint.iter().any(|table| table == table_id))
     }
+    pub(crate) async fn publish_compacted_current(
+        &self,
+        table_id: &str,
+        replaced_snapshot_id: &str,
+        new_snapshot_id: &str,
+        clear: Option<(i64, &[String])>,
+        index: &super::CompactionIndex,
+    ) -> CatalogResult<()> {
+        self.for_table(table_id)
+            .publish_compacted_current(
+                table_id,
+                replaced_snapshot_id,
+                new_snapshot_id,
+                clear,
+                Some(index),
+            )
+            .await
+    }
+
+    pub(crate) async fn publish_compacted_groups(
+        &self,
+        table_id: &str,
+        old_snapshot_ids: &[String],
+        new_snapshot_id: &str,
+        new_sequence_number: i64,
+        files: &[crate::metadata::SnapshotFile],
+        run: &crate::metadata::IndexRunRecord,
+    ) -> CatalogResult<bool> {
+        self.for_table(table_id)
+            .publish_compacted_groups(
+                table_id,
+                old_snapshot_ids,
+                new_snapshot_id,
+                new_sequence_number,
+                Some(files),
+                Some(run),
+            )
+            .await
+    }
+
     /// Publish the protected snapshot's files and index run together.
     pub(crate) async fn publish_protected_with_full_text_run(
         &self,

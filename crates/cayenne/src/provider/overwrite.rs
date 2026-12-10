@@ -803,11 +803,6 @@ impl CayenneTableProvider {
         let (data, target_partitions, write_policy) =
             self.sort_overwrite_input(data, target_partitions)?;
 
-        let write_policy = super::delta_encoding::WritePolicy {
-            observe_full_text: true,
-            ..write_policy
-        };
-
         // A first load has no rows of its own to cut split points from; it may
         // take them from the head of its input instead (`input_range_plan`).
         let (data, range_plan) = match routing {

@@ -18,7 +18,7 @@ limitations under the License.
 
 use super::{
     super::actions,
-    Domain,
+    CompactionIndex, Domain,
     domain::{Blobs, table_stats_action},
     invalid,
     publish::{rewrite_inline, snapshot_manifest_action},
@@ -268,14 +268,7 @@ impl MetadataCatalog for Domain {
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
     ) -> CatalogResult<()> {
-        let mut inner = self.inner.take().await;
-        inner.check_snapshot(table_id, replaced_snapshot_id)?;
-        inner
-            .commit(vec![actions::set_current(
-                table_id,
-                new_snapshot_id,
-                Some(replaced_snapshot_id),
-            )])
+        self.publish_compacted_current(table_id, replaced_snapshot_id, new_snapshot_id, None, None)
             .await
     }
     async fn increment_sequence_number(&self, table_id: &str) -> CatalogResult<i64> {
@@ -559,41 +552,14 @@ impl MetadataCatalog for Domain {
         cutoff: i64,
         protected_snapshot_ids_to_clear: &[String],
     ) -> CatalogResult<()> {
-        validate_uuid("table_id", table_id)?;
-        validate_uuid("new_snapshot_id", new_snapshot_id)?;
-        for id in protected_snapshot_ids_to_clear {
-            validate_uuid("protected snapshot id", id)?;
-        }
-        let mut inner = self.inner.take().await;
-        inner.check_snapshot(table_id, replaced_snapshot_id)?;
-        let table = inner.table(table_id)?;
-        let present = protected_snapshot_ids_to_clear
-            .iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .filter(|id| table.groups.contains_key(*id))
-            .count();
-        let missing = protected_snapshot_ids_to_clear.len() - present;
-        if missing > 0 {
-            return Err(CatalogError::ProtectedSnapshotsReplaced {
-                table_id: table_id.to_string(),
-                folded: protected_snapshot_ids_to_clear.len(),
-                missing,
-            });
-        }
-        inner
-            .commit(vec![
-                actions::remove_delete_files(table_id, proto::Select::All, &[], Some(cutoff)),
-                actions::clear_insert_records(table_id, Some(cutoff)),
-                actions::remove_groups(
-                    table_id,
-                    proto::Select::Listed,
-                    protected_snapshot_ids_to_clear,
-                    true,
-                ),
-                actions::set_current(table_id, new_snapshot_id, Some(replaced_snapshot_id)),
-            ])
-            .await
+        self.publish_compacted_current(
+            table_id,
+            replaced_snapshot_id,
+            new_snapshot_id,
+            Some((cutoff, protected_snapshot_ids_to_clear)),
+            None,
+        )
+        .await
     }
     async fn swap_protected_snapshots(
         &self,
@@ -603,36 +569,15 @@ impl MetadataCatalog for Domain {
         new_sequence_number: i64,
         files: Option<&[SnapshotFile]>,
     ) -> CatalogResult<bool> {
-        validate_uuid("table_id", table_id)?;
-        validate_uuid("new_snapshot_id", new_snapshot_id)?;
-        for id in old_snapshot_ids {
-            validate_uuid("old_snapshot_id", id)?;
-        }
-        let manifest = files
-            .map(|files| snapshot_manifest_action(table_id, new_snapshot_id, files, false))
-            .transpose()?;
-        let mut inner = self.inner.take().await;
-        let table = inner.table(table_id)?;
-        let unique: std::collections::BTreeSet<_> = old_snapshot_ids.iter().collect();
-        if old_snapshot_ids.is_empty()
-            || unique.len() != old_snapshot_ids.len()
-            || old_snapshot_ids
-                .iter()
-                .any(|id| !table.groups.contains_key(id))
-        {
-            return Ok(false);
-        }
-        // The inputs' files leave the live set and are retired, but keep their
-        // manifest rows: a scan that captured them as live before the in-memory
-        // swap still reads them from those rows. The retirement sweep forgets
-        // the rows together with the files, once no scan holds them.
-        let mut batch = vec![
-            actions::remove_groups(table_id, proto::Select::Listed, old_snapshot_ids, true),
-            actions::set_group(table_id, new_snapshot_id, new_sequence_number),
-        ];
-        batch.extend(manifest);
-        inner.commit(batch).await?;
-        Ok(true)
+        self.publish_compacted_groups(
+            table_id,
+            old_snapshot_ids,
+            new_snapshot_id,
+            new_sequence_number,
+            files,
+            None,
+        )
+        .await
     }
     async fn commit_overwrite(
         &self,
@@ -1534,6 +1479,114 @@ impl MetadataCatalog for Domain {
 }
 
 impl Domain {
+    pub(super) async fn publish_compacted_current(
+        &self,
+        table_id: &str,
+        replaced_snapshot_id: &str,
+        new_snapshot_id: &str,
+        clear: Option<(i64, &[String])>,
+        index: Option<&CompactionIndex>,
+    ) -> CatalogResult<()> {
+        if let Some((_, folded)) = clear {
+            validate_uuid("table_id", table_id)?;
+            validate_uuid("new_snapshot_id", new_snapshot_id)?;
+            for id in folded {
+                validate_uuid("protected snapshot id", id)?;
+            }
+        }
+        let mut inner = self.inner.take().await;
+        inner.check_snapshot(table_id, replaced_snapshot_id)?;
+        let mut batch = Vec::new();
+        if let Some((cutoff, folded)) = clear {
+            let table = inner.table(table_id)?;
+            let present = folded
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .filter(|id| table.groups.contains_key(*id))
+                .count();
+            let missing = folded.len() - present;
+            if missing > 0 {
+                return Err(CatalogError::ProtectedSnapshotsReplaced {
+                    table_id: table_id.to_string(),
+                    folded: folded.len(),
+                    missing,
+                });
+            }
+            batch.extend([
+                actions::remove_delete_files(table_id, proto::Select::All, &[], Some(cutoff)),
+                actions::clear_insert_records(table_id, Some(cutoff)),
+                actions::remove_groups(table_id, proto::Select::Listed, folded, true),
+            ]);
+        }
+        batch.push(actions::set_current(
+            table_id,
+            new_snapshot_id,
+            Some(replaced_snapshot_id),
+        ));
+        if let Some(index) = index {
+            if index.files.is_empty() {
+                return Err(invalid("full-text run requires data files".to_owned()));
+            }
+            batch.push(snapshot_manifest_action(
+                table_id,
+                new_snapshot_id,
+                &index.files,
+                false,
+            )?);
+            batch.push(super::publish::full_text_run_action(table_id, &index.run)?);
+        }
+        inner.commit(batch).await
+    }
+
+    pub(super) async fn publish_compacted_groups(
+        &self,
+        table_id: &str,
+        old_snapshot_ids: &[String],
+        new_snapshot_id: &str,
+        new_sequence_number: i64,
+        files: Option<&[SnapshotFile]>,
+        run: Option<&IndexRunRecord>,
+    ) -> CatalogResult<bool> {
+        validate_uuid("table_id", table_id)?;
+        validate_uuid("new_snapshot_id", new_snapshot_id)?;
+        for id in old_snapshot_ids {
+            validate_uuid("old_snapshot_id", id)?;
+        }
+        let manifest = files
+            .map(|files| snapshot_manifest_action(table_id, new_snapshot_id, files, false))
+            .transpose()?;
+        if run.is_some() && files.is_none_or(<[SnapshotFile]>::is_empty) {
+            return Err(invalid("full-text run requires data files".to_owned()));
+        }
+        let run_action = run
+            .map(|run| super::publish::full_text_run_action(table_id, run))
+            .transpose()?;
+        let mut inner = self.inner.take().await;
+        let table = inner.table(table_id)?;
+        let unique: std::collections::BTreeSet<_> = old_snapshot_ids.iter().collect();
+        if old_snapshot_ids.is_empty()
+            || unique.len() != old_snapshot_ids.len()
+            || old_snapshot_ids
+                .iter()
+                .any(|id| !table.groups.contains_key(id))
+        {
+            return Ok(false);
+        }
+        // The inputs' files leave the live set and are retired, but keep their
+        // manifest rows: a scan that captured them as live before the in-memory
+        // swap still reads them from those rows. The retirement sweep forgets
+        // the rows together with the files, once no scan holds them.
+        let mut batch = vec![
+            actions::remove_groups(table_id, proto::Select::Listed, old_snapshot_ids, true),
+            actions::set_group(table_id, new_snapshot_id, new_sequence_number),
+        ];
+        batch.extend(manifest);
+        batch.extend(run_action);
+        inner.commit(batch).await?;
+        Ok(true)
+    }
+
     pub(super) async fn publish_protected_with_full_text_run(
         &self,
         snapshot_id: &str,
