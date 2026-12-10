@@ -385,6 +385,39 @@ pub fn hidden_answer_column_name(json_column: &str, key: &str, answer: JsonAnswe
     )
 }
 
+/// The first column `evolved` adds to `current` whose name a data file may give
+/// a column it stores for a JSON key ([`hidden_column_name`],
+/// [`hidden_answer_column_name`]), or `None`.
+///
+/// A file's stored columns are named in the table's own namespace, and a file
+/// never stores one under the name of a column its table has when it is
+/// written. A column the table gains later under such a name would be read, in
+/// the files written before it, from the stored column of that name instead of
+/// as NULL, so a table whose files store key columns refuses to gain one.
+#[must_use]
+pub fn added_stored_column_name<'s>(current: &Schema, evolved: &'s Schema) -> Option<&'s str> {
+    evolved
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .find(|name| {
+            name.strip_prefix(JSON_KEY_COLUMN_PREFIX)
+                .is_some_and(|rest| rest.starts_with(':'))
+                && current.field_with_name(name).is_err()
+        })
+}
+
+/// Why a table whose files store JSON key columns cannot gain `column`
+/// ([`added_stored_column_name`]): the clause a schema change's refusal ends with.
+#[must_use]
+pub fn stored_column_name_refusal(column: &str) -> String {
+    format!(
+        "column '{column}' starts with `{JSON_KEY_COLUMN_PREFIX}:`, a prefix Cayenne reserves for \
+         the columns it stores for JSON keys. Rename the column in the source. \
+         See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
 /// A column a Cayenne scan derives from one of its table's JSON columns: per row,
 /// the text of the value under one top-level key ([`top_level_value`]), as
 /// `Utf8View`, NULL where the key is not found; or, with an [`JsonAnswer`], that

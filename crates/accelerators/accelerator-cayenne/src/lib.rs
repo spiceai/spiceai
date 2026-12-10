@@ -6503,6 +6503,19 @@ impl DataAccelerator for CayenneAccelerator {
                 }));
             }
         }
+        // Only a table whose data is in the object-native location stores JSON
+        // key columns in its files.
+        if cayenne::metastore_layout::is_object_native_data_path(&table.path)
+            && let Some(column) =
+                cayenne::json_shred::added_stored_column_name(&table.schema, &evolved)
+        {
+            return Err(Box::new(Error::InvalidConfiguration {
+                detail: Arc::from(format!(
+                    "Cannot evolve Cayenne schema for '{table_name}' in place: {}",
+                    cayenne::json_shred::stored_column_name_refusal(column)
+                )),
+            }));
+        }
 
         if plan.reinterprets_stored_bounds() {
             catalog

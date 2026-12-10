@@ -118,6 +118,7 @@ macro_rules! test_on_object_native {
 test_on_object_native!(json_keys_over_files_and_inline_rows);
 test_on_object_native!(json_keys_over_files_and_memory_tier);
 test_on_object_native!(json_keys_over_a_table_widened_after_its_files);
+test_on_object_native!(a_column_named_like_a_stored_key_column_is_refused);
 test_on_object_native!(json_keys_stored_by_every_write_path);
 test_with_backends!(cold_tier_files_of_a_sqlite_table_store_no_json_keys);
 test_on_object_native!(json_key_answers_stored_in_some_files_and_not_others);
@@ -2204,6 +2205,94 @@ async fn json_keys_over_a_table_widened_after_its_files(fixture: TestFixture) ->
         &queries,
     )
     .await
+}
+
+/// A table whose files store key columns refuses to gain a column under the
+/// name of a key column or an answer column: the files written before it would
+/// read the stored values for it instead of NULL. The refusal changes nothing:
+/// the table keeps its schema and its answers.
+async fn a_column_named_like_a_stored_key_column_is_refused(fixture: TestFixture) -> TestResult {
+    let schema = base_schema();
+    let table = Arc::new(
+        create_table(
+            &fixture,
+            CreateTableOptions {
+                table_name: "json_keys_name_reused".to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: fixture.data_store.base_path("json_keys_name_reused"),
+                partition_column: None,
+                vortex_config: VortexConfig::default(),
+            },
+            shared_runtime_env(),
+        )
+        .await?,
+    );
+    let first = rows(
+        &schema,
+        0..1500,
+        &logs_documents(11, 1500, Profile::Http),
+        None,
+    )?;
+    common::insert_batch(&table, first.clone()).await?;
+    let stored =
+        assert_stored_columns_exact(&fixture.local_data_dir("json_keys_name_reused").await?)
+            .await?;
+    let key_column = stored
+        .storing
+        .values()
+        .flatten()
+        .next()
+        .map(|(json_column, key)| hidden_column_name(json_column, key))
+        .ok_or_else(|| {
+            format!("precondition: the first rows' file stores key columns: {stored:?}")
+        })?;
+    let answer_column = stored
+        .answering
+        .values()
+        .flatten()
+        .next()
+        .map(|(json_column, key, answer)| hidden_answer_column_name(json_column, key, *answer))
+        .ok_or_else(|| {
+            format!("precondition: the first rows' file stores answer columns: {stored:?}")
+        })?;
+
+    for reused in [key_column, answer_column] {
+        let mut fields = schema.fields().to_vec();
+        fields.push(Arc::new(Field::new(&reused, DataType::Utf8, true)));
+        let widened = Schema::new(fields);
+        let evolution = arrow_tools::schema_evolution::EvolutionContext {
+            constraint_columns: &[],
+        };
+        let arrow_tools::schema_evolution::SchemaEvolution::Widening(plan) =
+            arrow_tools::schema_evolution::classify(&schema, &widened, &evolution)
+        else {
+            return Err(format!(
+                "adding the nullable column '{reused}' must classify as a widening"
+            )
+            .into());
+        };
+        let Err(error) = table.evolve_schema_live(&plan).await else {
+            return Err(format!("adding the column '{reused}' must be refused").into());
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Data validation failed for table 'json_keys_name_reused': Cannot evolve schema in \
+                 place: column '{reused}' starts with `__cayenne_json_key:`, a prefix Cayenne \
+                 reserves for the columns it stores for JSON keys. Rename the column in the \
+                 source. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            ),
+        );
+        assert_eq!(
+            table.table_schema(),
+            schema,
+            "a refused schema change leaves the table's schema as it was"
+        );
+    }
+
+    assert_rewrite_changes_no_answer(table, oracle(&schema, vec![first])?, QUERIES).await
 }
 
 /// The stored key and answer columns of a table's Vortex files, each checked

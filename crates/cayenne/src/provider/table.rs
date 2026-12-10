@@ -8961,6 +8961,20 @@ impl CayenneTableProvider {
                 });
             }
         }
+        if self.writes_object_native_formats()
+            && let Some(column) =
+                json_shred::added_stored_column_name(&current, &plan.evolved_schema)
+        {
+            let reason = json_shred::stored_column_name_refusal(column);
+            tracing::warn!(
+                table = %self.table_metadata.table_name,
+                "Rejected live schema evolution: {reason}"
+            );
+            return Err(Error::DataValidation {
+                table: self.table_metadata.table_name.clone(),
+                message: format!("Cannot evolve schema in place: {reason}"),
+            });
+        }
 
         // The secondary index's keys under the evolved schema, before anything
         // is committed: a key column widened to a type the index cannot hold

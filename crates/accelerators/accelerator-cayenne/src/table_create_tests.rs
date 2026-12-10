@@ -1329,6 +1329,66 @@ async fn a_partitioned_dataset_in_the_location_evolves_in_place_except_its_key_c
     );
 }
 
+/// A dataset under `runtime.params.cayenne_vnext` refuses to gain a column under
+/// the prefix of the columns its files store for JSON keys: the files written
+/// before it would read the stored values for it instead of NULL.
+#[tokio::test]
+async fn a_dataset_in_the_location_refuses_a_column_under_the_json_key_column_prefix() {
+    use arrow_tools::schema_evolution::WideningPlan;
+
+    let base = tempfile::tempdir().expect("temp dir");
+    let name = "reserved";
+    let source = dataset(base.path(), name, "enabled", Mode::File);
+    let (accelerator, table) = start(&source).await;
+    load(&accelerator, &source, &table, 0..100).await;
+
+    let reserved = "__cayenne_json_key:v1:10:attributes:url.path";
+    let add_reserved = WideningPlan {
+        added_columns: vec![Arc::new(Field::new(reserved, DataType::Utf8, true))],
+        widened_columns: Vec::new(),
+        relaxed_nullability: Vec::new(),
+        evolved_schema: Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+            Field::new(reserved, DataType::Utf8, true),
+        ])),
+    };
+    let error = accelerator
+        .evolve_table_schema(name, &source, &add_reserved)
+        .await
+        .expect_err("a column under the reserved prefix is refused");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Invalid Cayenne acceleration configuration: Cannot evolve Cayenne schema for '{name}' in place: column '{reserved}' starts with `__cayenne_json_key:`, a prefix Cayenne reserves for the columns it stores for JSON keys. Rename the column in the source. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        ),
+    );
+
+    let stored = accelerator
+        .catalog_for_source(&source)
+        .await
+        .expect("the dataset's catalog")
+        .get_table(name)
+        .await
+        .expect("the dataset's table");
+    assert!(
+        cayenne::metastore_layout::is_object_native_data_path(&stored.path),
+        "the dataset's data is in the location: {}",
+        stored.path
+    );
+    let fields: Vec<(&str, &DataType)> = stored
+        .schema
+        .fields()
+        .iter()
+        .map(|field| (field.name().as_str(), field.data_type()))
+        .collect();
+    assert_eq!(
+        fields,
+        vec![("id", &DataType::Int64), ("v", &DataType::Int64)],
+        "a refused schema change leaves the stored schema as it was"
+    );
+}
+
 /// A partitioned dataset under `runtime.params.cayenne_vnext` keeps the key its
 /// files are tagged with. A reformatted expression is the same key; any other key,
 /// or none, is refused with the fix unless the dataset is rebuilt from its source,
