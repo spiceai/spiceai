@@ -5372,3 +5372,170 @@ async fn an_overwrite_records_its_statistics_in_its_own_commit() {
         (10, expected_sum(1, 10))
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_publishes_full_text_for_the_rewritten_vortex_files() {
+    use cayenne::full_text_index::{FullTextWrite, object_path};
+    use cayenne_text_search::{FullTextColumn, Header};
+
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let native = open_catalog(&store).await;
+    let data_prefix = format!(
+        "{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder("docs")
+    );
+    let data_url = format!("s3://bucket/{data_prefix}");
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            ObjectStoreConfig {
+                url: url::Url::parse(&data_url).expect("data URL"),
+                store: Arc::clone(&store),
+            },
+        )
+        .with_full_text_write(FullTextWrite::new(
+            "body".to_string(),
+            "test-whitespace-v1".to_string(),
+            |text, emit| {
+                for (position, term) in text.split_whitespace().enumerate() {
+                    emit(term, position as u64)?;
+                }
+                Ok(())
+            },
+        ))
+        .create(CreateTableOptions {
+            table_name: "docs".to_string(),
+            schema: Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("v", DataType::Int64, false),
+                Field::new("body", DataType::Utf8, false),
+            ])),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url,
+            partition_column: None,
+            vortex_config: VortexConfig {
+                compaction_background_interval_ms: 0,
+                ..vortex_config()
+            },
+        })
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table("docs", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register indexed table");
+
+    run(&ctx, "INSERT INTO docs VALUES (1, 10, 'red red')").await;
+    run(&ctx, "INSERT INTO docs VALUES (2, 20, 'blue')").await;
+    let table_id = table.table_id();
+    let before = catalog
+        .get_table("docs")
+        .await
+        .expect("source snapshot")
+        .current_snapshot_id;
+    let source_files = catalog
+        .get_snapshot_files(table_id, &before)
+        .await
+        .expect("source manifest");
+    let source_paths: std::collections::BTreeSet<_> = source_files
+        .iter()
+        .map(|file| file.file_path.as_str())
+        .collect();
+    assert_eq!(source_paths.len(), 2);
+    let index_key = FullTextColumn {
+        name: "body",
+        analyzer: "test-whitespace-v1",
+    }
+    .index_key();
+    let fts_runs = || async {
+        let mut runs = catalog.list_index_runs(table_id).await.expect("index runs");
+        runs.retain(|run| run.index_key == index_key);
+        runs.sort_unstable_by(|left, right| left.run_name.cmp(&right.run_name));
+        runs
+    };
+    let before_runs = fts_runs().await;
+    assert_eq!(before_runs.len(), 2);
+
+    faults.fail_while(Op::Create, |path: &Path| {
+        path.as_ref().contains("/_fts_index/")
+    });
+    let error = table
+        .force_full_compaction()
+        .await
+        .expect_err("FTS upload failed");
+    assert!(
+        error.to_string().contains("write a full-text run"),
+        "{error}"
+    );
+    faults.clear_rules();
+    assert_eq!(
+        catalog
+            .get_table("docs")
+            .await
+            .expect("snapshot after fault")
+            .current_snapshot_id,
+        before
+    );
+    assert_eq!(fts_runs().await, before_runs);
+    assert_eq!(count_and_sum(&ctx, "docs").await, (2, 30));
+
+    assert!(
+        table
+            .force_full_compaction()
+            .await
+            .expect("retry compaction")
+    );
+    let after = catalog
+        .get_table("docs")
+        .await
+        .expect("compacted snapshot")
+        .current_snapshot_id;
+    assert_ne!(before, after);
+    let replacement_files = catalog
+        .get_snapshot_files(table_id, &after)
+        .await
+        .expect("replacement manifest");
+    let [file] = replacement_files.as_slice() else {
+        panic!("expected one replacement Vortex file, got {replacement_files:?}");
+    };
+    assert!(!source_paths.contains(file.file_path.as_str()));
+    let after_runs = fts_runs().await;
+    assert_eq!(after_runs.len(), 3);
+    assert!(before_runs.iter().all(|run| after_runs.contains(run)));
+    let run = after_runs
+        .iter()
+        .find(|run| !before_runs.contains(run))
+        .expect("compacted run");
+    assert_eq!(run.row_count, 2);
+    let root = Path::from(data_prefix).join(table_id);
+    let bytes = store
+        .get(&object_path(&root, run))
+        .await
+        .expect("read compacted run")
+        .bytes()
+        .await
+        .expect("compacted run bytes");
+    let header = Header::decode(&bytes, run.size_bytes).expect("decode compacted run");
+    assert_eq!(
+        header
+            .files
+            .iter()
+            .map(|file| (file.name, file.row_count))
+            .collect::<Vec<_>>(),
+        vec![(file.file_path.as_str(), 2)]
+    );
+    assert_eq!(
+        header
+            .terms
+            .iter()
+            .map(|term| term.term)
+            .collect::<Vec<_>>(),
+        vec!["blue", "red"]
+    );
+    assert_eq!(count_and_sum(&ctx, "docs").await, (2, 30));
+}
