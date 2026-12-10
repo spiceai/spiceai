@@ -57,7 +57,7 @@ use crate::accelerated::AppendGrouping;
 /// a group of its own, in queue order.
 const MEMBER_MAX_ROWS: usize = 8_192;
 
-/// The most in-memory bytes one append may bring to a group.
+/// The most bytes one append may bring to a group, as written ([`append_bytes`]).
 const MEMBER_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// The most rows one group writes. A group always takes the append at the head
@@ -65,7 +65,7 @@ const MEMBER_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// ahead of it.
 const GROUP_MAX_ROWS: usize = 32_768;
 
-/// The most in-memory bytes one group writes.
+/// The most bytes one group writes, as written ([`append_bytes`]).
 const GROUP_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Which step of an insert failed.
@@ -266,7 +266,7 @@ impl AppendQueue {
         rebind_guard: OwnedRwLockReadGuard<()>,
     ) -> QueuedAppend {
         let rows = data.iter().map(RecordBatch::num_rows).sum();
-        let bytes = data.iter().map(RecordBatch::get_array_memory_size).sum();
+        let bytes = append_bytes(&data);
         let (claimed_tx, claimed_rx) = oneshot::channel();
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let id = {
@@ -408,8 +408,7 @@ fn same_provider(a: &Arc<dyn TableProvider>, b: &Arc<dyn TableProvider>) -> bool
 /// large to share a write or [`member_keys`] finds rows it cannot group.
 pub(crate) fn row_keys(grouping: &AppendGrouping, table: &Schema, data: &[RecordBatch]) -> RowKeys {
     let rows: usize = data.iter().map(RecordBatch::num_rows).sum();
-    let bytes: usize = data.iter().map(RecordBatch::get_array_memory_size).sum();
-    if rows > MEMBER_MAX_ROWS || bytes > MEMBER_MAX_BYTES {
+    if rows > MEMBER_MAX_ROWS || append_bytes(data) > MEMBER_MAX_BYTES {
         return RowKeys::Alone;
     }
     member_keys(grouping, table, data).unwrap_or(RowKeys::Alone)
@@ -422,9 +421,8 @@ pub(crate) fn row_keys(grouping: &AppendGrouping, table: &Schema, data: &[Record
 /// its share of a group: a batch does not convert to `table`, the schema the
 /// accelerator converts every batch it writes to ([`as_written`]); a column of
 /// `grouping.non_null` is missing or holds a null, which the accelerator
-/// refuses; the partition key fails on a row ([`computes_partition_key`]); or
-/// its key values would encode to more than [`MEMBER_MAX_BYTES`]. The keys are
-/// read from the rows as written.
+/// refuses; or the partition key fails on a row ([`computes_partition_key`]).
+/// The keys are read from the rows as written.
 fn member_keys(grouping: &AppendGrouping, table: &Schema, data: &[RecordBatch]) -> Option<RowKeys> {
     let data = data
         .iter()
@@ -438,6 +436,9 @@ fn member_keys(grouping: &AppendGrouping, table: &Schema, data: &[RecordBatch]) 
         });
     };
     let schema = &schema;
+    if data.iter().any(|batch| batch.schema() != *schema) {
+        return None;
+    }
     let data = data.as_slice();
     let non_null = grouping
         .non_null
@@ -462,15 +463,6 @@ fn member_keys(grouping: &AppendGrouping, table: &Schema, data: &[RecordBatch]) 
         .iter()
         .map(|column| schema.index_of(column).ok())
         .collect::<Option<Vec<usize>>>()?;
-    let mut key_bytes = 0_u64;
-    for batch in data {
-        for &index in &indices {
-            key_bytes = key_bytes.saturating_add(encoded_bytes(batch.column(index))?);
-        }
-    }
-    if key_bytes > u64::try_from(MEMBER_MAX_BYTES).unwrap_or(u64::MAX) {
-        return None;
-    }
     let converter = RowConverter::new(
         indices
             .iter()
@@ -493,20 +485,52 @@ fn member_keys(grouping: &AppendGrouping, table: &Schema, data: &[RecordBatch]) 
     Some(RowKeys::Keyed(keys))
 }
 
+/// The bytes an append brings to a group, as the accelerator writes them: its
+/// buffers, and for a string or binary column of views, its values laid out
+/// once per row, as the table stores them. A view may share its bytes with
+/// every row, so its buffers can be a small part of what the write holds.
+pub(crate) fn append_bytes(data: &[RecordBatch]) -> usize {
+    data.iter()
+        .map(|batch| {
+            batch
+                .columns()
+                .iter()
+                .fold(batch.get_array_memory_size(), |bytes, column| {
+                    bytes.saturating_add(view_value_bytes(column))
+                })
+        })
+        .fold(0, usize::saturating_add)
+}
+
+/// The bytes of the values of a string or binary `column` of views, counted
+/// once per row that holds them; zero for any other column.
+fn view_value_bytes(column: &ArrayRef) -> usize {
+    use arrow::array::AsArray;
+    use arrow::datatypes::DataType;
+    let lengths = match column.data_type() {
+        DataType::Utf8View => column.as_string_view().lengths().map(u64::from).sum(),
+        DataType::BinaryView => column.as_binary_view().lengths().map(u64::from).sum(),
+        _ => 0_u64,
+    };
+    usize::try_from(lengths).unwrap_or(usize::MAX)
+}
+
 /// `batch` as the accelerator writes it to `table`, for the checks an append
 /// takes before it joins a group, without copying its values; or `None` when
 /// one of its values would fail the write's conversion, or the check cannot
 /// tell without copying them.
 ///
-/// A column of the table's type is kept as it is. A fixed-width column of
-/// another type, such as a decimal of another precision or a timestamp of
-/// another unit, is converted, which costs no more than the column, and a value
-/// the conversion refuses fails the check. A string or binary column of
-/// another layout, such as `Utf8View` for `Utf8`, is kept as it is: converting
-/// it copies every value, as many times as rows share it, and it fails only
-/// when its values exceed what the table's 32-bit offsets hold, which their
-/// lengths tell. A column the append lacks is written as nulls. A null in a
-/// NOT NULL column, or a column of any other type to convert, fails the check.
+/// A column of the table's type is kept as it is, as is one whose type differs
+/// only in allowing nulls the table's allows too, which the write relabels. A
+/// fixed-width column of another type, such as a decimal of another precision
+/// or a timestamp of another unit, is converted, which costs no more than the
+/// column, and a value the conversion refuses fails the check. A string or
+/// binary column of another layout, such as `Utf8View` for `Utf8`, is kept as
+/// it is: converting it copies every value, as many times as rows share it, and
+/// [`append_bytes`] already counts it at its size as written, far below what
+/// 32-bit offsets hold. A column the append lacks is written as nulls. A null
+/// in a NOT NULL column, or a column of any other type to convert, fails the
+/// check.
 fn as_written(table: &Schema, batch: &RecordBatch) -> Option<RecordBatch> {
     let mut fields = Vec::with_capacity(table.fields().len());
     let mut columns = Vec::with_capacity(table.fields().len());
@@ -520,16 +544,12 @@ fn as_written(table: &Schema, batch: &RecordBatch) -> Option<RecordBatch> {
         if !field.is_nullable() && column.null_count() > 0 {
             return None;
         }
-        let written = if column.data_type() == field.data_type() {
-            Arc::clone(column)
-        } else if same_layout_family(column.data_type(), field.data_type()) {
-            if matches!(
+        let written = if column.data_type() == field.data_type()
+            || same_layout_family(column.data_type(), field.data_type())
+            || arrow_tools::record_batch::is_nullability_relaxing_relabel(
+                column.data_type(),
                 field.data_type(),
-                arrow::datatypes::DataType::Utf8 | arrow::datatypes::DataType::Binary
-            ) && value_bytes(column)? > u64::from(i32::MAX.unsigned_abs())
-            {
-                return None;
-            }
+            ) {
             Arc::clone(column)
         } else if column.data_type().primitive_width().is_some()
             && field.data_type().primitive_width().is_some()
@@ -573,47 +593,6 @@ fn same_layout_family(a: &arrow::datatypes::DataType, b: &arrow::datatypes::Data
                 Binary | LargeBinary | BinaryView
             )
     )
-}
-
-/// The bytes of the values of a string or binary `column`, counted once per
-/// row that holds them, or `None` for any other type.
-fn value_bytes(column: &ArrayRef) -> Option<u64> {
-    use arrow::array::AsArray;
-    use arrow::datatypes::DataType;
-    let span = |first: i64, last: i64| u64::try_from(last.saturating_sub(first)).ok();
-    match column.data_type() {
-        DataType::Utf8View => Some(column.as_string_view().lengths().map(u64::from).sum()),
-        DataType::BinaryView => Some(column.as_binary_view().lengths().map(u64::from).sum()),
-        DataType::Utf8 => {
-            let offsets = column.as_string::<i32>().value_offsets();
-            span(i64::from(*offsets.first()?), i64::from(*offsets.last()?))
-        }
-        DataType::LargeUtf8 => {
-            let offsets = column.as_string::<i64>().value_offsets();
-            span(*offsets.first()?, *offsets.last()?)
-        }
-        DataType::Binary => {
-            let offsets = column.as_binary::<i32>().value_offsets();
-            span(i64::from(*offsets.first()?), i64::from(*offsets.last()?))
-        }
-        DataType::LargeBinary => {
-            let offsets = column.as_binary::<i64>().value_offsets();
-            span(*offsets.first()?, *offsets.last()?)
-        }
-        _ => None,
-    }
-}
-
-/// An upper bound on the bytes the values of a key `column` encode to, or
-/// `None` when its type has none cheap to tell, as a dictionary, whose values
-/// encode once per row that refers to them.
-fn encoded_bytes(column: &ArrayRef) -> Option<u64> {
-    if let Some(width) = column.data_type().primitive_width() {
-        return u64::try_from(column.len().saturating_mul(width.saturating_add(1))).ok();
-    }
-    let values = value_bytes(column)?;
-    // Each value encodes with a few bytes of framing besides.
-    values.checked_add(u64::try_from(column.len().saturating_mul(8)).ok()?)
 }
 
 /// Whether a group may compute the partition key `expr` for an append before
@@ -816,38 +795,44 @@ mod tests {
         }
     }
 
-    /// An append is checked against the table's schema without copying its
-    /// values: strings of another layout are checked only for what the
-    /// table's 32-bit offsets hold, and an append whose key values would take
-    /// more than its share of a group is written alone.
+    /// An append's strings are counted at their size as written, which for
+    /// views a row shares is far more than their buffers, and checked against
+    /// the table's schema without copying them: an append whose strings, laid
+    /// out as the table stores them, exceed its share of a group is written
+    /// alone, and one whose strings fit joins a group, keyed or not.
     #[test]
-    fn an_append_is_checked_without_copying_its_strings() {
+    fn an_append_is_sized_as_written_without_copying_its_strings() {
         const ROWS: usize = 8_192;
         let table = table_with_strings();
-        let modest = vec![shared_string_batch(ROWS, 64 * 1024)];
+        let fitting = vec![shared_string_batch(ROWS, 256)];
+        assert_eq!(
+            kind_of_keys(&[], &table, &fitting),
+            "unkeyed",
+            "rows whose strings fit its share join a group"
+        );
+        assert_eq!(
+            kind_of_keys(&["id", "s"], &table, &fitting),
+            "keyed",
+            "and carry their keys into it"
+        );
+        let shared = vec![shared_string_batch(ROWS, 64 * 1024)];
         assert!(
-            modest
+            shared
                 .iter()
                 .map(RecordBatch::get_array_memory_size)
                 .sum::<usize>()
                 < super::MEMBER_MAX_BYTES,
-            "premise: the append is within its share of a group"
+            "premise: the append's buffers are within its share of a group"
         );
         assert_eq!(
-            kind_of_keys(&[], &table, &modest),
-            "unkeyed",
-            "rows whose strings fit the table's offsets join a group"
-        );
-        assert_eq!(
-            kind_of_keys(&["id", "s"], &table, &modest),
+            kind_of_keys(&[], &table, &shared),
             "alone",
-            "an append whose key values take more than its share of a group is written alone"
+            "an append whose strings, laid out as written, exceed its share of a group is written alone"
         );
-        let huge = vec![shared_string_batch(ROWS, 300 * 1024)];
         assert_eq!(
-            kind_of_keys(&[], &table, &huge),
+            kind_of_keys(&["id", "s"], &table, &shared),
             "alone",
-            "strings past what the table's 32-bit offsets hold fail the write, so the append is written alone"
+            "keyed or not"
         );
     }
 

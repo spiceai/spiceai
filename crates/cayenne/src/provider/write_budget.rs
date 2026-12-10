@@ -116,7 +116,7 @@ pub(crate) fn maintenance_gate_cap(total: usize) -> usize {
         .max(1)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct EncodeBudget {
     semaphore: Arc<Semaphore>,
     /// Class gate sized [`maintenance_gate_cap`] (`total - reserve`, min 1). A
@@ -568,9 +568,8 @@ fn try_acquire_one(budget: &EncodeBudget, class: WriteClass) -> Option<EncodePer
 /// each key file it opens past them, while one is free (see
 /// [`vortex_datafusion::PartitionEncoders`]). It holds the permits the write
 /// was granted as well, which its file writers keep with it, so a write
-/// cancelled while they encode gives none back until they stop. A write that
-/// fails gives them back once its writers stop; one that succeeds holds them
-/// until it ends.
+/// cancelled while they encode gives none back until they stop, and one that
+/// ends gives them back once it has published or aborted its files.
 ///
 /// A write splits its rows into one file per key, so the files it keeps open
 /// decide how many keys it encodes and uploads side by side, not how many files
@@ -581,14 +580,19 @@ fn try_acquire_one(budget: &EncodeBudget, class: WriteClass) -> Option<EncodePer
 #[derive(Debug)]
 pub(crate) struct PartitionEncoderBudget {
     class: WriteClass,
-    granted: parking_lot::Mutex<Option<EncodePermits>>,
+    _granted: Option<EncodePermits>,
+    /// The budget installed when the write started, which its grant came
+    /// from: every permit it takes comes from the same one, even if another
+    /// is installed while it runs.
+    budget: Option<EncodeBudget>,
 }
 
 impl PartitionEncoderBudget {
     pub(crate) fn new(class: WriteClass, granted: Option<EncodePermits>) -> Self {
         Self {
             class,
-            granted: parking_lot::Mutex::new(granted),
+            _granted: granted,
+            budget: GLOBAL_ENCODE_BUDGET.read().clone(),
         }
     }
 
@@ -606,12 +610,7 @@ impl PartitionEncoderBudget {
 
 impl vortex_datafusion::PartitionEncoders for PartitionEncoderBudget {
     fn try_take(&self) -> Option<Box<dyn std::any::Any + Send>> {
-        let budget = GLOBAL_ENCODE_BUDGET.read().clone();
-        self.try_take_from(budget.as_ref())
-    }
-
-    fn release_granted(&self) {
-        drop(self.granted.lock().take());
+        self.try_take_from(self.budget.as_ref())
     }
 }
 
@@ -1133,5 +1132,37 @@ mod tests {
         for _ in 0..64 {
             assert!(delta.try_take_from(None).is_some());
         }
+    }
+
+    /// A partitioned write takes its encoders from the budget installed when
+    /// it started, the one its grant came from, even after another is
+    /// installed: it never holds permits of two budgets at once.
+    #[tokio::test]
+    async fn a_partitioned_write_takes_its_encoders_from_the_budget_it_started_with() {
+        use vortex_datafusion::PartitionEncoders as _;
+        const STARTED_WITH: usize = 4;
+        let _serialized = GLOBAL_ENCODE_BUDGET_TEST_LOCK.lock().await;
+        set_global_encode_concurrency(STARTED_WITH);
+        let delta = PartitionEncoderBudget::new(WriteClass::Delta, None);
+        set_global_encode_concurrency(16);
+        let mut taken = Vec::new();
+        while let Some(encoder) = delta.try_take() {
+            taken.push(encoder);
+        }
+        let installed_while_running = GLOBAL_ENCODE_BUDGET
+            .read()
+            .as_ref()
+            .map(|budget| budget.semaphore.available_permits());
+        clear_global_encode_budget();
+        assert_eq!(
+            taken.len(),
+            STARTED_WITH - maintenance_permit_reserve(STARTED_WITH),
+            "the write takes what its own budget has beyond the reserve"
+        );
+        assert_eq!(
+            installed_while_running,
+            Some(16),
+            "and nothing of the budget installed while it ran"
+        );
     }
 }

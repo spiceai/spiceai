@@ -1167,75 +1167,107 @@ mod tests {
             stream_publish_interval_ms: INTERVAL_MS,
             ..VortexConfig::default()
         };
-        let context = CayenneContext::new(&vortex_config, ctx.runtime_env(), "one_write");
-        let sink_context = Arc::clone(&context);
-        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
-            .with_context(context)
-            .create(CreateTableOptions {
-                table_name: "one_write".to_string(),
-                schema: Arc::clone(&schema),
-                primary_key: vec![],
-                on_conflict: None,
-                base_path: data_dir,
-                partition_column: None,
-                vortex_config,
-            })
+        // Two tables written the same way, but for the marker: the unmarked
+        // one shows when a part of a write past its publish interval is
+        // published, and the marked one must have published none by then.
+        let mut tables = Vec::with_capacity(2);
+        for name in ["one_write", "in_parts"] {
+            let context = CayenneContext::new(&vortex_config, ctx.runtime_env(), name);
+            let provider =
+                CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+                    .with_context(Arc::clone(&context))
+                    .create(CreateTableOptions {
+                        table_name: name.to_string(),
+                        schema: Arc::clone(&schema),
+                        primary_key: vec![],
+                        on_conflict: None,
+                        base_path: format!("{data_dir}/{name}"),
+                        partition_column: None,
+                        vortex_config: vortex_config.clone(),
+                    })
+                    .await
+                    .expect("table created");
+            // A stored row, so an unmarked append takes the segmented path.
+            append_rows(
+                &provider,
+                &context,
+                &schema,
+                &ctx,
+                vec![int64_batch(&schema, vec![100])],
+            )
             .await
-            .expect("table created");
-        // A stored row, so an unmarked append would take the segmented path.
-        append_rows(
-            &provider,
-            &sink_context,
-            &schema,
-            &ctx,
-            vec![int64_batch(&schema, vec![100])],
-        )
-        .await
-        .expect("seed");
+            .expect("seed");
+            tables.push((provider, context));
+        }
 
-        let stream_schema = Arc::clone(&schema);
-        let batches = futures::stream::unfold(0_i64, move |i| {
-            let schema = Arc::clone(&stream_schema);
-            async move {
-                match i {
-                    0 => Some((Ok(int64_batch(&schema, vec![1, 2])), 1)),
-                    1 => {
-                        tokio::time::sleep(std::time::Duration::from_millis(INTERVAL_MS * 10))
-                            .await;
-                        Some((
-                            Err(DataFusionError::Execution("connection closed".to_string())),
-                            2,
-                        ))
+        // Each input sends its rows, then waits until the test lets it fail.
+        let fail = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut writes = Vec::with_capacity(2);
+        for ((provider, context), marked) in tables.iter().zip([true, false]) {
+            let stream_schema = Arc::clone(&schema);
+            let release = Arc::clone(&fail);
+            let batches = futures::stream::unfold(0_i64, move |i| {
+                let schema = Arc::clone(&stream_schema);
+                let release = Arc::clone(&release);
+                async move {
+                    match i {
+                        0 => Some((Ok(int64_batch(&schema, vec![1, 2])), 1)),
+                        1 => {
+                            release.acquire().await.expect("open").forget();
+                            Some((
+                                Err(DataFusionError::Execution("connection closed".to_string())),
+                                2,
+                            ))
+                        }
+                        _ => None,
                     }
-                    _ => None,
                 }
+            });
+            let stream = Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), batches));
+            let sink = CayenneDataSink::new(
+                provider.clone_for_write(),
+                InsertOp::Append,
+                Arc::clone(&schema),
+                Arc::clone(context),
+            );
+            let mut config = ctx.copied_config();
+            if marked {
+                config = config.with_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
             }
-        });
-        let stream = Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), batches));
-        let sink = CayenneDataSink::new(
-            provider.clone_for_write(),
-            InsertOp::Append,
-            Arc::clone(&schema),
-            Arc::clone(&sink_context),
-        );
-        let config = ctx
-            .copied_config()
-            .with_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
-        let task_ctx = Arc::new(
-            datafusion_execution::TaskContext::from(&ctx.state()).with_session_config(config),
-        );
-        let write = tokio::spawn(async move { sink.write_all(stream, &task_ctx).await });
-        tokio::time::sleep(std::time::Duration::from_millis(INTERVAL_MS * 5)).await;
+            let task_ctx = Arc::new(
+                datafusion_execution::TaskContext::from(&ctx.state()).with_session_config(config),
+            );
+            writes.push(tokio::spawn(async move {
+                sink.write_all(stream, &task_ctx).await
+            }));
+        }
+        let (one_write, in_parts) = (&tables[0].0, &tables[1].0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while visible_rows(&ctx, in_parts).await < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "premise: the unmarked insert published its rows past its publish interval"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(
-            visible_rows(&ctx, &provider).await,
+            visible_rows(&ctx, one_write).await,
             1,
-            "no part of the insert is visible while it runs, past its publish interval"
+            "no part of the marked insert is visible while it runs, past its publish interval"
         );
-        write.await.expect("join").expect_err("the input failed");
+        fail.add_permits(writes.len());
+        for write in writes {
+            write.await.expect("join").expect_err("the input failed");
+        }
         assert_eq!(
-            visible_rows(&ctx, &provider).await,
+            visible_rows(&ctx, one_write).await,
             1,
             "the failed insert stored none of its rows"
+        );
+        assert_eq!(
+            visible_rows(&ctx, in_parts).await,
+            3,
+            "premise: the unmarked insert's published part stays"
         );
     }
 
