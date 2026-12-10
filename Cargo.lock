@@ -14902,16 +14902,21 @@ dependencies = [
  "clap",
  "cpu-budget",
  "futures",
+ "hex",
  "http 1.4.1",
  "opentelemetry-proto 0.32.0",
  "prost 0.14.3",
  "rand 0.10.4",
+ "regex",
  "reqwest 0.13.4",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tonic",
+ "zip",
+ "zstd 0.13.6",
 ]
 
 [[package]]
