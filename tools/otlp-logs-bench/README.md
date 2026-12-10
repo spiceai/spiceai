@@ -39,3 +39,29 @@ cargo run -p otlp-logs-bench -- show results-20261208-e97c439b.json
 # Compare two saved runs side by side
 cargo run -p otlp-logs-bench -- compare results-20261208-e97c439b.json results-20261209-abc12345.json
 ```
+
+## Real-Log Corpus
+
+`otlp-logs-bench` can harvest real logs into sanitized, zstd-compressed OTLP protobuf chunks (`.otlp.zst`) with incremental watermarks, and replay them with timestamp restamping instead of synthetic log generation.
+
+- **Sources**: `github-actions` (GitHub Actions workflow logs across configured repositories, defaulting to public `spiceai/*` repos), `github-artifacts` (log files extracted from artifacts in `--artifacts-repo <owner/name>`), `spice-sql` (live rows from a Spice `/v1/sql` endpoint, excluding `cloud_replay`), and `local-files` (local `.log`/`.txt`/`.jsonl`/`.ndjson`/`.zst` files).
+- **Sanitization**: tokens, AWS/Slack/Google/Azure/API keys, JWTs, URL userinfo credentials, `Authorization` / `X-API-Key` headers, single- and multi-line PEM private keys, signed URL parameters, inline/JSON secret assignments, and ANSI escapes are scrubbed before writing chunks. A corpus built from private repositories or internal environments can still contain internal metadata or PII and must never be committed or uploaded to public issues or PRs.
+- **Queries**: replaying `--corpus` runs four SQL queries modeled on the Hippodrome log search categories (recent log fetch, multi-term count, exact trace lookup, and minute/service group-by histogram) using services and error tokens extracted from the corpus. Synthetic mode keeps the original Q1–Q4 definitions unchanged.
+
+```bash
+# Incrementally harvest real logs into a local corpus directory
+cargo run --release -p otlp-logs-bench -- corpus harvest \
+  --out ./log-corpus \
+  --sources github-actions \
+  --target-raw-mib 1024
+
+# Inspect corpus chunks, compression ratio, and extracted query targets
+cargo run --release -p otlp-logs-bench -- corpus inspect ./log-corpus
+
+# Replay a harvested corpus (optionally pinned to a date for A/B runs)
+cargo run --release -p otlp-logs-bench -- run \
+  --spiced target/release/spiced \
+  --corpus ./log-corpus \
+  --corpus-max-date 2026-12-10 \
+  --label real-corpus
+```

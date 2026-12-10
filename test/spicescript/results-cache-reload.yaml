@@ -1,0 +1,186 @@
+name: results-cache-reload
+duration: 159s
+tags: [long]
+description: >
+  With the SQL results cache on and an item_ttl far longer than the script, a
+  spicepod edit that redefines a view takes effect for the next query: a view
+  edited to match one row answers 1, not its cached 4, and an accelerated view
+  edited the same way answers its new rows; a removed view is not found
+  rather than answered from the cache. While eight clients plan distinct
+  queries on the view, each of 20 edits that switch its filter is seen by
+  every query that starts after the edit lands, so no plan built from the old
+  definition is cached past the reload. Keyed by the plan and by the SQL text.
+
+sources:
+  lake: { kind: files }
+
+variants:
+  plan-key: { spicepod: { runtime: { caching: { sql_results: { cache_key_type: plan } } } } }
+  sql-key: { spicepod: { runtime: { caching: { sql_results: { cache_key_type: sql } } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: results-cache-reload
+  runtime:
+    caching:
+      sql_results:
+        enabled: true
+        item_ttl: 1h
+  datasets:
+    - from: 'file://${sources.lake.path}/src/'
+      name: src
+      params: { file_format: csv }
+  views:
+    - &v
+      name: v
+      sql: SELECT * FROM src
+    - &va
+      name: va
+      sql: SELECT * FROM src WHERE id <= 3
+      acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      lake: |
+        src/rows.csv: |
+          id,cat
+          1,a
+          2,a
+          3,b
+          4,c
+  - start: {}
+
+  - http: { path: /v1/sql, body: SELECT count(*) AS n FROM v }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":4' }
+  - http: { path: /v1/sql, body: SELECT count(*) AS n FROM v }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":4' }
+  - http: { path: /v1/sql, body: SELECT count(*) AS n FROM va }
+    expect: { status: 200, body-contains: '"n":3' }
+    eventually: 30s
+  - http: { path: /v1/sql, body: SELECT count(*) AS n FROM va }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":3' }
+
+  # Redefined: the next query answers with the new definition, not the cached
+  # answer, which would stay for an hour. `va` is in memory: a redefined file
+  # acceleration is known-failing/cayenne/view-redefined-file-acceleration.yaml.
+  - edit-spicepod:
+      spicepod:
+        views:
+          - { name: v, sql: "SELECT * FROM src WHERE cat = 'b'" }
+          - name: va
+            sql: SELECT * FROM src WHERE id <= 2
+            acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+  - http: { path: /v1/sql, body: SELECT count(*) AS n FROM v }
+    expect: { status: 200, body-contains: '"n":1' }
+    eventually: 30s
+  - http: { path: /v1/sql, body: SELECT count(*) AS n FROM va }
+    expect: { status: 200, body-contains: '"n":2' }
+    eventually: 30s
+  - query: SELECT id, cat FROM v
+    expect: { rows: [['3', b]] }
+
+  # Removed: not found, not the cached answer.
+  - edit-spicepod:
+      spicepod:
+        views: [*va]
+  - http: { path: /v1/sql, body: SELECT count(*) AS n FROM v }
+    expect: { status: 400, body-contains: not found }
+    eventually: 30s
+  - query: SELECT count(*) AS n FROM v
+    expect-error: not found
+
+  # Concurrent planning across reloads: each of 20 edits switches the filter
+  # between 'a' (2 rows) and 'b' (1 row) while 8 clients plan distinct queries.
+  - edit-spicepod: { spicepod: { views: [*v, *va] } }
+  - query: SELECT count(*) AS n FROM v
+    expect: { rows: [['4']] }
+    eventually: 30s
+  - background:
+      id: planners
+      concurrency: 8
+      query: SELECT count(*) AS n, ${round} AS r FROM v WHERE id > 0
+  - edit-spicepod: &to-a { spicepod: { views: [{ name: v, sql: "SELECT * FROM src WHERE cat = 'a'" }, *va] } }
+  - query: &count SELECT count(*) AS n FROM v
+    expect: &two { rows: [['2']] }
+    eventually: 30s
+  - query: *count
+    expect: *two
+    consistently: 3s
+  - edit-spicepod: &to-b { spicepod: { views: [{ name: v, sql: "SELECT * FROM src WHERE cat = 'b'" }, *va] } }
+  - query: *count
+    expect: &one { rows: [['1']] }
+    eventually: 30s
+  - query: *count
+    expect: *one
+    consistently: 3s
+  - edit-spicepod: *to-a
+  - { query: *count, expect: *two, eventually: 30s }
+  - { query: *count, expect: *two, consistently: 3s }
+  - edit-spicepod: *to-b
+  - { query: *count, expect: *one, eventually: 30s }
+  - { query: *count, expect: *one, consistently: 3s }
+  - edit-spicepod: *to-a
+  - { query: *count, expect: *two, eventually: 30s }
+  - { query: *count, expect: *two, consistently: 3s }
+  - edit-spicepod: *to-b
+  - { query: *count, expect: *one, eventually: 30s }
+  - { query: *count, expect: *one, consistently: 3s }
+  - edit-spicepod: *to-a
+  - { query: *count, expect: *two, eventually: 30s }
+  - { query: *count, expect: *two, consistently: 3s }
+  - edit-spicepod: *to-b
+  - { query: *count, expect: *one, eventually: 30s }
+  - { query: *count, expect: *one, consistently: 3s }
+  - edit-spicepod: *to-a
+  - { query: *count, expect: *two, eventually: 30s }
+  - { query: *count, expect: *two, consistently: 3s }
+  - edit-spicepod: *to-b
+  - { query: *count, expect: *one, eventually: 30s }
+  - { query: *count, expect: *one, consistently: 3s }
+  - edit-spicepod: *to-a
+  - { query: *count, expect: *two, eventually: 30s }
+  - { query: *count, expect: *two, consistently: 3s }
+  - edit-spicepod: *to-b
+  - { query: *count, expect: *one, eventually: 30s }
+  - { query: *count, expect: *one, consistently: 3s }
+  - edit-spicepod: *to-a
+  - { query: *count, expect: *two, eventually: 30s }
+  - { query: *count, expect: *two, consistently: 3s }
+  - edit-spicepod: *to-b
+  - { query: *count, expect: *one, eventually: 30s }
+  - { query: *count, expect: *one, consistently: 3s }
+  - edit-spicepod: *to-a
+  - { query: *count, expect: *two, eventually: 30s }
+  - { query: *count, expect: *two, consistently: 3s }
+  - edit-spicepod: *to-b
+  - { query: *count, expect: *one, eventually: 30s }
+  - { query: *count, expect: *one, consistently: 3s }
+  - edit-spicepod: *to-a
+  - { query: *count, expect: *two, eventually: 30s }
+  - { query: *count, expect: *two, consistently: 3s }
+  - edit-spicepod: *to-b
+  - { query: *count, expect: *one, eventually: 30s }
+  - { query: *count, expect: *one, consistently: 3s }
+  - edit-spicepod: *to-a
+  - { query: *count, expect: *two, eventually: 30s }
+  - { query: *count, expect: *two, consistently: 3s }
+  - edit-spicepod: *to-b
+  - { query: *count, expect: *one, eventually: 30s }
+  - { query: *count, expect: *one, consistently: 3s }
+  - edit-spicepod: *to-a
+  - { query: *count, expect: *two, eventually: 30s }
+  - { query: *count, expect: *two, consistently: 3s }
+  - edit-spicepod: *to-b
+  - { query: *count, expect: *one, eventually: 30s }
+  - { query: *count, expect: *one, consistently: 3s }
+  # The view is briefly unregistered while each edit replaces it.
+  - stop-background: { id: planners, allow: [not found] }
+  # Distinct SQL from the ones above, planned after the last edit.
+  - query: SELECT id, cat FROM v
+    expect: { rows: [['3', b]] }
+  - query: SELECT cat, count(*) AS n FROM v GROUP BY cat
+    expect: { rows: [[b, '1']] }
