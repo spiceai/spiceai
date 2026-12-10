@@ -35,24 +35,24 @@ steps:
   - start: {}
   - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql": "SELECT val FROM swr_values WHERE id = $1", "parameters": [3]}' }
     only: sql-key
-    expect: { status: 200, headers: { results-cache-status: MISS, spice-instance-id: '${instance.id}', cache-control: 'max-age=1, stale-while-revalidate=300' }, lacks-headers: [age], body-contains: '"val":155' }
+    expect: { status: 200, headers: { results-cache-status: MISS, spice-instance-id: '${instance.id}' }, headers-match: { cache-control: '^max-age=1, stale-while-revalidate=300$' }, lacks-headers: [age], body-contains: '"val":155' }
   - http: { method: POST, path: /v1/sql, headers: { content-type: application/json, spice-cache-key: swr-client-key }, body: '{"sql": "SELECT val FROM swr_values WHERE id = $1", "parameters": [3]}' }
     only: client-key
-    expect: { status: 200, headers: { results-cache-status: MISS, spice-instance-id: '${instance.id}', cache-control: 'max-age=1, stale-while-revalidate=300' }, lacks-headers: [age], body-contains: '"val":155' }
+    expect: { status: 200, headers: { results-cache-status: MISS, spice-instance-id: '${instance.id}' }, headers-match: { cache-control: '^max-age=1, stale-while-revalidate=300$' }, lacks-headers: [age], body-contains: '"val":155' }
   - sleep: 1500ms
   - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql": "SELECT val FROM swr_values WHERE id = $1", "parameters": [3]}' }
     only: sql-key
-    expect: { status: 200, headers: { results-cache-status: STALE, cache-control: 'max-age=1, stale-while-revalidate=300' }, headers-match: { age: '^1$' }, body-contains: '"val":155' }
+    expect: { status: 200, headers: { results-cache-status: STALE }, headers-match: { age: '^1$', cache-control: '^max-age=1, stale-while-revalidate=300$' }, body-contains: '"val":155' }
   - http: { method: POST, path: /v1/sql, headers: { content-type: application/json, spice-cache-key: swr-client-key }, body: '{"sql": "SELECT val FROM swr_values WHERE id = $1", "parameters": [3]}' }
     only: client-key
-    expect: { status: 200, headers: { results-cache-status: STALE, cache-control: 'max-age=1, stale-while-revalidate=300' }, headers-match: { age: '^1$' }, body-contains: '"val":155' }
+    expect: { status: 200, headers: { results-cache-status: STALE }, headers-match: { age: '^1$', cache-control: '^max-age=1, stale-while-revalidate=300$' }, body-contains: '"val":155' }
   - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql": "SELECT val FROM swr_values WHERE id = $1", "parameters": [3]}' }
     only: sql-key
-    expect: { status: 200, headers: { results-cache-status: HIT, cache-control: 'max-age=1, stale-while-revalidate=300' }, headers-match: { age: '^[01]$' }, body-contains: '"val":155' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, headers-match: { age: '^[01]$', cache-control: '^max-age=1, stale-while-revalidate=300$' }, body-contains: '"val":155' }
     eventually: 20s
   - http: { method: POST, path: /v1/sql, headers: { content-type: application/json, spice-cache-key: swr-client-key }, body: '{"sql": "SELECT val FROM swr_values WHERE id = $1", "parameters": [3]}' }
     only: client-key
-    expect: { status: 200, headers: { results-cache-status: HIT, cache-control: 'max-age=1, stale-while-revalidate=300' }, headers-match: { age: '^[01]$' }, body-contains: '"val":155' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, headers-match: { age: '^[01]$', cache-control: '^max-age=1, stale-while-revalidate=300$' }, body-contains: '"val":155' }
     eventually: 20s
   - http: { method: POST, path: /v1/sql, body: SELECT val FROM no_such_table }
     expect: { status: 400, headers: { spice-instance-id: '${instance.id}' }, lacks-headers: [age] }

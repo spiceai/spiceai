@@ -23,7 +23,7 @@ use tonic::{
 
 use runtime_request_context::{AsyncMarker, Protocol, RequestContext};
 
-use crate::datafusion::request_context_extension::DataFusionContextExtension;
+use crate::datafusion::request_context_extension::results_cache_control;
 
 /// The trace id as a `FlightInfo.app_metadata` payload:
 /// `{"trace_id":"<32 hex characters>"}`.
@@ -56,24 +56,10 @@ pub fn attach_cache_metadata<T>(
         response.metadata_mut().insert("age", val);
     }
 
-    // Add Cache-Control response metadata with stale-while-revalidate if configured
-    // Access the DataFusion instance to get the pre-parsed cache configuration
-    if let Some(df_ext) = context.extension::<DataFusionContextExtension>() {
-        let df = df_ext.datafusion();
-        if let Some(cache_provider) = df.results_cache_provider()
-            && let Some(cache_control_value) = cache_provider.cache_control()
-        {
-            if let Ok(metadata_value) = cache_control_value.parse() {
-                response
-                    .metadata_mut()
-                    .insert("cache-control", metadata_value);
-            } else {
-                tracing::warn!(
-                    "Failed to parse cache-control metadata value: {}",
-                    cache_control_value
-                );
-            }
-        }
+    if let Some(cache_control) = results_cache_control(context)
+        && let Ok(value) = cache_control.parse()
+    {
+        response.metadata_mut().insert("cache-control", value);
     }
 }
 
