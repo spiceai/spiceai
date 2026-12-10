@@ -179,7 +179,6 @@ pub(crate) fn tombstone_exclusion_filter(
         .map(|pk| lit(ScalarValue::Int64(Some(pk))))
         .collect();
     Some(Expr::InList(datafusion_expr::expr::InList::new(
-        // `ident`, not `col`: `col` lowercases a key like `Id`, and the scan would fail.
         Box::new(ident(pk_column_name)),
         literals,
         true,
