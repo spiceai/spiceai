@@ -117,19 +117,32 @@ async fn start_with(
     accelerator: Arc<CayenneAccelerator>,
     source: &TestAccelerationSource,
 ) -> (Arc<CayenneAccelerator>, Arc<dyn TableProvider>) {
+    let table = create_with(&accelerator, source, schema())
+        .await
+        .expect("create the table");
+    (accelerator, table)
+}
+
+/// A start whose source has `schema`: `init`, then the create the runtime runs,
+/// which reopens a table that exists.
+async fn create_with(
+    accelerator: &Arc<CayenneAccelerator>,
+    source: &TestAccelerationSource,
+    schema: SchemaRef,
+) -> data_accelerator_api::Result<Arc<dyn TableProvider>> {
     let registry = Arc::new(AcceleratorEngineRegistry::new());
     registry
         .register_accelerator_engine(
             Engine::Cayenne,
-            Arc::clone(&accelerator) as Arc<dyn DataAccelerator>,
+            Arc::clone(accelerator) as Arc<dyn DataAccelerator>,
         )
         .await;
     accelerator.init(source).await.expect("init");
     let acceleration = source.acceleration().expect("acceleration").clone();
-    let table = registry
+    registry
         .create_accelerator_table(
             TableReference::bare(source.name().to_string()),
-            schema(),
+            schema,
             None,
             &acceleration,
             source.secrets(),
@@ -137,8 +150,6 @@ async fn start_with(
             Arc::new(SessionContext::new()),
         )
         .await
-        .expect("create the table");
-    (accelerator, table)
 }
 
 /// A flag change must refuse the existing acceleration until explicitly recreated.
@@ -1330,8 +1341,9 @@ async fn a_partitioned_dataset_in_the_location_evolves_in_place_except_its_key_c
 }
 
 /// A dataset under `runtime.params.cayenne_vnext` refuses to gain a column under
-/// the prefix of the columns its files store for JSON keys: the files written
-/// before it would read the stored values for it instead of NULL.
+/// the prefix of the columns its files store for JSON keys, at a restart that
+/// evolves its schema and at a reopen that widens it: the files written before
+/// it would read the stored values for it instead of NULL.
 #[tokio::test]
 async fn a_dataset_in_the_location_refuses_a_column_under_the_json_key_column_prefix() {
     use arrow_tools::schema_evolution::WideningPlan;
@@ -1386,6 +1398,51 @@ async fn a_dataset_in_the_location_refuses_a_column_under_the_json_key_column_pr
         fields,
         vec![("id", &DataType::Int64), ("v", &DataType::Int64)],
         "a refused schema change leaves the stored schema as it was"
+    );
+
+    // A start whose source has gained the column, under a policy that evolves
+    // the schema, reopens the table with it: the reopen refuses it too.
+    drop(table);
+    drop(accelerator);
+    let evolving = dataset(base.path(), name, "enabled", Mode::File)
+        .with_on_schema_change(runtime_acceleration::OnSchemaChange::AppendNewColumns);
+    let Err(error) = create_with(
+        &Arc::new(CayenneAccelerator::new()),
+        &evolving,
+        Arc::clone(&add_reserved.evolved_schema),
+    )
+    .await
+    else {
+        panic!("a reopen that adds a column under the reserved prefix is refused");
+    };
+    let refusal = format!(
+        "Invalid operation: Cannot evolve the schema of table '{name}' in place: column '{reserved}' starts with `__cayenne_json_key:`, a prefix Cayenne reserves for the columns it stores for JSON keys. Rename the column in the source. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    );
+    assert!(
+        error.to_string().contains(&refusal),
+        "the reopen's refusal names the column and the fix: {error}"
+    );
+
+    // The table opens as it was, with its rows.
+    let (accelerator, table) = start(&source).await;
+    assert_eq!(row_count(&table).await, 100, "the table keeps its rows");
+    let stored = accelerator
+        .catalog_for_source(&source)
+        .await
+        .expect("the dataset's catalog")
+        .get_table(name)
+        .await
+        .expect("the dataset's table");
+    let fields: Vec<(&str, &DataType)> = stored
+        .schema
+        .fields()
+        .iter()
+        .map(|field| (field.name().as_str(), field.data_type()))
+        .collect();
+    assert_eq!(
+        fields,
+        vec![("id", &DataType::Int64), ("v", &DataType::Int64)],
+        "a refused reopen leaves the stored schema as it was"
     );
 }
 
