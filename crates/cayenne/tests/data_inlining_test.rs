@@ -51,6 +51,14 @@ test_on_data_store!(test_wide_rows_still_reach_the_coalesce);
 test_on_data_store!(test_roundtrip_mixed_inline_and_vortex);
 test_on_data_store!(test_roundtrip_across_reopen);
 test_on_data_store!(test_large_inline_entry_is_stored_compressed);
+
+#[test]
+fn test_large_inline_entry_is_stored_compressed_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        test_large_inline_entry_is_stored_compressed,
+    )
+}
 test_on_data_store!(test_roundtrip_exceeds_byte_threshold);
 test_on_data_store!(test_pk_upsert_inline_mutation);
 test_on_data_store!(test_pk_delete_inline_mutation);
@@ -1236,8 +1244,9 @@ async fn test_roundtrip_across_reopen(
 }
 
 /// An inline entry whose IPC stream reaches the compression floor is stored
-/// compressed, and its rows read back exactly: from the stored payload, and
-/// from a reopened table that must decode it from the metastore.
+/// compressed on the object-native metastore and raw on SQLite, and its rows
+/// read back exactly either way: from the stored payload, and from a reopened
+/// table that must decode it from the metastore.
 async fn test_large_inline_entry_is_stored_compressed(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1289,17 +1298,26 @@ async fn test_large_inline_entry_is_stored_compressed(
         "one write should produce one inline entry"
     );
     let stored = &entries[0].data_ipc;
-    assert!(
-        stored.starts_with(&cayenne::inline_payload::MAGIC),
-        "a {}-byte stream must be stored compressed",
-        raw_stream.len()
-    );
-    assert!(
-        stored.len() * 4 < raw_stream.len(),
-        "{} raw bytes stored as {}",
-        raw_stream.len(),
-        stored.len()
-    );
+    if matches!(fixture.backend_type, common::BackendType::ObjectNative) {
+        assert!(
+            stored.starts_with(&cayenne::inline_payload::MAGIC),
+            "a {}-byte stream must be stored compressed",
+            raw_stream.len()
+        );
+        assert!(
+            stored.len() * 4 < raw_stream.len(),
+            "{} raw bytes stored as {}",
+            raw_stream.len(),
+            stored.len()
+        );
+    } else {
+        // An Arrow IPC stream opens with the continuation marker.
+        assert!(
+            stored.starts_with(&[0xFF, 0xFF, 0xFF, 0xFF]),
+            "the SQLite metastore stores a {}-byte stream raw",
+            raw_stream.len()
+        );
+    }
     let decoded = inline_entry_batches(&entries[0]);
     assert_eq!(decoded.len(), 1);
     assert!(
@@ -1332,7 +1350,7 @@ async fn test_large_inline_entry_is_stored_compressed(
         got_bodies.iter().map(|v| v.map(str::to_string)).collect();
     assert_eq!(
         got_bodies, bodies,
-        "a reopened table must read the compressed entry's rows"
+        "a reopened table must read the stored entry's rows"
     );
     assert_eq!(
         fixture.catalog.get_inlined_data_count(&table_id).await?,

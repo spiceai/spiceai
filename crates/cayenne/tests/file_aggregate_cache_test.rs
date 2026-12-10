@@ -1091,7 +1091,7 @@ async fn a_subset_compaction_keeps_the_cache_entries_of_the_files_it_carries(
     let mut table = Fixture::with_config(
         &fixture,
         VortexConfig {
-            // Small below 256 KiB, settled from 1 MiB: an 8,000-row file sits
+            // Small below 256 KiB, settled from 1 MiB: a 10,000-row file sits
             // between them, so a compaction of the small files leaves it out.
             target_vortex_file_size_mb: 1,
             compaction_trigger_files: 4,
@@ -1105,7 +1105,7 @@ async fn a_subset_compaction_keeps_the_cache_entries_of_the_files_it_carries(
     .await?;
     for k in 0..3 {
         table
-            .insert(noisy_rows(k * 8_000..(k + 1) * 8_000)?)
+            .insert(noisy_rows(k * 10_000..(k + 1) * 10_000)?)
             .await?;
     }
     table.table.drain_in_flight_maintenance().await?;
@@ -1136,7 +1136,7 @@ async fn a_subset_compaction_keeps_the_cache_entries_of_the_files_it_carries(
     // Four small files: a compaction of the small tier, which leaves the
     // three larger files as they are.
     for k in 0..4 {
-        let start = 24_000 + k * 2_000;
+        let start = 30_000 + k * 2_000;
         table.insert(noisy_rows(start..start + 2_000)?).await?;
     }
     for _ in 0..20 {
