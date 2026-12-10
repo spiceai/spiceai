@@ -60,6 +60,7 @@ use std::sync::atomic::{AtomicU64, Ordering, fence};
 #[derive(Debug)]
 pub(crate) struct StructuralVersion {
     version: AtomicU64,
+    settled: tokio::sync::Notify,
 }
 
 impl StructuralVersion {
@@ -67,6 +68,7 @@ impl StructuralVersion {
     pub(crate) fn new() -> Self {
         Self {
             version: AtomicU64::new(0),
+            settled: tokio::sync::Notify::new(),
         }
     }
 
@@ -74,6 +76,20 @@ impl StructuralVersion {
     #[cfg(test)]
     pub(crate) fn current(&self) -> u64 {
         self.version.load(Ordering::Acquire)
+    }
+
+    /// Wait for the structural mutation that interrupted a capture to finish.
+    /// A later mutation can still start, so the caller validates its next capture.
+    pub(crate) async fn wait_until_stable(&self) {
+        loop {
+            let settled = self.settled.notified();
+            if self.version.load(Ordering::Acquire) & 1 == 0 {
+                return;
+            }
+            // notify_waiters wakes a Notified created before the notification,
+            // including when the mutation ends before its first poll.
+            settled.await;
+        }
     }
 
     /// Begin a forced structural mutation: bump the counter to ODD and return a
@@ -88,9 +104,7 @@ impl StructuralVersion {
             0,
             "forced structural mutation began on an odd version (overlapping forced events?)"
         );
-        StructuralMutationGuard {
-            version: &self.version,
-        }
+        StructuralMutationGuard { owner: self }
     }
 
     /// Seqlock read: capture the even version, run `build`, and return
@@ -156,12 +170,13 @@ impl Default for StructuralVersion {
 /// bumped it to ODD.
 #[derive(Debug)]
 pub(crate) struct StructuralMutationGuard<'a> {
-    version: &'a AtomicU64,
+    owner: &'a StructuralVersion,
 }
 
 impl Drop for StructuralMutationGuard<'_> {
     fn drop(&mut self) {
-        let prev = self.version.fetch_add(1, Ordering::AcqRel);
+        let prev = self.owner.version.fetch_add(1, Ordering::AcqRel);
+        self.owner.settled.notify_waiters();
         debug_assert_eq!(
             prev & 1,
             1,

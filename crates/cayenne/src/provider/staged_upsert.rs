@@ -252,6 +252,16 @@ impl CayenneStagedUpsert {
         // transaction began, it must abort and retry. Keys not in the footprint
         // are unaffected, so disjoint-key transactions commit concurrently.
         let write_guard = self.table.write_lock_arc().lock_owned().await;
+        // The commit runs until this drops (`super::hand_over`); refused, the
+        // staged files go as on a conflict.
+        let permit = match self.table.admit_write() {
+            Ok(permit) => permit,
+            Err(error) => {
+                drop(write_guard);
+                cleanup_orphan_snapshot_dir(&self.table, &self.new_snapshot_id).await;
+                return Err(error);
+            }
+        };
         self.table.ensure_no_incomplete_write().await?;
         let current_high_water = self.table.sequence_high_water().await;
         if !self.token.staging_clean
@@ -284,6 +294,7 @@ impl CayenneStagedUpsert {
             superseded: self.superseded,
             into_empty_table: false,
             first_load_pk_bloom: None,
+            _permit: permit,
         }
         .commit()
         .await

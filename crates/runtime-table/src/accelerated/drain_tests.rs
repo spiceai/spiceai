@@ -223,3 +223,210 @@ async fn drain_quiesces_the_cayenne_accelerators_maintenance() {
     .await
     .expect("drain finishes");
 }
+
+/// Wraps a provider backend whose close fails, as a Cayenne table's does once a
+/// write's outcome could not be learned: it refuses every later write and its
+/// close with it.
+struct RefusedClose(ProviderChangeSinkBackend);
+
+const REFUSED_CLOSE: &str = "table refuses writes until it is reopened";
+
+#[async_trait::async_trait]
+impl runtime_acceleration::change_sink::ChangeSinkBackend for RefusedClose {
+    fn schema(&self) -> arrow::datatypes::SchemaRef {
+        self.0.schema()
+    }
+
+    fn capabilities(&self) -> runtime_acceleration::change_sink::ChangeCapabilities {
+        self.0.capabilities()
+    }
+
+    async fn apply(
+        &self,
+        write: runtime_acceleration::change_sink::ChangeWrite,
+        options: WriteOptions,
+        context: &SessionContext,
+        positions: Vec<runtime_acceleration::change_sink::PositionWrite>,
+    ) -> datafusion::error::Result<runtime_acceleration::change_sink::BackendWrite> {
+        self.0.apply(write, options, context, positions).await
+    }
+
+    fn set_durability_observer(
+        &self,
+        observer: Arc<dyn runtime_acceleration::change_sink::DurabilityObserver>,
+    ) {
+        self.0.set_durability_observer(observer);
+    }
+
+    async fn flush(&self) -> datafusion::error::Result<()> {
+        Err(datafusion::error::DataFusionError::Execution(
+            REFUSED_CLOSE.to_string(),
+        ))
+    }
+
+    async fn evolve_schema(
+        &self,
+        plan: &arrow_tools::schema_evolution::WideningPlan,
+    ) -> datafusion::error::Result<()> {
+        self.0.evolve_schema(plan).await
+    }
+}
+
+/// Where the writer records its completed initial load; nothing reads it here.
+struct InitialLoad(parking_lot::Mutex<Option<String>>);
+
+#[async_trait::async_trait]
+impl runtime_checkpoint_api::BlobCheckpointStore for InitialLoad {
+    async fn get(
+        &self,
+    ) -> Result<
+        Option<runtime_checkpoint_api::BlobCheckpoint>,
+        runtime_checkpoint_api::CheckpointError,
+    > {
+        Ok(self
+            .0
+            .lock()
+            .clone()
+            .map(|data| runtime_checkpoint_api::BlobCheckpoint {
+                data,
+                updated_at: None,
+            }))
+    }
+
+    async fn upsert(&self, data: &str) -> Result<(), runtime_checkpoint_api::CheckpointError> {
+        *self.0.lock() = Some(data.to_string());
+        Ok(())
+    }
+
+    async fn delete(&self) -> Result<(), runtime_checkpoint_api::CheckpointError> {
+        *self.0.lock() = None;
+        Ok(())
+    }
+}
+
+/// Drains a table over `accelerator` whose change sink's close is refused:
+/// one this instance writes through one location when `shared`, or one it
+/// alone holds.
+async fn drain_a_table_whose_close_is_refused(
+    accelerator: Arc<dyn TableProvider>,
+    shared: bool,
+) -> datafusion::error::Result<()> {
+    let schema = accelerator.schema();
+    let source = Arc::new(
+        data_components::arrow::write::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+            .expect("source"),
+    );
+    let (writes_tx, writes) = tokio::sync::watch::channel(true);
+    let mut builder = Builder::new(
+        runtime_status::RuntimeStatus::new(),
+        TableReference::bare("refused_close_drain"),
+        Arc::new(FederatedTable::new_unchecked(source)),
+        "arrow".into(),
+        Arc::clone(&accelerator),
+        refresh::Refresh::new(super::RefreshMode::Disabled),
+        Handle::current(),
+    );
+    if shared {
+        builder.shared(super::SharedAcceleration::Writer {
+            initial_load: Arc::new(InitialLoad(parking_lot::Mutex::new(None))),
+            writes,
+            reload: Arc::new(|| {}),
+        });
+    }
+    let mut table = builder.build().await.expect("table");
+    let context = ChangeSinkContext::new(TableReference::bare("refused_close_drain"), accelerator);
+    table.change_sink = Some(ChangeSink::new(
+        Arc::new(RefusedClose(ProviderChangeSinkBackend::new(context))),
+        SessionContext::new(),
+        &Handle::current(),
+        2,
+    ));
+    let result = table.drain_changes().await;
+    // Held until the drain has finished, as the engine holds its side.
+    drop(writes_tx);
+    result
+}
+
+/// Drains, as [`drain_a_table_whose_close_is_refused`] does, a Cayenne table
+/// on a `SQLite` metastore, which refuses work until it is reloaded when
+/// `refuses_work`.
+async fn drain_a_cayenne_table_whose_close_is_refused(
+    refuses_work: bool,
+    shared: bool,
+) -> datafusion::error::Result<()> {
+    use cayenne::metadata::{CreateTableOptions, VortexConfig};
+    use cayenne::{CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog};
+
+    tokio::time::timeout(WAIT, async {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = temp_dir.path().join("metadata");
+        tokio::fs::create_dir_all(&metadata_dir)
+            .await
+            .expect("metadata dir");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!("sqlite://{}/cayenne.db", metadata_dir.display()))
+                .expect("catalog"),
+        ) as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog initialized");
+        let cayenne =
+            CayenneTableProviderBuilder::new(catalog, SessionContext::new().runtime_env())
+                .create(CreateTableOptions {
+                    table_name: "refused_close_drain".to_string(),
+                    schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: temp_dir.path().join("data").display().to_string(),
+                    partition_column: None,
+                    vortex_config: VortexConfig::default(),
+                })
+                .await
+                .expect("Cayenne table");
+        if refuses_work {
+            cayenne.mark_publication_outcome_unknown();
+        }
+        assert_eq!(
+            cayenne.refuses_work_until_reload(),
+            refuses_work,
+            "premise: the table refuses work until reloaded exactly when marked"
+        );
+        let drained = drain_a_table_whose_close_is_refused(Arc::new(cayenne), shared).await;
+        drop(temp_dir);
+        drained
+    })
+    .await
+    .expect("drain finishes")
+}
+
+/// A table whose close fails while its Cayenne table still serves fails its
+/// drain, so its dataset is fenced rather than rebuilt over storage whose
+/// state is unknown: the failure is not one the table that replaces it
+/// recovers from.
+#[tokio::test]
+async fn a_refused_close_fails_the_drain_of_a_table_that_still_serves() {
+    for shared in [true, false] {
+        let error = drain_a_cayenne_table_whose_close_is_refused(false, shared)
+            .await
+            .expect_err("the refused close fails the drain");
+        assert!(
+            error.to_string().contains(REFUSED_CLOSE),
+            "the drain reports the refused close (shared: {shared}): {error}"
+        );
+    }
+}
+
+/// A table whose Cayenne table refuses work until it is reloaded (a write
+/// could not learn whether its catalog change committed) does not fail its
+/// drain on its close, which can save nothing any more: none of what it had
+/// not saved was acknowledged, the table that replaces it reads what its
+/// catalog committed, and a failed drain would fence the dataset until a
+/// restart. That holds before any reopen the table asked for is signalled.
+#[tokio::test]
+async fn a_refused_close_does_not_fail_the_drain_of_a_table_that_refuses_work() {
+    for shared in [true, false] {
+        let result = drain_a_cayenne_table_whose_close_is_refused(true, shared).await;
+        assert!(
+            result.is_ok(),
+            "the close of a table that refuses work does not fail the drain (shared: {shared}): {result:?}"
+        );
+    }
+}

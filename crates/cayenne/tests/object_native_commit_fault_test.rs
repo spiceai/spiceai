@@ -281,6 +281,10 @@ async fn landed_unconfirmed() -> (Arc<FaultStore>, Arc<InMemory>, Arc<ObjectNati
         .await
         .expect_err("a commit whose response was lost is not acknowledged");
     assert!(
+        !matches!(&unknown, cayenne::CatalogError::StateRecoveryPending { .. }),
+        "an ambiguous write must not authorize replaying the write: {unknown}"
+    );
+    assert!(
         unknown.to_string().contains(
             "The outcome of this change to the Cayenne object-native metastore is unknown"
         ),
@@ -402,6 +406,15 @@ async fn a_read_during_a_hung_recovery_is_bounded_by_the_read_back_wait() {
         .await
         .expect("the recovery reads the head");
 
+    let mut initialization = Box::pin(catalog.contains_table_for_initialization("missing"));
+    assert!(
+        matches!(
+            futures::poll!(initialization.as_mut()),
+            std::task::Poll::Ready(Err(cayenne::CatalogError::StateRecoveryPending { .. }))
+        ),
+        "initialization returns pending recovery immediately, without waiting for the read deadline"
+    );
+
     let started = std::time::Instant::now();
     let read = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -410,6 +423,10 @@ async fn a_read_during_a_hung_recovery_is_bounded_by_the_read_back_wait() {
     .await
     .expect("a read returns within the read-back wait, not when the hung request does");
     let error = read.expect_err("the log is still reading its state back");
+    assert!(
+        matches!(&error, cayenne::CatalogError::StateRecoveryPending { .. }),
+        "only the blocked read is safe to retry: {error}"
+    );
     assert!(
         error.to_string().contains("is reading its state back"),
         "the stopped log's error: {error}"
@@ -429,6 +446,21 @@ async fn a_read_during_a_hung_recovery_is_bounded_by_the_read_back_wait() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    assert!(
+        !catalog
+            .contains_table_for_initialization("missing")
+            .await
+            .expect("initialization reads membership after recovery"),
+        "recovery restores the exact membership, without creating a table"
+    );
+    create(&catalog, "present").await;
+    assert!(
+        catalog
+            .contains_table_for_initialization("present")
+            .await
+            .expect("read the table's own log"),
+        "initialization finds a table on its dataset log"
+    );
 }
 
 /// Another writer took the log over: the old catalog's commit is fenced, it
