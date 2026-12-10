@@ -4,7 +4,7 @@ Spice is a Rust SQL query, search, and LLM-inference engine for data apps and ag
 
 ## Data correctness — absolute top priority
 
-Query results must never be wrong; correctness beats performance, DX, and velocity. Verify transformations preserve row counts and key values. Test NULLs, empty sets, boundaries, coercions, and overflow. When unsure, return a structured error, never possibly-wrong data. Never corrupt data or drop errors silently.
+Query results must never be wrong; correctness beats performance, DX, and velocity. Verify transformations preserve row counts and key values. Test NULLs, empty sets, boundaries, coercions, overflow, and mixed-case column names. When unsure, return a structured error, never possibly-wrong data. Never corrupt data or drop errors silently.
 
 ## Simplicity at scale — product and architecture direction
 
@@ -236,7 +236,7 @@ Model it on `crates/data-connectors/connector-dynamodb`.
 
    Document the connector in README.md.
 
-For any feature: get the signed-off Enhancement first if it touches surface, check whether it needs a new extension point, test NULLs, empty sets, boundaries, coercions, and large datasets, and update the user docs.
+For any feature: get the signed-off Enhancement first if it touches surface, check whether it needs a new extension point, test NULLs, empty sets, boundaries, coercions, mixed-case column names, and large datasets, and update the user docs.
 
 ## Setup & references
 

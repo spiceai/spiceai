@@ -11,7 +11,9 @@ description: >
   default scan view reuse, so the lag is the freshness a reader sees and
   includes up to 1 s of reuse of an earlier view of the table; and with
   `CAYENNE_SCAN_VIEW_FRESHNESS_MS=0`, which captures a new view for every
-  scan, so the lag is the time to apply. Point lookups (paced at 100 a
+  scan, so the lag is the time to apply. The local arm also runs with
+  `runtime.params.target_freshness: 2s` under adaptive tuning, which bounds
+  the reuse at 250 ms. Point lookups (paced at 100 a
   second) and an analytical query with a join (paced at 20 a second) run
   beside the writer, on rows it does not change. The sampler must see every such
   change; then the table must equal the source, and again after a restart. A
@@ -28,7 +30,8 @@ sources:
 # a local state location, and flag on with the state location in RustFS
 # behind S3 Standard's latency; each also with a new scan view for every scan
 # (`-every-scan`), whose patches are the shared variants' with the
-# environment added.
+# environment added. The local arm runs a third time with a freshness goal
+# (`-target-freshness`) and the default reuse bound.
 variants:
   flag-off: {}
   flag-off-every-scan: { env: &every-scan { CAYENNE_SCAN_VIEW_FRESHNESS_MS: '0' } }
@@ -38,6 +41,14 @@ variants:
     spicepod:
       runtime:
         params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+  # A 2 s freshness goal for the adaptive tuner bounds scan view reuse at an
+  # eighth of it (250 ms), so its lag sits between the two arms above.
+  flag-on-local-target-freshness:
+    spicepod:
+      runtime:
+        adaptive_tuning: enabled
+        params: { cayenne_vnext: enabled, target_freshness: 2s }
         state: { location: 'file://${instance.dir}/state/' }
   flag-on-s3: object-native-s3-standard
   flag-on-s3-every-scan:
