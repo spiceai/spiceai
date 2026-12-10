@@ -40,7 +40,7 @@ use arrow_flight::{
 use arrow_ipc::{CompressionType, writer::IpcWriteOptions};
 use bytes::Bytes;
 use cache::result::{
-    CacheStatus,
+    CacheOutcome,
     query::{QueryResult, QueryResultSource, SendableCachedRawStream},
 };
 use datafusion::common::ParamValues;
@@ -288,7 +288,7 @@ impl Service {
         sql: &str,
         parameters: Option<ParamValues>,
         read_only_plan: Option<LogicalPlan>,
-    ) -> Result<(BoxStream<'static, Result<FlightData, Status>>, CacheStatus), Status> {
+    ) -> Result<(BoxStream<'static, Result<FlightData, Status>>, CacheOutcome), Status> {
         let query_builder = if let Some(plan) = read_only_plan {
             QueryBuilder::from_plan(plan, sql, Arc::clone(&datafusion))
         } else {
@@ -347,10 +347,10 @@ impl Service {
         cpu_runtime: Option<Handle>,
         memory_pool: &Arc<dyn MemoryPool>,
         request_context: Arc<RequestContext>,
-    ) -> (BoxStream<'static, Result<FlightData, Status>>, CacheStatus) {
+    ) -> (BoxStream<'static, Result<FlightData, Status>>, CacheOutcome) {
         // Reuse the same options for all messages.
         let options = ipc_write_options;
-        let cache_status = query_result.cache_status;
+        let cache_outcome = query_result.cache_outcome();
         let (raw_schema, data_stream) = match query_result.into_source() {
             QueryResultSource::CachedRaw { data, schema, .. } => {
                 (schema, FlightBatchStream::Shared(data))
@@ -419,7 +419,7 @@ impl Service {
             }),
         };
 
-        (stream.boxed(), cache_status)
+        (stream.boxed(), cache_outcome)
     }
 
     async fn wrap_response_stream_with_scope<S>(
@@ -1407,6 +1407,7 @@ mod tests {
         ArrayRef, DictionaryArray, Int64Array, StringArray, StringViewArray, StructArray,
     };
     use arrow::datatypes::{Field, Fields, Int32Type, SchemaRef};
+    use cache::result::CacheStatus;
     use datafusion::execution::SendableRecordBatchStream;
     use datafusion::execution::memory_pool::UnboundedMemoryPool;
     use datafusion::physical_plan::RecordBatchStream;
@@ -2179,7 +2180,7 @@ mod tests {
         )
         .expect("record batch");
         let outcome = query::TransactionOutcome {
-            result: Some((vec![batch], cache::result::CacheStatus::CacheMiss)),
+            result: Some((vec![batch], cache::result::CacheStatus::CacheMiss.into())),
             reservation,
         };
 
