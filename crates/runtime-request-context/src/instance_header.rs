@@ -36,12 +36,11 @@ fn instance_id_header_value(instance_id: &str) -> Option<HeaderValue> {
     // `HeaderValue::from_str` alone also takes non-ASCII bytes, a tab, and
     // whitespace at either end, so the value is checked against the stricter
     // rules first.
-    match is_sendable(instance_id).then(|| HeaderValue::from_str(instance_id)) {
-        Some(Ok(value)) => Some(value),
-        _ => {
-            tracing::warn!("{}", invalid_instance_id_message(instance_id));
-            None
-        }
+    if let Some(Ok(value)) = is_sendable(instance_id).then(|| HeaderValue::from_str(instance_id)) {
+        Some(value)
+    } else {
+        tracing::warn!("{}", invalid_instance_id_message(instance_id));
+        None
     }
 }
 
