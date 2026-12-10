@@ -1008,20 +1008,20 @@ async fn a_checkpoint_that_cannot_record_its_position_commits_once_and_acknowled
     );
 }
 
-/// A checkpoint whose commit reported a failure but landed is published once
-/// its snapshot is read back, so its rows are stored once and the table keeps
-/// serving them. The source is acknowledged for them only by the next
-/// checkpoint, which records their position again.
+/// A checkpoint whose commit reported a failure but landed, and whose catalog
+/// then reads its state back, leaves its outcome unknown to the table: the
+/// table refuses work until it reloads, and acknowledges nothing, so the
+/// source replays into the reloaded table, which holds the rows once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_checkpoint_found_committed_after_a_lost_reply_publishes_its_rows_once() {
+async fn a_checkpoint_found_committed_after_a_lost_reply_stores_its_rows_once() {
     assert_eq!(
         checkpoint_then_retry_and_reopen(CheckpointFault::LostReplyReadBack).await,
         AfterCheckpoint {
-            results: (true, true),
-            served: Some(vec![(1, 10), (2, 20)]),
+            results: (false, false),
+            served: None,
             snapshots: 1,
             reopened: vec![(1, 10), (2, 20)],
-            acknowledged: (false, true),
+            acknowledged: (false, false),
         }
     );
 }

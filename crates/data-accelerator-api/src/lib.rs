@@ -614,6 +614,11 @@ pub struct EngineConfig<'a> {
 /// A `DataAccelerator` knows how to read, write and create new tables.
 #[async_trait]
 pub trait DataAccelerator: Send + Sync {
+    /// Whether this exact provider is native storage whose read-only physical
+    /// scan preparation can be repeated before execution. The caller must also
+    /// establish that the whole plan consists of one such scan and pure operations.
+    fn supports_scan_replanning(&self, provider: &dyn TableProvider) -> bool;
+
     // Lifecycle. The engine's maintenance, budgets and metastore settings are
     // process-global: each call below applies to every engine table in the
     // process, whichever runtime makes it.

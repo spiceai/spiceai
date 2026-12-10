@@ -1,5 +1,5 @@
 name: cayenne-writes
-duration: 64s
+duration: 133s
 description: >
   SQL writes to a Cayenne acceleration (`access: read_write`, `write_mode:
   acceleration`) leave it holding what PostgreSQL holds after the same writes
@@ -12,7 +12,10 @@ description: >
   NULLs), plain and
   partitioned, in file and memory mode; and a full refresh replaces
   everything written, after which a key it removed can be written again and a
-  key it kept is replaced, not duplicated.
+  key it kept is replaced, not duplicated. Concurrent inserts from many
+  clients, which Cayenne writes together, leave a keyed acceleration with
+  each key once and an unkeyed one with every row, while inserts with a NULL
+  key beside them are refused alone.
 
 sources:
   src: { kind: postgres }
@@ -33,7 +36,7 @@ variants:
   keep-partitioned: { when: { policy: keep, layout: partitioned }, datasets: { ev: { acceleration: { primary_key: id, partition_by: [region] } } } }
   none: { when: { policy: none, layout: plain }, datasets: {} }
   none-partitioned: { when: { policy: none, layout: partitioned }, datasets: { ev: { acceleration: { partition_by: [region] } } } }
-  # The prototype object-native Cayenne metastore, which does not take `partition_by` yet.
+  # The prototype object-native Cayenne metastore.
   upsert-object-native: { when: { policy: upsert, layout: plain }, spicepod: { runtime: { params: { cayenne_vnext: enabled } } }, datasets: { ev: { acceleration: { primary_key: id, on_conflict: { id: upsert } } } } }
   drop-object-native: { when: { policy: drop, layout: plain }, spicepod: { runtime: { params: { cayenne_vnext: enabled } } }, datasets: { ev: { acceleration: { primary_key: id, on_conflict: { id: drop } } } } }
   keep-object-native: { when: { policy: keep, layout: plain }, spicepod: { runtime: { params: { cayenne_vnext: enabled } } }, datasets: { ev: { acceleration: { primary_key: id } } } }
@@ -68,6 +71,17 @@ spicepod:
       params: ${sources.src.params}
       access: read_write
       acceleration: { enabled: true, engine: cayenne, mode: '${matrix.mode}', refresh_mode: full, write_mode: acceleration }
+    # Targets of concurrent inserts.
+    - from: postgres:public.kw
+      name: keyed
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: '${matrix.mode}', refresh_mode: full, write_mode: acceleration, primary_key: id, on_conflict: { id: upsert } }
+    - from: postgres:public.uw
+      name: unkeyed
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: '${matrix.mode}', refresh_mode: full, write_mode: acceleration }
 
 defaults:
   # A cluster buckets each acceleration on this column (--cluster).
@@ -77,6 +91,10 @@ defaults:
 steps:
   - source-exec:
       src: |
+        CREATE TABLE kw (id bigint, g bigint, v text);
+        CREATE TABLE uw (id bigint, v text);
+        CREATE TABLE kmodel (id bigint PRIMARY KEY, g bigint, v text);
+        INSERT INTO kmodel SELECT k * 1000 + i, k, 'r' || i FROM generate_series(0, 63) k, generate_series(1, 50) i;
         CREATE TABLE src (id bigint, region text NOT NULL, name text, v bigint, f double precision, ts timestamp);
         INSERT INTO src VALUES (1, 'us', 'alpha', 100, 1.5, '2024-01-01 00:00:00'), (2, 'us', 'beta', 200, 2.5, '2024-01-02 00:00:00'),
           (3, 'eu', 'gamma', 300, NULL, '2024-01-03 00:00:00'), (4, 'eu', 'delta', NULL, 4.5, NULL), (5, 'asia', NULL, 500, 5.5, '2024-01-05 00:00:00');
@@ -89,6 +107,119 @@ steps:
   - start: {}
   - query: SELECT id, region, name, v, f, ts FROM ev
     oracle-sql: SELECT id, region, name, v, f, ts FROM model
+
+  # Concurrent inserts. 64 statements, each over its own 50 keys, run 50 times
+  # each from 32 clients; a run upserts the same keys as the runs before it.
+  # Beside them, every other insert of a NULL key is refused. Only on the
+  # SQLite metastore: the object-native one takes minutes for this load.
+  - background:
+      id: null-keys
+      query: "INSERT INTO keyed VALUES (CASE WHEN ${round} % 2 = 0 THEN NULL ELSE 900001 + 2 * ${round} END, -1, 'beside')"
+    when: { policy: upsert }
+    only: upsert
+  - load:
+      queries:
+        - { sql: "INSERT INTO keyed SELECT value + 0, 0, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 1000, 1, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 2000, 2, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 3000, 3, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 4000, 4, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 5000, 5, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 6000, 6, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 7000, 7, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 8000, 8, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 9000, 9, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 10000, 10, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 11000, 11, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 12000, 12, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 13000, 13, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 14000, 14, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 15000, 15, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 16000, 16, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 17000, 17, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 18000, 18, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 19000, 19, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 20000, 20, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 21000, 21, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 22000, 22, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 23000, 23, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 24000, 24, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 25000, 25, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 26000, 26, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 27000, 27, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 28000, 28, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 29000, 29, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 30000, 30, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 31000, 31, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 32000, 32, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 33000, 33, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 34000, 34, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 35000, 35, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 36000, 36, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 37000, 37, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 38000, 38, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 39000, 39, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 40000, 40, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 41000, 41, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 42000, 42, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 43000, 43, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 44000, 44, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 45000, 45, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 46000, 46, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 47000, 47, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 48000, 48, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 49000, 49, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 50000, 50, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 51000, 51, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 52000, 52, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 53000, 53, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 54000, 54, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 55000, 55, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 56000, 56, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 57000, 57, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 58000, 58, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 59000, 59, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 60000, 60, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 61000, 61, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 62000, 62, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+        - { sql: "INSERT INTO keyed SELECT value + 63000, 63, 'r' || CAST(value AS VARCHAR) FROM generate_series(1, 50)", expect: { rows: [['50']] } }
+      clients: 32
+      count: 3200
+    when: { policy: upsert }
+    only: upsert
+  - stop-background: { id: null-keys, allow: "Primary key column 'id' has null values" }
+    when: { policy: upsert }
+    only: upsert
+  - query: SELECT id, g, v FROM keyed WHERE g >= 0
+    oracle-sql: SELECT id, g, v FROM kmodel
+    when: { policy: upsert }
+    only: upsert
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS keys FROM keyed WHERE g >= 0
+    expect: { rows: [['3200', '3200']] }
+    when: { policy: upsert }
+    only: upsert
+  # The inserts with a key committed; those with a NULL key wrote nothing.
+  - query: SELECT count(*) > 0 AS some, count(*) = count(DISTINCT id) AS once FROM keyed WHERE g = -1
+    expect: { rows: [['true', 'true']] }
+    when: { policy: upsert }
+    only: upsert
+  - query: SELECT count(*) AS n FROM keyed WHERE id IS NULL
+    expect: { rows: [['0']] }
+    when: { policy: upsert }
+    only: upsert
+  # One statement, 2000 times from 32 clients: every row is kept.
+  - load:
+      queries:
+        - { sql: "INSERT INTO unkeyed VALUES (1, 'same')", expect: { rows: [['1']] } }
+      clients: 32
+      count: 2000
+    when: { policy: upsert }
+    only: upsert
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, min(v) AS v FROM unkeyed
+    expect: { rows: [['2000', '1', same]] }
+    when: { policy: upsert }
+    only: upsert
+
   # An existing key and a new one.
   - spice-exec: 'INSERT INTO ev VALUES (2, ''us'', ''beta_updated'', 999, 9.5, ''2024-02-02 00:00:00''), (6, ''eu'', ''epsilon'', 600, 6.5, ''2024-02-06 00:00:00'')'
   - source-exec: { src: 'INSERT INTO model VALUES (2, ''us'', ''beta_updated'', 999, 9.5, ''2024-02-02 00:00:00'') ON CONFLICT (id) DO UPDATE SET region = EXCLUDED.region, name = EXCLUDED.name, v = EXCLUDED.v, f = EXCLUDED.f, ts = EXCLUDED.ts; INSERT INTO model VALUES (6, ''eu'', ''epsilon'', 600, 6.5, ''2024-02-06 00:00:00'') ON CONFLICT (id) DO UPDATE SET region = EXCLUDED.region, name = EXCLUDED.name, v = EXCLUDED.v, f = EXCLUDED.f, ts = EXCLUDED.ts' }

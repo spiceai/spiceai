@@ -133,7 +133,7 @@ const CURRENT_DEFECTS: [&str; 2] = [
 /// (including the data-file replay),
 /// and the runs `crates/cayenne`'s mem-tier replay names directly. A test keeps
 /// this list equal to the runs those files name.
-const REPLAYED_AGAINST_CODE: [&str; 54] = [
+const REPLAYED_AGAINST_CODE: [&str; 55] = [
     "commits-restart-no-persist-before-send",
     "commits-restart-turnover",
     "data-files",
@@ -151,6 +151,7 @@ const REPLAYED_AGAINST_CODE: [&str; 54] = [
     "data-files-retire-remote-ignores-retention",
     "data-files-retire-sweep-uncommitted",
     "data-files-retire-whole-snapshot",
+    "mem-tier-cancel-no-flush",
     "mem-tier-current-3-exhaust",
     "mem-tier-no-capture-reservation",
     "mem-tier-no-one-call",
@@ -263,6 +264,14 @@ pub fn runs() -> Vec<Run> {
             bound: 3,
             seed: None,
             failure: "",
+        },
+        Run {
+            name: "mem-tier-cancel-no-flush",
+            family: "mem-tier",
+            mode: "mem-tier-seal-delete-only-cancel-no-flush",
+            bound: 3,
+            seed: None,
+            failure: "recovered reads match the source",
         },
         Run {
             name: "mem-tier-no-one-call",

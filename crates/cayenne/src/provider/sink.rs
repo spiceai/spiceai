@@ -156,36 +156,71 @@ impl DataSink for CayenneDataSink {
         data: SendableRecordBatchStream,
         context: &Arc<TaskContext>,
     ) -> DFResult<u64> {
+        self.table
+            .ensure_publication_outcome_known()
+            .map_err(datafusion_common::DataFusionError::from)?;
+        // The write runs until this drops (`super::hand_over`), its commit at
+        // acknowledgement included. An append written in segments admits each
+        // segment as the write it is instead, so a long-lived stream does not
+        // hold off a provider opened over this one's pins.
+        let permit = self
+            .table
+            .admit_write()
+            .map_err(datafusion_common::DataFusionError::from)?;
         let mut committed = false;
-        let rows = self
-            .write_all_uncommitted(data, context, &mut committed)
-            .await?;
-        if !committed {
-            // A write that returns has been acknowledged to its caller, so every
-            // metastore change it made must be committed first.
-            crate::catalog::commit_at_acknowledgement_for(
-                self.table.catalog().as_ref(),
-                self.table.table_id(),
-            )
-            .await
-            .map_err(|source| datafusion_common::DataFusionError::External(Box::new(source)))?;
+        match permit
+            .within(self.write_all_admitted(data, context, &mut committed))
+            .await?
+        {
+            AdmittedWrite::Written(rows) => {
+                if !committed {
+                    // A write that returns has been acknowledged to its caller,
+                    // so every metastore change it made must be committed first.
+                    crate::catalog::commit_at_acknowledgement_for(
+                        self.table.catalog().as_ref(),
+                        self.table.table_id(),
+                    )
+                    .await
+                    .map_err(|source| {
+                        datafusion_common::DataFusionError::External(Box::new(source))
+                    })?;
+                }
+                drop(permit);
+                Ok(rows)
+            }
+            AdmittedWrite::Segmented { stream, interval } => {
+                drop(permit);
+                self.write_append_segmented(stream, context, interval)
+                    .await
+                    .map_err(Into::into)
+            }
         }
-        Ok(rows)
     }
 }
 
+/// What [`CayenneDataSink::write_all_admitted`] did with the input.
+enum AdmittedWrite {
+    /// Wrote it, as one write: the rows it wrote.
+    Written(u64),
+    /// Left it for [`CayenneDataSink::write_append_segmented`], which admits
+    /// each segment as a write of its own.
+    Segmented {
+        stream: SendableRecordBatchStream,
+        interval: std::time::Duration,
+    },
+}
+
 impl CayenneDataSink {
-    /// Write `data`. Sets `committed` when the write committed its own changes
-    /// ([`Self::write_all_append_grouped`]); otherwise the caller commits them.
-    async fn write_all_uncommitted(
+    /// The body of [`DataSink::write_all`], run within its admission. Sets
+    /// `committed` when the write committed its own changes
+    /// ([`Self::write_all_append_grouped`]); otherwise the caller commits them
+    /// at acknowledgement, still admitted.
+    async fn write_all_admitted(
         &self,
         data: SendableRecordBatchStream,
         context: &Arc<TaskContext>,
         committed: &mut bool,
-    ) -> DFResult<u64> {
-        self.table
-            .ensure_publication_outcome_known()
-            .map_err(datafusion_common::DataFusionError::from)?;
+    ) -> DFResult<AdmittedWrite> {
         // Normalize incoming batches to the table schema (e.g. CDC nullability mismatches)
         // causing Vortex assertion failures. An error from the input stream is the source
         // failing mid-read, so it is marked retriable for the refresh to retry, as the
@@ -213,6 +248,7 @@ impl CayenneDataSink {
             return self
                 .write_all_transaction(&txn, normalized, context)
                 .await
+                .map(AdmittedWrite::Written)
                 .map_err(Into::into);
         }
 
@@ -311,7 +347,7 @@ impl CayenneDataSink {
             // Memory mode arms retention here — see the method's own doc for why nowhere
             // else can (#14045).
             self.table.arm_retention_after_memory_resident_write();
-            return Ok(rows);
+            return Ok(AdmittedWrite::Written(rows));
         }
 
         if self.overwrite == InsertOp::Append
@@ -327,6 +363,7 @@ impl CayenneDataSink {
                 .map_err(datafusion_common::DataFusionError::from)?
                 .finish()
                 .await
+                .map(AdmittedWrite::Written)
                 .map_err(Into::into);
         }
 
@@ -337,6 +374,7 @@ impl CayenneDataSink {
             // it again here would deadlock.
             self.write_all_overwrite(normalized, context)
                 .await
+                .map(AdmittedWrite::Written)
                 .map_err(Into::into)
         } else if let Some(write_guard) = self.lock_for_first_load().await {
             // A refresh appending into a table that holds no rows has nothing to
@@ -373,7 +411,7 @@ impl CayenneDataSink {
                     );
                 }
             });
-            Ok(rows)
+            Ok(AdmittedWrite::Written(rows))
         } else if self.table.row_versions.is_some() {
             // Row versions order a key's copies only against the copies one write
             // holds, which is every copy only in a load into an empty table; any
@@ -393,12 +431,15 @@ impl CayenneDataSink {
             // prepare→stage→publish write per segment, so rows on a long-lived
             // insert stream (e.g. ADBC bulk ingest) become queryable within
             // ~`interval` of arrival instead of only when the stream ends.
-            self.write_append_segmented(normalized, context, interval)
-                .await
-                .map_err(Into::into)
+            Ok(AdmittedWrite::Segmented {
+                stream: normalized,
+                interval,
+            })
         } else if !crate::catalog::commits_deferred() && !super::write_lock_held::is_held() {
             *committed = true;
-            self.write_all_append_grouped(normalized, context).await
+            self.write_all_append_grouped(normalized, context)
+                .await
+                .map(AdmittedWrite::Written)
         } else {
             // Append path: `write_all_append` uses the existing-staging helpers
             // that assume the caller already holds the write lock. When
@@ -408,6 +449,7 @@ impl CayenneDataSink {
                 super::write_lock_held::acquire_or_share(&self.table.write_lock_arc()).await;
             self.write_all_append(normalized, context, write_guard)
                 .await
+                .map(AdmittedWrite::Written)
                 .map_err(Into::into)
         }
     }
@@ -563,8 +605,9 @@ impl CayenneDataSink {
     /// append write (prepare → stage → publish) per segment under the table
     /// write lock.
     ///
-    /// Each segment is exactly one pre-existing whole-stream write, so
-    /// durability and crash recovery per segment are unchanged. On a
+    /// Each segment is exactly one pre-existing whole-stream write, admitted
+    /// and committed at its acknowledgement as one, so durability and crash
+    /// recovery per segment are unchanged. On a
     /// mid-stream error, segments already published stay published — the same
     /// visible state as if the client had sent them as separate requests;
     /// PK on-conflict handling keeps whole-payload retries convergent. Once a
@@ -654,10 +697,25 @@ impl CayenneDataSink {
             // has already committed. `acquire_or_share` reuses that hold.
             let write_guard =
                 super::write_lock_held::acquire_or_share(&self.table.write_lock_arc()).await;
+            // Each segment is a write of its own (`super::hand_over`), and
+            // commits at its own acknowledgement while still admitted.
+            let permit = self.table.admit_write()?;
             let lock_wait_ms = segment_start.elapsed().as_millis();
-            let segment_rows = self
-                .write_all_append(segment_stream, context, write_guard)
+            let segment_rows = permit
+                .within(async {
+                    let rows = self
+                        .write_all_append(segment_stream, context, write_guard)
+                        .await?;
+                    crate::catalog::commit_at_acknowledgement_for(
+                        self.table.catalog().as_ref(),
+                        self.table.table_id(),
+                    )
+                    .await
+                    .map_err(|source| super::Error::Catalog { source })?;
+                    Ok::<u64, super::Error>(rows)
+                })
                 .await?;
+            drop(permit);
             total_rows += segment_rows;
             tracing::debug!(
                 table = self.table.table_name(),

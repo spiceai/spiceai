@@ -1402,6 +1402,24 @@ impl ObjectNativeCatalog {
             .is_some_and(|domain| domain.inner.reading_back.lock().is_some())
     }
 
+    /// Table membership for accelerator initialization, which retries pending
+    /// recovery itself. Other datasets' logs do not participate in this lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns a catalog read error, including pending recovery when the table's
+    /// committed state cannot yet be read.
+    #[doc(hidden)]
+    pub async fn contains_table_for_initialization(&self, name: &str) -> CatalogResult<bool> {
+        Ok(self
+            .for_name(name)
+            .read_for_initialization()
+            .await?
+            .list_table_names()
+            .iter()
+            .any(|table| table == name))
+    }
+
     /// Follow requests to reopen dataset `name` from what committed while this
     /// instance's role is unchanged: the value rises with each request
     /// ([`Self::reopen_table_once_readable`]). `None` when no log holds the

@@ -1145,10 +1145,23 @@ write their usual reinsert vector stamps and precomputed insert records.
 publication of every staged catalog call. Its `Flush` is idempotent and has no
 durability effect; the object-native run also accepts an empty `Flush`.
 
-All five mutations are based on `mem-tier-seal-delete-only`. Four are negative
+`Cancel` stops a seal or checkpoint while the process runs on. It is enabled
+only where the engine leaves the operation's outcome unknown when it stops (a
+seal after its stage step until it ends, a checkpoint from its stage step until
+it publishes, `table.rs::CommitOutcomeGuard`), because only there does the
+table reload. The table first commits everything it buffered
+(`registry.rs::reopen_table_once_readable`), then reloads from what committed,
+and the source replays from its last acknowledged position. A full rewrite in
+progress belongs to the table being replaced, and the model does not draw two
+tables, so `Cancel` is not enabled while one is in progress.
+
+All six mutations are based on `mem-tier-seal-delete-only`. Five are negative
 controls: they keep requiring their named downstream failure even if exhaustive
 exploration finds none, and a missing failure is reported rather than relabeled
-safe or hidden. The fifth, `mem-tier-late-stamp`, is a `rule-not-required` run:
+safe or hidden. `mem-tier-cancel-no-flush` reloads after a cancel without committing what the
+table buffered, so a later commit carries the cancelled operation's changes
+into a catalog the reloaded table never read; it requires `recovered reads
+match the source`. The sixth, `mem-tier-late-stamp`, is a `rule-not-required` run:
 it expects to hold, because its
 mutation is unobservable rather than unexplored: an insert stamp makes a row
 visible only on the current snapshot's scan, and only while no protected
@@ -1190,6 +1203,7 @@ EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-one-
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-insert-records
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-capture-reservation
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-pruned-floor
+EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-cancel-no-flush
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-late-stamp
 nice -n 10 cargo clippy -p cayenne-metastore-model --release --tests --no-deps -- -D warnings
 nice -n 10 cargo test -p cayenne-metastore-model --release --test mem_tier_steps -- --nocapture

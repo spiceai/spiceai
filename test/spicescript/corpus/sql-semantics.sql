@@ -62,3 +62,50 @@ SELECT id FROM q WHERE disc <> 0.07;
 SELECT id FROM q WHERE disc BETWEEN CAST(0 AS DECIMAL(38, 20)) AND 0.06 + 0.01;
 SELECT id FROM q WHERE disc BETWEEN 0.1 - 0.03 AND CAST(1 AS DECIMAL(38, 20));
 SELECT id FROM q WHERE disc IN (CAST(0 AS DECIMAL(38, 20)), 0.06 + 0.01);
+
+-- Two minus signs are sent with a space between them: `--` starts a comment
+-- in the source's SQL and dropped the rest of the line.
+-- sends backend=postgres: - -
+SELECT id, -(-a) FROM w;
+-- sends backend=postgres: - -
+SELECT id FROM w WHERE -(-a) > 15;
+SELECT id FROM w WHERE -(-a) > 15 AND p <> 'abc';
+SELECT id, -(-(-a)), -(-c) FROM w WHERE -(-k) < 0;
+
+-- An alias that holds a quote character reaches the source unchanged: each
+-- quote is doubled inside the quoted identifier.
+SELECT id, a AS "x""y", a AS "it's", k AS "a\""b" FROM w;
+SELECT id, "x""y" FROM (SELECT id, a AS "x""y" FROM w) AS s WHERE "x""y" > 10;
+SELECT id, "it's" FROM (SELECT id, k AS "it's" FROM w) AS s WHERE "it's" < 0;
+SELECT "a\""b", count(*) FROM (SELECT k AS "a\""b" FROM w) AS s GROUP BY "a\""b";
+
+-- SIMILAR TO is the SQL standard's match of the whole value (`_`, `%`, `|`,
+-- groups, a literal `.`), computed by Spice: DuckDB's unparsed form was a LIKE.
+-- plan-has backend=duckdb: ~ ^(?:
+-- keeps backend=duckdb: LIKE
+SELECT id FROM w WHERE p SIMILAR TO 'b%';
+SELECT id FROM w WHERE p SIMILAR TO 'a(_|b)c';
+SELECT id FROM w WHERE p SIMILAR TO '(a|b)[b-d]%';
+SELECT id FROM w WHERE p SIMILAR TO 'b.x';
+SELECT id FROM w WHERE p NOT SIMILAR TO '%c';
+-- A backslash in a LIKE pattern escapes the next character, without ESCAPE;
+-- DuckDB reads it literally, so such a pattern is computed by Spice there.
+-- keeps backend=duckdb: LIKE
+SELECT id FROM w WHERE p LIKE 'a\%c';
+SELECT id FROM w WHERE p LIKE 'a\_c';
+SELECT id FROM w WHERE p LIKE 'a\\%';
+SELECT id FROM w WHERE p NOT LIKE '%\\';
+SELECT id FROM w WHERE p LIKE 'a_c';
+-- oracle-sql: SELECT id, cardinality(ARRAY[a, k, g]) FROM w
+SELECT id, cardinality(make_array(a, k, g)) FROM w;
+
+-- A decimal quotient is exact to its scale. DuckDB divides a decimal as a
+-- DOUBLE, so the division is computed by Spice there.
+-- oracle-sql: SELECT id, CAST(trunc(dd / 7, 6) AS text) FROM w
+-- keeps backend=duckdb: / 7
+SELECT id, CAST(dd / 7 AS VARCHAR) FROM w;
+-- oracle-sql: SELECT id, CAST(trunc(CAST(big AS numeric(38, 20)) / 7, 14) AS text) FROM t
+-- keeps backend=duckdb: / 7
+SELECT id, CAST(CAST(big AS DECIMAL(38, 10)) / 7 AS VARCHAR) FROM t;
+-- oracle-sql: SELECT id, CAST(trunc(CAST(big AS numeric(38, 20)) / d, 14) AS text) FROM t WHERE d <> 0
+SELECT id, CAST(CAST(big AS DECIMAL(38, 10)) / CAST(d AS DECIMAL(38, 10)) AS VARCHAR) FROM t WHERE d <> 0;

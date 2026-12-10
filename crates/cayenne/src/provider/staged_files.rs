@@ -646,13 +646,25 @@ impl CayenneTableProvider {
         let write_key = Self::new_staging_snapshot_id();
         // Any snapshot's directory is the table's own (the table is flat): the
         // current one is where its appends write.
-        ensure!(
-            self.begin_final_key_write(&write_key, &self.get_current_snapshot_id()),
-            StagedAppendUnsupportedSnafu {
+        // The batch commits into the snapshot current at its commit, so its
+        // write follows rewrites rather than holding compaction off.
+        let (_, write) = self
+            .begin_append_into_current_snapshot(
+                &write_key,
+                super::uncommitted_files::FinalKeyTarget::FollowsRewrites,
+            )
+            .await;
+        let Some(write) = write else {
+            return StagedAppendUnsupportedSnafu {
                 table: self.table_name(),
                 reason: "it does not write its appends at their final keys",
             }
-        );
+            .fail();
+        };
+        // From here every path ends the write: a failure or an empty batch
+        // discards it (`discard_staged_files`), and a staged batch's hold
+        // ends it once the batch is handed off.
+        write.disarm();
         let written = self
             .write_to_snapshot(
                 data,
@@ -691,7 +703,10 @@ impl CayenneTableProvider {
             .files(&write_key)
             .into_iter()
             .map(|(name, size)| StagedFile {
-                statistics: self.uncommitted_files().statistics(&name),
+                statistics: self
+                    .uncommitted_files()
+                    .written_record(&name)
+                    .and_then(|record| record.statistics),
                 name,
                 size,
             })
@@ -1350,7 +1365,10 @@ impl CayenneTableProvider {
         if batch.rows == 0 {
             return Err(catalog_error(&error.to_string()));
         }
-        match self.final_key_write_landed(current, &batch.files).await {
+        match self
+            .manifest_names_every_file(current, batch.files.iter().map(|(name, _)| name.as_str()))
+            .await
+        {
             Ok(true) => {
                 tracing::warn!(
                     "Dataset '{}': the metastore reported that a write failed to commit, but it did commit, so it is published. Cause: {error}",
@@ -1625,7 +1643,15 @@ impl CayenneTableProvider {
         // the batch finds the key free.
         let hold = DeclaredHold::begin(uncommitted, write_key, &self.get_current_snapshot_id());
         for file in files {
-            uncommitted.note(write_key, &file.name, file.size, file.statistics.clone());
+            uncommitted.note(
+                write_key,
+                &file.name,
+                file.size,
+                super::uncommitted_files::WrittenFileRecord {
+                    statistics: file.statistics.clone(),
+                    partition_values: None,
+                },
+            );
         }
         self.check_staged_file_sizes(&declared, sizes, &refused)
             .await?;

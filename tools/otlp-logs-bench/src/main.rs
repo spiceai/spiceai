@@ -15,7 +15,9 @@ limitations under the License.
 */
 
 mod cluster;
+mod corpus;
 mod generator;
+mod harvest;
 mod metrics;
 mod s3_proxy;
 mod scorecard;
@@ -51,7 +53,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Run a self-contained OTLP log ingest + query benchmark and render the scorecard.
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     /// Compare two saved JSON benchmark runs side by side.
     Compare {
         /// Baseline JSON result path.
@@ -66,6 +68,87 @@ enum Commands {
     },
     /// Render a mock color preview of the single-run and compare scorecards.
     Preview,
+    /// Harvest or inspect a real-log OTLP corpus (`.otlp.zst` chunks + manifests).
+    Corpus {
+        #[command(subcommand)]
+        command: CorpusCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum CorpusCommands {
+    /// Incrementally harvest real logs into sanitized `.otlp.zst` chunks.
+    Harvest(Box<HarvestArgs>),
+    /// Inspect an existing corpus directory's chunks, sources, and extracted queries.
+    Inspect {
+        /// Corpus root directory.
+        dir: PathBuf,
+    },
+}
+
+#[derive(Parser)]
+struct HarvestArgs {
+    /// Output corpus root directory (created if missing; safe to re-run incrementally).
+    #[arg(long)]
+    out: PathBuf,
+
+    /// Comma-separated sources: `github-actions`, `github-artifacts`, `spice-sql`, `local-files`.
+    #[arg(long, value_delimiter = ',', default_values_t = vec![
+        "github-actions".to_string(),
+    ])]
+    sources: Vec<String>,
+
+    /// GitHub repositories (`owner/name`) for `github-actions` harvesting (defaults to public `spiceai/*` repos).
+    #[arg(long, value_delimiter = ',')]
+    repos: Vec<String>,
+
+    /// Repository (`owner/name`) to download log artifacts from when `github-artifacts` is enabled.
+    #[arg(long)]
+    artifacts_repo: Option<String>,
+
+    /// Maximum new completed workflow runs to download per repo in this invocation.
+    #[arg(long, default_value_t = 30)]
+    max_runs_per_repo: usize,
+
+    /// Maximum new log artifacts to download when `github-artifacts` is enabled.
+    #[arg(long, default_value_t = 25)]
+    max_artifacts: usize,
+
+    /// Soft cap on newly harvested uncompressed log volume in MiB (`0` = uncapped).
+    #[arg(long, default_value_t = 1_024)]
+    target_raw_mib: u64,
+
+    /// Concurrent download workers for GitHub log/artifact archives.
+    #[arg(long, default_value_t = 6)]
+    concurrency: usize,
+
+    /// Records packed per OTLP protobuf frame inside each `.otlp.zst` chunk.
+    #[arg(long, default_value_t = harvest::default_frame_batch_size())]
+    frame_batch_size: usize,
+
+    /// Target uncompressed MiB per `.otlp.zst` chunk file before rolling over.
+    #[arg(long, default_value_t = 32)]
+    chunk_mib: u64,
+
+    /// Minimum remaining GitHub REST API calls/hour reserved for other tools before pausing.
+    #[arg(long, default_value_t = harvest::DEFAULT_GITHUB_RATE_LIMIT_RESERVE)]
+    github_rate_limit_reserve: u64,
+
+    /// Live Spice SQL base URL (e.g. `http://127.0.0.1:8090`) for `spice-sql` export.
+    #[arg(long)]
+    spice_sql: Option<String>,
+
+    /// Optional API key sent as `X-API-Key` when querying `--spice-sql`.
+    #[arg(long)]
+    spice_sql_api_key: Option<String>,
+
+    /// Local directory or file of raw logs (`.log`, `.txt`, `.jsonl`, `.zst`) for `local-files` source.
+    #[arg(long)]
+    local_logs: Option<PathBuf>,
+
+    /// Source partition name used when ingesting `--local-logs`.
+    #[arg(long, default_value = "k8s_local")]
+    local_source_name: String,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -154,6 +237,14 @@ struct RunArgs {
     #[arg(long)]
     partition_by: Vec<String>,
 
+    /// Optional path to a harvested real-log corpus directory (replaces synthetic generation).
+    #[arg(long)]
+    corpus: Option<PathBuf>,
+
+    /// Optional upper UTC date bound (`YYYY-MM-DD`) when replaying `--corpus` for frozen A/B runs.
+    #[arg(long)]
+    corpus_max_date: Option<String>,
+
     /// Optional path to write the JSON result. Defaults to `results-<date>-<sha>.json`.
     #[arg(long)]
     out: Option<PathBuf>,
@@ -193,7 +284,42 @@ async fn main() -> Result<()> {
             )?;
             println!("{}", scorecard::render_compare(&base, &cand, use_color));
         }
+        Commands::Corpus { command } => match command {
+            CorpusCommands::Inspect { dir } => {
+                print!("{}", corpus::format_corpus_inspection(&dir)?);
+            }
+            CorpusCommands::Harvest(h) => {
+                let h = *h;
+                let repos = if h.repos.is_empty() {
+                    harvest::DEFAULT_GITHUB_REPOS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect()
+                } else {
+                    h.repos
+                };
+                harvest::run_harvest(&harvest::HarvestConfig {
+                    out_dir: h.out,
+                    sources: h.sources,
+                    repos,
+                    artifacts_repo: h.artifacts_repo,
+                    max_runs_per_repo: h.max_runs_per_repo,
+                    max_artifacts: h.max_artifacts,
+                    target_raw_mib: h.target_raw_mib,
+                    concurrency: h.concurrency,
+                    frame_batch_size: h.frame_batch_size,
+                    chunk_mib: h.chunk_mib,
+                    github_rate_limit_reserve: h.github_rate_limit_reserve,
+                    spice_sql_url: h.spice_sql,
+                    spice_sql_api_key: h.spice_sql_api_key,
+                    local_logs_dir: h.local_logs,
+                    local_source_name: h.local_source_name,
+                })
+                .await?;
+            }
+        },
         Commands::Run(args) => {
+            let args = *args;
             let result = execute_run(&args).await?;
             let out_path = args.out.unwrap_or_else(|| {
                 let date = result
@@ -310,6 +436,8 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
             write_mode,
             post_query_runs: args.post_query_runs,
             grpc_keepalive: args.grpc_keepalive_secs.map(Duration::from_secs),
+            corpus_dir: args.corpus.clone(),
+            corpus_max_date: args.corpus_max_date.clone(),
         },
         s3_backend.as_ref().map(|s| s.counters.as_ref()),
     )

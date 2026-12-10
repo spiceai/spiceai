@@ -19,9 +19,9 @@ limitations under the License.
 //! *stages* the batch), and sends the batch's declaration, never its rows, to
 //! the one instance that publishes (writes) the dataset, which commits it.
 //!
-//! The channel is the `CommitStagedBatch` RPC of the internal
+//! The channel is the `Publish` RPC of the internal
 //! `PublisherService`, whose request and reply are the
-//! `CommitStagedBatchRequest` and `CommitStagedBatchReply` messages of
+//! `PublishRequest` and `PublishReply` messages of
 //! `runtime-proto`. A server serves it on its internal port
 //! (`--node-bind-address`), never a public one, only under the test switch
 //! `SPICE_TEST_STAGED_BATCHES=enabled` ([`publisher_switched_on`]), and only
@@ -49,9 +49,9 @@ use std::time::Duration;
 use data_accelerator_api::{AcceleratedStore, StagedBatchOutcome};
 use datafusion::common::TableReference;
 use runtime_proto::{
-    CommitStagedBatchReply, CommitStagedBatchRequest, StagedBatchAlreadyCommitted,
-    StagedBatchCommitted, StagedBatchNotPublisher, StagedBatchOutOfOrder, StagedBatchRefused,
-    commit_staged_batch_reply::Outcome as ReplyOutcome, commit_staged_batch_request::Payload,
+    PublishReply, PublishRequest, PublishAlreadyCommitted,
+    PublishCommitted, PublishNotPublisher, PublishOutOfOrder, PublishRefused,
+    publish_reply::Outcome as ReplyOutcome, publish_request::Change,
     publisher_service_client::PublisherServiceClient, publisher_service_server::PublisherService,
 };
 use runtime_request_context::{AsyncMarker, RequestContext};
@@ -67,7 +67,7 @@ use crate::config::Role;
 use crate::datafusion::{DataFusion, request_context_extension::get_current_datafusion};
 
 /// The RPC that sends a staged batch to its dataset's publisher.
-const RPC: &str = "CommitStagedBatch";
+const RPC: &str = "Publish";
 
 /// The wire format of [`RPC`]'s request and reply this build writes and
 /// reads.
@@ -190,10 +190,10 @@ impl Publisher {
 
 #[tonic::async_trait]
 impl PublisherService for Publisher {
-    async fn commit_staged_batch(
+    async fn publish(
         &self,
-        request: tonic::Request<CommitStagedBatchRequest>,
-    ) -> std::result::Result<tonic::Response<CommitStagedBatchReply>, Status> {
+        request: tonic::Request<PublishRequest>,
+    ) -> std::result::Result<tonic::Response<PublishReply>, Status> {
         handle_commit(&self.df, &self.admission, &self.queue, request.into_inner())
             .await
             .map(tonic::Response::new)
@@ -242,15 +242,15 @@ pub(crate) async fn handle_commit(
     df: &Arc<DataFusion>,
     admission: &Arc<tokio::sync::Semaphore>,
     queue: &tokio::sync::Semaphore,
-    request: CommitStagedBatchRequest,
-) -> std::result::Result<CommitStagedBatchReply, Status> {
+    request: PublishRequest,
+) -> std::result::Result<PublishReply, Status> {
     if request.format != FORMAT {
         return Err(Status::invalid_argument(format!(
             "{RPC} request format {} is not supported by this instance, which reads format {FORMAT}; finish upgrading every instance",
             request.format
         )));
     }
-    let Some(Payload::StagedFiles(batch)) = request.payload else {
+    let Some(Change::StagedFiles(batch)) = request.change else {
         return Err(Status::invalid_argument(format!(
             "{RPC} request for dataset '{}' carries no batch this instance can commit; finish upgrading every instance",
             request.dataset
@@ -310,22 +310,22 @@ pub(crate) async fn handle_commit(
     }
     let outcome = match outcome {
         StagedBatchOutcome::Committed { rows } => {
-            ReplyOutcome::Committed(StagedBatchCommitted { rows })
+            ReplyOutcome::Committed(PublishCommitted { rows })
         }
         StagedBatchOutcome::AlreadyCommitted { position } => {
-            ReplyOutcome::AlreadyCommitted(StagedBatchAlreadyCommitted { position })
+            ReplyOutcome::AlreadyCommitted(PublishAlreadyCommitted { position })
         }
         StagedBatchOutcome::Refused { reason } => {
-            ReplyOutcome::Refused(StagedBatchRefused { reason })
+            ReplyOutcome::Refused(PublishRefused { reason })
         }
         StagedBatchOutcome::OutOfOrder { position, reason } => {
-            ReplyOutcome::OutOfOrder(StagedBatchOutOfOrder { position, reason })
+            ReplyOutcome::OutOfOrder(PublishOutOfOrder { position, reason })
         }
-        StagedBatchOutcome::NotPublisher => ReplyOutcome::NotPublisher(StagedBatchNotPublisher {
+        StagedBatchOutcome::NotPublisher => ReplyOutcome::NotPublisher(PublishNotPublisher {
             publisher: known_writer(df, &request.dataset).unwrap_or_default(),
         }),
     };
-    Ok(CommitStagedBatchReply {
+    Ok(PublishReply {
         format: FORMAT,
         outcome: Some(outcome),
     })
@@ -561,14 +561,14 @@ async fn send_to(dataset: &str, id: &str, url: &str, batch: &[u8]) -> Result<Sen
     let mut client = PublisherServiceClient::new(channel)
         .max_decoding_message_size(MAX_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_MESSAGE_BYTES);
-    let request = CommitStagedBatchRequest {
+    let request = PublishRequest {
         format: FORMAT,
         dataset: dataset.to_string(),
-        payload: Some(Payload::StagedFiles(batch.to_vec())),
+        change: Some(Change::StagedFiles(batch.to_vec())),
     };
     // From here on the batch may reach the publisher.
     let reply =
-        match tokio::time::timeout(ANSWER_TIMEOUT, client.commit_staged_batch(request)).await {
+        match tokio::time::timeout(ANSWER_TIMEOUT, client.publish(request)).await {
             Ok(Ok(reply)) => reply.into_inner(),
             Ok(Err(status)) => return classify_status(&status, dataset, id),
             Err(_) => {
@@ -581,7 +581,7 @@ async fn send_to(dataset: &str, id: &str, url: &str, batch: &[u8]) -> Result<Sen
 }
 
 /// The outcome a publisher's reply states.
-fn classify_reply(reply: CommitStagedBatchReply, dataset: &str, id: &str) -> Result<Sent> {
+fn classify_reply(reply: PublishReply, dataset: &str, id: &str) -> Result<Sent> {
     if reply.format != FORMAT {
         return OutcomeUnknownSnafu {
             dataset,
@@ -593,19 +593,19 @@ fn classify_reply(reply: CommitStagedBatchReply, dataset: &str, id: &str) -> Res
         .fail();
     }
     match reply.outcome {
-        Some(ReplyOutcome::Committed(StagedBatchCommitted { rows })) => {
+        Some(ReplyOutcome::Committed(PublishCommitted { rows })) => {
             Ok(Sent::Committed { rows })
         }
-        Some(ReplyOutcome::AlreadyCommitted(StagedBatchAlreadyCommitted { position })) => {
+        Some(ReplyOutcome::AlreadyCommitted(PublishAlreadyCommitted { position })) => {
             Ok(Sent::AlreadyCommitted { position })
         }
-        Some(ReplyOutcome::Refused(StagedBatchRefused { reason })) => Ok(Sent::Refused { reason }),
-        Some(ReplyOutcome::OutOfOrder(StagedBatchOutOfOrder { position, reason })) => {
+        Some(ReplyOutcome::Refused(PublishRefused { reason })) => Ok(Sent::Refused { reason }),
+        Some(ReplyOutcome::OutOfOrder(PublishOutOfOrder { position, reason })) => {
             Ok(Sent::OutOfOrder { position, reason })
         }
         // It committed nothing: sending again, to the writer the leases name
         // then, is safe.
-        Some(ReplyOutcome::NotPublisher(StagedBatchNotPublisher { publisher })) => NotSentSnafu {
+        Some(ReplyOutcome::NotPublisher(PublishNotPublisher { publisher })) => NotSentSnafu {
             dataset,
             cause: if publisher.is_empty() {
                 format!("instance '{id}' does not write it")
@@ -947,8 +947,8 @@ async fn test_hook_send(df: &DataFusion, dataset: &str, batch: &[u8]) -> serde_j
 pub(crate) mod tests {
     use super::*;
 
-    fn reply(outcome: Option<ReplyOutcome>) -> CommitStagedBatchReply {
-        CommitStagedBatchReply {
+    fn reply(outcome: Option<ReplyOutcome>) -> PublishReply {
+        PublishReply {
             format: FORMAT,
             outcome,
         }
@@ -958,7 +958,7 @@ pub(crate) mod tests {
     fn a_reply_is_definite_unless_it_says_nothing_was_committed_or_states_nothing() {
         assert_eq!(
             classify_reply(
-                reply(Some(ReplyOutcome::Committed(StagedBatchCommitted {
+                reply(Some(ReplyOutcome::Committed(PublishCommitted {
                     rows: 3
                 }))),
                 "t",
@@ -970,7 +970,7 @@ pub(crate) mod tests {
         assert_eq!(
             classify_reply(
                 reply(Some(ReplyOutcome::AlreadyCommitted(
-                    StagedBatchAlreadyCommitted { position: 4 }
+                    PublishAlreadyCommitted { position: 4 }
                 ))),
                 "t",
                 "a"
@@ -980,7 +980,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             classify_reply(
-                reply(Some(ReplyOutcome::Refused(StagedBatchRefused {
+                reply(Some(ReplyOutcome::Refused(PublishRefused {
                     reason: "incomplete".to_string()
                 }))),
                 "t",
@@ -993,7 +993,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             classify_reply(
-                reply(Some(ReplyOutcome::OutOfOrder(StagedBatchOutOfOrder {
+                reply(Some(ReplyOutcome::OutOfOrder(PublishOutOfOrder {
                     position: 2,
                     reason: "batch 4 before batch 3".to_string()
                 }))),
@@ -1008,7 +1008,7 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             classify_reply(
-                reply(Some(ReplyOutcome::NotPublisher(StagedBatchNotPublisher {
+                reply(Some(ReplyOutcome::NotPublisher(PublishNotPublisher {
                     publisher: "b".to_string()
                 }))),
                 "t",
@@ -1022,9 +1022,9 @@ pub(crate) mod tests {
         ));
         assert!(matches!(
             classify_reply(
-                CommitStagedBatchReply {
+                PublishReply {
                     format: FORMAT + 1,
-                    outcome: Some(ReplyOutcome::Committed(StagedBatchCommitted { rows: 1 })),
+                    outcome: Some(ReplyOutcome::Committed(PublishCommitted { rows: 1 })),
                 },
                 "t",
                 "a"
@@ -1331,10 +1331,10 @@ pub(crate) mod tests {
                 .expect("the internal port should accept a connection"),
         );
         let status = client
-            .commit_staged_batch(CommitStagedBatchRequest {
+            .publish(PublishRequest {
                 format: FORMAT,
                 dataset: "ev".to_string(),
-                payload: Some(Payload::StagedFiles(b"declaration".to_vec())),
+                change: Some(Change::StagedFiles(b"declaration".to_vec())),
             })
             .await
             .expect_err("the gate refuses it");
@@ -1476,11 +1476,11 @@ pub(crate) mod tests {
     }
 
     /// A request to commit a batch of dataset 'ev', which no test loads.
-    fn commit_request() -> CommitStagedBatchRequest {
-        CommitStagedBatchRequest {
+    fn commit_request() -> PublishRequest {
+        PublishRequest {
             format: FORMAT,
             dataset: "ev".to_string(),
-            payload: Some(Payload::StagedFiles(b"declaration".to_vec())),
+            change: Some(Change::StagedFiles(b"declaration".to_vec())),
         }
     }
 

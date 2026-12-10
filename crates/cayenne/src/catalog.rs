@@ -82,6 +82,12 @@ pub enum CatalogError {
         message: String,
     },
 
+    /// A read must wait for background reconciliation of an unknown commit.
+    #[snafu(display("Invalid operation: {source}"))]
+    StateRecoveryPending {
+        source: util::retry_strategy::StateRecoveryError,
+    },
+
     /// A compaction's commit found the table on a snapshot other than the one
     /// the compaction was built from.
     #[snafu(display(
@@ -109,6 +115,49 @@ pub enum CatalogError {
         folded: usize,
         /// How many of them the catalog no longer registers
         missing: usize,
+    },
+
+    /// A rewrite's commit found that the snapshot it replaces names a file the
+    /// rewrite did not read: a writer committed it into the snapshot after the
+    /// rewrite read the snapshot's files, so the rewrite's output lacks its rows.
+    #[snafu(display(
+        "Snapshot {snapshot_id} of table {table_id} names file {file}, which its rewrite did not read, so the rewritten snapshot was not committed"
+    ))]
+    SnapshotFilesChanged {
+        /// The table the rewrite ran on
+        table_id: String,
+        /// The snapshot the rewrite replaces
+        snapshot_id: String,
+        /// A file the snapshot names that the rewrite did not read
+        file: String,
+    },
+
+    /// A datalake move's commit found a protected snapshot or an inline entry
+    /// of the table that the move did not read: a writer committed it after the
+    /// move read the table, so the move's output lacks its rows, and the commit
+    /// would clear them.
+    #[snafu(display(
+        "Table {table_id} holds {state} {id}, which its datalake move did not read, so the move was not committed"
+    ))]
+    UnreadTableState {
+        /// The table the move ran on
+        table_id: String,
+        /// What the move did not read
+        state: ClearedTableState,
+        /// Its id
+        id: String,
+    },
+
+    /// A provider instance of the table that a reload has replaced asked for a
+    /// change outside any write it admitted, after the writes it admitted had
+    /// ended: the replacement has loaded the table's state, so the change
+    /// would land beside it, unseen.
+    #[snafu(display(
+        "Table '{table_name}' was reloaded while this change ran, so the change was not committed"
+    ))]
+    TableReloaded {
+        /// The table the change was for
+        table_name: String,
     },
 
     /// IO error
@@ -677,6 +726,43 @@ pub struct MemTierDurableCommit {
     /// its manifest, so its files and the clear of the rows they hold commit
     /// together.
     pub manifest_files: Vec<SnapshotFile>,
+    /// The snapshot the table must still serve as current for the commit to
+    /// land, when it names files in that snapshot's manifest: the commit fails
+    /// with [`CatalogError::SnapshotReplaced`], changing nothing, once another
+    /// writer has replaced it. Every snapshot the commit names, in its manifest
+    /// rows, `snapshot_sequence` and `keep_file_statistics_of`, must be this
+    /// one, or the commit fails as invalid.
+    pub requires_current_snapshot: Option<String>,
+}
+
+impl MemTierDurableCommit {
+    /// Fails unless a commit that requires a current snapshot names no other
+    /// snapshot: its manifest rows, the snapshot it registers as protected and
+    /// the one whose per-file statistics it keeps are all the one it is
+    /// checked against, so that check covers every snapshot the commit
+    /// changes.
+    pub(crate) fn ensure_names_only_the_required_snapshot(&self) -> CatalogResult<()> {
+        let Some(snapshot_id) = &self.requires_current_snapshot else {
+            return Ok(());
+        };
+        ensure_manifest_rows_match(&self.table_id, snapshot_id, &self.manifest_files)?;
+        if let Some(other) = self
+            .snapshot_sequence
+            .as_ref()
+            .map(|sequence| sequence.snapshot_id.as_str())
+            .into_iter()
+            .chain(self.keep_file_statistics_of.as_deref())
+            .find(|named| named != snapshot_id)
+        {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "A commit that requires {}/{snapshot_id} to be current also names snapshot {other}",
+                    self.table_id
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// One table's durable append publication. A slice is one atomic transaction.
@@ -708,6 +794,106 @@ pub struct CatalogPublication<'a> {
     pub files: &'a [SnapshotFile],
 }
 
+/// Fails with [`CatalogError::SnapshotFilesChanged`] when `manifest`, the
+/// `(path, size)` of every file `snapshot_id`'s manifest names, names a file
+/// outside `read`, the files a rewrite of the snapshot read. A file of zero
+/// bytes is not counted: it holds no rows, and a scan of the snapshot never
+/// reads it.
+pub(crate) fn ensure_snapshot_files_read<'a>(
+    table_id: &str,
+    snapshot_id: &str,
+    manifest: impl IntoIterator<Item = (&'a str, i64)>,
+    read: &[String],
+) -> CatalogResult<()> {
+    let read: std::collections::HashSet<&str> = read.iter().map(String::as_str).collect();
+    if let Some((file, _)) = manifest
+        .into_iter()
+        .find(|(path, size)| *size > 0 && !read.contains(path))
+    {
+        return Err(CatalogError::SnapshotFilesChanged {
+            table_id: table_id.to_string(),
+            snapshot_id: snapshot_id.to_string(),
+            file: file.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// What a datalake move read of the table, besides the snapshot it replaces,
+/// as [`MetadataCatalog::commit_overwrite_to_cold`] checks it: the commit
+/// retires the snapshot and clears every protected snapshot and inline entry
+/// of the table, so a row any of them holds that the move did not read would
+/// be in neither tier once it lands.
+#[derive(Clone, Copy, Debug)]
+pub struct DatalakeMoveRead<'a> {
+    /// The replaced snapshot's files the move read, as its manifest names them.
+    pub files: &'a [String],
+    /// The protected snapshots the move read.
+    pub protected_snapshots: &'a [String],
+    /// The inline entries (`inlined_id`) the move read.
+    pub inlined: &'a [String],
+}
+
+/// State of a table that a commit clears besides the snapshot it replaces,
+/// named in [`CatalogError::UnreadTableState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearedTableState {
+    /// A protected snapshot, which holds the files of an append of its own.
+    ProtectedSnapshot,
+    /// An inline entry, which holds rows in the metastore.
+    InlineEntry,
+}
+
+impl std::fmt::Display for ClearedTableState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ProtectedSnapshot => "protected snapshot",
+            Self::InlineEntry => "inline entry",
+        })
+    }
+}
+
+/// Fails with [`CatalogError::UnreadTableState`] when `held`, the ids of the
+/// table's `state` a commit clears, names one outside `read`, the ones the
+/// pass behind the commit read.
+pub(crate) fn ensure_table_state_read<'a>(
+    table_id: &str,
+    state: ClearedTableState,
+    held: impl IntoIterator<Item = &'a str>,
+    read: &[String],
+) -> CatalogResult<()> {
+    let read: std::collections::HashSet<&str> = read.iter().map(String::as_str).collect();
+    if let Some(id) = held.into_iter().find(|id| !read.contains(id)) {
+        return Err(CatalogError::UnreadTableState {
+            table_id: table_id.to_string(),
+            state,
+            id: id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Fails unless every row of `files` belongs to `table_id` and `snapshot_id`,
+/// for a commit that names files in one snapshot's manifest.
+pub(crate) fn ensure_manifest_rows_match(
+    table_id: &str,
+    snapshot_id: &str,
+    files: &[SnapshotFile],
+) -> CatalogResult<()> {
+    if let Some(file) = files
+        .iter()
+        .find(|file| file.table_id != table_id || file.snapshot_id != snapshot_id)
+    {
+        return Err(CatalogError::InvalidOperationNoSource {
+            message: format!(
+                "A manifest row does not match the snapshot it is recorded in: expected {table_id}/{snapshot_id}, found {}/{}",
+                file.table_id, file.snapshot_id
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// How the metastore changes of the current task commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommitScope {
@@ -727,19 +913,107 @@ tokio::task_local! {
     static GROUPED_INLINE: Arc<GroupedInline>;
 }
 
-/// The changes a deferred scope buffered and has not yet seen committed, each
-/// under the log that buffered it, named by that log's outcome notifier. A
-/// flush in the scope waits for them as well as for what is buffered when it
-/// starts: a change the log dropped before the flush began, say by reopening
-/// from what committed, is then answered with its recorded failure, never
-/// taken as committed because nothing is left to wait for.
-#[derive(Default)]
-pub struct ScopeChanges(parking_lot::Mutex<Vec<ScopeChange>>);
+/// A check a commit makes of a snapshot, inside the transaction or state
+/// lease that records the commit's change.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotCheck {
+    /// The table still points at the snapshot the commit names.
+    Current,
+    /// The snapshot's manifest names no file its rewrite did not read.
+    FilesRead,
+    /// The table holds no protected snapshot or inline entry its datalake move
+    /// did not read.
+    TableStateRead,
+}
 
+/// A step a test runs right after a commit's [`SnapshotCheck`] passes.
+#[cfg(test)]
+pub(crate) type SnapshotCheckHook =
+    Arc<dyn Fn(SnapshotCheck) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Run by each snapshot check right after it passes, from inside the check
+    /// itself: wherever a commit makes the check, the hook runs there, still
+    /// holding the transaction or state lease the check ran in when the
+    /// commit made it inside them. A test starts a competing commit from it.
+    pub(crate) static AFTER_SNAPSHOT_CHECK: SnapshotCheckHook;
+}
+
+/// Runs the [`AFTER_SNAPSHOT_CHECK`] hook of the current task, if any.
+#[cfg(test)]
+pub(crate) async fn run_after_snapshot_check_hook(check: SnapshotCheck) {
+    let hook = AFTER_SNAPSHOT_CHECK.try_with(Arc::clone).ok();
+    if let Some(hook) = hook {
+        hook(check).await;
+    }
+}
+
+/// The changes a deferred scope buffered, as the catalogs that buffered them
+/// report on them ([`with_deferred_commits`], [`with_same_record_commits`]).
+///
+/// - Each change a log buffered for the scope and has not yet seen
+///   committed, under the log that buffered it, named by that log's outcome
+///   notifier. A flush in the scope waits for them as well as for what is
+///   buffered when it starts: a change the log dropped before the flush
+///   began, say by reopening from what committed, is then answered with its
+///   recorded failure, never taken as committed because nothing is left to
+///   wait for.
+/// - Whether a catalog dropped some of them without committing them. A
+///   scope's buffered changes commit with any change to the same table made
+///   outside a scope, and a commit that does not land drops them all once the
+///   catalog reads its state back. The scope's later changes and its
+///   acknowledgement points are then refused with the error of that commit,
+///   so it never acknowledges what depends on the dropped changes, nor
+///   commits the rest of its changes without them.
+///
+/// A scope nested in another shares the outer scope's.
+#[derive(Debug, Default)]
+pub struct ScopeChanges {
+    changes: parking_lot::Mutex<Vec<ScopeChange>>,
+    dropped: std::sync::OnceLock<String>,
+}
+
+#[derive(Debug)]
 struct ScopeChange {
     log: Arc<tokio::sync::Notify>,
     id: u64,
     tables: std::collections::BTreeSet<String>,
+}
+
+impl ScopeChanges {
+    /// Record that changes buffered for this scope were dropped by a commit
+    /// that failed with `message`. The first message is kept.
+    pub(crate) fn dropped_by(&self, message: &str) {
+        let _ = self.dropped.set(message.to_string());
+    }
+
+    /// Refuse a change or an acknowledgement point of a scope whose buffered
+    /// changes were dropped, with the error of the commit that dropped them.
+    pub(crate) fn ensure_kept(&self) -> CatalogResult<()> {
+        match self.dropped.get() {
+            Some(message) => Err(CatalogError::InvalidOperationNoSource {
+                message: message.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Take over `other`'s changes and whether they were dropped, when a
+    /// scope's steps join another's ([`AfterCommit::extend`]).
+    fn absorb(&self, other: &Self) {
+        let mut changes = std::mem::take(&mut *other.changes.lock());
+        self.changes.lock().append(&mut changes);
+        if let Some(message) = other.dropped.get() {
+            self.dropped_by(message);
+        }
+    }
+}
+
+/// The changes of the deferred scope the current task is in, if any.
+pub(crate) fn scope_changes() -> Option<Arc<ScopeChanges>> {
+    SCOPE_CHANGES.try_with(Arc::clone).ok()
 }
 
 /// Note, in the current deferred scope, that the log named by `log` buffered
@@ -750,7 +1024,7 @@ pub(crate) fn note_scope_change(
     tables: &std::collections::BTreeSet<String>,
 ) {
     let _not_in_scope = SCOPE_CHANGES.try_with(|changes| {
-        changes.0.lock().push(ScopeChange {
+        changes.changes.lock().push(ScopeChange {
             log: Arc::clone(log),
             id,
             tables: tables.clone(),
@@ -765,7 +1039,7 @@ pub(crate) fn scope_changes_due(log: &Arc<tokio::sync::Notify>, table: Option<&s
     SCOPE_CHANGES
         .try_with(|changes| {
             changes
-                .0
+                .changes
                 .lock()
                 .iter()
                 .filter(|change| Arc::ptr_eq(&change.log, log))
@@ -788,7 +1062,7 @@ pub(crate) fn forget_scope_changes(
 ) {
     let _not_in_scope = SCOPE_CHANGES.try_with(|changes| {
         changes
-            .0
+            .changes
             .lock()
             .retain(|change| !(Arc::ptr_eq(&change.log, log) && ids.contains(&change.id)));
     });
@@ -926,11 +1200,10 @@ pub struct AfterCommit {
     /// Identifies the scope to the tables it writes, which tell its own
     /// unpublished changes from those of other scopes.
     scope: u64,
+    /// What the catalog reports about the changes it buffered for the scope.
+    changes: Arc<ScopeChanges>,
     publishes: parking_lot::Mutex<Vec<LeftForCommit<()>>>,
     deletes: parking_lot::Mutex<Vec<LeftForCommit<Result<(), String>>>>,
-    /// The changes the scope buffered, which its owner's commit must answer
-    /// for ([`Self::commit_pending_for`]).
-    receipts: Arc<ScopeChanges>,
 }
 
 impl Default for AfterCommit {
@@ -946,20 +1219,20 @@ impl std::fmt::Debug for AfterCommit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AfterCommit")
             .field("scope", &self.scope)
+            .field("changes", &self.changes)
             .field("publishes", &self.publishes.lock().len())
             .field("deletes", &self.deletes.lock().len())
-            .field("receipts", &self.receipts.0.lock().len())
             .finish()
     }
 }
 
 impl AfterCommit {
-    fn in_scope(scope: u64, receipts: Arc<ScopeChanges>) -> Self {
+    fn in_scope(scope: u64, changes: Arc<ScopeChanges>) -> Self {
         Self {
             scope,
+            changes,
             publishes: parking_lot::Mutex::new(Vec::new()),
             deletes: parking_lot::Mutex::new(Vec::new()),
-            receipts,
         }
     }
 
@@ -980,7 +1253,7 @@ impl AfterCommit {
     ) -> CatalogResult<()> {
         SCOPE_CHANGES
             .scope(
-                Arc::clone(&self.receipts),
+                Arc::clone(&self.changes),
                 catalog.commit_pending_for(table_id),
             )
             .await
@@ -1017,9 +1290,8 @@ impl AfterCommit {
         self.publishes.lock().append(&mut publishes);
         let mut deletes = std::mem::take(&mut *other.deletes.lock());
         self.deletes.lock().append(&mut deletes);
-        if !Arc::ptr_eq(&self.receipts, &other.receipts) {
-            let mut receipts = std::mem::take(&mut *other.receipts.0.lock());
-            self.receipts.0.lock().append(&mut receipts);
+        if !Arc::ptr_eq(&self.changes, &other.changes) {
+            self.changes.absorb(&other.changes);
         }
         // Empty now, so dropping it abandons nothing.
         drop(other);
@@ -1034,7 +1306,7 @@ impl AfterCommit {
         work: F,
     ) -> (F::Output, AfterCommit) {
         same_record_scope(
-            Arc::new(Self::in_scope(self.scope, Arc::clone(&self.receipts))),
+            Arc::new(Self::in_scope(self.scope, Arc::clone(&self.changes))),
             work,
         )
         .await
@@ -1048,9 +1320,9 @@ impl AfterCommit {
     fn take(&self) -> Self {
         Self {
             scope: self.scope,
+            changes: Arc::clone(&self.changes),
             publishes: parking_lot::Mutex::new(std::mem::take(&mut *self.publishes.lock())),
             deletes: parking_lot::Mutex::new(std::mem::take(&mut *self.deletes.lock())),
-            receipts: Arc::clone(&self.receipts),
         }
     }
 }
@@ -1142,13 +1414,11 @@ async fn same_record_scope<F: std::future::Future>(
     after: Arc<AfterCommit>,
     work: F,
 ) -> (F::Output, AfterCommit) {
+    let changes = Arc::clone(&after.changes);
     let output = DEFERRED_COMMITS
         .scope(
             CommitScope::SameRecord,
-            SCOPE_CHANGES.scope(
-                Arc::clone(&after.receipts),
-                AFTER_COMMIT.scope(Arc::clone(&after), work),
-            ),
+            AFTER_COMMIT.scope(Arc::clone(&after), SCOPE_CHANGES.scope(changes, work)),
         )
         .await;
     (output, after.take())
@@ -1215,6 +1485,12 @@ pub trait MetadataCatalog: Send + Sync {
     /// Access backend-specific operations through a concrete catalog reference.
     fn as_any(&self) -> &dyn std::any::Any;
 
+    /// The catalog a provider instance's hand-over fence forwards to, when
+    /// this is one, and otherwise `None`. A provider opened over the catalog
+    /// handle another instance returned fences its changes against its own
+    /// admission only, and not also against the instance it may replace.
+    fn unfenced(&self) -> Option<Arc<dyn MetadataCatalog>>;
+
     /// Commit every table publication together, or leave all tables unchanged.
     async fn commit_publications(
         &self,
@@ -1231,6 +1507,18 @@ pub trait MetadataCatalog: Send + Sync {
     /// single dataset's acknowledgement depends on. Changes to other tables may
     /// stay pending. No default, as for [`Self::commit_pending`].
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()>;
+
+    /// Wait until every change this catalog has begun has finished or been
+    /// abandoned, a change whose caller stopped waiting for it included, so a
+    /// read that starts after this returns sees each such change's outcome. A
+    /// table opened over another table's pins calls it once the other's writes
+    /// have ended and before it reads the table (`crate::provider::hand_over`).
+    /// No default, as for [`Self::commit_pending`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the catalog's error when it cannot tell.
+    async fn settle_changes(&self) -> CatalogResult<()>;
 
     /// Whether this catalog commits a dataset's source position in the same
     /// record as the data it covers. When it does, a CDC write stages its
@@ -1338,11 +1626,20 @@ pub trait MetadataCatalog: Send + Sync {
     /// Changes nothing and returns [`CatalogError::SnapshotReplaced`] when the
     /// table no longer points at `replaced_snapshot_id`, as
     /// [`Self::commit_compaction`] does.
+    ///
+    /// `read_files` is `Some` for a replacement that keeps the replaced
+    /// snapshot's rows: the names, as its manifest records them, of the files
+    /// it read of that snapshot. The commit then also changes nothing and
+    /// returns [`CatalogError::SnapshotFilesChanged`] when the replaced
+    /// snapshot's manifest names a file with rows outside them, one another
+    /// writer committed after the replacement read the snapshot. Checked in
+    /// the same transaction or state lease as the pointer.
     async fn set_current_snapshot(
         &self,
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()>;
 
     /// Increment the table's sequence number and return the new value.
@@ -1697,7 +1994,8 @@ pub trait MetadataCatalog: Send + Sync {
     /// commit changes nothing and returns
     /// [`CatalogError::ProtectedSnapshotsReplaced`] when one is not, because a
     /// writer that merged or removed it since the rewrite folded it would
-    /// otherwise leave the rewritten rows registered twice.
+    /// otherwise leave the rewritten rows registered twice. `read_files` is
+    /// checked as in [`Self::set_current_snapshot`].
     async fn commit_compaction_fenced(
         &self,
         table_id: &str,
@@ -1705,6 +2003,7 @@ pub trait MetadataCatalog: Send + Sync {
         new_snapshot_id: &str,
         cutoff: i64,
         protected_snapshot_ids_to_clear: &[String],
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()>;
 
     /// Atomically swap a subset of protected snapshots for a single merged
@@ -1840,6 +2139,25 @@ pub trait MetadataCatalog: Send + Sync {
         Ok(())
     }
 
+    /// Upsert rows of the manifest of `snapshot_id`, the snapshot `table_id`
+    /// serves as current, in one commit that lands only while it is still the
+    /// current one. An append into the current snapshot commits here: named in a
+    /// snapshot another writer has since replaced, its rows would be in no
+    /// snapshot a reader of the catalog scans, so it fails instead and may be
+    /// retried. Every row must belong to `table_id` and `snapshot_id`.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::SnapshotReplaced`], changing nothing, when `table_id`
+    /// points at another snapshot; [`CatalogError::InvalidOperationNoSource`]
+    /// when a row names another table or snapshot.
+    async fn upsert_current_snapshot_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        files: &[SnapshotFile],
+    ) -> CatalogResult<()>;
+
     /// Atomically replace the complete manifest for one snapshot. Readers see
     /// either the old complete set or the new complete set, never a partial
     /// prefix if an insert fails.
@@ -1972,12 +2290,26 @@ pub trait MetadataCatalog: Send + Sync {
     /// carried-forward cold files survive, the rest are cleared. Every
     /// position-based delete file is cleared regardless — those name warm files
     /// the overwrite clear retires.
+    ///
+    /// `replaced_snapshot_id` is the warm snapshot the move read, and `read`
+    /// what the move read of the table: the commit changes nothing and returns
+    /// [`CatalogError::SnapshotReplaced`] when the table no longer points at the
+    /// snapshot, [`CatalogError::SnapshotFilesChanged`] when its manifest names
+    /// a file with rows outside `read.files` (as in
+    /// [`Self::set_current_snapshot`]), or [`CatalogError::UnreadTableState`]
+    /// when the table holds a protected snapshot or an inline entry outside
+    /// `read`, all checked in the commit's transaction or state lease. Any of
+    /// them means another writer's rows would be in neither tier once the
+    /// overwrite clear retired them. With no `read`, only the snapshot is
+    /// checked.
     async fn commit_overwrite_to_cold(
         &self,
         table_id: &str,
+        replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
         keep: ColdTombstoneKeep<'_>,
+        read: Option<DatalakeMoveRead<'_>>,
     ) -> CatalogResult<()>;
 
     /// Atomically replace datalake (cold) files: remove the manifest rows of
@@ -2353,6 +2685,9 @@ pub trait CatalogFactory: Send + Sync {
     /// Returns an error if the catalog cannot be created.
     fn create(&self, connection_string: &str) -> CatalogResult<Arc<dyn MetadataCatalog>>;
 }
+
+#[cfg(test)]
+mod current_snapshot_fence_tests;
 
 #[cfg(test)]
 mod after_commit_tests {

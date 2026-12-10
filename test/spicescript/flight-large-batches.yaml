@@ -1,0 +1,71 @@
+name: flight-large-batches
+duration: 8s
+description: >
+  Results whose record batches are far larger than 4 MiB (200 rows of 100 KB
+  text, 200 lists of 100 KB, and the same text as a string view) reach a Flight
+  SQL client that keeps gRPC's default 4 MiB receive limit, federated and from
+  Cayenne: Spice splits each batch into Flight messages under that limit, so
+  every row arrives, the same over Flight, Flight SQL and HTTP. (Flight SQL is
+  checked federated only; see the comment on the steps.)
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  federated: federated
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: flight-large-batches
+  datasets:
+    - { from: 'postgres:public.big', name: big, params: '${sources.src.params}' }
+    - { from: 'postgres:public.lists', name: lists, params: '${sources.src.params}' }
+  views:
+    - name: big_view
+      sql: SELECT id, arrow_cast(s, 'Utf8View') AS s FROM big
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE big (id int PRIMARY KEY, s text NOT NULL);
+        INSERT INTO big SELECT i, repeat(md5(i::text), 3200) FROM generate_series(1, 200) i;
+        CREATE TABLE lists (id int PRIMARY KEY, l text[] NOT NULL);
+        INSERT INTO lists SELECT i, ARRAY(SELECT repeat(md5((i * 1000 + j)::text), 32) FROM generate_series(1, 100) j) FROM generate_series(1, 200) i;
+  - start: {}
+  # The Flight SQL client is arrow-flight's, which keeps tonic's 4 MiB limit.
+  # Over Cayenne, and for the string view, Flight SQL advertises a schema
+  # other than the one it streams, which the harness refuses:
+  # known-failing/sql-protocols/flight-sql-schema-metadata.yaml.
+  - query: SELECT * FROM big
+    protocols: [flight, flightsql, http]
+    eventually: 60s
+    only: federated
+  - query: SELECT id, s FROM big WHERE id % 2 = 0
+    protocols: [flight, flightsql, http]
+    only: federated
+  - query: SELECT * FROM big
+    protocols: [flight, http]
+    eventually: 60s
+    only: cayenne
+  - query: SELECT id, s FROM big WHERE id % 2 = 0
+    protocols: [flight, http]
+    only: cayenne
+  # Lists: every protocol and variant agree; the totals match the source.
+  - query: SELECT id, l FROM lists
+    protocols: [flight, flightsql, http]
+    expect: {}
+    only: federated
+  - query: SELECT id, l FROM lists
+    protocols: [flight, http]
+    expect: {}
+    only: cayenne
+  - query: SELECT count(*) AS n, sum(cardinality(l)) AS c, sum(length(array_to_string(l, ''))) AS b FROM lists
+    oracle-sql: SELECT count(*), sum(cardinality(l)), sum(length(array_to_string(l, ''))) FROM lists
+  - query: SELECT id, s FROM big_view
+    oracle-sql: SELECT id, s FROM big
+    protocols: [flight, http]

@@ -18,7 +18,7 @@ limitations under the License.
 
 use super::{
     super::{actions, state_reader},
-    Inner, Pending, Stop, UnresolvedAttempt, fenced_message, invalid, subject,
+    Inner, Pending, Stop, Unconfirmed, UnresolvedAttempt, fenced_message, invalid, subject,
     unknown_outcome_message, unresolved_commit_message,
 };
 use crate::{
@@ -28,6 +28,7 @@ use crate::{
 use cayenne_metastore_actions::{Action, Kind, Record, proto};
 use object_store_occ::headlog::Outcome;
 use prost::Message;
+use std::sync::Arc;
 
 /// The action that records `files` as manifest rows of `snapshot_id`, refusing a
 /// row of another table or snapshot. `upsert` replaces rows the snapshot already
@@ -74,6 +75,7 @@ impl Inner {
             tables: tables.clone(),
             actions: Vec::new(),
             ids: vec![id],
+            scopes: Vec::new(),
         };
         let mut kept = Vec::with_capacity(self.pending.len());
         for buffer in std::mem::take(&mut self.pending) {
@@ -83,9 +85,15 @@ impl Inner {
                 merged.tables.extend(buffer.tables);
                 merged.actions.extend(buffer.actions);
                 merged.ids.extend(buffer.ids);
+                for scope in buffer.scopes {
+                    merged.add_scope(scope);
+                }
             }
         }
         merged.actions.extend(record.actions);
+        if let Some(scope) = crate::catalog::scope_changes() {
+            merged.add_scope(scope);
+        }
         self.pending = kept;
         // Outside a deferred scope a change is durable when its method returns.
         // Inside one it waits for the scope's acknowledgement point however large
@@ -131,8 +139,18 @@ impl Inner {
             return Ok(());
         }
         self.ensure_accepting()?;
+        Self::ensure_scope_kept()?;
         let buffers = std::mem::take(&mut self.pending);
         self.publish_buffers(buffers).await
+    }
+
+    /// Refuse the acknowledgement point of a deferred scope whose buffered
+    /// changes were dropped: it would acknowledge what depends on them.
+    pub(super) fn ensure_scope_kept() -> CatalogResult<()> {
+        match crate::catalog::scope_changes() {
+            Some(scope) => scope.ensure_kept(),
+            None => Ok(()),
+        }
     }
 
     /// Commit `buffers`, oldest first, as one record.
@@ -145,6 +163,14 @@ impl Inner {
             .iter()
             .flat_map(|buffer| buffer.ids.iter().copied())
             .collect();
+        let mut scopes = Vec::new();
+        for buffer in &buffers {
+            for scope in &buffer.scopes {
+                if !scopes.iter().any(|held| Arc::ptr_eq(held, scope)) {
+                    scopes.push(Arc::clone(scope));
+                }
+            }
+        }
         let record = Record {
             committed_unix_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -156,7 +182,7 @@ impl Inner {
                 .flat_map(|buffer| buffer.actions)
                 .collect(),
         };
-        let result = self.publish_record(record).await;
+        let result = self.publish_record(record, scopes).await;
         match &result {
             Ok(()) => self.outcomes.committed(ids),
             Err(error) => {
@@ -173,28 +199,62 @@ impl Inner {
     }
 
     /// Commit `record`, and stop the log unless it is accepted.
-    async fn publish_record(&mut self, record: Record) -> CatalogResult<()> {
+    /// `scopes` are the deferred scopes whose buffered changes `record`
+    /// carries: each learns its changes were dropped if the log goes on
+    /// without the record ([`super::Unconfirmed`]).
+    async fn publish_record(
+        &mut self,
+        record: Record,
+        scopes: Vec<Arc<crate::catalog::ScopeChanges>>,
+    ) -> CatalogResult<()> {
         // Buffered changes are already applied on this node. If this record does
         // not commit, they must never be acknowledged: the log refuses all
         // further work until it is reopened from what did commit. Set before the
         // first await, so a cancelled caller leaves the log to be resolved too.
         // A replica has no writer and refuses here, before anything changes.
-        self.writer()?;
+        if let Err(error) = self.writer() {
+            // The buffers are out of the log already, so their changes are gone.
+            let message = refusal_message(&error);
+            for scope in scopes {
+                scope.dropped_by(&message);
+            }
+            return Err(error);
+        }
         self.stop = Some(Stop::Unresolved);
+        // Until the record lands, the scopes whose changes it carries learn
+        // they were dropped if the log goes on without it; a cancelled caller
+        // leaves them to the recovery too.
+        self.unconfirmed = Some(Unconfirmed {
+            scopes,
+            message: self.stop_message(Stop::Unresolved),
+            attempt: None,
+        });
         let prepared = self
             .writer_mut()?
             .prepare_group(vec![record.encode_to_vec().into()])
             .await;
         let attempt = match prepared {
             Ok(attempt) => attempt,
-            Err(error) => return Err(self.unresolved(&error.to_string())),
+            Err(error) => {
+                let error = self.unresolved(&error.to_string());
+                self.unconfirmed_by(&error);
+                return Err(error);
+            }
         };
+        // From here the attempt may land, sent by this call or a copy of it
+        // still in flight, even once this call is cancelled: the recovery
+        // reads from the head whether it did before telling the scopes.
+        if let Some(unconfirmed) = &mut self.unconfirmed {
+            unconfirmed.attempt = Some(attempt.clone());
+        }
         // Refuse subsequent mutations unless this exact attempt is accepted.
         let outcome = match self.publish(&attempt).await {
             Ok(outcome) => outcome,
             Err(error) => {
                 self.unresolved_attempt = Some(UnresolvedAttempt { attempt, record });
-                return Err(self.unresolved(&error.to_string()));
+                let error = self.unresolved(&error.to_string());
+                self.unconfirmed_by(&error);
+                return Err(error);
             }
         };
         match outcome {
@@ -204,7 +264,9 @@ impl Inner {
             }
             Outcome::Unresolved => {
                 self.unresolved_attempt = Some(UnresolvedAttempt { attempt, record });
-                Err(self.unresolved("the outcome was unresolved"))
+                let error = self.unresolved("the outcome was unresolved");
+                self.unconfirmed_by(&error);
+                Err(error)
             }
             // Another instance owns the log: normal when one takes over from
             // another, so it is reported, not raised as an error. Its reads keep
@@ -212,19 +274,33 @@ impl Inner {
             Outcome::Fenced { .. } | Outcome::Rejected => {
                 tracing::info!("{}", fenced_message(&self.dataset));
                 self.stop = Some(Stop::Fenced);
-                if let Err(error) = self.reload_committed().await {
+                let error = CatalogError::InvalidOperationNoSource {
+                    message: format!(
+                        "{} The change was not saved (the commit was {outcome:?}).",
+                        fenced_message(&self.dataset)
+                    ),
+                };
+                self.unconfirmed_by(&error);
+                // Known not to have landed: its scopes learn so at the reload.
+                if let Some(unconfirmed) = &mut self.unconfirmed {
+                    unconfirmed.attempt = None;
+                }
+                if let Err(error) = self.reload_committed(fenced_message(&self.dataset)).await {
                     tracing::debug!(
                         "{} could not reload its committed state yet, so its queries wait for a background retry: {error}",
                         subject(&self.dataset)
                     );
                 }
-                Err(CatalogError::InvalidOperationNoSource {
-                    message: format!(
-                        "{} The change was not saved (the commit was {outcome:?}).",
-                        fenced_message(&self.dataset)
-                    ),
-                })
+                Err(error)
             }
+        }
+    }
+
+    /// Record `error`, the error this commit's caller gets, as the one the
+    /// scopes it carried changes for are refused with if it does not land.
+    pub(super) fn unconfirmed_by(&mut self, error: &CatalogError) {
+        if let Some(unconfirmed) = &mut self.unconfirmed {
+            unconfirmed.message = refusal_message(error);
         }
     }
 
@@ -234,6 +310,8 @@ impl Inner {
     pub(super) async fn accepted(&mut self, commit: u64, record: Record) {
         self.stop = None;
         self.committed_record(&record);
+        // The record landed with every change it carried.
+        self.unconfirmed = None;
         self.since_floor.push((commit, vec![record]));
         if let Err(error) = self.maybe_checkpoint().await {
             tracing::warn!(
@@ -258,6 +336,7 @@ impl Inner {
             tables: std::collections::BTreeSet::new(),
             actions: record.actions,
             ids: Vec::new(),
+            scopes: Vec::new(),
         }])
         .await
     }
@@ -512,5 +591,14 @@ impl Inner {
         CatalogError::InvalidOperationNoSource {
             message: unknown_outcome_message(&self.dataset, cause),
         }
+    }
+}
+
+/// The message a scope whose changes `error` dropped is refused with: the
+/// error's own, as its caller read it.
+fn refusal_message(error: &CatalogError) -> String {
+    match error {
+        CatalogError::InvalidOperationNoSource { message } => message.clone(),
+        other => other.to_string(),
     }
 }

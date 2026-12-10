@@ -657,15 +657,41 @@ pub fn extract_cayenne_write_target(
 /// Stop the background maintenance of every Cayenne instance `table_provider`
 /// serves from — the provider itself, each partition of a partitioned table, and
 /// what a poly or upsert-dedup wrapper writes to — and wait for maintenance they
-/// already started.
+/// already started, but for a mem-tier checkpoint tick already past its check
+/// (see `CayenneTableProvider::quiesce`).
 ///
 /// Called when a dataset generation is drained for replacement or removal: the
 /// replacement opens the same table on the same catalog, and nothing in memory
 /// serializes the two instances' maintenance (#11581). Every instance is
 /// quiesced at once, and the wait is not bounded: a drain publishes completion
 /// only once the work it drains has ended, and a pass still running when the
-/// replacement starts is exactly the overlap this exists to prevent.
+/// replacement starts is exactly the overlap this exists to prevent. The drain
+/// calls this after closing the table's change sink. A close that succeeds has
+/// checkpointed the RAM tier with the table's writes stopped, so a mem-tier
+/// tick this does not wait for finds nothing to checkpoint.
 pub async fn quiesce_cayenne_maintenance(table_provider: &Arc<dyn TableProvider>) {
+    let instances = cayenne_instances(table_provider).await;
+    futures::future::join_all(instances.iter().map(|store| store.quiesce())).await;
+}
+
+/// Whether any Cayenne instance `table_provider` serves from refuses every
+/// write and query until it is reloaded from its catalog
+/// ([`AcceleratedStore::refuses_work_until_reload`]): a write could not
+/// learn whether its change committed, so nothing it had not saved can be
+/// saved any more.
+pub async fn cayenne_refuses_work_until_reload(table_provider: &Arc<dyn TableProvider>) -> bool {
+    cayenne_instances(table_provider)
+        .await
+        .iter()
+        .any(|store| store.refuses_work_until_reload())
+}
+
+/// Every Cayenne instance `table_provider` serves from: the provider itself,
+/// each partition of a partitioned table, and what a poly or upsert-dedup
+/// wrapper writes to.
+async fn cayenne_instances(
+    table_provider: &Arc<dyn TableProvider>,
+) -> Vec<Arc<dyn AcceleratedStore>> {
     let mut instances = Vec::new();
     let mut pending = vec![Arc::clone(table_provider)];
     while let Some(provider) = pending.pop() {
@@ -691,7 +717,7 @@ pub async fn quiesce_cayenne_maintenance(table_provider: &Arc<dyn TableProvider>
             pending.push(Arc::clone(upsert_dedup.inner()));
         }
     }
-    futures::future::join_all(instances.iter().map(|store| store.quiesce())).await;
+    instances
 }
 
 fn spawn_staged_append(

@@ -522,7 +522,7 @@ async fn initial(disk: &Disk, catalog: Arc<dyn MetadataCatalog>) -> Arc<CayenneT
         .await
         .expect("genesis sequence");
     assert_eq!(sequence, 1);
-    table
+    let (_, outcome) = table
         .fold_inline_into_new_snapshot(
             single_batch_stream(batch(&[(0, 1), (1, 2)])),
             sequence,
@@ -532,6 +532,8 @@ async fn initial(disk: &Disk, catalog: Arc<dyn MetadataCatalog>) -> Arc<CayenneT
         )
         .await
         .expect("genesis snapshot");
+    // The fold published the snapshot; nothing else of a flush follows here.
+    outcome.disarm();
     catalog
         .commit_pending_for(table.table_id())
         .await
@@ -743,6 +745,10 @@ async fn replay(
                 }
             }
             "Crash" => {
+                // A crash stops every task at once: the reopen a cancelled
+                // operation would ask for, which commits what the table
+                // buffered, never runs.
+                table.as_ref().expect("table").test_hold_reopen_requests();
                 if let Some(task) = operation.take() {
                     task.cancel().await;
                 }
@@ -753,6 +759,33 @@ async fn replay(
                 table.take();
                 catalog.take();
                 ack.epochs.lock().clear();
+            }
+            "Cancel" => {
+                // The seal or checkpoint stops while the process runs on. Its
+                // outcome is unknown, so the table asks to be reopened, which
+                // commits what it buffered; the runtime then reloads the
+                // dataset on the same catalog, and the source replays from its
+                // last acknowledged position.
+                operation
+                    .take()
+                    .expect("a seal or checkpoint in progress")
+                    .cancel()
+                    .await;
+                let old = table.take().expect("table");
+                tokio::time::timeout(Duration::from_secs(30), old.test_wait_for_reopen_request())
+                    .await
+                    .expect("the reopen request ends");
+                assert!(
+                    old.refuses_work_until_reload(),
+                    "{label}: the cancelled operation left the table's outcome known, so it asks for no reload"
+                );
+                old.quiesce().await;
+                drop(old);
+                ack.epochs.lock().clear();
+                let reopened = open(&disk, Arc::clone(catalog.as_ref().expect("catalog"))).await;
+                reopened.install_slot_advancer(Arc::clone(&ack) as Arc<dyn SlotAdvancer>);
+                table = Some(reopened);
+                redelivery = (ack.position() < source.len()).then_some(ack.position());
             }
             "Recover" => {
                 catalog = Some(disk.catalog(false).await);
@@ -989,6 +1022,19 @@ async fn mem_tier_model_replay_control_one_call() {
 async fn mem_tier_model_replay_control_capture_reservation() {
     control_witness(include_str!(
         "../../../../tests/traces/mem-tier-no-capture-reservation.jsonl"
+    ))
+    .await;
+}
+
+/// A seal or checkpoint is cancelled after it staged its changes, and the table
+/// reloads. Unless the reload first commits what the table buffered, a later
+/// commit carries the cancelled changes into a catalog the reloaded table did
+/// not read, and the source is acknowledged past rows a restart cannot
+/// recover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mem_tier_model_replay_control_cancel_flush() {
+    control_witness(include_str!(
+        "../../../../tests/traces/mem-tier-cancel-no-flush.jsonl"
     ))
     .await;
 }

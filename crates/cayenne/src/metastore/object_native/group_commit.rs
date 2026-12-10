@@ -40,7 +40,8 @@ use prost::Message;
 use tokio::sync::Notify;
 
 use super::{
-    Domain, Head, Inner, Pending, Stop, UnresolvedAttempt, fenced_message, invalid, subject,
+    Domain, Head, Inner, Pending, Stop, Unconfirmed, UnresolvedAttempt, fenced_message, invalid,
+    subject,
 };
 use crate::catalog::{CatalogError, CatalogResult};
 use cayenne_metastore_actions::Record;
@@ -240,11 +241,25 @@ impl Inner {
         let mut tables = BTreeSet::new();
         let mut ids = Vec::new();
         let mut actions = Vec::new();
+        let mut scopes: Vec<Arc<crate::catalog::ScopeChanges>> = Vec::new();
         for buffer in due {
             tables.extend(buffer.tables);
             ids.extend(buffer.ids);
             actions.extend(buffer.actions);
+            for scope in buffer.scopes {
+                if !scopes.iter().any(|held| Arc::ptr_eq(held, &scope)) {
+                    scopes.push(scope);
+                }
+            }
         }
+        // Until the record lands, the scopes whose changes it carries learn
+        // they were dropped if the log goes on without it, as for a commit
+        // made under the lock ([`Inner::publish_record`]).
+        self.unconfirmed = Some(Unconfirmed {
+            scopes,
+            message: self.stop_message(Stop::Unresolved),
+            attempt: None,
+        });
         let record = Record {
             committed_unix_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -267,10 +282,17 @@ impl Inner {
                 // never commit, so the log stops as an unknown outcome does,
                 // and is reopened from what committed.
                 let error = self.unresolved(&error.to_string());
+                self.unconfirmed_by(&error);
                 self.fail_all(ids, &error.to_string());
                 return Err(error);
             }
         };
+        // From here the attempt may land, even once the caller stops waiting:
+        // the recovery reads from the head whether it did before telling the
+        // scopes.
+        if let Some(unconfirmed) = &mut self.unconfirmed {
+            unconfirmed.attempt = Some(attempt.clone());
+        }
         let Head::Writer(writer) = std::mem::replace(&mut self.head, Head::Lent) else {
             return Err(invalid("the head writer was not available for a commit"));
         };
@@ -301,6 +323,7 @@ impl Inner {
             Err(error) => {
                 self.unresolved_attempt = Some(UnresolvedAttempt { attempt, record });
                 let error = self.unresolved(&error.to_string());
+                self.unconfirmed_by(&error);
                 self.fail_all(ids, &error.to_string());
                 return;
             }
@@ -313,6 +336,7 @@ impl Inner {
             Outcome::Unresolved => {
                 self.unresolved_attempt = Some(UnresolvedAttempt { attempt, record });
                 let error = self.unresolved("the outcome was unresolved");
+                self.unconfirmed_by(&error);
                 self.fail_all(ids, &error.to_string());
             }
             Outcome::Fenced { .. } | Outcome::Rejected => {
@@ -322,8 +346,15 @@ impl Inner {
                     "{} The change was not saved (the commit was {outcome:?}).",
                     fenced_message(&self.dataset)
                 );
+                self.unconfirmed_by(&CatalogError::InvalidOperationNoSource {
+                    message: message.clone(),
+                });
                 self.fail_all(ids, &message);
-                if let Err(error) = self.reload_committed().await {
+                // Known not to have landed: its scopes learn so at the reload.
+                if let Some(unconfirmed) = &mut self.unconfirmed {
+                    unconfirmed.attempt = None;
+                }
+                if let Err(error) = self.reload_committed(fenced_message(&self.dataset)).await {
                     tracing::debug!(
                         "{} could not reload its committed state yet, so its queries wait for a background retry: {error}",
                         subject(&self.dataset)
@@ -367,6 +398,9 @@ impl Domain {
             let notified = changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            // The acknowledgement point of a deferred scope whose buffered
+            // changes were dropped is refused, as [`Inner::flush`] refuses it.
+            Inner::ensure_scope_kept()?;
             let ids = watched.get_or_insert_with(|| {
                 let mut ids = inner.due_ids(table);
                 ids.extend(crate::catalog::scope_changes_due(&changed, table));
