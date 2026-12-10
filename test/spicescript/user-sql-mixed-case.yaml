@@ -55,7 +55,7 @@ spicepod:
     - name: caret
       from: sql
       body: x ^ y
-      signature: { args: [{ name: x, type: int64 }, { name: y, type: int64 }], returns: int64 }
+      signature: { args: [{ name: x, type: int64 }, { name: y, type: int64 }], returns: float64 }
 
 defaults:
   expect: { oracle: src }
