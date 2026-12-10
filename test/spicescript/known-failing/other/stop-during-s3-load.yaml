@@ -1,0 +1,72 @@
+name: stop-during-s3-load
+duration: 30s
+description: >
+  A stop while a Parquet dataset in an object store with S3 Standard's request
+  latency is still in its first load into a Cayenne file acceleration shuts
+  down cleanly: the load is cancelled and no refresh worker panics. Four
+  starts, each on an empty directory, are stopped 0, 1, 3 and 6 s into the
+  load, since a panic needs the stop to land while the load still fetches.
+  (Refresh workers panic: on S3 with "range start must not be greater than
+  end" in `bytes`, here with "Runtime dropped task without completing it" in
+  `vortex-io`.)
+
+sources:
+  lake: { kind: rustfs, latency: s3-standard }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: stop-during-s3-load
+  datasets:
+    - from: s3://${sources.lake.bucket}/trips/
+      name: trips
+      params: { $merge: '${sources.lake.params}', file_format: parquet }
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+
+steps:
+  - generate:
+      lake:
+        table: trips
+        rows: 2000000
+        seed: 15868
+        files: 1500
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: rider, int: [1, 500000] }
+          - { name: fare, decimal: { range: [0, 500], scale: 2 } }
+          - { name: pickup, timestamp: ['2024-01-01', '2025-01-01'] }
+          - { name: note, text: [20, 60] }
+  - start: { wait: false }
+  - assert-log: { count: { 'Loading data for dataset trips': 1 } }
+    eventually: 120s
+  # Not vacuous: the load is still running when the stop arrives.
+  - assert-status: { dataset: trips, status: Refreshing }
+  - stop: {}
+  # Each start loads from scratch.
+  - wipe-instance-dir: {}
+  - start: { wait: false }
+  - assert-log: { count: { 'Loading data for dataset trips': 2 } }
+    eventually: 120s
+  - sleep: 1s
+  # Not vacuous: the load is still running when the stop arrives.
+  - assert-status: { dataset: trips, status: Refreshing }
+  - stop: {}
+  # Each start loads from scratch.
+  - wipe-instance-dir: {}
+  - start: { wait: false }
+  - assert-log: { count: { 'Loading data for dataset trips': 3 } }
+    eventually: 120s
+  - sleep: 3s
+  # Not vacuous: the load is still running when the stop arrives.
+  - assert-status: { dataset: trips, status: Refreshing }
+  - stop: {}
+  # Each start loads from scratch.
+  - wipe-instance-dir: {}
+  - start: { wait: false }
+  - assert-log: { count: { 'Loading data for dataset trips': 4 } }
+    eventually: 120s
+  - sleep: 6s
+  # Not vacuous: the load is still running when the stop arrives.
+  - assert-status: { dataset: trips, status: Refreshing }
+  - stop: {}
+  - assert-log: { lacks: ['panicked', 'range start must not be greater than end'] }

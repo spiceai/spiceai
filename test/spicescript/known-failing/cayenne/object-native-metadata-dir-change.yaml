@@ -1,0 +1,84 @@
+name: object-native-metadata-dir-change
+duration: 81s
+description: >
+  A dataset that only the object-native Cayenne metastore holds (created with
+  `runtime.params.cayenne_vnext` enabled and an explicit
+  `cayenne_metadata_dir`, with rows written through the acceleration) is
+  refused after a restart with the flag off, also when the restart drops
+  `cayenne_metadata_dir`. It is not created empty on SQLite and reloaded from
+  its source, which loses the written rows. The `kept` run, which keeps the
+  directory, is the control. (In the `dropped` run it is: the check for an
+  object-native copy looks for a marker in the current metadata directory,
+  and a new directory has none.)
+
+matrix:
+  dir: [kept, dropped]
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-metadata-dir-change
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.items
+      name: d
+      access: read_write
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        primary_key: id
+        params: { cayenne_metadata_dir: '${instance.dir}/meta' }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec: { src: "CREATE TABLE items (id int PRIMARY KEY, v text); INSERT INTO items SELECT g, 'v' || g FROM generate_series(1, 500) g" }
+  - start: {}
+  - query: SELECT * FROM d
+    oracle-sql: SELECT * FROM items
+  # Rows that only the acceleration holds.
+  - spice-exec: "INSERT INTO d VALUES (1001, 'written'), (1002, 'written')"
+  - query: SELECT count(*) AS n FROM d WHERE v = 'written'
+    expect: { rows: [['2']] }
+  # The flag is off; the dataset keeps, or no longer names, its metadata
+  # directory.
+  - restart:
+      ready: false
+      patch:
+        spicepod:
+          runtime: { params: { cayenne_vnext: disabled } }
+    when: { dir: kept }
+  - restart:
+      ready: false
+      patch:
+        spicepod:
+          runtime: { params: { cayenne_vnext: disabled } }
+          datasets:
+            - from: postgres:public.items
+              name: d
+              access: read_write
+              params: ${sources.src.params}
+              acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration, primary_key: id }
+    when: { dir: dropped }
+  - assert-status: { dataset: d, status: Error, message-contains: 'is accelerated in the object-native Cayenne metastore' }
+    eventually: 30s
+  - assert-log: { contains: ["Dataset 'd' is accelerated in the object-native Cayenne metastore, but `runtime.params.cayenne_vnext` is not enabled"] }

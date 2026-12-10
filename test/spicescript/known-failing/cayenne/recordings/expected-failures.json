@@ -933,6 +933,66 @@
       "may-pass": true
     }
   ],
+  "metadata-dir-file-uri": [
+    {
+      "run": "metadata-dir-file-uri[spelling=uri]",
+      "who": "default",
+      "key": "assert-status: {\"dataset\":\"d\",\"status\":\"Ready\"}",
+      "kind": "error",
+      "signature": "expected status Ready, saw status=Error ready=false message=The accelerator engine cayenne failed to initialize: Acceleration initialization failed: Database error: Failed to open SQLite database: unable to open database\u2026",
+      "group": "cayenne"
+    },
+    {
+      "run": "metadata-dir-file-uri[spelling=uri]",
+      "who": "default",
+      "key": "query: SELECT * FROM d",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. table 'spice.public.d' not found: table 'spice.public.d' not found",
+      "group": "cayenne"
+    },
+    {
+      "run": "metadata-dir-file-uri[spelling=uri]",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO d VALUES (1001, 'written'), (1002, 'written')",
+      "kind": "error",
+      "signature": "Spice rejected the statement: 400 Bad Request: Failed to execute query: Error during planning: table 'spice.public.d' not found",
+      "group": "cayenne"
+    },
+    {
+      "run": "metadata-dir-file-uri[spelling=uri]",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n, count(*) FILTER (WHERE v = 'written') AS written FROM d",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. table 'spice.public.d' not found: table 'spice.public.d' not found",
+      "group": "cayenne"
+    },
+    {
+      "run": "metadata-dir-file-uri[spelling=uri]",
+      "who": "default",
+      "key": "restart: {}",
+      "kind": "error",
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.unknown\",\"type\":\"unknown\"},\"error_message\":\"The accelerator engine cayenne failed to initialize: Acceleration initialization failed: Database error: Failed to open SQLite database: un",
+      "group": "cayenne"
+    }
+  ],
+  "object-native-metadata-dir-change": [
+    {
+      "run": "object-native-metadata-dir-change[dir=dropped]",
+      "who": "default",
+      "key": "assert-status: {\"dataset\":\"d\",\"message-contains\":\"is accelerated in the object-native Cayenne metastore\",\"status\":\"Error\"}",
+      "kind": "error",
+      "signature": "expected status Error, saw status=Ready ready=true message=",
+      "group": "cayenne"
+    },
+    {
+      "run": "object-native-metadata-dir-change[dir=dropped]",
+      "who": "default",
+      "key": "assert-log: {\"contains\":[\"Dataset 'd' is accelerated in the object-native Cayenne metastore, but `runtime.params.cayenne_vnext` is not enabled\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "cayenne"
+    }
+  ],
   "postgres-cdc-kill-during-compaction": [
     {
       "run": "postgres-cdc-kill-during-compaction[run=1]",
@@ -1133,6 +1193,24 @@
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{",
       "group": "cayenne",
       "may-pass": true
+    }
+  ],
+  "state-location-down-reload": [
+    {
+      "run": "state-location-down-reload[change=after-start]",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM items #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"10\\\"\", actual: \"\\\"100\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "state-location-down-reload[change=during-init]",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM items #2",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.items' not found: table 'spice.public.items' not found",
+      "group": "cayenne"
     }
   ]
 }
