@@ -15,8 +15,9 @@ limitations under the License.
 */
 
 //! Metrics of the requests each feature makes to its state location, of the
-//! conditional writes the store refuses because another writer changed the
-//! object first, and of the objects cleanup deletes.
+//! bytes it reads and writes there, of the conditional writes the store refuses
+//! because another writer changed the object first, and of the objects cleanup
+//! deletes.
 
 use std::fmt::{Display, Formatter};
 use std::ops::Range;
@@ -31,9 +32,9 @@ use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, Error as ObjectStoreError, GetOptions, GetResult, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    RenameOptions, UploadPart,
+    CopyOptions, Error as ObjectStoreError, GetOptions, GetResult, GetResultPayload, ListResult,
+    MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, UploadPart,
 };
 use object_store_occ::{is_probe_object, refused_as_conflict};
 use opentelemetry::KeyValue;
@@ -45,7 +46,7 @@ use crate::StateFeature;
 static METRICS: OnceLock<StateStoreMetrics> = OnceLock::new();
 
 /// Creates the state-store instruments from the global meter provider and
-/// publishes both counters at zero for every feature an instance always has.
+/// publishes the counters at zero for every feature an instance always has.
 /// Requests made before this runs are not recorded, so call it once the
 /// provider is installed.
 pub fn init() {
@@ -63,7 +64,7 @@ pub fn record_cleanup_deleted(feature: StateFeature, objects: usize) {
 
 /// `store` with its requests counted in the `state_store_*` metrics under `feature`.
 ///
-/// A feature whose conflict and cleanup counters wait until it is used
+/// A feature whose counters wait until it is used
 /// ([`StateFeature::publishes_counters_when_used`]) publishes them at zero here.
 #[must_use]
 pub fn metered(store: Arc<dyn ObjectStore>, feature: StateFeature) -> Arc<dyn ObjectStore> {
@@ -108,6 +109,8 @@ impl Operation {
 #[derive(Debug)]
 struct StateStoreMetrics {
     request_duration_ms: Histogram<f64>,
+    read_bytes: Counter<u64>,
+    write_bytes: Counter<u64>,
     conflicts: Counter<u64>,
     cleanup_deleted: Counter<u64>,
 }
@@ -122,6 +125,20 @@ impl StateStoreMetrics {
                 )
                 .with_unit("ms")
                 .with_boundaries(DURATION_MS_HISTOGRAM_BUCKETS.to_vec())
+                .build(),
+            read_bytes: meter
+                .u64_counter("state_store_read_bytes_total")
+                .with_description(
+                    "Bytes a feature received from the state location in object reads, counted as the reader takes them.",
+                )
+                .with_unit("By")
+                .build(),
+            write_bytes: meter
+                .u64_counter("state_store_write_bytes_total")
+                .with_description(
+                    "Bytes of the objects and multipart upload parts the state location stored for a feature.",
+                )
+                .with_unit("By")
                 .build(),
             conflicts: meter
                 .u64_counter("state_store_conflicts_total")
@@ -138,8 +155,8 @@ impl StateStoreMetrics {
         }
     }
 
-    /// Publishes both counters at zero for every feature that has them, except one
-    /// that publishes them only once it is used.
+    /// Publishes the counters at zero for every metered feature, except one that
+    /// publishes them only once it is used.
     fn publish_counters_at_zero(&self) {
         for feature in StateFeature::ALL
             .into_iter()
@@ -149,15 +166,27 @@ impl StateStoreMetrics {
         }
     }
 
+    /// Publishes the byte counters at zero for `feature`, and its conflict and
+    /// cleanup counters when it has them.
     fn publish_feature_counters_at_zero(&self, feature: StateFeature) {
-        if !feature.has_conflict_and_cleanup_counters() {
+        let Some(label) = feature.metric_label() else {
             return;
-        }
-        if let Some(label) = feature.metric_label() {
-            let labels = feature_labels(label);
+        };
+        let labels = feature_labels(label);
+        self.read_bytes.add(0, &labels);
+        self.write_bytes.add(0, &labels);
+        if feature.has_conflict_and_cleanup_counters() {
             self.conflicts.add(0, &labels);
             self.cleanup_deleted.add(0, &labels);
         }
+    }
+
+    fn record_read(&self, feature: &'static str, bytes: u64) {
+        self.read_bytes.add(bytes, &feature_labels(feature));
+    }
+
+    fn record_write(&self, feature: &'static str, bytes: u64) {
+        self.write_bytes.add(bytes, &feature_labels(feature));
     }
 
     fn record_request(&self, feature: &'static str, operation: Operation, started: Instant) {
@@ -226,6 +255,17 @@ impl Request {
 /// A request takes until the store answers: a read until the response starts,
 /// a list or delete stream until it ends or is dropped, a multipart upload
 /// until it completes or aborts.
+///
+/// It also counts the object bytes the feature reads and writes. A read counts
+/// each chunk of its response as the reader takes it, so a response dropped or
+/// failed part way counts only the chunks taken before. A read the store answers
+/// with a local file counts its whole range when it returns, since the reader
+/// reads the file itself. `get_ranges` counts the bytes it returns; a store that
+/// reads ranges close together in one request, as S3 does, also transfers the
+/// gaps between them, which are not counted. A put counts
+/// its payload, and a multipart upload each part, once the store has stored it; a
+/// write the store refuses or fails counts nothing. A `head`, list, copy or
+/// rename moves no object bytes through the feature and counts nothing.
 #[derive(Debug)]
 struct MeteredStore {
     inner: Arc<dyn ObjectStore>,
@@ -277,6 +317,39 @@ impl MeteredStore {
         }
         .boxed()
     }
+
+    /// `result` with its object bytes counted as the reader takes them.
+    fn counted(&self, result: GetResult) -> GetResult {
+        let Some(metrics) = self.metrics.get() else {
+            return result;
+        };
+        let GetResult {
+            payload,
+            meta,
+            range,
+            attributes,
+        } = result;
+        let payload = match payload {
+            GetResultPayload::Stream(stream) => GetResultPayload::Stream(
+                CountedRead {
+                    inner: stream,
+                    feature: self.feature,
+                    metrics,
+                }
+                .boxed(),
+            ),
+            GetResultPayload::File(file, path) => {
+                metrics.record_read(self.feature, range.end - range.start);
+                GetResultPayload::File(file, path)
+            }
+        };
+        GetResult {
+            payload,
+            meta,
+            range,
+            attributes,
+        }
+    }
 }
 
 impl Display for MeteredStore {
@@ -295,15 +368,18 @@ impl ObjectStore for MeteredStore {
         opts: PutOptions,
     ) -> Result<PutResult, ObjectStoreError> {
         let mode = opts.mode.clone();
+        let bytes = payload.content_length() as u64;
         let request = self.start(Operation::of_put(&mode));
         let result = self.inner.put_opts(location, payload, opts).await;
         request.finish();
-        if let Err(err) = &result
-            && refused_as_conflict(&mode, err)
-            && !is_probe_object(location)
-            && let Some(metrics) = self.metrics.get()
-        {
-            metrics.record_conflict(self.feature);
+        if let Some(metrics) = self.metrics.get() {
+            match &result {
+                Ok(_) => metrics.record_write(self.feature, bytes),
+                Err(err) if refused_as_conflict(&mode, err) && !is_probe_object(location) => {
+                    metrics.record_conflict(self.feature);
+                }
+                Err(_) => {}
+            }
         }
         result
     }
@@ -315,9 +391,11 @@ impl ObjectStore for MeteredStore {
     ) -> Result<Box<dyn MultipartUpload>, ObjectStoreError> {
         let request = self.start(Operation::Write);
         match self.inner.put_multipart_opts(location, opts).await {
-            Ok(upload) => Ok(Box::new(TimedUpload {
+            Ok(upload) => Ok(Box::new(MeteredUpload {
                 inner: upload,
                 request: Some(request),
+                feature: self.feature,
+                metrics: self.metrics,
             })),
             Err(err) => {
                 request.finish();
@@ -331,10 +409,14 @@ impl ObjectStore for MeteredStore {
         location: &Path,
         options: GetOptions,
     ) -> Result<GetResult, ObjectStoreError> {
+        let head = options.head;
         let request = self.start(Operation::Read);
         let result = self.inner.get_opts(location, options).await;
         request.finish();
-        result
+        match result {
+            Ok(result) if !head => Ok(self.counted(result)),
+            result => result,
+        }
     }
 
     async fn get_ranges(
@@ -345,6 +427,10 @@ impl ObjectStore for MeteredStore {
         let request = self.start(Operation::Read);
         let result = self.inner.get_ranges(location, ranges).await;
         request.finish();
+        if let (Ok(ranges), Some(metrics)) = (&result, self.metrics.get()) {
+            let bytes = ranges.iter().map(|bytes| bytes.len() as u64).sum();
+            metrics.record_read(self.feature, bytes);
+        }
         result
     }
 
@@ -433,14 +519,40 @@ impl<T> Drop for TimedStream<T> {
     }
 }
 
-/// A multipart upload that records its request once it completes or aborts.
-#[derive(Debug)]
-struct TimedUpload {
-    inner: Box<dyn MultipartUpload>,
-    request: Option<Request>,
+/// A read's response that counts each chunk the reader takes.
+struct CountedRead {
+    inner: BoxStream<'static, Result<Bytes, ObjectStoreError>>,
+    feature: &'static str,
+    metrics: &'static StateStoreMetrics,
 }
 
-impl TimedUpload {
+impl Stream for CountedRead {
+    type Item = Result<Bytes, ObjectStoreError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let polled = self.inner.poll_next_unpin(cx);
+        if let Poll::Ready(Some(Ok(chunk))) = &polled {
+            self.metrics.record_read(self.feature, chunk.len() as u64);
+        }
+        polled
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+/// A multipart upload that counts each part the store stores and records its
+/// request once it completes or aborts.
+#[derive(Debug)]
+struct MeteredUpload {
+    inner: Box<dyn MultipartUpload>,
+    request: Option<Request>,
+    feature: &'static str,
+    metrics: Metrics,
+}
+
+impl MeteredUpload {
     fn finish(&mut self) {
         if let Some(request) = self.request.take() {
             request.finish();
@@ -449,9 +561,19 @@ impl TimedUpload {
 }
 
 #[async_trait]
-impl MultipartUpload for TimedUpload {
+impl MultipartUpload for MeteredUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
-        self.inner.put_part(data)
+        let bytes = data.content_length() as u64;
+        let part = self.inner.put_part(data);
+        let Some(metrics) = self.metrics.get() else {
+            return part;
+        };
+        let feature = self.feature;
+        Box::pin(async move {
+            part.await?;
+            metrics.record_write(feature, bytes);
+            Ok(())
+        })
     }
 
     async fn complete(&mut self) -> Result<PutResult, ObjectStoreError> {
@@ -507,13 +629,36 @@ mod tests {
             }
         }
 
+        /// [`Recorded::new`] with the counters published at zero, as [`init`] does.
+        fn published() -> Self {
+            let recorded = Self::new();
+            recorded.metrics.publish_counters_at_zero();
+            recorded
+        }
+
         fn store(&self, feature: StateFeature) -> MeteredStore {
-            MeteredStore::new(
-                Arc::new(InMemory::new()),
-                feature,
-                Metrics::Fixed(self.metrics),
-            )
-            .unwrap_or_else(|_| panic!("{feature:?} is a metered feature"))
+            self.store_over(Arc::new(InMemory::new()), feature)
+        }
+
+        fn store_over(&self, inner: Arc<dyn ObjectStore>, feature: StateFeature) -> MeteredStore {
+            MeteredStore::new(inner, feature, Metrics::Fixed(self.metrics))
+                .unwrap_or_else(|_| panic!("{feature:?} is a metered feature"))
+        }
+
+        fn read_bytes(&self, feature: &str) -> Option<u64> {
+            self.series()
+                .get(&format!(
+                    "state_store_read_bytes_total{{feature={feature}}}"
+                ))
+                .copied()
+        }
+
+        fn write_bytes(&self, feature: &str) -> Option<u64> {
+            self.series()
+                .get(&format!(
+                    "state_store_write_bytes_total{{feature={feature}}}"
+                ))
+                .copied()
         }
 
         /// Every series as `name{label=value,...}` to its value: a counter's sum,
@@ -560,8 +705,7 @@ mod tests {
 
     #[tokio::test]
     async fn cayenne_data_has_requests_but_no_conflict_or_cleanup_series() {
-        let recorded = Recorded::new();
-        recorded.metrics.publish_counters_at_zero();
+        let recorded = Recorded::published();
         let store = recorded.store(StateFeature::CayenneData);
         store
             .put(
@@ -578,17 +722,438 @@ mod tests {
             "results_cache_warmup",
             "snapshots",
         ] {
-            expected.insert(
-                format!("state_store_conflicts_total{{feature={feature}}}"),
-                0,
-            );
-            expected.insert(
-                format!("state_store_cleanup_deleted_total{{feature={feature}}}"),
-                0,
-            );
+            for counter in [
+                "state_store_read_bytes_total",
+                "state_store_write_bytes_total",
+                "state_store_conflicts_total",
+                "state_store_cleanup_deleted_total",
+            ] {
+                expected.insert(format!("{counter}{{feature={feature}}}"), 0);
+            }
         }
         expected.insert(requests("cayenne_data", "write"), 1);
+        expected.insert(
+            "state_store_read_bytes_total{feature=cayenne_data}".to_string(),
+            0,
+        );
+        expected.insert(
+            "state_store_write_bytes_total{feature=cayenne_data}".to_string(),
+            1,
+        );
         assert_eq!(recorded.series(), expected);
+    }
+
+    /// An in-memory store that answers each read with its bytes in chunks of
+    /// `chunk` bytes, the response failing after `fail_after` chunks, and fails
+    /// every multipart upload part when `fail_parts` is set.
+    #[derive(Debug)]
+    struct ChunkedStore {
+        inner: InMemory,
+        chunk: usize,
+        fail_after: Option<usize>,
+        fail_parts: bool,
+    }
+
+    impl ChunkedStore {
+        fn new(chunk: usize) -> Self {
+            Self {
+                inner: InMemory::new(),
+                chunk,
+                fail_after: None,
+                fail_parts: false,
+            }
+        }
+    }
+
+    impl Display for ChunkedStore {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ChunkedStore({})", self.chunk)
+        }
+    }
+
+    fn refused(what: &str) -> ObjectStoreError {
+        ObjectStoreError::Generic {
+            store: "ChunkedStore",
+            source: what.to_string().into(),
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for ChunkedStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> Result<PutResult, ObjectStoreError> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> Result<Box<dyn MultipartUpload>, ObjectStoreError> {
+            let upload = self.inner.put_multipart_opts(location, opts).await?;
+            if self.fail_parts {
+                Ok(Box::new(FailingParts(upload)))
+            } else {
+                Ok(upload)
+            }
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> Result<GetResult, ObjectStoreError> {
+            let result = self.inner.get_opts(location, options).await?;
+            let meta = result.meta.clone();
+            let range = result.range.clone();
+            let attributes = result.attributes.clone();
+            let bytes = result.bytes().await?;
+            let mut chunks: Vec<Result<Bytes, ObjectStoreError>> = (0..bytes.len())
+                .step_by(self.chunk)
+                .map(|start| Ok(bytes.slice(start..(start + self.chunk).min(bytes.len()))))
+                .collect();
+            if let Some(fail_after) = self.fail_after {
+                chunks.truncate(fail_after);
+                chunks.push(Err(refused("the connection was reset")));
+            }
+            Ok(GetResult {
+                payload: GetResultPayload::Stream(futures::stream::iter(chunks).boxed()),
+                meta,
+                range,
+                attributes,
+            })
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, Result<Path, ObjectStoreError>>,
+        ) -> BoxStream<'static, Result<Path, ObjectStoreError>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, Result<ObjectMeta, ObjectStoreError>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> Result<ListResult, ObjectStoreError> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> Result<(), ObjectStoreError> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingParts(Box<dyn MultipartUpload>);
+
+    #[async_trait]
+    impl MultipartUpload for FailingParts {
+        fn put_part(&mut self, _data: PutPayload) -> UploadPart {
+            Box::pin(futures::future::ready(Err(refused("the part was refused"))))
+        }
+
+        async fn complete(&mut self) -> Result<PutResult, ObjectStoreError> {
+            self.0.complete().await
+        }
+
+        async fn abort(&mut self) -> Result<(), ObjectStoreError> {
+            self.0.abort().await
+        }
+    }
+
+    /// 1,000 bytes, each its offset modulo 251, so a read of the wrong range
+    /// returns different bytes.
+    fn object_bytes() -> Vec<u8> {
+        (0..1000_u32)
+            .map(|i| u8::try_from(i % 251).expect("below 251"))
+            .collect()
+    }
+
+    fn object() -> PutPayload {
+        PutPayload::from(object_bytes())
+    }
+
+    #[tokio::test]
+    async fn each_read_counts_the_bytes_it_returns() {
+        let recorded = Recorded::published();
+        let inner = Arc::new(InMemory::new());
+        let path = Path::from("snapshots/a/b.parquet");
+        inner.put(&path, object()).await.expect("put the object");
+        let store = recorded.store_over(inner, StateFeature::Snapshots);
+        assert_eq!(recorded.read_bytes("snapshots"), Some(0));
+
+        let whole = store.get(&path).await.expect("get").bytes().await;
+        assert_eq!(whole.expect("read the object").len(), 1000);
+        assert_eq!(recorded.read_bytes("snapshots"), Some(1000));
+
+        let range = store.get_range(&path, 100..350).await.expect("get_range");
+        assert_eq!(range, object_bytes()[100..350]);
+        assert_eq!(recorded.read_bytes("snapshots"), Some(1250));
+        assert_eq!(
+            recorded.write_bytes("snapshots"),
+            Some(0),
+            "reads write nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_ranges_counts_the_bytes_it_returns() {
+        let recorded = Recorded::published();
+        let inner = Arc::new(InMemory::new());
+        let path = Path::from("snapshots/a/b.parquet");
+        inner.put(&path, object()).await.expect("put the object");
+        let store = recorded.store_over(inner, StateFeature::Snapshots);
+
+        let ranges = [0..10, 5..15, 500..600, 990..1000];
+        let got = store.get_ranges(&path, &ranges).await.expect("get_ranges");
+        let bytes = object_bytes();
+        let expected: Vec<&[u8]> = ranges
+            .iter()
+            .map(|range| {
+                &bytes[usize::try_from(range.start).expect("small")
+                    ..usize::try_from(range.end).expect("small")]
+            })
+            .collect();
+        assert_eq!(got.iter().map(AsRef::as_ref).collect::<Vec<_>>(), expected);
+        assert_eq!(recorded.read_bytes("snapshots"), Some(10 + 10 + 100 + 10));
+    }
+
+    /// The meter passes `get_ranges` to the store, so the caller gets the
+    /// store's own answer where stores differ: a range past the end, an empty
+    /// range, no ranges for a missing object.
+    #[tokio::test]
+    async fn get_ranges_answers_as_the_store_does() {
+        let recorded = Recorded::published();
+        let dir = tempfile::tempdir().expect("create a directory");
+        let inner = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(dir.path())
+                .expect("open the directory"),
+        );
+        let path = Path::from("rate-control/pod/origin.json");
+        inner.put(&path, object()).await.expect("put the object");
+        let store = recorded.store_over(Arc::clone(&inner) as _, StateFeature::RateControl);
+
+        let missing = Path::from("rate-control/pod/missing.json");
+        let empty = 5..5;
+        let cases: [(&Path, &[Range<u64>]); 5] = [
+            (&path, &[0..10, 1010..1020]),
+            (&path, &[0..10, 995..1005]),
+            (&path, std::slice::from_ref(&empty)),
+            (&path, &[]),
+            (&missing, &[]),
+        ];
+        for (location, ranges) in cases {
+            let direct = inner.get_ranges(location, ranges).await;
+            let metered = store.get_ranges(location, ranges).await;
+            let same = match (&direct, &metered) {
+                (Ok(direct), Ok(metered)) => direct == metered,
+                (Err(direct), Err(metered)) => direct.to_string() == metered.to_string(),
+                _ => false,
+            };
+            assert!(
+                same,
+                "{location} {ranges:?}: the store answers {direct:?}, the meter {metered:?}"
+            );
+        }
+        assert_eq!(
+            recorded.read_bytes("rate_control"),
+            Some(0),
+            "none of these returns a byte"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_streamed_read_counts_each_chunk_as_the_reader_takes_it() {
+        let recorded = Recorded::published();
+        let inner = Arc::new(ChunkedStore::new(300));
+        let path = Path::from("scheduler/results/chunk.arrow");
+        inner.put(&path, object()).await.expect("put the object");
+        let store = recorded.store_over(inner, StateFeature::Scheduler);
+
+        let mut stream = store.get(&path).await.expect("get").into_stream();
+        assert_eq!(
+            recorded.read_bytes("scheduler"),
+            Some(0),
+            "nothing taken yet"
+        );
+        let mut taken = Vec::new();
+        while let Some(chunk) = stream.try_next().await.expect("read a chunk") {
+            taken.push(chunk.len());
+            assert_eq!(
+                recorded.read_bytes("scheduler"),
+                Some(taken.iter().sum::<usize>() as u64)
+            );
+        }
+        assert_eq!(taken, [300, 300, 300, 100]);
+    }
+
+    #[tokio::test]
+    async fn a_read_dropped_early_counts_only_the_chunks_taken() {
+        let recorded = Recorded::published();
+        let inner = Arc::new(ChunkedStore::new(300));
+        let path = Path::from("scheduler/results/chunk.arrow");
+        inner.put(&path, object()).await.expect("put the object");
+        let store = recorded.store_over(inner, StateFeature::Scheduler);
+
+        let mut stream = store.get(&path).await.expect("get").into_stream();
+        for _ in 0..2 {
+            stream.try_next().await.expect("read a chunk");
+        }
+        drop(stream);
+        assert_eq!(recorded.read_bytes("scheduler"), Some(600));
+    }
+
+    #[tokio::test]
+    async fn a_read_that_fails_part_way_counts_the_chunks_before_the_failure() {
+        let recorded = Recorded::published();
+        let inner = Arc::new(ChunkedStore {
+            fail_after: Some(1),
+            ..ChunkedStore::new(300)
+        });
+        let path = Path::from("scheduler/results/chunk.arrow");
+        inner.put(&path, object()).await.expect("put the object");
+        let store = recorded.store_over(inner, StateFeature::Scheduler);
+
+        store
+            .get(&path)
+            .await
+            .expect("get")
+            .bytes()
+            .await
+            .expect_err("the response fails after its first chunk");
+        assert_eq!(recorded.read_bytes("scheduler"), Some(300));
+    }
+
+    /// A local location answers a read with the file, which the reader reads
+    /// itself: the read counts the range it returns. It answers a head with the
+    /// whole file too, and the head counts nothing.
+    #[tokio::test]
+    async fn a_local_file_read_counts_its_range() {
+        let recorded = Recorded::published();
+        let dir = tempfile::tempdir().expect("create a directory");
+        let inner = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(dir.path())
+                .expect("open the directory"),
+        );
+        let path = Path::from("rate-control/pod/origin.json");
+        inner.put(&path, object()).await.expect("put the object");
+        let store = recorded.store_over(inner, StateFeature::RateControl);
+
+        let got = store.get(&path).await.expect("get");
+        assert!(matches!(got.payload, GetResultPayload::File(..)));
+        assert_eq!(got.bytes().await.expect("read the file").len(), 1000);
+        assert_eq!(
+            store
+                .get_range(&path, 10..20)
+                .await
+                .expect("get_range")
+                .len(),
+            10
+        );
+        let ranges = store
+            .get_ranges(&path, &[0..10, 20..30])
+            .await
+            .expect("get_ranges");
+        assert_eq!(
+            ranges.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            [&object_bytes()[0..10], &object_bytes()[20..30]]
+        );
+        store.head(&path).await.expect("head");
+        assert_eq!(recorded.read_bytes("rate_control"), Some(1000 + 10 + 20));
+    }
+
+    #[tokio::test]
+    async fn a_write_counts_its_payload_once_the_store_stores_it() {
+        let recorded = Recorded::published();
+        let store = recorded.store(StateFeature::RateControl);
+        let path = Path::from("rate-control/pod/origin.json");
+
+        store
+            .put_opts(&path, object(), PutMode::Create.into())
+            .await
+            .expect("create");
+        assert_eq!(recorded.write_bytes("rate_control"), Some(1000));
+        store
+            .put_opts(&path, "refused".into(), PutMode::Create.into())
+            .await
+            .expect_err("the object exists");
+        assert_eq!(
+            recorded.write_bytes("rate_control"),
+            Some(1000),
+            "a refused write stores nothing"
+        );
+        store.put(&path, "1234567".into()).await.expect("overwrite");
+        assert_eq!(recorded.write_bytes("rate_control"), Some(1007));
+        store
+            .copy(&path, &Path::from("rate-control/pod/copy.json"))
+            .await
+            .expect("copy");
+        assert_eq!(
+            recorded.write_bytes("rate_control"),
+            Some(1007),
+            "a copy sends no bytes"
+        );
+        assert_eq!(
+            recorded.read_bytes("rate_control"),
+            Some(0),
+            "writes read nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_multipart_upload_counts_each_part_the_store_stores() {
+        let recorded = Recorded::published();
+        let store = recorded.store(StateFeature::Snapshots);
+        let path = Path::from("snapshots/a/b.parquet");
+
+        let mut upload = store.put_multipart(&path).await.expect("start upload");
+        upload.put_part(object()).await.expect("first part");
+        assert_eq!(recorded.write_bytes("snapshots"), Some(1000));
+        let second = upload.put_part("tail".into());
+        assert_eq!(
+            recorded.write_bytes("snapshots"),
+            Some(1000),
+            "a part counts once it is stored, not when it is handed over"
+        );
+        second.await.expect("second part");
+        upload.complete().await.expect("complete");
+        assert_eq!(recorded.write_bytes("snapshots"), Some(1004));
+        assert_eq!(store.head(&path).await.expect("head").size, 1004);
+
+        let failing = recorded.store_over(
+            Arc::new(ChunkedStore {
+                fail_parts: true,
+                ..ChunkedStore::new(1)
+            }),
+            StateFeature::Snapshots,
+        );
+        let mut upload = failing.put_multipart(&path).await.expect("start upload");
+        upload
+            .put_part(object())
+            .await
+            .expect_err("the store refuses the part");
+        upload.abort().await.expect("abort");
+        assert_eq!(
+            recorded.write_bytes("snapshots"),
+            Some(1004),
+            "a part the store refuses counts nothing"
+        );
     }
 
     #[tokio::test]
@@ -670,9 +1235,8 @@ mod tests {
     }
 
     #[test]
-    fn both_counters_are_published_at_zero_for_every_metered_feature() {
-        let recorded = Recorded::new();
-        recorded.metrics.publish_counters_at_zero();
+    fn the_counters_are_published_at_zero_for_every_metered_feature() {
+        let recorded = Recorded::published();
 
         let series = recorded.series();
         for label in [
@@ -682,6 +1246,8 @@ mod tests {
             "snapshots",
         ] {
             for counter in [
+                "state_store_read_bytes_total",
+                "state_store_write_bytes_total",
                 "state_store_conflicts_total",
                 "state_store_cleanup_deleted_total",
             ] {
@@ -694,32 +1260,57 @@ mod tests {
         }
         assert_eq!(
             series.len(),
-            8,
-            "no series for an unmetered feature, nor for the Cayenne metastore before it is opened"
+            16,
+            "no series for an unmetered feature, nor for the Cayenne metastore or data files before their store is opened"
         );
     }
 
-    /// The Cayenne metastore is in the state location only when the object-native
-    /// metastore is opened there (`runtime.params.cayenne_vnext`): until then its
-    /// counters are not applicable and have no series, and opening it publishes them
-    /// at zero.
+    /// The Cayenne metastore and data files are in the state location only when
+    /// the object-native metastore is opened there (`runtime.params.cayenne_vnext`):
+    /// until then their counters are not applicable and have no series, and opening
+    /// each one's store publishes its counters at zero.
     #[test]
-    fn the_cayenne_metastore_counters_appear_when_its_store_is_opened() {
+    fn the_cayenne_counters_appear_when_their_store_is_opened() {
         let counters = |series: &BTreeMap<String, u64>| {
             [
+                "state_store_read_bytes_total{feature=cayenne_metastore}",
+                "state_store_write_bytes_total{feature=cayenne_metastore}",
                 "state_store_conflicts_total{feature=cayenne_metastore}",
                 "state_store_cleanup_deleted_total{feature=cayenne_metastore}",
+                "state_store_read_bytes_total{feature=cayenne_data}",
+                "state_store_write_bytes_total{feature=cayenne_data}",
+                "state_store_conflicts_total{feature=cayenne_data}",
+                "state_store_cleanup_deleted_total{feature=cayenne_data}",
             ]
             .map(|name| series.get(name).copied())
         };
-        let recorded = Recorded::new();
-        recorded.metrics.publish_counters_at_zero();
+        let recorded = Recorded::published();
         let before = counters(&recorded.series());
 
-        let _store = recorded.store(StateFeature::CayenneMetastore);
-        let after = counters(&recorded.series());
+        let _metastore = recorded.store(StateFeature::CayenneMetastore);
+        let with_metastore = counters(&recorded.series());
+        let _data = recorded.store(StateFeature::CayenneData);
+        let with_data = counters(&recorded.series());
 
-        assert_eq!((before, after), ([None, None], [Some(0), Some(0)]));
+        assert_eq!(before, [None; 8]);
+        assert_eq!(
+            with_metastore,
+            [Some(0), Some(0), Some(0), Some(0), None, None, None, None]
+        );
+        assert_eq!(
+            with_data,
+            [
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                None,
+                None
+            ],
+            "data files have no conflict or cleanup counters"
+        );
     }
 
     #[test]
