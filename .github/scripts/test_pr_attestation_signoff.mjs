@@ -622,6 +622,29 @@ test("a note quoting another kind's wording does not change a sign-off's kind", 
   }
 });
 
+test('a sign-off is read from its whole summary', async () => {
+  const cases = [
+    // An unverified sign-off with a note, from before statuses named a base, has no summary.
+    ['Signed off by claudespice — lint+test passed in batch with #1 #2', 'trunk', 'fail'],
+    ['Signed off by claudespice — no Rust changes vs trunk (lint/test skipped) in batch with #1', 'trunk', 'fail'],
+    // A summary cut to fit, with no elapsed time, is still whole.
+    ['Signed off by claudespice — lint+test passed', 'release/2.4', 'pass'],
+    ['no Rust changes vs trunk (lint/test skipped)', 'trunk', 'pass'],
+    // A signer name from the VCS, written before names were cleaned.
+    ['Signed off by Jane (Contractor) — lint+test passed in 10s', 'release/2.4', 'pass'],
+    // A line break cannot end the summary early or stop the step.
+    ['lint+test passed\nsecond line', 'trunk', 'fail'],
+  ];
+  for (const [description, baseRef, expected] of cases) {
+    const result = await runScript({
+      script: inspectScript,
+      statuses: { [HEAD]: { state: 'success', description } },
+      baseRef,
+    });
+    assert.equal(result.failed.length, expected === 'fail' ? 1 : 0, `${description} on ${baseRef}`);
+  }
+});
+
 test('an unverified sign-off from before the status named its base fails closed', async () => {
   const legacy = { state: 'success', description: 'Signed off by lukekim (checks not verified locally)' };
   for (const baseRef of ['trunk', 'release/2.4']) {

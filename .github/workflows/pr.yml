@@ -418,8 +418,10 @@ jobs:
             //   [Signed off by SIGNER — ]SUMMARY[ in Ns][ — NOTE]
             //   [Signed off by SIGNER ](checks not run, base BASE)[ — NOTE]
             // SIGNER holds no em dash or parenthesis (status_attribution). The kind
-            // and bases come from the SUMMARY or the mark, never from the NOTE, which
-            // may quote any of this wording.
+            // and bases come from the whole SUMMARY or the mark, never from the NOTE,
+            // which may quote any of this wording. A status from before signers' names
+            // were cleaned may hold a parenthesis in SIGNER, which cannot hide a
+            // summary, since an em dash ends SIGNER.
             // - 'unverified': it attests without running the checks (`scripts/signoff
             //   --no-verify`, the honor-system path in docs/dev/ci_signoff.md), and the
             //   signer vouches for the change against the base it names. After a
@@ -436,10 +438,13 @@ jobs:
             // whose bases cannot be read (a truncated description, or an unverified one
             // from before the status named its base) names none, and a status that
             // says none of these is 'unknown' and names none either: both fail closed.
+            // An unverified sign-off from then with a note ("Signed off by SIGNER —
+            // NOTE") has no SUMMARY, so it is 'unknown' too.
             const SIGNER = 'Signed off by [^—()]+';
             const NOT_RUN = new RegExp(`^(?:${SIGNER} )?\\(checks not run, base (\\S+)\\)(?: — |$)`);
             const NOT_VERIFIED = new RegExp(`^(?:${SIGNER} )?\\(checks not verified locally\\)(?: — |$)`);
-            const SUMMARY = new RegExp(`^(?:${SIGNER} — )?(.*?)(?: — |$)`);
+            const SUMMARY = new RegExp(`^(?:Signed off by [^—]+ — )?(.*?)(?: — |$)`, 's');
+            const IN_SECONDS = '(?: in \\d+s)?$';
             function signedFor(description) {
               const text = description ?? '';
               const unverified = NOT_RUN.exec(text);
@@ -452,18 +457,20 @@ jobs:
               }
               const summary = SUMMARY.exec(text)[1];
               if (/no Rust changes|lint\/test skipped/.test(summary)) {
-                const named = /^no Rust changes vs (\S+(?: or \S+)*) \(lint\/test skipped\)/.exec(summary);
+                const named = new RegExp(
+                  `^no Rust changes vs (\\S+(?: or \\S+)*) \\(lint/test skipped\\)${IN_SECONDS}`
+                ).exec(summary);
                 if (named) {
                   return { kind: 'skipped', bases: named[1].split(' or ') };
                 }
                 // A sign-off from before the status named its bases diffed against
                 // trunk alone.
-                if (/^no Rust changes \(lint\/test skipped\)/.test(summary)) {
+                if (new RegExp(`^no Rust changes \\(lint/test skipped\\)${IN_SECONDS}`).test(summary)) {
                   return { kind: 'skipped', bases: ['trunk'] };
                 }
                 return { kind: 'skipped', bases: [] };
               }
-              if (/^lint\+test passed/.test(summary)) {
+              if (new RegExp(`^lint\\+test passed${IN_SECONDS}`).test(summary)) {
                 return { kind: 'ran', bases: null };
               }
               return { kind: 'unknown', bases: [] };
