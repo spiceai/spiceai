@@ -879,6 +879,14 @@ success_status_desc() {
   printf '%s' "$summary"
 }
 
+# The signer's name as a status description gives it, with no em dash in it:
+# Attestation reads a sign-off's base only before the first em dash, where the
+# note starts (pr.yml, `Inspect developer sign-off`), and a VCS user name is
+# free text.
+status_attribution() {
+  printf '%s' "${1//—/-}"
+}
+
 # A sign-off that attests without running the checks (--no-verify), cut to fit
 # the cap with the base it was signed for whole. The signer vouches for the
 # change against the pull request's base, and after a retarget the pull request
@@ -2512,6 +2520,7 @@ cmd_signoff() {
     fi
   fi
   [[ -n "$user" ]] || user="unknown"
+  user=$(status_attribution "$user")
   repo=$(repo_slug)
   via=""
   is_remote_run && via=" via remote"
@@ -2743,6 +2752,7 @@ cmd_attest() {
     [[ "$user" =~ ^[A-Za-z0-9-]{1,39}$ ]] || user="$(local_user_name 2>/dev/null || true)"
   fi
   [[ -n "$user" ]] || user="unknown"
+  user=$(status_attribution "$user")
 
   case "$verdict" in
     success)
