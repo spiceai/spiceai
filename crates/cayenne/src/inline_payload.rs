@@ -30,9 +30,9 @@ limitations under the License.
 //!
 //! A raw IPC stream starts with the continuation marker `0xFFFF_FFFF` (the
 //! stream format arrow-ipc writes), so [`MAGIC`] cannot be mistaken for one and
-//! every raw entry reads as it always has. A binary that predates this format
-//! cannot read a compressed entry: a downgrade must checkpoint the inline tier
-//! first.
+//! every raw entry reads as it always has. Only a table in the object-native
+//! location stores compressed entries (`writes_object_native_formats`), and no
+//! release opens such a table, so no released binary meets one.
 
 use std::borrow::Cow;
 
