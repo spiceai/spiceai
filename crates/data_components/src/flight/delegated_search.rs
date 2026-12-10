@@ -231,7 +231,13 @@ pub fn delegated_search(
     };
     let mut schema = SchemaBuilder::from(table.schema.as_ref());
     if include_score {
-        schema.push(Field::new(SEARCH_SCORE_COLUMN, DataType::Float64, false));
+        // Nullable: whether the upstream's score can be NULL depends on the index
+        // serving the search, which the sidecar cannot see. A computed
+        // `vector_search` distance is NULL for a NaN component or a NULL element,
+        // and an Elasticsearch hit may carry no score; a Tantivy or `DuckDB` index
+        // score never is NULL. Declared NOT NULL, the sidecar would answer
+        // `_score IS NULL` with no rows and reject a batch holding a NULL score.
+        schema.push(Field::new(SEARCH_SCORE_COLUMN, DataType::Float64, true));
     }
     Some(Arc::new(DelegatedSearchTable {
         client: table.client.clone(),

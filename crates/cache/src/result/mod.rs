@@ -20,6 +20,20 @@ pub mod query;
 pub mod search;
 
 use arrow::array::RecordBatch;
+use http::{
+    HeaderMap, HeaderValue,
+    header::{AGE, CACHE_CONTROL},
+};
+
+use crate::QueryResultsCacheProvider;
+
+/// The legacy response header for what the results cache did: `Hit from
+/// spiceai` or `Miss from spiceai`. [`RESULTS_CACHE_STATUS`] says more.
+const X_CACHE: &str = "x-cache";
+
+/// The response header for what the results cache did:
+/// [`CacheStatus::to_header_string`].
+const RESULTS_CACHE_STATUS: &str = "results-cache-status";
 
 /// Readies batches for long-term retention in a cache entry.
 ///
@@ -59,6 +73,18 @@ pub enum CacheStatus {
 }
 
 impl CacheStatus {
+    /// The [`X_CACHE`] value: a result served from the cache, `STALE`
+    /// included, is a hit.
+    fn x_cache_value(self) -> Option<&'static str> {
+        match self {
+            CacheStatus::CacheHit | CacheStatus::CacheStaleWhileRevalidate => {
+                Some("Hit from spiceai")
+            }
+            CacheStatus::CacheMiss => Some("Miss from spiceai"),
+            CacheStatus::CacheDisabled | CacheStatus::CacheBypass => None,
+        }
+    }
+
     #[must_use]
     pub fn to_header_string(self) -> Option<&'static str> {
         match self {
@@ -68,5 +94,223 @@ impl CacheStatus {
             CacheStatus::CacheMiss => Some("MISS"),
             CacheStatus::CacheStaleWhileRevalidate => Some("STALE"),
         }
+    }
+}
+
+/// What the results cache did for one response: its [`CacheStatus`] and, for a
+/// result it served, how long before the serve the query that produced the
+/// result started (the instant `item_ttl` counts from).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheOutcome {
+    pub status: CacheStatus,
+    pub age: Option<std::time::Duration>,
+}
+
+impl CacheOutcome {
+    /// The `Age` response header in whole seconds, rounded down: sent only
+    /// when the result came from the cache (`HIT` or `STALE`).
+    #[must_use]
+    pub fn age_header_secs(self) -> Option<u64> {
+        match self.status {
+            CacheStatus::CacheHit | CacheStatus::CacheStaleWhileRevalidate => {
+                self.age.map(|age| age.as_secs())
+            }
+            CacheStatus::CacheDisabled | CacheStatus::CacheBypass | CacheStatus::CacheMiss => None,
+        }
+    }
+
+    /// Writes what the results cache did into a query response's headers, the
+    /// same for HTTP and Arrow Flight (gRPC metadata is an HTTP/2 header map):
+    ///
+    /// * `X-Cache` (legacy: `Hit from spiceai` or `Miss from spiceai`) and
+    ///   `Results-Cache-Status` ([`CacheStatus::to_header_string`]) for the
+    ///   status. A query the results cache does not handle (`CacheDisabled`)
+    ///   gets neither, and a `BYPASS` gets no `X-Cache`.
+    /// * `Age`, [`Self::age_header_secs`], for a result served from the cache.
+    /// * `Cache-Control`, [`QueryResultsCacheProvider::cache_control`] of
+    ///   `results_cache`, when it has one.
+    pub fn attach_headers(
+        self,
+        headers: &mut HeaderMap,
+        results_cache: Option<&QueryResultsCacheProvider>,
+    ) {
+        if let Some(value) = self.status.x_cache_value() {
+            headers.insert(X_CACHE, HeaderValue::from_static(value));
+        }
+        if let Some(value) = self.status.to_header_string() {
+            headers.insert(RESULTS_CACHE_STATUS, HeaderValue::from_static(value));
+        }
+        if let Some(age) = self.age_header_secs() {
+            headers.insert(AGE, HeaderValue::from(age));
+        }
+        if let Some(value) = results_cache.and_then(QueryResultsCacheProvider::cache_control) {
+            headers.insert(CACHE_CONTROL, value.clone());
+        }
+    }
+}
+
+impl From<CacheStatus> for CacheOutcome {
+    fn from(status: CacheStatus) -> Self {
+        Self { status, age: None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use http::HeaderMap;
+    use spicepod::component::caching::SQLResultsCacheConfig;
+
+    use super::{CacheOutcome, CacheStatus};
+    use crate::QueryResultsCacheProvider;
+
+    fn age_secs(status: CacheStatus, age: Option<Duration>) -> Option<u64> {
+        CacheOutcome { status, age }.age_header_secs()
+    }
+
+    #[test]
+    fn age_is_sent_in_whole_seconds_rounded_down_for_hit_and_stale() {
+        for status in [
+            CacheStatus::CacheHit,
+            CacheStatus::CacheStaleWhileRevalidate,
+        ] {
+            assert_eq!(
+                age_secs(status, Some(Duration::ZERO)),
+                Some(0),
+                "{status:?}"
+            );
+            assert_eq!(
+                age_secs(status, Some(Duration::from_millis(999))),
+                Some(0),
+                "{status:?}"
+            );
+            assert_eq!(
+                age_secs(status, Some(Duration::from_millis(1_000))),
+                Some(1),
+                "{status:?}"
+            );
+            assert_eq!(
+                age_secs(status, Some(Duration::from_millis(742_999))),
+                Some(742),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn age_is_not_sent_unless_the_result_came_from_the_cache() {
+        let age = Some(Duration::from_secs(5));
+        for status in [
+            CacheStatus::CacheMiss,
+            CacheStatus::CacheBypass,
+            CacheStatus::CacheDisabled,
+        ] {
+            assert_eq!(age_secs(status, age), None, "{status:?}");
+        }
+        // A hit that carries no age (none is known) sends none rather than 0.
+        assert_eq!(age_secs(CacheStatus::CacheHit, None), None);
+        assert_eq!(CacheOutcome::from(CacheStatus::CacheHit).age, None);
+    }
+
+    /// The headers a response gets for each cache status, sorted by name.
+    fn headers_for(
+        status: CacheStatus,
+        results_cache: Option<&QueryResultsCacheProvider>,
+    ) -> Vec<(String, String)> {
+        let mut headers = HeaderMap::new();
+        CacheOutcome {
+            status,
+            age: Some(Duration::from_millis(1_500)),
+        }
+        .attach_headers(&mut headers, results_cache);
+        let mut pairs: Vec<_> = headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    value.to_str().expect("ASCII").to_string(),
+                )
+            })
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    /// `X-Cache` and `Results-Cache-Status` name the status, `Age` comes with a
+    /// result served from the cache, and `Cache-Control` with a configured
+    /// stale-while-revalidate window, whatever the status.
+    #[test]
+    fn attach_headers_writes_what_the_cache_did() {
+        let with_window = QueryResultsCacheProvider::try_new(
+            &SQLResultsCacheConfig {
+                item_ttl: Some("1s".to_string()),
+                stale_while_revalidate_ttl: Some("5m".to_string()),
+                ..Default::default()
+            },
+            Box::new([]),
+        )
+        .expect("valid provider");
+        let cache_control = ("cache-control", "max-age=1, stale-while-revalidate=300");
+        let with_window = Some(&with_window);
+
+        assert_eq!(
+            headers_for(CacheStatus::CacheHit, with_window),
+            pairs(&[
+                ("age", "1"),
+                cache_control,
+                ("results-cache-status", "HIT"),
+                ("x-cache", "Hit from spiceai"),
+            ])
+        );
+        assert_eq!(
+            headers_for(CacheStatus::CacheStaleWhileRevalidate, with_window),
+            pairs(&[
+                ("age", "1"),
+                cache_control,
+                ("results-cache-status", "STALE"),
+                ("x-cache", "Hit from spiceai"),
+            ])
+        );
+        assert_eq!(
+            headers_for(CacheStatus::CacheMiss, with_window),
+            pairs(&[
+                cache_control,
+                ("results-cache-status", "MISS"),
+                ("x-cache", "Miss from spiceai"),
+            ])
+        );
+        assert_eq!(
+            headers_for(CacheStatus::CacheBypass, with_window),
+            pairs(&[cache_control, ("results-cache-status", "BYPASS")])
+        );
+        assert_eq!(
+            headers_for(CacheStatus::CacheDisabled, with_window),
+            pairs(&[cache_control])
+        );
+    }
+
+    #[test]
+    fn attach_headers_sends_no_cache_control_without_a_window() {
+        let without_window =
+            QueryResultsCacheProvider::try_new(&SQLResultsCacheConfig::default(), Box::new([]))
+                .expect("valid provider");
+        let hit = pairs(&[
+            ("age", "1"),
+            ("results-cache-status", "HIT"),
+            ("x-cache", "Hit from spiceai"),
+        ]);
+        assert_eq!(
+            headers_for(CacheStatus::CacheHit, Some(&without_window)),
+            hit
+        );
+        assert_eq!(headers_for(CacheStatus::CacheHit, None), hit);
     }
 }

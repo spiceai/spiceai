@@ -24,7 +24,9 @@ use std::sync::Arc;
 use app::AppBuilder;
 use reqwest::Client;
 use runtime::Runtime;
-use runtime_request_context::{SPICE_TRACE_ID_HEADER as TRACE_ID_HEADER, normalize_trace_id};
+use runtime_request_context::{
+    SPICE_INSTANCE_ID_HEADER, SPICE_TRACE_ID_HEADER as TRACE_ID_HEADER, normalize_trace_id,
+};
 
 use super::start_runtime_http_server;
 use crate::utils::{register_test_connectors, runtime_ready_check, test_request_context};
@@ -49,9 +51,13 @@ async fn start() -> Result<(Arc<Runtime>, String), String> {
     Ok((rt, base_url))
 }
 
-/// Posts `sql` to `/v1/sql`, returning the response status and the trace id it
-/// carried, if any.
-async fn post_sql(base_url: &str, sql: &str, pin: Option<&str>) -> (reqwest::StatusCode, String) {
+/// Posts `sql` to `/v1/sql`, returning the response status, the trace id it
+/// carried, and the instance it named, if any.
+async fn post_sql(
+    base_url: &str,
+    sql: &str,
+    pin: Option<&str>,
+) -> (reqwest::StatusCode, String, Option<String>) {
     let mut request = Client::new()
         .post(format!("{base_url}/v1/sql"))
         .body(sql.to_string());
@@ -71,14 +77,20 @@ async fn post_sql(base_url: &str, sql: &str, pin: Option<&str>) -> (reqwest::Sta
         .to_str()
         .expect("a trace id is ASCII")
         .to_string();
+    let instance_id = response
+        .headers()
+        .get(SPICE_INSTANCE_ID_HEADER)
+        .map(|value| value.to_str().expect("an instance id is ASCII").to_string());
 
-    (status, trace_id)
+    (status, trace_id, instance_id)
 }
 
 /// A caller that pinned nothing still gets an id back, and a *failing* query
 /// gets one too — the id is written by the layer wrapping every route, below
 /// the point a handler's error becomes a response, so the query most worth
-/// correlating is not the one that loses its id. Each query gets its own.
+/// correlating is not the one that loses its id. Each query gets its own. Both
+/// also name the instance that served them. A path no route matches never
+/// reaches authentication, so it names no instance.
 #[tokio::test]
 async fn http_returns_the_trace_id_for_a_query_and_for_a_failure() -> Result<(), String> {
     let _tracing = init_tracing(Some("integration=debug,info"));
@@ -87,17 +99,24 @@ async fn http_returns_the_trace_id_for_a_query_and_for_a_failure() -> Result<(),
         .scope(async {
             let (rt, base_url) = start().await?;
 
-            let (status, succeeded) = post_sql(&base_url, "SELECT 1 AS n", None).await;
+            let (status, succeeded, instance) = post_sql(&base_url, "SELECT 1 AS n", None).await;
             assert!(status.is_success(), "SELECT 1 should succeed, got {status}");
+            assert_eq!(instance.as_deref(), Some(util::instance_id::instance_id()));
             assert!(
                 normalize_trace_id(&succeeded).is_some(),
                 "not a usable trace id: `{succeeded}`"
             );
 
-            let (status, failed) = post_sql(&base_url, "SELECT * FROM no_such_table", None).await;
+            let (status, failed, instance) =
+                post_sql(&base_url, "SELECT * FROM no_such_table", None).await;
             assert!(
                 !status.is_success(),
                 "a query naming no table should fail, got {status}"
+            );
+            assert_eq!(
+                instance.as_deref(),
+                Some(util::instance_id::instance_id()),
+                "a failure must name the instance too"
             );
             assert!(
                 normalize_trace_id(&failed).is_some(),
@@ -105,6 +124,18 @@ async fn http_returns_the_trace_id_for_a_query_and_for_a_failure() -> Result<(),
             );
 
             assert_ne!(succeeded, failed, "each query gets its own id");
+
+            let unrouted = Client::new()
+                .get(format!("{base_url}/v1/no_such_path"))
+                .send()
+                .await
+                .expect("the request reaches the runtime");
+            assert_eq!(unrouted.status(), reqwest::StatusCode::NOT_FOUND);
+            assert_eq!(
+                unrouted.headers().get(SPICE_INSTANCE_ID_HEADER),
+                None,
+                "a path that matches no route must not name the instance"
+            );
 
             rt.shutdown().await;
             Ok(())
@@ -121,7 +152,7 @@ async fn http_returns_a_pinned_trace_id_unchanged() -> Result<(), String> {
         .scope(async {
             let (rt, base_url) = start().await?;
 
-            let (status, trace_id) = post_sql(&base_url, "SELECT 1 AS n", Some(PINNED)).await;
+            let (status, trace_id, _) = post_sql(&base_url, "SELECT 1 AS n", Some(PINNED)).await;
             assert!(status.is_success(), "SELECT 1 should succeed, got {status}");
             assert_eq!(trace_id, PINNED);
 
