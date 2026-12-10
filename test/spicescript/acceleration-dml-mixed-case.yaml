@@ -1,5 +1,5 @@
 name: acceleration-dml-mixed-case
-duration: 5s
+duration: 8s
 description: >
   On a Cayenne acceleration whose column names have uppercase letters (`Id`,
   `Val`, `CreatedAt`), UPDATE, an UPDATE of the key, and DELETE change the rows
@@ -25,6 +25,16 @@ spicepod:
       params: ${sources.src.params}
       access: read_write
       acceleration: { enabled: true, refresh_mode: full, write_mode: acceleration, primary_key: Id }
+    - from: postgres:public.collide
+      name: collide
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, refresh_mode: full, write_mode: acceleration, primary_key: Id }
+    - from: postgres:public.dotted
+      name: dotted
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, refresh_mode: full, write_mode: acceleration, primary_key: Order.Id }
     - from: postgres:public.events
       name: events
       params: ${sources.src.params}
@@ -46,6 +56,12 @@ steps:
         CREATE TABLE mixed ("Id" bigint PRIMARY KEY, "Val" bigint NOT NULL, "Name" text);
         INSERT INTO mixed VALUES (1, 100, 'a'), (2, 200, 'b'), (3, 300, 'c'), (4, 400, 'd');
         CREATE TABLE model AS SELECT * FROM mixed;
+        CREATE TABLE collide ("Id" bigint PRIMARY KEY, id bigint NOT NULL, "Val" bigint NOT NULL);
+        INSERT INTO collide VALUES (1, 30, 100), (2, 20, 200), (3, 10, 300);
+        CREATE TABLE collide_model AS SELECT * FROM collide;
+        CREATE TABLE dotted ("Order.Id" bigint PRIMARY KEY, "Val" bigint NOT NULL);
+        INSERT INTO dotted VALUES (1, 100), (2, 200), (3, 300);
+        CREATE TABLE dotted_model AS SELECT * FROM dotted;
         CREATE TABLE events ("Id" bigint, "CreatedAt" timestamptz);
         INSERT INTO events VALUES (1, now()), (2, now() - interval '60 days'), (3, NULL);
   - start: {}
@@ -71,3 +87,22 @@ steps:
   - query: 'SELECT "Id", "CreatedAt" IS NULL AS no_time FROM events ORDER BY 1'
     oracle-sql: 'SELECT "Id", "CreatedAt" IS NULL AS no_time FROM events WHERE "CreatedAt" >= now() - interval ''30 days'' OR "CreatedAt" IS NULL ORDER BY 1'
     eventually: 30s
+
+  # Both `Id` and `id` exist: a name lowercased to `id` reads the other column
+  # instead of failing.
+  - spice-exec: 'UPDATE collide SET "Val" = "Val" + 1 WHERE "Id" = 1'
+  - source-exec: { src: 'UPDATE collide_model SET "Val" = "Val" + 1 WHERE "Id" = 1' }
+  - spice-exec: 'UPDATE collide SET "Id" = 10 WHERE "Id" = 3'
+  - source-exec: { src: 'UPDATE collide_model SET "Id" = 10 WHERE "Id" = 3' }
+  - query: 'SELECT * FROM collide ORDER BY 1'
+    oracle-sql: 'SELECT * FROM collide_model ORDER BY 1'
+
+  # A key whose name holds a dot: split on `.` it names column `Id` of relation `Order`.
+  - spice-exec: 'UPDATE dotted SET "Val" = "Val" + 1 WHERE "Order.Id" = 1'
+  - source-exec: { src: 'UPDATE dotted_model SET "Val" = "Val" + 1 WHERE "Order.Id" = 1' }
+  - spice-exec: 'UPDATE dotted SET "Order.Id" = 10 WHERE "Order.Id" = 3'
+  - source-exec: { src: 'UPDATE dotted_model SET "Order.Id" = 10 WHERE "Order.Id" = 3' }
+  - spice-exec: 'DELETE FROM dotted WHERE "Order.Id" = 2'
+  - source-exec: { src: 'DELETE FROM dotted_model WHERE "Order.Id" = 2' }
+  - query: 'SELECT * FROM dotted ORDER BY 1'
+    oracle-sql: 'SELECT * FROM dotted_model ORDER BY 1'

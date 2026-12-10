@@ -46,7 +46,10 @@ USE_STMT = re.compile(r"\buse\s+([^;]+);", re.S)
 DF_ROOT = re.compile(r"^(?:::)?(?:datafusion|datafusion_expr)\b")
 QUALIFIED_COL = re.compile(r"\b(?:datafusion|datafusion_expr)(?:::(?:logical_expr|prelude|expr_fn))*::col\(")
 BARE_COL = re.compile(r"(?<![\w.:])col\(")
-LITERAL_OK = re.compile(r'^"[^"A-Z\\]*"$')
+# Lowercase identifiers, optionally qualified (`table.column`, up to four parts), are text a reader
+# sees `col()` keep as written. Anything else it rewrites: it lowercases, unquotes `"x"`/`` `x` ``,
+# trims spaces, cuts at `--`, and keeps five or more parts unsplit.
+LITERAL_OK = re.compile(r'^"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*){0,3}"$')
 
 
 def is_test_path(rel: Path) -> bool:

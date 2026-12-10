@@ -46,6 +46,12 @@ class FlaggedTest(unittest.TestCase):
     def test_call_after_url_literal_on_same_line(self):
         self.assertEqual(self.flagged(DF + 'fn f(n: &str) { let u = "s3://b"; col(n); }\n'), [2])
 
+    def test_literals_col_would_rewrite(self):
+        # Each is a literal `col()` turns into a different column than `ident()`.
+        for literal in ['"t.Id"', '"a.b.c.d.e"', '"`id`"', '"id "', '"a--b"', '"\\"id\\""']:
+            with self.subTest(literal=literal):
+                self.assertEqual(self.flagged(DF + f"fn f() {{ col({literal}); }}\n"), [2])
+
     def test_glob_import(self):
         self.assertEqual(self.flagged("use datafusion::prelude::*;\nfn f(n: &str) { col(n); }\n"), [2])
 
@@ -53,6 +59,9 @@ class FlaggedTest(unittest.TestCase):
 class NotFlaggedTest(unittest.TestCase):
     def flagged(self, text):
         return guard.findings(text)
+
+    def test_qualified_lowercase_literal(self):
+        self.assertEqual(self.flagged(DF + 'fn f() { col("rank.offset"); col("c.s.t.id"); }\n'), [])
 
     def test_lowercase_literal(self):
         self.assertEqual(self.flagged(DF + 'fn f() { col("id"); }\n'), [])
