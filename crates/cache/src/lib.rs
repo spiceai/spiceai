@@ -1272,6 +1272,26 @@ impl QueryResultsCacheProvider {
         self.stale_while_revalidate_ttl
     }
 
+    /// The `Cache-Control` value for a query response, when a
+    /// stale-while-revalidate window is configured: `max-age` is `item_ttl` and
+    /// `stale-while-revalidate` is the window, in whole seconds.
+    ///
+    /// `max-age` is `item_ttl` for a `STALE` response too. With its `Age`, a
+    /// recipient then reads it as `Age - item_ttl` seconds stale, inside the
+    /// window, as the cache served it (RFC 9111 §4.2, RFC 5861 §3); `max-age=0`
+    /// would read as `Age` seconds stale, past the window.
+    #[must_use]
+    pub fn cache_control(&self) -> Option<String> {
+        self.stale_while_revalidate_ttl
+            .map(|stale_while_revalidate| {
+                format!(
+                    "max-age={}, stale-while-revalidate={}",
+                    self.ttl.as_secs(),
+                    stale_while_revalidate.as_secs()
+                )
+            })
+    }
+
     #[must_use]
     pub fn encoder(&self) -> Option<Arc<dyn encoding::Encoder>> {
         self.encoder.as_ref().map(Arc::clone)
