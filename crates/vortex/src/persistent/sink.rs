@@ -751,7 +751,13 @@ impl FileSink for VortexSink {
             let object_store = Arc::clone(&object_store);
             let dtype = dtype.clone();
             write_tasks.spawn(async move {
-                let mut writer = Some(start_file_writer(&writer_config, object_store, path, dtype));
+                let mut writer = Some(start_file_writer(
+                    &writer_config,
+                    object_store,
+                    path,
+                    dtype,
+                    None,
+                ));
                 let mut rows: u64 = 0;
                 while let Some(batch) = rx.recv().await {
                     rows = rows
@@ -1627,9 +1633,29 @@ struct PartitionFiles<'w, 'a> {
     /// Files the write may keep open or finishing at once now: the files it
     /// started with, and one for each encoder it took since.
     slots: usize,
-    /// The encoders taken beyond those the write started with, held until it
-    /// ends.
-    taken: Vec<Box<dyn std::any::Any + Send>>,
+    /// The encoders taken beyond those the write started with, shared with
+    /// every file writer it starts.
+    taken: Arc<TakenEncoders>,
+}
+
+/// The encoders a write split by partition key took beyond those it started
+/// with. Its file writers hold them too, so a write dropped before it ends
+/// gives them back only once the last writer it started has stopped: an aborted
+/// writer runs on until its task is next polled, and an encoder given back
+/// before then would let another write encode alongside it.
+#[derive(Default)]
+struct TakenEncoders(parking_lot::Mutex<Vec<Box<dyn std::any::Any + Send>>>);
+
+impl TakenEncoders {
+    fn hold(&self, encoder: Box<dyn std::any::Any + Send>) {
+        self.0.lock().push(encoder);
+    }
+
+    /// Give back one encoder, if any is held.
+    fn give_back_one(&self) -> bool {
+        let encoder = self.0.lock().pop();
+        encoder.is_some()
+    }
 }
 
 impl<'w, 'a> PartitionFiles<'w, 'a> {
@@ -1649,7 +1675,7 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
             file_index: 0,
             clock: 0,
             slots: write.max_open_files,
-            taken: Vec::new(),
+            taken: Arc::new(TakenEncoders::default()),
         }
     }
 
@@ -1659,7 +1685,7 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
         while let Some(Some(done)) = self.finishing.next().now_or_never() {
             record_finished_partition_file(done, &mut self.staged, &mut self.compression_estimate)?;
         }
-        while self.open.len() + self.finishing.len() < self.slots && self.taken.pop().is_some() {
+        while self.open.len() + self.finishing.len() < self.slots && self.taken.give_back_one() {
             self.slots -= 1;
         }
         Ok(())
@@ -1699,7 +1725,7 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
         else {
             return false;
         };
-        self.taken.push(encoder);
+        self.taken.hold(encoder);
         self.slots += 1;
         true
     }
@@ -1877,6 +1903,7 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
             Arc::clone(&self.write.object_store),
             path,
             self.write.dtype.clone(),
+            Some(Arc::clone(&self.taken)),
         );
         self.aborts.push(writer.task.abort_handle());
         self.open.insert(
@@ -1984,10 +2011,11 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
 }
 
 impl Drop for PartitionFiles<'_, '_> {
-    /// Stop the write's encoders when it is dropped before it ends, as when its
-    /// caller is cancelled, so none keeps encoding or uploading after the
-    /// encoders it took are given back. A write that ended has no encoder left
-    /// to stop. Its staged files are never published: no commit lists them.
+    /// Stop the write's file writers when it is dropped before it ends, as
+    /// when its caller is cancelled. The encoders it took go back once the
+    /// last of them stops ([`TakenEncoders`]). A write that ended has no writer
+    /// left to stop. Its staged files are never published: no commit lists
+    /// them.
     fn drop(&mut self) {
         for abort in &self.aborts {
             abort.abort();
@@ -2448,6 +2476,7 @@ async fn run_shard_writer(
                         Arc::clone(&object_store),
                         file_path,
                         dtype.clone(),
+                        None,
                     ));
                 }
 
@@ -2552,11 +2581,15 @@ fn writer_dtype(session: &VortexSession, schema: &Schema) -> DFResult<DType> {
     })
 }
 
+/// Start a task that encodes the batches sent to it into a Vortex file at
+/// `path` and stages it. The task holds `encoders` until it ends or is
+/// dropped, so they outlast the work they pay for.
 fn start_file_writer(
     writer: &FileWriterConfig,
     object_store: Arc<dyn ObjectStore>,
     path: Path,
     dtype: DType,
+    encoders: Option<Arc<TakenEncoders>>,
 ) -> ActiveFileWriter {
     // Use a small bounded channel to enforce backpressure and avoid unbounded buffering.
     let (sender, receiver) = futures::channel::mpsc::channel::<RecordBatch>(1);
@@ -2564,6 +2597,9 @@ fn start_file_writer(
     let path_for_task = path.clone();
 
     let task = tokio::spawn(async move {
+        // Bound first, so it is dropped last: after the encoder and the upload,
+        // whether the task ends or is aborted.
+        let _encoders = encoders;
         let mut object_writer =
             StagedObjectWrite::new(object_store, path_for_task.clone(), writer.upload)
                 .await
@@ -7425,15 +7461,31 @@ mod tests {
         free: Option<usize>,
         taken: Arc<std::sync::atomic::AtomicUsize>,
         held: Arc<std::sync::atomic::AtomicUsize>,
+        /// When set, each encoder records in `.1` the most `.0` held as it
+        /// was given back: the file writers still running then.
+        running_at_return: Option<(
+            Arc<std::sync::atomic::AtomicUsize>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        )>,
     }
 
     /// One encoder [`CountedEncoders`] handed out; it counts itself returned
     /// when dropped.
-    struct CountedEncoder(Arc<std::sync::atomic::AtomicUsize>);
+    struct CountedEncoder {
+        held: Arc<std::sync::atomic::AtomicUsize>,
+        running_at_return: Option<(
+            Arc<std::sync::atomic::AtomicUsize>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        )>,
+    }
 
     impl Drop for CountedEncoder {
         fn drop(&mut self) {
-            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            use std::sync::atomic::Ordering::SeqCst;
+            if let Some((running, most)) = self.running_at_return.as_ref() {
+                most.fetch_max(running.load(SeqCst), SeqCst);
+            }
+            self.held.fetch_sub(1, SeqCst);
         }
     }
 
@@ -7448,7 +7500,10 @@ mod tests {
             }
             self.taken.fetch_add(1, SeqCst);
             self.held.fetch_add(1, SeqCst);
-            Some(Box::new(CountedEncoder(Arc::clone(&self.held))))
+            Some(Box::new(CountedEncoder {
+                held: Arc::clone(&self.held),
+                running_at_return: self.running_at_return.clone(),
+            }))
         }
     }
 
@@ -7665,24 +7720,31 @@ mod tests {
     }
 
     /// A partitioned write dropped before it ends, as when its caller is
-    /// cancelled, stops its file writers: none keeps uploading after the
-    /// encoders it took are given back.
+    /// cancelled, stops its file writers, and gives back the encoders it took
+    /// only once they have stopped: none is given back to another write while
+    /// a writer it paid for still runs.
     #[tokio::test]
-    async fn a_dropped_partitioned_write_stops_its_file_writers() -> anyhow::Result<()> {
-        let blocked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    async fn a_dropped_partitioned_write_gives_back_its_encoders_once_its_file_writers_stop()
+    -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let running = Arc::new(AtomicUsize::new(0));
         let store: Arc<dyn object_store::ObjectStore> = Arc::new(RecordingStore {
             inner: Arc::new(object_store::memory::InMemory::new()),
             events: Arc::new(UploadEvents::default()),
             fail_complete: None,
             fail_start: None,
-            block_parts: Some(Arc::clone(&blocked)),
+            block_starts: Some(Arc::clone(&running)),
         });
         let schema = Arc::new(Schema::new(vec![
             Field::new("k", DataType::Int64, false),
             Field::new("v", DataType::Int64, false),
         ]));
         let k: PhysicalExprRef = Arc::new(Column::new("k", 0));
-        let encoders = Arc::new(CountedEncoders::default());
+        let running_at_return = Arc::new(AtomicUsize::new(0));
+        let encoders = Arc::new(CountedEncoders {
+            running_at_return: Some((Arc::clone(&running), Arc::clone(&running_at_return))),
+            ..CountedEncoders::default()
+        });
         let write_encoders = Arc::clone(&encoders);
         let write = tokio::spawn(async move {
             let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
@@ -7705,11 +7767,11 @@ mod tests {
             .await
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while blocked.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+        while running.load(SeqCst) < 4 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "premise: every key's writer started uploading ({} did)",
-                blocked.load(std::sync::atomic::Ordering::SeqCst)
+                "premise: every key's file writer started ({} did)",
+                running.load(SeqCst)
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -7717,22 +7779,23 @@ mod tests {
         write.abort();
         match write.await {
             Err(join) => assert!(join.is_cancelled(), "the write was cancelled: {join}"),
-            Ok(_) => panic!("the write finished though its uploads never do"),
+            Ok(_) => panic!("the write finished though its file writers never do"),
         }
-        assert_eq!(
-            encoders.held(),
-            0,
-            "the dropped write gave back its encoders"
-        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while blocked.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        while encoders.held() > 0 || running.load(SeqCst) > 0 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "{} file writers kept uploading after their write was dropped",
-                blocked.load(std::sync::atomic::Ordering::SeqCst)
+                "the dropped write still holds {} encoders, and {} of its file writers run",
+                encoders.held(),
+                running.load(SeqCst)
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        assert_eq!(
+            running_at_return.load(SeqCst),
+            0,
+            "file writers of the dropped write still ran when it gave back an encoder"
+        );
         Ok(())
     }
 
@@ -8227,8 +8290,9 @@ mod tests {
         events: Arc<UploadEvents>,
         fail_complete: Option<String>,
         fail_start: Option<String>,
-        /// When set, every part upload counts itself here and never finishes.
-        block_parts: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        /// When set, every multipart upload start counts itself here and
+        /// never finishes, which holds its file writer there.
+        block_starts: Option<Arc<std::sync::atomic::AtomicUsize>>,
     }
 
     /// A [`RecordingStore`] over a fresh in-memory store, and its events.
@@ -8241,7 +8305,7 @@ mod tests {
             events: Arc::clone(&events),
             fail_complete: fail_complete.map(str::to_string),
             fail_start: None,
-            block_parts: None,
+            block_starts: None,
         });
         (store, events)
     }
@@ -8254,7 +8318,7 @@ mod tests {
             events: Arc::new(UploadEvents::default()),
             fail_complete: None,
             fail_start: Some(fail_start.to_string()),
-            block_parts: None,
+            block_starts: None,
         })
     }
 
@@ -8269,13 +8333,13 @@ mod tests {
         inner: Box<dyn object_store::MultipartUpload>,
         events: Arc<UploadEvents>,
         fail_complete: bool,
-        block_parts: Option<Arc<std::sync::atomic::AtomicUsize>>,
     }
 
-    /// A part upload [`RecordingStore`] holds forever, counted until dropped.
-    struct BlockedPart(Arc<std::sync::atomic::AtomicUsize>);
+    /// An upload start [`RecordingStore`] holds forever, counted until
+    /// dropped: dropped with the file writer that awaits it.
+    struct BlockedStart(Arc<std::sync::atomic::AtomicUsize>);
 
-    impl Drop for BlockedPart {
+    impl Drop for BlockedStart {
         fn drop(&mut self) {
             self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -8284,15 +8348,6 @@ mod tests {
     #[async_trait::async_trait]
     impl object_store::MultipartUpload for RecordingUpload {
         fn put_part(&mut self, data: object_store::PutPayload) -> object_store::UploadPart {
-            if let Some(blocked) = self.block_parts.as_ref() {
-                blocked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let part = BlockedPart(Arc::clone(blocked));
-                return Box::pin(async move {
-                    let _part = part;
-                    std::future::pending::<()>().await;
-                    Ok(())
-                });
-            }
             self.events
                 .part_sizes
                 .lock()
@@ -8352,11 +8407,15 @@ mod tests {
                     source: "injected start failure".into(),
                 });
             }
+            if let Some(blocked) = self.block_starts.as_ref() {
+                blocked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _start = BlockedStart(Arc::clone(blocked));
+                std::future::pending::<()>().await;
+            }
             let inner = self.inner.put_multipart_opts(location, opts).await?;
             Ok(Box::new(RecordingUpload {
                 inner,
                 events: Arc::clone(&self.events),
-                block_parts: self.block_parts.clone(),
                 fail_complete: self
                     .fail_complete
                     .as_deref()

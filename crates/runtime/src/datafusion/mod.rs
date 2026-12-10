@@ -8512,7 +8512,8 @@ fn accelerated_table_of<T>(
 /// otherwise the source's. A key other than the one the table resolves would only
 /// let a key two members share into the superseded count; the rows stored are the
 /// same. A null, though, fails the whole write, so every column any of these keys
-/// names keeps an append with a null in it out of groups.
+/// names, and every column the table holds as NOT NULL, keeps an append with a
+/// null in it out of groups.
 fn append_grouping(
     acceleration: &Acceleration,
     source: &FederatedTable,
@@ -8568,8 +8569,20 @@ fn append_grouping(
     } else {
         from_source.clone()
     };
+    let required: Vec<String> = accelerator
+        .schema()
+        .fields()
+        .iter()
+        .filter(|field| !field.is_nullable())
+        .map(|field| field.name().clone())
+        .collect();
     let mut non_null: Vec<String> = Vec::new();
-    for column in stored.into_iter().chain(requested).chain(from_source) {
+    for column in stored
+        .into_iter()
+        .chain(requested)
+        .chain(from_source)
+        .chain(required)
+    {
         if !non_null.contains(&column) {
             non_null.push(column);
         }

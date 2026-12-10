@@ -536,17 +536,16 @@ async fn acquire_from(
 /// before it is free, so taking a free one never overtakes a write that waits.
 /// It leaves the last [`maintenance_permit_reserve`] permits free, so one
 /// write's extra encoders never take the permits another table's next write
-/// needs to start. Writes taking at once can each see the reserve free and
-/// take one, so it holds within as many permits as writes take together.
+/// needs to start. It takes the reserve along with its permit and hands the
+/// reserve straight back, so finding the reserve free and taking the permit
+/// are one step: writes taking at once never leave less than the reserve.
 fn try_acquire_one(budget: &EncodeBudget, class: WriteClass) -> Option<EncodePermits> {
     // Permits a lowered cap still owes are forgotten first, so a write never
     // takes one the cap no longer allows.
     drain_owed(&budget.semaphore, &budget.pending_forget);
     drain_owed(&budget.maintenance_gate, &budget.pending_gate_forget);
     let total = budget.total.load(Ordering::Acquire);
-    if budget.semaphore.available_permits() <= maintenance_permit_reserve(total) {
-        return None;
-    }
+    let with_reserve = u32::try_from(maintenance_permit_reserve(total) + 1).ok()?;
     let gate = match class {
         WriteClass::Delta => None,
         WriteClass::Maintenance => Some(
@@ -555,7 +554,11 @@ fn try_acquire_one(budget: &EncodeBudget, class: WriteClass) -> Option<EncodePer
                 .ok()?,
         ),
     };
-    let main = Arc::clone(&budget.semaphore).try_acquire_owned().ok()?;
+    let mut reserve = Arc::clone(&budget.semaphore)
+        .try_acquire_many_owned(with_reserve)
+        .ok()?;
+    let main = reserve.split(1)?;
+    drop(reserve);
     Some(EncodePermits { main, _gate: gate })
 }
 
@@ -1028,6 +1031,49 @@ mod tests {
             maintenance.try_take_from(Some(&b)).is_some(),
             "a maintenance write takes one once its share is free"
         );
+    }
+
+    /// Writes taking one more permit at once never leave fewer than the
+    /// reserve free: with one permit free beyond it, exactly one write of
+    /// those asking together gets it, in either class.
+    #[test]
+    fn writes_taking_at_once_leave_the_reserve_free() {
+        const TOTAL: usize = 8;
+        const TAKERS: usize = 8;
+        let reserve = maintenance_permit_reserve(TOTAL);
+        for class in [WriteClass::Delta, WriteClass::Maintenance] {
+            for trial in 0..500 {
+                let b = budget(TOTAL);
+                let held = Arc::clone(&b.semaphore)
+                    .try_acquire_many_owned(u32::try_from(TOTAL - reserve - 1).expect("permits"))
+                    .expect("hold all but the reserve and one");
+                let start = std::sync::Barrier::new(TAKERS);
+                let taken = std::thread::scope(|scope| {
+                    let takers: Vec<_> = (0..TAKERS)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                start.wait();
+                                try_acquire_one(&b, class)
+                            })
+                        })
+                        .collect();
+                    takers
+                        .into_iter()
+                        .map(|taker| taker.join().expect("taker thread"))
+                        .collect::<Vec<_>>()
+                });
+                assert_eq!(
+                    (
+                        taken.iter().filter(|permit| permit.is_some()).count(),
+                        b.semaphore.available_permits()
+                    ),
+                    (1, reserve),
+                    "trial {trial} ({class:?}): one write takes the one permit beyond the reserve"
+                );
+                drop(taken);
+                drop(held);
+            }
+        }
     }
 
     /// Writes draining a shrunk budget's debt at once forget exactly the debt:

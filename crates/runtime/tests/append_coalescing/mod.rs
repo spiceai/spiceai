@@ -824,6 +824,118 @@ async fn an_append_whose_partition_key_fails_is_written_alone() {
     rt.shutdown().await;
 }
 
+/// Append `rows` to `table` under a schema whose `value` may be null.
+fn spawn_nullable_append(
+    rt: &Arc<Runtime>,
+    table: &TableReference,
+    rows: Vec<(i64, Option<i64>)>,
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    let rt = Arc::clone(rt);
+    let table = table.clone();
+    tokio::spawn(async move {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        rt.datafusion()
+            .write_data(
+                &table,
+                DataUpdate {
+                    schema,
+                    data: vec![batch],
+                    update_type: UpdateType::Append,
+                },
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    })
+}
+
+/// An append with a null in a column the table holds as NOT NULL is written
+/// alone, so it fails on its own and the appends queued with it are stored:
+/// in a table partitioned by that column, and in one that is not partitioned.
+#[tokio::test]
+async fn an_append_with_a_null_the_table_refuses_is_written_alone() {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    register_test_connectors().await;
+    let rt = start_runtime_with(
+        Some(object_native_runtime(&dir.path().join("state"))),
+        vec![
+            make_partitioned_dataset("required_partitioned", dir.path(), false, "value"),
+            make_dataset("required", dir.path(), false, &[]),
+        ],
+    )
+    .await;
+    for name in ["required_partitioned", "required"] {
+        let table = TableReference::bare(name);
+        // The first append's schema, with `value` NOT NULL, is the table's.
+        let seed = rows_of(1000..=1001, 5);
+        append(&rt, &table, &seed).await.expect("seed");
+
+        let some = |rows: Rows| -> Vec<(i64, Option<i64>)> {
+            rows.into_iter()
+                .map(|(id, value)| (id, Some(value)))
+                .collect()
+        };
+        let appends = [
+            some(rows_of(1..=10, 1)),
+            some(rows_of(11..=20, 2)),
+            (21..=30).map(|id| (id, None)).collect(),
+            some(rows_of(31..=40, 3)),
+            some(rows_of(41..=50, 4)),
+        ];
+        let turn = rt
+            .datafusion()
+            .hold_append_turn(&table)
+            .await
+            .expect("appends to the dataset are written together");
+        let mut handles = Vec::with_capacity(appends.len());
+        for (queued, rows) in appends.iter().cloned().enumerate() {
+            handles.push(spawn_nullable_append(&rt, &table, rows));
+            wait_for_queued(&rt, &table, queued + 1).await;
+        }
+        let results = release(turn, handles).await;
+        let failed: Vec<bool> = results.iter().map(Result::is_err).collect();
+        assert_eq!(
+            failed,
+            [false, false, true, false, false],
+            "{name}: only the append with nulls failed: {results:?}"
+        );
+        let (_, groups, members) = rt.datafusion().append_queue_counts(&table);
+        assert_eq!(
+            (groups, members),
+            (3, 5),
+            "{name}: the two appends before it were written together, it alone, and the two after it together"
+        );
+        let mut expected: Rows = seed;
+        for (index, rows) in appends.iter().enumerate() {
+            if index != 2 {
+                expected.extend(
+                    rows.iter()
+                        .map(|&(id, value)| (id, value.expect("only the third append has nulls"))),
+                );
+            }
+        }
+        expected.sort_unstable();
+        assert_eq!(stored_rows(&rt, name).await, expected, "{name}");
+    }
+
+    rt.shutdown().await;
+}
+
 /// A partitioned dataset in the SQLite metastore keeps each key in a child
 /// table, and its appends are each written alone.
 #[cfg(not(windows))]
