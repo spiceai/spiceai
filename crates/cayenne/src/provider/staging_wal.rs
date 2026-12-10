@@ -3255,7 +3255,8 @@ mod record_tests {
             r#"{"table_name":"logs","target_snapshot":"s1","target_kind":"inline_flush","staged_files":["a.vortex"],"created_at":"2026-12-10T00:00:00Z","replaces_inlined":["e1","e2"]}"#
         );
 
-        assert!(serde_json::from_str::<EarlierStagingWal>(&append).is_ok());
+        serde_json::from_str::<EarlierStagingWal>(&append)
+            .expect("an earlier build reads an append's record");
         let refused = serde_json::from_str::<EarlierStagingWal>(&flush)
             .expect_err("an earlier build must not read an inline flush's record");
         assert!(
@@ -3269,7 +3270,7 @@ mod record_tests {
         assert_eq!(read.target_kind, StagingWalTargetKind::CurrentSnapshot);
         assert_eq!(read.replaces_inlined, ["e1", "e2"]);
         let read: StagingWal = serde_json::from_str(&append).expect("read an append's record");
-        assert!(read.replaces_inlined.is_empty());
+        assert_eq!(read.replaces_inlined, Vec::<String>::new());
     }
 
     /// A record whose kind and entries disagree is not one this build wrote, so

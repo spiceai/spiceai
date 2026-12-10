@@ -1561,8 +1561,8 @@ async fn test_same_size_damage_in_inline_flushed_file_detected_on_reopen_impl(
         "the flush names {flushed_name} with the digest of its stored bytes; named: {named:?}"
     );
 
-    // Damage the file as the field repro does: XOR 4 KiB a third of the way
-    // in, keeping the size.
+    // Damage the file without changing its size: XOR 4 KiB a third of the way
+    // in.
     let size = bytes.len();
     let start = size / 3;
     let end = (start + 4096).min(size);

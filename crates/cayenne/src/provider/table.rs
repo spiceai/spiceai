@@ -55863,7 +55863,7 @@ fn conform_scan_to_planned_schema(
         // in the table's schema, and widening the table does not change it.
         let captured_nullable = captured
             .field_with_name(field.name())
-            .map_or(field.is_nullable(), |captured| captured.is_nullable());
+            .map_or(field.is_nullable(), Field::is_nullable);
         let check_decimals = !exact_type && from.is_decimal() && to.is_decimal();
         if (!exact_type && !check_decimals) || (captured_nullable && !field.is_nullable()) {
             let origin = provider.weak_self.get().map(|weak| {
