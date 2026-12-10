@@ -27,7 +27,9 @@ use arrow_flight::{
 };
 use futures::TryStreamExt as _;
 use prost::Message as _;
-use runtime_request_context::{SPICE_TRACE_ID_HEADER as TRACE_ID_HEADER, normalize_trace_id};
+use runtime_request_context::{
+    SPICE_INSTANCE_ID_HEADER, SPICE_TRACE_ID_HEADER as TRACE_ID_HEADER, normalize_trace_id,
+};
 use tonic::{Request, metadata::MetadataMap};
 
 use crate::{
@@ -194,6 +196,58 @@ async fn an_unwrapped_ticket_still_runs() -> Result<(), anyhow::Error> {
 
             let batches: Vec<RecordBatch> = results.try_collect().await?;
             assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+
+            Ok(())
+        })
+        .await
+}
+
+/// The `spice-instance-id` response metadata, if any.
+fn instance_id_metadata(metadata: &MetadataMap) -> Option<String> {
+    metadata
+        .get(SPICE_INSTANCE_ID_HEADER)
+        .map(|value| value.to_str().expect("an instance id is ASCII").to_string())
+}
+
+/// Every Flight response names the instance that served it: the planning call,
+/// the call that runs the query (which a load balancer may send elsewhere), and
+/// a call that fails.
+#[tokio::test]
+async fn flight_responses_name_the_instance_including_failures() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let (channel, _df) = start_spice_test_app(None, None, None).await?;
+            let mut client = create_flight_client(channel, None)?;
+            let this_instance = Some(util::instance_id::instance_id().to_string());
+
+            let info = client
+                .inner_mut()
+                .get_flight_info(get_flight_info_request("SELECT 1 AS n"))
+                .await?;
+            assert_eq!(instance_id_metadata(info.metadata()), this_instance);
+
+            let ticket = info
+                .into_inner()
+                .endpoint
+                .first()
+                .and_then(|endpoint| endpoint.ticket.clone())
+                .ok_or_else(|| anyhow::anyhow!("GetFlightInfo returned no ticket"))?;
+            let results = client.do_get(ticket).await?;
+            assert_eq!(instance_id_metadata(results.headers()), this_instance);
+            let _batches: Vec<RecordBatch> = results.try_collect().await?;
+
+            let failed = client
+                .inner_mut()
+                .get_flight_info(get_flight_info_request("SELECT * FROM no_such_table"))
+                .await
+                .expect_err("a query naming no table fails");
+            assert_eq!(
+                instance_id_metadata(failed.metadata()),
+                this_instance,
+                "a failure must name the instance too: {failed}"
+            );
 
             Ok(())
         })

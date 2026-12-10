@@ -758,13 +758,13 @@ async fn handle_nsql_query(
 
                 match query_result {
                     Ok(result) => {
-                        let cache_status = result.cache_status;
+                        let cache = result.cache_outcome();
                         let format = ResponseMimeType::from_accept_header(accept.as_ref());
                         match collect_buffered(result.data, format, &memory_pool).await {
                             Ok((data, _reservation)) => {
                                 return to_http_response(
                                     data,
-                                    cache_status,
+                                    cache,
                                     format,
                                     ResponseMetadata::empty().with_sql(&cleaned_query),
                                 )

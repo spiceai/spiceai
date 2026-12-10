@@ -1003,6 +1003,9 @@ pub struct HttpStep {
     /// (as a substring, so a list-valued header such as `vary` matches one
     /// entry).
     pub expect_headers: Vec<(String, String)>,
+    /// Response headers that must be present, with a value matching the
+    /// pattern given (anchor it with `^…$` for an exact value).
+    pub headers_match: Vec<(String, regex::Regex)>,
     /// Response headers that must be absent.
     pub lacks_headers: Vec<String>,
     pub body_contains: Option<String>,
@@ -2667,6 +2670,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let key = api_key_choice(inner.string("api-key")?);
             let mut body_matches = Vec::new();
             let mut body_lacks = Vec::new();
+            let mut headers_match = Vec::new();
             let mut json = Vec::new();
             let mut refused = false;
             let (status, expect_headers, lacks_headers, body_contains) = match opts.take("expect") {
@@ -2680,6 +2684,15 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                     );
                     let status = e.parse::<u16>("status", "`status` must be a number")?;
                     let expect_headers = pairs(e.take("headers"), "headers")?;
+                    headers_match = pairs(e.take("headers-match"), "headers-match")?
+                        .into_iter()
+                        .map(|(name, pattern)| {
+                            let pattern = regex::Regex::new(&pattern).with_context(|| {
+                                format!("invalid `headers-match` pattern '{pattern}'")
+                            })?;
+                            Ok((name, pattern))
+                        })
+                        .collect::<Result<_>>()?;
                     let lacks_headers: Vec<String> = e
                         .parse(
                             "lacks-headers",
@@ -2739,6 +2752,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 body,
                 status,
                 expect_headers,
+                headers_match,
                 lacks_headers,
                 body_contains,
                 body_matches,

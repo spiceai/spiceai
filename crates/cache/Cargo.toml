@@ -25,6 +25,7 @@ bytes.workspace = true
 datafusion.workspace = true
 fundu = { workspace = true }
 futures.workspace = true
+http.workspace = true
 moka = { workspace = true, features = ["future"] }
 opentelemetry.workspace = true
 parking_lot.workspace = true
