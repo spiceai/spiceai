@@ -107,13 +107,14 @@ jobs:
           out="${RUNNER_TEMP}/changed-snapshots"
           mkdir -p "$out"
           # NUL-separated, so no name is quoted or split. A deleted snapshot has nothing to
-          # keep, and must not stop the copy of the others.
+          # keep, and must not stop the copy of the others. A symbolic link is skipped, so
+          # the artifact holds only files in the checkout, as the snapshot commit would.
           { git diff -z --name-only --diff-filter=ACMRT HEAD -- '*.snap'
             git ls-files -z --others --exclude-standard -- '*.snap'; } \
             | while IFS= read -r -d '' path; do
-                [ -f "$path" ] || continue
-                mkdir -p "$out/$(dirname "$path")"
-                cp "$path" "$out/$path"
+                [ -f "$path" ] && [ ! -L "$path" ] || continue
+                mkdir -p -- "$out/$(dirname -- "$path")"
+                cp -- "$path" "$out/$path"
               done
           echo "Changed snapshots: $(find "$out" -name '*.snap' | wc -l | tr -d ' ')"
 
