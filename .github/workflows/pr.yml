@@ -417,8 +417,9 @@ jobs:
             //   --no-verify`, the honor-system path in docs/dev/ci_signoff.md), and the
             //   signer vouches for the change against the base it names ("(checks not
             //   run, base trunk)", unverified_status_desc). After a retarget the pull
-            //   request can hold changes the signer never saw. Read first: the mark
-            //   comes before the note, and a note may quote any other kind's wording.
+            //   request can hold changes the signer never saw. Read first, and only
+            //   before the first " — ": the mark comes before any note, and a note,
+            //   which follows a " — " on every kind, may quote any kind's wording.
             // - 'skipped': it skipped the Rust checks, finding no Rust-affecting change
             //   against the bases it names ("no Rust changes vs trunk or release/2.4
             //   (lint/test skipped)", SIGNOFF_CHECK_SUMMARY). After a retarget, the diff
@@ -433,11 +434,11 @@ jobs:
             // says none of these is 'unknown' and names none either: both fail closed.
             function signedFor(description) {
               const text = description ?? '';
-              const unverified = /\(checks not run, base (\S+)\)/.exec(text);
+              const unverified = /^[^—]*\(checks not run, base (\S+)\)/.exec(text);
               if (unverified) {
                 return { kind: 'unverified', bases: [unverified[1]] };
               }
-              if (/\(checks not verified locally\)/.test(text)) {
+              if (/^[^—]*\(checks not verified locally\)/.test(text)) {
                 return { kind: 'unverified', bases: [] };
               }
               if (/no Rust changes|lint\/test skipped/.test(text)) {

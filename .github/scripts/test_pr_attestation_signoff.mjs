@@ -599,6 +599,20 @@ test("a note cannot widen an unverified sign-off's base", async () => {
   }
 });
 
+test("a note quoting the unverified mark does not change a sign-off's kind", async () => {
+  // A note follows a " — " on every kind of sign-off; the mark is read only before it.
+  const mark = '(checks not run, base release/2.4)';
+  const skippedWithNote = { state: 'success', description: `${skipped('trunk').description} — ${mark}` };
+  const skippedResult = await runScript({ script: inspectScript, statuses: { [HEAD]: skippedWithNote }, baseRef: 'release/2.4' });
+  assert.equal(skippedResult.failed.length, 1);
+  assert.match(skippedResult.failed[0], /skipped the Rust checks because it found no Rust-affecting change against 'trunk', but this pull request's base is 'release\/2\.4'/);
+
+  const ranWithNote = { state: 'success', description: `${RAN_CHECKS} — ${mark}` };
+  const ranResult = await runScript({ script: inspectScript, statuses: { [HEAD]: ranWithNote }, baseRef: 'trunk' });
+  assert.deepEqual(ranResult.failed, []);
+  assert.deepEqual(ranResult.notices, [`Signed off by claudespice: ${RAN_CHECKS} — ${mark}`]);
+});
+
 test('an unverified sign-off from before the status named its base fails closed', async () => {
   const legacy = { state: 'success', description: 'Signed off by lukekim (checks not verified locally)' };
   for (const baseRef of ['trunk', 'release/2.4']) {
