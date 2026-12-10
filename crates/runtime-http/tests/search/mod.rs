@@ -1073,8 +1073,12 @@ struct OrderedResults {
 /// and a full-text search, and `zq` a full-text search. The searches run vector first, so the
 /// order they find columns in is (answer, zq), which is also name order: only column order gives
 /// (zq, answer). The request asks for (zeta, alpha), the reverse of both column and name order.
-/// Each of the 32 rows is its own object, so a per-row hash order passes by chance with odds of
-/// 2^-32 for each of the three.
+/// Each row is its own object, so a per-row hash order passes by chance with odds of 2^-32 for
+/// the order of `matches` and of `data`, and 2^-28 for the values of `answer`, which both searches
+/// find in 28 rows.
+///
+/// In four rows `answer` lacks the search text, so only the vector search finds it there: a search
+/// that does not find a row adds no value, and `answer` holds the chunk alone.
 #[tokio::test]
 async fn search_writes_data_and_matches_in_column_order() -> Result<(), anyhow::Error> {
     const ROWS: usize = 32;
@@ -1082,8 +1086,10 @@ async fn search_writes_data_and_matches_in_column_order() -> Result<(), anyhow::
 
     let dir = tempfile::tempdir()?;
     let jsonl = dir.path().join("docs.jsonl");
+    let vector_only = |i: usize| i % 8 == 3;
     let answer = |i: usize| {
-        format!("common answer {i} one two three four five six seven eight nine ten eleven twelve")
+        let lead = if vector_only(i) { "other" } else { "common" };
+        format!("{lead} answer {i} one two three four five six seven eight nine ten eleven twelve")
     };
     let rows: String = (0..ROWS)
         .map(|i| {
@@ -1163,14 +1169,18 @@ async fn search_writes_data_and_matches_in_column_order() -> Result<(), anyhow::
                     "row {i}: {body}"
                 );
                 // The vector search's chunk of the answer, then the full-text search's whole
-                // answer.
+                // answer, when it found the row.
                 let found = result
                     .matches
                     .get("answer")
                     .and_then(Value::as_array)
                     .with_context(|| format!("row {i} has answer matches: {body}"))?;
-                assert_eq!(found.len(), 2, "row {i}: {body}");
-                assert_eq!(found[1], json!(answer(i)), "row {i}: {body}");
+                if vector_only(i) {
+                    assert_eq!(found.len(), 1, "row {i}: {body}");
+                } else {
+                    assert_eq!(found.len(), 2, "row {i}: {body}");
+                    assert_eq!(found[1], json!(answer(i)), "row {i}: {body}");
+                }
                 let chunk = found[0]
                     .as_str()
                     .with_context(|| format!("row {i}'s chunk is text: {body}"))?;
