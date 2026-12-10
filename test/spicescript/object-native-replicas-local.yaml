@@ -21,7 +21,14 @@ variants:
   # Files a commit removes stay for 20 seconds rather than an hour, so a
   # replica query can outlive them within the run. Both instances on one
   # location must agree on it.
-  a: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
+  a:
+    env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' }
+    # A writes each change to `orders` as a data file, so while it writes
+    # `orders` it retires and reclaims files within the run. B keeps the
+    # default, under which changes stay inline in the dataset's log until
+    # hundreds wait there: once it takes `orders` over, it writes inline
+    # changes and deletions over A's files, and A reads them as a replica.
+    datasets: { orders: { acceleration: { params: { cayenne_inline_flush_max_segments: '1' } } } }
   b: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
 
 spicepod:
@@ -46,11 +53,6 @@ spicepod:
           # Commit the in-memory CDC tier on every tick, so the replica sees
           # each change soon after the writer applies it.
           cayenne_cdc_mem_tier_min_flush_bytes: '0'
-          # With file CDC durability, changes stay inline in the dataset's log
-          # until more than 64 segments wait there. Without this the writer
-          # never writes, retires or reclaims a data file within the run, so
-          # the reclamation steps below would test nothing.
-          cayenne_inline_flush_max_segments: '1'
     # A federated view that answers after a minute: a scalar subquery over it
     # holds a scan of `orders` open until then.
     # Declares no primary key: every instance infers the source's, so the

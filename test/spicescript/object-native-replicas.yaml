@@ -42,6 +42,12 @@ variants:
     spicepod:
       runtime: { state: { params: { s3_endpoint: '${sources.lake.endpoint}' } } }
     env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' }
+    # A writes each change to `orders` as a data file, so while it writes
+    # `orders` it retires and reclaims files within the run. B and C keep the
+    # default, under which changes stay inline in the dataset's log until
+    # hundreds wait there: once they take `orders` over, they write inline
+    # changes and deletions over A's files, and A reads them as a replica.
+    datasets: { orders: { acceleration: { params: { cayenne_inline_flush_max_segments: '1' } } } }
   b: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
   c: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
 
@@ -74,11 +80,6 @@ spicepod:
           # Commit the in-memory CDC tier on every tick, so the replica sees
           # each change soon after the writer applies it.
           cayenne_cdc_mem_tier_min_flush_bytes: '0'
-          # With file CDC durability, changes stay inline in the dataset's log
-          # until more than 64 segments wait there. Without this the writer
-          # never writes, retires or reclaims a data file within the run, so
-          # the reclamation steps below would test nothing.
-          cayenne_inline_flush_max_segments: '1'
     # The writer creates this acceleration but never loads it: its refresh fails
     # at execution. Until a load is recorded, a query is served by the source.
     - from: postgres:public.unloaded
