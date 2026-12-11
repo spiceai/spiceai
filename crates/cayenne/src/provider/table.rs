@@ -44248,6 +44248,78 @@ impl CayenneTableProvider {
         ))
     }
 
+    /// Computes the table's partition key for every row of `batches`
+    /// ([`super::partition_key::PartitionKey::try_compute_for`]), and returns
+    /// the error of a row it cannot compute. `Ok` for a table without a key, or
+    /// whose key fields are all columns.
+    ///
+    /// A statement that deletes rows and then stores their replacements runs it
+    /// on the replacements before it deletes anything (an update, a merge): the
+    /// write of a replacement whose key does not compute fails, and by then the
+    /// row it replaces would be gone.
+    ///
+    /// More than [`PARTITION_KEY_CHECK_ON_TASK_MAX_ROWS`] rows are computed on
+    /// rayon's pool rather than on the async task. A caller that stops waiting
+    /// takes the rows back from a job that has not started, so a job still
+    /// queued keeps none of them alive.
+    pub(crate) async fn check_partition_key_computes(&self, batches: &[RecordBatch]) -> Result<()> {
+        self.check_partition_key_computes_with(batches, rayon::spawn)
+            .await
+    }
+
+    /// [`Self::check_partition_key_computes`], running its job with `spawn`.
+    async fn check_partition_key_computes_with(
+        &self,
+        batches: &[RecordBatch],
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
+    ) -> Result<()> {
+        /// Takes the rows back from a job that has not started.
+        struct TakenBack(Arc<parking_lot::Mutex<Option<Vec<RecordBatch>>>>);
+        impl Drop for TakenBack {
+            fn drop(&mut self) {
+                drop(self.0.lock().take());
+            }
+        }
+        let Some(key) = self.partition_key.as_ref().filter(|key| key.computes_any()) else {
+            return Ok(());
+        };
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let failure = if total_rows <= PARTITION_KEY_CHECK_ON_TASK_MAX_ROWS {
+            key.try_compute_for(batches).err()
+        } else {
+            let key = Arc::clone(key);
+            let rows = Arc::new(parking_lot::Mutex::new(Some(batches.to_vec())));
+            let _taken_back = TakenBack(Arc::clone(&rows));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            spawn(Box::new(move || {
+                let Some(batches) = rows.lock().take() else {
+                    return;
+                };
+                let computed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    key.try_compute_for(&batches)
+                }));
+                drop(batches);
+                let _ = tx.send(computed);
+            }));
+            match rx.await {
+                Ok(Ok(computed)) => computed.err(),
+                Ok(Err(_)) | Err(_) => {
+                    return Err(Error::Internal {
+                        table: self.table_metadata.table_name.clone(),
+                        message: PARTITION_KEY_CHECK_STOPPED_MESSAGE.to_string(),
+                    });
+                }
+            }
+        };
+        match failure {
+            None => Ok(()),
+            Some(failure) => Err(Error::DataValidation {
+                table: self.table_metadata.table_name.clone(),
+                message: partition_key_failure_message(&failure),
+            }),
+        }
+    }
+
     /// Write small batches directly to the metastore, optionally atomically
     /// rewriting inline rows they replace. Returns `None` when the batches do
     /// not fit inline, and otherwise the write's publish, which makes its rows
@@ -58360,11 +58432,30 @@ struct InlineCacheExtensionPoint {
 /// of their entries stopped before it finished (it panicked).
 const INLINE_DECODE_STOPPED_MESSAGE: &str = "Failed to decode the inline rows: the decode task stopped before it finished; retry the query or write";
 
-/// The most rows whose partition keys an inline write computes on its own task
-/// ([`CayenneTableProvider::partition_keys_compute`]). A key expression can cost
+/// The most rows whose partition keys a write computes on its own task
+/// ([`CayenneTableProvider::partition_keys_compute`],
+/// [`CayenneTableProvider::check_partition_key_computes`]). A key expression can cost
 /// on the order of 100 ns a row, so more rows than this are computed on rayon's
 /// pool; the hop there costs more than computing this few.
 const PARTITION_KEY_CHECK_ON_TASK_MAX_ROWS: usize = 1_024;
+
+/// What a statement is told when the partition key of a row it writes cannot
+/// be computed ([`CayenneTableProvider::check_partition_key_computes`]). The
+/// check runs before the statement changes anything.
+fn partition_key_failure_message(failure: &super::partition_key::KeyFailure) -> String {
+    match failure {
+        super::partition_key::KeyFailure::Compute { expression, source } => format!(
+            "its `partition_by` expression '{expression}' cannot be computed for a row the statement writes, so nothing was changed. Cause: {source}"
+        ),
+        super::partition_key::KeyFailure::Convert { column, cause } => format!(
+            "column '{column}', which its `partition_by` reads, cannot be converted to the table's type for a row the statement writes, so nothing was changed. Cause: {cause}"
+        ),
+    }
+}
+
+/// The error a statement returns when the check of its replacement rows'
+/// partition key stopped before it finished (it panicked).
+const PARTITION_KEY_CHECK_STOPPED_MESSAGE: &str = "Failed to check the partition key of the rows written: the check stopped before it finished; retry the write";
 
 /// The error an inline write returns when the compression of its entry stopped
 /// before it finished (it panicked).
@@ -107621,6 +107712,7 @@ mod tests {
     mod object_native_scan_consistency;
     mod object_native_transaction_publish_window;
     mod object_native_unknown_outcome_reopen;
+    mod partition_key_before_delete;
     mod partitioned_compaction_path;
     mod partitioned_compaction_trigger;
     mod partitioned_encode_budget;

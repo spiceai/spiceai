@@ -804,6 +804,168 @@ async fn appends_to_a_partitioned_one_table_dataset_are_written_together() {
     rt.shutdown().await;
 }
 
+/// A partitioned dataset refuses a row whose partition key cannot be computed
+/// on the other paths that would store it, and stays as it was: an update that
+/// would give a stored row such a key fails before it deletes the row, and an
+/// overwrite with such a row fails before it replaces the rows stored.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn an_update_or_overwrite_to_an_uncomputable_partition_key_changes_nothing() {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    register_test_connectors().await;
+    let rt = start_runtime_with(
+        Some(object_native_runtime(&dir.path().join("state"))),
+        vec![make_partitioned_dataset(
+            "divided_dml",
+            dir.path(),
+            false,
+            "1000 / value",
+        )],
+    )
+    .await;
+    let table = TableReference::bare("divided_dml");
+    let seed = rows_of(1..=4, 5);
+    append(&rt, &table, &seed).await.expect("seed");
+
+    let updated = run_query(&rt, "UPDATE divided_dml SET value = 0 WHERE id = 1")
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string());
+    assert!(
+        matches!(
+            &updated,
+            Err(error) if error.contains(
+                "its `partition_by` expression '1000 / value' cannot be computed for a row the statement writes, so nothing was changed. Cause: Arrow error: Divide by zero error"
+            )
+        ),
+        "an update to a value the partition key divides by is refused for the key, with the division as its cause: {updated:?}"
+    );
+    assert_eq!(
+        stored_rows(&rt, "divided_dml").await,
+        seed,
+        "the row the failed update matched is stored as it was"
+    );
+
+    let overwritten = rt
+        .datafusion()
+        .write_data(
+            &table,
+            DataUpdate {
+                schema: schema(),
+                data: vec![batch(&rows_of(10..=11, 0))],
+                update_type: UpdateType::Overwrite,
+            },
+        )
+        .await;
+    let overwritten = overwritten.map_err(|error| error.to_string());
+    assert!(
+        matches!(&overwritten, Err(error) if error.contains("Divide by zero")),
+        "an overwrite with a value the partition key divides by fails on the division: {overwritten:?}"
+    );
+    assert_eq!(
+        stored_rows(&rt, "divided_dml").await,
+        seed,
+        "the rows the failed overwrite would have replaced are stored as they were"
+    );
+
+    // What the dataset stores can still be changed and read.
+    let changed = run_query(&rt, "UPDATE divided_dml SET value = 4 WHERE id = 1").await;
+    assert!(
+        changed.is_ok(),
+        "an update to a value it can divide by: {changed:?}"
+    );
+    assert_eq!(
+        stored_rows(&rt, "divided_dml").await,
+        vec![(1, 4), (2, 5), (3, 5), (4, 5)],
+    );
+    rt.shutdown().await;
+}
+
+/// An update is checked against its dataset's partition key over the rows as
+/// the table stores them: a key that compares a string column with a literal
+/// is computed for the rows the update read as string views, and the update
+/// is stored.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn an_update_computes_a_string_partition_key_over_the_stored_rows() {
+    use arrow::array::StringArray;
+
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    register_test_connectors().await;
+    let rt = start_runtime_with(
+        Some(object_native_runtime(&dir.path().join("state"))),
+        vec![{
+            // Rows are read as string views, the layout an update materializes.
+            let mut dataset = make_dataset(
+                "by_region",
+                dir.path(),
+                false,
+                &[("cayenne_force_view_types", "true")],
+            );
+            if let Some(acceleration) = dataset.acceleration.as_mut() {
+                acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
+                    name: "key".to_string(),
+                    expression: "region = 'eu'".to_string(),
+                }];
+            }
+            dataset
+        }],
+    )
+    .await;
+    let table = TableReference::bare("by_region");
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, false),
+    ]));
+    let seed = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(StringArray::from(vec!["eu", "us"])),
+        ],
+    )
+    .expect("batch");
+    write_batch(&rt, &table, seed).await.expect("seed");
+
+    let updated = run_query(&rt, "UPDATE by_region SET id = 10 WHERE id = 1")
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string());
+    assert_eq!(updated, Ok(()), "the update is stored");
+    let stored = run_query(&rt, "SELECT id, region FROM by_region ORDER BY id")
+        .await
+        .expect("query the dataset");
+    let rows: Vec<(i64, String)> = stored
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id column")
+                .values()
+                .to_vec();
+            let regions = arrow::compute::cast(batch.column(1), &DataType::Utf8).expect("strings");
+            let regions = regions
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("region column")
+                .iter()
+                .map(|region| region.unwrap_or_default().to_string())
+                .collect::<Vec<_>>();
+            ids.into_iter().zip(regions)
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![(2, "us".to_string()), (10, "eu".to_string())],
+        "the updated row is stored with its new id"
+    );
+    rt.shutdown().await;
+}
+
 /// A row of a dataset partitioned by month: `(id, value, at)`, `at` in
 /// microseconds since the epoch.
 type TimedRow = (i64, i64, i64);

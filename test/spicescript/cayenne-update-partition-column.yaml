@@ -8,7 +8,9 @@ description: >
   table whose data files record their key, so a moved row is written under
   its new key and a query filtering on the new value finds it. Every keyed
   variant refuses an UPDATE that gives a row a key another row keeps, in
-  another partition when partitioned. Refused statements leave all rows
+  another partition when partitioned. On the object-native metastore, an UPDATE
+  that gives a row a partition key that cannot be computed (a key that divides
+  by the new value, zero) is refused too. Refused statements leave all rows
   unchanged.
 
 sources:
@@ -38,14 +40,18 @@ variants:
       runtime:
         params: { cayenne_vnext: enabled }
         state: { location: 'file://${instance.dir}/state/' }
-    datasets: { ev: { acceleration: { primary_key: id, partition_by: [region], params: { cayenne_inline_max_rows: '0' } } } }
+    datasets:
+      ev: { acceleration: { primary_key: id, partition_by: [region], params: { cayenne_inline_max_rows: '0' } } }
+      share: { acceleration: { primary_key: id, partition_by: ['1000 / v'], params: { cayenne_inline_max_rows: '0' } } }
   object-native-partitioned-keyless:
     when: { key: none }
     spicepod:
       runtime:
         params: { cayenne_vnext: enabled }
         state: { location: 'file://${instance.dir}/state/' }
-    datasets: { ev: { acceleration: { partition_by: [region], params: { cayenne_inline_max_rows: '0' } } } }
+    datasets:
+      ev: { acceleration: { partition_by: [region], params: { cayenne_inline_max_rows: '0' } } }
+      share: { acceleration: { partition_by: ['1000 / v'], params: { cayenne_inline_max_rows: '0' } } }
 
 spicepod:
   version: v1
@@ -54,6 +60,12 @@ spicepod:
   datasets:
     - from: postgres:public.src
       name: ev
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h, write_mode: acceleration }
+    # Partitioned by `1000 / v` in the object-native partitioned variants.
+    - from: postgres:public.share_src
+      name: share
       params: ${sources.src.params}
       access: read_write
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h, write_mode: acceleration }
@@ -70,9 +82,33 @@ steps:
         CREATE TABLE src (id bigint, region text NOT NULL, v bigint);
         INSERT INTO src VALUES (1, 'us', 10), (2, 'us', 20), (3, 'eu', 30), (4, 'eu', 40), (5, 'asia', 50);
         CREATE TABLE model AS SELECT * FROM src;
+        CREATE TABLE share_src (id bigint, v bigint NOT NULL);
+        INSERT INTO share_src VALUES (1, 5), (2, 5), (3, 10), (4, 20);
+        CREATE TABLE share_model AS SELECT * FROM share_src;
   - start: {}
   - query: SELECT id, region, v FROM ev
     oracle-sql: SELECT id, region, v FROM model
+  - query: SELECT id, v FROM share
+    oracle-sql: SELECT id, v FROM share_model
+
+  # A key computed from the column the statement sets: `1000 / 0` cannot be
+  # computed, so the statement is refused with the row it matched still stored.
+  # The unchanged PostgreSQL model is the independent row oracle.
+  - spice-exec: "UPDATE share SET v = 0 WHERE id = 1"
+    only: [object-native-partitioned, object-native-partitioned-keyless]
+    expect-error: "its `partition_by` expression '1000 / v' cannot be computed for a row the statement writes, so nothing was changed. Cause: Arrow error: Divide by zero error"
+  - query: SELECT id, v FROM share
+    oracle-sql: SELECT id, v FROM share_model
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM share
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM share_model
+  # A value the key can be computed for is stored under its new key, where a
+  # query that filters on the new value finds it.
+  - spice-exec: "UPDATE share SET v = 4 WHERE id = 1"
+  - source-exec: { src: "UPDATE share_model SET v = 4 WHERE id = 1" }
+  - query: SELECT id, v FROM share
+    oracle-sql: SELECT id, v FROM share_model
+  - query: SELECT id FROM share WHERE v = 4
+    oracle-sql: SELECT id FROM share_model WHERE v = 4
 
   # SQL primary keys cannot collide with a row in any other partition.
   # The unchanged PostgreSQL model is the independent row oracle.
