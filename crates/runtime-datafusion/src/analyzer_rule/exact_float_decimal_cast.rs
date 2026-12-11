@@ -97,23 +97,11 @@ impl AnalyzerRule for ExactFloatLiteralDecimalCast {
         plan.transform_up_with_subqueries(|plan| {
             // Rewriting `CAST(1.5 AS DECIMAL(18, 2))` into a decimal literal
             // changes the expression's derived name (`Float64(1.5)` becomes
-            // `Decimal128(1.50,18,2)`). An unaliased projection, aggregate or
-            // window expression names its output column, so restore the name
-            // or the analyzer's schema check fails the query.
-            let name_preserver = NamePreserver::new(&plan);
-            let rewrite_named = |expr: Expr| {
-                let saved_name = name_preserver.save(&expr);
+            // `Decimal128(1.50,18,2)`), so keep each output column's name.
+            map_expressions_keeping_names(plan, |expr| {
                 // Top down, so a cast sees its literal's spelling before the
                 // literal itself is visited and has the spelling removed.
                 expr.transform_down(|expr| Ok(rewrite_expr(expr)))
-                    .map(|transformed| transformed.update_data(|expr| saved_name.restore(expr)))
-            };
-            plan.map_expressions(|expr| match expr {
-                // A grouping set is recognized only as the whole group
-                // expression: aliasing it would hide its keys from the
-                // aggregate. Preserve the name of each key instead.
-                Expr::GroupingSet(_) => expr.map_children(rewrite_named),
-                expr => rewrite_named(expr),
             })
         })
         .map(|transformed| transformed.data)
@@ -122,6 +110,30 @@ impl AnalyzerRule for ExactFloatLiteralDecimalCast {
     fn name(&self) -> &'static str {
         "exact_float_literal_decimal_cast"
     }
+}
+
+/// `plan.map_expressions(f)`, keeping the name of every expression that names
+/// an output column (a projection, aggregate or window expression).
+///
+/// An unaliased expression names its column by its display, so a rewrite
+/// that changes the display renames the column, and the analyzer's schema
+/// check then fails the query ("difference in schemas"). A grouping set is
+/// recognized only as the whole group expression, so aliasing it would hide
+/// its keys from the aggregate: the name of each key is kept instead, as
+/// `DataFusion`'s `SimplifyExpressions` does.
+fn map_expressions_keeping_names(
+    plan: LogicalPlan,
+    mut f: impl FnMut(Expr) -> Result<Transformed<Expr>>,
+) -> Result<Transformed<LogicalPlan>> {
+    let name_preserver = NamePreserver::new(&plan);
+    let mut rewrite_named = |expr: Expr| {
+        let saved_name = name_preserver.save(&expr);
+        f(expr).map(|transformed| transformed.update_data(|expr| saved_name.restore(expr)))
+    };
+    plan.map_expressions(|expr| match expr {
+        Expr::GroupingSet(_) => expr.map_children(&mut rewrite_named),
+        expr => rewrite_named(expr),
+    })
 }
 
 fn rewrite_expr(expr: Expr) -> Transformed<Expr> {
@@ -341,15 +353,22 @@ impl FloatLiteralSpellings {
         if self.is_empty() {
             return Ok(plan);
         }
+        // The spelling is literal metadata, which is part of the literal's
+        // display, so marking a literal inside an unaliased projected cast
+        // would rename its column: keep the names.
         plan.transform_up_with_subqueries(|plan| match plan {
-            LogicalPlan::Values(_) | LogicalPlan::Projection(_) => plan.map_expressions(|expr| {
-                if is_bare_literal(&expr) {
-                    Ok(Transformed::no(expr))
-                } else {
-                    expr.transform_up(|expr| Ok(self.mark(expr)))
-                }
+            LogicalPlan::Values(_) | LogicalPlan::Projection(_) => {
+                map_expressions_keeping_names(plan, |expr| {
+                    if is_bare_literal(&expr) {
+                        Ok(Transformed::no(expr))
+                    } else {
+                        expr.transform_up(|expr| Ok(self.mark(expr)))
+                    }
+                })
+            }
+            plan => map_expressions_keeping_names(plan, |expr| {
+                expr.transform_up(|expr| Ok(self.mark(expr)))
             }),
-            plan => plan.map_expressions(|expr| expr.transform_up(|expr| Ok(self.mark(expr)))),
         })
         .map(|transformed| transformed.data)
     }
@@ -1065,7 +1084,12 @@ mod tests {
         let statement = state
             .sql_to_statement(sql, &datafusion::common::config::Dialect::PostgreSQL)
             .expect("parse");
-        let spellings = FloatLiteralSpellings::collect(&statement);
+        // Without the rule, plain DataFusion plans it: no spellings either.
+        let spellings = if exact {
+            FloatLiteralSpellings::collect(&statement)
+        } else {
+            FloatLiteralSpellings::default()
+        };
         let plan = spellings
             .retain(state.statement_to_plan(statement).await.expect("plan"))
             .expect("retain");
@@ -1196,6 +1220,17 @@ mod tests {
                 &["4.07000000000000030", "1", "5.07000000000000030"],
                 &["4.07000000000000030", "2", "5.07000000000000030"],
             ])
+        );
+        let (plain_names, _) = run_with_t(sql, false).await;
+        assert_eq!(names, plain_names);
+
+        // A subquery's column keeps its name, so the outer query still finds it.
+        let sql = "SELECT * FROM (SELECT id, CAST(4.0700000000000003 AS DECIMAL(38, 17)) FROM t) s \
+                   ORDER BY id";
+        let (names, actual) = run_with_t(sql, true).await;
+        assert_eq!(
+            actual,
+            rows(&[&["1", "4.07000000000000030"], &["2", "4.07000000000000030"]])
         );
         let (plain_names, _) = run_with_t(sql, false).await;
         assert_eq!(names, plain_names);
