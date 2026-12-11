@@ -13,7 +13,7 @@ Unit tests in `crates/runtime-http/src/optional_json.rs` cover the extractor alo
 CC=cc CXX=g++ cargo build -p spiced --no-default-features
 ```
 
-The file connector and Arrow acceleration are always linked, so no network or extra features are needed.
+The file connector and Cayenne acceleration are always linked, so no network or extra features are needed.
 
 ## Run
 
@@ -23,7 +23,7 @@ The file connector and Arrow acceleration are always linked, so no network or ex
 
 The helper:
 
-1. Seeds a local CSV and an Arrow-accelerated `file:` dataset `events` under a fresh `mktemp -d` work directory (override with `WORK_DIR`, which must be empty or new).
+1. Seeds a local CSV and a Cayenne-accelerated `file:` dataset `events` under a fresh `mktemp -d` work directory (override with `WORK_DIR`, which must be empty or new).
 2. Refuses to run if anything already answers on `HTTP_ADDR`, then starts only this `spiced` on `HTTP_ADDR` (default `127.0.0.1:18391`) plus side ports, logging to `$WORK_DIR/spiced.log`, and records its pid.
 3. Waits for `GET /v1/ready` to be `200` (90s timeout). An open port is not ready.
 4. Sends each body shape and prints one line per case: `case | HTTP status | body`.

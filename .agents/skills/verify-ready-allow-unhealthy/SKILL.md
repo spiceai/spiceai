@@ -78,7 +78,7 @@ Poll once a second:
 
 ### 4. Evidence
 
-Proof lives under `$EVIDENCE_DIR` (default `/opt/cursor/artifacts/verify-ready-allow-unhealthy/`). Cleanup must not delete it.
+Proof lives under `$EVIDENCE_DIR`, which `--evidence` sets (the helper has no default). Cleanup must not delete it.
 
 Each label writes:
 
@@ -103,7 +103,7 @@ Trunk vs branch:
 .agents/skills/verify-ready-allow-unhealthy/helpers/verify-ready-allow-unhealthy.sh compare \
   --trunk-spiced /path/to/spiced-trunk \
   --branch-spiced /path/to/spiced-branch \
-  --evidence /opt/cursor/artifacts/verify-ready-allow-unhealthy \
+  --evidence "$EVIDENCE_DIR" \
   --seconds 330
 ```
 

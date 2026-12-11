@@ -289,7 +289,7 @@ datasets:
       file_format: csv
     acceleration:
       enabled: true
-      engine: arrow
+      engine: cayenne
       refresh_mode: full
       refresh_retry_max_attempts: 1
   - from: file:${data}/events.jsonl
@@ -302,7 +302,7 @@ datasets:
       file_format: jsonl
     acceleration:
       enabled: true
-      engine: arrow
+      engine: cayenne
       refresh_mode: full
       refresh_retry_max_attempts: 1
   - from: file:${data}/events.json
@@ -315,7 +315,7 @@ datasets:
       file_format: json
     acceleration:
       enabled: true
-      engine: arrow
+      engine: cayenne
       refresh_mode: full
       refresh_retry_max_attempts: 1
   - from: file:${data}/events_pointer.json
@@ -330,7 +330,7 @@ datasets:
       json_pointer: /data
     acceleration:
       enabled: true
-      engine: arrow
+      engine: cayenne
       refresh_mode: full
       refresh_retry_max_attempts: 1
 YAML

@@ -99,7 +99,7 @@ A claim of before/after needs the same helper on trunk and on the branch, with t
 .agents/skills/verify-secret-error-redaction/helpers/verify-secret-error-redaction.sh compare \
   --trunk-spiced /tmp/spiced-trunk \
   --branch-spiced target/debug/spiced \
-  --evidence /opt/cursor/artifacts
+  --evidence "$EVIDENCE_DIR"
 ```
 
 `compare` launches each binary in its own work directory, drives, then checks: trunk's datasets JSON and log grep contain `AKIAMINREPRO0000TEST`; the branch's contain none.

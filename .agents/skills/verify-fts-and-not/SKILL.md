@@ -5,7 +5,7 @@ description: Drive a real `spiced` over HTTP to prove `text_search` and `POST /v
 
 # Verify FTS `AND NOT` against a running `spiced`
 
-Tantivy parses `a AND NOT b` as `+a +(-b)`. A `BooleanQuery` of only `MustNot` clauses matches nothing ([quickwit-oss/tantivy#1980](https://github.com/quickwit-oss/tantivy/issues/1980)), so documented query syntax returns zero rows. `a -b` and `a AND -b` already parse as `+a -b` and are correct.
+Tantivy parses `a AND NOT b` as `+a +(-b)`. A `BooleanQuery` of only `MustNot` clauses matches nothing ([quickwit-oss/tantivy#1980](https://github.com/quickwit-oss/tantivy/issues/1980)). Without the rewrite in `crates/search/src/generation/text_search/negative_query.rs`, documented query syntax returns zero rows. `a -b` and `a AND -b` already parse as `+a -b` and are correct.
 
 This skill is the pstack-style proof: the same `spiced` HTTP surface a user calls, not a unit test. Run it against a binary built from trunk and against the candidate binary, and keep both outputs.
 
@@ -33,7 +33,7 @@ The helper:
 2. Refuses to run if anything already answers on `HTTP_ADDR`, then starts only this `spiced` on `HTTP_ADDR` (default `127.0.0.1:18493`) plus side ports, logging to `$WORK_DIR/spiced.log`, and records its pid.
 3. Waits for `GET /v1/ready` to be `ready` (90s), then polls `text_search(docs, 'dolphins', comment)` until it returns 3 rows (index built) or 60s.
 4. Prints `git_head`, binary identity, then one line per query: SQL `COUNT(*)` / ids from `text_search`. When `/v1/search` is linked (`models`), also prints its result length; a 404 is reported as `search skipped` rather than a failed run.
-5. Prints a `compare` line per pair (`AND NOT` vs `-`). Trunk must show `AND NOT` count 0 and `MISMATCH`; the fix must show equal non-zero counts and `MATCH`. A leading `NOT x` / `-x` on trunk is Tantivy's `AllButQueryForbidden` falling through to bag-of-words (hits are the term, not the complement).
+5. Prints a `compare` line per pair (`AND NOT` vs `-`). A passing binary shows equal non-zero counts and `MATCH`. A regression shows `AND NOT` count 0 and `MISMATCH`, and a leading `NOT x` / `-x` that returns the term's hits instead of the complement (Tantivy's `AllButQueryForbidden` falling through to bag-of-words).
 6. Stops the pid it started (never `pkill`) and removes the work directory it created unless `KEEP=1`. A `WORK_DIR` you pass is never removed.
 
 To point it at an already-running instance, pass `--url http://host:port` instead of a binary; it then skips launch and teardown.
@@ -48,8 +48,8 @@ To point it at an already-running instance, pass `--url http://host:port` instea
 | `title:(spice OR runtime) AND NOT draft` | 3 (`1,3,6`) — the documented form |
 | `NOT furiously` | 3 (`1,3,5`) — every document except the term |
 
-On trunk, every `AND NOT` / leading `NOT` SQL count is `0`. The `-` form already returns the expected rows.
+A binary without the rewrite returns `0` for every `AND NOT` / leading `NOT` SQL count. The `-` form returns the expected rows either way.
 
 ## Proof
 
-Run the helper against the binary built from trunk and the one after the rewrite, and keep both outputs. Paste the `sql` / `search` / `compare` lines into the PR. A compile or the unit tests alone are not proof.
+Run the helper against the binary built from trunk and the candidate binary, and keep both outputs. Paste the `sql` / `search` / `compare` lines into the PR. A compile or the unit tests alone are not proof.

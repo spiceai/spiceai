@@ -34,7 +34,7 @@ datasets:
   - from: file:$WORK_DIR/data/events.csv
     name: $DATASET
     params: {file_format: csv}
-    acceleration: {enabled: true, engine: arrow, refresh_mode: full}
+    acceleration: {enabled: true, engine: cayenne, refresh_mode: full}
 YAML
   cleanup() {
     if [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null; then

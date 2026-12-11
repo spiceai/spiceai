@@ -6,8 +6,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 SPICED=${SPICED:-spiced}
 PY=${PY:-python3}                      # needs pyarrow
 HP=${HP:-18190}; FP=${FP:-50161}
-ENGINES=${ENGINES:-"arrow duckdb sqlite cayenne"}
-# A non-UTC zone: SQLite reads an offset-free string in the host zone unless kept local.
+ENGINES=${ENGINES:-"cayenne"}
+# A non-UTC zone, so a read of an offset-free string in the host zone shows up.
 SPICED_TZ=${SPICED_TZ:-Asia/Tokyo}
 W=$(mktemp -d /tmp/verify-retention-XXXX)
 FAIL=0
@@ -30,7 +30,7 @@ run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
   for _ in $(seq 1 60); do curl -sf 127.0.0.1:$HP/v1/ready >/dev/null && return 0; sleep 1; done
   echo "(spiced not ready after 60s: $dir/spiced.log)"; tail -5 "$dir/spiced.log"
 }
-mode() { [ "$1" = arrow ] && echo memory || echo file; }
+mode() { echo file; }
 echo "spiced: $($SPICED --version 2>&1 | head -1)  TZ=$SPICED_TZ  workdir: $W"
 
 # 1+2: ISO 8601 string time columns (Z, offsets, space separator) with retention.
@@ -98,7 +98,7 @@ Y
   - from: file:__DATA__
     name: w_ctl
     time_column: ts
-    acceleration: {enabled: true, engine: arrow, refresh_data_window: 24h}
+    acceleration: {enabled: true, engine: cayenne, mode: memory, refresh_data_window: 24h}
 Y
 } | pod window
 run_pod window

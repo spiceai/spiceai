@@ -1,6 +1,6 @@
 ---
 name: verify-spiced-file-connector
-description: Drive a real `spiced` file-connector spicepod over HTTP SQL to prove CSV/TSV header name-binding and JSON/NDJSON schema-mismatch behavior (reorder, rename, restore) on federated and Arrow-accelerated datasets. Use when changing file-connector formats, CSV header projection, or file schema-drift handling.
+description: Drive a real `spiced` file-connector spicepod over HTTP SQL to prove CSV/TSV header name-binding and JSON/NDJSON schema-mismatch behavior (reorder, rename, restore) on federated and accelerated datasets. Use when changing file-connector formats, CSV header projection, or file schema-drift handling.
 ---
 
 # Verify `spiced` file-connector datasets
@@ -9,7 +9,7 @@ This skill drives a built `spiced` the way a user does: a file-connector spicepo
 
 ## Launch
 
-Build a slim runtime (file connector and Arrow acceleration are always linked; extra connectors are not needed):
+Build a slim runtime (file connector and Cayenne acceleration are always linked; extra connectors are not needed):
 
 ```bash
 CC=cc CXX=g++ cargo build -p spiced --no-default-features
@@ -102,11 +102,11 @@ The mapped journeys are in `features/`. Drive them with:
   --label "$LABEL"
 ```
 
-`$LABEL` is `trunk` or `branch`. The helper writes, then queries, for baseline → reorder → rename → restore → empty-JSON on CSV, JSONL, `file_format: json` (array), and `json_pointer`, federated and Arrow-accelerated. Federated reads see the file immediately. Accelerated reads see it only after refresh. Emptying the JSON sources (`[]` / `{"data":[]}` / blank JSONL) must clear the JSON accelerations; CSV stays populated. An unregistered JSON key that changes type after registration is not in this HTTP drive; prove it with `create_listing_table_allows_json_unregistered_field_type_change_on_refresh`. A flattened object that becomes null is not in this HTTP drive; prove it with `json_refresh_allows_a_flattened_object_that_becomes_null` and `create_listing_table_allows_json_flatten_null_parent_refresh`. A mid-scan CSV replacement is not in this HTTP drive; prove it with `replacing_the_object_between_header_and_data_reads_fails_the_scan`.
+`$LABEL` is `trunk` or `branch`. The helper writes, then queries, for baseline → reorder → rename → restore → empty-JSON on CSV, JSONL, `file_format: json` (array), and `json_pointer`, federated and accelerated. Federated reads see the file immediately. Accelerated reads see it only after refresh. Emptying the JSON sources (`[]` / `{"data":[]}` / blank JSONL) must clear the JSON accelerations; CSV stays populated. An unregistered JSON key that changes type after registration is not in this HTTP drive; prove it with `create_listing_table_allows_json_unregistered_field_type_change_on_refresh`. A flattened object that becomes null is not in this HTTP drive; prove it with `json_refresh_allows_a_flattened_object_that_becomes_null` and `create_listing_table_allows_json_flatten_null_parent_refresh`. A mid-scan CSV replacement is not in this HTTP drive; prove it with `replacing_the_object_between_header_and_data_reads_fails_the_scan`.
 
 ## Evidence
 
-Proof lives under `$EVIDENCE_DIR` (default `/opt/cursor/artifacts/verify-file-connector/`). Cleanup must not delete it.
+Proof lives under `$EVIDENCE_DIR`, which `--evidence` sets (the helper has no default). Cleanup must not delete it.
 
 Each label writes:
 
@@ -135,7 +135,7 @@ Trunk vs branch in one shot (builds are the caller's job):
 .agents/skills/verify-spiced-file-connector/helpers/verify-file-connector.sh compare \
   --trunk-spiced /path/to/spiced-trunk \
   --branch-spiced /path/to/spiced-branch \
-  --evidence /opt/cursor/artifacts/verify-file-connector
+  --evidence "$EVIDENCE_DIR"
 ```
 
 Each side runs in a subshell. An `EXIT` trap installed before launch always runs `cleanup` for that side, so a readiness, doctor, or refresh failure still stops the runtime. The original failure status is preserved. If verification succeeds and cleanup fails, the helper reports the cleanup failure and exits with that status.
@@ -154,4 +154,4 @@ Sends `TERM` (then `KILL` if needed) only to the pid in `$WORK_DIR/spiced.pid` w
 
 ## Feature map
 
-See `features/README.md`. Seeded journeys: CSV, JSONL, `file_format: json`, and `json_pointer` reorder / rename / restore. Both federated and Arrow-accelerated. An unregistered JSON key that changes type after registration is proven by `create_listing_table_allows_json_unregistered_field_type_change_on_refresh`. A flattened object that becomes null (`user` → `null` with registered `user.name`) is proven by `json_refresh_allows_a_flattened_object_that_becomes_null` and `create_listing_table_allows_json_flatten_null_parent_refresh`. A mid-scan CSV object replacement is proven by `replacing_the_object_between_header_and_data_reads_fails_the_scan`. An ETag pins with If-Match only (`pin_with_etag_does_not_send_version`); the cluster codec restores that ETag via `FileGeneration`.
+See `features/README.md`. Seeded journeys: CSV, JSONL, `file_format: json`, and `json_pointer` reorder / rename / restore. Both federated and accelerated. An unregistered JSON key that changes type after registration is proven by `create_listing_table_allows_json_unregistered_field_type_change_on_refresh`. A flattened object that becomes null (`user` → `null` with registered `user.name`) is proven by `json_refresh_allows_a_flattened_object_that_becomes_null` and `create_listing_table_allows_json_flatten_null_parent_refresh`. A mid-scan CSV object replacement is proven by `replacing_the_object_between_header_and_data_reads_fails_the_scan`. An ETag pins with If-Match only (`pin_with_etag_does_not_send_version`); the cluster codec restores that ETag via `FileGeneration`.

@@ -294,7 +294,7 @@ You can build custom distributions with specific feature combinations:
 
 ```bash
 # Build with specific features
-SPICED_CUSTOM_FEATURES="adbc,postgres,models" make build-runtime
+SPICED_CUSTOM_FEATURES="adbc,postgres,models" make build-spiced
 
 # Build with HTTP-backed function servers
 SPICED_NON_DEFAULT_FEATURES="http-functions" make install

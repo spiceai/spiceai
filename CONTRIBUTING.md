@@ -215,7 +215,7 @@ Finally, tag code and module imports with `#[cfg(feature = "newdb")]`.
 To build `spiced` with only `newdb` and some other desired features:
 
 ```console
-SPICED_CUSTOM_FEATURES="newdb postgres" make build-runtime
+SPICED_CUSTOM_FEATURES="newdb postgres" make build-spiced
 ```
 
 Ideally none or few unused code warnings should be emitted. If not, consider refactorings.
