@@ -194,9 +194,9 @@ sql_case() {
 
 # POST /v1/search is registered only in a `models` build. With SEARCH=require (the
 # default) each probe must return exactly the expected ids, and a 404 fails the run;
-# SEARCH=skip checks text_search only and says so. `dolphins` and `furiously` occur only
-# in `comment` and `draft` only in `title`, so a search over both columns returns the
-# rows text_search returns for the same query.
+# SEARCH=skip checks text_search only and says so. /v1/search runs a query once per
+# indexed column and merges the hits, so a bare excluded term only excludes rows from
+# the column it is applied to: the title probes name `title:draft` to stay on `title`.
 search_case() {
   local label="$1"
   local query="$2"
@@ -272,8 +272,8 @@ if [[ "$SEARCH" == "skip" ]]; then
 else
   search_case 'dolphins AND NOT furiously' 'dolphins AND NOT furiously' '1,3'
   search_case 'dolphins -furiously' 'dolphins -furiously' '1,3'
-  search_case 'title:(spice OR runtime) AND NOT draft' 'title:(spice OR runtime) AND NOT draft' '1,3,6'
-  search_case 'title:(spice OR runtime) -draft' 'title:(spice OR runtime) -draft' '1,3,6'
+  search_case 'title:(spice OR runtime) AND NOT title:draft' 'title:(spice OR runtime) AND NOT title:draft' '1,3,6'
+  search_case 'title:(spice OR runtime) -title:draft' 'title:(spice OR runtime) -title:draft' '1,3,6'
 fi
 
 if [[ $FAILED != 0 ]]; then

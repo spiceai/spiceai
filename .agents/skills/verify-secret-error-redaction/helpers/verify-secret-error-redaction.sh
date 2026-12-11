@@ -560,10 +560,14 @@ cmd_check() {
   [[ -n "$SPICED" && -n "$EVIDENCE" ]] || die "--spiced --evidence are required"
   local candidate
   candidate="$(resolve_spiced "$SPICED")"
+  # Each run writes and verifies its own directory, so a concurrent run sharing
+  # --evidence cannot replace the files this run checks.
   mkdir -p "$EVIDENCE"
-  echo "check candidate=${candidate}"
+  EVIDENCE="$(mktemp -d "${EVIDENCE}/check.XXXXXX")"
+  echo "check candidate=${candidate} evidence=${EVIDENCE}"
   run_one_side candidate "$candidate" "$EVIDENCE"
   verify_evidence check
+  echo "evidence ${EVIDENCE}"
 }
 
 cmd_compare() {
@@ -572,10 +576,12 @@ cmd_compare() {
   BASELINE_SPICED="$(resolve_spiced "$BASELINE_SPICED")"
   CANDIDATE_SPICED="$(resolve_spiced "$CANDIDATE_SPICED")"
   mkdir -p "$EVIDENCE"
-  echo "compare baseline=${BASELINE_SPICED} candidate=${CANDIDATE_SPICED}"
+  EVIDENCE="$(mktemp -d "${EVIDENCE}/compare.XXXXXX")"
+  echo "compare baseline=${BASELINE_SPICED} candidate=${CANDIDATE_SPICED} evidence=${EVIDENCE}"
   run_one_side baseline "$BASELINE_SPICED" "$EVIDENCE"
   run_one_side candidate "$CANDIDATE_SPICED" "$EVIDENCE"
   verify_evidence compare
+  echo "evidence ${EVIDENCE}"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

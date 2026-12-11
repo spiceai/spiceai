@@ -43,7 +43,7 @@ The helper:
 4. Prints `git_head`, binary identity, then one line per query: SQL `COUNT(*)` / ids from `text_search`.
 5. Checks each SQL query in the table below against its exact ids and count, and marks the line `PASS` or `FAIL`. Ids, not counts: on this fixture a leading `NOT furiously` that returns the term's hits (`2,4,6`) has as many rows as the right answer (`1,3,5`).
 6. Prints a `compare` line per SQL pair (`AND NOT` vs `-`); each pair must return the same non-empty ids.
-7. Sends `dolphins AND NOT furiously`, `dolphins -furiously`, and the documented `title:` pair to `POST /v1/search`, and checks each against its exact ids (`1,3` and `1,3,6`), one id per result, duplicates counted. A 404 (no `models` feature), any other non-200 status, or a result without an integer `id` fails the run. With `SEARCH=skip` it sends none and prints `search | not run (SEARCH=skip)`.
+7. Sends `dolphins AND NOT furiously`, `dolphins -furiously`, `title:(spice OR runtime) AND NOT title:draft`, and `title:(spice OR runtime) -title:draft` to `POST /v1/search`, and checks each against its exact ids (`1,3` and `1,3,6`), one id per result, duplicates counted. A 404 (no `models` feature), any other non-200 status, or a result without an integer `id` fails the run. With `SEARCH=skip` it sends none and prints `search | not run (SEARCH=skip)`.
 8. Ends with `result | PASS` (exit 0), or `result | FAIL` (exit 1) when any id check or pair differs.
 9. Stops the pid it started (never `pkill`) and removes the work directory it created unless `KEEP=1`. A `WORK_DIR` you pass is never removed.
 
@@ -59,7 +59,7 @@ To point it at an already-running instance, pass `--url http://host:port` instea
 | `title:(spice OR runtime) AND NOT draft` | 3 (`1,3,6`) — the documented form; same as `title:(spice OR runtime) -draft` |
 | `NOT furiously` | 3 (`1,3,5`) — every document except the term; same as `-furiously` |
 
-The ids follow from the fixture: `dolphins` is in rows 1-3, `furiously` in 2, 4 and 6, `pearls` in 3-5; titles 1, 2, 3 and 6 contain `spice` or `runtime`, and 2 and 4 contain `draft`. `/v1/search` searches both columns, and since `dolphins` and `furiously` occur only in comments and `draft` only in titles, it returns the same rows. The helper prints `dolphins NOT furiously` without checking it.
+The ids follow from the fixture: `dolphins` is in rows 1-3, `furiously` in 2, 4 and 6, `pearls` in 3-5; titles 1, 2, 3 and 6 contain `spice` or `runtime`, and 2 and 4 contain `draft`. `/v1/search` runs the query once per indexed column and merges the hits, so an unqualified excluded term only excludes rows within the column it runs against: `title:(spice OR runtime) -draft` returns `1,2,3,6` there, because row 2's comment has no `draft`. The HTTP title probes therefore name `title:draft`. The helper prints `dolphins NOT furiously` without checking it.
 
 A binary without the rewrite returns no rows for every `AND NOT` query, and the term's own hits (`2,4,6`) for a leading `NOT furiously` or `-furiously`. The `a -b` forms return the expected rows either way.
 

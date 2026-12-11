@@ -17,7 +17,14 @@ $PY "$HERE/gen.py" "$W/data" >/dev/null || { echo "gen.py failed (pip install py
 DATA=$W/data/events.parquet
 # gen.py: 2880 rows 1/min over 48h back from now, 151 rows at 1/s around now-24h,
 # 3 future rows, 4 NULL-time rows; every string column encodes the same instant as `ts`.
-q() { curl -s -XPOST 127.0.0.1:$HP/v1/sql -H 'Content-Type: text/plain' -H 'Accept: text/csv' --data "$1" | grep -v '^$' | tail -n +2; }
+# Rows of a query as CSV without the header. Returns non-zero, without rows, when the
+# request fails or the response is not a complete 2xx transfer.
+q() {
+  local body
+  body=$(curl -sS --fail-with-body -XPOST 127.0.0.1:$HP/v1/sql -H 'Content-Type: text/plain' -H 'Accept: text/csv' --data "$1" 2>&1) \
+    || { echo "query failed: $1: ${body:0:300}" >&2; return 1; }
+  printf '%s\n' "$body" | grep -v '^$' | tail -n +2
+}
 PID=
 stop() { [ -n "$PID" ] || return 0; kill -TERM $PID 2>/dev/null; for _ in $(seq 1 30); do kill -0 $PID 2>/dev/null || break; sleep 1; done; kill -KILL $PID 2>/dev/null; PID=; }
 cleanup() { stop; [ "${KEEP:-0}" = 1 ] && echo "kept $W" || rm -rf "$W"; }
@@ -52,7 +59,8 @@ EXPIRED_BEFORE=$($PY -c "import datetime as d, sys; print((d.datetime.fromtimest
 run_pod iso
 for m in $MODES; do for c in ts_iso ts_iso_off ts_iso_naive; do
   t=${c}_$m
-  out=$(q "select count(*) filter (where ts < TIMESTAMP '$EXPIRED_BEFORE'), count(*) filter (where ts >= now() - interval '24 hours' + interval '5 seconds'), count(*) filter (where ts is null) from $t")
+  out=$(q "select count(*) filter (where ts < TIMESTAMP '$EXPIRED_BEFORE'), count(*) filter (where ts >= now() - interval '24 hours' + interval '5 seconds'), count(*) filter (where ts is null) from $t") \
+    || { fail "$t: query failed"; continue; }
   IFS=, read -r expired live nulls <<<"$out"
   want_live=$($PY - "$DATA" <<'P'
 import sys, datetime as dt, pyarrow.parquet as pq
@@ -79,7 +87,7 @@ Y
   done; } | pod nulls
 run_pod nulls
 for m in $MODES; do
-  n=$(q "select count(*) from ret_$m where ts is null")
+  n=$(q "select count(*) from ret_$m where ts is null") || { fail "ret_$m: query failed"; continue; }
   [ "$n" = 4 ] && pass "ret_$m: 4 NULL-time rows kept" || fail "ret_$m: NULL-time rows=$n (expected 4)"
 done
 
@@ -96,44 +104,48 @@ Y
   done; } | pod window
 # Each load cuts its window at its own now() - 24h, some moment between WIN_START and
 # WIN_END (rounded up to the next second). A row before the earliest cut never loads;
-# a row at or after the latest cut always loads; a row between the two may go either
-# way. The required rows come from the parquet file and are compared as (id, epoch
-# seconds) pairs, so a duplicate or a changed time cannot stand in for a missing row.
-# A partition filter that loads only rows since the load's own UTC midnight drops every
-# required row dated before that day, so at least one such row (WITNESS) must exist,
-# or the run proves nothing about the partition filter and is reported as inconclusive.
+# a row at or after the latest cut always loads; a row between the two may load or
+# not, once. Every loaded row is compared with the parquet file as an (id, epoch
+# seconds) pair, so a duplicate, a changed time, or a row from outside the window
+# fails. An explicit refresh_data_window excludes NULL-time rows (#17062). A partition
+# filter that loads only rows since the load's own UTC midnight drops every required
+# row dated before that day, so at least one such row (WITNESS) must exist, or the run
+# proves nothing about the partition filter and is reported as inconclusive.
 WIN_START=$(date -u +%s)
 run_pod window
 WIN_END=$(( $(date -u +%s) + 1 ))
-read -r CUT_MIN CUT_MAX WANT_IN WITNESS <<<"$($PY - "$DATA" "$WIN_START" "$WIN_END" "$W/required_ids" <<'P'
-import sys, datetime as dt, pyarrow.parquet as pq
+for m in $MODES; do
+  nulls=$(q "select count(*) from w_$m where ts is null") || { fail "w_$m: query failed"; continue; }
+  q "select id, to_unixtime(ts) from w_$m where ts is not null order by id" > "$W/got_$m" \
+    || { fail "w_$m: query failed"; continue; }
+  read -r CUT_MIN CUT_MAX WANT WITNESS MISSING EXTRA DUP <<<"$($PY - "$DATA" "$WIN_START" "$WIN_END" "$W/got_$m" <<'P'
+import collections, sys, datetime as dt, pyarrow.parquet as pq
 def at(s):
     return dt.datetime.fromtimestamp(int(s), dt.timezone.utc).replace(tzinfo=None)
 lo, hi = at(sys.argv[2]) - dt.timedelta(hours=24), at(sys.argv[3]) - dt.timedelta(hours=24)
 load_day = at(sys.argv[2]).date()
-t = pq.read_table(sys.argv[1]).select(['id', 'ts']).to_pylist()
-required = [r for r in t if r['ts'] is not None and r['ts'] >= hi]
-with open(sys.argv[4], 'w') as f:
-    f.write(''.join(f"{r['id']},{int(r['ts'].replace(tzinfo=dt.timezone.utc).timestamp())}\n"
-                    for r in sorted(required, key=lambda r: r['id'])))
-print(lo.strftime('%Y-%m-%dT%H:%M:%S'), hi.strftime('%Y-%m-%dT%H:%M:%S'),
-      len(required), sum(1 for r in required if r['ts'].date() < load_day))
+def key(r):
+    return f"{r['id']},{int(r['ts'].replace(tzinfo=dt.timezone.utc).timestamp())}"
+rows = [r for r in pq.read_table(sys.argv[1]).select(['id', 'ts']).to_pylist() if r['ts'] is not None]
+allowed = {key(r) for r in rows if r['ts'] >= lo}
+required = [r for r in rows if r['ts'] >= hi]
+got = collections.Counter(l.strip() for l in open(sys.argv[4]) if l.strip())
+print(lo.strftime('%Y-%m-%dT%H:%M:%S'), hi.strftime('%Y-%m-%dT%H:%M:%S'), len(required),
+      sum(1 for r in required if r['ts'].date() < load_day),
+      sum(1 for r in required if key(r) not in got),
+      sum(n for k, n in got.items() if k not in allowed),
+      sum(n - 1 for n in got.values() if n > 1))
 P
 )"
-for m in $MODES; do
-  before=$(q "select count(*) from w_$m where ts < TIMESTAMP '$CUT_MIN'")
-  q "select id, to_unixtime(ts) from w_$m where ts >= TIMESTAMP '$CUT_MAX' order by id" > "$W/got_ids_$m"
-  missing=$(sort "$W/required_ids" | comm -23 - <(sort "$W/got_ids_$m") | wc -l | tr -d ' ')
-  extra=$(sort "$W/required_ids" | comm -13 - <(sort "$W/got_ids_$m") | wc -l | tr -d ' ')
   if [ "${WITNESS:-0}" -eq 0 ]; then
     fail "w_$m: inconclusive, no required row is dated before the load's UTC day (the run is within a minute of UTC midnight); run again"
     continue
   fi
-  # WANT_IN > 0 keeps an empty window from passing.
-  if [ "${WANT_IN:-0}" -gt 0 ] && [ "$before" = 0 ] && cmp -s "$W/required_ids" "$W/got_ids_$m"; then
-    pass "w_$m: rows before $CUT_MIN=0, the $WANT_IN required rows from $CUT_MAX loaded, matched by id and time ($WITNESS dated before the load's UTC day)"
+  # WANT > 0 keeps an empty window from passing.
+  if [ "${WANT:-0}" -gt 0 ] && [ "$nulls" = 0 ] && [ "$MISSING" = 0 ] && [ "$EXTRA" = 0 ] && [ "$DUP" = 0 ]; then
+    pass "w_$m: the $WANT rows from $CUT_MAX loaded and nothing before $CUT_MIN, matched by id and time; no duplicates or NULL-time rows ($WITNESS dated before the load's UTC day)"
   else
-    fail "w_$m: rows before $CUT_MIN=$before, required rows from $CUT_MAX: $WANT_IN, missing $missing, unexpected or duplicate $extra"
+    fail "w_$m: required rows from $CUT_MAX: $WANT, missing $MISSING; rows outside the window or not in the source $EXTRA; duplicates $DUP; NULL-time rows $nulls (expected 0)"
   fi
 done
 
