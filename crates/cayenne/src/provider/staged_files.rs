@@ -1107,7 +1107,7 @@ impl CayenneTableProvider {
         }
         // Its tags are checked once it is known not to have committed, so a
         // resend of a committed batch is answered as one.
-        let held = match self.check_partition_tags(partition_spec, &files, rows) {
+        let checked = match self.check_partition_tags(partition_spec, &files, rows) {
             Ok(()) => {
                 self.hold_staged_batch(
                     &write_key,
@@ -1121,7 +1121,7 @@ impl CayenneTableProvider {
             }
             Err(error) => Err(error),
         };
-        let stats = match held {
+        let stats = match checked {
             Ok(stats) => stats,
             Err(error) => {
                 if staged_here {
