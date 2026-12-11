@@ -681,6 +681,9 @@ pub enum Action {
         min: usize,
         /// At most this many; `None` for no limit.
         max: Option<usize>,
+        /// The last matching key in key order is at most this many bytes, such
+        /// as the newest of objects named by a zero-padded number.
+        last_max_bytes: Option<u64>,
         within: Option<Duration>,
     },
     /// Sample the objects under a prefix as a series over time, and require each
@@ -2812,7 +2815,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
         "assert-objects" => {
             let mut inner = Opts::of_mapping(
                 arg,
-                "`assert-objects` takes `source`, `prefix`, `contains`, `min` and `max`",
+                "`assert-objects` takes `source`, `prefix`, `contains`, `min`, `max` and `last-max-bytes`",
             )?;
             let source = inner
                 .string("source")?
@@ -2826,6 +2829,10 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                         .and_then(|n| usize::try_from(n).ok())
                         .context("`max` must be a count")
                 })
+                .transpose()?;
+            let last_max_bytes = inner
+                .take("last-max-bytes")
+                .map(|v| v.as_u64().context("`last-max-bytes` must be a byte count"))
                 .transpose()?;
             // Without `max`, the step asks for objects to exist; with it, `min` is 0.
             let min = match inner.take("min") {
@@ -2846,6 +2853,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 contains,
                 min,
                 max,
+                last_max_bytes,
                 within: opts.duration("eventually")?,
             }
         }
