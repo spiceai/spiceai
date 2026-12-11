@@ -102,6 +102,22 @@ where
     engine: Arc<dyn QueryEngine>,
 }
 
+/// The most candidates a generator is asked for when a filter is applied above its scan. It
+/// matches the search functions' own maximum (`MAX_SEARCH_LIMIT` in `runtime-search`).
+pub const FILTERED_CANDIDATE_POOL_LIMIT: usize = 10_000;
+
+/// The limit handed to a generator. A filter the generator cannot apply in its own scan is
+/// evaluated above it, so a generator capped at `candidate_limit` could return only rows the
+/// filter then drops. With a filter, the generator is asked for up to
+/// [`FILTERED_CANDIDATE_POOL_LIMIT`] rows, and `candidate_limit` is applied after the filter.
+fn generator_limit(candidate_limit: usize, has_filter: bool) -> usize {
+    if has_filter {
+        candidate_limit.max(FILTERED_CANDIDATE_POOL_LIMIT)
+    } else {
+        candidate_limit
+    }
+}
+
 fn candidate_pool_limit<A: CandidateAggregation>(
     aggregator: &A,
     generator_count: usize,
@@ -169,9 +185,18 @@ impl<A: CandidateAggregation> SearchPipeline<A> {
                 let mut columns = columns.clone();
                 columns.push(ident(g.value_projection_name()).alias(SEARCH_VALUE_COLUMN_NAME));
 
+                // `Exact` filter pushdown does not mean a generator filters before its own
+                // limit (the full-text `SearchQueryProvider` joins and filters base-table columns
+                // after it), so any filter widens the pool.
+                let candidates = g
+                    .search(
+                        query.clone(),
+                        Some(generator_limit(candidate_limit, !filters.is_empty())),
+                    )
+                    .context(SearchRequestConstructionSnafu)?;
+
                 let lp = construct_logical_plan(
-                    g.search(query.clone())
-                        .context(SearchRequestConstructionSnafu)?,
+                    candidates,
                     tbl,
                     columns,
                     filters,
@@ -392,6 +417,15 @@ pub(crate) mod tests {
     fn rrf_candidate_limit_is_widened_only_for_fusion() {
         assert_eq!(candidate_pool_limit(&ReciprocalRankFusion, 2, 10), 40);
         assert_eq!(candidate_pool_limit(&ReciprocalRankFusion, 1, 10), 10);
+    }
+
+    /// A filter evaluated above a generator's scan must not see only the top `candidate_limit`
+    /// rows, or a selective filter returns fewer rows than exist.
+    #[test]
+    fn generator_limit_is_widened_only_when_filtered() {
+        assert_eq!(generator_limit(5, false), 5);
+        assert_eq!(generator_limit(5, true), FILTERED_CANDIDATE_POOL_LIMIT);
+        assert_eq!(generator_limit(40_000, true), 40_000);
     }
 
     #[test]
