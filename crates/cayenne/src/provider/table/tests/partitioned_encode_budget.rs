@@ -263,6 +263,22 @@ fn budget_permits() -> (u64, u64, u64) {
     )
 }
 
+/// Require nextest's process isolation before installing the process-wide
+/// encode budget.
+///
+/// nextest runs every test in its own process; plain `cargo test` runs a
+/// binary's tests on threads of one process, where every neighbouring test's
+/// write would take its encoders from the budget this test installs, and this
+/// test's write would be granted fewer than it counts on.
+fn require_process_per_test(why: &str) {
+    assert!(
+        std::env::var("NEXTEST_EXECUTION_MODE").as_deref() == Ok("process-per-test"),
+        "{why}, so it must run in a process of its own. Run it with \
+         `cargo nextest run -p cayenne <test name>`: plain `cargo test` runs \
+         every test in the binary on threads of one process"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partitioned_write_keeps_open_only_the_files_its_encode_permits_pay_for() {
     struct InstalledBudget;
@@ -271,6 +287,7 @@ async fn a_partitioned_write_keeps_open_only_the_files_its_encode_permits_pay_fo
             crate::provider::write_budget::clear_global_encode_budget();
         }
     }
+    require_process_per_test("This test installs the process-wide encode budget");
     // The encode ceiling is the process's CPU budget. Installed here, before
     // anything reads it, it does not depend on the host's cores; a process
     // that has already sized itself keeps its own, and the premise below
