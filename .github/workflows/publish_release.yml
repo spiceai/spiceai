@@ -156,6 +156,195 @@ jobs:
             echo "cuda=$(sum spiced_cuda_80_linux_x86_64.tar.gz)"
           } | tee -a "$GITHUB_OUTPUT"
 
+  # A run on trunk, or with the full CI roles, runs a release's spiced only once
+  # .github/release-digests.json records it, and only a reviewed trunk change edits that file.
+  # This opens the change, from the published release's attested SHA256SUMS. A pull request
+  # this job's token opens starts no workflow, so its checks run once a maintainer updates or
+  # reopens it.
+  record-digests:
+    name: Record v${{ inputs.release_version }} for trunk's checks
+    needs: [resolve, publish]
+    # A release candidate (`X.Y.Z-rc.N`) is never recorded: no check runs one.
+    if: ${{ !contains(inputs.release_version, '-') }}
+    runs-on: ubuntu-24.04
+    environment: secret-free
+    timeout-minutes: 10
+    permissions:
+      contents: write        # pushes the pull request's branch
+      pull-requests: write   # opens it
+      attestations: read     # SHA256SUMS's build attestation
+    steps:
+      # The trunk branch by its full name: a tag may be called `trunk` too.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/trunk
+          persist-credentials: false
+
+      # A version without release notes is published as a pre-release (get_release_version.py),
+      # and the cold-start baseline and `X.Y.x` resolve among the recorded releases, so only a
+      # release GitHub shows as published and final is recorded.
+      - name: Check that the release is a full release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          state="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
+            --jq 'if .isDraft then "a draft" elif .isPrerelease then "a pre-release" else "full" end')"
+          if [ "$state" != full ]; then
+            echo "::notice::$RELEASE_TAG is $state on GitHub, so it is not recorded, and trunk's checks do not run it."
+            echo "record=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "record=true" >> "$GITHUB_OUTPUT"
+
+      - name: Download SHA256SUMS
+        if: steps.release.outputs.record == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir "$RUNNER_TEMP/release"
+
+      - name: Verify SHA256SUMS's build attestation
+        if: steps.release.outputs.record == 'true'
+        uses: $/.github/actions/verify-attestation
+        with:
+          file: ${{ runner.temp }}/release/SHA256SUMS
+          release: 'true'
+          source-commit: ${{ needs.resolve.outputs.commit }}
+
+      - name: Open the pull request that records the release
+        if: steps.release.outputs.record == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Never fall back to an interactive prompt; fail fast if the push is refused.
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          sums="$RUNNER_TEMP/release/SHA256SUMS"
+          # The trunk commit checked out, by its SHA: a tag may be called `trunk` too.
+          trunk_sha="$(git rev-parse HEAD)"
+          python3 .github/scripts/record_release_digests.py --tag "$RELEASE_TAG" --sums "$sums"
+          if git diff --quiet -- .github/release-digests.json; then
+            echo "$RELEASE_TAG is already recorded on trunk."
+            exit 0
+          fi
+          branch="release-digests/$RELEASE_TAG"
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          remote_git() { git -c credential.helper='' -c credential.interactive=false "$@"; }
+          # A pull request as GitHub has it now: its head commit, its state, and its base branch.
+          pr_now() {
+            gh pr view "$1" --repo "$GITHUB_REPOSITORY" --json headRefOid,state,baseRefName \
+              --jq '"\(.headRefOid) \(.state) \(.baseRefName)"'
+          }
+          # Anyone who can push to this repository can push this branch, so a commit on it is used
+          # only when the pull request it heads changes exactly what this job changes: one commit,
+          # on a trunk commit, that records this release in the digests file and changes nothing
+          # else. Prints why a commit is not that, and nothing when it is.
+          why_not_the_recording() {
+            local commit="$1" ids parent expected status
+            read -r -a ids <<<"$(git rev-list --parents -n 1 "$commit")"
+            if [ "${#ids[@]}" -ne 2 ]; then
+              echo "$commit is not one commit on another"
+              return
+            fi
+            parent="${ids[1]}"
+            if [ "$(git diff --name-only --no-renames "$parent" "$commit")" != .github/release-digests.json ]; then
+              echo "$commit changes files other than .github/release-digests.json"
+              return
+            fi
+            # Both read the file's bytes, never its mode, so a link or an executable passes them.
+            if [ "$(git ls-tree "$commit" .github/release-digests.json | cut -d ' ' -f 1-2)" != "100644 blob" ]; then
+              echo "$commit makes .github/release-digests.json something other than a regular file"
+              return
+            fi
+            expected="$RUNNER_TEMP/expected-release-digests.json"
+            if ! git show "$parent:.github/release-digests.json" > "$expected" \
+              || ! python3 .github/scripts/record_release_digests.py --tag "$RELEASE_TAG" --sums "$sums" \
+                --digests "$expected" > /dev/null \
+              || ! git show "$commit:.github/release-digests.json" | cmp -s - "$expected"; then
+              echo "$commit changes .github/release-digests.json other than recording $RELEASE_TAG from its SHA256SUMS"
+              return
+            fi
+            # A pull request shows the changes since its merge base with trunk, so the parent must be on trunk.
+            if ! status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$parent...$trunk_sha" --jq .status)"; then
+              echo "::error::Could not compare $parent with trunk ($trunk_sha) on GitHub (the error above says why). Run this job again." >&2
+              exit 1
+            fi
+            if [ "$status" != identical ] && [ "$status" != ahead ]; then
+              echo "$commit is not on trunk: its parent $parent is not in the history of trunk at $trunk_sha"
+            fi
+          }
+          # A retry finds what an earlier attempt left: its pull request, or its branch, pushed
+          # before `gh pr create` failed. A new commit pushed over that branch would be refused.
+          # `--head` also matches a fork's branch of the same name, which is not this job's.
+          commit=""
+          # Its own assignment, so a failed lookup stops the job instead of reading as no branch.
+          pushed="$(remote_git ls-remote --heads "$remote" "refs/heads/$branch")"
+          # ls-remote matches the pattern against the end of each name, so keep only the branch itself.
+          pushed="$(awk -v ref="refs/heads/$branch" '$2 == ref' <<<"$pushed")"
+          if [ -n "$pushed" ]; then
+            remote_git fetch -q --depth 2 "$remote" "+refs/heads/$branch:refs/remotes/pushed/$branch"
+            commit="$(git rev-parse "refs/remotes/pushed/$branch")"
+          fi
+          open="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base trunk --state open \
+            --json url,headRefOid,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository == false)][0] // empty | "\(.url) \(.headRefOid)"')"
+          if [ -n "$open" ]; then
+            read -r url head <<<"$open"
+            if [ "$head" != "$commit" ]; then
+              why="its head $head is not the tip of $branch (${commit:-no branch})"
+            else
+              why="$(why_not_the_recording "$head")"
+            fi
+            if [ -n "$why" ]; then
+              echo "::error::Pull request $url is open from $branch, but it does not only record $RELEASE_TAG: $why. Close it and delete the branch, then run this job again."
+              exit 1
+            fi
+            # The pull request can change while it is checked, so it counts only as it was checked:
+            # at that commit, still open, and still against trunk.
+            now="$(pr_now "$url")"
+            if [ "$now" != "$head OPEN trunk" ]; then
+              echo "::error::Pull request $url changed while this job checked it: it was open against trunk at $head, and is now $now (head, state, base). Close it and delete the branch, then run this job again."
+              exit 1
+            fi
+            echo "The pull request that records $RELEASE_TAG is already open: $url"
+            exit 0
+          fi
+          if [ -n "$commit" ]; then
+            why="$(why_not_the_recording "$commit")"
+            if [ -n "$why" ]; then
+              echo "::error::Branch $branch exists, but it does not only record $RELEASE_TAG: $why. Delete the branch, then run this job again."
+              exit 1
+            fi
+            echo "Opening the pull request from $branch, which an earlier attempt pushed."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git switch -c "$branch"
+            git add .github/release-digests.json
+            git commit -q -m "ci: record $RELEASE_TAG's spiced digests"
+            commit="$(git rev-parse HEAD)"
+            remote_git push -q "$remote" "HEAD:refs/heads/$branch"
+          fi
+          url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base trunk --head "$branch" \
+            --title "ci: record $RELEASE_TAG's spiced digests" \
+            --body "Records the spiced archive digests of $RELEASE_TAG from its attested SHA256SUMS in .github/release-digests.json, so trunk's upgrade scripts and benchmarks can run it. Opened by publish_release run $GITHUB_RUN_ID.")"
+          # The branch can move between the check above and the pull request, so the pull request
+          # stays open only at the commit this job pushed or checked.
+          now="$(pr_now "$url")"
+          read -r head _ <<<"$now"
+          if [ "$head" != "$commit" ]; then
+            gh pr close "$url" --repo "$GITHUB_REPOSITORY" \
+              --comment "Closed by publish_release run $GITHUB_RUN_ID: $branch moved to $head while this pull request was opened from $commit, which records $RELEASE_TAG."
+            echo "::error::$branch moved to $head while this job opened $url from $commit, so this job closed it. Delete the branch, then run this job again."
+            exit 1
+          fi
+          if [ "$now" != "$commit OPEN trunk" ]; then
+            echo "::error::Pull request $url, opened from $commit, is now $now (head, state, base), not open against trunk. Reopen it against trunk, or close it and delete the branch, then run this job again."
+            exit 1
+          fi
+          echo "Opened $url, which records $RELEASE_TAG."
+
   install-site:
     environment: secret-free
     name: Check install.spiceai.org

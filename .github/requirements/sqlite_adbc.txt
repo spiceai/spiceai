@@ -1,0 +1,66 @@
+# The SQLite ADBC driver setup-sqlite-adbc installs for spicescript's SQLite oracle.
+#
+# Every package and dependency at an exact version, with the SHA-256 of each file PyPI serves
+# for it, installed as
+#   "$RUNNER_TEMP/spicescript-sqlite/bin/python" -m pip install --require-hashes --only-binary=:all: -r .github/requirements/sqlite_adbc.txt
+# so pip installs these files and nothing else. To change it, regenerate the whole file:
+#   printf 'adbc-driver-sqlite==1.12.0\n' | uv pip compile - --universal --generate-hashes --no-header \
+#     --no-annotate --python-version 3.12 --exclude-newer <a date two weeks back>
+# (--exclude-newer keeps each dependency to a release at least two weeks old.)
+adbc-driver-manager==1.13.0 \
+    --hash=sha256:051147056936bcec489c59c859162a4bf17cb6280efc5b75f63e70b2ac4250bf \
+    --hash=sha256:0cec917f7b46667e255842dc8d1f174125faac85951a7777527befd545fb4b6c \
+    --hash=sha256:17a0552d198105dd15b39a93d20e8eda79916e747d74cd49868282f447c8a88f \
+    --hash=sha256:18f03c51b73ffcafe16d98fd537a6417df5171043147e59fc781373d2290ffa9 \
+    --hash=sha256:19bf47dbeaa654c694831d7ef538a027fef7785d62d8860eebd5f24eeeae7463 \
+    --hash=sha256:1bb5a9787d3cfe88193b5d82bd866c3060c198fea3f36918797f4af80561920d \
+    --hash=sha256:20231b8c38fef43719e3fc901a16f7dcf1cebe5869618242b31dca44879b78fd \
+    --hash=sha256:26c6c125ba569a4f269d4d2c9e462b9de08b7c3d7fec931fe17e0b750ace3b6d \
+    --hash=sha256:2da4174cec7d52269d144a847e60e6c80d7b28317764d204b436be4ed7fd294e \
+    --hash=sha256:2e5444a944e3c17c778601e35e83902e26d9571e77ca132b61f264c78346a06c \
+    --hash=sha256:3ce8256a35e68420fab5e19830b6051578828c7774f10500abae7edc61ec0d3a \
+    --hash=sha256:424a902361f0ad8833437a726407f91c849173aa8dcf4b04de5a72602293bf30 \
+    --hash=sha256:46776b55bddb98d37908bc4809a4567f6f897f97d1a79bf4ab0889bcab4ef585 \
+    --hash=sha256:47e225d206d0d5f82d32d1ad0985ddf4984168479ecfcff21cb82fc5bb36ec5a \
+    --hash=sha256:487ae59fa53521dd040f78449032a92f460349a67c2daf3606a80c2410487d42 \
+    --hash=sha256:5d1b71b6faa58ab970c67e6992eee0a0e617d1a2f35d1bd1095d6c4c4dea1e3b \
+    --hash=sha256:624bef3b9949e7038ff451ce3c08df20e0738da23c0d1037834c0ee4426ea305 \
+    --hash=sha256:685cc3b2689a7f16f1c79f9423a6ec1694d1663cb0257aec2006546f294379ce \
+    --hash=sha256:68fcb9e8b12bb18171b775e389fea8228b315b344d7b9454a9c350e1cd17e28d \
+    --hash=sha256:6c34be6fb94c81614ae2eafbf984428657cc8d694ee73503aa5c74f88a44e776 \
+    --hash=sha256:72d616e43d03b735e4000b653307531a2d1820f1f7e0ce949656f0ab939bd53e \
+    --hash=sha256:7699696b6388fb7e0e69b84627a28bdfe988d144d45649102859a0f07aeb0223 \
+    --hash=sha256:76f3addf8f4a25937b4d4dd3aa581b436c60c248123a094353d3293ee3405454 \
+    --hash=sha256:7a4caf0a2edcee471f3bf2e92f31c8df62a6facf6ceee51d9d6d3ea9b6f10aec \
+    --hash=sha256:7b25f59a849b53391e22af1fd2a83d7ca36e171a89f52c88a240445764b3d694 \
+    --hash=sha256:7e76996b5adb33f918d2fb8480f2f8da333fe2f6d99c2ade5b2d6deb63ecf1eb \
+    --hash=sha256:7f019e7cf4fdd85d890d94934de3912416b23028fcd256cac54d34a81ad2f2a6 \
+    --hash=sha256:82c90861896653c2cbc39f74f0261c0bb0c2862a2ceee60f29744df6e18da175 \
+    --hash=sha256:914e2dbb42d31763af97b472e23b99b5888681e8485d8931a776a4662dfae049 \
+    --hash=sha256:b81819bd35fb47b59757ab075041e326ec278ddaec33f75b6baadf11be1bc066 \
+    --hash=sha256:bd1d240663870aa4bf15efb4c789d8a71faa8a81fa8ee704975b0bfb2cad4f1a \
+    --hash=sha256:c1420b860c87679757058bda49b64a56e7f61e968eb6568a853e1d52356d44b3 \
+    --hash=sha256:c5c59cb30aaff7bb1e4da95f6d92c4949532233174ba8d59b1b96102facddbfb \
+    --hash=sha256:ca595a044fabbb083d82c61c20ffea8614ac7568ed3d6978ac1c48f026e7789c \
+    --hash=sha256:cad5bfa4f930c737cb2505c3888e091fa64bc2d628a3e2aadef307e5d50d47f7 \
+    --hash=sha256:cf0ebd3d6082399f904863c88c5b49f5f8e6026f057bac2ebb1a9a2206325569 \
+    --hash=sha256:d0c0dbd225cd670722929fd72178498d4104f16b95db390a372a7bea9ada39a0 \
+    --hash=sha256:d7c8d9a07c99235475c68581cacaa03ee04b31d50440930321dde69c9d47a1bb \
+    --hash=sha256:d961fc26536092500ef9f2333d1113e8954a67fcffb08148296b0238d35b4206 \
+    --hash=sha256:f5e85accd23f8665ba5381bbb99d655fa3728f4e998e1f3c8821b8f1b5476211 \
+    --hash=sha256:f851a4244edd2bf0fd33167cdb0d142963c089e53a720f42e550752b38c328c6 \
+    --hash=sha256:fa07d0453c0a1022f4ab5490dc1795372799f994424cb8fd6fb274eda8fffb2e \
+    --hash=sha256:fbb20b36d7dd23913e3bebd4b37499f4130c38a291150ba57205c25531782775
+adbc-driver-sqlite==1.12.0 \
+    --hash=sha256:0982bfc06158c2140b5c490b1a1325019c827b158f8432a30d49c8a0c18533ad \
+    --hash=sha256:18466a2f0c14f94cb0b17818157cc14ed6b93aef0a48ef648de945e9bac1540d \
+    --hash=sha256:2d5b3e9d0b5dbc66324b0ccf2ded886e3781f901be986892d319529b05536d3b \
+    --hash=sha256:3005a80bedf6624c6856da98037ea943a791aa8e82dad458259e0558be32912c \
+    --hash=sha256:5a81f53791e4aec69afbf8f77dac6acf48749fd84684e86601eafdd36d2eb7c3 \
+    --hash=sha256:c987d03e3f4850e57f218c8a0b9d224209123af642469ee1f36901c5a51725bd
+importlib-resources==7.1.0 \
+    --hash=sha256:0722d4c6212489c530f2a145a34c0a7a3b4721bc96a15fada5930e2a0b760708 \
+    --hash=sha256:1bd7b48b4088eddb2cd16382150bb515af0bd2c70128194392725f82ad2c96a1
+typing-extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8 \
+    --hash=sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5
