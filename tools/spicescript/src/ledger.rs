@@ -524,7 +524,11 @@ fn known_failing_group(dir: &Path) -> Option<String> {
 /// The broad kind of a failure, for reading the ledger.
 pub fn kind(message: &str) -> String {
     let first = message.lines().next().unwrap_or_default();
-    let kind = if first.contains("disagree") {
+    // Before the rest: a rejection's text is the engine's, which may itself
+    // say a schema "differs".
+    let kind = if first.starts_with("Spice rejected") {
+        "error"
+    } else if first.contains("disagree") {
         "disagreement"
     } else if first.contains("differs")
         || first.contains("Mismatch")
@@ -1201,6 +1205,22 @@ mod tests {
             (1, 1),
             "a reload listing only part of its lines: {:?}",
             capped.problems()
+        );
+    }
+
+    #[test]
+    fn a_rejection_is_an_error_whatever_its_text_says() {
+        assert_eq!(
+            kind(
+                "Spice rejected it: Remote Substrait result schema differs from the planned schema"
+            ),
+            "error"
+        );
+        assert_eq!(
+            kind(
+                "answer differs from the expected one: RowCountMismatch { expected: 3, actual: 5 }"
+            ),
+            "wrong-answer"
         );
     }
 }
