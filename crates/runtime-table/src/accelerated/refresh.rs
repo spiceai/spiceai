@@ -773,19 +773,33 @@ fn time_format_mismatch_fix(data_type: &arrow::datatypes::DataType, format_key: 
     }
 }
 
+/// The format a time column is read with when its Spicepod sets none.
+const DEFAULT_TIME_FORMAT: TimeFormat = TimeFormat::Timestamp;
+
+/// The error for a time column whose data type does not match its format: `time_format` is the
+/// format the Spicepod sets, or `None` when it sets none and [`DEFAULT_TIME_FORMAT`] applies.
 fn time_format_mismatch_message(
     table_name: &str,
     column_name: &str,
-    time_format: TimeFormat,
+    time_format: Option<TimeFormat>,
     data_type: &arrow::datatypes::DataType,
     keys: TimeFormatConfigKeys,
 ) -> String {
+    let format_key = keys.format;
+    let configured = match time_format {
+        Some(format) => format!(
+            "`{format_key}` is configured as '{}'",
+            time_format_spicepod_name(format)
+        ),
+        None => format!(
+            "`{format_key}` is not set, so it defaults to '{}'",
+            time_format_spicepod_name(DEFAULT_TIME_FORMAT)
+        ),
+    };
     format!(
-        "`{column_key}` '{column_name}' in dataset '{table_name}' has data type '{data_type}', but `{format_key}` is configured as '{format}'. {fix} See: {TIME_FORMAT_DOCS}",
+        "`{column_key}` '{column_name}' in dataset '{table_name}' has data type '{data_type}', but {configured}. {fix} See: {TIME_FORMAT_DOCS}",
         column_key = keys.column,
-        format_key = keys.format,
-        format = time_format_spicepod_name(time_format),
-        fix = time_format_mismatch_fix(data_type, keys.format),
+        fix = time_format_mismatch_fix(data_type, format_key),
     )
 }
 
@@ -847,8 +861,7 @@ fn validate_time_format_for_column(
         return Ok(());
     }
 
-    let time_format = time_format.unwrap_or(TimeFormat::Timestamp);
-    if time_format_matches_data_type(data_type, time_format) {
+    if time_format_matches_data_type(data_type, time_format.unwrap_or(DEFAULT_TIME_FORMAT)) {
         return Ok(());
     }
 
@@ -4888,7 +4901,7 @@ mod tests {
             time_format_mismatch_message(
                 "events",
                 "ts",
-                TimeFormat::UnixSeconds,
+                Some(TimeFormat::UnixSeconds),
                 &DataType::Utf8,
                 TIME_COLUMN_FORMAT_KEYS,
             )
@@ -4920,7 +4933,7 @@ mod tests {
             time_format_mismatch_message(
                 "events",
                 "ts",
-                TimeFormat::UnixSeconds,
+                Some(TimeFormat::UnixSeconds),
                 &data_type,
                 TIME_COLUMN_FORMAT_KEYS,
             )
@@ -5030,7 +5043,7 @@ mod tests {
             time_format_mismatch_message(
                 "events",
                 "day",
-                TimeFormat::UnixSeconds,
+                Some(TimeFormat::UnixSeconds),
                 &DataType::Date32,
                 TIME_PARTITION_FORMAT_KEYS,
             )
@@ -5046,6 +5059,24 @@ mod tests {
         assert!(
             message.contains("`time_partition_column` 'day'"),
             "{message}"
+        );
+    }
+
+    /// A Spicepod that sets no `time_format` is not told it configured the default.
+    #[test]
+    fn test_validate_time_column_without_time_format_says_it_defaulted() {
+        let refresh = Refresh::new(RefreshMode::Append).time_column("ts".to_string());
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        )]));
+        let err = refresh
+            .validate_time_format("events", &schema)
+            .expect_err("the default `timestamp` format does not match a timestamptz column");
+        assert_eq!(
+            err.to_string(),
+            "`time_column` 'ts' in dataset 'events' has data type 'Timestamp(µs, \"UTC\")', but `time_format` is not set, so it defaults to 'timestamp'. Set `time_format` to `timestamptz`. See: https://spiceai.org/docs/reference/spicepod/datasets#time_format"
         );
     }
 

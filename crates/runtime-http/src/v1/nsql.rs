@@ -748,7 +748,7 @@ async fn handle_nsql_query(
                 // which mitigates model-mediated SQL injection on `/v1/nsql`.
                 let query_result = {
                     let mut builder = QueryBuilder::new(&cleaned_query, Arc::clone(&df))
-                        .read_only(true)
+                        .read_only_for_every_caller()
                         .cancellation_token(nsql_token.clone());
                     if let Some(ref allowlist) = table_allowlist_opt {
                         builder = builder.allow_tables(allowlist.clone());

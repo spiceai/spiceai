@@ -884,17 +884,28 @@ async fn run_step(
             contains,
             min,
             max,
+            last_max_bytes,
             within,
         } => {
             let namespace = namespace(instance, source)?;
-            let fits = |count: usize| count >= *min && max.is_none_or(|max| count <= max);
+            let counts = |count: usize| count >= *min && max.is_none_or(|max| count <= max);
+            // The last key in key order and its size, when a bound asks for it.
+            let last_fits = |last: Option<&(String, u64)>| {
+                last_max_bytes.is_none_or(|bound| last.is_some_and(|(_, size)| *size <= bound))
+            };
             let deadline = Instant::now() + within.unwrap_or_default();
             let found = loop {
-                let mut found = sources.get(source)?.list(&namespace, prefix).await?;
+                let mut found = if last_max_bytes.is_some() {
+                    sources.get(source)?.sizes(&namespace, prefix).await?
+                } else {
+                    let keys = sources.get(source)?.list(&namespace, prefix).await?;
+                    keys.into_iter().map(|key| (key, 0)).collect()
+                };
                 if let Some(contains) = contains {
-                    found.retain(|key| key.contains(contains.as_str()));
+                    found.retain(|(key, _)| key.contains(contains.as_str()));
                 }
-                if fits(found.len()) || Instant::now() >= deadline {
+                found.sort_unstable();
+                if (counts(found.len()) && last_fits(found.last())) || Instant::now() >= deadline {
                     break found;
                 }
                 tokio::time::sleep(POLL).await;
@@ -907,11 +918,24 @@ async fn run_step(
                 Some(max) => format!("{min} to {max}"),
                 None => format!("at least {min}"),
             };
+            let keys: Vec<&str> = found.iter().map(|(key, _)| key.as_str()).collect();
             ensure!(
-                fits(found.len()),
-                "expected {wanted} objects under '{prefix}'{matching} in '{source}', found {}: {found:?}",
+                counts(found.len()),
+                "expected {wanted} objects under '{prefix}'{matching} in '{source}', found {}: {keys:?}",
                 found.len()
             );
+            if let Some(bound) = last_max_bytes {
+                let Some((last, size)) = found.last() else {
+                    bail!(
+                        "expected the last object under '{prefix}'{matching} in '{source}' to be at most {bound} bytes, found no object"
+                    );
+                };
+                ensure!(
+                    *size <= *bound,
+                    "expected the last object under '{prefix}'{matching} in '{source}' to be at most {bound} bytes, found '{last}' of {size} bytes"
+                );
+                return Ok(format!(" ({} objects, last {size} bytes)", found.len()));
+            }
             return Ok(format!(" ({} objects)", found.len()));
         }
         Action::SampleObjects(s) => {
