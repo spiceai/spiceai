@@ -234,7 +234,7 @@ wait_health() {
       fi
     fi
     local code body curl_rc=0
-    code="$(curl -sS -o "${WORK}/health.body" -w '%{http_code}' --max-time 2 "$url")" || curl_rc=$?
+    code="$(curl -q --noproxy '*' -sS -o "${WORK}/health.body" -w '%{http_code}' --max-time 2 "$url")" || curl_rc=$?
     body="$(tr -d '\r' <"${WORK}/health.body" 2>/dev/null || true)"
     last="${code:-000} ${body}"
     if (( curl_rc == 0 )) && [[ "$code" == "200" ]]; then
@@ -259,7 +259,7 @@ wait_dataset_error() {
       fi
     fi
     local body curl_rc=0
-    body="$(curl -sS --max-time 5 "$url")" || curl_rc=$?
+    body="$(curl -q --noproxy '*' -sS --max-time 5 "$url")" || curl_rc=$?
     last="${curl_rc} ${body:0:200}"
     if (( curl_rc == 0 )); then
       if python3 - "$body" <<'PY'
@@ -336,14 +336,14 @@ cmd_doctor() {
   fi
   local code curl_rc=0
   : >"${WORK}/health.body"
-  code="$(curl -sS -o "${WORK}/health.body" -w '%{http_code}' --max-time 5 "http://${HTTP_ADDR}/health")" || curl_rc=$?
+  code="$(curl -q --noproxy '*' -sS -o "${WORK}/health.body" -w '%{http_code}' --max-time 5 "http://${HTTP_ADDR}/health")" || curl_rc=$?
   echo "doctor pid=${pid} exe=${exe} health=${code:-000}"
   if (( curl_rc != 0 )); then
     die "/health transport failed (curl=${curl_rc} http=${code:-000}) at ${HTTP_ADDR}"
   fi
   [[ "$code" == "200" ]] || die "/health is ${code:-000} at ${HTTP_ADDR}"
   local datasets
-  datasets="$(curl -sS --max-time 10 "http://${HTTP_ADDR}/v1/datasets?status=true")"
+  datasets="$(curl -q --noproxy '*' -sS --max-time 10 "http://${HTTP_ADDR}/v1/datasets?status=true")"
   python3 - "$datasets" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
@@ -364,7 +364,7 @@ drive_status() {
   mkdir -p "$EVIDENCE"
   local ev="${EVIDENCE}/${LABEL}"
   mkdir -p "$ev"
-  curl -sS --max-time 10 "http://${HTTP_ADDR}/v1/datasets?status=true" \
+  curl -q --noproxy '*' -sS --max-time 10 "http://${HTTP_ADDR}/v1/datasets?status=true" \
     >"${EVIDENCE}/${LABEL}-datasets.json"
   python3 - "$FAKE_KEY" "${EVIDENCE}/${LABEL}-datasets.json" "${EVIDENCE}/${LABEL}-summary.txt" <<'PY'
 import json, sys

@@ -45,7 +45,7 @@ The seeded spicepod has:
 
 Bind HTTP/Flight/metrics to ephemeral localhost ports when running two binaries at once. Capture stdout/stderr to `$WORK_DIR/spiced.log`. Record the pid.
 
-Never `pkill -f`. Ready is not an open port: launch succeeds when `spiced` has logged binding `--http`, `GET /health` answers, and the launched pid runs the binary given as `--spiced`. `--http` is an IPv4 address and port (`127.0.0.1:18490`), the form `spiced` logs. Pass the `spiced` binary itself (a symlink or hard link to it works), not a wrapper script: launch stops a process running anything else and fails. A launch that fails stops the source and `spiced` it started, so nothing is left to clean up. Plain `/v1/ready` is expected to stay `503` for this spicepod.
+Never `pkill -f`. Ready is not an open port: launch succeeds when `spiced` has logged binding `--http`, `GET /health` answers, the launched pid runs the binary given as `--spiced`, and that pid holds the listening socket (`/proc/net/tcp` on Linux, `lsof` on macOS). `--http` is one IPv4 address and port (`127.0.0.1:18490`), the form `spiced` logs; `0.0.0.0` is refused, because another process could answer on a more specific address of the same port. Requests skip proxies and `~/.curlrc` (`curl -q --noproxy '*'`). Pass the `spiced` binary itself (a symlink or hard link to it works), not a wrapper script: launch stops a process running anything else and fails. A launch that fails stops the source and `spiced` it started, so nothing is left to clean up. The source's request log goes to `$WORK_DIR/source.log`, so `launch` can be piped. Plain `/v1/ready` is expected to stay `503` for this spicepod.
 
 ### 2. Doctor
 
@@ -56,7 +56,7 @@ Never `pkill -f`. Ready is not an open port: launch succeeds when `spiced` has l
   --spiced target/debug/spiced
 ```
 
-Doctor requires `--http` to be the address `launch` used, the pid/identity to match before and after its requests, `/health` reachable, and `GET /v1/datasets?status=true` listing `nation` and `missing`. `/v1/ready` may be 503.
+Doctor requires `--http` to be the address a completed `launch` recorded, and the pid/identity to match and that pid to hold the listening socket before and after its requests (then every answer in between came from it), `/health` reachable, and `GET /v1/datasets?status=true` listing `nation` and `missing`. `/v1/ready` may be 503.
 
 ### 3. Drive
 
@@ -75,7 +75,7 @@ Poll once a second:
   --seconds 330
 ```
 
-`$LABEL` is `trunk` or `branch`. `--http` must be the address `launch` used, and the poll fails unless the launched `spiced` is the same process when it starts and ends. Default `--seconds` is 60; a flip-count claim needs 5+ minutes (330s) on the same spicepod before and after the change.
+`$LABEL` is `trunk` or `branch`. `--http` must be the address a completed `launch` recorded. The poll fails unless the launched `spiced` is the same process, holding the listening socket, when it starts and ends; its samples are then kept as `poll.rejected.csv`, not `poll.csv`, and no `summary.txt` is written. Default `--seconds` is 60; a flip-count claim needs 5+ minutes (330s) on the same spicepod before and after the change.
 
 ### 4. Evidence
 
@@ -85,7 +85,7 @@ Each label writes:
 
 - `spicepod.yaml` and `data/nation.csv`
 - `poll.csv` — one row per second: unix time, plain code, allow_unhealthy code, nation status, missing status
-- `summary.txt` — SHA, binary version, duration, flip counts, status timeline
+- `summary.txt` — `helper_git_head` (the helper checkout, not the binary), `binary_version` (from the running `spiced`'s own startup line, recorded at launch), duration, flip counts, status timeline. A new poll of a label first removes the files an earlier poll of it left.
 - `spiced.log`
 
 Expected after the sticky-failure fix:
@@ -116,7 +116,7 @@ Each side runs in a subshell with its own work dir and ports. An `EXIT` trap ins
 .agents/skills/verify-ready-allow-unhealthy/helpers/verify-ready-allow-unhealthy.sh cleanup --work "$WORK_DIR"
 ```
 
-Stops the two processes `launch` started, `spiced` and the failing source server. Each gets `TERM`, then `KILL` if it is still running, and only while its pid, executable and start time match what `launch` recorded; the match is checked again before `KILL`. Leaves `$EVIDENCE_DIR` untouched.
+Stops the two processes `launch` started, `spiced` and the failing source server. Each gets `TERM`, then `KILL` if it is still running, and only while its pid, executable and start time match what `launch` recorded; the match is checked again before `KILL`. A process that already exited is reported as such and not signalled. Leaves `$EVIDENCE_DIR` untouched.
 
 `launch` and `cleanup` take a lock on the work dir, and a second one on the same dir refuses instead of waiting. If a helper was killed while it held the lock, the refusal names `$WORK_DIR/.helper.lock`; remove it once no `launch` or `cleanup` is running there.
 

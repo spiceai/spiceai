@@ -39,11 +39,18 @@ child_alive() {
 # shell that launched: a die inside $(...) leaves it to that shell.
 rollback_launch() {
   [[ -n "$LAUNCH_CHILDREN" && "$BASH_SUBSHELL" == "$LAUNCH_SUBSHELL" ]] || return 0
-  local entry pid start i survived=""
+  local entry pid start i survived="" unverified=""
   while IFS= read -r entry; do
     [[ -n "$entry" ]] || continue
     pid="${entry%%|*}"
     start="${entry#*|}"
+    if [[ -z "$start" ]]; then
+      # Its start time could not be read, so it cannot be told from a reused pid.
+      if kill -0 "$pid" 2>/dev/null && [[ "$(process_stat_field "$pid" 0)" != "Z" ]]; then
+        unverified="$unverified $pid"
+      fi
+      continue
+    fi
     child_alive "$pid" "$start" || continue
     kill "$pid" 2>/dev/null || true
     for i in $(seq 1 20); do
@@ -57,11 +64,14 @@ rollback_launch() {
     fi
   done <<< "$LAUNCH_CHILDREN"
   LAUNCH_CHILDREN=""
+  if [[ -n "$unverified" ]]; then
+    echo "error: launch could not read the start time of pid(s)$unverified, so it did not signal them; check them with ps -p" >&2
+  fi
   if [[ -n "$survived" ]]; then
     echo "error: launch could not stop pid(s)$survived; run cleanup --work $WORK" >&2
-    return 0
   fi
-  rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary" "$WORK/http.addr" \
+  [[ -z "$survived$unverified" ]] || return 0
+  rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary" "$WORK/spiced.version" "$WORK/http.addr" \
     "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)" "$WORK"/source.handshake.*
 }
 # On every exit: a set -e exit skips die.
@@ -156,6 +166,11 @@ source_identity_matches() {
 
 # Stops PID if CHECK (identity_matches or source_identity_matches) accepts it, checking
 # again before SIGKILL, so only a process verified at that moment is signalled.
+# Gone, or an unreaped zombie (kill -0 still succeeds for state Z).
+process_gone() {
+  [[ -z "$1" ]] || ! kill -0 "$1" 2>/dev/null || [[ "$(process_stat_field "$1" 0)" == "Z" ]]
+}
+
 stop_pid_if_ours() {
   local pid="$1" check="$2"
   [[ -n "$pid" ]] || return 0
@@ -208,7 +223,7 @@ start_failing_source() {
     die "source already running in $WORK (pid $old_pid); run cleanup first"
   fi
   rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)" "$WORK"/source.handshake.*
-  python3 - "$WORK/data/nation.csv" "$WORK/source.handshake" <<'PY' &
+  python3 - "$WORK/data/nation.csv" "$WORK/source.handshake" <<'PY' > "$WORK/source.log" 2>&1 &
 import os, pathlib, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -272,7 +287,6 @@ PY
   { [[ -s "$handshake" ]] && read -r src_pid src_port < "$handshake"; } || true
   rm -f "$handshake"
   if [[ "$src_pid" != "$py_pid" || ! "$src_port" =~ ^[0-9]+$ ]]; then
-    kill "$py_pid" 2>/dev/null || true
     die "source HTTP server (pid $py_pid) did not report its pid and port within 10s (got '${src_pid} ${src_port}')"
   fi
   write_source_identity "$py_pid"
@@ -355,14 +369,53 @@ identity_matches() {
   MATCHED_EXE="$got_exe"
 }
 
+# Probes go straight to the address: -q skips ~/.curlrc and --noproxy '*' any proxy
+# in the environment, either of which could answer in place of spiced.
 http_code() {
-  local url="$1"
-  curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "$url" || echo "000"
+  local url="$1" code
+  code="$(curl -q --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 2 "$url")" || true
+  echo "${code:-000}"
 }
 
 http_body() {
   local url="$1"
-  curl -sS --max-time 2 "$url" || true
+  curl -q --noproxy '*' -sS --max-time 2 "$url" || true
+}
+
+# Whether PID holds the listening TCP socket on ADDR (IPv4:port). While it does, no
+# other process accepts connections to ADDR, so an answer from ADDR came from PID.
+owns_listener() {
+  local pid="$1" addr="$2"
+  if [[ -d /proc/self ]]; then
+    python3 - "$pid" "${addr%:*}" "${addr##*:}" <<'PY'
+import os, socket, sys
+pid, ip, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+# /proc/net/tcp prints the local address as a host-order u32 and the port, in hex.
+want = "%08X:%04X" % (int.from_bytes(socket.inet_aton(ip), sys.byteorder), port)
+inodes = set()
+with open("/proc/net/tcp") as f:
+    next(f)
+    for line in f:
+        fields = line.split()
+        if fields[1] == want and fields[3] == "0A":
+            inodes.add("socket:[%s]" % fields[9])
+fds = "/proc/%s/fd" % pid
+try:
+    names = os.listdir(fds)
+except OSError:
+    sys.exit(1)
+for name in names:
+    try:
+        if os.readlink(os.path.join(fds, name)) in inodes:
+            sys.exit(0)
+    except OSError:
+        pass
+sys.exit(1)
+PY
+  else
+    require_cmd lsof
+    [[ "$(lsof -a -nP -p "$pid" -iTCP@"$addr" -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)" == "$addr" ]]
+  fi
 }
 
 dataset_status() {
@@ -420,11 +473,15 @@ cmd_launch() {
   # spiced logs the address it binds as IPv4:port; launch waits for that line.
   [[ "$HTTP_ADDR" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]+$ ]] || \
     die "--http must be an IPv4 address and port, such as 127.0.0.1:18490, not $HTTP_ADDR"
+  # On 0.0.0.0 another process can bind a more specific address on the same port and
+  # answer in place of spiced, while spiced still holds its own socket.
+  [[ "${HTTP_ADDR%:*}" != "0.0.0.0" ]] || \
+    die "--http must name one address, such as 127.0.0.1:${HTTP_ADDR##*:}, not 0.0.0.0"
 
   if [[ -f "$(pidfile)" ]] && identity_matches "$(cat "$(pidfile)" 2>/dev/null || true)"; then
     die "already running in $WORK (pid $(cat "$(pidfile)"))"
   fi
-  if curl -s -o /dev/null --max-time 2 "http://${HTTP_ADDR}/health"; then
+  if curl -q --noproxy '*' -s -o /dev/null --max-time 2 "http://${HTTP_ADDR}/health"; then
     die "something is already listening on $HTTP_ADDR"
   fi
 
@@ -433,8 +490,9 @@ cmd_launch() {
 
   local log
   log="$(logfile)"
-  # runtime-http logs the bind at info; a caller's SPICED_LOG must not hide it.
-  (cd "$WORK" && { [[ -z "${SPICED_LOG:-}" ]] || export SPICED_LOG="$SPICED_LOG,runtime::http=info"; } \
+  # spiced logs its version and runtime-http the bind at info; a caller's SPICED_LOG
+  # must not hide either.
+  (cd "$WORK" && { [[ -z "${SPICED_LOG:-}" ]] || export SPICED_LOG="$SPICED_LOG,spiced=info,runtime::http=info"; } \
     && exec "$SPICED" --telemetry-enabled=false \
     --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" . \
     > "$log" 2>&1) &
@@ -444,7 +502,6 @@ cmd_launch() {
   write_identity "$pid" "$SPICED"
   echo "$pid" > "$(pidfile)"
   echo "$SPICED" > "$WORK/spiced.binary"
-  echo "$HTTP_ADDR" > "$WORK/http.addr"
   local bound="HTTP listening on ${HTTP_ADDR//./\\.}([^0-9]|\$)"
 
   local deadline=$((SECONDS + 90))
@@ -463,6 +520,15 @@ cmd_launch() {
       # By now the child has exec'd: it must run the binary asked for.
       identity_matches "$pid" || \
         die "pid $pid answers /health but runs $(process_exe "$pid"), not $SPICED"
+      owns_listener "$pid" "$HTTP_ADDR" || \
+        die "/health on $HTTP_ADDR answered, but pid $pid does not hold its listening socket"
+      # The version as the running spiced reported it, not a later --version of a path
+      # that may since name another build.
+      local version
+      version="$(sed -n 's/.*Starting runtime \(.*\)$/\1/p' "$log" | head -n 1)"
+      echo "${version:-unknown: no startup line in spiced.log}" > "$WORK/spiced.version"
+      # Published last: doctor and poll accept only an address a launch completed.
+      echo "$HTTP_ADDR" > "$WORK/http.addr"
       echo "launched pid=$pid health=200 http=$HTTP_ADDR"
       LAUNCH_CHILDREN=""
       unlock_work
@@ -475,9 +541,10 @@ cmd_launch() {
   die "GET /health on $HTTP_ADDR never answered 200 within 90s (last=$health)"
 }
 
-# The address launch gave spiced, which spiced logged binding. doctor and poll accept
-# only that address, and check the recorded spiced before and after their requests:
-# while it runs it holds the port, so the answers came from it.
+# The address a completed launch recorded. doctor and poll accept only that address,
+# and check before and after their requests that the recorded spiced still runs and
+# holds its listening socket: then it held the socket throughout, so every answer in
+# between came from it.
 require_launched_endpoint() {
   local recorded
   recorded="$(cat "$WORK/http.addr" 2>/dev/null || true)"
@@ -494,6 +561,7 @@ cmd_doctor() {
   local pid
   pid="$(cat "$(pidfile)" 2>/dev/null || true)"
   identity_matches "$pid" || die "identity does not match pid in $WORK"
+  owns_listener "$pid" "$HTTP_ADDR" || die "spiced pid $pid does not hold the listening socket on $HTTP_ADDR"
   if [[ -n "$SPICED" ]]; then
     # Compare with the executable of the process just verified, not a second read of
     # the identity file.
@@ -513,7 +581,8 @@ cmd_doctor() {
   missing="$(dataset_status "$datasets" missing)"
   [[ "$nation" != "absent" && "$nation" != "unreadable" ]] || die "nation not listed ($nation)"
   [[ "$missing" != "absent" && "$missing" != "unreadable" ]] || die "missing not listed ($missing)"
-  identity_matches "$pid" || die "spiced pid $pid exited or changed while doctor ran"
+  { identity_matches "$pid" && owns_listener "$pid" "$HTTP_ADDR"; } || \
+    die "spiced pid $pid exited, changed, or released $HTTP_ADDR while doctor ran"
   echo "doctor ok health=$health ready=$ready nation=$nation missing=$missing"
 }
 
@@ -527,9 +596,12 @@ cmd_poll() {
   local poll_pid
   poll_pid="$(cat "$(pidfile)" 2>/dev/null || true)"
   identity_matches "$poll_pid" || die "identity does not match pid in $WORK"
+  owns_listener "$poll_pid" "$HTTP_ADDR" || die "spiced pid $poll_pid does not hold the listening socket on $HTTP_ADDR"
   mkdir -p "$EVIDENCE/$LABEL"
   local dest="$EVIDENCE/$LABEL"
   dest="$(cd "$dest" && pwd)"
+  # Nothing from an earlier poll of this label may sit beside this one's samples.
+  rm -f "$dest/summary.txt" "$dest/poll.csv" "$dest/poll.rejected.csv" "$dest/spiced.log" "$dest/spiced.log.start"
   cp "$WORK/spicepod.yaml" "$dest/spicepod.yaml"
   mkdir -p "$dest/data"
   cp "$WORK/data/"* "$dest/data/"
@@ -542,10 +614,8 @@ cmd_poll() {
   if [[ -n "$repo" ]]; then
     sha="$(git -C "$repo" rev-parse HEAD 2>/dev/null || true)"
   fi
-  local version=""
-  if [[ -f "$WORK/spiced.binary" ]]; then
-    version="$("$(cat "$WORK/spiced.binary")" --version 2>/dev/null | head -1 || true)"
-  fi
+  local version
+  version="$(cat "$WORK/spiced.version" 2>/dev/null || echo "unknown: no spiced.version in $WORK")"
 
   echo "unix,plain,allow_unhealthy,nation,missing" > "$dest/poll.csv"
   local prev_allow=""
@@ -580,7 +650,10 @@ cmd_poll() {
     prev_allow="$allow"
     sleep 1
   done
-  identity_matches "$poll_pid" || die "spiced pid $poll_pid exited or changed during the poll; its samples are not evidence"
+  if ! { identity_matches "$poll_pid" && owns_listener "$poll_pid" "$HTTP_ADDR"; }; then
+    mv "$dest/poll.csv" "$dest/poll.rejected.csv"
+    die "spiced pid $poll_pid exited, changed, or released $HTTP_ADDR during the poll; its samples, in $dest/poll.rejected.csv, are not evidence"
+  fi
 
   if [[ -f "$(logfile)" ]]; then
     cp "$(logfile)" "$dest/spiced.log"
@@ -588,7 +661,7 @@ cmd_poll() {
 
   {
     echo "label=$LABEL"
-    echo "git_head=${sha}"
+    echo "helper_git_head=${sha}"
     echo "binary_version=${version}"
     echo "http=$HTTP_ADDR"
     echo "seconds=$SECONDS_N"
@@ -630,15 +703,23 @@ cmd_cleanup() {
   if [[ -f "$(pidfile)" ]]; then
     local pid
     pid="$(cat "$(pidfile)")"
-    stop_pid_if_ours "$pid" identity_matches || \
-      echo "cleanup: identity mismatch; not signalling pid $pid" >&2
+    if process_gone "$pid"; then
+      echo "cleanup: spiced pid $pid already exited"
+    else
+      stop_pid_if_ours "$pid" identity_matches || \
+        echo "cleanup: pid $pid is not the spiced launched here (identity mismatch); not signalling it" >&2
+    fi
   fi
-  rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary" "$WORK/http.addr"
+  rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary" "$WORK/spiced.version" "$WORK/http.addr"
   if [[ -f "$(source_pidfile)" ]]; then
     local src_pid
     src_pid="$(cat "$(source_pidfile)")"
-    stop_pid_if_ours "$src_pid" source_identity_matches || \
-      echo "cleanup: source identity mismatch; not signalling pid $src_pid" >&2
+    if process_gone "$src_pid"; then
+      echo "cleanup: source pid $src_pid already exited"
+    else
+      stop_pid_if_ours "$src_pid" source_identity_matches || \
+        echo "cleanup: pid $src_pid is not the source launched here (identity mismatch); not signalling it" >&2
+    fi
   fi
   rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)"
   rm -rf "$WORK/.spice"

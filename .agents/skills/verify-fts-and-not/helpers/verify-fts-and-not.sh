@@ -13,13 +13,29 @@ json_count() {
   python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d) if isinstance(d, list) else d)'
 }
 
-json_ids() {
-  python3 -c 'import json,sys; rows=json.load(sys.stdin); print(",".join(str(r["id"]) for r in rows))'
+# Rows of a /v1/sql answer, or `error: ...` when the body is not a list of row objects
+# with the column (an error object from spiced, or not JSON).
+json_rows() {
+  python3 -c '
+import json, sys
+column, mode = sys.argv[1], sys.argv[2]
+raw = sys.stdin.read()
+try:
+    rows = json.loads(raw)
+except ValueError:
+    print("error: not JSON: " + " ".join(raw.split())[:160]); sys.exit(0)
+if not isinstance(rows, list) or not all(isinstance(r, dict) and column in r for r in rows):
+    print("error: " + " ".join(json.dumps(rows).split())[:160]); sys.exit(0)
+if mode == "first":
+    print(rows[0][column] if rows else "missing")
+else:
+    print(",".join(str(r[column]) for r in rows))
+' "$1" "$2"
 }
 
-json_n() {
-  python3 -c 'import json,sys; rows=json.load(sys.stdin); print(rows[0]["n"] if rows else "missing")'
-}
+json_ids() { json_rows id all; }
+
+json_n() { json_rows n first; }
 
 # Sorted ids from a /v1/search body, one per result, duplicates kept. Each result
 # carries `id` in `primary_key` (the FTS `row_id`) or in `data` (`additional_columns`).
@@ -51,7 +67,7 @@ print(",".join(str(i) for i in sorted(ids)))
 
 sql() {
   local q="$1"
-  curl -sS --max-time 30 -X POST "$URL/v1/sql" \
+  curl -q --noproxy '*' -sS --max-time 30 -X POST "$URL/v1/sql" \
     -H 'Content-Type: application/json' -H 'Accept: application/json' \
     --data-binary "$(python3 -c 'import json,sys; print(json.dumps({"sql": sys.argv[1]}))' "$q")"
 }
@@ -60,7 +76,7 @@ search() {
   local text="$1"
   local body
   body="$(python3 -c 'import json,sys; print(json.dumps({"text": sys.argv[1], "datasets": ["docs"], "limit": 100, "additional_columns": ["id"]}))' "$text")"
-  curl -sS --max-time 30 -X POST "$URL/v1/search" \
+  curl -q --noproxy '*' -sS --max-time 30 -X POST "$URL/v1/search" \
     -H 'Content-Type: application/json' -H 'Accept: application/json' \
     -w '\n%{http_code}' \
     --data-binary "$body"
@@ -124,7 +140,7 @@ YAML
     if [[ "$OWN_WORK_DIR" == 1 && "${KEEP:-0}" != 1 ]]; then rm -rf "$WORK_DIR"; fi
   }
   trap cleanup EXIT
-  if curl -s -o /dev/null --max-time 2 "http://$HTTP_ADDR/v1/ready"; then
+  if curl -q --noproxy '*' -s -o /dev/null --max-time 2 "http://$HTTP_ADDR/v1/ready"; then
     echo "something is already listening on $HTTP_ADDR; stop it or set HTTP_ADDR"; exit 2
   fi
   (cd "$WORK_DIR" && exec "$SPICED" --telemetry-enabled=false \
@@ -139,7 +155,7 @@ YAML
   ready=0
   deadline=$((SECONDS + 90))
   while (( SECONDS < deadline )); do
-    if [[ "$(curl -s --max-time 2 "$URL/v1/ready" || true)" == "ready" ]]; then ready=1; break; fi
+    if [[ "$(curl -q --noproxy '*' -s --max-time 2 "$URL/v1/ready" || true)" == "ready" ]]; then ready=1; break; fi
     kill -0 "$PID" 2>/dev/null || { echo "spiced exited"; tail -n 40 "$WORK_DIR/spiced.log"; exit 1; }
     sleep 1
   done
@@ -176,8 +192,8 @@ sql_case() {
   local count_sql="SELECT COUNT(*) AS n FROM text_search(docs, '$query', $column)"
   local ids_sql="SELECT id FROM text_search(docs, '$query', $column) ORDER BY id"
   local n ids verdict=""
-  n="$(sql "$count_sql" | json_n)"
-  ids="$(sql "$ids_sql" | json_ids)"
+  n="$(sql "$count_sql" | json_n)" || n="error: the request failed"
+  ids="$(sql "$ids_sql" | json_ids)" || ids="error: the request failed"
   if [[ -n "$want" ]]; then
     local want_n
     want_n="$(printf '%s' "$want" | awk -F, '{print NF}')"

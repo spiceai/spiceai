@@ -394,7 +394,7 @@ wait_ready() {
     fi
     local code body
     local curl_rc=0
-    code="$(curl -sS -o "${WORK}/ready.body" -w '%{http_code}' --max-time 2 "$url")" || curl_rc=$?
+    code="$(curl -q --noproxy '*' -sS -o "${WORK}/ready.body" -w '%{http_code}' --max-time 2 "$url")" || curl_rc=$?
     body="$(tr -d '\r' <"${WORK}/ready.body" 2>/dev/null || true)"
     last="${code:-000} ${body}"
     if (( curl_rc == 0 )) && [[ "$code" == "200" && "$body" == "ready" ]]; then
@@ -464,7 +464,7 @@ cmd_doctor() {
   : >"${WORK}/ready.body"
   # `%{http_code}` is already `000` on a transport failure. `|| echo 000`
   # concatenates to `000000`, which is not `000` and would accept doctor.
-  code="$(curl -sS -o "${WORK}/ready.body" -w '%{http_code}' --max-time 5 "http://${HTTP_ADDR}/v1/ready")" || curl_rc=$?
+  code="$(curl -q --noproxy '*' -sS -o "${WORK}/ready.body" -w '%{http_code}' --max-time 5 "http://${HTTP_ADDR}/v1/ready")" || curl_rc=$?
   body="$(tr -d '\r' <"${WORK}/ready.body" 2>/dev/null || true)"
   echo "doctor pid=${pid} exe=${exe} ready=${code:-000} ${body}"
   if (( curl_rc != 0 )); then
@@ -472,7 +472,7 @@ cmd_doctor() {
   fi
   [[ -n "${code}" && "${code}" != "000" ]] || die "/v1/ready is unreachable at ${HTTP_ADDR}"
   local datasets
-  datasets="$(curl -sS --max-time 10 "http://${HTTP_ADDR}/v1/datasets?status=true")"
+  datasets="$(curl -q --noproxy '*' -sS --max-time 10 "http://${HTTP_ADDR}/v1/datasets?status=true")"
   python3 - "$datasets" <<'PY'
 import json, sys
 needed = {"csv_fed", "csv_acc", "json_fed", "json_acc", "json_array_fed", "json_array_acc", "json_ptr_fed", "json_ptr_acc"}
@@ -498,7 +498,7 @@ sql_query() {
   local code
   # Write the artifact first so a transport or HTTP failure still leaves
   # the request, status, headers, and body for evidence.
-  code="$(curl -sS -D "$headers" -o "$body" -w '%{http_code}' --max-time 30 \
+  code="$(curl -q --noproxy '*' -sS -D "$headers" -o "$body" -w '%{http_code}' --max-time 30 \
     -H "Content-Type: text/plain" \
     -H "Accept: application/json" \
     --data-binary "$sql" \
@@ -558,7 +558,7 @@ PY
 
 datasets_status() {
   local out="$1"
-  curl -sS --max-time 10 "http://${HTTP_ADDR}/v1/datasets?status=true" >"$out"
+  curl -q --noproxy '*' -sS --max-time 10 "http://${HTTP_ADDR}/v1/datasets?status=true" >"$out"
 }
 
 ready_capture() {
@@ -566,7 +566,7 @@ ready_capture() {
   local code body
   local curl_rc=0
   : >"${WORK}/ready.body"
-  code="$(curl -sS -o "${WORK}/ready.body" -w '%{http_code}' --max-time 5 "http://${HTTP_ADDR}/v1/ready")" || curl_rc=$?
+  code="$(curl -q --noproxy '*' -sS -o "${WORK}/ready.body" -w '%{http_code}' --max-time 5 "http://${HTTP_ADDR}/v1/ready")" || curl_rc=$?
   body="$(tr -d '\r' <"${WORK}/ready.body" 2>/dev/null || true)"
   if (( curl_rc != 0 )); then
     code="${code:-000}"
@@ -584,7 +584,7 @@ refresh_dataset() {
   # Write the artifact first so a transport or HTTP failure still leaves
   # the status and body for evidence.
   : >"${out}.body"
-  code="$(curl -sS -o "${out}.body" -w '%{http_code}' --max-time 15 \
+  code="$(curl -q --noproxy '*' -sS -o "${out}.body" -w '%{http_code}' --max-time 15 \
     -X POST "http://${HTTP_ADDR}/v1/datasets/${name}/acceleration/refresh")" || curl_rc=$?
   echo "${code:-000}" >"${out}.status"
   cat "${out}.body" >"${out}.body.txt"
@@ -616,7 +616,7 @@ dataset_refresh_fields() {
   body="$(marker_artifact datasets-status.body)"
   # Write the body first so a transport or HTTP failure still leaves it.
   : >"$body"
-  code="$(curl -sS -o "$body" -w '%{http_code}' --max-time 10 \
+  code="$(curl -q --noproxy '*' -sS -o "$body" -w '%{http_code}' --max-time 10 \
     "http://${HTTP_ADDR}/v1/datasets?status=true")" || curl_rc=$?
   if (( curl_rc != 0 )); then
     die "dataset status transport failed (curl=${curl_rc} http=${code:-000}) for ${name}"
@@ -660,7 +660,7 @@ sql_int() {
   local body
   body="$(marker_artifact "$artifact")"
   : >"$body"
-  code="$(curl -sS -o "$body" -w '%{http_code}' --max-time 15 \
+  code="$(curl -q --noproxy '*' -sS -o "$body" -w '%{http_code}' --max-time 15 \
     -H "Content-Type: text/plain" \
     -H "Accept: application/json" \
     --data-binary "$sql" \

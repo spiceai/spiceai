@@ -45,7 +45,7 @@ YAML
   trap cleanup EXIT
   # Refuse to start if something already answers on HTTP_ADDR: the results would come
   # from that process, not from the binary under test.
-  if curl -s -o /dev/null --max-time 2 "http://$HTTP_ADDR/v1/ready"; then
+  if curl -q --noproxy '*' -s -o /dev/null --max-time 2 "http://$HTTP_ADDR/v1/ready"; then
     echo "something is already listening on $HTTP_ADDR; stop it or set HTTP_ADDR"; exit 2
   fi
   (cd "$WORK_DIR" && exec "$SPICED" --telemetry-enabled=false \
@@ -58,7 +58,7 @@ YAML
   deadline=$((SECONDS + 90))
   while (( SECONDS < deadline )); do
     # Bounded, so a listener that accepts but never answers cannot stall the 90s timeout.
-    if [[ "$(curl -s --max-time 2 "$URL/v1/ready" || true)" == "ready" ]]; then ready=1; break; fi
+    if [[ "$(curl -q --noproxy '*' -s --max-time 2 "$URL/v1/ready" || true)" == "ready" ]]; then ready=1; break; fi
     kill -0 "$PID" 2>/dev/null || { echo "spiced exited"; tail -n 20 "$WORK_DIR/spiced.log"; exit 1; }
     sleep 1
   done
@@ -69,7 +69,7 @@ EP="$URL/v1/datasets/$DATASET/acceleration/refresh"
 run() {
   local label="$1"; shift
   local out
-  out="$(curl -sS --max-time 30 -X POST "$EP" "$@" -w $'\n%{http_code}')"
+  out="$(curl -q --noproxy '*' -sS --max-time 30 -X POST "$EP" "$@" -w $'\n%{http_code}')"
   printf '%-58s | HTTP %s | %s\n' "$label" "${out##*$'\n'}" "${out%$'\n'*}"
 }
 

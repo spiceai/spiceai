@@ -24,7 +24,7 @@ DATA=$W/data/events.parquet
 q() {
   local out code body
   running || { echo "query failed: spiced (pid ${PID:-none}) is not running" >&2; return 1; }
-  out=$(curl -sS --max-time 60 -w '\n%{http_code}' -XPOST 127.0.0.1:$HP/v1/sql -H 'Content-Type: text/plain' -H 'Accept: text/csv' --data "$1" 2>&1) \
+  out=$(curl -q --noproxy '*' -sS --max-time 60 -w '\n%{http_code}' -XPOST 127.0.0.1:$HP/v1/sql -H 'Content-Type: text/plain' -H 'Accept: text/csv' --data "$1" 2>&1) \
     || { echo "query failed: $1: ${out:0:300}" >&2; return 1; }
   code=${out##*$'\n'}; body=${out%$'\n'*}
   [ "$code" = 200 ] || { echo "query failed (HTTP $code): $1: ${body:0:300}" >&2; return 1; }
@@ -62,7 +62,7 @@ pod() { mkdir -p "$W/$1"; sed "s#__DATA__#$DATA#g" > "$W/$1/spicepod.yaml"; } # 
 # reads another process.
 run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
   stop; local dir=$W/$1 rc code deadline=$((SECONDS + 60))
-  curl -s -o /dev/null --max-time 2 "127.0.0.1:$HP/"; rc=$?
+  curl -q --noproxy '*' -s -o /dev/null --max-time 2 "127.0.0.1:$HP/"; rc=$?
   [ $rc = 7 ] || { echo "(port $HP already answers (curl exit $rc); set HP to a free port)"; return 1; }
   ( cd "$dir" && { [ -z "${SPICED_LOG:-}" ] || export SPICED_LOG="$SPICED_LOG,runtime::http=info"; } \
     && TZ=$SPICED_TZ exec "$SPICED" --http 127.0.0.1:$HP --flight 127.0.0.1:$FP --metrics 127.0.0.1:$((HP+1000)) > spiced.log 2>&1 ) &
@@ -71,7 +71,7 @@ run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
     running || { echo "(spiced exited during startup: $dir/spiced.log)"; tail -5 "$dir/spiced.log"; stop; return 1; }
     if grep -qE "HTTP listening on 127\.0\.0\.1:$HP([^0-9]|\$)" "$dir/spiced.log"; then
       # A 200 counts only when the whole response arrived (curl exits 0).
-      code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 127.0.0.1:$HP/v1/ready) || code="incomplete ($code)"
+      code=$(curl -q --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 127.0.0.1:$HP/v1/ready) || code="incomplete ($code)"
       [ "$code" = 200 ] && running && return 0
     fi
     sleep 1
@@ -166,7 +166,7 @@ for m in $MODES; do
   nulls=$(q "select count(*) from w_$m where ts is null") || { fail "w_$m: query failed"; continue; }
   q "select id, cast(arrow_cast(ts, 'Timestamp(Microsecond, None)') as bigint) from w_$m where ts is not null order by id" > "$W/got_$m" \
     || { fail "w_$m: query failed"; continue; }
-  read -r CUT_MIN CUT_MAX WANT WITNESS MISSING EXTRA DUP <<<"$($PY - "$DATA" "$WIN_START" "$WIN_END" "$W/got_$m" <<'P'
+  cmp=$($PY - "$DATA" "$WIN_START" "$WIN_END" "$W/got_$m" 2>"$W/cmp_$m.err" <<'P'
 import collections, sys, datetime as dt, pyarrow.parquet as pq
 EPOCH = dt.datetime(1970, 1, 1)
 def us(t):
@@ -190,13 +190,16 @@ print(lo.strftime('%Y-%m-%dT%H:%M:%S'), hi.strftime('%Y-%m-%dT%H:%M:%S'), len(re
       sum(n for k, n in got.items() if k not in allowed),
       sum(n - 1 for n in got.values() if n > 1))
 P
-)"
-  if [ "${WITNESS:-0}" -eq 0 ]; then
+) || { fail "w_$m: the row comparison failed: $(tail -n 1 "$W/cmp_$m.err")"; continue; }
+  fields=($cmp)
+  [ ${#fields[@]} = 7 ] || { fail "w_$m: the row comparison printed [$cmp], not 7 fields"; continue; }
+  read -r CUT_MIN CUT_MAX WANT WITNESS MISSING EXTRA DUP <<<"$cmp"
+  if [ "$WITNESS" -eq 0 ]; then
     fail "w_$m: inconclusive, no required row is dated before the load's UTC day (the run is within a minute of UTC midnight); run again"
     continue
   fi
   # WANT > 0 keeps an empty window from passing.
-  if [ "${WANT:-0}" -gt 0 ] && [ "$nulls" = 0 ] && [ "$MISSING" = 0 ] && [ "$EXTRA" = 0 ] && [ "$DUP" = 0 ]; then
+  if [ "$WANT" -gt 0 ] && [ "$nulls" = 0 ] && [ "$MISSING" = 0 ] && [ "$EXTRA" = 0 ] && [ "$DUP" = 0 ]; then
     pass "w_$m: every source row from one cut between $CUT_MIN and $CUT_MAX loaded ($WANT from $CUT_MAX), matched by id and time to the microsecond; no duplicates or NULL-time rows ($WITNESS dated before the load's UTC day)"
   else
     fail "w_$m: rows a single cut between $CUT_MIN and $CUT_MAX must load but are missing $MISSING; rows at or before $CUT_MIN or not in the source $EXTRA; duplicates $DUP; NULL-time rows $nulls (expected 0)"
