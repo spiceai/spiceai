@@ -52,7 +52,7 @@ python3 .cursor/skills/verify-cayenne-concurrent-update/30_cayenne_concurrent_up
 The deterministic engine test (no HTTP) must fail on a plan-time source capture and pass on the execution-time lock:
 
 ```bash
-cargo test -p cayenne --lib --features partition-table-provider \
+cargo test -p cayenne --lib \
   an_update_planned_before_a_same_key_write_must_not_delete_the_row \
   concurrent_same_key_autocommit_updates_keep_the_row
 ```

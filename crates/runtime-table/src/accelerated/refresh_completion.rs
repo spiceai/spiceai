@@ -276,6 +276,16 @@ impl RefreshCompletion {
         self.state.borrow().completed
     }
 
+    /// The highest request id handed out so far.
+    ///
+    /// Test-only: it lets a test assert that the refresh it is holding open was
+    /// numbered before the waiters it takes, so those waiters are decided
+    /// against that refresh rather than one issued after them.
+    #[cfg(test)]
+    pub(crate) fn issued_requests(&self) -> RefreshRequestId {
+        self.state.borrow().issued
+    }
+
     /// `accept_earlier` selects between the two questions above, expressed as the
     /// request id a completion has to exceed to answer this waiter.
     ///

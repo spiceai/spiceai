@@ -54,14 +54,15 @@ use super::maintenance_metrics::{
 use super::manifest::{ManifestSequenceTag, SeqPrefixPlan};
 use super::mutation_writer::AppendMutationWriter;
 use super::on_conflict::{
-    BatchValidationResult, CheckpointCorpusKeys, DeletionSinkSource, ExtractedPrimaryKeys,
-    InlineAwareDeletionSink, InlinedDataRewrite, Int64DeletionDelta, OnConflictContext,
-    OnConflictDeletionUpdate, OnConflictDeletions, OnConflictUpdate, OnConflictValidationStream,
-    PendingTombstoneDeltas, PkDeletionSnapshot, PkKeysetInvalidatingDeletionSink,
-    PreparedInsertStream, PreparedOnConflictDeletionPublish, PreparedOnConflictDurablePayload,
-    PreparedProtectedSnapshotUpdate, PreparedShardedInsertStream, ProtectedSnapshotScan,
-    RowCountExactnessTaintingDeletionSink, RowKeyDeletionDelta, ShardedApplyBatches,
-    ShardedApplyResult, TombstoneActivation, pk_deletion_snapshot_for_strategy,
+    AdmittedDeletionSink, BatchValidationResult, CheckpointCorpusKeys, DeletionSinkSource,
+    ExtractedPrimaryKeys, InlineAwareDeletionSink, InlinedDataRewrite, Int64DeletionDelta,
+    OnConflictContext, OnConflictDeletionUpdate, OnConflictDeletions, OnConflictUpdate,
+    OnConflictValidationStream, PendingTombstoneDeltas, PkDeletionSnapshot,
+    PkKeysetInvalidatingDeletionSink, PreparedInsertStream, PreparedOnConflictDeletionPublish,
+    PreparedOnConflictDurablePayload, PreparedProtectedSnapshotUpdate, PreparedShardedInsertStream,
+    ProtectedSnapshotScan, RowCountExactnessTaintingDeletionSink, RowKeyDeletionDelta,
+    ShardedApplyBatches, ShardedApplyResult, TombstoneActivation,
+    pk_deletion_snapshot_for_strategy,
 };
 use super::pk_deletion_mode::{AutoDeletionMode, AutoKeyTableKind, PkDeletionMode, TableStorage};
 use super::pk_index::{
@@ -79,8 +80,8 @@ use super::scan_file_statistics::{
 use super::streaming::StreamingExec;
 use crate::bounded_fifo::BoundedFifoSet;
 use crate::catalog::{
-    CatalogError, CatalogResult, ColdTombstoneKeep, MemTierDurableCommit, MetadataCatalog,
-    SnapshotSequenceCommit,
+    CatalogError, CatalogResult, ColdTombstoneKeep, DatalakeMoveRead, MemTierDurableCommit,
+    MetadataCatalog, SnapshotSequenceCommit,
 };
 use crate::maintained_aggregate::{MaintainedAggregateRegistry, MaintainedAggregateSpec};
 use crate::metadata::{
@@ -91,7 +92,8 @@ use crate::provider::scan::{
     CayenneAccelerationExec, SnapshotScanRef, round_robin_repartition_if_needed,
 };
 use crate::provider::sink::CayenneDataSink;
-use crate::provider::{Error, InternalSnafu, Result};
+use crate::provider::staging_wal::StagingWalTargetKind;
+use crate::provider::{Error, InternalSnafu, Result, WriteConflictSnafu};
 use crate::resource_starvation::ResourceStarvationTracker;
 use arrow::array::{Array, ArrayRef, BinaryArray, BooleanArray, BooleanBufferBuilder, Int64Array};
 use arrow::record_batch::RecordBatch;
@@ -162,6 +164,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
 use tokio::task;
 use vortex_datafusion::FileUpload;
+
+use super::sorted_runs::SortedScanOrdering;
 use vortex_datafusion::VortexFormat;
 use vortex_datafusion::VortexSource;
 use vortex_datafusion::WriteShardConfig;
@@ -203,6 +207,7 @@ pub(super) const OBJECT_STORE_MOVE_CONCURRENCY: usize = 16;
 /// drain before giving up. A Stage-B finalize normally completes within
 /// milliseconds; the timeout only guards against a wedged background task.
 const STAGED_WRITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How many times a seq-prefix bake splices its off-fence deletion-index prune
 /// over the live index and tries to swap it in, before splicing under the fence
 /// instead ([`CayenneTableProvider::prune_deletion_index_after_bake`]). A lost
@@ -624,6 +629,9 @@ pub struct CayenneCdcWrite {
     /// seam). `None` for every durable-path write (file mode, fallback, the
     /// non-pipelined path), which keep the normal per-batch committer.
     in_memory_epoch: Option<u64>,
+    /// The write's admission (see [`super::hand_over`]), held until
+    /// [`Self::finish`] has published it or this handle is dropped.
+    permit: Option<super::hand_over::WritePermit>,
 }
 
 impl CayenneCdcWrite {
@@ -636,6 +644,7 @@ impl CayenneCdcWrite {
             stats: None,
             validated_file_keys: PkDigestSet::default(),
             in_memory_epoch: None,
+            permit: None,
         }
     }
 
@@ -654,6 +663,7 @@ impl CayenneCdcWrite {
             stats: None,
             validated_file_keys: PkDigestSet::default(),
             in_memory_epoch: Some(epoch),
+            permit: None,
         }
     }
 
@@ -672,6 +682,7 @@ impl CayenneCdcWrite {
             stats: Some(stats),
             validated_file_keys,
             in_memory_epoch: None,
+            permit: None,
         }
     }
 
@@ -691,6 +702,7 @@ impl CayenneCdcWrite {
             stats: Some(stats),
             validated_file_keys,
             in_memory_epoch: None,
+            permit: None,
         }
     }
 
@@ -970,6 +982,9 @@ impl CayenneCdcWrite {
     /// position) and commits it, then runs this write's publish. Elsewhere the
     /// record commits here and the rows are published before this returns.
     async fn finish_in_one_record(mut self) -> Result<u64> {
+        // Held until the commit and publish end, in the task below when it
+        // runs in one (`super::hand_over`).
+        let permit = self.permit.take();
         let table = self.table.clone_for_write_operations();
         let (Some(prepared_append), Some(mut prepared)) = (
             self.prepared_append.take(),
@@ -1099,6 +1114,7 @@ impl CayenneCdcWrite {
         // commit that landed names.
         let table_name = table.table_name().to_string();
         tokio::spawn(async move {
+            let _permit = permit;
             let commit_start = Instant::now();
             let committed = match commit_one_record(catalog.as_ref(), &prepared, &manifest_rows)
                 .await
@@ -1344,6 +1360,25 @@ fn inline_memtable_pressure_with_thresholds(
     None
 }
 
+/// Most bytes of rows a write of a partitioned table holds, reserved from the
+/// session's memory pool, for keys that arrive while each of its open files
+/// belongs to another key. A partitioned write keeps one file open per encode
+/// shard it runs (see [`CayenneTableProvider::write_shard_config`]), so rows of
+/// many tenants at once, in time order, then reach each key's file in pieces of
+/// about `2 * MAX_BUFFERED_PARTITION_BYTES / keys` rather than a file per key
+/// per batch; compaction merges the pieces by key.
+const MAX_BUFFERED_PARTITION_BYTES: usize = 256 * 1024 * 1024;
+
+/// What a manifest row records about a data file besides its name, size and
+/// sequence range: see [`CayenneTableProvider::file_record_to_commit`].
+pub(crate) struct FileRecordToCommit {
+    pub(crate) rows: i64,
+    pub(crate) statistics: Option<RecordedFileStatistics>,
+    /// The encoded partition key every row of the file has; `None` when the file
+    /// may hold rows of any key.
+    pub(crate) partition_values: Option<Vec<String>>,
+}
+
 /// The listing options a snapshot scan plans with, plus the two session settings
 /// the snapshot scan planner reads alongside them. `DataFusion` reads
 /// `target_partitions` and `collect_statistics` from the scanning session rather
@@ -1444,6 +1479,38 @@ impl CapturedSnapshotFiles {
             self.listing_epoch,
             Arc::new(files),
             Arc::clone(&self.positions),
+        )
+    }
+
+    /// `staged`, links of this capture's files under the same file names in another
+    /// directory, as a [`Self::subset`] whose position deletes are keyed by the links'
+    /// locations, where a scan of them looks the vectors up.
+    fn restaged_as(&self, staged: Vec<PartitionedFile>) -> Self {
+        let positions = if self.positions.is_empty() {
+            Arc::clone(&self.positions)
+        } else {
+            let by_name: HashMap<&str, &Arc<PositionDeletionVector>> = self
+                .positions
+                .iter()
+                .map(|(location, vector)| (file_name_of(location), vector))
+                .collect();
+            Arc::new(
+                staged
+                    .iter()
+                    .filter_map(|file| {
+                        let location = file.object_meta.location.to_string();
+                        by_name
+                            .get(file_name_of(&location))
+                            .map(|vector| (location.clone(), Arc::clone(vector)))
+                    })
+                    .collect(),
+            )
+        };
+        Self::subset(
+            self.dir_generation,
+            self.listing_epoch,
+            Arc::new(staged),
+            positions,
         )
     }
 }
@@ -2386,6 +2453,40 @@ type ScanViewBuild = futures::future::Shared<
     >,
 >;
 
+/// What a rewrite of the current snapshot captured for its commit: its output
+/// stream and scope, the current-dir generation and statistics epoch before it,
+/// the snapshot it rewrites, its plan, and the files of that snapshot it read
+/// ([`CayenneTableProvider::rewrite_read_files`]).
+type RewriteCapture = (
+    SendableRecordBatchStream,
+    RewriteScope,
+    u64,
+    u64,
+    String,
+    Arc<dyn ExecutionPlan>,
+    Option<Vec<String>>,
+);
+
+/// What a datalake move read of the table, as its commit checks it
+/// ([`DatalakeMoveRead`]): the files of the snapshot it moves, named as the
+/// snapshot's manifest names them, and the protected snapshots and inline
+/// entries its scan view read.
+struct DatalakeMoveReadSet {
+    files: Vec<String>,
+    protected_snapshots: Vec<String>,
+    inlined: Vec<String>,
+}
+
+impl DatalakeMoveReadSet {
+    fn as_read(&self) -> DatalakeMoveRead<'_> {
+        DatalakeMoveRead {
+            files: &self.files,
+            protected_snapshots: &self.protected_snapshots,
+            inlined: &self.inlined,
+        }
+    }
+}
+
 /// An in-flight build shared by every scan that keyed to the same identity.
 struct InFlightScanView {
     key: ScanViewKey,
@@ -2862,6 +2963,32 @@ impl ReclaimDecision {
 /// and `CayenneTableProvider::test_post_catalog_commit_hook`.
 #[cfg(test)]
 type TestPrePublishHook = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
+
+/// [`CompactionLock::bake_slot_hook`]'s seam: called with whether the bake
+/// waits for a busy bake slot.
+#[cfg(test)]
+type TestBakeSlotHook = Box<dyn FnOnce(bool) + Send>;
+
+/// `wait`, calling `hook` the first time a poll of it is pending, so a test
+/// learns that the wait has begun rather than that it is about to.
+#[cfg(test)]
+fn fire_once_pending<F: std::future::Future>(
+    wait: F,
+    hook: Option<Box<dyn FnOnce() + Send>>,
+) -> impl std::future::Future<Output = F::Output> {
+    let mut wait = Box::pin(wait);
+    let mut hook = hook;
+    std::future::poll_fn(move |cx| {
+        let polled = wait.as_mut().poll(cx);
+        if polled.is_pending()
+            && let Some(hook) = hook.take()
+        {
+            hook();
+        }
+        polled
+    })
+}
+
 #[cfg(test)]
 type TestSchemaStatisticsLockProbe = (
     tokio::sync::oneshot::Sender<()>,
@@ -2885,8 +3012,8 @@ static TEST_POST_DELETION_ROWS_READ_HOOKS: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| ParkingMutex::new(HashMap::new()));
 
 /// Test-only probe of the writer-concurrent full rewrite's capture: the first
-/// sender fires once the rewrite holds `write_lock` to capture, the second once it
-/// has taken its cutoff. See `CayenneTableProvider::test_rewrite_capture_probe`.
+/// sender fires as the rewrite begins to wait for `write_lock` to capture, the
+/// second once it has taken its cutoff. See `CayenneTableProvider::test_rewrite_capture_probe`.
 #[cfg(test)]
 type TestRewriteCaptureProbe = (
     tokio::sync::oneshot::Sender<()>,
@@ -3055,6 +3182,10 @@ pub struct CayenneTableProvider {
     ///
     /// Used for period-based retention (e.g. `retention_period: 30d`).
     time_retention_filter_builder: Option<super::retention::TimeRetentionFilterBuilder>,
+    /// The table's partition key, when its data is in the object-native location
+    /// and it is partitioned: every file it writes holds one key, and scans skip
+    /// the files whose key their filters exclude (see [`super::partition_key`]).
+    partition_key: Option<Arc<super::partition_key::PartitionKey>>,
     /// Context containing Vortex format with caches and configuration.
     /// If the same context is reused across multiple instances, all internal operations
     /// share the same footer and segment caches, enabling shared memory management.
@@ -3212,6 +3343,16 @@ pub struct CayenneTableProvider {
     /// first fire.
     #[cfg(test)]
     test_pre_publish_hook: Arc<ParkingMutex<Option<TestPrePublishHook>>>,
+    /// Test-only seam fired inside a protected-snapshot merge's plan, after it
+    /// reads the pending-delete floor and before it notes a snapshot that floor
+    /// held back. Consumed on first fire.
+    #[cfg(test)]
+    test_merge_floor_read_hook: Arc<ParkingMutex<Option<TestPrePublishHook>>>,
+    /// Test-only seam fired before a protected-snapshot merge whose plan held
+    /// nothing back retires the merge's held-back note it observed: once it publishes,
+    /// or as its plan declines for the runs themselves. Consumed on first fire.
+    #[cfg(test)]
+    test_merge_retire_hook: Arc<ParkingMutex<Option<TestPrePublishHook>>>,
     /// Test-only seam fired after a seq-prefix bake has built its deletion-index
     /// prune off the listing fence and before it takes the fence to publish it, so
     /// a test can scan, or republish table state, inside that window. Consumed on
@@ -3342,6 +3483,49 @@ pub struct CayenneTableProvider {
     /// never read. Consumed on first fire.
     #[cfg(test)]
     test_pre_rewrite_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired within an admitted write, so a test can take the
+    /// table over while the write runs: within an `UPDATE` before it reads
+    /// the rows it rewrites, and within a `MERGE` into the table between its
+    /// delete and its insert. Consumed on first fire.
+    #[cfg(test)]
+    test_admitted_write_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired at the start of a publication that runs in a task
+    /// of its own (a plain append's publish, a resolved append's commit), so a
+    /// test can cancel the write's caller while the publication runs.
+    /// Consumed on first fire.
+    #[cfg(test)]
+    test_detached_publish_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after an inline flush's commit and before it lists
+    /// the flushed files for scans, so a test can cancel the flush there.
+    /// Consumed on first fire.
+    #[cfg(test)]
+    test_inline_flush_pre_listing_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after an inline flush of a table without a primary
+    /// key has buffered its record and before it commits it, so a test can make
+    /// another commit to the table in between. Consumed on first fire.
+    #[cfg(test)]
+    test_inline_flush_pre_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired when an inline flush of a table without a primary
+    /// key has its files' manifest rows and has not yet recorded the clear of
+    /// the inline rows they hold, so a test can make another commit to the
+    /// table there. Consumed on first fire.
+    #[cfg(test)]
+    test_inline_flush_before_clear_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired when an inline flush of a table without a primary
+    /// key has written its files and has not yet committed the record that
+    /// lists them, so a test can cancel the flush there. Consumed on first fire.
+    #[cfg(test)]
+    test_inline_flush_post_write_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after an append has read the snapshot it will write
+    /// into at final keys and before it begins that write, so a test can run a
+    /// compaction in between. Consumed on first fire.
+    #[cfg(test)]
+    test_append_target_chosen_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after the small-file subset rewrite has captured the
+    /// files it picked and before its scan opens them, so a test can unlink one of
+    /// them in that window. Consumed on first fire.
+    #[cfg(test)]
+    test_subset_rewrite_pre_scan_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after a small-file pass has listed the current
     /// snapshot and before it picks, so a test can land a file the listing did
     /// not see. Consumed on first fire.
@@ -3825,6 +4009,21 @@ pub struct CayenneTableProvider {
     /// permanently stuck and fatally stops the changes stream (#11644). Shared
     /// across writer clones.
     last_fired_durable_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// The durable epoch of the latest checkpoint whose changes committed but
+    /// whose source position the position store refused, encoded as
+    /// `epoch + 1` (`0`: none). While it exceeds
+    /// [`Self::last_recorded_position_epoch`], a checkpoint of an empty tier
+    /// records that position and releases the committers it covers, which no
+    /// later checkpoint of an idle source would otherwise do. Shared across
+    /// writer clones.
+    owed_position_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// The latest source position an installed source callback recorded with
+    /// a checkpoint's commit, encoded as `epoch + 1` (`0`: none). Unlike
+    /// [`Self::last_fired_durable_epoch`], which every checkpoint advances as
+    /// its rows become durable, a checkpoint while no callback is installed
+    /// leaves it alone, so a position owed then stays owed. Shared across
+    /// writer clones.
+    last_recorded_position_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Cross-layer handle the runtime installs in memory mode so
     /// `checkpoint_mem_tier` can advance the source slot AFTER the durable fence
     /// (the slot-deferral correctness seam). `None` in file mode (and for
@@ -3860,6 +4059,13 @@ pub struct CayenneTableProvider {
     /// Reset to 0 after a compaction rewrite. Conservative: can only cause
     /// extra listings, never missed compactions.
     new_files_since_last_compaction: Arc<AtomicUsize>,
+    /// Set when a subset rewrite of a table with no primary key aborted because a
+    /// position delete landed during its encode. While it is set and the table holds
+    /// position deletes, the current-snapshot pass takes the full rewrite, which holds
+    /// writers off and so always lands; a table that deletes faster than one subset
+    /// encode would otherwise abort every pass. Cleared once no position delete is
+    /// pending. Shared across writer clones.
+    subset_rewrite_lost_to_delete: Arc<AtomicBool>,
     /// Last successful current-snapshot small-file compact path
     /// ([`LastSmallFileCompactPath`] as `u8`). Shared across writer clones so
     /// benches/tests can assert subset vs full after any compact entry point.
@@ -3877,7 +4083,8 @@ pub struct CayenneTableProvider {
     /// append at its final keys may commit into a snapshot a rewrite published
     /// while it wrote, but not into one that replaced the rows it was appended
     /// to ([`Self::final_key_write_may_follow`]). Bumped after the id changes,
-    /// under the id's write lock.
+    /// under the id's write lock; a reload that finds the snapshot already
+    /// current replaces nothing and leaves it.
     snapshot_lineage: Arc<AtomicU64>,
     /// Side-channel carrying `(snapshot_id, ObjectMeta of moved files)` from a
     /// current-snapshot staged move, so the next
@@ -3928,10 +4135,30 @@ pub struct CayenneTableProvider {
     /// For a table in the object-native location whose outcome is unknown:
     /// it has asked for its dataset to be reopened. Shared by every clone.
     reopen_requested: Arc<AtomicBool>,
+    /// Set when a protected-snapshot merge left a snapshot out because a delete
+    /// still in the mem tier capped its fence, and retired only by merges and by
+    /// a compaction trigger that finds too few runs for one ([`HeldBackNote`]).
+    /// See [`CayenneTableProvider::note_merge_held_back_by_pending_delete`].
+    merge_held_back_by_pending_delete: Arc<HeldBackNote>,
+    /// Set when a seq-prefix bake stopped short at a snapshot that a delete still
+    /// in the mem tier held above its fence, and retired only by a compaction
+    /// trigger whose bake had its turn or was owed none ([`HeldBackNote`]). See
+    /// [`CayenneTableProvider::note_bake_held_back_by_pending_delete`].
+    bake_held_back_by_pending_delete: Arc<HeldBackNote>,
+    /// How many clears of the mem tier have run, so a merge that read the
+    /// pending-delete floor before a clear learns that the clear may have missed
+    /// its note.
+    mem_tier_clears: Arc<AtomicU64>,
     /// For a table in the object-native location: the files its writers have put
     /// in snapshot directories and no commit names yet (see
     /// [`super::uncommitted_files`]). Shared by every clone.
     uncommitted_files: Arc<super::uncommitted_files::UncommittedFiles>,
+    /// Whether this instance may still write: it admits each write
+    /// ([`Self::admit_write`]) until a provider opened over its pins takes the
+    /// table over (see [`super::hand_over`]). Shared by every clone, as is the
+    /// hand-over it is registered with.
+    write_admission: Arc<super::hand_over::WriteAdmission>,
+    hand_over: Arc<super::hand_over::HandOver>,
     /// The orphan sweep's age floor, in milliseconds
     /// ([`super::orphan_sweep::ORPHAN_AGE_FLOOR`] unless a test sets it).
     orphan_age_floor_ms: Arc<AtomicU64>,
@@ -4043,8 +4270,9 @@ pub struct CayenneTableProvider {
     /// takes it shared: it rewrites only datalake files, so the protected set
     /// keeps merging while it uploads, and [`Self::cold_merge_lock`] keeps two
     /// datalake merges apart. The write lock still serializes inserts
-    /// independently.
-    compaction_lock: Arc<tokio::sync::RwLock<()>>,
+    /// independently. A pass that finds it held gives up; see [`CompactionLock`]
+    /// for how its release asks for the pass a held-back merge is owed.
+    compaction_lock: Arc<CompactionLock>,
     /// Serializes datalake merges ([`Self::compact_cold_tier`]) with each
     /// other. Taken before [`Self::compaction_lock`]. Cold promotion needs no
     /// share of it: it holds `compaction_lock` exclusively, which already
@@ -4060,8 +4288,32 @@ pub struct CayenneTableProvider {
     /// pass runs is re-evaluated once it ends
     /// (see [`coalesced_task_state_after_signal`]).
     post_write_compaction_state: Arc<AtomicU8>,
-    /// Set once by [`Self::quiesce`] and never cleared: this instance no longer
-    /// starts maintenance — compaction, the orphaned-DV and snapshot-directory
+    /// Maintenance ticks running on this table, shared with write clones
+    /// ([`MaintenanceTickRunning`]): compaction triggers, write-driven or
+    /// periodic, and cold-tier ticks. A periodic tick runs with none of the flags
+    /// the drain reads, so [`Self::quiesce`] waits for this to fall to zero once
+    /// it has closed maintenance.
+    maintenance_ticks_running: Arc<AtomicUsize>,
+    /// The runtime the table was opened on, if any. A pass asked for outside
+    /// any runtime, as when a compaction-lock guard or wait is dropped there,
+    /// runs on it when there is no dedicated compaction runtime and it is a
+    /// multi-thread runtime ([`super::compaction::try_spawn_compaction`]).
+    maintenance_runtime: Option<tokio::runtime::Handle>,
+    /// Set to `true` by [`Self::quiesce`] once it has closed maintenance, so a
+    /// maintenance wait that `quiesce` would otherwise wait for ends: a bake's
+    /// wait for the bake slot, a whole-table reclaim's wait for its permit
+    /// ([`Self::whole_table_reclaim_permit`]), a position-delete merge's wait for
+    /// the visibility lock, the deletion-vector count's catalog read
+    /// ([`Self::refresh_key_deletion_vector_count`]), a manifest-rebuild retry's
+    /// backoff ([`Self::schedule_manifest_rebuild_retry`]), and the write-driven
+    /// task's merge-selection read ([`Self::protected_merge_would_select`]) and
+    /// its wait for `write_lock` ([`Self::write_lock_unless_maintenance_closes`]).
+    /// `maintenance_closed` stays the flag every path checks; this only ends a
+    /// wait early.
+    maintenance_close: Arc<tokio::sync::watch::Sender<bool>>,
+    /// Set once by [`Self::quiesce`], or by the take-over of a provider opened
+    /// over this one's pins (see [`super::hand_over`]), and never cleared:
+    /// this instance no longer starts maintenance — compaction, the orphaned-DV and snapshot-directory
     /// sweeps, inline and mem-tier checkpoints, cold-tier promotion and GC.
     /// Shared across `clone_for_write` copies, so a detached task that holds a
     /// copy observes it too. A replacement instance opens the same table on the
@@ -4189,17 +4441,17 @@ pub struct CayenneTableProvider {
     /// decoupled from the compaction tick.
     background_cold_tier_promoter:
         Arc<std::sync::OnceLock<super::compaction::BackgroundColdTierPromoter>>,
-    /// Datalake (cold) GC mark-and-sweep state: absolute `file_url -> first
-    /// instant we observed it orphaned` (on the store but not in the manifest).
-    /// An orphan is deleted only once observed for `cold_tier_gc_interval_ms`, so
-    /// an in-flight scan has a full interval to finish. In-memory (reset on
-    /// restart → one extra grace cycle, never a premature delete). See
-    /// [`Self::run_cold_tier_gc_tick`] / [`Self::plan_cold_gc_deletions`].
-    cold_gc_orphaned_first_seen: Arc<ParkingMutex<HashMap<String, Instant>>>,
     /// Last instant the cold GC sweep ran, so the background tick fires it about
     /// every `cold_tier_gc_interval_ms` regardless of the (finer) promotion tick
     /// cadence. `None` until the first sweep.
     cold_gc_last_run: Arc<ParkingMutex<Option<Instant>>>,
+    /// This provider's hold on its table's cold-tier GC marks
+    /// ([`COLD_GC_MARKS`]), taken by its first pass and released when the
+    /// provider and every clone of it are dropped. Locked before
+    /// [`COLD_GC_MARKS`] ([`ColdGcMarksRegistry`] gives the order).
+    cold_gc_marks: Arc<ParkingMutex<Option<ColdGcMarksLease>>>,
+    /// The clock this provider's cold-tier GC passes read, shared by its clones.
+    pub(crate) cold_gc_clock: ColdGcClock,
     /// `DataFusion` table constraints advertising the primary key (unverified),
     /// so runtime features gated on `TableProvider::constraints()` — e.g.
     /// append-mode refresh's primary-key dedup path — can see it. `None` when
@@ -4304,6 +4556,7 @@ pub struct CayenneTableProviderBuilder {
     dataset_name: Option<Arc<str>>,
     snapshot_dir_pins: Option<SnapshotDirPins>,
     partitioned_table_conflict_detection: Option<PkConflictDetection>,
+    partition_key: Vec<super::partition_key::PartitionKeyField>,
 }
 
 /// Whether a table's secondary index runs persist as run files, so a
@@ -4466,6 +4719,75 @@ struct ColdKeysetPlan {
     resolved_at_snapshot: Option<String>,
 }
 
+/// What a provider opens with once every instance opened over the same pins
+/// before it has stopped writing ([`super::hand_over::HandOver::take_over`]).
+struct TakenOver {
+    /// The pins the instance opens over: the replaced instance's, or new ones.
+    pins: SnapshotDirPins,
+    /// The open's turn over its pins, held until it returns.
+    opening: super::hand_over::Opening,
+    admission: Arc<super::hand_over::WriteAdmission>,
+    maintenance_closed: Arc<AtomicBool>,
+    maintenance_close: Arc<tokio::sync::watch::Sender<bool>>,
+    /// The catalog, through which the instance's changes go only while its
+    /// admission lets them ([`super::hand_over::FencedCatalog`]).
+    catalog: Arc<dyn MetadataCatalog>,
+}
+
+impl TakenOver {
+    /// Stop every instance opened over `pins` from writing `table_name`, then
+    /// make this instance the one that writes it. Cancelled before those
+    /// instances' writes have ended, the take-over lets them write again. If
+    /// the open fails after this, they stay stopped: what the failed open did
+    /// may have changed the state they loaded.
+    ///
+    /// # Errors
+    ///
+    /// The catalog's error when it cannot tell whether a change of a stopped
+    /// instance is still running ([`MetadataCatalog::settle_changes`]).
+    async fn take(
+        pins: Option<SnapshotDirPins>,
+        catalog: Arc<dyn MetadataCatalog>,
+        table_name: &str,
+    ) -> Result<Self> {
+        // A replacement inherits the replaced instance's pins; any other
+        // instance starts with none, and so stops no other instance.
+        let pins = pins.unwrap_or_default();
+        let maintenance_closed = Arc::new(AtomicBool::new(false));
+        let maintenance_close = Arc::new(tokio::sync::watch::channel(false).0);
+        let admission = super::hand_over::WriteAdmission::new(
+            Arc::clone(&maintenance_closed),
+            Arc::clone(&maintenance_close),
+        );
+        let opening = pins.hand_over.take_over(&admission).await;
+        // Every write and catalog change a stopped instance admitted has ended,
+        // but a change whose caller went away may still be running in the
+        // catalog (a `SQLite` transaction's `COMMIT` already on the writer
+        // thread): let it land before this instance reads the table.
+        if opening.replaced_any() {
+            #[cfg(test)]
+            pins.hand_over.report_settle();
+            catalog
+                .settle_changes()
+                .await
+                .map_err(|source| Error::Catalog { source })?;
+        }
+        let catalog: Arc<dyn MetadataCatalog> = Arc::new(super::hand_over::FencedCatalog::new(
+            catalog,
+            Arc::clone(&admission),
+            table_name,
+        ));
+        Ok(Self {
+            pins,
+            opening,
+            admission,
+            maintenance_closed,
+            maintenance_close,
+            catalog,
+        })
+    }
+}
+
 struct CayenneTableProviderOpenOptions {
     retention_filters: Vec<Expr>,
     time_retention_filter_builder: Option<super::retention::TimeRetentionFilterBuilder>,
@@ -4481,7 +4803,7 @@ struct CayenneTableProviderOpenOptions {
     index_persistence: IndexPersistence,
     index_word_bits: Option<u32>,
     dataset_name: Option<Arc<str>>,
-    snapshot_dir_pins: Option<SnapshotDirPins>,
+    taken_over: TakenOver,
     /// The conflict detection recorded for the partitioned table this table is a
     /// partition of, if it is one. A partition follows that table turning the check
     /// off, with the conflict action it records cleared to match, as the table's own is:
@@ -4490,6 +4812,9 @@ struct CayenneTableProviderOpenOptions {
     /// resolving a key repeated within one write. A partition is never given the check
     /// this way, since one written without it may hold more than one row per key.
     partitioned_table_conflict_detection: Option<PkConflictDetection>,
+    /// The partition key the table is opened with; empty for an unpartitioned
+    /// table.
+    partition_key: Vec<super::partition_key::PartitionKeyField>,
     /// Whether the table existed before this open, so the orphan sweep runs as it
     /// opens: a table created now has nothing to sweep.
     existed: bool,
@@ -4517,8 +4842,13 @@ pub struct SnapshotDirPins {
     retired_orphans: Arc<ParkingMutex<HashMap<String, u64>>>,
     /// The files the table's writes have uploaded and no commit names yet,
     /// shared with a provider opened over these pins: a replaced provider's
-    /// writes may still be in flight, and the new one's sweeps must see them.
+    /// maintenance may still be in flight, and the new one's sweeps must see
+    /// its files.
     uncommitted: Arc<super::uncommitted_files::UncommittedFiles>,
+    /// Which instance opened over these pins writes the table: a provider
+    /// opened over them stops the instances opened before it from writing
+    /// before it loads the table's state (see [`super::hand_over`]).
+    hand_over: Arc<super::hand_over::HandOver>,
 }
 
 impl SnapshotDirPins {
@@ -4531,6 +4861,7 @@ impl SnapshotDirPins {
             && Arc::ptr_eq(&self.retired_files, &other.retired_files)
             && Arc::ptr_eq(&self.retired_orphans, &other.retired_orphans)
             && Arc::ptr_eq(&self.uncommitted, &other.uncommitted)
+            && Arc::ptr_eq(&self.hand_over, &other.hand_over)
     }
 }
 
@@ -4557,14 +4888,28 @@ impl CayenneTableProviderBuilder {
             dataset_name: None,
             snapshot_dir_pins: None,
             partitioned_table_conflict_detection: None,
+            partition_key: Vec::new(),
         }
+    }
+
+    /// Partition the table by `fields` in one table, as a table in the
+    /// object-native location is partitioned: each data file holds the rows of
+    /// one key and records it (see [`super::partition_key`]). A create records
+    /// the key with the table; an open refuses a table that records another key,
+    /// or none, with [`Error::PartitionKeyChanged`].
+    #[must_use]
+    pub fn with_partition_key(
+        mut self,
+        fields: Vec<super::partition_key::PartitionKeyField>,
+    ) -> Self {
+        self.partition_key = fields;
+        self
     }
 
     /// Open or create a partition of a partitioned table whose metastore row records
     /// `detection`. A partition follows that table turning conflict detection off; see
     /// [`CayenneTableProviderOpenOptions::partitioned_table_conflict_detection`].
     #[must_use]
-    #[cfg(feature = "partition-table-provider")]
     pub(crate) fn with_partitioned_table_conflict_detection(
         mut self,
         detection: PkConflictDetection,
@@ -4575,6 +4920,13 @@ impl CayenneTableProviderBuilder {
 
     /// Open the table over the pins of the instance this one replaces, so this
     /// instance's sweeps defer the directories that instance's queries still read.
+    ///
+    /// Before it reads any of the table's state, the open stops every instance
+    /// opened over these pins before it from writing: it refuses their new
+    /// writes and waits, with no bound, for the writes they admitted to end
+    /// (see [`super::hand_over`]). It also stops them from starting
+    /// maintenance; [`CayenneTableProvider::quiesce`] each first to wait for
+    /// the maintenance they are running.
     #[must_use]
     pub fn with_snapshot_dir_pins(mut self, pins: SnapshotDirPins) -> Self {
         self.snapshot_dir_pins = Some(pins);
@@ -4737,6 +5089,8 @@ impl CayenneTableProviderBuilder {
     /// Returns an error if the table cannot be found in the catalog, its lookup
     /// indexes are invalid, or the listing table cannot be created.
     pub async fn open(self, table_name: &str) -> Result<CayenneTableProvider> {
+        let taken_over = TakenOver::take(self.snapshot_dir_pins, self.catalog, table_name).await?;
+        let catalog = Arc::clone(&taken_over.catalog);
         let options = CayenneTableProviderOpenOptions {
             retention_filters: self.retention_filters,
             time_retention_filter_builder: self.time_retention_filter_builder,
@@ -4752,12 +5106,13 @@ impl CayenneTableProviderBuilder {
             index_persistence: self.index_persistence,
             index_word_bits: self.index_word_bits,
             dataset_name: self.dataset_name,
-            snapshot_dir_pins: self.snapshot_dir_pins,
+            taken_over,
             partitioned_table_conflict_detection: self.partitioned_table_conflict_detection,
+            partition_key: self.partition_key,
             existed: true,
         };
 
-        CayenneTableProvider::new_internal(table_name, self.catalog, self.runtime_env, options)
+        CayenneTableProvider::new_internal(table_name, catalog, self.runtime_env, options)
             .await
             .map_err(Into::into)
     }
@@ -4768,8 +5123,20 @@ impl CayenneTableProviderBuilder {
     ///
     /// Returns an error if its lookup indexes are invalid or the table cannot be
     /// created in the catalog.
-    pub async fn create(self, options: CreateTableOptions) -> CatalogResult<CayenneTableProvider> {
+    pub async fn create(
+        self,
+        mut options: CreateTableOptions,
+    ) -> CatalogResult<CayenneTableProvider> {
         let table_name = options.table_name.clone();
+        if !self.partition_key.is_empty() {
+            let key =
+                super::partition_key::PartitionKey::try_new(&self.partition_key, &options.schema)
+                    .map_err(|message| Error::InvalidConfiguration {
+                    table: table_name.clone(),
+                    message,
+                })?;
+            options.vortex_config.partition_spec = Some(Arc::from(key.spec()));
+        }
         validated_lookup_index_keys(
             &table_name,
             &options.schema,
@@ -4777,11 +5144,20 @@ impl CayenneTableProviderBuilder {
             options.vortex_config.memory_mode,
             &self.automatic_index_columns,
         )?;
+        // Taken over once the options are known valid, so an open refused for
+        // its options leaves the instances opened before it writing.
+        let taken_over = TakenOver::take(
+            self.snapshot_dir_pins,
+            Arc::clone(&self.catalog),
+            &table_name,
+        )
+        .await?;
+        let catalog = Arc::clone(&taken_over.catalog);
         // A create of a table the catalog holds opens it (a restart creates
         // every table again); an error reading it counts as a new table, which
         // only skips the orphan sweep at open.
-        let existed = self.catalog.get_table(&table_name).await.is_ok();
-        let _table_id = self.catalog.create_table(options).await?;
+        let existed = catalog.get_table(&table_name).await.is_ok();
+        let _table_id = catalog.create_table(options).await?;
         let options = CayenneTableProviderOpenOptions {
             retention_filters: self.retention_filters,
             time_retention_filter_builder: self.time_retention_filter_builder,
@@ -4797,13 +5173,13 @@ impl CayenneTableProviderBuilder {
             index_persistence: self.index_persistence,
             index_word_bits: self.index_word_bits,
             dataset_name: self.dataset_name,
-            snapshot_dir_pins: self.snapshot_dir_pins,
+            taken_over,
             partitioned_table_conflict_detection: self.partitioned_table_conflict_detection,
+            partition_key: self.partition_key,
             existed,
         };
 
-        CayenneTableProvider::new_internal(&table_name, self.catalog, self.runtime_env, options)
-            .await
+        CayenneTableProvider::new_internal(&table_name, catalog, self.runtime_env, options).await
     }
 }
 
@@ -4883,6 +5259,501 @@ const MEM_TIER_INDEX_INLINE_ROWS: usize = 1_024;
 /// learn.
 const UNKNOWN_OUTCOME_REOPEN_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// A table's compaction lock, with a record of the guards holding it and of
+/// whether it turned a pass away.
+///
+/// A pass that finds the lock held gives up rather than queue behind the pass
+/// holding it. The lock records that, and the release that leaves the lock free
+/// asks for the merge or bake a delete still in the mem tier held back, when one
+/// is owed ([`CayenneTableProvider::schedule_pass_held_back_by_pending_delete`]),
+/// so that pass needs no further write or clear. A release that leaves another
+/// guard holding the lock asks for nothing: the pass it would ask for could
+/// find the lock still unavailable, and, if that pass shares the lock and
+/// releases it, ask for itself again without end. A manifest rebuild that
+/// finds the lock held retries on its own and records no refusal. A refusal stays recorded
+/// until a release, or the end of a wait, that leaves the lock free, with no
+/// pass waiting for it, finds a pass owed. Every
+/// compaction pass takes the lock through the provider's
+/// `try_compaction_lock_*` and `compaction_lock_*` methods, whose guards
+/// release it this way. A guard dropped, or a wait ended, outside any runtime
+/// asks for the pass on the runtime the table was opened on
+/// ([`CayenneTableProvider::schedule_post_write_compaction`]).
+///
+/// A pass tries the lock and records the outcome under the record's mutex, and
+/// a guard updates the record and releases the lock under that mutex too. Only
+/// then does the release read whether a pass is owed, and it takes the refusal
+/// under the mutex if the lock is still free: a note or a due pass recorded
+/// before the unlock is seen, and a pass turned away after it was turned away
+/// by a later holder, whose release answers it. A pass that waits for the lock
+/// is counted from before it waits until it holds the lock, so a release while
+/// it waits leaves the refusal to that pass's own release, or, if it stops
+/// waiting, to the end of its wait. The drain's final barrier holds the lock as a
+/// pass does. Tests that hold the lock directly and
+/// [`CayenneTableProvider::hold_compaction`] stay outside the record: a refusal
+/// they cause waits for a guard's release, and theirs asks for nothing.
+#[derive(Default)]
+pub(crate) struct CompactionLock {
+    lock: Arc<tokio::sync::RwLock<()>>,
+    record: ParkingMutex<CompactionLockRecord>,
+    /// Guard releases, and ended waits, that may still ask for a pass. A release
+    /// counts itself before it releases the lock, so the drain, which reads this
+    /// once its final barrier is released, sees a release that began before the
+    /// barrier waited until it has asked
+    /// ([`CayenneTableProvider::drain_in_flight_maintenance`]).
+    asking: AtomicUsize,
+    /// Test-only seam a guard's release runs while the guard still holds the
+    /// lock, before it updates the record. Consumed on first fire.
+    #[cfg(test)]
+    unlock_hook: ParkingMutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only seam run once a guard's release, or a pass that stopped
+    /// waiting, has decided whether to ask for a pass, before it asks. Consumed
+    /// on first fire.
+    #[cfg(test)]
+    release_hook: ParkingMutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only seam the drain runs while its final barrier holds the lock,
+    /// before it releases it. Consumed on first fire.
+    #[cfg(test)]
+    barrier_hook: ParkingMutex<Option<TestPrePublishHook>>,
+    /// Test-only seam a compaction trigger's retire of the bake note runs
+    /// between its read of the mem tier and its read of the deletion index
+    /// ([`CayenneTableProvider::bake_note_answered_with_no_bake_owed`]).
+    /// Consumed on first fire.
+    #[cfg(test)]
+    bake_retire_hook: ParkingMutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only bake slot of the table's own, used in place of the
+    /// process-wide one ([`super::compaction::bake_budget`]) when set, so a test
+    /// can hold it without touching other tests' bakes.
+    #[cfg(test)]
+    bake_slot_override: ParkingMutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// Test-only seam a compaction trigger's bake runs as it chooses, before it
+    /// takes the bake slot, with whether it waits for a busy slot (`true`) or
+    /// skips it. A bake run directly, which always waits, does not run it.
+    /// Consumed on first fire.
+    #[cfg(test)]
+    bake_slot_hook: ParkingMutex<Option<TestBakeSlotHook>>,
+    /// Test-only seam a compaction trigger's count of the table's deletion
+    /// vectors runs before its catalog read, inside the read the close of
+    /// maintenance ends ([`CayenneTableProvider::refresh_key_deletion_vector_count`]).
+    /// Consumed on first fire.
+    #[cfg(test)]
+    deletion_vector_count_hook: ParkingMutex<Option<TestPrePublishHook>>,
+    /// Test-only seam that count runs once its read has ended, by the read's
+    /// own end or by the close of maintenance, before the trigger goes on.
+    /// Consumed on first fire.
+    #[cfg(test)]
+    deletion_vector_count_ended_hook: ParkingMutex<Option<TestPrePublishHook>>,
+    /// Test-only seam a position-delete protected-snapshot merge runs once its
+    /// wait for the visibility lock is pending. Taken as the wait begins, so a
+    /// wait that is granted at once drops it unfired.
+    #[cfg(test)]
+    position_visibility_hook: ParkingMutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only seam a whole-table reclaim runs once its wait for a reclaim
+    /// permit is pending ([`CayenneTableProvider::whole_table_reclaim_permit`]).
+    /// Taken as the wait begins, so a wait that is granted at once drops it
+    /// unfired.
+    #[cfg(test)]
+    reclaim_permit_hook: ParkingMutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only interval at which that wait re-checks the deletion index
+    /// against the memory ceiling, used in place of
+    /// [`RECLAIM_PERMIT_CEILING_RECHECK`] when set.
+    #[cfg(test)]
+    reclaim_recheck_override: ParkingMutex<Option<Duration>>,
+    /// Test-only seam a manifest-rebuild retry runs once its backoff is pending
+    /// ([`CayenneTableProvider::schedule_manifest_rebuild_retry`]). Taken as each
+    /// backoff begins, so a backoff that a close ends at once drops it unfired.
+    #[cfg(test)]
+    manifest_rebuild_backoff_hook: ParkingMutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only backoff a manifest-rebuild retry sleeps for, in place of its
+    /// own, when set.
+    #[cfg(test)]
+    manifest_rebuild_backoff_override: ParkingMutex<Option<Duration>>,
+    /// Test-only seam a cold-tier tick runs once it has marked itself running
+    /// and passed its admission re-check. Consumed on first fire.
+    #[cfg(test)]
+    cold_tier_tick_hook: ParkingMutex<Option<TestPrePublishHook>>,
+    /// Test-only seam the write-driven compaction task runs after each pass,
+    /// before it reads whether a request was raised while the pass ran
+    /// ([`CayenneTableProvider::schedule_compaction_pass_if`]). Consumed on
+    /// first fire.
+    #[cfg(test)]
+    pass_ran_hook: ParkingMutex<Option<TestPrePublishHook>>,
+    /// Test-only count of tries the lock turned away without recording them
+    /// ([`CompactionLockRefusal::Ignore`]).
+    #[cfg(test)]
+    unrecorded_refusals: AtomicUsize,
+}
+
+/// The guards holding a [`CompactionLock`], and whether it turned a pass away
+/// that no release has asked for since.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CompactionLockRecord {
+    /// Guards holding the lock shared.
+    shared: usize,
+    /// Whether a guard holds the lock alone.
+    alone: bool,
+    /// Passes waiting for the lock, each counted until it holds the lock or
+    /// stops waiting.
+    waiting: usize,
+    /// Whether the lock turned a pass away since a release asked for one.
+    turned_away: bool,
+}
+
+/// How a compaction pass holds its table's [`CompactionLock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactionLockMode {
+    /// Beside other passes that share it.
+    Shared,
+    /// With no other pass holding it.
+    Alone,
+}
+
+/// What a try of the [`CompactionLock`] that finds it held records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactionLockRefusal {
+    /// That it turned a compaction pass away, so the release that leaves the
+    /// lock free asks for the pass a held-back note leaves owed.
+    Record,
+    /// Nothing: the work retries on its own (a manifest rebuild), and its
+    /// refusal must not ask for a compaction pass none was turned away from.
+    Ignore,
+}
+
+impl CompactionLock {
+    /// Takes the lock without waiting, or, for `Record`, records that it turned
+    /// the pass away.
+    fn try_hold(
+        &self,
+        mode: CompactionLockMode,
+        refusal: CompactionLockRefusal,
+    ) -> Option<HeldCompactionLock<'_>> {
+        let mut record = self.record.lock();
+        let held = match mode {
+            CompactionLockMode::Shared => self
+                .lock
+                .try_read()
+                .ok()
+                .map(|guard| HeldCompactionLock::Shared { _guard: guard }),
+            CompactionLockMode::Alone => self
+                .lock
+                .try_write()
+                .ok()
+                .map(|guard| HeldCompactionLock::Alone { _guard: guard }),
+        };
+        match (mode, held.is_some()) {
+            (CompactionLockMode::Shared, true) => record.shared += 1,
+            (CompactionLockMode::Alone, true) => record.alone = true,
+            (_, false) => {
+                #[cfg(test)]
+                if refusal == CompactionLockRefusal::Ignore {
+                    self.unrecorded_refusals.fetch_add(1, Ordering::SeqCst);
+                }
+                if refusal == CompactionLockRefusal::Record {
+                    record.turned_away = true;
+                }
+            }
+        }
+        held
+    }
+
+    /// Counts a pass that is about to wait for the lock.
+    fn begin_wait(&self) {
+        self.record.lock().waiting += 1;
+    }
+
+    /// Stops counting a waiting pass, and counts the hold it was granted, if
+    /// any, in the same critical section.
+    fn end_wait(&self, granted: Option<CompactionLockMode>) {
+        let mut record = self.record.lock();
+        debug_assert!(record.waiting > 0, "every waiting pass is counted");
+        record.waiting = record.waiting.saturating_sub(1);
+        match granted {
+            Some(CompactionLockMode::Shared) => record.shared += 1,
+            Some(CompactionLockMode::Alone) => record.alone = true,
+            None => {}
+        }
+    }
+
+    /// Releases `held`.
+    fn release(&self, held: HeldCompactionLock<'_>) {
+        #[cfg(test)]
+        {
+            let hook = self.unlock_hook.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let mut record = self.record.lock();
+        match &held {
+            HeldCompactionLock::Shared { .. } => {
+                debug_assert!(record.shared > 0, "every shared guard is counted");
+                record.shared = record.shared.saturating_sub(1);
+            }
+            HeldCompactionLock::Alone { .. } => record.alone = false,
+        }
+        // Released under the record's mutex, so a pass trying the lock next finds
+        // this hold gone from both.
+        drop(held);
+    }
+
+    /// Counts a release or an ended wait that may ask for a pass, until the
+    /// returned guard drops.
+    fn begin_asking(&self) -> AskingForPass<'_> {
+        self.asking.fetch_add(1, Ordering::SeqCst);
+        AskingForPass(&self.asking)
+    }
+
+    /// Whether a release or an ended wait may still ask for a pass.
+    fn is_asking(&self) -> bool {
+        self.asking.load(Ordering::SeqCst) > 0
+    }
+
+    /// Takes the refusal when the lock turned a pass away and no guard holds the
+    /// lock or waits for it now: whether it took one.
+    fn take_refusal_if_free(&self) -> bool {
+        let mut record = self.record.lock();
+        let free = record.turned_away && record.shared == 0 && !record.alone && record.waiting == 0;
+        record.turned_away &= !free;
+        free
+    }
+}
+
+/// The lock itself, outside the record of passes turned away, for tests that
+/// hold it as no pass does.
+#[cfg(test)]
+impl CompactionLock {
+    async fn write(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.lock.write().await
+    }
+
+    fn try_write(
+        &self,
+    ) -> std::result::Result<tokio::sync::RwLockWriteGuard<'_, ()>, tokio::sync::TryLockError> {
+        self.lock.try_write()
+    }
+
+    fn try_read(
+        &self,
+    ) -> std::result::Result<tokio::sync::RwLockReadGuard<'_, ()>, tokio::sync::TryLockError> {
+        self.lock.try_read()
+    }
+
+    /// Fire (and consume) [`Self::barrier_hook`].
+    async fn run_barrier_hook(&self) {
+        let hook = self.barrier_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) [`Self::deletion_vector_count_hook`].
+    async fn run_deletion_vector_count_hook(&self) {
+        let hook = self.deletion_vector_count_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) [`Self::deletion_vector_count_ended_hook`].
+    async fn run_deletion_vector_count_ended_hook(&self) {
+        let hook = self.deletion_vector_count_ended_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) [`Self::cold_tier_tick_hook`].
+    async fn run_cold_tier_tick_hook(&self) {
+        let hook = self.cold_tier_tick_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+}
+
+/// A compaction pass's hold on its table's [`CompactionLock`], shared or alone.
+/// Dropping it releases the lock and, when that leaves the lock free, asks for
+/// the merge a pass the lock turned away was owed.
+pub(crate) struct CompactionLockGuard<'a> {
+    held: Option<HeldCompactionLock<'a>>,
+    table: &'a CayenneTableProvider,
+}
+
+enum HeldCompactionLock<'a> {
+    Shared {
+        _guard: tokio::sync::RwLockReadGuard<'a, ()>,
+    },
+    Alone {
+        _guard: tokio::sync::RwLockWriteGuard<'a, ()>,
+    },
+}
+
+impl Drop for CompactionLockGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.take() {
+            self.table.compaction_lock_released(held);
+        }
+    }
+}
+
+/// A release of a table's [`CompactionLock`], or an ended wait for it, that may
+/// still ask for a pass ([`CompactionLock::begin_asking`]).
+struct AskingForPass<'a>(&'a AtomicUsize);
+
+impl Drop for AskingForPass<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A pass waiting for its table's [`CompactionLock`], counted from before it
+/// waits. Dropped before the lock is granted, as when the waiting future is
+/// dropped, it stops counting the pass and asks for the merge a pass the lock
+/// turned away meanwhile is owed, when that leaves the lock free.
+struct CompactionLockWait<'a> {
+    table: Option<&'a CayenneTableProvider>,
+}
+
+impl<'a> CompactionLockWait<'a> {
+    fn begin(table: &'a CayenneTableProvider) -> Self {
+        table.compaction_lock.begin_wait();
+        Self { table: Some(table) }
+    }
+
+    /// Counts the hold the lock granted in place of the wait.
+    fn granted(mut self, mode: CompactionLockMode) {
+        if let Some(table) = self.table.take() {
+            table.compaction_lock.end_wait(Some(mode));
+        }
+    }
+}
+
+impl Drop for CompactionLockWait<'_> {
+    fn drop(&mut self) {
+        if let Some(table) = self.table.take() {
+            let _asking = table.compaction_lock.begin_asking();
+            table.compaction_lock.end_wait(None);
+            table.ask_for_held_back_pass_if_owed();
+        }
+    }
+}
+
+/// Whether a pass of one kind, a protected-snapshot merge or a seq-prefix bake,
+/// left a snapshot out because a delete still in the mem tier capped its fence,
+/// with no pass since showing that none is owed for it. A table keeps one note
+/// for merges and one for bakes, and only rules about the note's own kind retire
+/// it: the two passes need different numbers of runs, so a merge that leaves too
+/// few runs for another merge may leave enough for a bake.
+///
+/// Bit 0 is the note; the bits above it count the notes made. A note is retired
+/// only if it is the value observed before the retiring pass read anything it
+/// chooses from (the protected set, the running merges' claims, the
+/// pending-delete floor): a note made since, by a pass that read newer state,
+/// changes the count and survives.
+///
+/// The merge note. Merges plan concurrently (key-delete merges share
+/// `compaction_lock`, and the write-driven task's check takes none). A merge
+/// leaves the note while a running merge holds a claim or a reservation: a
+/// claimed snapshot may be one the floor held back, and that merge may fail and
+/// publish nothing, and a reservation may leave too little of the pass budget for
+/// the runs. A merge retires the note only once it publishes leaving fewer
+/// protected snapshots than a merge takes, or once its plan declines for the runs
+/// themselves, so one that fails, or that another merge claims out at admission,
+/// leaves it. A merge merges one size tier, so one that publishes leaving enough
+/// runs for another merge asks for that pass and leaves the note to its plan,
+/// which merges the next tier the delete held back or declines. A compaction
+/// trigger that finds fewer runs than a merge takes retires the merge note it
+/// found as it began.
+///
+/// The bake note. A bake notes a held-back snapshot from the protected set, the
+/// snapshots' thresholds and the pending-delete floor it reads together under
+/// the compaction lock, even when its prefix then stops at a run it cannot size
+/// or at the pass budget: the prefix changes when a bake or a size-tier merge
+/// publishes. A note asks for a pass only at a clear of the mem tier, or once
+/// the lock or a merge's claim that turned a pass away is gone; asks made while
+/// a pass runs fold into it. The merge note asks only while a pass is due. The
+/// bake note asks while a pass is due or its bake is owed: while the table's
+/// periodic compactor runs, only a bake over its memory ceiling counts, and
+/// with none running, any owed bake does
+/// ([`CayenneTableProvider::held_back_bake_owed`]). A compactor that stops on
+/// its own while its table lives asks then. Once the table's compactor reads
+/// as stopped, a bake waits for the process-wide bake slot rather than skip it
+/// while the bake note is set. The periodic compactor runs the trigger every
+/// tick whether or not a pass is due, and the trigger bakes when a bake is
+/// owed, unless the apply's back-pressure defers it or the process-wide bake
+/// slot turns it away: a bake skips a busy slot up to
+/// [`BAKE_SLOT_SKIPS_BEFORE_WAIT`] times in a row, then waits for it, and over
+/// the memory ceiling waits at once and is never deferred. With no periodic
+/// compactor running, a bake the pass budget stops is tried again at each such
+/// clear or release while a delete stays pending and its pass stays owed.
+///
+/// A compaction trigger retires the bake note it found as it began once its
+/// bake has read them, since that bake noted again whatever a delete still holds
+/// back, or when the table keeps no key deletion index. When the deletion index
+/// is below the bake's trigger, it retires the note only if no delete is in the
+/// mem tier and the index, read again after the tier, is still below it
+/// ([`CayenneTableProvider::retire_bake_note_if_answered`]). A bake that does
+/// not get its turn leaves the note. One the compaction lock turned away is
+/// asked for again by the release that leaves the lock free, if its pass is
+/// owed then; one owed with no pass due, below the memory ceiling, on a table
+/// whose periodic compactor runs is left to the next tick. One that the
+/// process-wide bake slot turned away, or that the apply's back-pressure
+/// deferred, is tried again at the next periodic tick, or sooner by a write with
+/// a pass due, or by a clear of the mem tier or a release of the lock that
+/// turned a pass away while its pass is owed: the slot skips rather than park a
+/// pass while another table bakes, and asks for nothing when it frees.
+#[derive(Debug, Default)]
+pub(crate) struct HeldBackNote(AtomicU64);
+
+impl HeldBackNote {
+    /// The note as a merge observes it before it reads what it chooses from, for
+    /// [`Self::retire_if_unchanged`].
+    fn observe(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst) & 1 == 1
+    }
+
+    /// Set the note, as a new note even when one is set, so a merge that
+    /// observed the earlier one cannot retire this one.
+    fn note(&self) {
+        let _ = self
+            .0
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |noted| {
+                Some(noted.wrapping_add(2) | 1)
+            });
+    }
+
+    /// Retire the note when it is still the one `observed`.
+    fn retire_if_unchanged(&self, observed: u64) {
+        if observed & 1 == 1 {
+            let _ = self.0.compare_exchange(
+                observed,
+                observed & !1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+}
+
+/// Whether [`CayenneTableProvider::plan_protected_snapshot_merge`] plans a merge
+/// that runs, or only checks whether one would choose inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergePlanPurpose {
+    /// The merge runs on this plan. A plan that holds nothing back while no
+    /// running merge holds a claim or a reservation retires the merge's held-back
+    /// note it observed once the merge publishes leaving fewer runs than a merge
+    /// takes, or once the plan declines for the runs themselves (no size tier
+    /// fills, the pass budget): with nothing held back and nothing claimed, no
+    /// merge is owed for the note.
+    Merge,
+    /// The write-driven task's check before it waits for `write_lock`. The merge
+    /// it then runs plans again, so only that plan may retire the merge note.
+    Check,
+}
+
 /// What a table refuses after a write that could not learn whether it
 /// committed, and until when: writes, and queries as well when its data is in
 /// the object-native location (`refuses_queries`), whose in-memory view may then
@@ -4945,6 +5816,83 @@ pub(crate) fn ensure_outcome_known(
         });
     }
     Ok(())
+}
+
+/// Marks its table's publication outcome unknown when dropped armed: by a
+/// caller cancelled once its catalog commit could have landed and before this
+/// process published the commit's outcome in memory. The catalog may then hold
+/// a change the table does not serve, so the table refuses work until it is
+/// reloaded from its catalog
+/// ([`CayenneTableProvider::mark_publication_outcome_unknown`]). Armed under
+/// the listing fence its commit holds, it drops before the fence on a
+/// cancellation, so the next holder of the fence sees the mark.
+#[must_use]
+struct CommitOutcomeGuard<'a> {
+    table: &'a CayenneTableProvider,
+    armed: bool,
+}
+
+impl<'a> CommitOutcomeGuard<'a> {
+    fn arm(table: &'a CayenneTableProvider) -> Self {
+        Self { table, armed: true }
+    }
+
+    /// The commit's outcome is published in memory, or known not to have
+    /// landed.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CommitOutcomeGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            tracing::debug!(
+                table = self.table.table_metadata.table_name.as_str(),
+                "A commit was cancelled before its outcome was published, so the table reloads from its catalog"
+            );
+            self.table.mark_publication_outcome_unknown();
+        }
+    }
+}
+
+/// The durable supersedes a mem-tier checkpoint takes from
+/// `mem_tier_pending_superseded` to net out of its row-count delta. Dropped
+/// before the checkpoint's commit recorded them (an error, or a cancellation
+/// while it prepares or commits), it returns them, so the next checkpoint's
+/// count still nets them.
+#[must_use]
+struct OwedSupersedes<'a> {
+    pending: &'a AtomicI64,
+    taken: i64,
+}
+
+impl<'a> OwedSupersedes<'a> {
+    fn take(pending: &'a AtomicI64) -> Self {
+        Self {
+            pending,
+            taken: pending.swap(0, Ordering::Relaxed),
+        }
+    }
+
+    /// The checkpoint's commit recorded the count that nets them.
+    fn recorded(mut self) {
+        self.taken = 0;
+    }
+}
+
+impl Drop for OwedSupersedes<'_> {
+    fn drop(&mut self) {
+        let taken = self.taken;
+        if taken != 0 {
+            // Saturating, as the appends that accumulate it.
+            let _ = self
+                .pending
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    Some(current.saturating_add(taken))
+                });
+        }
+    }
 }
 
 pub(crate) fn record_cayenne_write_phase(table_name: &str, phase: &'static str, start: Instant) {
@@ -5823,6 +6771,45 @@ fn protected_snapshot_size_tier(bytes: u64, base_bytes: u64, growth: u64) -> u32
     }
 }
 
+/// The warning for a write-driven compaction pass on table `table` that failed
+/// with `error`. `refuses_queries` is set when a commit's outcome is unknown,
+/// and says whether the table refuses queries as well as writes until it
+/// reloads ([`refused_until_reload`]); the warning names that refusal unless
+/// `error`, the failed commit's own error, already does.
+fn post_write_compaction_failed_message(
+    table: &str,
+    error: &dyn std::fmt::Display,
+    refuses_queries: Option<bool>,
+) -> String {
+    let cause = error.to_string();
+    if let Some(refuses_queries) = refuses_queries {
+        let refusal = refused_until_reload(refuses_queries);
+        if cause.contains(refusal) {
+            let refused = if refuses_queries {
+                "writes and queries until it reloads"
+            } else {
+                "writes until it is reloaded"
+            };
+            format!(
+                "Failed to compact table '{table}' after a write, so it refuses {refused}. See \
+                 https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {cause}"
+            )
+        } else {
+            format!(
+                "Failed to compact table '{table}' after a write, and the outcome of an earlier \
+                 change is unknown, so {refusal}. See \
+                 https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {cause}"
+            )
+        }
+    } else {
+        format!(
+            "Failed to compact table '{table}' after a write, so queries read its unmerged files \
+             until a later compaction succeeds; compaction runs again after later writes. See \
+             https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {cause}"
+        )
+    }
+}
+
 /// Select which same-size protected snapshots to consolidate this pass.
 ///
 /// LSM-style leveling: assign every input to a size tier, then pick the
@@ -5951,6 +6938,77 @@ enum ProtectedMergeSelection {
     },
 }
 
+/// The inputs one protected-snapshot merge pass chose
+/// ([`CayenneTableProvider::plan_protected_snapshot_merge`]), with the state
+/// captured alongside them under the listing fence.
+struct ProtectedMergePlan {
+    /// The runs to merge, oldest first, each with its deletion threshold.
+    inputs: Vec<(String, i64)>,
+    /// Every sized candidate, with its threshold and bytes.
+    sized_candidates: Vec<(String, i64, u64)>,
+    fence_max_delete_seq: i64,
+    deletion_snapshot: PkDeletionSnapshot,
+    snapshot_at_capture: String,
+    in_flight: super::protected_merge_claims::ProtectedMergeClaimsView,
+    max_pass_bytes: Option<u64>,
+    min_runs: usize,
+    phase1_fence_ms: u128,
+    sizing_ms: u128,
+    /// The merge's held-back note as the plan observed it, for the merge to
+    /// retire once it publishes leaving fewer runs than a merge takes, when the
+    /// plan held nothing back and saw no running merge's claim or reservation
+    /// ([`MergePlanSight::note_to_retire`]).
+    note_to_retire: Option<u64>,
+    /// Whether the plan saw running merges' claims or reservations, which may
+    /// have kept runs out of it ([`MergePlanSight::saw_claims`]): the merge then
+    /// waits for them to clear once it has claimed its inputs.
+    saw_claims: bool,
+}
+
+/// What a protected-snapshot merge plan saw besides its inputs.
+#[derive(Debug, Default)]
+struct MergePlanSight {
+    /// Whether it chose among two or more runs while a running merge held a
+    /// claim or a reservation.
+    saw_claims: bool,
+    /// The merge's held-back note as the plan observed it, when the plan was for
+    /// a merge, held nothing back, saw no running merge's claim or reservation,
+    /// chose from every run it could, and sized every candidate it chose from, so
+    /// only the runs themselves can make it decline.
+    note_to_retire: Option<u64>,
+}
+
+/// Why a protected-snapshot merge pass chose no inputs.
+enum ProtectedMergeDecline {
+    /// Fewer than two protected snapshots.
+    NoCandidates,
+    /// Fewer than two runs that no running merge claims.
+    RunsClaimed { claimed: usize },
+    /// Fewer than two unclaimed runs at or below the delete fence.
+    AboveDeleteFence {
+        fence_max_delete_seq: i64,
+        above_fence: usize,
+    },
+    /// The running merges hold the lowest tier or the whole pass budget.
+    RunningMergesHoldTierOrBudget,
+    /// Fewer candidates than `min_runs`, before any is sized.
+    TooFewRuns,
+    /// [`ProtectedMergeSelection::OverPassBudget`].
+    OverPassBudget {
+        tier_runs: usize,
+        oldest_pair_bytes: u64,
+        max_pass_bytes: u64,
+    },
+    /// [`ProtectedMergeSelection::NoQualifyingTier`].
+    NoQualifyingTier {
+        runs_per_tier: std::collections::BTreeMap<u32, usize>,
+        min_runs: usize,
+        running_merge_min_tier: Option<u32>,
+        candidates: usize,
+        max_pass_bytes: u64,
+    },
+}
+
 #[cfg(test)]
 impl ProtectedMergeSelection {
     /// The runs to merge, or empty for either declining outcome.
@@ -5986,7 +7044,10 @@ pub(crate) enum EncodeFanOut {
     /// (sharding scatters the clustering the promotion exists to create), and a
     /// globally sorted rewrite (splitting the sorted stream across shard files
     /// would give each file the whole key range, forfeiting the pruning the
-    /// sort exists for — see `rewrite_write_policy`).
+    /// sort exists for — see `rewrite_write_policy`). A partitioned table's
+    /// write is split by key whatever this says, and keeps each key's rows in
+    /// order in that key's files, so there it sizes its fan-out as `Sized` does
+    /// (see `snapshot_shard_count`).
     Serial,
 }
 
@@ -7188,37 +8249,92 @@ const fn append_only_merge_bytes(tiers: &super::compaction::CompactionTiers) -> 
     tiers.small_max_bytes / 4
 }
 
+/// The last segment of a `/`-separated path: a manifest may name a file by a path
+/// relative to the table, and a position deletion vector by its full location.
+fn file_name_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Whether every position deletion vector in `positions` names one of `files`, by the
+/// key a scan of them looks it up under.
+fn position_deletes_all_picked(positions: &PositionBitmap, files: &[PartitionedFile]) -> bool {
+    if positions.is_empty() {
+        return true;
+    }
+    let picked: std::collections::HashSet<String> = files
+        .iter()
+        .map(|file| file.object_meta.location.to_string())
+        .collect();
+    positions.keys().all(|location| picked.contains(location))
+}
+
 /// Pure gate for the current-snapshot small-file **subset** rewrite (hardlink
 /// unpicked + re-encode only the picker candidate). Extracted so every branch
 /// is unit-testable without spinning a full provider.
 ///
 /// Returns `true` only when all of:
 /// - not position-delete (position tombstones are file-path scoped),
-/// - no sort columns (subset hardlinks would break global sort attestation),
+/// - no whole-table layout to keep (`needs_whole_table_layout`: `cayenne_cluster_by`,
+///   or sort columns schema inference supplied, whose order the full rewrite
+///   chooses from observed filters at rewrite time),
 /// - no protected snapshots (those are leveled by the protected-subset path;
 ///   folding them is the full rewrite's job),
 /// - candidate has at least 2 paths (a meaningful merge) and is a proper subset
 ///   (the write-amplification win over the full rewrite), unless
 ///   `append_only`.
 ///
-/// `append_only` is a table with no primary key that holds no position deletes.
-/// Its subset commit carries the files appended during the encode and holds
+/// Sort columns from the spicepod do not close the gate: the subset pass sorts
+/// its candidate by them, so each file it writes is sorted. No snapshot it
+/// produces is attested as globally sorted (`current_sorted_snapshot`), because
+/// its flip clears the attestation, so no scan advertises an order the carried
+/// files do not share.
+///
+/// `append_only` is a table with no primary key, whose only deletes are position
+/// deletes; the caller closes the gate (`is_position_delete`) unless the candidate
+/// holds every file one names. Its subset commit carries the files appended during the encode and holds
 /// writers off only for the commit, while the full rewrite holds them off for
 /// the whole encode. So for such a table a candidate covering every current file
 /// still takes the subset rewrite: it is the full rewrite without the stall.
 #[must_use]
 const fn subset_rewrite_eligibility(
     is_position_delete: bool,
-    has_sort_columns: bool,
+    needs_whole_table_layout: bool,
     protected_snapshot_count: usize,
     candidate_paths: usize,
     total_current_files: usize,
     append_only: bool,
 ) -> bool {
-    if is_position_delete || has_sort_columns || protected_snapshot_count > 0 {
+    if is_position_delete || needs_whole_table_layout || protected_snapshot_count > 0 {
         return false;
     }
     candidate_paths >= 2 && (candidate_paths < total_current_files || append_only)
+}
+
+/// The files of `files` whose key holds another file of their tier: the files a
+/// partitioned table's small-file pass can merge. A file whose key was not
+/// recorded, or of no tier, never merges.
+fn files_that_can_merge(
+    files: &[(String, u64)],
+    tags: &HashMap<String, Vec<String>>,
+    tiers: &super::compaction::CompactionTiers,
+) -> Vec<(String, u64)> {
+    let group = |(path, size): &(String, u64)| {
+        Some((
+            tags.get(path)?.as_slice(),
+            super::compaction::Tier::classify(*size, tiers)?,
+        ))
+    };
+    let mut counts: HashMap<(&[String], super::compaction::Tier), usize> = HashMap::new();
+    for file in files {
+        if let Some(group) = group(file) {
+            *counts.entry(group).or_default() += 1;
+        }
+    }
+    files
+        .iter()
+        .filter(|file| group(file).is_some_and(|group| counts.get(&group) > Some(&1)))
+        .cloned()
+        .collect()
 }
 
 /// Write-amplification ×100 (integer percent) of a full rewrite vs rewriting
@@ -7281,6 +8397,323 @@ impl PkKeysetBytesPublisher {
     }
 }
 
+/// One cold-tier GC pass's decision, from
+/// [`CayenneTableProvider::plan_cold_gc_deletions`].
+#[derive(Debug, PartialEq)]
+struct ColdGcPlan {
+    /// Orphans aged past the grace: delete them.
+    delete: Vec<String>,
+    /// Orphans an earlier pass marked that the store no longer holds, in no
+    /// order: evict their caches, then drop their marks.
+    gone: Vec<String>,
+}
+
+/// One table's cold-tier GC marks: absolute `file_url` → the instant a pass
+/// first saw it orphaned (on the store but not in the manifest).
+type ColdGcMarks = Arc<ParkingMutex<HashMap<String, Instant>>>;
+
+/// Names one table's cold-tier GC marks: the table, and the datalake prefix
+/// its objects are listed under.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ColdGcMarksKey {
+    table_id: String,
+    prefix_url: String,
+}
+
+/// One table's marks while at least one live provider holds them.
+struct HeldColdGcMarks {
+    marks: ColdGcMarks,
+    /// How many leases hold the marks: one per live provider whose pass took
+    /// them. Changed only under the [`COLD_GC_MARKS`] lock, so the release that
+    /// leaves none is the one that records it, however many providers are
+    /// dropped at once.
+    holders: usize,
+}
+
+/// One table's marks once no provider holds them, when they are not empty.
+struct ReleasedColdGcMarks {
+    marks: ColdGcMarks,
+    /// When the last hold on the marks was released, on [`Self::clock`].
+    released_at: Instant,
+    /// The clock of the provider that released them.
+    clock: ColdGcClock,
+}
+
+impl ReleasedColdGcMarks {
+    /// Whether the marks have gone unheld for [`COLD_GC_MARKS_IDLE_EXPIRY`] at
+    /// `now`, read on the real clock and measured on the marks' own clock.
+    fn expired(&self, now: Instant) -> bool {
+        self.clock
+            .at(now)
+            .saturating_duration_since(self.released_at)
+            >= COLD_GC_MARKS_IDLE_EXPIRY
+    }
+}
+
+/// The clock a table's cold-tier GC reads: the real one, which a test sets
+/// ahead to stand for time passing for that table alone.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ColdGcClock {
+    #[cfg(test)]
+    ahead: Arc<ParkingMutex<Duration>>,
+}
+
+impl ColdGcClock {
+    fn now(&self) -> Instant {
+        self.at(Instant::now())
+    }
+
+    /// The instant `real`, read on the real clock, on this clock.
+    #[cfg(test)]
+    fn at(&self, real: Instant) -> Instant {
+        real + *self.ahead.lock()
+    }
+
+    /// The instant `real`, read on the real clock, on this clock.
+    #[cfg(not(test))]
+    #[expect(
+        clippy::unused_self,
+        reason = "only a test sets a table's clock ahead of the real one"
+    )]
+    fn at(&self, real: Instant) -> Instant {
+        real
+    }
+
+    /// Sets this clock `by` ahead of the real one.
+    #[cfg(test)]
+    pub(crate) fn set_ahead(&self, by: Duration) {
+        *self.ahead.lock() = by;
+    }
+}
+
+/// How long a table's cold-tier GC marks outlive the last provider that held
+/// them.
+///
+/// A provider holds its table's marks for as long as it lives, so this never
+/// cuts short the wait between two passes of a live table, however far apart
+/// its interval sets them. It is far longer than a hand-over between a table's
+/// providers takes, so the replacement finds them; short enough that the marks
+/// of a dropped table, or of one whose datalake tier was turned off or moved,
+/// do not stay for the life of the process. Losing marks only delays deletion:
+/// each orphan is marked again and waits one more grace.
+const COLD_GC_MARKS_IDLE_EXPIRY: Duration = Duration::from_hours(24);
+
+/// How often the cold-tier GC passes of any table sweep the marks no provider
+/// holds for those past [`COLD_GC_MARKS_IDLE_EXPIRY`]. Passes run for every
+/// table, so sweeping on each would cost every pass the number of released
+/// tables. While any table's GC runs, expired marks stay at most this much
+/// longer; once no table with a datalake tier is left to run one, they stay
+/// until one runs again. A provider taking a table's marks checks that
+/// table's expiry itself, so expired marks are never handed over.
+const COLD_GC_MARKS_SWEEP_INTERVAL: Duration = Duration::from_hours(1);
+
+/// Every table's cold-tier GC marks, for the life of the process.
+///
+/// A mark is how a pass learns that an object whose delete failed is gone
+/// anyway: a later listing no longer holds it, and that pass evicts the
+/// object's segments, footer and directory listing, which no pass after it
+/// can, since none lists the object again. Those caches outlive any one
+/// provider: the segment cache is process-wide, and the footer and listing
+/// caches belong to the runtime environment. So the marks do too. A provider
+/// that replaces another on the same table, as a reload's hand-over builds,
+/// takes the marks over instead of starting empty: its first pass evicts what
+/// the old provider's failed deletes removed, and each orphan keeps its age,
+/// so a table handed over more often than the GC grace still collects its
+/// orphans.
+static COLD_GC_MARKS: LazyLock<ParkingMutex<ColdGcMarksRegistry>> =
+    LazyLock::new(ParkingMutex::default);
+
+/// [`COLD_GC_MARKS`]: each table's marks, kept apart by whether a provider
+/// holds them, so that only the marks no provider holds are ever scanned and
+/// no pass scans the marks of the tables live providers hold.
+///
+/// Lock order: a provider's lease slot ([`CayenneTableProvider`]'s
+/// `cold_gc_marks`), then [`COLD_GC_MARKS`], then one table's marks. A pass
+/// holds its marks' lock only while it plans or prunes them, and takes no
+/// other lock meanwhile.
+#[derive(Default)]
+struct ColdGcMarksRegistry {
+    /// Marks a live provider holds. They never expire, and a provider reaches
+    /// its table's by key.
+    held: HashMap<ColdGcMarksKey, HeldColdGcMarks>,
+    /// Marks no provider holds, until [`COLD_GC_MARKS_IDLE_EXPIRY`] after their
+    /// last release. A table's marks are in `held` or here, never both.
+    released: HashMap<ColdGcMarksKey, ReleasedColdGcMarks>,
+    /// When `released` was last swept, on the real clock.
+    released_swept_at: Option<Instant>,
+}
+
+impl ColdGcMarksRegistry {
+    /// Takes a hold on the marks under `key`: those live providers hold, else
+    /// those released less than [`COLD_GC_MARKS_IDLE_EXPIRY`] before `now`,
+    /// read on the real clock, else new empty ones.
+    fn hold(&mut self, key: &ColdGcMarksKey, now: Instant) -> ColdGcMarks {
+        let released = &mut self.released;
+        let held = self
+            .held
+            .entry(key.clone())
+            .or_insert_with(|| HeldColdGcMarks {
+                marks: released
+                    .remove(key)
+                    .filter(|released| !released.expired(now))
+                    .map(|released| released.marks)
+                    .unwrap_or_default(),
+                holders: 0,
+            });
+        held.holders += 1;
+        Arc::clone(&held.marks)
+    }
+
+    /// Gives up one hold on `marks` under `key`. The release that leaves none
+    /// drops the marks if they are empty, and otherwise keeps them as released
+    /// now on `clock`: no provider holds them then, so no pass is using them,
+    /// since a pass uses the marks only through its provider's lease.
+    fn release(&mut self, key: &ColdGcMarksKey, marks: &ColdGcMarks, clock: &ColdGcClock) {
+        let Some(held) = self.held.get_mut(key) else {
+            return;
+        };
+        if !Arc::ptr_eq(&held.marks, marks) {
+            return;
+        }
+        debug_assert!(held.holders > 0, "held marks have a holder");
+        held.holders = held.holders.saturating_sub(1);
+        if held.holders > 0 {
+            return;
+        }
+        let Some(held) = self.held.remove(key) else {
+            return;
+        };
+        if held.marks.lock().is_empty() {
+            // A provider that takes the table's marks after this starts from
+            // none, which is what the empty ones hold.
+            return;
+        }
+        // Marks no provider holds expire a day after this release, not a day
+        // after their last pass, which a table whose passes run a day or more
+        // apart may have made long before: a replacement opened now takes them
+        // over with its first pass.
+        self.released.insert(
+            key.clone(),
+            ReleasedColdGcMarks {
+                marks: held.marks,
+                released_at: clock.now(),
+                clock: clock.clone(),
+            },
+        );
+    }
+
+    /// Drops the released marks that have expired at `now`, read on the real
+    /// clock ([`ReleasedColdGcMarks::expired`]).
+    fn expire_released(&mut self, now: Instant) {
+        self.released.retain(|_, released| !released.expired(now));
+    }
+
+    /// As [`Self::expire_released`], unless the last sweep was less than
+    /// [`COLD_GC_MARKS_SWEEP_INTERVAL`] before `now`.
+    fn sweep_released(&mut self, now: Instant) {
+        if self.released_swept_at.is_some_and(|swept| {
+            now.saturating_duration_since(swept) < COLD_GC_MARKS_SWEEP_INTERVAL
+        }) {
+            return;
+        }
+        self.released_swept_at = Some(now);
+        self.expire_released(now);
+    }
+
+    /// The marks under `key`, held or released.
+    #[cfg(test)]
+    fn marks(&self, key: &ColdGcMarksKey) -> Option<&ColdGcMarks> {
+        self.held
+            .get(key)
+            .map(|held| &held.marks)
+            .or_else(|| self.released.get(key).map(|released| &released.marks))
+    }
+}
+
+/// A provider's hold on its table's marks in [`COLD_GC_MARKS`], taken by its
+/// first cold-tier GC pass and kept for as long as the provider lives.
+///
+/// Releasing the last hold on marks that are empty removes the table's entry,
+/// so the registry keeps only tables with a live provider or something marked.
+struct ColdGcMarksLease {
+    key: ColdGcMarksKey,
+    marks: ColdGcMarks,
+    clock: ColdGcClock,
+    /// Run once this lease's release has left the registry, before its
+    /// fields drop: a test drops another provider there.
+    #[cfg(test)]
+    after_release: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ColdGcMarksLease {
+    fn acquire(key: ColdGcMarksKey, clock: &ColdGcClock) -> Self {
+        let marks = {
+            let mut registry = COLD_GC_MARKS.lock();
+            let now = Instant::now();
+            registry.sweep_released(now);
+            registry.hold(&key, now)
+        };
+        Self {
+            key,
+            marks,
+            clock: clock.clone(),
+            #[cfg(test)]
+            after_release: None,
+        }
+    }
+
+    /// Sweeps the marks no provider holds, as a pass of a provider that already
+    /// holds its table's marks does ([`ColdGcMarksRegistry::sweep_released`]).
+    fn sweep_released() {
+        COLD_GC_MARKS.lock().sweep_released(Instant::now());
+    }
+}
+
+impl Drop for ColdGcMarksLease {
+    fn drop(&mut self) {
+        COLD_GC_MARKS
+            .lock()
+            .release(&self.key, &self.marks, &self.clock);
+        #[cfg(test)]
+        if let Some(after_release) = self.after_release.take() {
+            after_release();
+        }
+    }
+}
+
+/// Gives back the spare capacity of a table's marks once a pass has pruned
+/// them to a quarter of it or less. A provider holds its table's marks for as
+/// long as it lives, so a large backlog it has swept must not keep its peak
+/// allocation until the provider is dropped; the floor spares a small table
+/// the reallocation on each pass.
+fn shrink_cold_gc_marks(first_seen: &mut HashMap<String, Instant>) {
+    if first_seen.capacity()
+        > COLD_GC_MARKS_SPARE_FACTOR * first_seen.len().max(COLD_GC_MARKS_SPARE_FLOOR)
+    {
+        first_seen.shrink_to_fit();
+    }
+}
+
+/// [`shrink_cold_gc_marks`] gives back the marks' capacity above this many
+/// times their length, or above this many times
+/// [`COLD_GC_MARKS_SPARE_FLOOR`].
+const COLD_GC_MARKS_SPARE_FACTOR: usize = 4;
+
+/// The length [`shrink_cold_gc_marks`] treats marks shorter than as this long.
+const COLD_GC_MARKS_SPARE_FLOOR: usize = 16;
+
+/// The line an operator reads when the datalake tier's cleanup could not
+/// delete an object no snapshot references any more.
+fn cold_gc_delete_failed_message(
+    table_name: &str,
+    object: &str,
+    error: &dyn std::fmt::Display,
+) -> String {
+    format!(
+        "Failed to delete unused datalake file `{object}` of accelerated dataset '{table_name}', so it keeps using storage until a later cleanup pass deletes it. If the store refused the delete, grant delete permission (`s3:DeleteObject`) on `cayenne_datalake_location`. Cause: {error}. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
 impl CayenneTableProvider {
     pub(crate) fn metadata_catalog(&self) -> &Arc<dyn MetadataCatalog> {
         &self.catalog
@@ -7330,6 +8763,15 @@ impl CayenneTableProvider {
         }
     }
 
+    /// The columns whose type this table never changes in place: see
+    /// [`crate::metadata::constraint_columns`].
+    fn constraint_columns(&self) -> Vec<String> {
+        crate::metadata::constraint_columns(
+            &self.table_metadata.primary_key,
+            self.table_metadata.vortex_config.partition_spec.as_deref(),
+        )
+    }
+
     /// Live (stream-time) widening schema evolution: atomically widen this
     /// table's logical schema to `plan.evolved_schema` without dropping data.
     ///
@@ -7372,15 +8814,31 @@ impl CayenneTableProvider {
     /// fail to drain within [`STAGED_WRITE_DRAIN_TIMEOUT`], or when a
     /// flush/metastore step fails.
     pub async fn evolve_schema_live(&self, plan: &WideningPlan) -> Result<()> {
+        if self.table_schema().as_ref() == plan.evolved_schema.as_ref() {
+            return Ok(());
+        }
+        // The metastore update, the flushes and the swap are one write of the
+        // table (`super::hand_over`): a provider opened over this one's pins
+        // between them would load the evolved schema beside inline rows
+        // encoded with the old one. Refused before anything changed once such
+        // a provider has taken the table over.
+        let permit = self.admit_write()?;
+        permit.within(self.evolve_schema_live_admitted(plan)).await
+    }
+
+    /// [`Self::evolve_schema_live`], within its admission.
+    async fn evolve_schema_live_admitted(&self, plan: &WideningPlan) -> Result<()> {
         let current = self.table_schema();
         if current.as_ref() == plan.evolved_schema.as_ref() {
             return Ok(());
         }
 
         // Re-classify against the LIVE schema (not the plan's original base):
-        // rejects stale/foreign plans and re-applies the PK constraint guard.
+        // rejects stale/foreign plans and re-applies the constraint guard on the
+        // primary key and the columns the partition key reads.
+        let constraint_columns = self.constraint_columns();
         let ctx = EvolutionContext {
-            constraint_columns: &self.table_metadata.primary_key,
+            constraint_columns: &constraint_columns,
         };
         match classify(&current, &plan.evolved_schema, &ctx) {
             SchemaEvolution::Widening(_) => {}
@@ -7412,7 +8870,18 @@ impl CayenneTableProvider {
             })?;
 
         let started = Instant::now();
-        let _write_guard = self.write_lock.lock().await;
+        // Step 2: `write_lock`, once the Stage-B publishes in flight have run;
+        // no new ones can start while it is held.
+        let Some(_write_guard) = self
+            .lock_write_once_staged_writes_publish(STAGED_WRITE_DRAIN_TIMEOUT)
+            .await
+        else {
+            return Err(Error::Internal {
+                table: self.table_metadata.table_name.clone(),
+                message: "Timed out draining in-flight staged writes before schema evolution"
+                    .to_string(),
+            });
+        };
 
         // Bracket the widen in the scan-view seqlock: unlike a fenced snapshot
         // publish, the all-shards mem-tier FLUSH below runs OFF the listing fence
@@ -7422,19 +8891,6 @@ impl CayenneTableProvider {
         // discard-and-retry. Held under `write_lock`, so no two forced events
         // overlap; dropped at fn end. Inert at N == 1 (single-shard capture is atomic).
         let _structural_guard = self.structural_version.begin_mutation();
-
-        // Step 2: drain Stage-B publishes. They complete without `write_lock`
-        // (visibility lock + listing fence only), and no new ones can start.
-        if !self
-            .drain_inflight_staged_writes(STAGED_WRITE_DRAIN_TIMEOUT)
-            .await
-        {
-            return Err(Error::Internal {
-                table: self.table_metadata.table_name.clone(),
-                message: "Timed out draining in-flight staged writes before schema evolution"
-                    .to_string(),
-            });
-        }
 
         // Step 3: flush. This block already holds `write_lock` (acquired above) and
         // takes `mem_checkpoint_lock`, then calls the caller-holds-both variant
@@ -7581,8 +9037,9 @@ impl CayenneTableProvider {
         if stored.schema.as_ref() == current.as_ref() {
             return Ok(());
         }
+        let constraint_columns = self.constraint_columns();
         let ctx = EvolutionContext {
-            constraint_columns: &self.table_metadata.primary_key,
+            constraint_columns: &constraint_columns,
         };
         let change = match classify(&current, &stored.schema, &ctx) {
             SchemaEvolution::Identical => return Ok(()),
@@ -7662,81 +9119,155 @@ impl CayenneTableProvider {
         self.data_in_store()
     }
 
-    /// Starts the staged append `staging_snapshot_id` as a write at final keys
-    /// into `target_snapshot_id`'s directory when the table writes at final
-    /// keys ([`Self::writes_at_final_keys`]); returns whether it did. Call it
-    /// before the append writes its first file.
-    pub(crate) fn begin_final_key_write(
-        &self,
-        staging_snapshot_id: &str,
-        target_snapshot_id: &str,
-    ) -> bool {
-        if !self.writes_at_final_keys() {
-            return false;
-        }
-        let lineage = {
-            let current = self.current_snapshot_id.read();
-            (current.as_str() == target_snapshot_id)
-                .then(|| self.snapshot_lineage.load(Ordering::Acquire))
-        };
-        self.uncommitted_files.begin_final_key_write(
-            staging_snapshot_id,
-            target_snapshot_id,
-            lineage,
-        );
-        true
+    /// Whether an append that writes at final keys into the current snapshot may
+    /// commit into a snapshot a compaction rewrite published in its place while
+    /// it wrote ([`super::uncommitted_files::FinalKeyTarget::FollowsRewrites`]).
+    ///
+    /// Two things tie an append to the snapshot it began in, and a rewrite
+    /// changes neither on such a table. Its files' location: on a table in the
+    /// object-native location every snapshot's files are directly under the
+    /// table's directory, under keys that name no snapshot
+    /// ([`Self::data_file_key`]), so the files an append wrote are already where
+    /// the rewrite's snapshot names its files, and the rewrite neither named nor
+    /// retired them. The rows it was appended to: a rewrite keeps the current
+    /// snapshot's rows, so the append's rows mean the same in its output. Any
+    /// other replacement changes those rows, and an append that began before
+    /// one conflicts ([`Self::final_key_write_may_follow`]).
+    pub(crate) fn appends_follow_rewrites(&self) -> bool {
+        self.writes_at_final_keys() && self.data_in_object_native_location()
     }
 
-    /// Starts the staged append `staging_snapshot_id` into the current snapshot,
-    /// as [`Self::begin_final_key_write`] does, and returns that snapshot's id and
-    /// whether the append writes at final keys. The id and the table's snapshot
-    /// lineage are read together, under the id's lock: an id read earlier could
-    /// be replaced by a rewrite before the write began, and the write could then
-    /// no longer follow it ([`Self::final_key_write_may_follow`]).
-    pub(crate) fn begin_final_key_write_into_current(
+    /// The snapshot the staged append `staging_snapshot_id` commits into: the
+    /// current one. When the table writes at final keys
+    /// ([`Self::writes_at_final_keys`]) the append's final-key write into it
+    /// begins here as well, and the guard returned ends it if the append stops
+    /// before it commits. Call it before the append writes its first file; with
+    /// no guard returned, the append stages its files.
+    ///
+    /// `target` is the snapshots the append's publish may commit into. An append
+    /// whose publish reads the current snapshot when it applies asks to follow
+    /// a rewrite of the snapshot returned
+    /// ([`super::uncommitted_files::FinalKeyTarget::FollowsRewrites`]); it does
+    /// so only on a table whose appends may ([`Self::appends_follow_rewrites`]),
+    /// and is pinned to the snapshot returned otherwise. The snapshot's id and
+    /// the table's snapshot lineage the write follows from are read together,
+    /// under the id's lock: a lineage read apart from the id could follow a
+    /// replacement that landed in between ([`Self::final_key_write_may_follow`]).
+    ///
+    /// The snapshot is read and the write begun under `listing_fence.read()`.
+    /// A compaction checks for writes pinned to the snapshot it replaces and
+    /// flips the current snapshot inside one `listing_fence.write()`
+    /// ([`Self::pinned_final_key_append_open_into`]), so a pinned append that
+    /// begins here either begins before that check, which then sees it, or
+    /// after the flip, and writes into the new snapshot.
+    pub(crate) async fn begin_append_into_current_snapshot(
         &self,
         staging_snapshot_id: &str,
-    ) -> (String, bool) {
-        let (current, lineage) = {
+        target: super::uncommitted_files::FinalKeyTarget,
+    ) -> (String, Option<super::uncommitted_files::FinalKeyWriteGuard>) {
+        use super::uncommitted_files::FinalKeyTarget;
+        if !self.writes_at_final_keys() {
+            return (self.get_current_snapshot_id(), None);
+        }
+        let follows_rewrites =
+            target == FinalKeyTarget::FollowsRewrites && self.appends_follow_rewrites();
+        let _fence = self.listing_fence.read().await;
+        let (target_snapshot_id, lineage) = {
             let current = self.current_snapshot_id.read();
             (
                 current.clone(),
-                self.snapshot_lineage.load(Ordering::Acquire),
+                super::uncommitted_files::SnapshotLineageStamp::read(&self.snapshot_lineage),
             )
         };
-        if !self.writes_at_final_keys() {
-            return (current, false);
-        }
+        #[cfg(test)]
+        self.run_test_append_target_chosen_hook().await;
+        let write = super::uncommitted_files::FinalKeyWriteGuard::begin(
+            Arc::clone(&self.uncommitted_files),
+            staging_snapshot_id,
+            &target_snapshot_id,
+            follows_rewrites.then_some(lineage),
+        );
+        (target_snapshot_id, Some(write))
+    }
+
+    /// Begins the staged append `staging_snapshot_id` as a write at final keys
+    /// into the snapshot `target_snapshot_id`, which it creates and nothing else
+    /// names yet, when the table writes at final keys
+    /// ([`Self::writes_at_final_keys`]); the guard returned ends the write if
+    /// the append stops before it commits. Call it before the append writes its
+    /// first file; with no guard returned, the append stages its files.
+    pub(crate) fn begin_append_into_new_snapshot(
+        &self,
+        staging_snapshot_id: &str,
+        target_snapshot_id: &str,
+    ) -> Option<super::uncommitted_files::FinalKeyWriteGuard> {
+        self.writes_at_final_keys().then(|| {
+            super::uncommitted_files::FinalKeyWriteGuard::begin(
+                Arc::clone(&self.uncommitted_files),
+                staging_snapshot_id,
+                target_snapshot_id,
+                None,
+            )
+        })
+    }
+
+    /// Whether a compaction that replaces `source_snapshot_id` must not commit
+    /// now, because an append pinned to that snapshot is writing at final keys
+    /// into its directory: such an append commits into that snapshot and no
+    /// other, so the replacement would leave its files outside the table and
+    /// refuse its commit. An append that may follow a rewrite
+    /// ([`Self::final_key_write_may_follow`]) does not hold the compaction off:
+    /// it commits into the compaction's snapshot.
+    ///
+    /// An append chooses the current snapshot as its directory and begins its
+    /// final-key write under `listing_fence.read()`
+    /// ([`Self::begin_append_into_current_snapshot`]). A caller that checks
+    /// under the `listing_fence.write()` it holds through its in-memory pointer
+    /// flip therefore orders every append either before the check, where it is
+    /// seen, or after the flip, where it writes into the new snapshot, and waits
+    /// for no writer.
+    pub(crate) fn pinned_final_key_append_open_into(&self, source_snapshot_id: &str) -> bool {
         self.uncommitted_files
-            .begin_final_key_write(staging_snapshot_id, &current, Some(lineage));
-        (current, true)
+            .has_pinned_final_key_write_into(source_snapshot_id, &self.snapshot_lineage)
     }
 
     /// Whether the append `staging_snapshot_id`, writing at its final keys, may
     /// commit into `target_snapshot_id`, the current snapshot, rather than the
-    /// snapshot whose directory it wrote into. Only in a layout where every
-    /// snapshot shares the table's one directory ([`Self::is_flat`]), and only
-    /// when every replacement of the current snapshot since the write began was
-    /// a compaction rewrite, which keeps the rows the write appends to. After an
-    /// overwrite or a reload the write conflicts, and is retried.
+    /// snapshot whose directory it wrote into: it may still follow a rewrite
+    /// ([`Self::final_key_write_follows_rewrites`]), and `target_snapshot_id`
+    /// shares the table's one directory too ([`Self::is_flat`]). After an
+    /// overwrite, an append that published a new snapshot, or a reload, the
+    /// write conflicts, and is retried.
     pub(crate) fn final_key_write_may_follow(
         &self,
         staging_snapshot_id: &str,
         target_snapshot_id: &str,
     ) -> bool {
+        self.final_key_write_follows_rewrites(staging_snapshot_id)
+            && Self::is_flat(&self.table_metadata.path, target_snapshot_id)
+    }
+
+    /// Whether the append `staging_snapshot_id`, writing at its final keys, may
+    /// still commit into a snapshot a compaction rewrite publishes in place of
+    /// the one it writes into: it began to follow rewrites
+    /// ([`super::uncommitted_files::FinalKeyTarget::FollowsRewrites`]), in a
+    /// layout where every snapshot shares the table's one directory
+    /// ([`Self::is_flat`]), and every replacement of the current snapshot since
+    /// it began was a rewrite, which keeps the rows it appends to
+    /// ([`Self::snapshot_lineage`]). False for a write pinned to its snapshot,
+    /// for one another provider began, whose rewrites this table does not
+    /// publish, and once the write ends.
+    fn final_key_write_follows_rewrites(&self, staging_snapshot_id: &str) -> bool {
         let Some(directory) = self
             .uncommitted_files
             .final_key_directory(staging_snapshot_id)
         else {
             return false;
         };
-        let path = &self.table_metadata.path;
-        Self::is_flat(path, &directory)
-            && Self::is_flat(path, target_snapshot_id)
+        Self::is_flat(&self.table_metadata.path, &directory)
             && self
                 .uncommitted_files
-                .final_key_lineage(staging_snapshot_id)
-                == Some(self.snapshot_lineage.load(Ordering::Acquire))
+                .final_key_write_follows(staging_snapshot_id, &self.snapshot_lineage)
     }
 
     /// Whether the staged append `staging_snapshot_id` writes at final keys and
@@ -7927,6 +9458,24 @@ impl CayenneTableProvider {
         !self.inflight_staging_appends.lock().is_empty()
     }
 
+    /// Whether an append is staged and not yet published that commits into the
+    /// snapshot it began in. A pass that replaces the current snapshot waits for
+    /// such an append, or declines; an append that may follow a rewrite
+    /// ([`Self::final_key_write_follows_rewrites`]) commits into the pass's
+    /// snapshot instead, so it is not counted. Every such pass is a rewrite. An
+    /// append counted before it begins its write is counted as pinned.
+    pub(crate) fn has_inflight_staging_appends_pinned_to_their_snapshot(&self) -> bool {
+        let staged: Vec<String> = self
+            .inflight_staging_appends
+            .lock()
+            .keys()
+            .cloned()
+            .collect();
+        staged
+            .iter()
+            .any(|staging| !self.final_key_write_follows_rewrites(staging))
+    }
+
     /// Whether a write that tombstones keys waits for the appends staged before
     /// it to commit ([`Self::lock_write_after_staged_appends`]): the table
     /// deletes by key and upserts, so an append still staging can hold a new
@@ -7949,14 +9498,7 @@ impl CayenneTableProvider {
     /// [`Self::key_tombstones_wait_for_staged_appends`]) or an overwrite, which
     /// replaces them. `write` names the waiting write in the timeout error.
     ///
-    /// The wait holds [`Self::append_admission`], so no new append stages
-    /// meanwhile, and not `write_lock`, which an append into the current
-    /// snapshot takes to commit. A same-record scope that already holds
-    /// unpublished changes to this table writes past it: the wait is for that
-    /// scope's record, which commits only after the scope's last write. Such a
-    /// write can stage while the wait holds admission, so the lock is taken
-    /// only once nothing is in flight under it, which no append can change
-    /// while it is held.
+    /// The wait is [`Self::lock_write_once_staged_writes_publish`]'s.
     ///
     /// # Errors
     ///
@@ -7966,28 +9508,55 @@ impl CayenneTableProvider {
         &self,
         write: &str,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        self.lock_write_once_staged_writes_publish(STAGED_WRITE_DRAIN_TIMEOUT)
+            .await
+            .ok_or_else(|| Error::Internal {
+                table: self.table_metadata.table_name.clone(),
+                message: format!(
+                    "A change-stream write did not commit within {} s, so {write} was not applied; retry it",
+                    STAGED_WRITE_DRAIN_TIMEOUT.as_secs()
+                ),
+            })
+    }
+
+    /// `write_lock`, taken once no change another write staged or committed
+    /// is unpublished ([`Self::drain_inflight_staged_writes`]), waiting at most
+    /// `timeout`; `None` when the wait times out.
+    ///
+    /// The wait holds [`Self::append_admission`], so no new append stages
+    /// meanwhile, and not `write_lock`, which an append into the current
+    /// snapshot takes to publish: a wait that held it would wait for a publish
+    /// that cannot run until the wait gives up. A same-record scope that
+    /// already holds unpublished changes to this table writes past admission:
+    /// the wait is for that scope's record, which commits only after the
+    /// scope's last write. Such a write, or one under an outer `write_lock`
+    /// hold, can stage while the wait holds admission, so the lock is kept only
+    /// once nothing is in flight under it, which no append can change while it
+    /// is held.
+    ///
+    /// The caller must not hold `write_lock`: an append holds admission until
+    /// it has taken `write_lock`, so taking admission under `write_lock`
+    /// deadlocks against it.
+    async fn lock_write_once_staged_writes_publish(
+        &self,
+        timeout: Duration,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let _admission = if self.scope_has_unpublished_changes() {
             None
         } else {
             Some(self.append_admission.write().await)
         };
-        let deadline = Instant::now() + STAGED_WRITE_DRAIN_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
             if !self
                 .drain_inflight_staged_writes(deadline.saturating_duration_since(Instant::now()))
                 .await
             {
-                return Err(Error::Internal {
-                    table: self.table_metadata.table_name.clone(),
-                    message: format!(
-                        "A change-stream write did not commit within {} s, so {write} was not applied; retry it",
-                        STAGED_WRITE_DRAIN_TIMEOUT.as_secs()
-                    ),
-                });
+                return None;
             }
             let write_guard = self.write_lock_arc().lock_owned().await;
             if !self.staged_writes_inflight_by_others() {
-                return Ok(write_guard);
+                return Some(write_guard);
             }
         }
     }
@@ -8026,12 +9595,32 @@ impl CayenneTableProvider {
     /// every earlier write of its scope, so it hides their rows of its keys as
     /// it would once they publish.
     ///
-    /// Callers must hold `write_lock`: it blocks new Stage-A commits, so the
-    /// pending set can only shrink, while Stage-B needs only the visibility
-    /// lock + listing fence and therefore completes under the held lock.
-    pub(crate) async fn drain_inflight_staged_writes(&self, timeout: Duration) -> bool {
+    /// Its one caller, [`Self::lock_write_once_staged_writes_publish`], holds
+    /// [`Self::append_admission`] so the pending set can only shrink, and not
+    /// `write_lock`, which a publish into the current snapshot takes.
+    async fn drain_inflight_staged_writes(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while self.staged_writes_inflight_by_others() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    }
+
+    /// [`Self::drain_inflight_staged_writes`] for a pass that replaces the
+    /// current snapshot by a rewrite: it leaves out the appends that may follow
+    /// a rewrite ([`Self::final_key_write_follows_rewrites`]), which commit into
+    /// the pass's snapshot and so need not be waited for.
+    pub(crate) async fn drain_staged_writes_pinned_to_their_snapshot(
+        &self,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while self.staging_appends_pinned_inflight_by_others()
+            || self.inline_changes_unpublished_by_others()
+        {
             if Instant::now() >= deadline {
                 return false;
             }
@@ -8071,11 +9660,28 @@ impl CayenneTableProvider {
     /// table in the object-native location then asks to be reopened, which the
     /// runtime does once the dataset's log serves reads again
     /// ([`crate::metastore::object_native::ObjectNativeCatalog::reopen_table_once_readable`]);
-    /// one elsewhere waits for a restart.
-    pub(crate) fn mark_publication_outcome_unknown(&self) {
+    /// one elsewhere waits for a restart. A caller outside this crate that
+    /// knows the table's view may differ from its catalog marks it the same way.
+    pub fn mark_publication_outcome_unknown(&self) {
         self.publication_outcome_unknown
             .store(true, Ordering::Release);
         self.request_reopen();
+    }
+
+    /// The mark [`Self::mark_publication_outcome_unknown`] sets, for a write
+    /// that holds it past its own scope: a delete sets it when it is dropped
+    /// while its catalog commit is in flight.
+    pub(crate) fn publication_outcome_flag(&self) -> &Arc<AtomicBool> {
+        &self.publication_outcome_unknown
+    }
+
+    /// Whether this table refuses every write and query until it is reloaded
+    /// from its catalog ([`Self::mark_publication_outcome_unknown`]): nothing it
+    /// had not saved can be saved any more, and the table that replaces it
+    /// reads what its catalog committed.
+    #[must_use]
+    pub fn refuses_work_until_reload(&self) -> bool {
+        self.publication_outcome_unknown.load(Ordering::Acquire)
     }
 
     /// Ask once for this table's dataset to be reopened, for a table in the
@@ -8120,6 +9726,38 @@ impl CayenneTableProvider {
                 }
             }
         });
+    }
+
+    /// Admit a write to this table, which may change it until the returned
+    /// permit drops: hold it until the write has committed or failed, the
+    /// commit of what it buffered in a deferred scope included, and run the
+    /// write within it ([`super::hand_over::WritePermit::within`]), so the
+    /// writes of this table it is made of are part of it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WriteConflict`], before the write changed anything, once a
+    /// provider opened over this one's pins has taken the table over (see
+    /// [`super::hand_over`]): the retry reaches that provider. A write within
+    /// another of this table's admitted writes is never refused.
+    pub fn admit_write(&self) -> Result<super::hand_over::WritePermit> {
+        self.write_admission.admit(&self.table_metadata.table_name)
+    }
+
+    /// Whether a provider opened over this one's pins has taken the table
+    /// over, so this one admits no more writes.
+    #[must_use]
+    pub fn is_handed_over(&self) -> bool {
+        self.write_admission.is_closed()
+    }
+
+    /// The writes this instance has admitted that have not ended
+    /// ([`Self::admit_write`]), which a provider opened over its pins waits
+    /// for.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn admitted_writes_running(&self) -> usize {
+        self.write_admission.writes_running()
     }
 
     /// Refuse a write once an earlier one could not learn whether its catalog
@@ -8231,9 +9869,19 @@ impl CayenneTableProvider {
             );
         }
 
-        let result = AppendMutationWriter::new(self, &self.context, task_context)
-            .write_cdc_pipelined(normalized, write_guard)
-            .await;
+        // Held by the returned write until it is published, and the write runs
+        // within it, so the writes it is made of are part of it.
+        let permit = self.admit_write()?;
+        let result = permit
+            .within(
+                AppendMutationWriter::new(self, &self.context, task_context)
+                    .write_cdc_pipelined(normalized, write_guard),
+            )
+            .await
+            .map(|mut cdc_write| {
+                cdc_write.permit = Some(permit);
+                cdc_write
+            });
         // Feed the dynamic auto-tuner's rolling ingest accounting: the batch's row
         // count, its delete count (the delete-fraction signal), the real ingested
         // bytes (tallied above), and the full per-batch apply wall (lock-wait +
@@ -8290,6 +9938,7 @@ impl CayenneTableProvider {
         new_snapshot_id: &str,
         scope: &RewriteScope,
         cold_cap: Option<i64>,
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
         let clear_through = Self::rewrite_tombstone_clear_bound(scope, cold_cap);
         let cleared_delete_files: Vec<_> = match self
@@ -8335,6 +9984,7 @@ impl CayenneTableProvider {
                 new_snapshot_id,
                 scope,
                 clear_through,
+                read_files,
             )
             .await;
         if committed.is_ok() {
@@ -8360,6 +10010,7 @@ impl CayenneTableProvider {
         new_snapshot_id: &str,
         scope: &RewriteScope,
         clear_through: Option<i64>,
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
         match scope {
             RewriteScope::AllTombstonesFoldedSnapshots { folded } => {
@@ -8378,6 +10029,7 @@ impl CayenneTableProvider {
                         // to the datalake cap when the table has datalake files.
                         clear_through.unwrap_or(i64::MAX),
                         &folded_ids,
+                        read_files,
                     )
                     .await
             }
@@ -8394,6 +10046,7 @@ impl CayenneTableProvider {
                         new_snapshot_id,
                         clear_through.unwrap_or(*cutoff),
                         &folded_ids,
+                        read_files,
                     )
                     .await
             }
@@ -8775,11 +10428,7 @@ impl CayenneTableProvider {
             self.table_metadata.vortex_config.cold_tier_gc_interval_ms,
         );
 
-        let cold_base = cold_location.trim_end_matches('/');
-        let cold_prefix_url = format!(
-            "{cold_base}/{}/data/",
-            self.table_metadata.datalake_dir_segment()
-        );
+        let cold_prefix_url = self.cold_tier_prefix_url(&cold_location);
         let cold_url = match ListingTableUrl::parse(&cold_prefix_url) {
             Ok(url) => url,
             Err(error) => {
@@ -8812,12 +10461,21 @@ impl CayenneTableProvider {
         let prefix = cold_url.prefix().clone();
         let object_store_url_str = cold_url.object_store().as_str().to_string();
 
+        // Closing maintenance ends the sweep before its next storage request: the
+        // tick that runs it holds `quiesce` until it returns, and an orphan this
+        // pass leaves is swept by a later pass, the replacement's included. A
+        // delete already issued is waited for, bounded by the store client's
+        // timeouts and retries: dropped, it could still land after the hand-over,
+        // after this pass evicted its directory's listing, and leave the
+        // replacement a cached listing that names an object already gone.
+        let mut closed = self.maintenance_close.subscribe();
         // GC ROOT: the current manifest's referenced URLs.
-        let live: HashSet<String> = match self
-            .catalog
-            .list_cold_tier_files(&self.table_metadata.table_id)
-            .await
-        {
+        let live_files = tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => return,
+            files = self.catalog.list_cold_tier_files(&self.table_metadata.table_id) => files,
+        };
+        let live: HashSet<String> = match live_files {
             Ok(files) => files.into_iter().map(|f| f.file_url).collect(),
             Err(error) => {
                 tracing::warn!(
@@ -8833,7 +10491,15 @@ impl CayenneTableProvider {
         // Every `.vortex` object actually present under the cold prefix.
         let mut on_store: Vec<String> = Vec::new();
         let mut listing = store.list(Some(&prefix));
-        while let Some(meta) = listing.next().await {
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => return,
+                next = listing.next() => next,
+            };
+            let Some(meta) = next else {
+                break;
+            };
             let meta = match meta {
                 Ok(meta) => meta,
                 Err(error) => {
@@ -8856,15 +10522,17 @@ impl CayenneTableProvider {
 
         // Mark newly-seen orphans, and select those that have aged past the
         // grace for deletion (pure, testable — see `plan_cold_gc_deletions`).
-        let (to_delete, orphans_tracked) = {
-            let mut first_seen = self.cold_gc_orphaned_first_seen.lock();
-            let planned = Self::plan_cold_gc_deletions(
-                &on_store,
-                &live,
-                &mut first_seen,
-                Instant::now(),
-                grace,
-            );
+        // The marks are the table's, not this provider's ([`COLD_GC_MARKS`]).
+        let now = self.cold_gc_clock.now();
+        let marks = self.hold_cold_gc_marks(ColdGcMarksKey {
+            table_id: self.table_metadata.table_id.clone(),
+            prefix_url: cold_prefix_url.clone(),
+        });
+        let (plan, orphans_tracked) = {
+            let mut first_seen = marks.lock();
+            let planned =
+                Self::plan_cold_gc_deletions(&on_store, &live, &mut first_seen, now, grace);
+            shrink_cold_gc_marks(&mut first_seen);
             (planned, first_seen.len())
         };
         tracing::debug!(
@@ -8873,31 +10541,92 @@ impl CayenneTableProvider {
             objects_on_store = on_store.len(),
             live_manifest_files = live.len(),
             orphans_tracked,
-            deletable = to_delete.len(),
+            deletable = plan.delete.len(),
+            orphans_gone = plan.gone.len(),
             "Cold-tier GC pass"
         );
 
+        // Map an absolute URL back to the store-relative path exactly as the
+        // listing returned it: `parse` keeps it as it is, where `from` would
+        // percent-encode a character such as `~` and address a key that does
+        // not exist, whose delete the store reports done.
+        let store_path = |full_url: &str| {
+            full_url
+                .strip_prefix(object_store_url_str.as_str())
+                .and_then(|rel| ObjectStorePath::parse(rel).ok())
+        };
+        let listing_dir =
+            |full_url: &str| full_url.rsplit_once('/').map(|(dir, _)| format!("{dir}/"));
         let mut deleted = 0u64;
         let mut skipped_errors = 0u64;
         let mut retired_cache_paths = HashSet::new();
-        let mut retired_listing_dirs = HashSet::new();
-        for full_url in to_delete {
-            // Map the absolute URL back to the store-relative path for deletion.
-            let Some(rel) = full_url.strip_prefix(object_store_url_str.as_str()) else {
+        // Objects whose delete succeeded. Their marks, like a gone orphan's, go
+        // only once their caches are evicted below.
+        let mut deleted_urls = Vec::new();
+        let mut touched_dirs = HashSet::new();
+        // Key-delete scans build one `ListingTable` per live cold directory. A
+        // directory can hold both live manifest files and an orphan from an
+        // earlier generation, so removing only the orphan leaves the directory
+        // in service, and its infinite-TTL listing would make the next key
+        // delete try to open the absent object. A listing is therefore evicted
+        // as soon as the GC knows its object may be gone, never after a later
+        // await: each delete it issues can take as long as the store client's
+        // timeouts and retries allow, which is long enough for a concurrent
+        // key-delete scan to read a stale listing. Synchronous, so it also
+        // comes before the segment cache below, whose invalidation enumerates
+        // a cache holding every table's segments on the blocking pool.
+        //
+        // An orphan an earlier pass marked that this listing no longer holds is
+        // gone: removed by a delete of ours whose response was lost or that
+        // landed after it reported failure, or by someone else. This is the
+        // only pass that learns it, since no later listing holds the object, so
+        // evict its caches and its directory's listing here.
+        for full_url in &plan.gone {
+            retired_cache_paths.extend(store_path(full_url));
+            if let Some(dir) = listing_dir(full_url) {
+                Self::invalidate_list_files_cache(self.context.runtime_env(), &dir);
+                touched_dirs.insert(dir);
+            }
+        }
+        for full_url in plan.delete {
+            // Once maintenance closes, issue no further delete; the deletes
+            // already attempted are counted and their caches evicted below.
+            if self.is_maintenance_closed() {
+                break;
+            }
+            let Some(path) = store_path(&full_url) else {
+                // Unreachable for a key the listing returned, which `parse`
+                // accepts as it is.
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    object = full_url.as_str(),
+                    "Cold-tier GC skipped an object whose key it cannot address"
+                );
                 continue;
             };
-            let path = ObjectStorePath::from(rel);
-            match store.delete(&path).await {
+            let outcome = store.delete(&path).await;
+            // Every delete attempted evicts its directory's listing, a failed
+            // one too: one whose response was lost has still removed its
+            // object, and dropping the entry costs one re-list.
+            if let Some(dir) = listing_dir(&full_url) {
+                Self::invalidate_list_files_cache(self.context.runtime_env(), &dir);
+                touched_dirs.insert(dir);
+            }
+            match outcome {
                 // `NotFound` is the goal state (already gone — raced with
                 // another sweep or manual cleanup), not a retryable failure.
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => {
                     deleted += 1;
                     retired_cache_paths.insert(path);
-                    if let Some((dir, _)) = full_url.rsplit_once('/') {
-                        retired_listing_dirs.insert(format!("{dir}/"));
-                    }
-                    self.cold_gc_orphaned_first_seen.lock().remove(&full_url);
+                    deleted_urls.push(full_url);
                 }
+                // A failed delete keeps the object's mark and its cached
+                // segments and footer: evicting them scans the process-wide
+                // segment cache, which a store refusing every delete, as one
+                // missing a delete grant does, would cost on every pass. If the
+                // delete removed the object anyway, the next pass's listing no
+                // longer holds it, and that pass evicts its caches.
                 Err(error) => {
                     skipped_errors += 1;
                     tracing::warn!(
@@ -8905,31 +10634,42 @@ impl CayenneTableProvider {
                         table = self.table_metadata.table_name.as_str(),
                         object = full_url.as_str(),
                         %error,
-                        "Cold-tier GC: failed to delete a superseded object (retried next pass); a missing DeleteObject grant is the common cause"
+                        "{}",
+                        cold_gc_delete_failed_message(
+                            &self.table_metadata.table_name,
+                            &full_url,
+                            &error
+                        )
                     );
                 }
             }
         }
-        // Key-delete scans build one `ListingTable` per live cold directory.
-        // A directory can contain both live manifest files and an orphan from
-        // an earlier generation, so deleting only that orphan leaves the
-        // directory in service. Evict its infinite-TTL listing after the
-        // physical delete; otherwise the next delete can try to open the now
-        // absent file even though the manifest no longer references it.
-        //
-        // Before the segment cache below, deliberately: this eviction is
-        // synchronous while segment invalidation enumerates a cache holding every
-        // table's segments on the blocking pool. Leaving the stale listing in
-        // place across that await is long enough for a concurrent key-delete scan
-        // to pick it up and fail opening an object this sweep already removed.
-        for dir in retired_listing_dirs {
-            Self::invalidate_list_files_cache(self.context.runtime_env(), &dir);
-        }
         // Cold scans use the same shared Vortex format as warm scans. Evict
-        // exactly the successfully absent objects after the physical sweep so
+        // every object deleted, or found gone, after the physical sweep so
         // superseded generations cannot occupy the bounded segment cache, which
         // is process-wide: what they hold is taken from every other table too.
         self.invalidate_retired_paths(retired_cache_paths).await;
+        // A scan that listed a directory before one of these deletes can cache
+        // its listing after the eviction above, while this pass awaits a later
+        // delete or the segment cache. After the last await, evict every
+        // directory this pass touched once more. A scan whose listing outlives
+        // the pass itself can still cache one; key-delete scans list whole
+        // directories, which only building them from the manifest's files
+        // would rule out.
+        for dir in &touched_dirs {
+            Self::invalidate_list_files_cache(self.context.runtime_env(), dir);
+        }
+        // A deleted or gone object's mark goes only now, after its caches are
+        // evicted: a pass that stops before this point leaves it marked, and the
+        // next pass, whose listing no longer holds it, reports it gone and
+        // evicts them.
+        if !plan.gone.is_empty() || !deleted_urls.is_empty() {
+            let mut first_seen = marks.lock();
+            for full_url in plan.gone.iter().chain(&deleted_urls) {
+                first_seen.remove(full_url);
+            }
+            shrink_cold_gc_marks(&mut first_seen);
+        }
         if deleted > 0 || skipped_errors > 0 {
             tracing::info!(
                 target: "cayenne::compaction",
@@ -8941,6 +10681,81 @@ impl CayenneTableProvider {
         }
     }
 
+    /// This table's cold-tier GC marks under `key`, held by this provider from
+    /// its first pass for as long as it lives ([`ColdGcMarksLease`]), so they
+    /// are never expired idle between two of its passes, however far apart the
+    /// table's interval sets them.
+    fn hold_cold_gc_marks(&self, key: ColdGcMarksKey) -> ColdGcMarks {
+        let mut held = self.cold_gc_marks.lock();
+        match held.as_ref() {
+            Some(lease) if lease.key == key => {
+                ColdGcMarksLease::sweep_released();
+                Arc::clone(&lease.marks)
+            }
+            _ => {
+                let lease = ColdGcMarksLease::acquire(key, &self.cold_gc_clock);
+                let marks = Arc::clone(&lease.marks);
+                *held = Some(lease);
+                marks
+            }
+        }
+    }
+
+    /// The URL every one of this table's datalake objects is listed under, in
+    /// the datalake location `cold_location`.
+    fn cold_tier_prefix_url(&self, cold_location: &str) -> String {
+        format!(
+            "{}/{}/data/",
+            cold_location.trim_end_matches('/'),
+            self.table_metadata.datalake_dir_segment()
+        )
+    }
+
+    /// The key of this table's entry in [`COLD_GC_MARKS`], or `None` without a
+    /// datalake tier.
+    #[cfg(test)]
+    fn cold_gc_marks_key(&self) -> Option<ColdGcMarksKey> {
+        let cold_location = self
+            .table_metadata
+            .vortex_config
+            .cold_tier_location
+            .as_deref()?;
+        Some(ColdGcMarksKey {
+            table_id: self.table_metadata.table_id.clone(),
+            prefix_url: self.cold_tier_prefix_url(cold_location),
+        })
+    }
+
+    /// How many objects this table's cold-tier GC has marked, or `None` when
+    /// the registry holds no entry for the table.
+    #[cfg(test)]
+    fn cold_gc_marks_entry(&self) -> Option<usize> {
+        let key = self.cold_gc_marks_key()?;
+        COLD_GC_MARKS
+            .lock()
+            .marks(&key)
+            .map(|marks| marks.lock().len())
+    }
+
+    /// How many marks this table's cold-tier GC marks have room for.
+    #[cfg(test)]
+    fn cold_gc_marks_capacity(&self) -> usize {
+        self.cold_gc_marks_key()
+            .and_then(|key| {
+                COLD_GC_MARKS
+                    .lock()
+                    .marks(&key)
+                    .map(|marks| marks.lock().capacity())
+            })
+            .unwrap_or(0)
+    }
+
+    /// How many objects this table's cold-tier GC has marked.
+    #[cfg(test)]
+    fn cold_gc_marked(&self) -> usize {
+        self.cold_gc_marks_entry().unwrap_or(0)
+    }
+
     /// Pure mark-and-sweep decision for [`Self::run_cold_tier_gc_tick`] (no I/O,
     /// `now` injected — unit-tested directly).
     ///
@@ -8948,8 +10763,14 @@ impl CayenneTableProvider {
     /// referenced URLs. A URL absent from `live` is orphaned. `first_seen` records
     /// when each orphan was first observed; an orphan is returned for deletion
     /// only once `now − first_seen ≥ grace`. Newly-seen orphans are marked
-    /// (`first_seen = now`) and kept; entries that are no longer orphaned (back in
-    /// the manifest, or gone from the store) are pruned so the map stays bounded.
+    /// (`first_seen = now`) and kept; entries that are no longer orphaned are
+    /// dropped so the map stays bounded.
+    ///
+    /// A mark back in the manifest is dropped here. A mark whose object the
+    /// store no longer holds is returned as [`ColdGcPlan::gone`] and kept: the
+    /// caller evicts its caches, since no later pass lists the object again,
+    /// and drops the mark after that, so a pass that stops first leaves it for
+    /// the next to report again.
     ///
     /// Restart-safe: `first_seen` is in-memory, so after a restart an orphan is
     /// simply re-marked and waits one more grace interval — later deletion, never
@@ -8960,11 +10781,18 @@ impl CayenneTableProvider {
         first_seen: &mut HashMap<String, Instant>,
         now: Instant,
         grace: std::time::Duration,
-    ) -> Vec<String> {
+    ) -> ColdGcPlan {
         let on_store_set: HashSet<&str> = on_store.iter().map(String::as_str).collect();
-        // Drop stale bookkeeping: a URL that is no longer an orphan (re-listed in
-        // the manifest, or physically gone) must not keep an aging timer.
-        first_seen.retain(|url, _| on_store_set.contains(url.as_str()) && !live.contains(url));
+        // Drop stale bookkeeping: a URL back in the manifest must not keep an
+        // aging timer. One physically gone is reported, and the caller drops it.
+        let mut gone = Vec::new();
+        first_seen.retain(|url, _| {
+            if !on_store_set.contains(url.as_str()) {
+                gone.push(url.clone());
+                return true;
+            }
+            !live.contains(url)
+        });
 
         let mut to_delete = Vec::new();
         for url in on_store {
@@ -8983,7 +10811,10 @@ impl CayenneTableProvider {
                 }
             }
         }
-        to_delete
+        ColdGcPlan {
+            delete: to_delete,
+            gone,
+        }
     }
 
     /// Schedule a debounced sweep of superseded snapshot dirs.
@@ -9465,6 +11296,7 @@ impl CayenneTableProvider {
             retired_files: Arc::clone(&self.retired_file_timers),
             retired_orphans: Arc::clone(&self.retired_orphan_sizes),
             uncommitted: Arc::clone(&self.uncommitted_files),
+            hand_over: Arc::clone(&self.hand_over),
         }
     }
 
@@ -10449,29 +12281,29 @@ impl CayenneTableProvider {
         Ok(rows)
     }
 
-    /// Whether the commit that records `files` in `snapshot_id`'s manifest
-    /// landed, read back from the catalog after the commit reported a failure:
-    /// it commits in one record, so it landed exactly when the manifest names
-    /// every file. The read waits while the dataset reads its state back after
-    /// a commit whose outcome is unknown, for up to a minute.
+    /// Whether a commit that records the files `names` in `snapshot_id`'s
+    /// manifest landed, read back from the catalog after the commit reported a
+    /// failure: it commits in one record, so it landed exactly when the manifest
+    /// names every file. The read waits while the dataset reads its state back
+    /// after a commit whose outcome is unknown, for up to a minute.
     ///
     /// # Errors
     ///
     /// The catalog's error when the outcome cannot be read within that time.
-    async fn final_key_write_landed(
+    async fn manifest_names_every_file<'n>(
         &self,
         snapshot_id: &str,
-        files: &[(String, u64)],
+        mut names: impl Iterator<Item = &'n str>,
     ) -> std::result::Result<bool, crate::catalog::CatalogError> {
         let table_id = self.table_metadata.table_id.as_str();
-        let named: HashSet<String> = super::append_commit::once_readable(|| {
+        let in_manifest: HashSet<String> = super::append_commit::once_readable(|| {
             self.catalog.get_snapshot_files(table_id, snapshot_id)
         })
         .await?
         .into_iter()
         .map(|row| row.file_path)
         .collect();
-        Ok(files.iter().all(|(name, _)| named.contains(name)))
+        Ok(names.all(|name| in_manifest.contains(name)))
     }
 
     /// Records `files` (`(file name, size)` in `snapshot_id`'s directory) in the
@@ -10485,6 +12317,61 @@ impl CayenneTableProvider {
         if files.is_empty() {
             return Ok(());
         }
+        let rows = self.manifest_rows_of(snapshot_id, files).await?;
+        self.catalog
+            .upsert_snapshot_files(&rows)
+            .await
+            .map_err(|source| Error::Catalog { source })
+    }
+
+    /// Records `files` as [`Self::record_files_in_manifest`] does, in the
+    /// manifest of `snapshot_id`, the snapshot this table serves as current, in
+    /// a commit that lands only while the catalog still points at it. Named in
+    /// a snapshot another writer has since replaced, the files' rows would be in
+    /// no snapshot a reader of the catalog scans, so the commit fails instead,
+    /// changing nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WriteConflict`], which the caller may retry, when the catalog
+    /// points at another snapshot; otherwise the catalog's error.
+    pub(crate) async fn record_files_in_current_snapshot(
+        &self,
+        snapshot_id: &str,
+        files: &[(String, u64)],
+    ) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let rows = self.manifest_rows_of(snapshot_id, files).await?;
+        self.catalog
+            .upsert_current_snapshot_files(&self.table_metadata.table_id, snapshot_id, &rows)
+            .await
+            .map_err(|source| self.current_snapshot_commit_error(source))
+    }
+
+    /// The error of a commit into the current snapshot that the catalog
+    /// refused: a write conflict when another writer replaced the snapshot.
+    fn current_snapshot_commit_error(&self, source: crate::catalog::CatalogError) -> Error {
+        if matches!(
+            source,
+            crate::catalog::CatalogError::SnapshotReplaced { .. }
+        ) {
+            Error::WriteConflict {
+                table: self.table_metadata.table_name.clone(),
+            }
+        } else {
+            Error::Catalog { source }
+        }
+    }
+
+    /// The manifest rows [`Self::record_files_in_manifest`] records for `files`,
+    /// for a caller that commits them with other changes in one mutation.
+    async fn manifest_rows_of(
+        &self,
+        snapshot_id: &str,
+        files: &[(String, u64)],
+    ) -> Result<Vec<SnapshotFile>> {
         let table_id = self.table_metadata.table_id.clone();
         let max_sequence = self
             .catalog
@@ -10495,7 +12382,7 @@ impl CayenneTableProvider {
         let records_digests = self.records_data_file_digests();
         let mut rows: Vec<SnapshotFile> = Vec::with_capacity(files.len());
         for (file_path, size) in files {
-            let (row_count, recorded_statistics) = self.file_statistics_to_record(file_path, None);
+            let record = self.file_record_to_commit(file_path, None);
             let digest = if records_digests {
                 self.data_file_digest(snapshot_id, file_path).await
             } else {
@@ -10505,18 +12392,16 @@ impl CayenneTableProvider {
                 table_id: table_id.clone(),
                 snapshot_id: snapshot_id.to_string(),
                 file_path: file_path.clone(),
-                row_count,
+                row_count: record.rows,
                 file_size_bytes: i64::try_from(*size).unwrap_or(i64::MAX),
                 min_sequence: 0,
                 max_sequence,
                 digest,
-                recorded_statistics,
+                recorded_statistics: record.statistics,
+                partition_values: record.partition_values,
             });
         }
-        self.catalog
-            .upsert_snapshot_files(&rows)
-            .await
-            .map_err(|source| Error::Catalog { source })
+        Ok(rows)
     }
 
     pub(super) fn require_object_store(&self) -> Result<&crate::metadata::ObjectStoreConfig> {
@@ -11122,9 +13007,10 @@ impl CayenneTableProvider {
             .map(|file| Self::retired_file_location(&root, file.key.as_str()))
             .collect();
         // A data path belongs to one table, the only table in its dataset's
-        // log (partitioned datasets stay on the SQLite metastore, and a new or
-        // rebuilt dataset gets a fresh folder), so what this table's committed
-        // state does not name under it is unreferenced.
+        // log (a partitioned dataset is one table whose files record their
+        // partition key, and a new or rebuilt dataset gets a fresh folder), so
+        // what this table's committed state does not name under it is
+        // unreferenced.
         let evicted = cache
             .evict_unreferenced(namespace, storage.prefix(), |path| keep.contains(path))
             .await;
@@ -11889,25 +13775,39 @@ impl CayenneTableProvider {
     ) -> Result<()> {
         let target_snapshot = self.get_current_snapshot_id();
 
-        self.move_staged_files_to_snapshot(staging_snapshot_id, &target_snapshot)
-            .await
+        self.move_staged_files_to_snapshot(
+            staging_snapshot_id,
+            &target_snapshot,
+            StagingWalTargetKind::CurrentSnapshot,
+        )
+        .await
     }
 
+    /// Commits the staged append `staging_snapshot_id` into `target_snapshot_id`,
+    /// which is the snapshot the table serves as current when `target_kind` is
+    /// [`StagingWalTargetKind::CurrentSnapshot`]: a table that scans its manifest
+    /// then commits the append only while its catalog still points there.
     pub(crate) async fn move_staged_files_to_snapshot(
         &self,
         staging_snapshot_id: &str,
         target_snapshot_id: &str,
+        target_kind: StagingWalTargetKind,
     ) -> Result<()> {
         if let Some(directory) = self
             .uncommitted_files
             .final_key_directory(staging_snapshot_id)
         {
             return self
-                .commit_final_key_write(staging_snapshot_id, &directory, target_snapshot_id)
+                .commit_final_key_write(
+                    staging_snapshot_id,
+                    &directory,
+                    target_snapshot_id,
+                    target_kind,
+                )
                 .await;
         }
         if self.data_in_store() {
-            self.move_staging_files_s3(staging_snapshot_id, target_snapshot_id)
+            self.move_staging_files_s3(staging_snapshot_id, target_snapshot_id, target_kind)
                 .await
         } else {
             self.move_staging_files_local(staging_snapshot_id, target_snapshot_id)
@@ -11918,7 +13818,10 @@ impl CayenneTableProvider {
     /// Commits the append `write_key`, which wrote its files once at their final
     /// keys in `directory`, to `target_snapshot_id`: one commit records the files
     /// in that snapshot's manifest, which is what makes them part of the table.
-    /// Nothing is copied, moved, listed or deleted.
+    /// Nothing is copied, moved, listed or deleted. The target is the snapshot
+    /// the append wrote into, or for an append that may follow a rewrite
+    /// ([`Self::final_key_write_may_follow`]) the one current now, whose files
+    /// are where the append's are.
     ///
     /// `target_snapshot_id` is the snapshot current at commit, which may not be
     /// `directory`: a rewrite that encodes without holding writers off can
@@ -11944,28 +13847,66 @@ impl CayenneTableProvider {
         write_key: &str,
         directory: &str,
         target_snapshot_id: &str,
+        target_kind: StagingWalTargetKind,
     ) -> Result<()> {
-        ensure!(
-            directory == target_snapshot_id
-                || self.final_key_write_may_follow(write_key, target_snapshot_id),
-            InternalSnafu {
+        // Under the listing fence, which a commit marked unknown held until it
+        // was marked: the catalog may have replaced the snapshot this table
+        // still serves as current, and a commit into it would name files no
+        // reader of the catalog sees. Checked first, so a table that refuses
+        // work until it reloads says so rather than inviting a retry.
+        self.ensure_publication_outcome_known()?;
+        if directory != target_snapshot_id
+            && !self.final_key_write_may_follow(write_key, target_snapshot_id)
+        {
+            // A write this table began to follow its rewrites, which a
+            // replacement other than a rewrite has since stranded, conflicts,
+            // and its caller retries it; any other mismatch is a caller's error.
+            ensure!(
+                !self
+                    .uncommitted_files
+                    .final_key_write_stranded(write_key, &self.snapshot_lineage),
+                WriteConflictSnafu {
+                    table: self.table_metadata.table_name.clone(),
+                }
+            );
+            return InternalSnafu {
                 table: self.table_metadata.table_name.clone(),
                 message: format!(
                     "An append wrote its data files into snapshot '{directory}' but was asked to commit them to snapshot '{target_snapshot_id}'"
                 ),
             }
-        );
+            .fail();
+        }
         let files = self.uncommitted_files.files(write_key);
-        if let Err(error) = self
-            .record_files_in_manifest(target_snapshot_id, &files)
-            .await
-        {
-            if !self.data_in_object_native_location() {
+        // Its caller publishes the commit in memory without suspending once
+        // this returns, so this covers the commit until its publish.
+        let outcome = CommitOutcomeGuard::arm(self);
+        let recorded = match target_kind {
+            StagingWalTargetKind::CurrentSnapshot => {
+                self.record_files_in_current_snapshot(target_snapshot_id, &files)
+                    .await
+            }
+            StagingWalTargetKind::ProtectedSnapshot => {
+                self.record_files_in_manifest(target_snapshot_id, &files)
+                    .await
+            }
+        };
+        if let Err(error) = recorded {
+            // A conflict is the catalog's refusal, before it changed anything,
+            // to name the files in a snapshot it no longer serves: the write did
+            // not land, and there is no outcome to read back.
+            if !self.data_in_object_native_location()
+                || matches!(error, Error::WriteConflict { .. })
+            {
                 self.uncommitted_files.end_final_key_write(write_key);
+                outcome.disarm();
                 return Err(error);
             }
             match self
-                .final_key_write_landed(target_snapshot_id, &files)
+                .manifest_names_every_file(
+                    target_snapshot_id,
+                    files.iter().map(|(name, _)| name.as_str()),
+                )
                 .await
             {
                 Ok(true) => {
@@ -11976,11 +13917,13 @@ impl CayenneTableProvider {
                 }
                 Ok(false) => {
                     self.uncommitted_files.end_final_key_write(write_key);
+                    outcome.disarm();
                     return Err(error);
                 }
                 Err(read_error) => {
                     self.uncommitted_files.end_final_key_write(write_key);
-                    self.mark_publication_outcome_unknown();
+                    // Marked unknown when the guard drops armed.
+                    drop(outcome);
                     return Err(unresolved_commit_error(
                         self.table_metadata.table_name.clone(),
                         "a write",
@@ -11999,6 +13942,7 @@ impl CayenneTableProvider {
             self.table_metadata.table_name,
         );
         self.record_current_snapshot_files_added(files.len());
+        outcome.disarm();
         Ok(())
     }
 
@@ -12248,6 +14192,7 @@ impl CayenneTableProvider {
         &self,
         staging_snapshot_id: &str,
         current_snapshot: &str,
+        target_kind: StagingWalTargetKind,
     ) -> Result<()> {
         let config = self.require_object_store()?;
 
@@ -12382,8 +14327,16 @@ impl CayenneTableProvider {
         // crash before it leaves copies no scan reads, which recovery does not
         // adopt and the orphan sweep reclaims.
         if self.scans_from_manifest() {
-            self.record_files_in_manifest(current_snapshot, &moved_files)
-                .await?;
+            match target_kind {
+                StagingWalTargetKind::CurrentSnapshot => {
+                    self.record_files_in_current_snapshot(current_snapshot, &moved_files)
+                        .await?;
+                }
+                StagingWalTargetKind::ProtectedSnapshot => {
+                    self.record_files_in_manifest(current_snapshot, &moved_files)
+                        .await?;
+                }
+            }
         }
         self.uncommitted_files.forget(staging_snapshot_id);
 
@@ -13026,12 +14979,29 @@ impl CayenneTableProvider {
             index_persistence,
             index_word_bits,
             dataset_name,
-            snapshot_dir_pins,
+            taken_over,
             partitioned_table_conflict_detection,
+            partition_key,
             existed,
         } = options;
+        // `_opening` holds the open's turn over its pins until this returns.
+        let TakenOver {
+            pins: snapshot_dir_pins,
+            opening: _opening,
+            admission: write_admission,
+            maintenance_closed,
+            maintenance_close,
+            catalog: _,
+        } = taken_over;
 
         let mut table_metadata = catalog.get_table(table_name).await?;
+        let partition_key = super::partition_key::resolve_stored_partition_key(
+            table_name,
+            &table_metadata.schema,
+            table_metadata.vortex_config.partition_spec.as_deref(),
+            &partition_key,
+        )?
+        .map(Arc::new);
         table_metadata.on_conflict =
             upsert_on_primary_key(&table_metadata.primary_key, table_metadata.on_conflict);
         if partitioned_table_conflict_detection == Some(PkConflictDetection::None) {
@@ -13048,10 +15018,8 @@ impl CayenneTableProvider {
         // The files this table's writers put in its storage and no commit names
         // yet (see `super::uncommitted_files`), shared with its storage for the
         // deletion vectors written through it, and with the provider this one
-        // replaces, whose writes may still be in flight.
-        let uncommitted_files: Arc<super::uncommitted_files::UncommittedFiles> = snapshot_dir_pins
-            .as_ref()
-            .map_or_else(Arc::default, |pins| Arc::clone(&pins.uncommitted));
+        // replaces, whose maintenance may still be in flight.
+        let uncommitted_files = Arc::clone(&snapshot_dir_pins.uncommitted);
         // A table whose data path is an object-store URL reads and writes through
         // its own store, under a URL of its own (see `crate::dataset_storage`).
         // A `file://` table given no store (the `cayenne_vnext` flag off) keeps the
@@ -13263,9 +15231,6 @@ impl CayenneTableProvider {
         // append (`begin_deferred_snapshot_append`) and recover it from here.
         let force_staging_probe_on_startup = dataset_storage.is_some()
             && !crate::metastore_layout::is_object_native_data_path(&table_metadata.path);
-        // A replacement inherits the replaced instance's pins; any other
-        // instance starts with none.
-        let snapshot_dir_pins = snapshot_dir_pins.unwrap_or_default();
 
         // Register the dataset's store in the shared RuntimeEnv once during
         // construction, under the dataset's own URL. Every code path that creates a
@@ -13358,6 +15323,10 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_publish_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_merge_floor_read_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_merge_retire_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_pre_bake_prune_publish_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_bake_input_hook: Arc::new(ParkingMutex::new(None)),
@@ -13416,6 +15385,22 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_admitted_write_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_detached_publish_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_inline_flush_pre_listing_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_inline_flush_pre_commit_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_inline_flush_before_clear_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_inline_flush_post_write_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_append_target_chosen_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_subset_rewrite_pre_scan_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_after_small_file_list_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_rewrite_capture_probe: Arc::new(ParkingMutex::new(None)),
@@ -13455,6 +15440,7 @@ impl CayenneTableProvider {
             row_count_taint_pending: Arc::new(AtomicBool::new(false)),
             retention_filters,
             time_retention_filter_builder,
+            partition_key,
             context,
             pk_deletion_strategy,
             pk_deletion_mode,
@@ -13560,6 +15546,8 @@ impl CayenneTableProvider {
                 .into(),
             mem_tier_apply_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_fired_durable_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            owed_position_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_recorded_position_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             slot_advancer: Arc::new(ParkingMutex::new(None)),
             mem_tier_max_age_ms,
             mem_tier_shadow_present: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -13575,6 +15563,9 @@ impl CayenneTableProvider {
             staging_may_have_files: Arc::new(AtomicBool::new(force_staging_probe_on_startup)),
             publication_outcome_unknown: Arc::new(AtomicBool::new(false)),
             reopen_requested: Arc::new(AtomicBool::new(false)),
+            merge_held_back_by_pending_delete: Arc::new(HeldBackNote::default()),
+            bake_held_back_by_pending_delete: Arc::new(HeldBackNote::default()),
+            mem_tier_clears: Arc::new(AtomicU64::new(0)),
             uncommitted_files,
             orphan_age_floor_ms: Arc::new(AtomicU64::new(
                 u64::try_from(super::orphan_sweep::ORPHAN_AGE_FLOOR.as_millis())
@@ -13586,6 +15577,8 @@ impl CayenneTableProvider {
             inflight_staging_appends: Arc::new(ParkingMutex::new(HashMap::new())),
             staging_deletes_after_commit: Arc::new(ParkingMutex::new(HashSet::new())),
             append_admission: Arc::new(tokio::sync::RwLock::new(())),
+            write_admission,
+            hand_over: snapshot_dir_pins.hand_over,
             retired_snapshot_dirs: snapshot_dir_pins.retired,
             retired_file_timers: snapshot_dir_pins.retired_files,
             retired_orphan_sizes: snapshot_dir_pins.retired_orphans,
@@ -13595,17 +15588,21 @@ impl CayenneTableProvider {
                 ResourceStarvationTracker::new(POSITION_COMPACTION_SKIP_WARN_AFTER),
             )),
             new_files_since_last_compaction: Arc::new(AtomicUsize::new(0)),
+            subset_rewrite_lost_to_delete: Arc::new(AtomicBool::new(false)),
             last_small_file_compact_path: Arc::new(AtomicU8::new(
                 LastSmallFileCompactPath::None as u8,
             )),
             current_dir_generation: Arc::new(AtomicU64::new(0)),
             snapshot_lineage: Arc::new(AtomicU64::new(0)),
             last_moved_snapshot_files: Arc::new(ParkingMutex::new(None)),
-            compaction_lock: Arc::new(tokio::sync::RwLock::new(())),
+            compaction_lock: Arc::default(),
             cold_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
             protected_merge_claims: Arc::new(ParkingMutex::new(ProtectedMergeClaims::default())),
             post_write_compaction_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
-            maintenance_closed: Arc::new(AtomicBool::new(false)),
+            maintenance_ticks_running: Arc::new(AtomicUsize::new(0)),
+            maintenance_runtime: tokio::runtime::Handle::try_current().ok(),
+            maintenance_close,
+            maintenance_closed,
             orphan_dv_sweep_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
             file_deletion_fence: Arc::new(tokio::sync::RwLock::new(())),
             footprint_sample_gate: Arc::new(SampleGate::default()),
@@ -13635,8 +15632,9 @@ impl CayenneTableProvider {
             background_compactor: Arc::new(std::sync::OnceLock::new()),
             background_mem_tier_checkpointer: Arc::new(std::sync::OnceLock::new()),
             background_cold_tier_promoter: Arc::new(std::sync::OnceLock::new()),
-            cold_gc_orphaned_first_seen: Arc::new(ParkingMutex::new(HashMap::new())),
             cold_gc_last_run: Arc::new(ParkingMutex::new(None)),
+            cold_gc_marks: Arc::default(),
+            cold_gc_clock: ColdGcClock::default(),
             pk_constraints,
         };
 
@@ -14278,6 +16276,54 @@ impl CayenneTableProvider {
         .await
     }
 
+    /// Reserve the memory a delta write's sort needs, or return `None` when the
+    /// pool cannot grant it now: the delta is then written unsorted and records
+    /// no order, as a table without sort columns writes it, rather than failing
+    /// or waiting.
+    ///
+    /// The sort serves maintenance — it lets compaction and ordered scans merge
+    /// files instead of sorting them — so it draws on the compaction memory pool
+    /// where one is carved. Without one it draws on the query pool, holding its
+    /// reservation there for the length of the write. Holding the reservation
+    /// before reading a row means nothing else in the pool can starve the sort
+    /// partway through; it spills within the reservation, going past it only
+    /// to hold a batch wider than the reservation (see
+    /// [`util::stream_utils::ReservedSort`]). The write never waits for memory.
+    fn reserve_write_sort(&self) -> Result<Option<util::stream_utils::ReservedSort>> {
+        let task_ctx = SessionContext::new_with_config_rt(
+            util::session_state::session_config(),
+            super::compaction::compaction_runtime_env()
+                .unwrap_or_else(|| Arc::clone(self.context.runtime_env())),
+        )
+        .task_ctx();
+        let bytes = util::stream_utils::write_sort_bytes(&task_ctx);
+        let name = format!("CayenneWriteSort[{}]", self.table_metadata.table_name);
+        match util::stream_utils::ReservedSort::try_new(&task_ctx, name.as_str(), bytes) {
+            Ok(sort) => Ok(Some(sort)),
+            Err(DataFusionError::ResourcesExhausted(reason)) => {
+                tracing::debug!(
+                    table = self.table_metadata.table_name.as_str(),
+                    "Writing this delta unsorted, so it records no sort order: no memory for its sort. {reason}"
+                );
+                Ok(None)
+            }
+            Err(source) => Err(Error::DataFusion { source }),
+        }
+    }
+
+    /// The order this table's files are sorted runs in: the operator's
+    /// `cayenne_sort_columns` over `schema`, or `None` when the table has none,
+    /// or only an inferred sort key (see [`super::sorted_runs`]).
+    pub(crate) fn sorted_file_order(
+        &self,
+        schema: &arrow_schema::Schema,
+    ) -> Option<vortex_datafusion::SortedFileOrder> {
+        if !self.context.sort_columns_are_authoritative() {
+            return None;
+        }
+        super::sorted_runs::sorted_file_order(self.context.sort_columns(), schema)
+    }
+
     /// [`Self::write_to_snapshot`], range-partitioning the rows on a key instead
     /// of hashing it.
     ///
@@ -14359,9 +16405,10 @@ impl CayenneTableProvider {
                 file_path: &object_store::path::Path,
                 size: u64,
                 footer: &vortex::file::Footer,
+                partition: Option<&[datafusion::scalar::ScalarValue]>,
             ) {
                 for observer in &self.0 {
-                    observer.file_written(file_path, size, footer);
+                    observer.file_written(file_path, size, footer, partition);
                 }
             }
         }
@@ -14372,6 +16419,7 @@ impl CayenneTableProvider {
             encode_budget,
             routing,
             max_shards,
+            sorted_input,
         } = policy;
         // A range plan routes on its key column, whatever the policy asked for.
         let routing = if range.is_some() {
@@ -14399,6 +16447,15 @@ impl CayenneTableProvider {
         // that needs no permit, and holding the process-global budget across it
         // would stall other tables' encodes for the duration.
         self.ensure_local_snapshot_dir(snapshot_id).await?;
+
+        // A delta of a table with `cayenne_sort_columns` is written sorted when
+        // its sort's memory can be reserved now (see
+        // [`Self::reserve_write_sort`]).
+        let is_delta = matches!(write_class, super::delta_encoding::WriteClass::Delta);
+        let write_sort = match self.sorted_file_order(&write_schema) {
+            Some(order) if is_delta => self.reserve_write_sort()?.map(|sort| (order, sort)),
+            _ => None,
+        };
 
         // Bound aggregate encode concurrency across all tables. Per-table
         // `cayenne_write_concurrency` is sized in isolation (a conservative unset
@@ -14467,6 +16524,14 @@ impl CayenneTableProvider {
                 .max(1),
             super::delta_encoding::WriteClass::Maintenance => shard_count,
         };
+        // A partitioned write cuts no range bounds for its encoders, so nothing
+        // ties it to the fan-out it sized: in either class it encodes no wider
+        // than its permits pay for.
+        let partition_encoders = encode_permits
+            .as_ref()
+            .map_or(shard_count, super::write_budget::EncodePermits::granted)
+            .min(shard_count)
+            .max(1);
 
         // Construct snapshot directory URL. An append writing at its final keys
         // writes into the snapshot directory it commits to.
@@ -14524,6 +16589,11 @@ impl CayenneTableProvider {
                 // The range bounds beyond the last shard are dropped by the sink,
                 // so a narrower write keeps the ascending prefix of the split.
                 config.write_concurrency = config.write_concurrency.min(encode_shards);
+                // A partitioned write's encoders are its open files: it keeps no
+                // more open than the shards it paid for, and holds the rows of
+                // the keys that must wait (see `MAX_BUFFERED_PARTITION_BYTES`).
+                config.max_open_partition_files =
+                    config.max_open_partition_files.min(partition_encoders);
                 config
             });
         let write_format = match super::delta_encoding::strategy_builder_for_level(encoding_level) {
@@ -14543,6 +16613,42 @@ impl CayenneTableProvider {
             Arc::new(write_format.with_file_upload(FileUpload::SinglePutWhenSmall))
         } else {
             write_format
+        };
+        // A table with `cayenne_sort_columns` writes every delta as sorted runs:
+        // the write sorts its own rows, which are few, so compaction and an
+        // `ORDER BY` merge its files instead of sorting them again. A
+        // maintenance write is a sorted run only when its caller says its input
+        // is already in order. Either way the sink checks every row before the
+        // file records the order.
+        //
+        // The delta's sort memory was reserved above, before the encode
+        // permits (see [`Self::reserve_write_sort`]). When the pool couldn't
+        // spare it, the write goes out unsorted and records no order — the
+        // files a table without sorted runs writes — rather than failing the
+        // refresh: compaction sorts those rows later, and a scan over them
+        // sorts instead of merging. The sort runs on the rows as they will be written —
+        // cast to the table schema, missing columns filled — so the order it
+        // makes is the order the file records.
+        let (stream, write_format) = if let Some((order, sort)) = write_sort {
+            let cast_schema = Arc::clone(&write_schema);
+            let cast = RecordBatchStreamAdapter::new(
+                Arc::clone(&write_schema),
+                stream.map(move |batch| {
+                    arrow_tools::record_batch::try_cast_to(batch?, Arc::clone(&cast_schema))
+                        .map_err(|e| DataFusionError::External(Box::new(e)))
+                }),
+            );
+            let sorted = sort
+                .sort_stream(Box::pin(cast), self.context.sort_columns())
+                .map_err(|source| Error::DataFusion { source })?;
+            (sorted, Arc::new(write_format.with_sorted_files(order)))
+        } else if sorted_input
+            && !is_delta
+            && let Some(order) = self.sorted_file_order(&write_schema)
+        {
+            (stream, Arc::new(write_format.with_sorted_files(order)))
+        } else {
+            (stream, write_format)
         };
         let index_observer = self.lookup_index.as_ref().map(|state| {
             // A rewrite replaces files: it indexes every row before it is
@@ -14564,6 +16670,9 @@ impl CayenneTableProvider {
                     snapshot_id: snapshot_id.to_string(),
                     session: write_format.session().clone(),
                     schema: self.table_schema.load_full(),
+                    partition_key: self.partition_key.clone(),
+                    table_name: self.table_name().to_string(),
+                    unkeyed_files: std::sync::atomic::AtomicUsize::new(0),
                 },
             ));
         }
@@ -15025,7 +17134,13 @@ impl CayenneTableProvider {
         }
         // The caller requires a single sequence of output files. Checked before
         // the configured concurrency, which must not be able to override it.
-        if matches!(fan_out, EncodeFanOut::Serial) {
+        //
+        // A partitioned table's write already splits its rows into one
+        // sequence of files per key, and the sink keeps each key's rows in
+        // arrival order however many keys' files are open at once (see
+        // `ShardSpec::Partitioned`). So its fan-out decides only how many keys
+        // encode side by side, and is sized as any other write's is.
+        if matches!(fan_out, EncodeFanOut::Serial) && self.partition_key.is_none() {
             // A fan-out of 1 has two causes that call for opposite responses: a
             // structural one (the write's output order is load-bearing, so no
             // knob reaches it) and a configured one (`cayenne_write_concurrency`
@@ -15812,6 +17927,25 @@ impl CayenneTableProvider {
         routing: super::delta_encoding::ShardRouting,
         range_bounds: Option<&[ScalarValue]>,
     ) -> Option<WriteShardConfig> {
+        // A partitioned table's every write splits its rows by key, whatever
+        // its size, so each file it writes holds one key and records it. Each
+        // open file has an encoder of its own, so the write keeps open as many
+        // files as the encode shards it is sized for; the write path narrows
+        // that to the shards its encode permits pay for, as it narrows an
+        // unpartitioned write's `write_concurrency`.
+        if let Some(key) = self.partition_key.as_ref() {
+            return Some(WriteShardConfig {
+                partition_by: key.write_exprs(),
+                max_open_partition_files: self.snapshot_shard_count(
+                    session_target_partitions,
+                    target_size_bytes,
+                    estimated_bytes,
+                    fan_out,
+                ),
+                max_buffered_partition_bytes: MAX_BUFFERED_PARTITION_BYTES,
+                ..WriteShardConfig::default()
+            });
+        }
         let shard_count = self.snapshot_shard_count(
             session_target_partitions,
             target_size_bytes,
@@ -15844,6 +17978,9 @@ impl CayenneTableProvider {
             // opt-in (see `write_to_snapshot_range_partitioned`).
             run_sort_bytes: None,
             range_bounds_estimated: false,
+            partition_by: Vec::new(),
+            max_open_partition_files: 0,
+            max_buffered_partition_bytes: 0,
         })
     }
 
@@ -15984,6 +18121,7 @@ impl CayenneTableProvider {
             context: Arc::clone(&self.context),
             retention_filters: self.retention_filters.clone(),
             time_retention_filter_builder: self.time_retention_filter_builder.clone(),
+            partition_key: self.partition_key.clone(),
             pk_deletion_strategy: self.pk_deletion_strategy.clone(),
             pk_deletion_mode: self.pk_deletion_mode.clone(),
             pk_row_converter: self.pk_row_converter.as_ref().map(Arc::clone),
@@ -16013,6 +18151,10 @@ impl CayenneTableProvider {
             current_snapshot_id: Arc::clone(&self.current_snapshot_id),
             #[cfg(test)]
             test_pre_publish_hook: Arc::clone(&self.test_pre_publish_hook),
+            #[cfg(test)]
+            test_merge_floor_read_hook: Arc::clone(&self.test_merge_floor_read_hook),
+            #[cfg(test)]
+            test_merge_retire_hook: Arc::clone(&self.test_merge_retire_hook),
             #[cfg(test)]
             test_pre_bake_prune_publish_hook: Arc::clone(&self.test_pre_bake_prune_publish_hook),
             #[cfg(test)]
@@ -16082,6 +18224,26 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::clone(&self.test_pre_rewrite_commit_hook),
             #[cfg(test)]
+            test_admitted_write_hook: Arc::clone(&self.test_admitted_write_hook),
+            #[cfg(test)]
+            test_detached_publish_hook: Arc::clone(&self.test_detached_publish_hook),
+            #[cfg(test)]
+            test_inline_flush_pre_listing_hook: Arc::clone(
+                &self.test_inline_flush_pre_listing_hook,
+            ),
+            #[cfg(test)]
+            test_inline_flush_pre_commit_hook: Arc::clone(&self.test_inline_flush_pre_commit_hook),
+            #[cfg(test)]
+            test_inline_flush_before_clear_hook: Arc::clone(
+                &self.test_inline_flush_before_clear_hook,
+            ),
+            #[cfg(test)]
+            test_inline_flush_post_write_hook: Arc::clone(&self.test_inline_flush_post_write_hook),
+            #[cfg(test)]
+            test_append_target_chosen_hook: Arc::clone(&self.test_append_target_chosen_hook),
+            #[cfg(test)]
+            test_subset_rewrite_pre_scan_hook: Arc::clone(&self.test_subset_rewrite_pre_scan_hook),
+            #[cfg(test)]
             test_after_small_file_list_hook: Arc::clone(&self.test_after_small_file_list_hook),
             #[cfg(test)]
             test_rewrite_capture_probe: Arc::clone(&self.test_rewrite_capture_probe),
@@ -16150,6 +18312,8 @@ impl CayenneTableProvider {
             mem_tier_publish_locks: Arc::clone(&self.mem_tier_publish_locks),
             mem_tier_apply_epoch: Arc::clone(&self.mem_tier_apply_epoch),
             last_fired_durable_epoch: Arc::clone(&self.last_fired_durable_epoch),
+            owed_position_epoch: Arc::clone(&self.owed_position_epoch),
+            last_recorded_position_epoch: Arc::clone(&self.last_recorded_position_epoch),
             slot_advancer: Arc::clone(&self.slot_advancer),
             mem_tier_max_age_ms: self.mem_tier_max_age_ms,
             mem_tier_shadow_present: Arc::clone(&self.mem_tier_shadow_present),
@@ -16158,7 +18322,12 @@ impl CayenneTableProvider {
             staging_may_have_files: Arc::clone(&self.staging_may_have_files),
             publication_outcome_unknown: Arc::clone(&self.publication_outcome_unknown),
             reopen_requested: Arc::clone(&self.reopen_requested),
+            merge_held_back_by_pending_delete: Arc::clone(&self.merge_held_back_by_pending_delete),
+            bake_held_back_by_pending_delete: Arc::clone(&self.bake_held_back_by_pending_delete),
+            mem_tier_clears: Arc::clone(&self.mem_tier_clears),
             uncommitted_files: Arc::clone(&self.uncommitted_files),
+            write_admission: Arc::clone(&self.write_admission),
+            hand_over: Arc::clone(&self.hand_over),
             orphan_age_floor_ms: Arc::clone(&self.orphan_age_floor_ms),
             last_orphan_sweep: Arc::clone(&self.last_orphan_sweep),
             index_run_covers: Arc::clone(&self.index_run_covers),
@@ -16173,6 +18342,7 @@ impl CayenneTableProvider {
             snapshot_scan_refs: Arc::clone(&self.snapshot_scan_refs),
             position_compaction_skip_streak: Arc::clone(&self.position_compaction_skip_streak),
             new_files_since_last_compaction: Arc::clone(&self.new_files_since_last_compaction),
+            subset_rewrite_lost_to_delete: Arc::clone(&self.subset_rewrite_lost_to_delete),
             last_small_file_compact_path: Arc::clone(&self.last_small_file_compact_path),
             current_dir_generation: Arc::clone(&self.current_dir_generation),
             snapshot_lineage: Arc::clone(&self.snapshot_lineage),
@@ -16185,6 +18355,9 @@ impl CayenneTableProvider {
             cold_merge_lock: Arc::clone(&self.cold_merge_lock),
             protected_merge_claims: Arc::clone(&self.protected_merge_claims),
             post_write_compaction_state: Arc::clone(&self.post_write_compaction_state),
+            maintenance_ticks_running: Arc::clone(&self.maintenance_ticks_running),
+            maintenance_runtime: self.maintenance_runtime.clone(),
+            maintenance_close: Arc::clone(&self.maintenance_close),
             maintenance_closed: Arc::clone(&self.maintenance_closed),
             orphan_dv_sweep_state: Arc::clone(&self.orphan_dv_sweep_state),
             file_deletion_fence: Arc::clone(&self.file_deletion_fence),
@@ -16221,8 +18394,9 @@ impl CayenneTableProvider {
             // original `Arc`) survives writer clones and its drop signal is shared.
             background_mem_tier_checkpointer: Arc::clone(&self.background_mem_tier_checkpointer),
             background_cold_tier_promoter: Arc::clone(&self.background_cold_tier_promoter),
-            cold_gc_orphaned_first_seen: Arc::clone(&self.cold_gc_orphaned_first_seen),
             cold_gc_last_run: Arc::clone(&self.cold_gc_last_run),
+            cold_gc_marks: Arc::clone(&self.cold_gc_marks),
+            cold_gc_clock: self.cold_gc_clock.clone(),
             pk_constraints: self.pk_constraints.clone(),
         }
     }
@@ -21970,6 +24144,39 @@ impl CayenneTableProvider {
         clear_inlined: bool,
         extras: CheckpointCommitExtras,
     ) -> CatalogResult<OnConflictUpdate> {
+        let (commit, deletion_update) = self
+            .prepare_mem_tier_checkpoint_commit(
+                snapshot,
+                target_snapshot_id,
+                snapshot_sequence,
+                corpus_keys,
+                inline_data,
+                clear_inlined,
+                extras,
+            )
+            .await?;
+        self.catalog.commit_mem_tier_durable(commit).await?;
+        Ok(OnConflictUpdate::from_deletion_update(deletion_update))
+    }
+
+    /// The first part of [`Self::commit_mem_tier_checkpoint_metadata`]: writes
+    /// the durable delete vectors and returns the one metastore commit that
+    /// names them, with the deletion delta its publish folds into memory.
+    /// Nothing reaches the catalog until the caller commits it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one part of the one metastore commit"
+    )]
+    async fn prepare_mem_tier_checkpoint_commit(
+        &self,
+        snapshot: &crate::provider::mem_tier::MemTier,
+        target_snapshot_id: Option<&str>,
+        snapshot_sequence: i64,
+        corpus_keys: &CheckpointCorpusKeys,
+        inline_data: Vec<InlinedData>,
+        clear_inlined: bool,
+        extras: CheckpointCommitExtras,
+    ) -> CatalogResult<(MemTierDurableCommit, OnConflictDeletionUpdate)> {
         let mut pure_delete_files: Vec<crate::metadata::DeleteFile> = Vec::new();
         let mut reinsert_delete_files: Vec<crate::metadata::DeleteFile> = Vec::new();
         let mut insert_pk_bytes: Vec<Vec<u8>> = Vec::new();
@@ -22068,8 +24275,8 @@ impl CayenneTableProvider {
             PkDeletionStrategyWithCache::PositionBased { .. } => OnConflictDeletionUpdate::None,
         };
 
-        self.catalog
-            .commit_mem_tier_durable(MemTierDurableCommit {
+        Ok((
+            MemTierDurableCommit {
                 table_id: self.table_metadata.table_id.clone(),
                 pure_delete_files,
                 reinsert_delete_files,
@@ -22085,10 +24292,11 @@ impl CayenneTableProvider {
                 table_statistics: extras.table_statistics,
                 keep_file_statistics_of: extras.keep_file_statistics_of,
                 manifest_files: extras.manifest_files,
-            })
-            .await?;
-
-        Ok(OnConflictUpdate::from_deletion_update(deletion_update))
+                // The files are a protected snapshot's, which is not current.
+                requires_current_snapshot: None,
+            },
+            deletion_update,
+        ))
     }
 
     /// Durably write the deletion vectors for a CDC upsert and reserve the new
@@ -23629,10 +25837,17 @@ impl CayenneTableProvider {
         let task_ctx = ctx.task_ctx();
         let input = util::stream_utils::stream_plan(data);
         let ordered = self.order_rewrite_plan(input, &order, &task_ctx)?;
+        // One sorted stream written serially: each file holds a slice of it in
+        // the sort columns' order, which the writer checks and attests.
+        let write_policy = if matches!(order, RewriteOrder::Sorted(_)) {
+            rewrite_write_policy(true).with_sorted_input()
+        } else {
+            rewrite_write_policy(true)
+        };
         Ok((
             datafusion_physical_plan::execute_stream(ordered, task_ctx)?,
             1,
-            rewrite_write_policy(true),
+            write_policy,
         ))
     }
 
@@ -24409,8 +26624,9 @@ impl CayenneTableProvider {
     /// Returns an error if reading, ordering, writing, or committing fails.
     #[doc(hidden)]
     pub async fn force_full_compaction(&self) -> Result<bool> {
-        let _compaction_guard = self.compaction_lock.write().await;
-        if self.has_inflight_staging_appends() || self.has_held_publishes() {
+        let _compaction_guard = self.compaction_lock_exclusive().await;
+        if self.has_inflight_staging_appends_pinned_to_their_snapshot() || self.has_held_publishes()
+        {
             maintenance_metrics::track_compaction(
                 self.table_metadata.table_name.as_str(),
                 CompactionKind::Full,
@@ -24454,7 +26670,7 @@ impl CayenneTableProvider {
         // maintenance/compaction holds it, so an explicit pass runs
         // deterministically instead of racing the background tasks that share
         // this lock.
-        let _guard = self.compaction_lock.write().await;
+        let _guard = self.compaction_lock_exclusive().await;
 
         let max_passes = self.context.compaction_max_levels();
         let mut total_passes = 0_usize;
@@ -24472,11 +26688,139 @@ impl CayenneTableProvider {
     /// Hold this table's compaction lock until the returned guard drops, so no
     /// compaction pass commits meanwhile. A post-write pass that comes due while
     /// it is held declines without spending the trigger, which leaves the next
-    /// [`Self::maybe_compact_small_files`] to run it. Test-only; must be dropped
-    /// before any call that takes the lock.
+    /// [`Self::maybe_compact_small_files`] to run it. A test barrier outside the
+    /// lock's record ([`CompactionLock`]): its release asks for no pass.
+    /// Test-only; must be dropped before any call that takes the lock.
     #[doc(hidden)]
     pub async fn hold_compaction(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-        Arc::clone(&self.compaction_lock).write_owned().await
+        Arc::clone(&self.compaction_lock.lock).write_owned().await
+    }
+
+    /// Take the compaction lock shared without waiting, or record that it turned
+    /// this pass away (see [`CompactionLock`]).
+    fn try_compaction_lock_shared(&self) -> Option<CompactionLockGuard<'_>> {
+        self.compaction_lock
+            .try_hold(CompactionLockMode::Shared, CompactionLockRefusal::Record)
+            .map(|held| CompactionLockGuard {
+                held: Some(held),
+                table: self,
+            })
+    }
+
+    /// Take the compaction lock alone without waiting, or record that it turned
+    /// this pass away (see [`CompactionLock`]).
+    fn try_compaction_lock_exclusive(&self) -> Option<CompactionLockGuard<'_>> {
+        self.compaction_lock
+            .try_hold(CompactionLockMode::Alone, CompactionLockRefusal::Record)
+            .map(|held| CompactionLockGuard {
+                held: Some(held),
+                table: self,
+            })
+    }
+
+    /// Take the compaction lock alone without waiting, for a manifest rebuild,
+    /// which retries on its own when the lock is held
+    /// ([`Self::schedule_manifest_rebuild_retry`]) and so records no refusal: a
+    /// recorded one would have the release ask for a held-back compaction pass,
+    /// and a pass a budget stopped could then run again at each retry that lands
+    /// while that pass holds the lock.
+    fn try_compaction_lock_exclusive_for_manifest_rebuild(
+        &self,
+    ) -> Option<CompactionLockGuard<'_>> {
+        self.compaction_lock
+            .try_hold(CompactionLockMode::Alone, CompactionLockRefusal::Ignore)
+            .map(|held| CompactionLockGuard {
+                held: Some(held),
+                table: self,
+            })
+    }
+
+    /// Wait for the compaction lock, shared.
+    async fn compaction_lock_shared(&self) -> CompactionLockGuard<'_> {
+        self.wait_for_compaction_lock(CompactionLockMode::Shared)
+            .await
+    }
+
+    /// Wait for the compaction lock, alone.
+    async fn compaction_lock_exclusive(&self) -> CompactionLockGuard<'_> {
+        self.wait_for_compaction_lock(CompactionLockMode::Alone)
+            .await
+    }
+
+    /// Wait for the compaction lock in `mode`, counted as waiting until the lock
+    /// is granted or the wait is dropped (see [`CompactionLockWait`]).
+    async fn wait_for_compaction_lock(&self, mode: CompactionLockMode) -> CompactionLockGuard<'_> {
+        let wait = CompactionLockWait::begin(self);
+        let held = match mode {
+            CompactionLockMode::Shared => HeldCompactionLock::Shared {
+                _guard: self.compaction_lock.lock.read().await,
+            },
+            CompactionLockMode::Alone => HeldCompactionLock::Alone {
+                _guard: self.compaction_lock.lock.write().await,
+            },
+        };
+        wait.granted(mode);
+        CompactionLockGuard {
+            held: Some(held),
+            table: self,
+        }
+    }
+
+    /// Release a guard's hold on the compaction lock, then ask for the merge or
+    /// bake a pending delete held back if it is owed now
+    /// ([`Self::ask_for_held_back_pass_if_owed`]). A merge drops its claim or
+    /// reservation before its guard, so the release of the last claimant's guard
+    /// sees every claim gone.
+    fn compaction_lock_released(&self, held: HeldCompactionLock<'_>) {
+        let _asking = self.compaction_lock.begin_asking();
+        self.compaction_lock.release(held);
+        self.ask_for_held_back_pass_if_owed();
+    }
+
+    /// After a guard released the compaction lock, or a pass stopped waiting for
+    /// it: when a merge or bake a pending delete held back is noted and its pass
+    /// is owed ([`Self::held_back_pass_owed`]), read only now, ask for that pass if the lock turned a pass away and
+    /// no guard holds or waits for the lock, or if no claim remains of those a
+    /// merge plan waited on ([`Self::wait_for_protected_merge_claims`]). A
+    /// refusal or a wait this does not take stays recorded for a later release,
+    /// as does one released where no runtime could run the pass
+    /// ([`super::compaction::try_spawn_compaction`]).
+    fn ask_for_held_back_pass_if_owed(&self) {
+        let owed = self.held_back_pass_owed()
+            && super::compaction::compaction_spawn_runtime(self.maintenance_runtime.as_ref())
+                .is_some();
+        let claims_cleared = owed
+            && self
+                .protected_merge_claims
+                .lock()
+                .take_waiter_once_cleared();
+        let lock_freed = owed && self.compaction_lock.take_refusal_if_free();
+        #[cfg(test)]
+        {
+            let hook = self.compaction_lock.release_hook.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        if claims_cleared || lock_freed {
+            self.schedule_pass_held_back_by_pending_delete();
+        }
+    }
+
+    /// A protected-snapshot merge plan saw running merges' claims or
+    /// reservations, which may have kept runs out of it, or a merge's admission
+    /// found one in its way. Records that it waits for them to clear, so the
+    /// release of the last claimant's guard asks for the merge a pending delete
+    /// held back, if that merge is owed then
+    /// ([`Self::ask_for_held_back_pass_if_owed`]); when they cleared before this
+    /// records it, that release may have read the record already, so this asks
+    /// itself. A merge that no pending delete held back is tried again by the
+    /// next write with a pass due, clear that finds a held-back pass owed, or
+    /// periodic tick.
+    fn wait_for_protected_merge_claims(&self) {
+        if !self.protected_merge_claims.lock().wait_until_cleared() {
+            self.schedule_pass_held_back_by_pending_delete();
+        }
     }
 
     fn new_current_files_above_compaction_threshold(&self) -> bool {
@@ -24669,15 +27013,37 @@ impl CayenneTableProvider {
     /// Count the key deletion vectors this table's metastore holds, for
     /// [`Self::deletion_vector_reclaim_decision`]: one metastore read, on a
     /// key-delete table only. A failed read leaves the previous count.
-    async fn refresh_key_deletion_vector_count(&self) {
+    ///
+    /// Returns `false` when the close of this instance's maintenance ended the
+    /// read, leaving the previous count, so [`Self::quiesce`] does not wait for
+    /// the catalog. Ending the read stops this pass waiting for it; a
+    /// SQLite-backed metastore's worker still finishes a query it already began,
+    /// a read.
+    async fn refresh_key_deletion_vector_count(&self) -> bool {
         if self.pk_deletion_strategy.is_position_based() || self.should_capture_positions() {
-            return;
+            return true;
         }
-        match self
-            .catalog
-            .get_table_delete_files(&self.table_metadata.table_id)
-            .await
-        {
+        let mut closed = self.maintenance_close.subscribe();
+        let read = async {
+            #[cfg(test)]
+            self.compaction_lock.run_deletion_vector_count_hook().await;
+            self.catalog
+                .get_table_delete_files(&self.table_metadata.table_id)
+                .await
+        };
+        let files = tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => None,
+            files = read => Some(files),
+        };
+        #[cfg(test)]
+        self.compaction_lock
+            .run_deletion_vector_count_ended_hook()
+            .await;
+        let Some(files) = files else {
+            return false;
+        };
+        match files {
             Ok(files) => self.context.set_key_deletion_vector_files(
                 files
                     .iter()
@@ -24691,6 +27057,7 @@ impl CayenneTableProvider {
                 "Failed to count the table's deletion vectors; keeping the previous count",
             ),
         }
+        true
     }
 
     /// [`Self::deletion_index_reclaim_decision`], as the trigger to run with.
@@ -24731,8 +27098,11 @@ impl CayenneTableProvider {
         let table_name = self.table_metadata.table_name.as_str();
         // A staged append is mid-finalization, or a write's publish waits for
         // its record's commit; files would be neither cleanly in nor out of
-        // our scan, and the deletes would not yet be in the deletion index.
-        if self.has_inflight_staging_appends() || self.has_held_publishes() {
+        // our scan, and the deletes would not yet be in the deletion index. An
+        // append that may follow a rewrite publishes into this pass's snapshot
+        // if the pass commits first, so it does not hold the pass off.
+        if self.has_inflight_staging_appends_pinned_to_their_snapshot() || self.has_held_publishes()
+        {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::SubsetCurrent,
@@ -24798,7 +27168,7 @@ impl CayenneTableProvider {
             None => None,
         };
 
-        let Ok(_guard) = self.compaction_lock.try_write() else {
+        let Some(_guard) = self.try_compaction_lock_exclusive() else {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::SubsetCurrent,
@@ -24987,30 +27357,42 @@ impl CayenneTableProvider {
             );
             return Ok(false);
         }
-        let Some(candidate) = self.pick_small_file_candidates(&files, &cfg) else {
+        // Recorded rather than propagated bare, as the listing's failure is: a
+        // partitioned table's selection reads its files' keys from the catalog.
+        let merge_set = match self.small_file_merge_set(&snapshot_id, &files, &cfg).await {
+            Ok(merge_set) => merge_set,
+            Err(e) => {
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::SubsetCurrent,
+                    CompactionOutcome::Failed,
+                );
+                return Err(e);
+            }
+        };
+        let Some((picked_files, candidate)) = merge_set else {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::SubsetCurrent,
                 CompactionOutcome::DeclinedNoQualifyingTier,
             );
-            // Nothing a table with no primary key holds can merge until new files
-            // arrive; stop listing it on every trigger until they do.
-            if self.pk_deletion_strategy.is_position_based() {
-                self.retire_listed_small_file_credits(
-                    &snapshot_id,
-                    credits_seen,
-                    cfg.trigger_files,
-                )
+            // The selection reads only the listed files, their keys and the
+            // picker's settings, so the same listing declines again until a file
+            // arrives or the snapshot is replaced: stop listing the table on every
+            // trigger until then. The credits kept let the next write's file admit
+            // a pass that re-checks (with any retuned settings). A partitioned
+            // table whose keys each hold one small file stays in this state,
+            // however many keys it has.
+            self.retire_listed_small_file_credits(&snapshot_id, credits_seen, cfg.trigger_files)
                 .await;
-            }
             return Ok(false);
         };
 
         self.log_snapshot_maintenance_trigger(SnapshotMaintenanceTrigger::SmallFileCount {
-            number_picker_candidate_files: candidate.paths.len(),
+            number_picker_candidate_files: picked_files,
             compaction_trigger_files: cfg.trigger_files,
         });
-        let candidate = self.append_only_merge_set(candidate, &files, &cfg);
+        let candidate = self.with_position_deleted_files(candidate, &files);
 
         let total_bytes: u64 = files.iter().map(|(_, sz)| *sz).sum();
         let write_amp_x100 = subset_write_amp_x100(total_bytes, candidate.total_bytes);
@@ -25087,6 +27469,9 @@ impl CayenneTableProvider {
             .rewrite_current_snapshot_for_compaction_tracked(position_guards)
             .await?;
         if committed {
+            // It retired every position delete a lost subset rewrite waited on.
+            self.subset_rewrite_lost_to_delete
+                .store(false, Ordering::Release);
             self.record_small_file_compact_path(LastSmallFileCompactPath::Full);
         }
         Ok(committed)
@@ -25106,13 +27491,6 @@ impl CayenneTableProvider {
         LastSmallFileCompactPath::from_u8(self.last_small_file_compact_path.load(Ordering::Acquire))
     }
 
-    /// Whether the small-file candidate can be rewritten as a subset (hardlink
-    /// unpicked files) instead of a full-snapshot re-encode.
-    ///
-    /// Safe when: key-delete mode (position tables keep full rewrite), no
-    /// protected snapshots (those are leveled by the dedicated subset path;
-    /// folding them is the full rewrite's job), and the picker selected a
-    /// proper subset of current files (otherwise full rewrite is identical).
     /// Sample the current snapshot pointer and append fence, and pin that dir
     /// against the sweep.
     ///
@@ -25206,6 +27584,106 @@ impl CayenneTableProvider {
         }
     }
 
+    /// The files a small-file pass over `snapshot_id`'s `files` merges, with the
+    /// number the picker chose before an append-only table extends them
+    /// ([`Self::append_only_merge_set`]); `None` when no tier qualifies.
+    ///
+    /// A partitioned table decides whether to merge from all of its files, as an
+    /// unpartitioned table with the same files would: keys that each hold fewer
+    /// small files than would trigger a merge on their own still merge once the
+    /// table as a whole holds enough. It merges files of the keys holding two or
+    /// more in the tier that qualified, most first, no more than the
+    /// unpartitioned pass would merge (see
+    /// [`super::compaction::pick_keyed_candidates`]). When no key holds two of
+    /// that tier's files, the next tier is tried. A file recorded without its key
+    /// is never merged: files of different keys would be written back as many
+    /// files, so every pass would pick them again.
+    ///
+    /// A pass that takes the full rewrite whatever it merges
+    /// ([`Self::small_file_pass_rewrites_whole_snapshot`]) costs the whole table,
+    /// and each key's lone file keeps the table's tiers qualified, so counting
+    /// those files would rewrite the table each time any key gains a second one.
+    /// Such a pass qualifies only from the files that can merge
+    /// ([`files_that_can_merge`]), as an unpartitioned table's qualifies from files
+    /// its rewrite merges.
+    async fn small_file_merge_set<'a>(
+        &self,
+        snapshot_id: &str,
+        files: &'a [(String, u64)],
+        cfg: &super::compaction::CompactionPickerConfig,
+    ) -> Result<Option<(usize, CompactionCandidate<&'a str>)>> {
+        if self.partition_key.is_none() {
+            return Ok(self
+                .pick_small_file_candidates(files, cfg)
+                .map(|candidate| {
+                    let picked = candidate.paths.len();
+                    (picked, self.append_only_merge_set(candidate, files, cfg))
+                }));
+        }
+        let tags = self.snapshot_file_partition_tags(snapshot_id).await?;
+        let mut qualifying: Vec<(String, u64)> = if self.small_file_pass_rewrites_whole_snapshot() {
+            files_that_can_merge(files, &tags, &cfg.tiers)
+        } else {
+            files.to_vec()
+        };
+        while let Some(trigger) = self.pick_small_file_candidates(&qualifying, cfg) {
+            let tier = trigger.tier;
+            let unpartitioned = self.append_only_merge_set(trigger, &qualifying, cfg);
+            let (max_files, max_bytes) = (unpartitioned.paths.len(), unpartitioned.total_bytes);
+            let mut groups: std::collections::BTreeMap<&[String], Vec<FileEntry<&'a str>>> =
+                std::collections::BTreeMap::new();
+            for (path, size) in files {
+                let Some(tag) = tags.get(path) else {
+                    continue;
+                };
+                groups.entry(tag.as_slice()).or_default().push(FileEntry {
+                    path: path.as_str(),
+                    size_bytes: *size,
+                });
+            }
+            if let Some(candidate) = super::compaction::pick_keyed_candidates(
+                groups.into_values(),
+                tier,
+                max_files,
+                max_bytes,
+                cfg,
+            ) {
+                return Ok(Some((candidate.paths.len(), candidate)));
+            }
+            qualifying.retain(|(_, size)| {
+                super::compaction::Tier::classify(*size, &cfg.tiers) != Some(tier)
+            });
+        }
+        Ok(None)
+    }
+
+    /// The encoded partition key of each of `snapshot_id`'s files that records
+    /// one, by file name: its manifest row's, or its writer's when no commit
+    /// names it yet.
+    async fn snapshot_file_partition_tags(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<HashMap<String, Vec<String>>> {
+        let mut tags: HashMap<String, Vec<String>> = self
+            .catalog
+            .get_snapshot_files(&self.table_metadata.table_id, snapshot_id)
+            .await
+            .map_err(|source| Error::Catalog { source })?
+            .into_iter()
+            .filter_map(|file| Some((file.file_path, file.partition_values?)))
+            .collect();
+        for (name, _) in self.uncommitted_files.files(snapshot_id) {
+            if let Some(values) = self
+                .uncommitted_files
+                .written_record(&name)
+                .and_then(|record| record.partition_values)
+            {
+                tags.insert(name, values);
+            }
+        }
+        Ok(tags)
+    }
+
     /// The files a small-file pass merges: the picker's candidate, which an append-only table
     /// (no primary key) extends to [`append_only_merge_bytes`] of its tier's next-smallest files
     /// ([`super::compaction::extend_candidate_to_bytes`]).
@@ -25226,21 +27704,100 @@ impl CayenneTableProvider {
         )
     }
 
+    /// For a table with no primary key: `candidate` with every file of `files`
+    /// that a position deletion vector names added, so the rewrite drops the rows
+    /// they delete and retires every vector in its commit. Any other table's
+    /// candidate is returned as is.
+    fn with_position_deleted_files<'a>(
+        &self,
+        mut candidate: CompactionCandidate<&'a str>,
+        files: &'a [(String, u64)],
+    ) -> CompactionCandidate<&'a str> {
+        if !self.pk_deletion_strategy.is_position_based() {
+            return candidate;
+        }
+        let positions = self.pk_deletion_strategy.position_cache().load();
+        if positions.is_empty() {
+            return candidate;
+        }
+        let named: std::collections::HashSet<&str> = positions
+            .keys()
+            .map(String::as_str)
+            .map(file_name_of)
+            .collect();
+        let picked: std::collections::HashSet<&str> = candidate.paths.iter().copied().collect();
+        for (path, size) in files {
+            if named.contains(file_name_of(path)) && !picked.contains(path.as_str()) {
+                candidate.paths.push(path.as_str());
+                candidate.total_bytes = candidate.total_bytes.saturating_add(*size);
+            }
+        }
+        candidate
+    }
+
+    /// Whether a position deletion vector names a file `candidate` does not pick.
+    /// Matched by file name; the rewrite re-checks each vector against the exact
+    /// location of a picked file (`position_deletes_all_picked`).
+    fn position_deletes_outside(&self, candidate: &CompactionCandidate<&str>) -> bool {
+        let picked: std::collections::HashSet<&str> =
+            candidate.paths.iter().copied().map(file_name_of).collect();
+        self.pk_deletion_strategy
+            .position_cache()
+            .load()
+            .keys()
+            .any(|location| !picked.contains(file_name_of(location)))
+    }
+
+    /// Whether the table's position deletes close the subset rewrite whatever it
+    /// picks: a primary-key table that records them (or holds any), or a table with no
+    /// primary key whose last subset rewrite lost to a delete while one is pending
+    /// ([`Self::subset_rewrite_lost_to_delete`]).
+    fn subset_rewrite_closed_by_position_deletes(&self) -> bool {
+        if self.should_capture_positions() {
+            return true;
+        }
+        let holds_position_deletes = !self.pk_deletion_strategy.position_cache().load().is_empty();
+        if !self.pk_deletion_strategy.is_position_based() {
+            return holds_position_deletes;
+        }
+        if !holds_position_deletes {
+            self.subset_rewrite_lost_to_delete
+                .store(false, Ordering::Release);
+            return false;
+        }
+        self.subset_rewrite_lost_to_delete.load(Ordering::Acquire)
+    }
+
+    /// Whether the table's layout is kept by rewriting it whole: `cluster_by`, or sort
+    /// columns the spicepod did not set.
+    fn subset_rewrite_needs_whole_table_layout(&self) -> bool {
+        self.context.has_cluster_by()
+            || (self.context.has_sort_columns() && !self.context.sort_columns_are_authoritative())
+    }
+
+    /// Whether the small-file candidate can be rewritten as a subset (carrying the
+    /// unpicked files) instead of a full-snapshot re-encode: see
+    /// [`subset_rewrite_eligibility`] for the gate, and the comment below for
+    /// how position deletes close it.
     fn can_subset_rewrite_current_small_files(
         &self,
         candidate: &CompactionCandidate<&str>,
         files: &[(String, u64)],
     ) -> bool {
-        // A table with no primary key holds only file-scoped position deletes. While it
-        // holds none it is an append-only table, and the subset rewrite's commit re-checks
-        // that with writers held off (`rewrite_current_snapshot_small_file_subset`), so a
-        // delete that lands during the pass aborts it rather than being lost.
-        let file_scoped_tombstones = self.should_capture_positions()
+        // A table with no primary key holds only file-scoped position deletes. The pick
+        // takes in every file one names (`with_position_deleted_files`), so the rewrite
+        // drops the deleted rows and retires every vector; a vector naming a file outside
+        // the pick would be lost, so it closes the gate. The rewrite's commit re-checks
+        // the vectors with writers held off (`rewrite_current_snapshot_small_file_subset`),
+        // so a delete that lands during the pass aborts it rather than being lost.
+        // A table with a primary key keeps its key tombstones across the subset commit,
+        // which cannot retire its position deletes apart from them, so any closes the gate.
+        let file_scoped_tombstones = self.subset_rewrite_closed_by_position_deletes()
             || (self.pk_deletion_strategy.is_position_based()
-                && self.has_rows_hidden_from_file_statistics());
+                && self.position_deletes_outside(candidate));
         subset_rewrite_eligibility(
             file_scoped_tombstones,
-            self.context.has_sort_columns() || self.context.has_cluster_by(),
+            self.subset_rewrite_breaks_the_table_order(),
             self.protected_snapshots.load().len(),
             candidate.paths.len(),
             files.len(),
@@ -25248,11 +27805,66 @@ impl CayenneTableProvider {
         )
     }
 
+    /// Whether merging some of the current snapshot's files would break the layout the
+    /// table's clustering or sort asks for.
+    ///
+    /// An unpartitioned table's full rewrite writes the whole snapshot as one run in that
+    /// layout. Its subset rewrite keeps the spicepod's sort order, since each file it writes is
+    /// a sorted run and a scan reads each run in order, but not clustering or an inferred sort
+    /// order ([`Self::subset_rewrite_needs_whole_table_layout`]). A partitioned table's files
+    /// overlap across keys whatever its order, since each key's rows go to files of their own,
+    /// so its subset rewrite orders the rows it merges ([`Self::subset_rewrite_order`]) and
+    /// every file stays in order, as each of its full rewrite's files is.
+    fn subset_rewrite_breaks_the_table_order(&self) -> bool {
+        self.partition_key.is_none() && self.subset_rewrite_needs_whole_table_layout()
+    }
+
+    /// The order the subset rewrite writes the rows it merges in.
+    ///
+    /// An unpartitioned table takes the subset rewrite only without clustering and with sort
+    /// columns, if any, from the spicepod ([`Self::subset_rewrite_breaks_the_table_order`]),
+    /// so it orders by those or not at all. A partitioned table orders by its clustering or
+    /// sort, so each file it writes is in that order.
+    fn subset_rewrite_order(&self) -> RewriteOrder {
+        if self.partition_key.is_none() {
+            return if self.context.sort_columns_are_authoritative() {
+                RewriteOrder::Sorted(self.context.sort_columns().to_vec())
+            } else {
+                RewriteOrder::Unordered
+            };
+        }
+        RewriteOrder::new(
+            self.configured_clustering_indices(),
+            self.context.sort_columns().to_vec(),
+        )
+    }
+
+    /// Whether a rewrite written in `order` writes each of its files as a sorted run of the
+    /// table's order, which the writer checks and the file records: the order is the
+    /// spicepod's sort columns (see [`Self::sorted_file_order`]).
+    fn rewrite_writes_sorted_runs(&self, order: &RewriteOrder) -> bool {
+        matches!(order, RewriteOrder::Sorted(columns)
+            if self.context.sort_columns_are_authoritative()
+                && columns.as_slice() == self.context.sort_columns())
+    }
+
+    /// Whether every small-file pass over the current snapshot takes the full rewrite, whatever
+    /// it merges: position deletes or protected snapshots close the subset rewrite whatever it
+    /// picks, or the table's order rules it out.
+    fn small_file_pass_rewrites_whole_snapshot(&self) -> bool {
+        self.subset_rewrite_closed_by_position_deletes()
+            || self.subset_rewrite_breaks_the_table_order()
+            || !self.protected_snapshots.load().is_empty()
+    }
+
     /// Re-encode only the picker's small-file subset and carry the remaining
     /// settled current-snapshot files into a fresh snapshot (named in place in
     /// the object-native location, otherwise hard-linked locally or copied with
-    /// `CopyObject` on S3), then flip the current pointer. Leaves deletion
+    /// `CopyObject` on S3), then flip the current pointer. Leaves key deletion
     /// indexes intact (unpicked files may still need merge-on-read filtering).
+    /// A table with no primary key reads its position deletes from the files it
+    /// picked, which include every file one names, and retires them all with the
+    /// flip.
     ///
     /// Callers must hold `compaction_lock` and satisfy
     /// [`Self::can_subset_rewrite_current_small_files`]. Returns `Ok(false)` when
@@ -25279,6 +27891,13 @@ impl CayenneTableProvider {
         let pass_start = Instant::now();
 
         let picked: std::collections::HashSet<&str> = candidate.paths.iter().copied().collect();
+        // The picked files by bare file name, which is how a delete-file row's
+        // source path is matched against them (a flat table's paths carry a prefix).
+        let picked_names: std::collections::HashSet<&str> = candidate
+            .paths
+            .iter()
+            .map(|path| file_name_of(path))
+            .collect();
         let unpicked: Vec<&str> = files
             .iter()
             .map(|(path, _)| path.as_str())
@@ -25288,76 +27907,113 @@ impl CayenneTableProvider {
 
         let new_snapshot_id = uuid::Uuid::now_v7().to_string();
         let flat = self.data_in_object_native_location();
-        let staging_snapshot_id = (!flat).then(|| format!("subset-src-{new_snapshot_id}"));
         let is_s3 = self.data_in_store();
-        let (picked_files, mut carried) = if flat {
-            let (picked, carried) = self
-                .committed_rows_named(source_snapshot_id, &picked_list, &unpicked)
-                .await?;
-            (Some(picked), carried)
+        // The picked files are captured with the position deletes as they stood at
+        // the capture: the scan applies them, and the commit below aborts if any of
+        // the source snapshot's position deletes changed since.
+        let (source_picked, mut carried) = if flat {
+            self.committed_rows_named(source_snapshot_id, &picked_list, &unpicked)
+                .await?
         } else {
-            let staging = staging_snapshot_id.as_deref().unwrap_or_default();
-            if let Err(e) = self
-                .link_or_copy_snapshot_files(source_snapshot_id, staging, &picked_list)
-                .await
-            {
-                self.cleanup_failed_subset_snapshots(
-                    &new_snapshot_id,
-                    staging_snapshot_id.as_deref(),
-                )
-                .await;
-                return Err(e);
-            }
-            if let Err(e) = self
-                .link_or_copy_snapshot_files(source_snapshot_id, &new_snapshot_id, &unpicked)
-                .await
-            {
-                self.cleanup_failed_subset_snapshots(
-                    &new_snapshot_id,
-                    staging_snapshot_id.as_deref(),
-                )
-                .await;
-                return Err(e);
-            }
-            (None, Vec::new())
+            let Some(picked) = self
+                .snapshot_files_named(source_snapshot_id, &picked_list)
+                .await?
+            else {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    "Aborting subset small-file rewrite: a file it picked was removed before it was read"
+                );
+                return Ok(false);
+            };
+            (picked, Vec::new())
         };
+        // The position deletes the scan applies. Every vector must name a picked file:
+        // the commit retires them all, and the pass re-checks them with writers held.
+        let positions_at_capture = Arc::clone(&source_picked.positions);
+        if !position_deletes_all_picked(&positions_at_capture, &source_picked.files)
+            || (!positions_at_capture.is_empty() && !self.pk_deletion_strategy.is_position_based())
+        {
+            tracing::debug!(
+                target: "cayenne::compaction",
+                table = self.table_metadata.table_name.as_str(),
+                "Aborting subset small-file rewrite: a position delete names a file it did not pick"
+            );
+            return Ok(false);
+        }
+        let retires_position_deletes = !positions_at_capture.is_empty();
+        // A non-flat table reads the picked files through links in a staging
+        // directory, so a file-based retention delete that unlinks a source file
+        // during the encode cannot pull it out from under the scan. A flat table
+        // never unlinks a committed file while a snapshot names it.
+        let staging_snapshot_id = (!flat).then(|| format!("subset-src-{new_snapshot_id}"));
+        let picked_files = match &staging_snapshot_id {
+            None => source_picked,
+            Some(staging) => {
+                let staged = match self
+                    .stage_subset_files(
+                        source_snapshot_id,
+                        staging,
+                        &new_snapshot_id,
+                        &picked_list,
+                        &unpicked,
+                    )
+                    .await
+                {
+                    Ok(staged) => staged,
+                    Err(e) => {
+                        self.cleanup_failed_subset_snapshots(&new_snapshot_id, Some(staging))
+                            .await;
+                        return Err(e);
+                    }
+                };
+                source_picked.restaged_as(staged)
+            }
+        };
+        let scan_snapshot_id = staging_snapshot_id.as_deref().unwrap_or(source_snapshot_id);
+
+        #[cfg(test)]
+        self.run_test_subset_rewrite_pre_scan_hook().await;
 
         // 3. Scan the candidates alone with deletion filter and re-encode into
         //    the destination alongside the carried files.
         let ctx = self.create_compaction_session_context();
         let state = ctx.state();
-        let planned = match picked_files {
-            Some(picked_files) => {
-                self.create_snapshot_scan_plan_with_config(
-                    &state,
-                    source_snapshot_id,
-                    None,
-                    &[],
-                    None,
-                    state.config(),
-                    false,
-                    None,
-                    self.table_schema(),
-                    false,
-                    Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
-                    Some(&picked_files),
-                    None,
-                    None,
-                    None,
-                )
-                .await
-            }
-            None => {
-                self.create_snapshot_scan_plan(
-                    &state,
-                    staging_snapshot_id.as_deref().unwrap_or_default(),
-                    None,
-                    &[],
-                    None,
-                )
-                .await
-            }
+        // The order the merged rows are written in. In the spicepod's sort order the
+        // table's files are sorted runs, so the scan reads each picked run in order
+        // where the files attest it, the plan merges them instead of sorting them,
+        // and each file this pass writes is a sorted run too.
+        let order = self.subset_rewrite_order();
+        let sorted_run_output = self.rewrite_writes_sorted_runs(&order);
+        let scan_ordering = match sorted_run_output
+            .then(|| self.sorted_file_order(&self.table_schema()))
+            .flatten()
+        {
+            Some(order) => SortedScanOrdering::Runs {
+                order,
+                max_partitions: super::sorted_runs::MAX_REWRITE_SORTED_RUNS,
+            },
+            None => SortedScanOrdering::None,
         };
+        let planned = self
+            .create_snapshot_scan_plan_with_config(
+                &state,
+                scan_snapshot_id,
+                None,
+                &[],
+                None,
+                state.config(),
+                scan_ordering,
+                None,
+                self.table_schema(),
+                false,
+                Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
+                Some(&picked_files),
+                None,
+                None,
+                None,
+            )
+            .await;
         let plan = match planned {
             Ok(p) => p,
             Err(source) => {
@@ -25383,8 +28039,22 @@ impl CayenneTableProvider {
             }
         };
         let with_deletes_for_metrics = Arc::clone(&with_deletes);
-        let stream = match datafusion_physical_plan::execute_stream(with_deletes, state.task_ctx())
-        {
+        // The merged rows are put in the order the table's files keep (see
+        // `Self::subset_rewrite_order`): in the spicepod's sort order each file
+        // this pass writes is a sorted run, and a partitioned table's clustering
+        // keeps each key's files in its order.
+        let to_write = match self.order_rewrite_plan(with_deletes, &order, &state.task_ctx()) {
+            Ok(p) => p,
+            Err(e) => {
+                self.cleanup_failed_subset_snapshots(
+                    &new_snapshot_id,
+                    staging_snapshot_id.as_deref(),
+                )
+                .await;
+                return Err(e);
+            }
+        };
+        let stream = match datafusion_physical_plan::execute_stream(to_write, state.task_ctx()) {
             Ok(s) => s,
             Err(source) => {
                 self.cleanup_failed_subset_snapshots(
@@ -25396,20 +28066,31 @@ impl CayenneTableProvider {
             }
         };
 
-        // A table with no primary key holds no position deletes here (the caller admitted it
-        // only then), so it is append-only: the commit below carries the files appended during
-        // the encode instead of aborting on them.
+        // A table with no primary key changes its files only by appends and by position
+        // deletes, which name the files this pass picked and which the commit re-checks, so
+        // the commit below carries the files appended during the encode instead of aborting
+        // on them.
         let append_only = self.pk_deletion_strategy.is_position_based();
         // Its merge encodes on one writer, as the full rewrite does. A fan-out merge of files
         // that each filled a writer's first roll — the common shape once a table has been
         // compacted — emits as many such files as it read, so the tier it merged qualifies
-        // again at once; one writer's files grow past it.
-        let (target_partitions, estimated_bytes, write_policy) = if append_only {
-            (
-                1,
-                None,
-                super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL,
-            )
+        // again at once; one writer's files grow past it. A sorted merge also encodes on one
+        // writer, which keeps the sorted stream in order across the files it rolls. A
+        // partitioned table's merge keeps its order under either shape: its write splits rows
+        // by key in one sink, which keeps each key's rows in arrival order.
+        let (target_partitions, estimated_bytes, write_policy) = if append_only || sorted_run_output
+        {
+            let policy = super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL;
+            // One ordered stream written serially: each file holds a slice of
+            // it, or a key's subsequence of it on a partitioned table, in the
+            // sort columns' order, which the writer checks before the file
+            // records it.
+            let policy = if sorted_run_output {
+                policy.with_sorted_input()
+            } else {
+                policy
+            };
+            (1, None, policy)
         } else {
             let (target_partitions, estimated_bytes) = subset_merge_write_shape(
                 false,
@@ -25433,7 +28114,7 @@ impl CayenneTableProvider {
             )
             .await;
 
-        // Staging dir is no longer needed after the encode.
+        // The staging links are no longer needed after the encode.
         if let Some(staging) = &staging_snapshot_id {
             self.cleanup_failed_compaction_snapshot(staging).await;
         }
@@ -25460,18 +28141,30 @@ impl CayenneTableProvider {
         #[cfg(test)]
         self.run_test_pre_rewrite_commit_hook().await;
 
-        // 4. Atomic publish: generation fence + pointer flip. Do NOT clear
-        //    deletion caches — unpicked files may still need merge-on-read.
+        // 4. Atomic publish: generation fence + pointer flip. Key tombstones
+        //    stay — unpicked files may still need merge-on-read. Position
+        //    deletes, which name only picked files, are retired with the flip.
         //
         // An append-only table holds writers off from here through the flip, and reconciles
         // the source snapshot with what the pass listed (`hold_writers_and_carry_appends`).
+        // The source snapshot's files this pass read: the ones it listed, and
+        // any it carries into its snapshot. Its commit lands only while the
+        // source snapshot names no other file with rows.
+        let mut read_files: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
         let (writer_guards, carried_files, generation_before) = if append_only {
             match self
-                .hold_writers_and_carry_appends(files, source_snapshot_id, &new_snapshot_id, is_s3)
+                .hold_writers_and_carry_appends(
+                    files,
+                    source_snapshot_id,
+                    &new_snapshot_id,
+                    is_s3,
+                    &positions_at_capture,
+                )
                 .await
             {
                 Ok(Some(carry)) => {
                     let count = carry.files.len();
+                    read_files.extend(carry.files.iter().map(|(path, _)| path.clone()));
                     carried.extend(carry.rows);
                     (Some(carry.guards), count, carry.generation)
                 }
@@ -25557,11 +28250,79 @@ impl CayenneTableProvider {
             }
         };
 
+        // The vector rows the commit retires, read with writers held, so they are the
+        // rows it clears; their files are removed once it lands.
+        let retired_vectors = if retires_position_deletes {
+            match self
+                .catalog
+                .get_table_delete_files(&self.table_metadata.table_id)
+                .await
+            {
+                // The commit clears every delete-file row the catalog holds, so each
+                // must be a position delete of a file this pass rewrote. Whether the
+                // scan applied a row's positions rests on the in-memory vectors
+                // holding every recorded vector, which a failed load does not leave
+                // (it fails the table's load); this check only refuses a row for a
+                // file the pass did not rewrite.
+                Ok(rows)
+                    if rows.iter().all(|row| {
+                        row.source_data_file_path
+                            .as_deref()
+                            .is_some_and(|source| picked_names.contains(file_name_of(source)))
+                    }) =>
+                {
+                    rows
+                }
+                Ok(_) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = self.table_metadata.table_name.as_str(),
+                        "Aborting subset small-file rewrite: the catalog holds a delete it did not read"
+                    );
+                    // The next pass takes the full rewrite, which retires every delete.
+                    self.subset_rewrite_lost_to_delete
+                        .store(true, Ordering::Release);
+                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                        .await;
+                    return Ok(false);
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = self.table_metadata.table_name.as_str(),
+                        %error,
+                        "Aborting subset small-file rewrite: could not list the deletes it retires"
+                    );
+                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                        .await;
+                    return Ok(false);
+                }
+            }
+        } else {
+            Vec::new()
+        };
         {
             let listing_guard = self.listing_fence.write().await;
             let snapshot_id_now = self.get_current_snapshot_id();
             if snapshot_id_now != source_snapshot_id {
                 drop(listing_guard);
+                self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                    .await;
+                return Ok(false);
+            }
+            // Checked under the fence held through the flip, so no append begins
+            // writing at final keys into the snapshot this pass replaces between
+            // the check and the flip (`pinned_final_key_append_open_into`).
+            if self.pinned_final_key_append_open_into(source_snapshot_id) {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    source_snapshot_id,
+                    "Aborting subset small-file rewrite: an append is writing into the \
+                     snapshot it would replace"
+                );
+                drop(listing_guard);
+                drop(writer_guards);
                 self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                     .await;
                 return Ok(false);
@@ -25580,17 +28341,52 @@ impl CayenneTableProvider {
                     .await;
                 return Ok(false);
             }
+            // The catalog may hold a commit this pass did not read: the table
+            // reloads from its catalog before it compacts again.
+            if self.publication_outcome_unknown.load(Ordering::Acquire) {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    "Aborting subset small-file rewrite: an earlier commit's outcome is unknown"
+                );
+                drop(listing_guard);
+                self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                    .await;
+                return Ok(false);
+            }
 
-            if let Err(e) = self
-                .catalog
-                .set_current_snapshot(
-                    &self.table_metadata.table_id,
+            let outcome = CommitOutcomeGuard::arm(self);
+            let fenced_files = self
+                .data_in_object_native_location()
+                .then_some(read_files.as_slice());
+            // A pass that applied position deletes retires every vector with the
+            // pointer flip: each named a file it re-encoded. It clears no protected
+            // snapshot (the subset rewrite runs only when there is none).
+            let committed = if retires_position_deletes {
+                self.commit_snapshot_rewrite_catalog(
                     source_snapshot_id,
                     &new_snapshot_id,
+                    &RewriteScope::AllTombstonesFoldedSnapshots {
+                        folded: std::collections::HashSet::new(),
+                    },
+                    None,
+                    fenced_files,
                 )
                 .await
+            } else {
+                self.catalog
+                    .set_current_snapshot(
+                        &self.table_metadata.table_id,
+                        source_snapshot_id,
+                        &new_snapshot_id,
+                        fenced_files,
+                    )
+                    .await
+            };
+            if let Err(e) = committed
                 && !self.compaction_commit_landed(&new_snapshot_id, &e).await?
             {
+                outcome.disarm();
                 drop(listing_guard);
                 self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                     .await;
@@ -25610,12 +28406,20 @@ impl CayenneTableProvider {
                     );
                     return Ok(false);
                 }
+                if matches!(e, CatalogError::SnapshotFilesChanged { .. }) {
+                    self.abort_rewrite_overtaken_by_commit(source_snapshot_id, &e);
+                    return Ok(false);
+                }
                 return Err(Error::Catalog { source: e });
             }
 
             self.listing_table.store(new_listing_table);
             self.update_current_snapshot_id_after_rewrite(&new_snapshot_id);
-            // As for a subset merge of protected snapshots: the tombstones stay, and
+            outcome.disarm();
+            if retires_position_deletes {
+                self.clear_tombstone_caches();
+            }
+            // As for a subset merge of protected snapshots: key tombstones stay, and
             // the reclaim that takes them out counts the rows they hid here.
             self.reclaim_yield_inputs
                 .record_rows_removed_before_reclaim(rows_deleted_by(&with_deletes_for_metrics));
@@ -25632,6 +28436,10 @@ impl CayenneTableProvider {
             drop(listing_guard);
         }
         drop(writer_guards);
+        if retires_position_deletes {
+            self.refresh_deletion_memory_accounting();
+            self.remove_dropped_deletion_vector_files(retired_vectors);
+        }
         // While a backlog remains, run the next pass now rather than at the next write or
         // background tick — but only after a pass that merged its picked files into fewer, so
         // a merge that cannot shrink its tier does not repeat back to back.
@@ -25702,13 +28510,6 @@ impl CayenneTableProvider {
         Ok(true)
     }
 
-    async fn cleanup_failed_subset_snapshots(&self, output: &str, staging: Option<&str>) {
-        self.cleanup_failed_compaction_snapshot(output).await;
-        if let Some(staging) = staging {
-            self.cleanup_failed_compaction_snapshot(staging).await;
-        }
-    }
-
     /// The append-only arm of the subset rewrite's commit
     /// ([`Self::rewrite_current_snapshot_small_file_subset`]).
     ///
@@ -25721,8 +28522,11 @@ impl CayenneTableProvider {
     ///   between would have replaced. So the commit takes `write_lock` only once no such
     ///   append is in flight, waiting them out first (they cannot publish while it holds the
     ///   lock); the pass aborts if they keep it from that within
-    ///   [`STAGED_WRITE_DRAIN_TIMEOUT`];
-    /// - a position delete or a replacement that landed during the encode aborts the pass,
+    ///   [`STAGED_WRITE_DRAIN_TIMEOUT`]. An append that may follow a rewrite
+    ///   ([`Self::final_key_write_follows_rewrites`]) is not waited for: it publishes into
+    ///   this pass's snapshot once it commits;
+    /// - a position delete or a replacement that landed during the encode aborts the pass
+    ///   (the position deletes must be the ones the encode applied, `positions_at_capture`),
     ///   and so does a listed file that is gone, which a file-unlinking retention delete
     ///   removes: the encode read the rows it held;
     /// - every file the source snapshot holds that `files` does not — an append, or an
@@ -25740,12 +28544,15 @@ impl CayenneTableProvider {
         source_snapshot_id: &str,
         new_snapshot_id: &str,
         is_s3: bool,
+        positions_at_capture: &Arc<PositionBitmap>,
     ) -> Result<Option<SubsetRewriteCarry>> {
         let table = self.table_metadata.table_name.as_str();
         let deadline = Instant::now() + STAGED_WRITE_DRAIN_TIMEOUT;
         let write = loop {
             if !self
-                .drain_inflight_staged_writes(deadline.saturating_duration_since(Instant::now()))
+                .drain_staged_writes_pinned_to_their_snapshot(
+                    deadline.saturating_duration_since(Instant::now()),
+                )
                 .await
             {
                 tracing::debug!(
@@ -25756,20 +28563,37 @@ impl CayenneTableProvider {
                 return Ok(None);
             }
             let write = self.write_lock_arc().lock_owned().await;
-            if !self.has_inflight_staging_appends() {
+            if !self.has_inflight_staging_appends_pinned_to_their_snapshot() {
                 break write;
             }
-            // An append reserved between the wait and the lock; let it publish.
             drop(write);
+            // An append reserved between the wait and the lock: let it publish,
+            // within the same deadline. One the wait does not count is this
+            // task's own scope's, which publishes only after this pass returns.
+            if Instant::now() >= deadline || !self.staging_appends_pinned_inflight_by_others() {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table,
+                    "Aborting subset small-file rewrite: in-flight staged writes did not drain"
+                );
+                return Ok(None);
+            }
         };
         let visibility = self.visibility_lock_arc().lock_owned().await;
         let guards = PositionRewriteGuards {
             _write: write,
             _visibility: visibility,
         };
-        if self.has_rows_hidden_from_file_statistics()
-            || self.get_current_snapshot_id() != source_snapshot_id
-        {
+        let positions_now = self.pk_deletion_strategy.position_cache().load_full();
+        let positions_unchanged = Arc::ptr_eq(&positions_now, positions_at_capture)
+            || (positions_now.is_empty() && positions_at_capture.is_empty());
+        // Only a table with no primary key takes this arm, and position deletes are
+        // the only deletes it holds.
+        if !positions_unchanged {
+            self.subset_rewrite_lost_to_delete
+                .store(true, Ordering::Release);
+        }
+        if !positions_unchanged || self.get_current_snapshot_id() != source_snapshot_id {
             tracing::debug!(
                 target: "cayenne::compaction",
                 table,
@@ -25918,6 +28742,87 @@ impl CayenneTableProvider {
         ))
     }
 
+    /// The named data files of `source_snapshot_id`, read where they are, as a
+    /// captured file set carrying the position deletes as they stood before the
+    /// listing. `None` when the snapshot no longer holds one of them: a file-based
+    /// retention delete unlinked it.
+    async fn snapshot_files_named(
+        &self,
+        source_snapshot_id: &str,
+        names: &[&str],
+    ) -> Result<Option<CapturedSnapshotFiles>> {
+        let dir_generation = self.current_dir_generation.load(Ordering::Acquire);
+        let listing_epoch = self.listing_cache_epoch.load(Ordering::Acquire);
+        let positions = self.pk_deletion_strategy.position_cache().load_full();
+        let ctx = self.create_compaction_session_context();
+        let state = ctx.state();
+        let listed = {
+            let _fence = self.listing_fence.read().await;
+            self.list_snapshot_dir_files(&state, source_snapshot_id)
+                .await
+                .map_err(|source| Error::DataFusion { source })?
+        };
+        let mut by_name: HashMap<&str, &PartitionedFile> = listed
+            .iter()
+            .filter_map(|file| {
+                file.object_meta
+                    .location
+                    .filename()
+                    .map(|name| (name, file))
+            })
+            .collect();
+        let Some(files) = names
+            .iter()
+            .map(|name| by_name.remove(*name).cloned())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        Ok(Some(CapturedSnapshotFiles::subset(
+            dir_generation,
+            listing_epoch,
+            Arc::new(files),
+            positions,
+        )))
+    }
+
+    /// Link the files a subset rewrite picked from `source_snapshot_id` into
+    /// `staging_snapshot_id` and the ones it carries into `new_snapshot_id`, and
+    /// return the staged links, in `picked` order. The caller removes both
+    /// directories on an error.
+    async fn stage_subset_files(
+        &self,
+        source_snapshot_id: &str,
+        staging_snapshot_id: &str,
+        new_snapshot_id: &str,
+        picked: &[&str],
+        unpicked: &[&str],
+    ) -> Result<Vec<PartitionedFile>> {
+        self.link_or_copy_snapshot_files(source_snapshot_id, staging_snapshot_id, picked)
+            .await?;
+        self.link_or_copy_snapshot_files(source_snapshot_id, new_snapshot_id, unpicked)
+            .await?;
+        let staged = self
+            .snapshot_files_named(staging_snapshot_id, picked)
+            .await?
+            .ok_or_else(|| Error::Internal {
+                table: self.table_name().to_string(),
+                message: format!(
+                    "staging snapshot '{staging_snapshot_id}' lacks a data file the compaction linked into it"
+                ),
+            })?;
+        Ok(Arc::unwrap_or_clone(staged.files))
+    }
+
+    /// Remove a failed subset rewrite's output snapshot and, when it staged its
+    /// inputs, the staging snapshot.
+    async fn cleanup_failed_subset_snapshots(&self, output: &str, staging: Option<&str>) {
+        self.cleanup_failed_compaction_snapshot(output).await;
+        if let Some(staging) = staging {
+            self.cleanup_failed_compaction_snapshot(staging).await;
+        }
+    }
+
     /// Hard-link (local) or copy (S3 / cross-device) named basenames from
     /// `source_snapshot_id` into `target_snapshot_id`. Creates the target dir.
     /// A flat table (its data in the object-native location) is refused: it
@@ -26002,6 +28907,12 @@ impl CayenneTableProvider {
         Ok(())
     }
 
+    /// The fewest protected snapshots a protected-snapshot subset merge takes. A
+    /// pass with fewer skips the merge before it plans.
+    fn protected_merge_min_inputs(&self) -> usize {
+        self.context.compaction_trigger_protected_snapshots().max(2)
+    }
+
     /// Whether a write-driven compaction pass is owed: enough new files since
     /// the last compaction, or a protected-snapshot count/age trigger.
     fn post_write_compaction_due(&self) -> bool {
@@ -26016,10 +28927,19 @@ impl CayenneTableProvider {
     }
 
     pub(crate) fn schedule_post_write_compaction(&self) {
+        self.schedule_compaction_pass_if(Self::post_write_compaction_due);
+    }
+
+    /// Start the write-driven compaction pass if `owed` says one is owed, or
+    /// record the request on the pass already running. After a pass, it runs
+    /// again for a request raised meanwhile while a pass is due or a held-back
+    /// pass is owed ([`Self::held_back_pass_owed`]), which every request that
+    /// can raise one implies.
+    fn schedule_compaction_pass_if(&self, owed: fn(&Self) -> bool) {
         // A request raised while a pass runs is recorded on it rather than
         // dropped: it is usually the append that aborts that pass.
         if self.is_maintenance_closed()
-            || !self.post_write_compaction_due()
+            || !owed(self)
             || !coalesced_task_try_claim(&self.post_write_compaction_state)
         {
             return;
@@ -26031,41 +28951,77 @@ impl CayenneTableProvider {
         }
 
         let table = self.clone_for_write();
+        // Held by the task from before it is spawned, so a task that never runs,
+        // with no runtime to run on or on one that has shut down, drops it and
+        // leaves the task idle rather than claimed by nothing.
+        let episode = CoalescedTaskEpisode::new(&self.post_write_compaction_state);
         // Run the compaction pass (size-tiered protected-snapshot merge and/or
         // full snapshot rewrite) on the dedicated compaction runtime, isolated
         // from the query (compute) and CDC (refresh) runtimes.
-        super::compaction::spawn_compaction(async move {
-            let mut episode = CoalescedTaskEpisode::new(&table.post_write_compaction_state);
+        let spawned = super::compaction::try_spawn_compaction(
+            self.maintenance_runtime.as_ref(),
+            async move {
+                let mut episode = episode;
 
-            tokio::task::yield_now().await;
-            let mut due = true;
-            loop {
-                if due {
-                    match super::compaction::CompactionRunner::run_compaction_trigger(&table).await
-                    {
-                        Ok(true) => {
-                            tracing::debug!(
-                                table = table.table_metadata.table_name.as_str(),
-                                "Post-write compaction pass completed"
-                            );
+                tokio::task::yield_now().await;
+                let mut due = true;
+                loop {
+                    if due {
+                        let (result, declined_for_a_writer) =
+                            super::compaction::run_noting_declines_for_a_writer(
+                                super::compaction::CompactionRunner::run_compaction_trigger(&table),
+                            )
+                            .await;
+                        table.log_post_write_compaction(&result);
+                        #[cfg(test)]
+                        if declined_for_a_writer {
+                            table
+                                .test_mem_tier_step("CompactionDeclinedForWriter")
+                                .await;
                         }
-                        Ok(false) => {}
-                        Err(e) => {
-                            tracing::warn!(
-                                table = table.table_metadata.table_name.as_str(),
-                                "Post-write compaction trigger failed: {e}"
-                            );
+                        // The protected-snapshot merge of a table whose rewrites
+                        // exclude writers declines while one holds `write_lock`, and
+                        // a flush made under that lock asks for no other pass. When a
+                        // merge would choose inputs, wait for the lock, behind any
+                        // writer queued before, and run the merge holding the lock
+                        // granted, so no writer comes between the wait and the merge.
+                        // A merge with nothing to choose makes no writer wait.
+                        // Closing maintenance ends the wait.
+                        if declined_for_a_writer && table.protected_merge_would_select().await {
+                            #[cfg(test)]
+                            table.test_mem_tier_step("CompactionWaitsForWriter").await;
+                            if let Some(write) = table.write_lock_unless_maintenance_closes().await
+                            {
+                                let result = table
+                                    .compact_protected_snapshots_holding_write_lock(write)
+                                    .await;
+                                table.log_post_write_compaction(&result);
+                            }
                         }
                     }
+                    #[cfg(test)]
+                    {
+                        let hook = table.compaction_lock.pass_ran_hook.lock().take();
+                        if let Some(hook) = hook {
+                            hook().await;
+                        }
+                    }
+                    if episode.try_finish() {
+                        break;
+                    }
+                    // A pass that committed has reset the file credit, so a request
+                    // it already served runs nothing.
+                    due = table.post_write_compaction_due() || table.held_back_pass_owed();
                 }
-                if episode.try_finish() {
-                    break;
-                }
-                // A pass that committed has reset the file credit, so a request
-                // it already served runs nothing.
-                due = table.post_write_compaction_due();
-            }
-        });
+            },
+        );
+        if spawned.is_none() {
+            tracing::debug!(
+                target: "cayenne::compaction",
+                table = self.table_metadata.table_name.as_str(),
+                "Skipped a write-driven compaction pass asked for outside any runtime: there is no compaction runtime, and the table holds no multi-thread runtime to run it on",
+            );
+        }
     }
 
     /// Hold off maintenance deleting the table's files until the returned guard
@@ -26739,15 +29695,47 @@ impl CayenneTableProvider {
     /// interleave with the replacement's maintenance — the duplicate-row race of
     /// #11581 — and a sweep run from this instance's scan pins could delete a
     /// directory the replacement is reading. After this returns no maintenance
-    /// of this instance is running or will start: every scheduler and periodic
-    /// tick checks the flag set here, and the drain below waits out a pass that
-    /// was already running, including one holding `compaction_lock`.
+    /// of this instance will start, since every scheduler and periodic tick
+    /// checks the flag set here, and, with one exception, none is still running:
+    /// the drain below waits out a pass that was already running, including one
+    /// holding `compaction_lock`, and every compaction trigger and cold-tier
+    /// tick, each of which marks itself running before it re-checks admission.
+    ///
+    /// The exception is a mem-tier checkpoint tick already past its check of the
+    /// flag. It is not waited for, since its checkpoint waits, with no bound, for
+    /// the source to acknowledge the positions it covers, and it runs its
+    /// checkpoint to its end. A caller that first stops the table's writes and
+    /// checkpoints its RAM tier leaves such a tick nothing to checkpoint: that
+    /// checkpoint waits for one already capturing or publishing, and nothing
+    /// refills the tier. The tick may still record a source position an earlier
+    /// checkpoint owed, or rebuild its in-memory maintained aggregates. The
+    /// runtime's generation drain checkpoints the tier when it closes the
+    /// table's change sink, but only if that close succeeds.
+    ///
+    /// Closing maintenance ends these waits at once: a bake's wait for the bake
+    /// slot, a whole-table reclaim's wait for its permit, a position-delete
+    /// merge's wait for the visibility lock, the deletion-vector count's catalog
+    /// read, a manifest-rebuild retry's backoff, and the write-driven task's
+    /// merge-selection read and its wait for `write_lock`. A cold-tier GC reads
+    /// no further and issues no further delete. The rest of the maintenance this
+    /// waits for runs to its end, even where it waits for a writer, a publish or
+    /// a catalog read: a step holding `compaction_lock` (a position-delete
+    /// rewrite's waits for writers and publishes included), a scheduled inline
+    /// checkpoint, which takes `write_lock`, a cold-tier tick's promotion and
+    /// datalake merge, a GC delete already issued, an orphaned-DV sweep, a
+    /// snapshot-directory sweep and the file deletions it started, a manifest
+    /// rebuild, and queued retention, statistics and listing-refresh passes.
     ///
     /// Reads and writes through this instance keep working; only maintenance
     /// stops. Idempotent. Callers must not hold `write_lock` or
     /// `compaction_lock`.
     pub async fn quiesce(&self) {
         let already_closed = self.maintenance_closed.swap(true, Ordering::SeqCst);
+        // Ends the maintenance waits that subscribe to `maintenance_close`
+        // (listed on the field), so neither the drain nor the trigger wait below
+        // waits those out. The drain still waits for the rest of the maintenance
+        // it tracks to end.
+        self.maintenance_close.send_replace(true);
         // Pairs with `maintenance_still_admitted`: a task claimed after this point
         // sees the close; one claimed before it is visible to the drain below.
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -26761,6 +29749,13 @@ impl CayenneTableProvider {
                 %error,
                 "Failed to drain queued maintenance while quiescing the table"
             );
+        }
+        // A periodic compaction trigger or a cold-tier tick sets none of the
+        // flags the drain reads. One marked before the close returns once its
+        // current step ends (see above); one marked after it sees the close and
+        // returns.
+        while self.maintenance_ticks_running.load(Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         if !already_closed {
             tracing::debug!(
@@ -26794,45 +29789,72 @@ impl CayenneTableProvider {
         // believes the instance is quiet — the overlap `quiesce` exists to stop.
         let mut flush_error = None;
         loop {
-            // Retention / stats / listing-refresh loop (has its own barrier).
-            if let Err(error) = self.flush_pending_maintenance().await {
-                flush_error.get_or_insert(error);
-            }
-            // Fire-and-forget compaction / orphan-DV sweep / inline checkpoint
-            // each mark themselves scheduled BEFORE spawning and clear that mark
-            // when done, so spin until all are clear — no scheduled-or-running
-            // detached pass remains.
-            while self.post_write_compaction_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE
-                || self.orphan_dv_sweep_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE
-                || self.snapshot_cleanup_scheduled.load(Ordering::Acquire)
-                || self.inline_checkpoint_scheduled.load(Ordering::Acquire)
-                || self
-                    .manifest_rebuild_retry_scheduled
+            loop {
+                // Retention / stats / listing-refresh loop (has its own barrier).
+                if let Err(error) = self.flush_pending_maintenance().await {
+                    flush_error.get_or_insert(error);
+                }
+                // Fire-and-forget compaction / orphan-DV sweep / inline checkpoint
+                // each mark themselves scheduled BEFORE spawning and clear that mark
+                // when done, so spin until all are clear — no scheduled-or-running
+                // detached pass remains.
+                while self.detached_maintenance_scheduled() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                // A drained compaction/sweep may have re-queued maintenance; repeat
+                // until a full pass finds nothing pending.
+                if self
+                    .post_write_maintenance
+                    .scheduled
                     .load(Ordering::Acquire)
-            {
+                {
+                    continue;
+                }
+                break;
+            }
+            // Final barrier: serialize behind any compaction pass that grabbed the
+            // lock without one of the flags above; once held, nothing is mid-flight.
+            // Taken as a pass takes the lock alone, counted while it waits and while
+            // it holds the lock, so a pass the lock turns away meanwhile is left to
+            // the barrier's release, which asks for that pass when one is owed, and
+            // the check below then waits for it.
+            let barrier = self.compaction_lock_exclusive().await;
+            #[cfg(test)]
+            self.compaction_lock.run_barrier_hook().await;
+            drop(barrier);
+            // A release, or an ended wait, that began before the barrier waited may
+            // still be asking for a pass, after the loop above found none scheduled.
+            while self.compaction_lock.is_asking() {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
-            // A drained compaction/sweep may have re-queued maintenance; repeat
-            // until a full pass finds nothing pending.
-            if self
-                .post_write_maintenance
-                .scheduled
-                .load(Ordering::Acquire)
+            // Drain again until a barrier finds nothing scheduled.
+            if !self.detached_maintenance_scheduled()
+                && !self
+                    .post_write_maintenance
+                    .scheduled
+                    .load(Ordering::Acquire)
             {
-                continue;
+                break;
             }
-            break;
         }
-        // Final barrier: serialize behind any compaction pass that grabbed the
-        // lock without one of the flags above; once held, nothing is mid-flight.
-        // Released immediately — the caller is about to drop/replace this instance.
-        drop(self.compaction_lock.write().await);
         // And behind a scheduled orphan sweep.
         drop(self.orphan_sweep_running.lock().await);
         // And behind a snapshot-directory sweep still deleting files: its
         // detached unlinks hold the deletion fence and none of the flags above.
         drop(self.file_deletion_fence.read().await);
         flush_error.map_or(Ok(()), Err)
+    }
+
+    /// Whether a fire-and-forget compaction, orphan-DV sweep, snapshot cleanup,
+    /// inline checkpoint or manifest rebuild retry is scheduled or running.
+    fn detached_maintenance_scheduled(&self) -> bool {
+        self.post_write_compaction_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE
+            || self.orphan_dv_sweep_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE
+            || self.snapshot_cleanup_scheduled.load(Ordering::Acquire)
+            || self.inline_checkpoint_scheduled.load(Ordering::Acquire)
+            || self
+                .manifest_rebuild_retry_scheduled
+                .load(Ordering::Acquire)
     }
 
     /// Surviving-sequence floor for orphaned-DV cleanup: the minimum data sequence
@@ -28067,7 +31089,9 @@ impl CayenneTableProvider {
         // The append path itself never clears tombstones, so deferring the
         // manifest off the publish fence cannot resurrect or vanish a row.
         if state.refresh_listing || had_stats || retention_deleted > 0 {
-            if let Ok(_compaction_guard) = self.compaction_lock.try_write() {
+            if let Some(_compaction_guard) =
+                self.try_compaction_lock_exclusive_for_manifest_rebuild()
+            {
                 self.rebuild_live_snapshot_manifests_if_admitted().await;
             } else if !self.data_in_object_native_location() {
                 tracing::trace!(
@@ -28189,7 +31213,8 @@ impl CayenneTableProvider {
         let pass_start = std::time::Instant::now();
         let table_name = self.table_metadata.table_name.as_str();
 
-        if self.has_inflight_staging_appends() || self.has_held_publishes() {
+        if self.has_inflight_staging_appends_pinned_to_their_snapshot() || self.has_held_publishes()
+        {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::SubsetCurrent,
@@ -28293,26 +31318,37 @@ impl CayenneTableProvider {
             );
             return Ok(false);
         }
-        let Some(candidate) = self.pick_small_file_candidates(&files, &cfg) else {
+        // Recorded rather than propagated bare, as the listing's failure is: a
+        // partitioned table's selection reads its files' keys from the catalog.
+        let merge_set = match self.small_file_merge_set(&snapshot_id, &files, &cfg).await {
+            Ok(merge_set) => merge_set,
+            Err(e) => {
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::SubsetCurrent,
+                    CompactionOutcome::Failed,
+                );
+                return Err(e);
+            }
+        };
+        let Some((_, candidate)) = merge_set else {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::SubsetCurrent,
                 CompactionOutcome::DeclinedNoQualifyingTier,
             );
-            // Nothing a table with no primary key holds can merge until new files
-            // arrive; stop listing it on every trigger until they do.
-            if self.pk_deletion_strategy.is_position_based() {
-                self.retire_listed_small_file_credits(
-                    &snapshot_id,
-                    credits_seen,
-                    cfg.trigger_files,
-                )
+            // The selection reads only the listed files, their keys and the
+            // picker's settings, so the same listing declines again until a file
+            // arrives or the snapshot is replaced: stop listing the table on every
+            // trigger until then. The credits kept let the next write's file admit
+            // a pass that re-checks (with any retuned settings). A partitioned
+            // table whose keys each hold one small file stays in this state,
+            // however many keys it has.
+            self.retire_listed_small_file_credits(&snapshot_id, credits_seen, cfg.trigger_files)
                 .await;
-            }
             return Ok(false);
         };
 
-        let candidate = self.append_only_merge_set(candidate, &files, &cfg);
         let total_bytes: u64 = files.iter().map(|(_, sz)| *sz).sum();
         let write_amp_x100 = subset_write_amp_x100(total_bytes, candidate.total_bytes);
         tracing::debug!(
@@ -29312,17 +32348,21 @@ impl CayenneTableProvider {
         // the scan path persisted for this exact (snapshot, file); the manifest
         // entry is a hint until the manifest becomes the scan's file source, so
         // a 0 here is correct-but-imprecise, never wrong.
-        let (row_count, recorded_statistics) = if self.records_file_statistics() {
-            self.file_statistics_to_record(file_name, existing)
+        let record = if self.records_file_statistics() {
+            self.file_record_to_commit(file_name, existing)
         } else {
-            let row_count = self
+            let rows = self
                 .catalog
                 .get_snapshot_file_statistics(&table_id, snapshot_id, file_name)
                 .await
                 .ok()
                 .flatten()
                 .map_or(0, |stats| stats.num_rows);
-            (row_count, None)
+            FileRecordToCommit {
+                rows,
+                statistics: None,
+                partition_values: None,
+            }
         };
 
         // Reuse a digest a prior flush already recorded for this immutable
@@ -29341,12 +32381,13 @@ impl CayenneTableProvider {
             table_id,
             snapshot_id: snapshot_id.to_string(),
             file_path: file_name.to_string(),
-            row_count,
+            row_count: record.rows,
             file_size_bytes: i64::try_from(size).unwrap_or(i64::MAX),
             min_sequence,
             max_sequence,
             digest,
-            recorded_statistics,
+            recorded_statistics: record.statistics,
+            partition_values: record.partition_values,
         }
     }
 
@@ -29357,25 +32398,34 @@ impl CayenneTableProvider {
         self.data_in_object_native_location()
     }
 
-    /// The row count and footer statistics a manifest row of `file_name`
-    /// records: its writer's if this process wrote it, else `existing`'s, so a
-    /// rebuilt manifest keeps what the file's commit recorded.
-    pub(crate) fn file_statistics_to_record(
+    /// The row count, footer statistics and partition values a manifest row of
+    /// `file_name` records: its writer's if this process wrote it, else
+    /// `existing`'s, so a rebuilt manifest keeps what the file's commit recorded.
+    pub(crate) fn file_record_to_commit(
         &self,
         file_name: &str,
         existing: Option<&SnapshotFile>,
-    ) -> (i64, Option<RecordedFileStatistics>) {
-        let recorded = self
-            .records_file_statistics()
-            .then(|| self.uncommitted_files.statistics(file_name))
-            .flatten()
-            .or_else(|| existing.and_then(|row| row.recorded_statistics.clone()));
-        let rows = recorded
+    ) -> FileRecordToCommit {
+        let (written_statistics, written_partition) = self
+            .uncommitted_files
+            .written_record(file_name)
+            .map(|record| (record.statistics, record.partition_values))
+            .unwrap_or_default();
+        let written_statistics = written_statistics.filter(|_| self.records_file_statistics());
+        let statistics =
+            written_statistics.or_else(|| existing.and_then(|row| row.recorded_statistics.clone()));
+        let partition_values =
+            written_partition.or_else(|| existing.and_then(|row| row.partition_values.clone()));
+        let rows = statistics
             .as_ref()
             .map(|recorded| recorded.rows)
             .or_else(|| existing.map(|row| row.row_count))
             .unwrap_or(0);
-        (rows, recorded)
+        FileRecordToCommit {
+            rows,
+            statistics,
+            partition_values,
+        }
     }
 
     /// The manifest rows of `files`, written at their final keys into
@@ -29783,14 +32833,41 @@ impl CayenneTableProvider {
             }
             let mut slot = ReleaseSlot(Some(Arc::clone(&table.manifest_rebuild_retry_scheduled)));
 
+            // Closing maintenance ends the backoff: the drain waits for this
+            // task's slot, and a closed table rebuilds nothing.
+            let mut closed = table.maintenance_close.subscribe();
             let mut backoff = MANIFEST_REBUILD_RETRY_INITIAL_BACKOFF;
             loop {
-                tokio::time::sleep(backoff).await;
+                #[cfg(test)]
+                let sleep_for = (*table
+                    .compaction_lock
+                    .manifest_rebuild_backoff_override
+                    .lock())
+                .unwrap_or(backoff);
+                #[cfg(not(test))]
+                let sleep_for = backoff;
+                let sleep = tokio::time::sleep(sleep_for);
+                #[cfg(test)]
+                let sleep = fire_once_pending(
+                    sleep,
+                    table
+                        .compaction_lock
+                        .manifest_rebuild_backoff_hook
+                        .lock()
+                        .take(),
+                );
+                tokio::select! {
+                    biased;
+                    _ = closed.wait_for(|closed| *closed) => return,
+                    () = sleep => {}
+                }
                 if !table.maintenance_still_admitted() {
                     return;
                 }
                 if table.manifest_rebuild_pending.load(Ordering::Acquire) {
-                    let Ok(compaction_guard) = table.compaction_lock.try_write() else {
+                    let Some(compaction_guard) =
+                        table.try_compaction_lock_exclusive_for_manifest_rebuild()
+                    else {
                         backoff = (backoff * 2).min(MANIFEST_REBUILD_RETRY_MAX_BACKOFF);
                         continue;
                     };
@@ -29981,7 +33058,6 @@ impl CayenneTableProvider {
     #[inline]
     #[expect(
         clippy::unused_async,
-        clippy::unused_async_trait_impl,
         reason = "release no-op stub mirrors the async debug-build signature so \
                   call sites `.await` it unconditionally"
     )]
@@ -30044,10 +33120,10 @@ impl CayenneTableProvider {
     /// tables' background compaction needs. Any other pass waits for one, before
     /// it takes the table's `compaction_lock`, and re-checks the table every
     /// [`RECLAIM_PERMIT_CEILING_RECHECK`] while it waits: a table that crosses its
-    /// memory ceiling meanwhile reclaims without a permit, and one whose
-    /// maintenance [`Self::quiesce`] has closed stops waiting. The runtime quiesces
-    /// a table before it reloads or removes its dataset, and waits for this pass
-    /// to finish; nothing has started, so nothing is lost.
+    /// memory ceiling meanwhile reclaims without a permit. A pass whose
+    /// maintenance [`Self::quiesce`] closes stops waiting at once. The runtime
+    /// quiesces a table before it reloads or removes its dataset, and waits for
+    /// this pass to finish; nothing has started, so nothing is lost.
     ///
     /// `Err(Some(outcome))` declines the reclaim and counts `outcome`; `Err(None)`
     /// stops it and counts nothing, as a pass that finds its maintenance closed
@@ -30083,11 +33159,24 @@ impl CayenneTableProvider {
         // One acquisition for the whole wait, so the pass keeps its place in the
         // queue across the re-checks.
         let acquire = budget.acquire_owned();
+        #[cfg(test)]
+        let acquire = fire_once_pending(
+            acquire,
+            self.compaction_lock.reclaim_permit_hook.lock().take(),
+        );
         tokio::pin!(acquire);
+        #[cfg(test)]
+        let recheck = (*self.compaction_lock.reclaim_recheck_override.lock())
+            .unwrap_or(RECLAIM_PERMIT_CEILING_RECHECK);
+        #[cfg(not(test))]
+        let recheck = RECLAIM_PERMIT_CEILING_RECHECK;
+        let mut closed = self.maintenance_close.subscribe();
         loop {
             tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => return Err(None),
                 permit = &mut acquire => return Ok(permit.ok()),
-                () = tokio::time::sleep(RECLAIM_PERMIT_CEILING_RECHECK) => {
+                () = tokio::time::sleep(recheck) => {
                     if self.is_maintenance_closed() {
                         return Err(None);
                     }
@@ -30428,14 +33517,15 @@ impl CayenneTableProvider {
         // is the ordered one: executing it executes the scan, so the rewrite
         // pins its inputs exactly where the fenced scan does.
 
-        let (stream, scope, generation_before, input_epoch, snapshot_id_before, rewrite_plan): (
-            SendableRecordBatchStream,
-            RewriteScope,
-            u64,
-            u64,
-            String,
-            Arc<dyn ExecutionPlan>,
-        ) = if uses_position_deletes {
+        let (
+            stream,
+            scope,
+            generation_before,
+            input_epoch,
+            snapshot_id_before,
+            rewrite_plan,
+            read_files,
+        ): RewriteCapture = if uses_position_deletes {
             let snapshot_id_before = self.get_current_snapshot_id();
             // Drain the RAM tier and the inline memtable FIRST, for the same
             // reason the key-delete arm does: `visible_file_stream_for_rewrite` also
@@ -30449,7 +33539,7 @@ impl CayenneTableProvider {
                 self.checkpoint_inlined_data().await?;
             }
             let folded_before = self.protected_snapshot_ids();
-            let (stream, generation_before, input_epoch, rewrite_plan) =
+            let (stream, generation_before, input_epoch, rewrite_plan, read_files) =
                 self.visible_file_stream_for_rewrite(&ctx, &order).await?;
             if folded_before != self.protected_snapshot_ids() {
                 tracing::debug!(
@@ -30474,29 +33564,30 @@ impl CayenneTableProvider {
                 input_epoch,
                 snapshot_id_before,
                 rewrite_plan,
+                read_files,
             )
         } else {
             let (scan_view, scope, generation_before, input_epoch, snapshot_id_before) = {
-                let _capture_guard = self.write_lock_arc().lock_owned().await;
                 #[cfg(test)]
                 let capture_probe = self.test_rewrite_capture_probe.lock().take().map(
-                    |(write_lock_held, captured)| {
-                        let _ = write_lock_held.send(());
+                    |(capture_begun, captured)| {
+                        let _ = capture_begun.send(());
                         captured
                     },
                 );
                 // A pipelined staged write reserves its sequences under `write_lock`
-                // (stage A) and publishes its rows and tombstones later without it
-                // (stage B). One that reserved before the cutoff below and published
-                // after it would land tombstones at or below that cutoff, which the
-                // commit then prunes, while the rows they hide sit in this rewrite's
-                // output. Holding `write_lock` blocks new stage A commits and stage B
-                // needs only the visibility lock and listing fence, so draining here
-                // leaves no write straddling the cutoff.
-                if !self
-                    .drain_inflight_staged_writes(STAGED_WRITE_DRAIN_TIMEOUT)
+                // (stage A) and publishes its rows and tombstones later (stage B),
+                // one into the current snapshot under `write_lock` again. One that
+                // reserved before the cutoff below and published after it would land
+                // tombstones at or below that cutoff, which the commit then prunes,
+                // while the rows they hide sit in this rewrite's output. So the
+                // capture takes `write_lock` once every staged write has published,
+                // with no new one staging meanwhile, and no write straddles the
+                // cutoff.
+                let Some(_capture_guard) = self
+                    .lock_write_once_staged_writes_publish(STAGED_WRITE_DRAIN_TIMEOUT)
                     .await
-                {
+                else {
                     tracing::debug!(
                         target: "cayenne::compaction",
                         table = self.table_metadata.table_name.as_str(),
@@ -30508,7 +33599,7 @@ impl CayenneTableProvider {
                         CompactionOutcome::AbortedConcurrentChange,
                     );
                     return Ok(false);
-                }
+                };
                 // Defense-in-depth for table replacement while this pass encodes.
                 // Promotion is serialized by `compaction_lock`; overwrite/reopened
                 // providers may still flip `current_snapshot_id` without moving the
@@ -30569,6 +33660,7 @@ impl CayenneTableProvider {
             }
             #[cfg(test)]
             self.test_mem_tier_step("FullRewriteCapture").await;
+            let read_files = self.rewrite_read_files(&scan_view)?;
             let (stream, rewrite_plan) = self
                 .rewrite_stream_from_view(&ctx, &order, scan_view)
                 .await?;
@@ -30579,6 +33671,7 @@ impl CayenneTableProvider {
                 input_epoch,
                 snapshot_id_before,
                 rewrite_plan,
+                read_files,
             )
         };
 
@@ -30689,6 +33782,17 @@ impl CayenneTableProvider {
             rewrite_write_policy(rewrite_is_sorted).without_encode_budget()
         } else {
             rewrite_write_policy(rewrite_is_sorted)
+        };
+        // Output in the table's configured order is a sorted run: each file
+        // holds rows of one ordered stream in its order, a contiguous slice of
+        // it, or a key's subsequence of it on a partitioned table, which is why
+        // a partitioned snapshot is never marked sorted (below).
+        let write_policy = if matches!(order, RewriteOrder::Sorted(_))
+            && rewrite_sort_columns == self.context.sort_columns()
+        {
+            write_policy.with_sorted_input()
+        } else {
+            write_policy
         };
         let target_size_bytes = self.context.target_file_size_bytes();
         let write_result = self
@@ -30947,12 +34051,61 @@ impl CayenneTableProvider {
                 );
                 return Ok(false);
             }
+            // Checked under the fence held through the flip, so no append begins
+            // writing at final keys into the snapshot this pass replaces between
+            // the check and the flip (`pinned_final_key_append_open_into`).
+            if self.pinned_final_key_append_open_into(&snapshot_id_before) {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    new_snapshot_id = new_snapshot_id.as_str(),
+                    snapshot_id_before = snapshot_id_before.as_str(),
+                    "Aborting current-snapshot compaction: an append is writing into the \
+                     snapshot it would replace; discarding output and retrying"
+                );
+                drop(listing_guard);
+                self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                    .await;
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::Full,
+                    CompactionOutcome::AbortedConcurrentChange,
+                );
+                return Ok(false);
+            }
+            // The catalog may hold a commit this pass did not read: the table
+            // reloads from its catalog before it compacts again.
+            if self.publication_outcome_unknown.load(Ordering::Acquire) {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    new_snapshot_id = new_snapshot_id.as_str(),
+                    "Aborting current-snapshot compaction: an earlier commit's outcome is unknown"
+                );
+                drop(listing_guard);
+                self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                    .await;
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::Full,
+                    CompactionOutcome::AbortedConcurrentChange,
+                );
+                return Ok(false);
+            }
             let cold_cap = self.cold_tombstone_prune_cap().await;
+            let outcome = CommitOutcomeGuard::arm(self);
             if let Err(e) = self
-                .commit_snapshot_rewrite(&snapshot_id_before, &new_snapshot_id, &scope, cold_cap)
+                .commit_snapshot_rewrite(
+                    &snapshot_id_before,
+                    &new_snapshot_id,
+                    &scope,
+                    cold_cap,
+                    read_files.as_deref(),
+                )
                 .await
                 && !self.compaction_commit_landed(&new_snapshot_id, &e).await?
             {
+                outcome.disarm();
                 drop(listing_guard);
                 self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                     .await;
@@ -30971,6 +34124,15 @@ impl CayenneTableProvider {
                         "Aborting current-snapshot compaction: the catalog moved to another \
                          snapshot during the re-encode; discarding output and retrying"
                     );
+                    maintenance_metrics::track_compaction(
+                        table_name,
+                        CompactionKind::Full,
+                        CompactionOutcome::AbortedConcurrentChange,
+                    );
+                    return Ok(false);
+                }
+                if matches!(e, crate::catalog::CatalogError::SnapshotFilesChanged { .. }) {
+                    self.abort_rewrite_overtaken_by_commit(&snapshot_id_before, &e);
                     maintenance_metrics::track_compaction(
                         table_name,
                         CompactionKind::Full,
@@ -31043,6 +34205,7 @@ impl CayenneTableProvider {
                     );
                 }
             }
+            outcome.disarm();
             let reclaimed =
                 held_before_clear.saturating_sub(self.pk_deletion_snapshot().delete_len());
             self.record_reclaim_yield(
@@ -31079,7 +34242,15 @@ impl CayenneTableProvider {
             // physical order is a Hilbert curve rather than the lexicographic
             // order the scan would advertise. Comparing the lists would pass and
             // claim an ordering the files do not have.
-            if !rewrite_sort_columns.is_empty()
+            //
+            // A partitioned table never attests: its rewrite writes each key's
+            // rows to files of their own, so each file is a sorted run with its
+            // NULLs at its end, and files of different keys are not one run even
+            // where their statistics do not overlap. Chained as one, they would
+            // put a key's NULLs between other keys' values. Its files record their
+            // order, so a scan reads each one as a run (`SortedScanOrdering::Runs`).
+            if self.partition_key.is_none()
+                && !rewrite_sort_columns.is_empty()
                 && !matches!(order, RewriteOrder::Curve(_))
                 && rewrite_sort_columns == self.context.sort_columns()
             {
@@ -31232,26 +34403,105 @@ impl CayenneTableProvider {
         &self,
         ctx: &SessionContext,
         order: &RewriteOrder,
-    ) -> Result<(SendableRecordBatchStream, u64, u64, Arc<dyn ExecutionPlan>)> {
+    ) -> Result<(
+        SendableRecordBatchStream,
+        u64,
+        u64,
+        Arc<dyn ExecutionPlan>,
+        Option<Vec<String>>,
+    )> {
         let (scan_view, generation_before, input_epoch) = self.rewrite_scan_view(ctx, true).await?;
+        let read_files = self.rewrite_read_files(&scan_view)?;
         let (stream, ordered) = self.rewrite_stream_from_view(ctx, order, scan_view).await?;
-        Ok((stream, generation_before, input_epoch, ordered))
+        Ok((stream, generation_before, input_epoch, ordered, read_files))
     }
 
-    /// The full visible scan plan of the datalake move, and the current-dir
-    /// generation sampled before it listed its files. Flushes the inline
-    /// memtable first, so the plan covers every visible row. Starts no
-    /// statistics epoch.
+    /// The current snapshot's files `view` reads, named as the snapshot's
+    /// manifest records them, for a rewrite of the snapshot: its commit lands
+    /// only while the manifest names no other file with rows
+    /// ([`MetadataCatalog::commit_compaction_fenced`]'s `read_files`). `None`
+    /// for a table outside the object-native location, whose manifest is not
+    /// its live file set.
+    fn rewrite_read_files(&self, view: &ScanView) -> Result<Option<Vec<String>>> {
+        if !self.data_in_object_native_location() {
+            return Ok(None);
+        }
+        // The scan reads each manifest row joined onto this prefix
+        // (`manifest_files_as_partitioned_files`), so the path under it is the
+        // row's name.
+        let url = Self::snapshot_listing_url(
+            self.data_root(),
+            &self.table_metadata.table_id,
+            &view.raw.current_snapshot_id,
+        )
+        .map_err(|source| Error::DataFusion { source })?;
+        let prefix = url.prefix();
+        Ok(Some(
+            view.raw
+                .warm_files
+                .files
+                .iter()
+                .map(|file| {
+                    let location = &file.object_meta.location;
+                    location.prefix_match(prefix).map_or_else(
+                        || location.to_string(),
+                        |parts| {
+                            parts
+                                .map(|part| part.as_ref().to_string())
+                                .collect::<Vec<_>>()
+                                .join("/")
+                        },
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    /// Discard a rewrite of `snapshot_id` whose commit the catalog refused
+    /// because another writer committed to the table after the rewrite read it
+    /// (`cause`), and stop serving what the rewrite read: drop the snapshot's
+    /// cached listing and the scan views built from it, so the next scan, and
+    /// the next rewrite, read the snapshot's manifest again.
+    fn abort_rewrite_overtaken_by_commit(&self, snapshot_id: &str, cause: &CatalogError) {
+        self.drop_cached_snapshot_listing();
+        self.notify_scan_input_change();
+        tracing::debug!(
+            target: "cayenne::compaction",
+            table = self.table_metadata.table_name.as_str(),
+            snapshot_id,
+            %cause,
+            "Aborting a rewrite: another writer committed to the table after the rewrite read it; \
+             discarding output and retrying"
+        );
+    }
+
+    /// The full visible scan plan of the datalake move, with the snapshot it
+    /// reads and what it reads of the table ([`DatalakeMoveReadSet`]).
+    /// Flushes the inline memtable first, so the plan covers every visible
+    /// row. Starts no statistics epoch.
     async fn rewrite_scan_plan(
         &self,
         ctx: &SessionContext,
-    ) -> Result<(Arc<dyn ExecutionPlan>, u64)> {
-        let generation_before = self.prepare_rewrite_scan(ctx).await?;
+    ) -> Result<(Arc<dyn ExecutionPlan>, String, Option<DatalakeMoveReadSet>)> {
+        self.prepare_rewrite_scan(ctx).await?;
         let scan_view = self
             .scan_view_at_current_input(ScanViewReuse::WithinLag(Duration::ZERO))
             .await?;
+        let snapshot_id = scan_view.raw.current_snapshot_id.clone();
+        let read = self
+            .rewrite_read_files(&scan_view)?
+            .map(|files| DatalakeMoveReadSet {
+                files,
+                protected_snapshots: scan_view.raw.protected_map.keys().cloned().collect(),
+                inlined: scan_view
+                    .raw
+                    .inlined_view
+                    .iter()
+                    .map(|entry| entry.envelope.inlined_id.clone())
+                    .collect(),
+            });
         let plan = self.rewrite_plan_from_view(ctx, scan_view).await?;
-        Ok((plan, generation_before))
+        Ok((plan, snapshot_id, read))
     }
 
     /// The unordered scan plan of a rewrite over `scan_view`.
@@ -31280,8 +34530,12 @@ impl CayenneTableProvider {
     /// takes the coalesced partitions — see `util::stream_utils::sort_plan`. A
     /// whole-table pass therefore uses every core of its runtime rather than
     /// the one draining the result where memory allows, which is what bounds
-    /// how long the rewrite of a position-delete table holds `write_lock`. The order equals a single sort of every row; only rows with
-    /// equal keys may land in a different relative order.
+    /// how long the rewrite of a position-delete table holds `write_lock`. A
+    /// lexicographic order merges the partitions already in it — the table's
+    /// sorted runs — and sorts only the rest (see
+    /// [`super::sorted_runs::merge_sorted_runs`]). The order equals a single
+    /// sort of every row; only rows with equal keys may land in a different
+    /// relative order.
     ///
     /// `task_ctx` must be the rewrite session's own: its memory pool is the
     /// bounded compaction/query pool the scan runs under, which is what makes
@@ -31295,9 +34549,11 @@ impl CayenneTableProvider {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         match order {
             RewriteOrder::Unordered => Ok(plan),
-            RewriteOrder::Sorted(sort_columns) => {
-                Ok(util::stream_utils::sort_plan(plan, sort_columns, task_ctx)?)
-            }
+            RewriteOrder::Sorted(sort_columns) => Ok(super::sorted_runs::merge_sorted_runs(
+                plan,
+                sort_columns,
+                task_ctx,
+            )?),
             RewriteOrder::Curve(indices) => {
                 let columns = plan.schema().fields().len();
                 // One set of bounds for every partition, so all keys share one
@@ -32144,7 +35400,7 @@ impl CayenneTableProvider {
         // A position-delete compaction path may briefly try `write_lock` first, but
         // it uses `try_write` on `compaction_lock`; if promotion owns the compaction
         // lock it skips and drops `write_lock`, so no cycle can form.
-        let _compaction_guard = self.compaction_lock.write().await;
+        let _compaction_guard = self.compaction_lock_exclusive().await;
         if !self.maintenance_still_admitted() {
             return Ok(false);
         }
@@ -32201,21 +35457,19 @@ impl CayenneTableProvider {
             "Moving warm-tier data to the datalake (Hilbert clustered)"
         );
 
-        // Exclude writers for the whole graduation (mirrors begin_overwrite).
-        let _write_guard = self.write_lock_arc().lock_owned().await;
-
-        // Drain in-flight pipelined Stage-B publishes before capturing the
-        // visible set.
-        if !self
-            .drain_inflight_staged_writes(STAGED_WRITE_DRAIN_TIMEOUT)
+        // Exclude writers for the whole graduation (mirrors begin_overwrite),
+        // once the pipelined Stage-B publishes in flight have run, so the
+        // visible set captured below holds them.
+        let Some(_write_guard) = self
+            .lock_write_once_staged_writes_publish(STAGED_WRITE_DRAIN_TIMEOUT)
             .await
-        {
+        else {
             return Err(Error::Internal {
                 table: self.table_metadata.table_name.clone(),
                 message: "Timed out draining in-flight staged writes before moving data to the datalake; warm tier left intact (next cycle retries)"
                     .to_string(),
             });
-        }
+        };
 
         // Flush the in-RAM mem tier + inline into durable so the canonical visible
         // read below captures the whole live set.
@@ -32273,7 +35527,7 @@ impl CayenneTableProvider {
                 super::cold_partition::ColdScanFiles(Arc::new(Vec::new())),
             )),
         );
-        let (plan, _generation_before) = self.rewrite_scan_plan(&ctx).await?;
+        let (plan, replaced_snapshot_id, read) = self.rewrite_scan_plan(&ctx).await?;
         tracing::debug!(
             target: "cayenne::compaction",
             table = self.table_metadata.table_name.as_str(),
@@ -32372,6 +35626,8 @@ impl CayenneTableProvider {
         // tens of ms of sleep), and conflicts are rare here — promotion
         // already serializes with this table's writers via `write_lock`.
         // Briefly blocked scans beat the double-count.
+        #[cfg(test)]
+        self.run_test_pre_rewrite_commit_hook().await;
         let new_listing_table = self.build_overwrite_listing_table(&new_snapshot_id)?;
         tracing::debug!(
             target: "cayenne::compaction",
@@ -32420,9 +35676,11 @@ impl CayenneTableProvider {
                 .catalog
                 .commit_overwrite_to_cold(
                     &self.table_metadata.table_id,
+                    &replaced_snapshot_id,
                     &new_snapshot_id,
                     &cold_files,
                     keep,
+                    read.as_ref().map(DatalakeMoveReadSet::as_read),
                 )
                 .await
             {
@@ -32438,7 +35696,33 @@ impl CayenneTableProvider {
                     )
                     .await;
                 }
-                return Err(error.into());
+                // Another writer replaced the warm snapshot the move read, or
+                // committed a file into it, a protected snapshot or inline rows:
+                // the move's output lacks those rows, so it is dropped and the
+                // next cycle moves the table as it is then. The written datalake
+                // files are unregistered, as after any failed commit.
+                match &error {
+                    crate::catalog::CatalogError::SnapshotFilesChanged { .. }
+                    | crate::catalog::CatalogError::UnreadTableState { .. } => {
+                        self.abort_rewrite_overtaken_by_commit(&replaced_snapshot_id, &error);
+                    }
+                    crate::catalog::CatalogError::SnapshotReplaced { current, .. } => {
+                        tracing::debug!(
+                            target: "cayenne::compaction",
+                            table = self.table_metadata.table_name.as_str(),
+                            replaced_snapshot_id,
+                            current,
+                            "Aborting a datalake move: another writer replaced the snapshot it read"
+                        );
+                    }
+                    _ => return Err(error.into()),
+                }
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::Datalake,
+                    CompactionOutcome::AbortedConcurrentChange,
+                );
+                return Ok(false);
             }
             // Cold graduation's content is the registered cold files; the overwrite
             // clear drops the warm tier's inline corpus with nothing to replace it,
@@ -32660,7 +35944,7 @@ impl CayenneTableProvider {
         // into a rewrite in flight, and the clear removes only tombstones at or
         // below the newest datalake file's sequence, which hide no warm row.
         let _cold_merge_guard = self.cold_merge_lock.lock().await;
-        let _compaction_guard = self.compaction_lock.read().await;
+        let _compaction_guard = self.compaction_lock_shared().await;
         if !self.maintenance_still_admitted() {
             return Ok(false);
         }
@@ -32939,9 +36223,86 @@ impl CayenneTableProvider {
     /// pass count aligns with the `cayenne_compaction_merged_bytes` count.
     #[doc(hidden)]
     pub async fn compact_protected_snapshots_subset(&self, max_inputs: usize) -> Result<bool> {
+        self.compact_protected_snapshots_subset_with(None, max_inputs)
+            .await
+    }
+
+    /// The write-driven compaction task's protected-snapshot merge after a pass
+    /// declined because a writer held `write_lock`: run holding the `write_lock`
+    /// guard the task waited for, behind the same gates as the trigger.
+    async fn compact_protected_snapshots_holding_write_lock(
+        &self,
+        write: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<bool> {
+        if self.is_maintenance_closed() || self.ensure_publication_outcome_known().is_err() {
+            return Ok(false);
+        }
+        let Some(_pass) = super::compaction::try_track_compaction_pass() else {
+            return Ok(false);
+        };
+        self.compact_protected_snapshots_subset_with(Some(write), usize::MAX)
+            .await
+    }
+
+    /// `write_lock`, once the writers that hold it or queued for it before have
+    /// released it, or `None` once [`Self::quiesce`] closes maintenance first.
+    async fn write_lock_unless_maintenance_closes(
+        &self,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let mut closed = self.maintenance_close.subscribe();
+        let mut write = std::pin::pin!(self.write_lock_arc().lock_owned());
+        // A test queues a writer strictly behind this request: the first poll
+        // takes its place in the lock's first-in, first-out queue.
+        #[cfg(test)]
+        if let std::task::Poll::Ready(granted) = futures::poll!(write.as_mut()) {
+            return (!self.is_maintenance_closed()).then_some(granted);
+        }
+        #[cfg(test)]
+        self.test_mem_tier_step("CompactionQueuedForWriter").await;
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => None,
+            write = write.as_mut() => {
+                (!self.is_maintenance_closed()).then_some(write)
+            }
+        }
+    }
+
+    /// Logs the outcome of a write-driven compaction pass.
+    fn log_post_write_compaction<E: std::fmt::Display>(
+        &self,
+        result: &std::result::Result<bool, E>,
+    ) {
+        let table = self.table_metadata.table_name.as_str();
+        match result {
+            Ok(true) => {
+                tracing::debug!(table, "Post-write compaction pass completed");
+            }
+            Ok(false) => {}
+            Err(error) => {
+                let refuses_queries = self
+                    .publication_outcome_unknown
+                    .load(Ordering::Acquire)
+                    .then(|| self.data_in_object_native_location());
+                tracing::warn!(
+                    table,
+                    "{}",
+                    post_write_compaction_failed_message(table, error, refuses_queries)
+                );
+            }
+        }
+    }
+
+    /// [`Self::compact_protected_snapshots_subset`], given `write_lock` already
+    /// held when the caller passes its guard as `held_write_lock`.
+    async fn compact_protected_snapshots_subset_with(
+        &self,
+        held_write_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+        max_inputs: usize,
+    ) -> Result<bool> {
         let pass_start = std::time::Instant::now();
         let result = self
-            .compact_protected_snapshots_subset_inner(max_inputs)
+            .compact_protected_snapshots_subset_inner(held_write_lock, max_inputs)
             .await;
 
         // Count only passes that did real work (committed a merge) or attempted
@@ -32987,10 +36348,427 @@ impl CayenneTableProvider {
         result
     }
 
-    async fn compact_protected_snapshots_subset_inner(&self, max_inputs: usize) -> Result<bool> {
+    /// Chooses the inputs of one protected-snapshot merge pass: the oldest runs no
+    /// running merge claims, at or below the delete fence, from the lowest size
+    /// tier with `min_runs` runs that fits the pass budget, with the deletion
+    /// state captured alongside them under the listing fence. It takes no lock
+    /// a writer holds besides that fence's read side, and records no compaction
+    /// outcome (it logs a candidate it cannot size, notes a run a pending
+    /// mem-tier delete holds back, retires that note when a plan for a merge
+    /// declines for the runs themselves ([`MergePlanSight::note_to_retire`]),
+    /// and a plan that saw running merges' claims or reservations waits for them
+    /// to clear ([`Self::wait_for_protected_merge_claims`]), a merge that merges
+    /// what they left it once it has claimed its inputs), so the write-driven
+    /// compaction task can ask it before it queues for `write_lock`
+    /// ([`Self::protected_merge_would_select`]).
+    async fn plan_protected_snapshot_merge(
+        &self,
+        max_inputs: usize,
+        purpose: MergePlanPurpose,
+    ) -> std::result::Result<ProtectedMergePlan, ProtectedMergeDecline> {
+        let mut sight = MergePlanSight::default();
+        let plan = self
+            .plan_protected_snapshot_merge_seeing(max_inputs, purpose, &mut sight)
+            .await;
+        if sight.saw_claims && (plan.is_err() || purpose != MergePlanPurpose::Merge) {
+            // A claim or reservation may have kept runs out of this plan. A merge
+            // that merges what the claims left it waits once it has claimed its
+            // inputs, so that its own claim is among those it waits for and its
+            // wait asks for nothing while it runs.
+            self.wait_for_protected_merge_claims();
+        } else if plan.is_err()
+            && let Some(observed) = sight.note_to_retire
+        {
+            #[cfg(test)]
+            self.run_test_merge_retire_hook().await;
+            self.retire_held_back_merge_note(observed);
+        }
+        plan
+    }
+
+    /// Retires the merge's held-back note when it is still the one `observed`
+    /// ([`HeldBackNote`]). It leaves the bake's note, which only a bake's turn
+    /// retires. Callers that retire for a merge plan run
+    /// [`Self::run_test_merge_retire_hook`] first in tests.
+    fn retire_held_back_merge_note(&self, observed: u64) {
+        self.merge_held_back_by_pending_delete
+            .retire_if_unchanged(observed);
+    }
+
+    /// [`Self::plan_protected_snapshot_merge`], recording in `sight` what it saw
+    /// besides its inputs.
+    async fn plan_protected_snapshot_merge_seeing(
+        &self,
+        max_inputs: usize,
+        purpose: MergePlanPurpose,
+        sight: &mut MergePlanSight,
+    ) -> std::result::Result<ProtectedMergePlan, ProtectedMergeDecline> {
+        let phase1_start = std::time::Instant::now();
+
+        // --- Phase 1: short fence read — choose a coherent input set. ---
+        // Capture the protected set, each input's deletion threshold, the live
+        // deletion snapshot, and the current max delete sequence together under
+        // the read fence so the rewrite applies exactly the deletions visible at
+        // the fence and the merged snapshot can be tagged consistently. The
+        // current snapshot id is captured alongside: Phase 3 revalidates it so
+        // an overwrite/promotion that committed mid-pass (its clear wiped the
+        // protected map AND the catalog rows) can never be followed by this
+        // pass re-inserting the merged snapshot into the emptied map — that
+        // would resurrect the whole pre-overwrite warm row set next to its
+        // cold/new copies.
+        //
+        // Runs claimed by an in-flight merge are skipped. Admission re-checks
+        // the claims atomically once the inputs are chosen.
+        let (candidates, fence_max_delete_seq, deletion_snapshot, snapshot_at_capture, in_flight) = {
+            let _fence = self.listing_fence.read().await;
+            // Observed before any input is read, so a note made from newer state
+            // (a newer floor) survives this plan's retirement.
+            let note_before_plan = self.merge_held_back_by_pending_delete.observe();
+            let snapshot_at_capture = self.get_current_snapshot_id();
+            let protected = self.protected_snapshots.load_full();
+            let in_flight = self.protected_merge_claims.lock().view();
+            if protected.len() < 2 {
+                return Err(ProtectedMergeDecline::NoCandidates);
+            }
+            sight.saw_claims = !in_flight.is_empty();
+            let unclaimed: Vec<(&String, &i64)> = protected
+                .iter()
+                .filter(|(id, _)| !in_flight.is_claimed(id))
+                .collect();
+            if unclaimed.len() < 2 {
+                return Err(ProtectedMergeDecline::RunsClaimed {
+                    claimed: protected.len() - unclaimed.len(),
+                });
+            }
+
+            let deletion_snapshot = self.pk_deletion_snapshot();
+            // Derive the fence from the SAME loaded deletion snapshot used for
+            // the Phase 2 rewrite. A separate `get_max_delete_sequence()` load
+            // here can observe a NEWER ArcSwap version than `deletion_snapshot`:
+            // any deletion that lands between the two loads would then be tagged
+            // as already-applied (`seq <= fence`) without ever being applied
+            // during the rewrite, permanently masking it and resurrecting the
+            // rows it deletes. Both values must come from one coherent load.
+            //
+            // The durable max still over-claims a delete that is pending in the
+            // mem tier below it (cross-shard / off-fence commit reorder), so cap
+            // the fence strictly below that pending floor; the floor also gates
+            // the eligibility filter below.
+            let clears_before_floor = self.mem_tier_clear_count();
+            let (fence_max_delete_seq, pending_floor) = self
+                .protected_snapshot_merge_fence_and_floor(
+                    self.protected_merge_delete_fence(&deletion_snapshot),
+                );
+
+            // While a pending mem-tier delete exists, fold only inputs with
+            // `threshold <= fence`: the output is tagged with the fence and
+            // scans re-apply every deletion above it, so folding an input
+            // tagged higher would demote rows exempt from deletions in
+            // `(fence, threshold]` and mask them — a hot upsert key loses its
+            // only live version until the next commit. Excluded inputs become
+            // eligible when a clear of the tier lifts the cap, and that clear
+            // asks for the pass (`note_merge_held_back_by_pending_delete`).
+            // With no pending floor the fence is the durable max: no deletion
+            // above it exists, and filtering would only starve compaction.
+            //
+            // Protected snapshot ids are UUIDv7, so lexical order == creation
+            // order. Consider the oldest `max_inputs` (at least 2) eligible
+            // snapshots.
+            let mut ids: Vec<String> = unclaimed
+                .iter()
+                .filter(|&&(_, &threshold)| {
+                    pending_floor.is_none() || threshold <= fence_max_delete_seq
+                })
+                .map(|&(id, _)| id.clone())
+                .collect();
+            if ids.len() < unclaimed.len() {
+                #[cfg(test)]
+                self.run_test_merge_floor_read_hook().await;
+                self.note_merge_held_back_by_pending_delete(clears_before_floor);
+            } else if purpose == MergePlanPurpose::Merge && in_flight.is_empty() {
+                // Nothing is held back and no running merge holds a claim or a
+                // reservation, so only this merge's own outcome decides whether a
+                // pass is owed: it retires the note it observed once it publishes,
+                // or once it declines for the runs themselves, unless a merge,
+                // check or bake that read newer state noted one since this looked.
+                sight.note_to_retire = Some(note_before_plan);
+            }
+            if ids.len() < 2 {
+                return Err(ProtectedMergeDecline::AboveDeleteFence {
+                    fence_max_delete_seq,
+                    above_fence: unclaimed.len() - ids.len(),
+                });
+            }
+            ids.sort();
+            let take = ids.len().min(max_inputs.max(2));
+            if take < ids.len() {
+                // The caller's limit, not the runs, then decides whether it
+                // declines, so the note stays.
+                sight.note_to_retire = None;
+            }
+            ids.truncate(take);
+
+            let candidates: Vec<(String, i64)> = ids
+                .into_iter()
+                .map(|id| {
+                    let threshold = protected.get(&id).copied().unwrap_or(0);
+                    (id, threshold)
+                })
+                .collect();
+            (
+                candidates,
+                fence_max_delete_seq,
+                deletion_snapshot,
+                snapshot_at_capture,
+                in_flight,
+            )
+        };
+        let phase1_fence_ms = phase1_start.elapsed().as_millis();
+
+        // Resolved before sizing: under a finite budget an unsizeable candidate must be
+        // DROPPED, not counted as free (see the per-candidate arm below).
+        let max_pass_bytes = self.protected_merge_input_budget_bytes();
+        let selection_budget_bytes = in_flight.remaining_budget(max_pass_bytes);
+        let min_runs = self.context.compaction_trigger_protected_snapshots().max(2);
+
+        // Skip the sizing I/O when no merge could be admitted: a tier-0 merge is
+        // running, the running merges hold the whole budget, or too few runs
+        // remain to fill a tier.
+        if in_flight.min_tier() == Some(0) || selection_budget_bytes == Some(0) {
+            return Err(ProtectedMergeDecline::RunningMergesHoldTierOrBudget);
+        }
+        if candidates.len() < min_runs {
+            return Err(ProtectedMergeDecline::TooFewRuns);
+        }
+
+        // Per-input sizing: list each candidate snapshot's on-disk Vortex bytes
+        // + file count. Sizes drive the size-tier selection and reveal the size
+        // distribution (e.g. one carried-forward merged snapshot dwarfing the
+        // small new deltas). This is diagnostic I/O outside the fence.
+        #[cfg(test)]
+        self.test_mem_tier_step("ProtectedMergeSizing").await;
+        let sizing_start = std::time::Instant::now();
+        let mut sized_candidates: Vec<(String, i64, u64)> = Vec::with_capacity(candidates.len());
+        for (snapshot_id, threshold) in &candidates {
+            let bytes = match self.list_snapshot_files_with_sizes(snapshot_id).await {
+                Ok(files) => files.iter().map(|(_, sz)| *sz).sum(),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "cayenne::compaction",
+                        table = self.table_metadata.table_name.as_str(),
+                        snapshot_id = snapshot_id,
+                        budgeted = max_pass_bytes.is_some(),
+                        "Failed to size protected-snapshot merge input: {e}"
+                    );
+                    if max_pass_bytes.is_some() {
+                        // The budget is a memory ceiling, so an unknown size cannot be
+                        // treated as small: counting it as 0 would let an arbitrarily
+                        // large run in for free and defeat the bound. Drop it as a
+                        // candidate instead; a later pass retries once it can be sized.
+                        // The plan then chose without it, so its outcome is not the
+                        // runs' own and the note stays.
+                        sight.note_to_retire = None;
+                        continue;
+                    }
+                    // No budget to defeat, so keep the historical treat-as-tier-0
+                    // behavior: the run stays a candidate rather than being skipped
+                    // as "large".
+                    0
+                }
+            };
+            sized_candidates.push((snapshot_id.clone(), *threshold, bytes));
+        }
+        let sizing_ms = sizing_start.elapsed().as_millis();
+
+        // --- Size-tier selection (replaces the single-threshold PoC skip). ---
+        // Consolidate only the lowest size tier that has accumulated at least
+        // `min_runs` same-size runs, capped at `PROTECTED_MERGE_MAX_WIDTH`. This
+        // bounds write amplification to O(log N) per byte (a run is rewritten
+        // only when its tier fills up and it levels up) and read amplification
+        // to at most `min_runs - 1` un-merged runs per tier — instead of folding
+        // the large carried-forward blob back in on every pass.
+        // `max_pass_bytes` (resolved above) is the absolute per-pass input ceiling above
+        // the relative size tiers, so a tier of very large runs consolidates a few at a
+        // time (issue #12013). Alongside running merges, only tiers below theirs
+        // qualify, within the budget they leave.
+        let selection = select_protected_snapshot_merge_tier(
+            &sized_candidates,
+            min_runs,
+            PROTECTED_MERGE_MAX_WIDTH,
+            PROTECTED_TIER_BASE_BYTES,
+            PROTECTED_TIER_GROWTH,
+            selection_budget_bytes,
+            in_flight.min_tier(),
+        );
+
+        match selection {
+            ProtectedMergeSelection::Merge(inputs) => Ok(ProtectedMergePlan {
+                inputs,
+                sized_candidates,
+                fence_max_delete_seq,
+                deletion_snapshot,
+                snapshot_at_capture,
+                in_flight,
+                max_pass_bytes,
+                min_runs,
+                phase1_fence_ms,
+                sizing_ms,
+                note_to_retire: sight.note_to_retire,
+                saw_claims: sight.saw_claims,
+            }),
+            ProtectedMergeSelection::OverPassBudget {
+                tier_runs,
+                oldest_pair_bytes,
+            } => Err(ProtectedMergeDecline::OverPassBudget {
+                tier_runs,
+                oldest_pair_bytes,
+                max_pass_bytes: selection_budget_bytes.unwrap_or(u64::MAX),
+            }),
+            ProtectedMergeSelection::NoQualifyingTier { runs_per_tier } => {
+                Err(ProtectedMergeDecline::NoQualifyingTier {
+                    runs_per_tier,
+                    min_runs,
+                    running_merge_min_tier: in_flight.min_tier(),
+                    candidates: sized_candidates.len(),
+                    max_pass_bytes: selection_budget_bytes.unwrap_or(u64::MAX),
+                })
+            }
+        }
+    }
+
+    /// Whether a protected-snapshot merge pass would choose inputs now. The
+    /// write-driven compaction task asks before it queues for `write_lock`, so it
+    /// makes no writer wait for a pass with nothing to merge. The pass chooses
+    /// again under the lock and can still decline. `false` once [`Self::quiesce`]
+    /// closes maintenance first: the planner writes only the held-back note and
+    /// may ask for a coalesced pass, so dropping it mid-sizing leaves nothing
+    /// half-done, and the close does not wait for its storage reads.
+    async fn protected_merge_would_select(&self) -> bool {
+        // The merge under the lock declines at these gates, so its check reads
+        // nothing past them.
+        if self.is_maintenance_closed() || self.ensure_publication_outcome_known().is_err() {
+            return false;
+        }
+        let mut closed = self.maintenance_close.subscribe();
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => false,
+            plan = self.plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Check) => {
+                plan.is_ok() && !self.is_maintenance_closed()
+            }
+        }
+    }
+
+    /// Records a protected-snapshot merge pass that chose no inputs: its
+    /// compaction outcome, and the line that says why.
+    fn record_protected_merge_decline(&self, decline: &ProtectedMergeDecline) {
+        let table_name = self.table_metadata.table_name.as_str();
+        let outcome = match decline {
+            ProtectedMergeDecline::NoCandidates => CompactionOutcome::DeclinedNoCandidates,
+            ProtectedMergeDecline::RunsClaimed { .. }
+            | ProtectedMergeDecline::RunningMergesHoldTierOrBudget => {
+                CompactionOutcome::DeclinedLockBusy
+            }
+            ProtectedMergeDecline::AboveDeleteFence { .. } => {
+                CompactionOutcome::DeclinedAboveDeleteFence
+            }
+            ProtectedMergeDecline::TooFewRuns | ProtectedMergeDecline::NoQualifyingTier { .. } => {
+                CompactionOutcome::DeclinedNoQualifyingTier
+            }
+            ProtectedMergeDecline::OverPassBudget { .. } => {
+                CompactionOutcome::DeclinedOverPassBudget
+            }
+        };
+        maintenance_metrics::track_compaction(table_name, CompactionKind::ProtectedSubset, outcome);
+        match decline {
+            ProtectedMergeDecline::NoCandidates | ProtectedMergeDecline::TooFewRuns => {}
+            ProtectedMergeDecline::RunsClaimed { claimed } => {
+                tracing::trace!(
+                    target: "cayenne::compaction",
+                    table = table_name,
+                    claimed,
+                    "Skipping protected-snapshot subset compaction: the remaining runs are being merged by another pass",
+                );
+            }
+            ProtectedMergeDecline::AboveDeleteFence {
+                fence_max_delete_seq,
+                above_fence,
+            } => {
+                tracing::trace!(
+                    target: "cayenne::compaction",
+                    table = table_name,
+                    fence_max_delete_seq,
+                    above_fence,
+                    "Skipping protected-snapshot subset compaction: fewer than two inputs at or below the delete fence",
+                );
+            }
+            ProtectedMergeDecline::RunningMergesHoldTierOrBudget => {
+                tracing::trace!(
+                    target: "cayenne::compaction",
+                    table = table_name,
+                    "Skipping protected-snapshot subset compaction: the running merges hold the lowest tier or the whole budget",
+                );
+            }
+            ProtectedMergeDecline::OverPassBudget {
+                tier_runs,
+                oldest_pair_bytes,
+                max_pass_bytes,
+            } => {
+                // Declining here costs less than it appears. A merge's benefit is one fewer
+                // scan branch, which is the same whether the runs are 8 MiB or 8 GiB; its
+                // cost is the bytes it rewrites. So a large-run tier is the worst-value work
+                // this pass can do, and leaving it settled is the same call the
+                // current-snapshot picker makes for files at or above the target size.
+                //
+                // The alarm for the read amplification that remains belongs to the read
+                // path, which already WARNs at `8 x compaction_trigger_protected_snapshots`
+                // protected snapshots (`scan_protected_snapshots`) — on the harm itself
+                // rather than on this proxy for it. This line is the cause, for whoever
+                // investigates that warning.
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = table_name,
+                    tier_runs,
+                    oldest_pair_bytes,
+                    max_pass_bytes,
+                    "Skipping fast protected-snapshot compaction: the qualifying tier's two oldest \
+                     runs exceed the pass memory budget"
+                );
+            }
+            ProtectedMergeDecline::NoQualifyingTier {
+                runs_per_tier,
+                min_runs,
+                running_merge_min_tier,
+                candidates,
+                max_pass_bytes,
+            } => {
+                // `min_runs` is a per-tier threshold, so `runs_per_tier` is what to read it
+                // against: 4 candidates split {0: 3, 1: 1} decline under `min_runs=4` (#13622).
+                // Tiers at or above `running_merge_min_tier` are not eligible this pass.
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = table_name,
+                    runs_per_tier = ?runs_per_tier,
+                    min_runs,
+                    running_merge_min_tier = ?running_merge_min_tier,
+                    candidates,
+                    tier_base_bytes = PROTECTED_TIER_BASE_BYTES,
+                    max_pass_bytes,
+                    "Skipping fast protected-snapshot compaction: no size tier has enough runs to merge"
+                );
+            }
+        }
+    }
+
+    async fn compact_protected_snapshots_subset_inner(
+        &self,
+        held_write_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+        max_inputs: usize,
+    ) -> Result<bool> {
         // Committed/failed outcomes are recorded by the wrapper (which also owns
         // the duration); this body records every DECLINE, so the two together
-        // account for every attempt.
+        // account for every attempt, but for one stopped because its instance's
+        // maintenance closed, which records none.
         let table_name = self.table_metadata.table_name.as_str();
         // Position deletes are file-path scoped. If a protected-snapshot rewrite
         // races a writer that adds a position tombstone for one of the input
@@ -33003,7 +36781,9 @@ impl CayenneTableProvider {
         // deletes carries such a key tombstone (`position_rewrites_exclude_writers`).
         let serialize_position_deletes = self.position_rewrites_exclude_writers();
         let _position_write_guard = if serialize_position_deletes {
-            if let Ok(guard) = self.write_lock_arc().try_lock_owned() {
+            if let Some(guard) =
+                held_write_lock.or_else(|| self.write_lock_arc().try_lock_owned().ok())
+            {
                 self.position_compaction_skip_streak.lock().reset();
                 Some(guard)
             } else {
@@ -33042,13 +36822,30 @@ impl CayenneTableProvider {
                         "Skipping protected-snapshot subset compaction: writer active on position-delete table",
                     );
                 }
+                super::compaction::note_declined_for_a_writer();
                 return Ok(false);
             }
         } else {
+            // A merge that does not exclude writers releases a lock it was given.
+            drop(held_write_lock);
             None
         };
+        // A write's publish holds the visibility lock, and may hold it across a
+        // stalled commit; `quiesce` waits for this pass, so the wait ends when
+        // maintenance closes, releasing `write_lock` with the rest.
         let _position_visibility_guard = if serialize_position_deletes {
-            Some(self.visibility_lock_arc().lock_owned().await)
+            let visibility = self.visibility_lock_arc().lock_owned();
+            #[cfg(test)]
+            let visibility = fire_once_pending(
+                visibility,
+                self.compaction_lock.position_visibility_hook.lock().take(),
+            );
+            let mut closed = self.maintenance_close.subscribe();
+            tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => return Ok(false),
+                guard = visibility => Some(guard),
+            }
         } else {
             None
         };
@@ -33063,16 +36860,12 @@ impl CayenneTableProvider {
         // repoints the whole protected set also takes it exclusively.
         let keeps_positions_serial =
             serialize_position_deletes || self.pk_deletion_strategy.is_position_based();
-        let compaction_guards = if keeps_positions_serial {
-            self.compaction_lock
-                .try_write()
-                .map(|guard| (Some(guard), None))
+        let compaction_guard = if keeps_positions_serial {
+            self.try_compaction_lock_exclusive()
         } else {
-            self.compaction_lock
-                .try_read()
-                .map(|guard| (None, Some(guard)))
+            self.try_compaction_lock_shared()
         };
-        let Ok(_compaction_guards) = compaction_guards else {
+        let Some(_compaction_guard) = compaction_guard else {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::ProtectedSubset,
@@ -33089,269 +36882,30 @@ impl CayenneTableProvider {
         }
 
         let compaction_start = std::time::Instant::now();
-
-        // --- Phase 1: short fence read — choose a coherent input set. ---
-        // Capture the protected set, each input's deletion threshold, the live
-        // deletion snapshot, and the current max delete sequence together under
-        // the read fence so the rewrite applies exactly the deletions visible at
-        // the fence and the merged snapshot can be tagged consistently. The
-        // current snapshot id is captured alongside: Phase 3 revalidates it so
-        // an overwrite/promotion that committed mid-pass (its clear wiped the
-        // protected map AND the catalog rows) can never be followed by this
-        // pass re-inserting the merged snapshot into the emptied map — that
-        // would resurrect the whole pre-overwrite warm row set next to its
-        // cold/new copies.
-        //
-        // Runs claimed by an in-flight merge are skipped. Admission re-checks
-        // the claims atomically once the inputs are chosen.
-        let (candidates, fence_max_delete_seq, deletion_snapshot, snapshot_at_capture, in_flight) = {
-            let _fence = self.listing_fence.read().await;
-            let snapshot_at_capture = self.get_current_snapshot_id();
-            let protected = self.protected_snapshots.load_full();
-            let in_flight = self.protected_merge_claims.lock().view();
-            if protected.len() < 2 {
-                maintenance_metrics::track_compaction(
-                    table_name,
-                    CompactionKind::ProtectedSubset,
-                    CompactionOutcome::DeclinedNoCandidates,
-                );
+        let plan = match self
+            .plan_protected_snapshot_merge(max_inputs, MergePlanPurpose::Merge)
+            .await
+        {
+            Ok(plan) => plan,
+            Err(decline) => {
+                self.record_protected_merge_decline(&decline);
                 return Ok(false);
             }
-            let unclaimed: Vec<(&String, &i64)> = protected
-                .iter()
-                .filter(|(id, _)| !in_flight.is_claimed(id))
-                .collect();
-            if unclaimed.len() < 2 {
-                maintenance_metrics::track_compaction(
-                    table_name,
-                    CompactionKind::ProtectedSubset,
-                    CompactionOutcome::DeclinedLockBusy,
-                );
-                tracing::trace!(
-                    target: "cayenne::compaction",
-                    table = self.table_metadata.table_name.as_str(),
-                    claimed = protected.len() - unclaimed.len(),
-                    "Skipping protected-snapshot subset compaction: the remaining runs are being merged by another pass",
-                );
-                return Ok(false);
-            }
-
-            let deletion_snapshot = self.pk_deletion_snapshot();
-            // Derive the fence from the SAME loaded deletion snapshot used for
-            // the Phase 2 rewrite. A separate `get_max_delete_sequence()` load
-            // here can observe a NEWER ArcSwap version than `deletion_snapshot`:
-            // any deletion that lands between the two loads would then be tagged
-            // as already-applied (`seq <= fence`) without ever being applied
-            // during the rewrite, permanently masking it and resurrecting the
-            // rows it deletes. Both values must come from one coherent load.
-            //
-            // The durable max still over-claims a delete that is pending in the
-            // mem tier below it (cross-shard / off-fence commit reorder), so cap
-            // the fence strictly below that pending floor; the floor also gates
-            // the eligibility filter below.
-            let (fence_max_delete_seq, pending_floor) = self
-                .protected_snapshot_merge_fence_and_floor(
-                    self.protected_merge_delete_fence(&deletion_snapshot),
-                );
-
-            // While a pending mem-tier delete exists, fold only inputs with
-            // `threshold <= fence`: the output is tagged with the fence and
-            // scans re-apply every deletion above it, so folding an input
-            // tagged higher would demote rows exempt from deletions in
-            // `(fence, threshold]` and mask them — a hot upsert key loses its
-            // only live version until the next commit. Excluded inputs become
-            // eligible when the pending floor advances at the next checkpoint.
-            // With no pending floor the fence is the durable max: no deletion
-            // above it exists, and filtering would only starve compaction.
-            //
-            // Protected snapshot ids are UUIDv7, so lexical order == creation
-            // order. Consider the oldest `max_inputs` (at least 2) eligible
-            // snapshots.
-            let mut ids: Vec<String> = unclaimed
-                .iter()
-                .filter(|&&(_, &threshold)| {
-                    pending_floor.is_none() || threshold <= fence_max_delete_seq
-                })
-                .map(|&(id, _)| id.clone())
-                .collect();
-            if ids.len() < 2 {
-                maintenance_metrics::track_compaction(
-                    table_name,
-                    CompactionKind::ProtectedSubset,
-                    CompactionOutcome::DeclinedAboveDeleteFence,
-                );
-                tracing::trace!(
-                    target: "cayenne::compaction",
-                    table = self.table_metadata.table_name.as_str(),
-                    fence_max_delete_seq,
-                    above_fence = unclaimed.len() - ids.len(),
-                    "Skipping protected-snapshot subset compaction: fewer than two inputs at or below the delete fence",
-                );
-                return Ok(false);
-            }
-            ids.sort();
-            let take = ids.len().min(max_inputs.max(2));
-            ids.truncate(take);
-
-            let candidates: Vec<(String, i64)> = ids
-                .into_iter()
-                .map(|id| {
-                    let threshold = protected.get(&id).copied().unwrap_or(0);
-                    (id, threshold)
-                })
-                .collect();
-            (
-                candidates,
-                fence_max_delete_seq,
-                deletion_snapshot,
-                snapshot_at_capture,
-                in_flight,
-            )
         };
-        let phase1_fence_ms = compaction_start.elapsed().as_millis();
-
-        // Resolved before sizing: under a finite budget an unsizeable candidate must be
-        // DROPPED, not counted as free (see the per-candidate arm below).
-        let max_pass_bytes = self.protected_merge_input_budget_bytes();
-        let selection_budget_bytes = in_flight.remaining_budget(max_pass_bytes);
-        let min_runs = self.context.compaction_trigger_protected_snapshots().max(2);
-
-        // Skip the sizing I/O when no merge could be admitted: a tier-0 merge is
-        // running, the running merges hold the whole budget, or too few runs
-        // remain to fill a tier.
-        if in_flight.min_tier() == Some(0) || selection_budget_bytes == Some(0) {
-            maintenance_metrics::track_compaction(
-                table_name,
-                CompactionKind::ProtectedSubset,
-                CompactionOutcome::DeclinedLockBusy,
-            );
-            tracing::trace!(
-                target: "cayenne::compaction",
-                table = self.table_metadata.table_name.as_str(),
-                "Skipping protected-snapshot subset compaction: the running merges hold the lowest tier or the whole budget",
-            );
-            return Ok(false);
-        }
-        if candidates.len() < min_runs {
-            maintenance_metrics::track_compaction(
-                table_name,
-                CompactionKind::ProtectedSubset,
-                CompactionOutcome::DeclinedNoQualifyingTier,
-            );
-            return Ok(false);
-        }
-
-        // Per-input sizing: list each candidate snapshot's on-disk Vortex bytes
-        // + file count. Sizes drive the size-tier selection and reveal the size
-        // distribution (e.g. one carried-forward merged snapshot dwarfing the
-        // small new deltas). This is diagnostic I/O outside the fence.
-        let sizing_start = std::time::Instant::now();
-        let mut sized_candidates: Vec<(String, i64, u64)> = Vec::with_capacity(candidates.len());
-        for (snapshot_id, threshold) in &candidates {
-            let bytes = match self.list_snapshot_files_with_sizes(snapshot_id).await {
-                Ok(files) => files.iter().map(|(_, sz)| *sz).sum(),
-                Err(e) => {
-                    tracing::warn!(
-                        target: "cayenne::compaction",
-                        table = self.table_metadata.table_name.as_str(),
-                        snapshot_id = snapshot_id,
-                        budgeted = max_pass_bytes.is_some(),
-                        "Failed to size protected-snapshot merge input: {e}"
-                    );
-                    if max_pass_bytes.is_some() {
-                        // The budget is a memory ceiling, so an unknown size cannot be
-                        // treated as small: counting it as 0 would let an arbitrarily
-                        // large run in for free and defeat the bound. Drop it as a
-                        // candidate instead; a later pass retries once it can be sized.
-                        continue;
-                    }
-                    // No budget to defeat, so keep the historical treat-as-tier-0
-                    // behavior: the run stays a candidate rather than being skipped
-                    // as "large".
-                    0
-                }
-            };
-            sized_candidates.push((snapshot_id.clone(), *threshold, bytes));
-        }
-        let sizing_ms = sizing_start.elapsed().as_millis();
-
-        // --- Size-tier selection (replaces the single-threshold PoC skip). ---
-        // Consolidate only the lowest size tier that has accumulated at least
-        // `min_runs` same-size runs, capped at `PROTECTED_MERGE_MAX_WIDTH`. This
-        // bounds write amplification to O(log N) per byte (a run is rewritten
-        // only when its tier fills up and it levels up) and read amplification
-        // to at most `min_runs - 1` un-merged runs per tier — instead of folding
-        // the large carried-forward blob back in on every pass.
-        // `max_pass_bytes` (resolved above) is the absolute per-pass input ceiling above
-        // the relative size tiers, so a tier of very large runs consolidates a few at a
-        // time (issue #12013). Alongside running merges, only tiers below theirs
-        // qualify, within the budget they leave.
-        let selection = select_protected_snapshot_merge_tier(
-            &sized_candidates,
+        let ProtectedMergePlan {
+            inputs,
+            sized_candidates,
+            fence_max_delete_seq,
+            deletion_snapshot,
+            snapshot_at_capture,
+            in_flight,
+            max_pass_bytes,
             min_runs,
-            PROTECTED_MERGE_MAX_WIDTH,
-            PROTECTED_TIER_BASE_BYTES,
-            PROTECTED_TIER_GROWTH,
-            selection_budget_bytes,
-            in_flight.min_tier(),
-        );
-
-        let inputs = match selection {
-            ProtectedMergeSelection::Merge(inputs) => inputs,
-            ProtectedMergeSelection::OverPassBudget {
-                tier_runs,
-                oldest_pair_bytes,
-            } => {
-                // Declining here costs less than it appears. A merge's benefit is one fewer
-                // scan branch, which is the same whether the runs are 8 MiB or 8 GiB; its
-                // cost is the bytes it rewrites. So a large-run tier is the worst-value work
-                // this pass can do, and leaving it settled is the same call the
-                // current-snapshot picker makes for files at or above the target size.
-                //
-                // The alarm for the read amplification that remains belongs to the read
-                // path, which already WARNs at `8 x compaction_trigger_protected_snapshots`
-                // protected snapshots (`scan_protected_snapshots`) — on the harm itself
-                // rather than on this proxy for it. This line is the cause, for whoever
-                // investigates that warning.
-                maintenance_metrics::track_compaction(
-                    table_name,
-                    CompactionKind::ProtectedSubset,
-                    CompactionOutcome::DeclinedOverPassBudget,
-                );
-                tracing::debug!(
-                    target: "cayenne::compaction",
-                    table = self.table_metadata.table_name.as_str(),
-                    tier_runs,
-                    oldest_pair_bytes,
-                    max_pass_bytes = selection_budget_bytes.unwrap_or(u64::MAX),
-                    "Skipping fast protected-snapshot compaction: the qualifying tier's two oldest \
-                     runs exceed the pass memory budget"
-                );
-                return Ok(false);
-            }
-            ProtectedMergeSelection::NoQualifyingTier { runs_per_tier } => {
-                maintenance_metrics::track_compaction(
-                    table_name,
-                    CompactionKind::ProtectedSubset,
-                    CompactionOutcome::DeclinedNoQualifyingTier,
-                );
-                // `min_runs` is a per-tier threshold, so `runs_per_tier` is what to read it
-                // against: 4 candidates split {0: 3, 1: 1} decline under `min_runs=4` (#13622).
-                // Tiers at or above `running_merge_min_tier` are not eligible this pass.
-                tracing::debug!(
-                    target: "cayenne::compaction",
-                    table = self.table_metadata.table_name.as_str(),
-                    runs_per_tier = ?runs_per_tier,
-                    min_runs,
-                    running_merge_min_tier = ?in_flight.min_tier(),
-                    candidates = sized_candidates.len(),
-                    tier_base_bytes = PROTECTED_TIER_BASE_BYTES,
-                    max_pass_bytes = selection_budget_bytes.unwrap_or(u64::MAX),
-                    "Skipping fast protected-snapshot compaction: no size tier has enough runs to merge"
-                );
-                return Ok(false);
-            }
-        };
+            phase1_fence_ms,
+            sizing_ms,
+            note_to_retire,
+            saw_claims,
+        } = plan;
 
         // Diagnostics over the SELECTED (single-tier) input set.
         let selected_ids: std::collections::HashSet<&str> =
@@ -33391,6 +36945,7 @@ impl CayenneTableProvider {
             max_pass_bytes,
             |id| self.protected_snapshots.load().contains_key(id),
         ) else {
+            self.wait_for_protected_merge_claims();
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::ProtectedSubset,
@@ -33404,6 +36959,12 @@ impl CayenneTableProvider {
             );
             return Ok(false);
         };
+        if saw_claims {
+            // The plan saw running merges' claims or reservations, which may have
+            // kept runs out of it: wait for them to clear, this merge's claim
+            // included, so the last claimant's release asks for those runs.
+            self.wait_for_protected_merge_claims();
+        }
 
         tracing::debug!(
             target: "cayenne::compaction",
@@ -33713,6 +37274,26 @@ impl CayenneTableProvider {
                 Arc::new(new_map)
             });
         }
+        // Published, from a plan that held nothing back beside no claim or
+        // reservation. A merge merges one size tier, so another tier the delete
+        // held back may still qualify: while the merge note is set and enough runs
+        // remain for a merge, ask for that pass and leave the note to its plan,
+        // which merges that tier or declines for the runs and retires it. With
+        // fewer runs than a merge takes, the pass would skip the merge before it
+        // plans, whatever else keeps a pass due (a run's age, small files), so no
+        // merge is owed for the note this plan observed, and it is retired here.
+        // A bake's note stays: a bake can need fewer runs than a merge.
+        if let Some(observed) = note_to_retire {
+            if self.merge_held_back_by_pending_delete.is_set()
+                && self.protected_snapshots.load().len() >= self.protected_merge_min_inputs()
+            {
+                self.schedule_post_write_compaction();
+            } else {
+                #[cfg(test)]
+                self.run_test_merge_retire_hook().await;
+                self.retire_held_back_merge_note(observed);
+            }
+        }
         // The merge left its superseded rows out but kept their tombstones, which
         // may still hide rows in files it did not read: the reclaim that takes them
         // out of the index counts these rows (see `super::deletion_yield`). Only
@@ -33933,10 +37514,11 @@ impl CayenneTableProvider {
     /// `compaction::bake_budget`) rather than skip: a caller that asks for a bake
     /// gets one, and two callers baking different tables at once — two tests
     /// running side by side in one process — run one after the other instead of
-    /// one of them seeing `Ok(false)`.
+    /// one of them seeing `Ok(false)`. It gives up, returning `Ok(false)`, if the
+    /// instance's maintenance closes while it waits ([`Self::quiesce`]).
     #[doc(hidden)]
     pub async fn bake_seq_prefix_protected_snapshots(&self) -> Result<bool> {
-        self.bake_seq_prefix_protected_snapshots_accounted(BakeSlotWait::Wait)
+        self.bake_seq_prefix_protected_snapshots_accounted(BakeSlotWait::Wait, &mut false)
             .await
     }
 
@@ -33945,33 +37527,63 @@ impl CayenneTableProvider {
     /// pass goes on to its other work and the bake runs on a later tick.
     ///
     /// After [`BAKE_SLOT_SKIPS_BEFORE_WAIT`] skips in a row, or with its deletion
-    /// index over its memory ceiling, it waits for the slot instead. Skipping
-    /// alone is not fair: a table whose ticks keep landing while other tables
-    /// bake would skip for as long as they keep baking, and its deletion index —
-    /// which only a bake shrinks — would grow without bound. The slot is a
+    /// index over its memory ceiling, it waits for the slot instead. It also
+    /// waits while the bake note is set on a table whose periodic compactor
+    /// reads as stopped ([`Self::periodic_compactor_stopped`]): no tick is left
+    /// to try a skipped bake again, and the pass the note asked for may be the
+    /// last one asked for. Other bakes on such a table skip as on a table with
+    /// no compactor, so its write-driven passes do not wait for other tables'
+    /// bakes before their merges. Skipping alone is not fair: a table whose
+    /// ticks keep landing while other tables bake would skip for as long as
+    /// they keep baking, and its deletion index — which only a bake shrinks —
+    /// would grow without bound. The slot is a
     /// semaphore that hands a released permit to its waiters in order, so a
     /// waiting table bakes next, ahead of any table that merely tries. Waiting
     /// only after repeated skips keeps the common case — the slot free, or one
     /// other bake briefly in the way — from parking a background pass, and with
     /// it the compaction permit it holds, for a whole bake.
-    pub(crate) async fn bake_seq_prefix_protected_snapshots_on_trigger(&self) -> Result<bool> {
+    ///
+    /// A bake waiting for the slot gives up, returning `Ok(false)`, once the
+    /// instance's maintenance closes ([`Self::quiesce`]).
+    ///
+    /// It sets `read_held_back` once the bake has read, under the compaction
+    /// lock, whether a delete still in the mem tier holds back a snapshot it
+    /// could take, from the protected set, the snapshots' thresholds and the
+    /// pending-delete floor it captures together, and noted any it does, whether
+    /// or not its prefix then stops short. A bake turned away by the lock or the
+    /// bake slot leaves it unset.
+    pub(crate) async fn bake_seq_prefix_protected_snapshots_on_trigger(
+        &self,
+        read_held_back: &mut bool,
+    ) -> Result<bool> {
         let wait = if self.deletion_index_over_memory_ceiling()
             || self.bake_slot_skips.load(Ordering::Relaxed) >= BAKE_SLOT_SKIPS_BEFORE_WAIT
+            || (self.bake_held_back_by_pending_delete.is_set() && self.periodic_compactor_stopped())
         {
             BakeSlotWait::Wait
         } else {
             BakeSlotWait::Skip
         };
-        self.bake_seq_prefix_protected_snapshots_accounted(wait)
+        #[cfg(test)]
+        {
+            let hook = self.compaction_lock.bake_slot_hook.lock().take();
+            if let Some(hook) = hook {
+                hook(wait == BakeSlotWait::Wait);
+            }
+        }
+        self.bake_seq_prefix_protected_snapshots_accounted(wait, read_held_back)
             .await
     }
 
     async fn bake_seq_prefix_protected_snapshots_accounted(
         &self,
         slot: BakeSlotWait,
+        read_held_back: &mut bool,
     ) -> Result<bool> {
         let pass_start = std::time::Instant::now();
-        let result = self.bake_seq_prefix_protected_snapshots_tracked(slot).await;
+        let result = self
+            .bake_seq_prefix_protected_snapshots_tracked(slot, read_held_back)
+            .await;
 
         // Same accounting the size-tier merge does: count only passes that did
         // real work or attempted one and failed, so the pass count matches the
@@ -34020,11 +37632,31 @@ impl CayenneTableProvider {
     async fn bake_seq_prefix_protected_snapshots_tracked(
         &self,
         slot: BakeSlotWait,
+        read_held_back: &mut bool,
     ) -> Result<bool> {
         // One bake at a time in the process (see `compaction::bake_budget`).
+        #[cfg(not(test))]
         let budget = super::compaction::bake_budget();
+        #[cfg(test)]
+        let budget = self
+            .compaction_lock
+            .bake_slot_override
+            .lock()
+            .clone()
+            .unwrap_or_else(super::compaction::bake_budget);
         let _bake_permit = if slot == BakeSlotWait::Wait {
-            budget.acquire_owned().await.ok()
+            // A wait for another table's bake ends when this instance's
+            // maintenance closes, so a reload or removal does not wait for that
+            // bake. The bake is left to the replacement instance's own triggers,
+            // as a bake owed with no note is: its periodic tick, or a write or
+            // clear with a pass due. With neither, it waits for them; a removal
+            // leaves no table to bake.
+            let mut closed = self.maintenance_close.subscribe();
+            tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => return Ok(false),
+                permit = budget.acquire_owned() => permit.ok(),
+            }
         } else if let Ok(permit) = budget.try_acquire_owned() {
             Some(permit)
         } else {
@@ -34048,7 +37680,7 @@ impl CayenneTableProvider {
         // put a `#[tokio::test(flavor = "multi_thread")]` worker over the default 2 MiB
         // stack; issue #12436 records the same budget for neighbouring tests in this
         // family. One allocation per pass on a background path.
-        Box::pin(self.bake_seq_prefix_protected_snapshots_inner()).await
+        Box::pin(self.bake_seq_prefix_protected_snapshots_inner(read_held_back)).await
     }
 
     /// How many of the newest protected snapshots the seq-prefix bake leaves
@@ -34075,13 +37707,18 @@ impl CayenneTableProvider {
         )
     }
 
-    async fn bake_seq_prefix_protected_snapshots_inner(&self) -> Result<bool> {
+    async fn bake_seq_prefix_protected_snapshots_inner(
+        &self,
+        read_held_back: &mut bool,
+    ) -> Result<bool> {
         // GATE: key-delete tables only. Position deletes are file-scoped (the
         // prune is a no-op for them) and their subset compaction must serialize
         // against writers — neither is the seq-prefix bake's domain.
         // Committed/failed outcomes belong to the wrapper (which owns the
         // duration); this body reports every decline, so the two together
-        // account for every attempt.
+        // account for every bake that reaches it. A bake the bake slot turns
+        // away (a skip, or maintenance closing while it waits) never reaches
+        // this body and records no outcome.
         let table_name = self.table_metadata.table_name.as_str();
         if self.should_capture_positions() || self.pk_deletion_strategy.is_position_based() {
             maintenance_metrics::track_compaction(
@@ -34097,7 +37734,7 @@ impl CayenneTableProvider {
             return Ok(false);
         }
 
-        let Ok(_guard) = self.compaction_lock.try_write() else {
+        let Some(_guard) = self.try_compaction_lock_exclusive() else {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::Bake,
@@ -34129,6 +37766,7 @@ impl CayenneTableProvider {
             thresholds,
             fence_max_delete_seq,
             pending_floor,
+            clears_before_floor,
             deletion_snapshot,
             snapshot_at_capture,
         ) = {
@@ -34146,6 +37784,8 @@ impl CayenneTableProvider {
                     CompactionKind::Bake,
                     CompactionOutcome::DeclinedNoCandidates,
                 );
+                // With too few runs for a bake, no delete holds one back from it.
+                *read_held_back = true;
                 return Ok(false);
             }
             let mut ids: Vec<String> = protected.keys().cloned().collect();
@@ -34158,6 +37798,7 @@ impl CayenneTableProvider {
             // Cap below the smallest still-pending mem-tier delete so a reordered
             // pending delete below the durable max is never tagged as baked; the
             // floor also gates the prefix eligibility stop below.
+            let clears_before_floor = self.mem_tier_clear_count();
             let (fence_max_delete_seq, pending_floor) = self
                 .protected_snapshot_merge_fence_and_floor(
                     self.protected_merge_delete_fence(&deletion_snapshot),
@@ -34167,6 +37808,7 @@ impl CayenneTableProvider {
                 thresholds,
                 fence_max_delete_seq,
                 pending_floor,
+                clears_before_floor,
                 deletion_snapshot,
                 snapshot_at_capture,
             )
@@ -34176,6 +37818,18 @@ impl CayenneTableProvider {
         // Candidate prefix = all but the newest K (creation-/sequence-ordered).
         let split = ordered_ids.len() - keep_recent;
         let candidate_ids = &ordered_ids[..split];
+        // Whether a delete still in the mem tier holds back a snapshot the bake
+        // could take, read from the thresholds captured with the floor rather than
+        // from how far the prefix below gets: a prefix that stops at a run it
+        // cannot size, or at the pass budget, before that snapshot still leaves it
+        // for the clear that lifts the delete to ask for. A budget stop is not
+        // final: a bake or a size-tier merge that publishes changes the prefix,
+        // and its output sorts after the rest. The clear asks only while that pass
+        // is owed ([`HeldBackNote`]).
+        let held_back = pending_floor.is_some()
+            && candidate_ids
+                .iter()
+                .any(|id| thresholds.get(id).copied().unwrap_or(0) > fence_max_delete_seq);
         let mut selected: Vec<(String, i64)> = Vec::with_capacity(candidate_ids.len());
         let mut cutoff: i64 = i64::MIN;
         // The bake unions its whole selected prefix in one streaming pass and has no
@@ -34209,8 +37863,8 @@ impl CayenneTableProvider {
             // key's live version. Thresholds are allocated sequences in creation
             // order and the `<= T` prune needs a contiguous oldest prefix, so
             // stopping at the first above-fence input keeps the maximal sound
-            // prefix; the rest become eligible when the pending floor advances
-            // at the next checkpoint.
+            // prefix; the rest become eligible when a clear of the tier lifts
+            // the cap, and that clear asks for the pass.
             if pending_floor.is_some() && threshold > fence_max_delete_seq {
                 stopped_early = Some("above_fence");
                 break;
@@ -34262,6 +37916,14 @@ impl CayenneTableProvider {
             }
             selected.push((id.clone(), threshold));
         }
+        // Noted after the prefix's listings, as `note_held_back_by_pending_delete`
+        // allows: a clear that ran since the floor was read makes the note ask for
+        // the pass itself. A bake that finds nothing held back answers the note it
+        // found, even when its prefix stops short.
+        if held_back {
+            self.note_bake_held_back_by_pending_delete(clears_before_floor);
+        }
+        *read_held_back = true;
 
         if selected.len() < 2 {
             // The prefix stopped short for one of three materially different
@@ -34982,7 +38644,7 @@ impl CayenneTableProvider {
             &[],
             None,
             state.config(),
-            false,
+            SortedScanOrdering::None,
             None,
             self.table_schema(),
             false,
@@ -36477,6 +40139,207 @@ impl CayenneTableProvider {
         (fence, pending_floor)
     }
 
+    /// How many clears of the mem tier have run. A merge reads it before it reads
+    /// the pending-delete floor, and passes it to
+    /// [`Self::note_merge_held_back_by_pending_delete`].
+    fn mem_tier_clear_count(&self) -> u64 {
+        self.mem_tier_clears.load(Ordering::SeqCst)
+    }
+
+    /// Note that a merge left a protected snapshot out because a delete still in
+    /// the mem tier capped its fence; `clears_before_floor` is
+    /// [`Self::mem_tier_clear_count`] as the merge read it before the floor. See
+    /// [`Self::note_held_back_by_pending_delete`].
+    fn note_merge_held_back_by_pending_delete(&self, clears_before_floor: u64) {
+        self.note_held_back_by_pending_delete(
+            &self.merge_held_back_by_pending_delete,
+            clears_before_floor,
+        );
+    }
+
+    /// Note that a seq-prefix bake stopped short at a protected snapshot that a
+    /// delete still in the mem tier held above its fence; `clears_before_floor`
+    /// is [`Self::mem_tier_clear_count`] as the bake read it before the floor. See
+    /// [`Self::note_held_back_by_pending_delete`].
+    fn note_bake_held_back_by_pending_delete(&self, clears_before_floor: u64) {
+        self.note_held_back_by_pending_delete(
+            &self.bake_held_back_by_pending_delete,
+            clears_before_floor,
+        );
+    }
+
+    /// Set `note`, one of the table's held-back notes ([`HeldBackNote`]).
+    ///
+    /// The snapshot left out can be merged once a clear of the tier lifts the
+    /// cap, and no write may follow to ask for that pass, so the clear asks
+    /// ([`Self::schedule_pass_held_back_by_pending_delete`]). A clear that ran
+    /// after the pass read the floor may have looked before this note, so the
+    /// pass then asks itself. The count and the note are sequentially consistent:
+    /// either the clear sees the note, or this sees the clear's count.
+    fn note_held_back_by_pending_delete(&self, note: &HeldBackNote, clears_before_floor: u64) {
+        note.note();
+        if self.mem_tier_clears.load(Ordering::SeqCst) != clears_before_floor {
+            self.schedule_pass_held_back_by_pending_delete();
+        }
+    }
+
+    /// Whether any shard of the mem tier holds a delete not yet checkpointed.
+    fn mem_tier_holds_a_delete(&self) -> bool {
+        self.mem_tier
+            .shards()
+            .iter()
+            .any(|shard| Self::mem_tier_has_tombstones(&shard.load()))
+    }
+
+    /// A compaction trigger's retire of the bake note it observed as it began
+    /// (`observed`), once that note is answered. A bake that read whether a delete
+    /// still holds back a snapshot it could take (`read_held_back`) noted any it
+    /// does, and a table with no key deletion index owes no bake. With no bake
+    /// owed as the trigger read it (`bake_owed`, against `bake_trigger`), the note
+    /// is answered only if no delete is in the mem tier and the deletion index,
+    /// read again after the tier, is still below the trigger and the memory
+    /// ceiling: a delete's checkpoint publishes its tombstones before it empties
+    /// the tier, can make a bake owed by them, and asks for the pass at its clear
+    /// only while the note is set and the pass is owed
+    /// ([`Self::held_back_bake_owed`]). A bake that did not read the set leaves
+    /// the note for the release, or the clear, that asks for the pass again, or
+    /// for the periodic tick.
+    fn retire_bake_note_if_answered(
+        &self,
+        observed: u64,
+        read_held_back: bool,
+        key_mode: bool,
+        bake_owed: bool,
+        bake_trigger: usize,
+    ) {
+        let answered = read_held_back
+            || !key_mode
+            || (!bake_owed && self.bake_note_answered_with_no_bake_owed(bake_trigger));
+        if answered {
+            self.bake_held_back_by_pending_delete
+                .retire_if_unchanged(observed);
+        }
+    }
+
+    /// For [`Self::retire_bake_note_if_answered`], with no bake owed as the
+    /// trigger read the index: whether the bake note is answered. It is if it is
+    /// not set, or if no delete is in the mem tier and then the deletion index is
+    /// still below `bake_trigger` and the memory ceiling. The tier is read first:
+    /// a delete's checkpoint publishes its tombstones before it empties the tier,
+    /// so an index read after the tier is seen empty counts them, while one read
+    /// before could miss a checkpoint that then empties the tier.
+    fn bake_note_answered_with_no_bake_owed(&self, bake_trigger: usize) -> bool {
+        if !self.bake_held_back_by_pending_delete.is_set() {
+            return true;
+        }
+        if self.mem_tier_holds_a_delete() {
+            return false;
+        }
+        #[cfg(test)]
+        {
+            let hook = self.compaction_lock.bake_retire_hook.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        self.pk_deletion_snapshot().delete_len() < bake_trigger
+            && !self.deletion_index_over_memory_ceiling()
+    }
+
+    /// Whether a held-back note leaves a compaction pass owed now
+    /// ([`HeldBackNote`]): either note while a pass is due, and the bake note
+    /// also while its own bake is owed ([`Self::held_back_bake_owed`]). Whether
+    /// a pass is due counts what a merge needs, not the deletion index, so a
+    /// bake can be owed with no pass due: fewer runs than a merge takes, and
+    /// the checkpoint that lifted the delete pushed the index to the bake's
+    /// trigger.
+    fn held_back_pass_owed(&self) -> bool {
+        let merge_noted = self.merge_held_back_by_pending_delete.is_set();
+        let bake_noted = self.bake_held_back_by_pending_delete.is_set();
+        (merge_noted || bake_noted)
+            && (self.post_write_compaction_due() || (bake_noted && self.held_back_bake_owed()))
+    }
+
+    /// For [`Self::held_back_pass_owed`]: whether the bake note's bake is owed
+    /// with no pass due. While the table's periodic compactor runs, only a bake
+    /// over its memory ceiling is: the compactor's next tick runs the trigger,
+    /// and so any other owed bake, and asking at every clear while a bake stays
+    /// owed would run a bake attempt per checkpoint on a table whose bake the
+    /// apply's back-pressure defers, or that a pending delete keeps holding
+    /// back. Over the ceiling the bake is the guard against running out of
+    /// memory: nothing defers it, so it is not left to the tick. With no
+    /// periodic compactor running, any owed bake is, since nothing else would
+    /// run it; a compactor that stops hands its table this ask
+    /// ([`super::compaction::CompactionRunner::periodic_compaction_stopped`]).
+    fn held_back_bake_owed(&self) -> bool {
+        if self.periodic_compactor_running() {
+            self.bake_owed_over_memory_ceiling()
+        } else {
+            self.bake_owed_now()
+        }
+    }
+
+    /// Whether the table's periodic compactor still runs, so that a later tick
+    /// runs its compaction trigger. A compactor spawned for the table stops
+    /// when the provider it was spawned for is dropped, when its compaction
+    /// semaphore closes, when one of its passes panics, or when its runtime
+    /// drops its task ([`super::compaction::BackgroundCompactor::is_running`]).
+    fn periodic_compactor_running(&self) -> bool {
+        self.background_compactor
+            .get()
+            .is_some_and(super::compaction::BackgroundCompactor::is_running)
+    }
+
+    /// Whether a periodic compactor was spawned for the table and reads as
+    /// stopped ([`Self::periodic_compactor_running`]): it stopped on its own,
+    /// its runtime dropped its task, or the provider it was spawned for is
+    /// dropped while a write clone lives. No tick is then left to try again a
+    /// bake the process-wide bake slot turns away. A table spawned with no
+    /// compactor (`compaction_background_interval_ms: 0`) has none stopped.
+    fn periodic_compactor_stopped(&self) -> bool {
+        self.background_compactor
+            .get()
+            .is_some_and(|compactor| !compactor.is_running())
+    }
+
+    /// Whether the table keeps a key deletion index the seq-prefix bake can
+    /// prune: key deletes, with no positions captured.
+    fn bake_prunes_key_deletes(&self) -> bool {
+        !self.pk_deletion_strategy.is_position_based() && !self.should_capture_positions()
+    }
+
+    /// Whether a compaction trigger would bake now: the table keeps a key
+    /// deletion index the bake can prune, and the index is at the bake's trigger
+    /// or over its memory ceiling. The trigger itself may still defer the bake
+    /// for the apply's back-pressure, below the ceiling, and the process-wide
+    /// bake slot may turn it away.
+    fn bake_owed_now(&self) -> bool {
+        self.bake_prunes_key_deletes()
+            && (self.pk_deletion_snapshot().delete_len()
+                >= self.context.effective_bake_deletion_index_trigger()
+                || self.deletion_index_over_memory_ceiling())
+    }
+
+    /// Whether a compaction trigger would bake now because the deletion index is
+    /// over its memory ceiling, which the apply's back-pressure does not defer
+    /// and for which the bake waits for the process-wide bake slot at once.
+    fn bake_owed_over_memory_ceiling(&self) -> bool {
+        self.bake_prunes_key_deletes() && self.deletion_index_over_memory_ceiling()
+    }
+
+    /// Ask for the compaction a merge or bake noted it held back for a delete
+    /// still in the mem tier, once that pass is owed
+    /// ([`Self::held_back_pass_owed`]). Each note stays until a pass of its own
+    /// kind shows none is owed ([`HeldBackNote`]), so a clear with no pass owed
+    /// leaves it for the next clear. While either note is set, a pass
+    /// another pass turns away by holding `compaction_lock` is asked for again
+    /// when the lock is left free ([`CompactionLock`]), and a merge that planned
+    /// beside running merges' claims or reservations when the last one clears
+    /// ([`Self::wait_for_protected_merge_claims`]).
+    fn schedule_pass_held_back_by_pending_delete(&self) {
+        self.schedule_compaction_pass_if(Self::held_back_pass_owed);
+    }
+
     /// Clear ALL cached deletion vectors, insert records, and protected
     /// snapshots, unconditionally.
     ///
@@ -37384,6 +41247,28 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Fire (and consume) the test-only hook between a protected-snapshot merge's
+    /// read of the pending-delete floor and its note of a snapshot held back. See
+    /// [`Self::test_merge_floor_read_hook`].
+    #[cfg(test)]
+    async fn run_test_merge_floor_read_hook(&self) {
+        let hook = self.test_merge_floor_read_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only hook before a protected-snapshot merge
+    /// whose plan held nothing back retires the merge's held-back note. See
+    /// [`Self::test_merge_retire_hook`].
+    #[cfg(test)]
+    async fn run_test_merge_retire_hook(&self) {
+        let hook = self.test_merge_retire_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
     /// Fire (and consume) the test-only hook between a bake's off-fence prune
     /// build and its fenced publication, if one is installed. See
     /// [`Self::test_pre_bake_prune_publish_hook`].
@@ -37654,11 +41539,91 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Fire (and consume) the test-only inline-flush hook, if one is
+    /// installed. See [`Self::test_inline_flush_pre_listing_hook`].
+    #[cfg(test)]
+    async fn run_test_inline_flush_pre_listing_hook(&self) {
+        let hook = self.test_inline_flush_pre_listing_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only inline-flush pre-commit hook, if one is
+    /// installed. See [`Self::test_inline_flush_pre_commit_hook`].
+    #[cfg(test)]
+    async fn run_test_inline_flush_pre_commit_hook(&self) {
+        let hook = self.test_inline_flush_pre_commit_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only inline-flush before-clear hook, if one
+    /// is installed. See [`Self::test_inline_flush_before_clear_hook`].
+    #[cfg(test)]
+    async fn run_test_inline_flush_before_clear_hook(&self) {
+        let hook = self.test_inline_flush_before_clear_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only inline-flush post-write hook, if one
+    /// is installed. See [`Self::test_inline_flush_post_write_hook`].
+    #[cfg(test)]
+    async fn run_test_inline_flush_post_write_hook(&self) {
+        let hook = self.test_inline_flush_post_write_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only admitted-write hook, if one is
+    /// installed. See [`Self::test_admitted_write_hook`].
+    #[cfg(test)]
+    pub(crate) async fn run_test_admitted_write_hook(&self) {
+        let hook = self.test_admitted_write_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only detached-publish hook, if one is
+    /// installed. See [`Self::test_detached_publish_hook`].
+    #[cfg(test)]
+    pub(crate) async fn run_test_detached_publish_hook(&self) {
+        let hook = self.test_detached_publish_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
     /// Fire (and consume) the test-only pre-rewrite-commit hook, if one is
     /// installed. See [`Self::test_pre_rewrite_commit_hook`].
     #[cfg(test)]
     async fn run_test_pre_rewrite_commit_hook(&self) {
         let hook = self.test_pre_rewrite_commit_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only append-target hook, if one is
+    /// installed. See [`Self::test_append_target_chosen_hook`].
+    #[cfg(test)]
+    async fn run_test_append_target_chosen_hook(&self) {
+        let hook = self.test_append_target_chosen_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only subset-rewrite pre-scan hook, if one is
+    /// installed. See [`Self::test_subset_rewrite_pre_scan_hook`].
+    #[cfg(test)]
+    async fn run_test_subset_rewrite_pre_scan_hook(&self) {
+        let hook = self.test_subset_rewrite_pre_scan_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }
@@ -37691,9 +41656,9 @@ impl CayenneTableProvider {
             let mut guard = self.current_snapshot_id.write();
             if guard.as_str() != new_snapshot_id {
                 *guard = new_snapshot_id.to_string();
-            }
-            if new_lineage {
-                self.snapshot_lineage.fetch_add(1, Ordering::Release);
+                if new_lineage {
+                    self.snapshot_lineage.fetch_add(1, Ordering::Release);
+                }
             }
         }
 
@@ -39226,6 +43191,25 @@ impl CayenneTableProvider {
             .lock()
             .keys()
             .any(|staging| !scopes.stages(scope, staging))
+    }
+
+    /// [`Self::staging_appends_inflight_by_others`], counting only the appends
+    /// that commit into the snapshot they began in
+    /// ([`Self::has_inflight_staging_appends_pinned_to_their_snapshot`]).
+    fn staging_appends_pinned_inflight_by_others(&self) -> bool {
+        let scope = crate::catalog::same_record_scope_id();
+        let staged: Vec<String> = {
+            let scopes = self.held_publishes.borrow();
+            self.inflight_staging_appends
+                .lock()
+                .keys()
+                .filter(|staging| !scopes.stages(scope, staging))
+                .cloned()
+                .collect()
+        };
+        staged
+            .iter()
+            .any(|staging| !self.final_key_write_follows_rewrites(staging))
     }
 
     /// Keep `keys`, which a write whose publish waits for its scope's commit
@@ -41062,7 +45046,7 @@ impl CayenneTableProvider {
 
     /// Bound on capture retries across a live schema-evolution (odd/torn generation)
     /// or a write that advanced `scan_input_version` while the capture ran. Each
-    /// retry yields; exceeding this fails the scan loud rather than spinning.
+    /// structural overlap waits for the mutation to settle before another attempt.
     const MAX_STRUCTURAL_CAPTURE_RETRIES: u32 = 32;
 
     /// Tick period of the background [`Self::run_scan_view_evictor`] sweep.
@@ -41427,6 +45411,27 @@ impl CayenneTableProvider {
                 hook().await;
             }
         }
+        let mut attempts = 0;
+        loop {
+            if let Some(view) = self
+                .try_capture_scan_view(reuse, confirm_head, requested_at, &mut attempts)
+                .await?
+            {
+                return Ok(view);
+            }
+            self.structural_version.wait_until_stable().await;
+        }
+    }
+
+    /// Returns `None` when a structural mutation overlapped the capture. A
+    /// writer may need build admission, so the caller waits outside this scope.
+    async fn try_capture_scan_view(
+        &self,
+        reuse: ScanViewReuse,
+        confirm_head: bool,
+        requested_at: Instant,
+        attempts: &mut u32,
+    ) -> datafusion_common::Result<Option<Arc<ScanView>>> {
         // Wait without pinning a raw snapshot. A queued query captures the
         // current input after admission, and can reuse a view completed while
         // it waited when the ordinary version check permits it and, for
@@ -41474,7 +45479,7 @@ impl CayenneTableProvider {
             .lock_owned()
             .await;
         if let Some(view) = self.try_reuse_scan_view(reuse, requested_at) {
-            return Ok(view);
+            return Ok(Some(view));
         }
         // Stamped before the read is sent: the view holds at least every
         // commit the head named by then. The suspend-counting reading taken
@@ -41504,9 +45509,8 @@ impl CayenneTableProvider {
         // across a write that advanced `scan_input_version` while we captured.
         // Stamping the capture with a post-write version would make
         // `UntilInvalidated` serve the pre-write rows until the next write.
-        let mut attempts: u32 = 0;
         loop {
-            attempts += 1;
+            *attempts += 1;
             // Stamped BEFORE the capture, so it never postdates the state the
             // capture read: freshness checks compare it with when a scan asked,
             // and a stamp taken after the capture would let a write that
@@ -41537,18 +45541,15 @@ impl CayenneTableProvider {
                 Some((v0, Ok(raw))) => (v0, raw),
                 Some((_v0, Err(error))) => return Err(error),
                 None => {
-                    // A live schema-evolution was in flight or raced the capture. Yield
-                    // and re-capture at the settled generation (bounded — fail loud
-                    // rather than spin if it never settles).
-                    if attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
+                    // Return the build permit before waiting for the writer.
+                    if *attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
                         return Err(datafusion_common::DataFusionError::Execution(format!(
                             "Scan of table {} could not capture a stable scan view across \
                              {attempts} retries (persistent schema-evolution or write churn?)",
                             self.table_metadata.table_name
                         )));
                     }
-                    tokio::task::yield_now().await;
-                    continue;
+                    return Ok(None);
                 }
             };
 
@@ -41557,7 +45558,7 @@ impl CayenneTableProvider {
 
             let order_after = self.scan_input_version.load(Ordering::Acquire);
             if order_before != order_after {
-                if attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
+                if *attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
                     return Err(datafusion_common::DataFusionError::Execution(format!(
                         "Scan of table {} could not capture a stable scan view across \
                          {attempts} retries (persistent schema-evolution or write churn?)",
@@ -41582,7 +45583,7 @@ impl CayenneTableProvider {
             // Another scan may have published while we captured — serve it
             // without taking the in-flight mutex.
             if let Some(view) = self.scan_view_cache.serve_if_key(&key, order, captured_at) {
-                return Ok(current(view));
+                return Ok(Some(current(view)));
             }
 
             // Dedup or spawn under the in-flight lock; await AFTER releasing it.
@@ -41630,7 +45631,7 @@ impl CayenneTableProvider {
             };
 
             return match action {
-                ScanViewAction::Serve(view) => Ok(current(view)),
+                ScanViewAction::Serve(view) => Ok(Some(current(view))),
                 ScanViewAction::Await {
                     build,
                     key,
@@ -41654,7 +45655,7 @@ impl CayenneTableProvider {
                         captured_at,
                         Arc::clone(&view),
                     );
-                    Ok(current(view))
+                    Ok(Some(current(view)))
                 }
             };
         }
@@ -42572,6 +46573,7 @@ impl CayenneTableProvider {
         if !(self.supports_in_memory_cdc_deletes() && self.has_slot_advancer()) {
             return Ok(None);
         }
+        let _permit = self.admit_write()?;
         self.ensure_no_incomplete_write().await?;
         let write_start = Instant::now();
         // Serialize with every other writer (the upsert mem path holds this
@@ -43211,15 +47213,9 @@ impl CayenneTableProvider {
             let inner_start = Instant::now();
             // The checkpoint's metastore changes commit as one record, before
             // `fire_slot_advancer` acknowledges the source.
-            let result =
-                crate::catalog::with_deferred_commits(self.checkpoint_mem_tier_inner(write)).await;
-            let result = match (
-                result,
-                self.catalog().commit_pending_for(self.table_id()).await,
-            ) {
-                (Ok(_), Err(error)) => Err(error.into()),
-                (result, _) => result,
-            };
+            let result = self
+                .in_one_record(self.checkpoint_mem_tier_inner(write))
+                .await;
             (
                 result,
                 capture_lock_ms,
@@ -43314,17 +47310,32 @@ impl CayenneTableProvider {
                 .checkpoint_mem_tier_inner(owned_capture_write_lock)
                 .await;
         }
-        let result = crate::catalog::with_deferred_commits(
-            self.checkpoint_mem_tier_inner(owned_capture_write_lock),
-        )
-        .await;
-        match (
-            result,
-            self.catalog().commit_pending_for(self.table_id()).await,
-        ) {
-            (Ok(_), Err(error)) => Err(error.into()),
-            (result, _) => result,
-        }
+        self.in_one_record(self.checkpoint_mem_tier_inner(owned_capture_write_lock))
+            .await
+    }
+
+    /// Run `work` with its metastore changes deferred, then commit this
+    /// table's pending changes as its acknowledgement point. The commit runs
+    /// inside the deferred scope, so a catalog that dropped a change `work`
+    /// buffered (another caller's commit carried it and did not land) refuses
+    /// it, rather than commit `work`'s other changes without it
+    /// ([`crate::catalog::ScopeChanges`]). A failed `work` still commits what
+    /// it buffered, and returns its own error.
+    async fn in_one_record<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        crate::catalog::with_deferred_commits(async {
+            let result = work.await;
+            match (
+                result,
+                self.catalog().commit_pending_for(self.table_id()).await,
+            ) {
+                (Ok(_), Err(error)) => Err(error.into()),
+                (result, _) => result,
+            }
+        })
+        .await
     }
 
     /// `owned_capture_write_lock` decides who releases `write_lock` after the
@@ -43548,7 +47559,20 @@ impl CayenneTableProvider {
             // (#11644). Safe because an empty tier carries no un-durable RAM
             // batch, and idempotent because the advancer only drains committers
             // still queued at or below the watermark.
-            self.refire_last_durable_slot_advancer().await;
+            //
+            // A checkpoint whose changes committed and whose source position
+            // was refused released nothing: its position is recorded here, as
+            // a checkpoint of that epoch would, which releases its committers.
+            let owed = self
+                .owed_position_epoch
+                .load(std::sync::atomic::Ordering::SeqCst);
+            match owed.checked_sub(1) {
+                Some(owed_epoch) if self.owes_source_position() => {
+                    self.fire_slot_advancer_settling(owed_epoch, None, false)
+                        .await;
+                }
+                _ => self.refire_last_durable_slot_advancer().await,
+            }
             return Ok(0);
         }
         // The metadata/encode path reads ONE tier's tombstones/epoch. At N==1 that
@@ -43816,7 +47840,7 @@ impl CayenneTableProvider {
             // before its rows leave memory.
             if self.data_in_object_native_location() {
                 let written = self.uncommitted_files.files(&current_snapshot_id);
-                self.record_files_in_manifest(&current_snapshot_id, &written)
+                self.record_files_in_current_snapshot(&current_snapshot_id, &written)
                     .await?;
                 self.uncommitted_files.forget(&current_snapshot_id);
             }
@@ -43945,18 +47969,28 @@ impl CayenneTableProvider {
                 .flushed_pk_insert_records(&flushed_pks, Self::mem_tier_has_tombstones(&snapshot))
                 .await?;
             let stats_persistence_guard = self.table_statistics_persistence_lock.lock().await;
-            let pending_superseded = self.mem_tier_pending_superseded.swap(0, Ordering::Relaxed);
+            let owed_supersedes = OwedSupersedes::take(&self.mem_tier_pending_superseded);
             let table_statistics = self
                 .prepare_table_stats_locked(
                     &stats,
-                    self.checkpoint_row_count_update(flushed_mem_rows, pending_superseded),
+                    self.checkpoint_row_count_update(flushed_mem_rows, owed_supersedes.taken),
                     false,
                 )
                 .await;
             #[cfg(test)]
             self.test_mem_tier_step("CkPrecompute").await;
-            let committed = self
-                .commit_mem_tier_checkpoint_metadata(
+            // The commit names the new snapshot and the tier's rows in it, and the
+            // tier keeps those rows until the fenced publish below clears them. A
+            // checkpoint stopped in between, cancelled or failed, leaves rows the
+            // next checkpoint would commit a second time, so from the commit until
+            // that publish the table's outcome is unknown, unless the commit is
+            // known not to have landed.
+            let committed_files: Vec<String> = manifest_files
+                .iter()
+                .map(|row| row.file_path.clone())
+                .collect();
+            let prepared = self
+                .prepare_mem_tier_checkpoint_commit(
                     &snapshot,
                     Some(&new_snapshot_id),
                     sequence_number,
@@ -43971,12 +48005,24 @@ impl CayenneTableProvider {
                     },
                 )
                 .await;
+            // Nothing reached the catalog on an error, or when cancelled until
+            // the commit: the supersedes stay owed to the next checkpoint's
+            // count (`owed_supersedes` returns them when dropped).
+            let (commit, deletion_update) = prepared?;
+            let outcome = CommitOutcomeGuard::arm(self);
+            let committed = self
+                .catalog
+                .commit_mem_tier_durable(commit)
+                .await
+                .map(|()| OnConflictUpdate::from_deletion_update(deletion_update));
             let OnConflictUpdate {
                 deletion_update,
                 inlined_tombstone_written,
             } = match committed {
                 Ok(update) => {
-                    // The commit named the snapshot's files.
+                    // The commit named the snapshot's files, and its count
+                    // netted the supersedes.
+                    owed_supersedes.recorded();
                     self.uncommitted_files.forget(&new_snapshot_id);
                     if let Some(table_statistics) = table_statistics {
                         self.table_stats_recorded(table_statistics);
@@ -43984,10 +48030,31 @@ impl CayenneTableProvider {
                     update
                 }
                 Err(error) => {
-                    // Nothing was recorded: the supersedes stay owed to the
-                    // next checkpoint's count.
-                    self.mem_tier_pending_superseded
-                        .fetch_add(pending_superseded, Ordering::Relaxed);
+                    // Nothing was recorded, or the table reloads: the
+                    // supersedes stay owed to the next checkpoint's count.
+                    drop(owed_supersedes);
+                    // A commit to a catalog outside the object-native location
+                    // fails whole. One in it landed exactly when the snapshot's
+                    // manifest names its files; a checkpoint that wrote none
+                    // cannot be read back, and stays unknown.
+                    let landed = if !self.data_in_object_native_location() {
+                        Some(false)
+                    } else if committed_files.is_empty() {
+                        None
+                    } else {
+                        self.manifest_names_every_file(
+                            &new_snapshot_id,
+                            committed_files.iter().map(String::as_str),
+                        )
+                        .await
+                        .ok()
+                    };
+                    if landed == Some(false) {
+                        outcome.disarm();
+                    } else {
+                        // Marked unknown when the guard drops armed.
+                        drop(outcome);
+                    }
                     return Err(error.into());
                 }
             };
@@ -44057,6 +48124,7 @@ impl CayenneTableProvider {
                 self.refresh_listing_table_under_held_fence_with(false)
                     .await?;
             }
+            outcome.disarm();
             // Sweep previously-retired snapshot dirs (event-anchored, graceful,
             // backgrounded). A checkpoint must NOT drive the uuid7-anchored
             // sweep: its snapshot is registered as PROTECTED, not current, so a
@@ -44270,15 +48338,7 @@ impl CayenneTableProvider {
         // The seal's metastore changes and the source position it acknowledges
         // commit as one record, as a checkpoint's do: `fire_slot_advancer` stages
         // the position into this scope and commits the table's changes.
-        let result =
-            crate::catalog::with_deferred_commits(self.seal_mem_tier_durable_inner()).await;
-        match (
-            result,
-            self.catalog().commit_pending_for(self.table_id()).await,
-        ) {
-            (Ok(_), Err(error)) => Err(error.into()),
-            (result, _) => result,
-        }
+        self.in_one_record(self.seal_mem_tier_durable_inner()).await
     }
 
     async fn seal_mem_tier_durable_inner(&self) -> Result<u64> {
@@ -44298,6 +48358,14 @@ impl CayenneTableProvider {
         // Keep `guards` alive for the whole seal so `mem_checkpoint_lock` spans the
         // lifecycle; take only the capture-scoped `write` guard.
         let mut owned_capture_write_lock = guards.write.take();
+        // A seal shadows only the segments no earlier seal marked sealed, yet
+        // acknowledges its source through every segment in the tier. An earlier
+        // seal marks its segments before its shadow commits, so once one could
+        // not learn whether that commit landed, the shadow of those segments may
+        // be missing from the catalog, and acknowledging past them would lose
+        // them. A failed seal marks the outcome unknown before it releases
+        // `mem_checkpoint_lock`, so checking under that lock sees it.
+        self.ensure_publication_outcome_known()?;
 
         // === ALL-SHARDS-ATOMIC CAPTURE (mirrors `checkpoint_mem_tier_inner`) ===
         // At N>1 take `write_lock` so an apply's N shard appends are observed
@@ -44446,6 +48514,12 @@ impl CayenneTableProvider {
             )
             .await
             .map_err(|source| Error::Catalog { source })?;
+        // From here until `fire_slot_advancer` commits the shadow, rows are
+        // marked sealed whose shadow the catalog may not hold: stopped in
+        // between, a later seal would shadow only the rows no seal marked and
+        // still acknowledge its source through the whole tier. The table's
+        // outcome is unknown until that commit settles it.
+        let outcome = CommitOutcomeGuard::arm(self);
 
         #[cfg(test)]
         self.test_mem_tier_step("SealStage").await;
@@ -44467,7 +48541,10 @@ impl CayenneTableProvider {
         // advance the source slot to cover `seal_epoch`. A crash before this point
         // leaves the slot un-advanced, so the source re-streams the tail and the
         // PK-idempotent apply converges exactly-once.
-        self.fire_slot_advancer(seal_epoch).await;
+        // Its commit settles the seal's outcome: landed, the guard disarms
+        // before the source is told; failed, it marks the outcome unknown.
+        self.fire_slot_advancer_settling(seal_epoch, Some(outcome), true)
+            .await;
 
         tracing::debug!(
             table = %self.table_metadata.table_name,
@@ -44647,6 +48724,9 @@ impl CayenneTableProvider {
             }
             drop(guards);
         }
+        // The clear may have lifted the cap a pending delete put on a merge's fence.
+        self.mem_tier_clears.fetch_add(1, Ordering::SeqCst);
+        self.schedule_pass_held_back_by_pending_delete();
         // Release the flushed bytes of every shard back to the process-global budget
         // once; survivor bytes stay resident. Bump the structural epoch once.
         crate::provider::mem_tier_budget::release_bytes(released_total);
@@ -44667,11 +48747,33 @@ impl CayenneTableProvider {
     /// (TRUNCATE / `DELETE … WHERE TRUE`). Returns the count of visible rows
     /// dropped so the caller can fold it into the delete's reported row count.
     /// The caller MUST hold `write_lock` (as the delete sinks do), so no
-    /// concurrent CDC apply mutates the tier between the capture and the clear.
+    /// concurrent CDC apply mutates the tier between the capture and the clear,
+    /// and must not hold `mem_checkpoint_lock`, which this takes after it.
+    ///
+    /// A caller that commits a durable change before it calls this must first
+    /// checkpoint the tier under the same `write_lock` hold, as
+    /// `InlineAwareDeletionSink` does through
+    /// [`Self::checkpoint_mem_tier_for_delete`]. This then finds the tier empty
+    /// and returns without waiting, so no cancellation separates the durable
+    /// change from this discard. On a memory-resident table that checkpoint
+    /// leaves the tier in place, and the tier is the table's permanent store.
     pub(crate) async fn purge_mem_tier_all(&self) -> Result<u64> {
         if self.mem_tier.is_empty() {
             return Ok(0);
         }
+        #[cfg(test)]
+        self.test_mem_tier_step("PurgeWait").await;
+        // The tier is discarded only under `mem_checkpoint_lock`, as an overwrite
+        // discards it, so no checkpoint or seal is in flight with a prefix it
+        // captured. A checkpoint clears its prefix from the tier by segment count
+        // once its snapshot is published: after a discard it would clear rows
+        // written since, and publish rows this delete counted as removed. Every
+        // source position is recorded under the same lock, in epoch order, so a
+        // checkpoint in flight never records its earlier position after this
+        // delete's. Taken before anything is counted or discarded, in the
+        // `write -> mem` order a spill takes, so a caller cancelled while it waits
+        // has changed nothing in the tier.
+        let _checkpoint = self.mem_checkpoint_lock_for_writer().lock_owned().await;
         // Count the visible rows removed BEFORE the clear empties the segments
         // (write_lock held by the caller, so no append lands in between).
         let mut removed_rows: u64 = 0;
@@ -44920,34 +49022,127 @@ impl CayenneTableProvider {
         Ok(matched)
     }
 
+    /// Records a source position refused after its checkpoint committed, if
+    /// one is still owed, and releases the source commits it covers. That
+    /// checkpoint committed every change at or below it, so this needs no
+    /// checkpoint of the tier, which may hold later rows. Under
+    /// `mem_checkpoint_lock`, as checkpoints and seals, which supersede an
+    /// owed position, record theirs. A table whose outcome is unknown records
+    /// nothing until it reloads.
+    async fn record_owed_source_position(&self) {
+        if !self.owes_source_position() {
+            return;
+        }
+        let _checkpoint = self.mem_checkpoint_lock_for_writer().lock_owned().await;
+        let owed = self
+            .owed_position_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(owed_epoch) = owed.checked_sub(1)
+            && self.owes_source_position()
+            && self.ensure_publication_outcome_known().is_ok()
+        {
+            self.fire_slot_advancer_settling(owed_epoch, None, false)
+                .await;
+        }
+    }
+
+    /// Whether a source position refused after its checkpoint committed is
+    /// still owed: past every position a source callback recorded since (both
+    /// encoded `epoch + 1`), with one installed to record it. A fire without
+    /// one records nothing, so the position stays owed until one is installed.
+    fn owes_source_position(&self) -> bool {
+        self.has_slot_advancer()
+            && self
+                .owed_position_epoch
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > self
+                    .last_recorded_position_epoch
+                    .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Fire the installed [`SlotAdvancer`] for `durable_epoch`, if one is wired
     /// up (memory mode). A no-op in file mode / when the runtime did not install
     /// a handle.
     pub(crate) async fn fire_slot_advancer(&self, durable_epoch: u64) {
+        self.fire_slot_advancer_settling(durable_epoch, None, true)
+            .await;
+    }
+
+    /// [`Self::fire_slot_advancer`], whose commit also settles `settling`, a
+    /// guard its caller armed over changes that commit covers: disarmed once
+    /// the commit lands, before the source is told, so a caller cancelled while
+    /// the source answers leaves the table serving; dropped armed, marking the
+    /// outcome unknown, when the commit fails. `made_durable` is false for a
+    /// position owed since its rows became durable, whose record leaves the
+    /// seal cadence alone: rows the tier holds past it are no less due.
+    async fn fire_slot_advancer_settling(
+        &self,
+        durable_epoch: u64,
+        settling: Option<CommitOutcomeGuard<'_>>,
+        made_durable: bool,
+    ) {
         let advancer = self.slot_advancer.lock().clone();
-        // A metastore that commits the source position in the same record as the
-        // data it covers stages it here; it commits just below, and only then is
-        // the source acknowledged.
-        if let Some(advancer) = &advancer
-            && self.catalog().commits_source_positions()
-            && let Err(error) =
-                crate::catalog::with_deferred_commits(advancer.record_position(durable_epoch)).await
-        {
-            tracing::error!(
-                "Dataset '{}' could not record its source position with its checkpoint, so its source is not acknowledged and replays these changes after a restart: {error}",
-                self.table_name()
-            );
-            return;
-        }
         // The source is acknowledged below, so the metastore changes this
         // checkpoint made must be committed first. A failed commit acknowledges
-        // nothing: the source replays from its last acknowledged position.
-        if let Err(error) = self.catalog().commit_pending_for(self.table_id()).await {
+        // nothing: the source replays from its last acknowledged position. The
+        // checkpoint published those changes in memory before this commit, so
+        // until it commits the table's outcome is unknown: stopped before then,
+        // cancelled or failed, the table could serve changes its catalog never
+        // holds, and a later checkpoint would acknowledge the source past them.
+        let outcome = CommitOutcomeGuard::arm(self);
+        // A metastore that commits the source position in the same record as the
+        // data it covers stages it here, and the commit below is its
+        // acknowledgement point. Both run in one deferred scope, so a commit made
+        // meanwhile outside it that carries the position and does not land
+        // refuses that commit, rather than leave it nothing to commit and the
+        // position acknowledged. The commit runs whether or not the position was
+        // staged: it holds the checkpoint's own changes.
+        let (position, committed) = crate::catalog::with_deferred_commits(async {
+            // `Ok(true)` once an installed callback recorded the position.
+            let position = match &advancer {
+                Some(advancer) if self.catalog().commits_source_positions() => {
+                    advancer.record_position(durable_epoch).await.map(|()| true)
+                }
+                _ => Ok(false),
+            };
+            let committed = self.catalog().commit_pending_for(self.table_id()).await;
+            (position, committed)
+        })
+        .await;
+        if let Err(error) = committed {
             tracing::error!(
                 "Dataset '{}' could not commit its checkpoint to the metastore, so its source is not acknowledged and replays these changes after a restart: {error}",
                 self.table_name()
             );
+            // Marked unknown when the guards drop armed.
             return;
+        }
+        // The checkpoint's changes committed, so the table serves what its
+        // catalog holds whether or not its position was recorded.
+        outcome.disarm();
+        if let Some(settling) = settling {
+            settling.disarm();
+        }
+        let recorded = match position {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                tracing::error!(
+                    "Dataset '{}' could not record its source position with its checkpoint, so its source is not acknowledged and replays these changes after a restart: {error}",
+                    self.table_name()
+                );
+                // Owed to the next checkpoint, an empty tier's too.
+                self.owed_position_epoch.fetch_max(
+                    durable_epoch.saturating_add(1),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                return;
+            }
+        };
+        if recorded {
+            self.last_recorded_position_epoch.fetch_max(
+                durable_epoch.saturating_add(1),
+                std::sync::atomic::Ordering::SeqCst,
+            );
         }
         // Record the durable high-watermark (encoded `epoch + 1`, monotone via
         // `fetch_max`) so the `nothing_to_flush` path can RE-fire the advancer for
@@ -44959,7 +49154,9 @@ impl CayenneTableProvider {
         );
         // Reset the freshness clock: the slot just advanced (via a seal or a bake),
         // so the next seal is due one `seal_age` from now. Read by `seal_due`.
-        *self.last_slot_advance_at.lock() = Instant::now();
+        if made_durable {
+            *self.last_slot_advance_at.lock() = Instant::now();
+        }
         // Observability: emit the durable watermark alongside the live apply-epoch
         // counter so `cayenne_mem_tier_{durable,apply}_epoch` expose the slot-ack
         // gap. A gap that GROWS while checkpoints keep firing is a stuck watermark
@@ -45633,6 +49830,17 @@ impl CayenneTableProvider {
     /// directly trigger a checkpoint and observe the generation bump.
     #[doc(hidden)]
     pub async fn checkpoint_inlined_data(&self) -> Result<u64> {
+        // The flush is a write of the table (`super::hand_over`): outside the
+        // object-native location it writes its files into the current snapshot,
+        // where a directory listing finds them, before its catalog change clears
+        // the inline rows they hold. So it is admitted before it writes anything,
+        // and a provider opened over this one's pins waits for it to end.
+        let permit = self.admit_write()?;
+        permit.within(self.checkpoint_inlined_data_admitted()).await
+    }
+
+    /// [`Self::checkpoint_inlined_data`], within its admission.
+    async fn checkpoint_inlined_data_admitted(&self) -> Result<u64> {
         self.ensure_publication_outcome_known()?;
         // The flush clears every inline entry, including one a write whose
         // publish waits for its commit has buffered: that write publishes first.
@@ -45747,68 +49955,184 @@ impl CayenneTableProvider {
         // both copies of the same rows.
         let stats = {
             let _fence = self.listing_fence.write().await;
+            let current_snapshot_id = self.get_current_snapshot_id();
+            // A table in the object-native location scans only its manifest, so
+            // a flush of a table without a primary key writes its files into the
+            // current snapshot and lists them in its own commit. Until then they
+            // are held as this flush's write, not as the snapshot's: no other
+            // writer that lists the snapshot's held files records them, and a
+            // flush that stops before its commit lands, by an error or a
+            // cancellation, stops holding them, so a later flush never records
+            // them beside its own. Nothing is deleted on that path: a commit
+            // that lists them may still land, and the orphan sweep reclaims
+            // those no commit lists.
+            let flush_write = (self.data_in_object_native_location()
+                && self.pk_deletion_strategy.is_position_based())
+            .then(|| {
+                let write_key = Self::new_staging_snapshot_id();
+                let write = super::uncommitted_files::FinalKeyWriteGuard::begin(
+                    Arc::clone(&self.uncommitted_files),
+                    &write_key,
+                    &current_snapshot_id,
+                    None,
+                );
+                (write_key, write)
+            });
 
-            let stats = if self.pk_deletion_strategy.is_position_based() {
+            let (stats, folded) = if self.pk_deletion_strategy.is_position_based() {
                 let target_size_bytes = self.context.target_file_size_bytes();
                 let (_rows, _ops, stats) = self
                     .write_to_snapshot(
                         stream,
                         target_size_bytes,
-                        &self.get_current_snapshot_id(),
+                        flush_write
+                            .as_ref()
+                            .map_or(current_snapshot_id.as_str(), |(write_key, _)| {
+                                write_key.as_str()
+                            }),
                         ctx.state().config().target_partitions(),
                         estimated_bytes,
                         super::delta_encoding::WritePolicy::DELTA,
                     )
                     .await?;
-                stats
+                #[cfg(test)]
+                self.run_test_inline_flush_post_write_hook().await;
+                (stats, None)
             } else {
                 // Lever B2: the checkpoint flush's new snapshot sequence comes
                 // from the same allocator as every other handout for this table.
                 let sequence_number = self.reserve_sequences_local(1).await?;
-                self.fold_inline_into_new_snapshot(
-                    stream,
-                    sequence_number,
-                    ctx.state().config().target_partitions(),
-                    estimated_bytes,
-                    &flushed_int64_pks,
-                )
-                .await?
+                let (stats, outcome) = self
+                    .fold_inline_into_new_snapshot(
+                        stream,
+                        sequence_number,
+                        ctx.state().config().target_partitions(),
+                        estimated_bytes,
+                        &flushed_int64_pks,
+                    )
+                    .await?;
+                (stats, Some(outcome))
             };
 
             // A table in the object-native location scans only its manifest, so
             // the files the flush wrote into the current snapshot are recorded in
             // the same record that clears the inline rows they hold.
             let inline_cleared = !self.pk_deletion_strategy.is_position_based();
-            let current_snapshot_id = self.get_current_snapshot_id();
-            let flushed_into_current = if self.data_in_object_native_location() && !inline_cleared {
-                self.uncommitted_files.files(&current_snapshot_id)
-            } else {
-                Vec::new()
-            };
-            if inline_cleared {
+            let flushed_into_current = flush_write
+                .as_ref()
+                .map(|(write_key, _)| self.uncommitted_files.files(write_key))
+                .unwrap_or_default();
+            let outcome = if inline_cleared {
                 self.clear_inlined_state_after_checkpoint();
+                folded
             } else if flushed_into_current.is_empty() {
                 self.clear_inlined_metadata_after_checkpoint().await?;
+                None
             } else {
-                let (recorded, deletes) = crate::catalog::with_same_record_commits(async {
-                    self.record_files_in_manifest(&current_snapshot_id, &flushed_into_current)
+                let manifest_files = self
+                    .manifest_rows_of(&current_snapshot_id, &flushed_into_current)
+                    .await?;
+                // The catalog applies the change below to its state when it
+                // buffers it, while the table lists the files and clears the
+                // inline rows only once it commits: stopped in between,
+                // cancelled or failed, the table could serve inline rows its
+                // catalog no longer holds, unless the change is known not to
+                // have landed.
+                let outcome = CommitOutcomeGuard::arm(self);
+                // The files and the clear of the inline rows they hold are one
+                // mutation, so whichever commit carries them, this flush's or
+                // one made meanwhile to the same table, commits both or
+                // neither: committed apart, a reopen after the files landed
+                // without the clear serves every flushed row twice.
+                let (buffered, deletes) = crate::catalog::with_same_record_commits(async {
+                    self.catalog
+                        .commit_mem_tier_durable(MemTierDurableCommit {
+                            table_id: self.table_metadata.table_id.clone(),
+                            clear_inlined: true,
+                            manifest_files,
+                            requires_current_snapshot: Some(current_snapshot_id.clone()),
+                            ..MemTierDurableCommit::default()
+                        })
                         .await?;
-                    self.clear_inlined_metadata_after_checkpoint().await
+                    #[cfg(test)]
+                    self.run_test_inline_flush_before_clear_hook().await;
+                    Ok::<(), crate::catalog::CatalogError>(())
                 })
                 .await;
-                recorded?;
-                self.catalog
-                    .commit_pending_for(&self.table_metadata.table_id)
-                    .await?;
+                let committed = match buffered {
+                    Ok(()) => {
+                        #[cfg(test)]
+                        self.run_test_inline_flush_pre_commit_hook().await;
+                        deletes
+                            .commit_pending_for(
+                                self.catalog.as_ref(),
+                                &self.table_metadata.table_id,
+                            )
+                            .await
+                    }
+                    // Refused when it was checked, before anything was buffered:
+                    // another writer replaced the snapshot the files are in,
+                    // nothing landed, and the rows stay inline for a later flush.
+                    Err(source @ crate::catalog::CatalogError::SnapshotReplaced { .. }) => {
+                        outcome.disarm();
+                        return Err(self.current_snapshot_commit_error(source));
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = committed {
+                    // The change landed exactly when the manifest names every
+                    // file it records.
+                    let landed = self
+                        .manifest_names_every_file(
+                            &current_snapshot_id,
+                            flushed_into_current.iter().map(|(name, _)| name.as_str()),
+                        )
+                        .await
+                        .ok();
+                    // Either way the flush stops holding its files when its
+                    // write guard drops, and deletes none: a commit that lists
+                    // them may still land after this read, as one a catalog
+                    // under a writer lease reads back without taking its log
+                    // over. When the change did not land, the rows they hold
+                    // stay inline and a later flush writes them again into
+                    // files of its own.
+                    if landed == Some(false) {
+                        outcome.disarm();
+                    } else {
+                        // Marked unknown when the guard drops armed.
+                        drop(outcome);
+                    }
+                    return Err(error.into());
+                }
+                self.clear_inlined_state_after_checkpoint();
                 deletes.run().await;
-                self.uncommitted_files.forget(&current_snapshot_id);
-            }
+                if let Some((write_key, write)) = flush_write {
+                    write.disarm();
+                    self.uncommitted_files.end_final_key_write(&write_key);
+                }
+                // Written under the flush's own write key, so the write did not
+                // count them toward the current snapshot's compaction trigger.
+                self.record_current_snapshot_files_added(flushed_into_current.len());
+                Some(outcome)
+            };
+            #[cfg(test)]
+            self.run_test_inline_flush_pre_listing_hook().await;
             self.refresh_listing_table_under_held_fence().await?;
+            if let Some(outcome) = outcome {
+                outcome.disarm();
+            }
             // The flush moved every inline row to a file, but the keyset still tags
             // those rows `Inlined`. Without this flip a later upsert will lead to duplicate record.
             self.flip_inlined_keyset_entries_to_file_unlocated();
             stats
         };
+        // A flush can make a pass due that no later write would schedule: its
+        // files count toward the small-file trigger, and a keyed fold adds a
+        // protected snapshot. The scheduler starts one only when it is due, and
+        // a merge that declines because the caller still holds `write_lock`
+        // waits for it, when a merge would choose inputs, and runs holding it
+        // once the caller releases it.
+        self.schedule_post_write_compaction();
 
         // Persist table stats from the checkpoint write (best-effort; logs on
         // error). The flushed rows were already counted on insert (inline-data
@@ -45828,6 +50152,10 @@ impl CayenneTableProvider {
     /// re-inserted `flushed_pks` visible after a restart, and the clear of the
     /// inline rows it now holds. Committed apart, a crash after the snapshot is
     /// live and before the clear serves every flushed row twice after a restart.
+    ///
+    /// Returns the guard that marks the table's outcome unknown if dropped armed:
+    /// the caller disarms it once it has cleared the inline rows in memory and
+    /// listed the snapshot's files.
     async fn fold_inline_into_new_snapshot(
         &self,
         stream: SendableRecordBatchStream,
@@ -45835,7 +50163,7 @@ impl CayenneTableProvider {
         target_partitions: usize,
         estimated_bytes: Option<u64>,
         flushed_pks: &[i64],
-    ) -> Result<Arc<ColumnStatsAccumulator>> {
+    ) -> Result<(Arc<ColumnStatsAccumulator>, CommitOutcomeGuard<'_>)> {
         let new_snapshot_id = uuid::Uuid::now_v7().to_string();
         let (_rows, _chunks, stats) = self
             .write_to_snapshot(
@@ -45853,7 +50181,20 @@ impl CayenneTableProvider {
             .new_protected_snapshot_manifest(&new_snapshot_id, sequence_number)
             .await?;
         let insert_records = self.flushed_pk_insert_records(flushed_pks, false).await?;
-        self.catalog
+        let committed_files: Vec<String> = manifest_files
+            .iter()
+            .map(|row| row.file_path.clone())
+            .collect();
+        // The commit makes the snapshot live and clears the inline rows it
+        // holds; the table serves the snapshot only once it is published below
+        // and the caller has cleared the inline rows in memory and listed its
+        // files. A flush stopped in between, cancelled or failed, leaves the
+        // table serving inline rows its catalog no longer holds, so from the
+        // commit until then the table's outcome is unknown, unless the commit
+        // is known not to have landed.
+        let outcome = CommitOutcomeGuard::arm(self);
+        let committed = self
+            .catalog
             .commit_mem_tier_durable(MemTierDurableCommit {
                 table_id: self.table_metadata.table_id.clone(),
                 sequence_number,
@@ -45866,7 +50207,32 @@ impl CayenneTableProvider {
                 manifest_files,
                 ..MemTierDurableCommit::default()
             })
-            .await?;
+            .await;
+        if let Err(error) = committed {
+            // A commit to a catalog outside the object-native location fails
+            // whole. One in it landed exactly when the snapshot's manifest
+            // names its files; a flush that wrote none cannot be read back,
+            // and stays unknown.
+            let landed = if !self.data_in_object_native_location() {
+                Some(false)
+            } else if committed_files.is_empty() {
+                None
+            } else {
+                self.manifest_names_every_file(
+                    &new_snapshot_id,
+                    committed_files.iter().map(String::as_str),
+                )
+                .await
+                .ok()
+            };
+            if landed == Some(false) {
+                outcome.disarm();
+            } else {
+                // Marked unknown when the guard drops armed.
+                drop(outcome);
+            }
+            return Err(error.into());
+        }
         self.uncommitted_files.forget(&new_snapshot_id);
         // The snapshot's own sequence is its deletion threshold: the value just
         // committed, which `load_protected_snapshots` reloads on restart. The
@@ -45877,7 +50243,7 @@ impl CayenneTableProvider {
         self.commit_protected_snapshot_with_scan_lock(&new_snapshot_id, sequence_number)
             .await;
         self.upgrade_flushed_pk_tombstones_in_memory(flushed_pks, sequence_number);
-        Ok(stats)
+        Ok((stats, outcome))
     }
 
     async fn clear_inlined_metadata_after_checkpoint(&self) -> Result<()> {
@@ -46069,13 +50435,9 @@ impl CayenneTableProvider {
     /// scans its `ListingTable`s directly rather than under `listing_fence`, so it
     /// carries no barrier of its own against a checkpoint still in flight.
     ///
-    /// There is deliberately no empty-tier fast path. An empty tier does not imply
-    /// nothing is in flight: [`Self::purge_mem_tier_all`] clears a captured but
-    /// not-yet-published prefix while holding only `write_lock`, so a checkpoint
-    /// that captured those rows and is still encoding off-lock leaves the tier
-    /// reading empty with its snapshot unpublished. Awaiting `mem_checkpoint_lock`
-    /// unconditionally is what makes that checkpoint's snapshot visible before the
-    /// caller captures its scan sources.
+    /// There is deliberately no empty-tier fast path: awaiting `mem_checkpoint_lock`
+    /// whatever the tier holds makes the snapshot of any checkpoint or seal in
+    /// flight visible before the caller captures its scan sources.
     ///
     /// The caller holds `write_lock`; the checkpoint takes `mem_checkpoint_lock`
     /// itself — the `write -> mem` order every other holder settles on, and the one
@@ -46991,7 +51353,7 @@ impl CayenneTableProvider {
                     scan.state.config(),
                     // Protected-snapshot scans are union branches, never the
                     // provably-sorted main branch -> no sorted ordering.
-                    false,
+                    SortedScanOrdering::None,
                     // Match the main file scan's view types so the union branches agree.
                     Some(Arc::clone(&scan.read_schema)),
                     Arc::clone(&scan.file_statistics_schema),
@@ -47184,7 +51546,7 @@ impl CayenneTableProvider {
             // never the provably-sorted main branch (so no sorted ordering), and
             // they read with the stored Utf8/Binary types (only the query path
             // requests view types).
-            false,
+            SortedScanOrdering::None,
             // Internal reads read the stored types (None -> Utf8/Binary).
             None,
             self.table_schema(),
@@ -47210,11 +51572,10 @@ impl CayenneTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
         scan_config: &SessionConfig,
-        // When true, advertise the sort-column `output_ordering` on the file
-        // branch — ONLY the main `scan()` path sets this, and only after proving
-        // the file set is globally sorted with no unsorted union branches. All
-        // other callers (protected-snapshot scans, internal reads) pass `false`.
-        allow_sorted_ordering: bool,
+        // Whether to advertise the sort-column `output_ordering` on the file
+        // branch, and on what proof: see [`SortedScanOrdering`]. Protected-snapshot
+        // scans and internal reads pass `SortedScanOrdering::None`.
+        sorted_ordering: SortedScanOrdering,
         // Reference schema the Vortex decode targets: `None` -> stored
         // Utf8/Binary (internal reads); the query path passes the view-typed read
         // schema so the scan output matches the advertised `TableProvider::schema()`.
@@ -47276,7 +51637,7 @@ impl CayenneTableProvider {
         // built from the SAME `parse_sort_entry` the writer used, so the advertised
         // direction/nulls placement is byte-identical to the physical order. If any
         // sort column is absent from the scan schema, advertise NOTHING.
-        if allow_sorted_ordering
+        if !matches!(sorted_ordering, SortedScanOrdering::None)
             && let Some(file_sort_order) =
                 Self::sort_columns_to_file_sort_order(self.context.sort_columns(), &scan_schema)
         {
@@ -47403,10 +51764,63 @@ impl CayenneTableProvider {
         // (`allow_sorted_ordering`); for every other scan it is empty and this is a
         // no-op identical to the prior behavior.
         let mut ordering_is_sound = false;
-        if state
-            .config_options()
-            .execution
-            .split_file_groups_by_statistics
+        if let SortedScanOrdering::Runs {
+            order,
+            max_partitions,
+        } = &sorted_ordering
+            // Regrouping files into runs would break the hash partitioning a
+            // partition-grouped scan declares on its partition columns.
+            && !grouped_by_partition
+            && let Some(first_output_ordering) = output_ordering.first()
+        {
+            // Every file is its own sorted run, so any grouping in which a
+            // partition reads its files in order is sound: one file to a
+            // partition always is, and files whose statistics do not overlap
+            // may share one.
+            let store = state.runtime_env().object_store(&table_url)?;
+            let attested = self
+                .context
+                .file_format()
+                .files_attest_sorted(
+                    state,
+                    &store,
+                    partitioned_file_lists
+                        .iter()
+                        .flat_map(FileGroup::iter)
+                        .map(|file| file.object_meta.clone())
+                        .collect(),
+                    order,
+                )
+                .await?;
+            if attested {
+                let groups = super::sorted_runs::group_sorted_runs(
+                    &scan_schema,
+                    &partitioned_file_lists,
+                    first_output_ordering,
+                    options.target_partitions,
+                );
+                // A merge reads every run at once and cannot spill, so the runs
+                // must also fit the memory the scan's pool has free.
+                let most_runs = (*max_partitions).max(options.target_partitions).min(
+                    util::stream_utils::max_merge_runs(state.runtime_env().memory_pool.as_ref()),
+                );
+                if groups.len() <= most_runs {
+                    partitioned_file_lists = groups;
+                    ordering_is_sound = true;
+                } else {
+                    tracing::debug!(
+                        table = %self.table_metadata.table_name,
+                        runs = groups.len(),
+                        max_partitions,
+                        "Sorted runs exceed the partitions an ordered scan may use; scanning unordered"
+                    );
+                }
+            }
+        } else if matches!(sorted_ordering, SortedScanOrdering::GlobalSnapshot)
+            && state
+                .config_options()
+                .execution
+                .split_file_groups_by_statistics
             && let Some(first_output_ordering) = output_ordering.first()
         {
             match FileScanConfig::split_groups_by_statistics_with_target_partitions(
@@ -47957,6 +52371,10 @@ impl CayenneTableProvider {
                     rows.iter().map(|file| file.file_path.clone()).collect();
                 for (file_path, size) in self.uncommitted_files.files(request.snapshot_id) {
                     if !named.contains(&file_path) {
+                        let partition_values = self
+                            .uncommitted_files
+                            .written_record(&file_path)
+                            .and_then(|record| record.partition_values);
                         rows.push(SnapshotFile {
                             table_id: self.table_metadata.table_id.clone(),
                             snapshot_id: request.snapshot_id.to_string(),
@@ -47967,6 +52385,7 @@ impl CayenneTableProvider {
                             max_sequence: 0,
                             digest: None,
                             recorded_statistics: None,
+                            partition_values,
                         });
                     }
                 }
@@ -48036,6 +52455,11 @@ impl CayenneTableProvider {
                 if let Some(recorded) = file.recorded_statistics {
                     partitioned.extensions.insert(recorded);
                 }
+                if let Some(tags) = file.partition_values {
+                    partitioned
+                        .extensions
+                        .insert(super::partition_key::FilePartitionTags(Arc::from(tags)));
+                }
                 partitioned
             })
             .collect()
@@ -48079,8 +52503,29 @@ impl CayenneTableProvider {
             .await?;
         let table_name = self.table_metadata.table_name.as_str();
         let pk_eq = i64_eq_literal_on_schema(&request.scan_schema, request.data_filters);
+        // The partition keys the filters allow. A file's key is exact, so this
+        // needs no statistics and runs whether or not the scan collects them.
+        let tag_filter = self
+            .partition_key
+            .as_ref()
+            .and_then(|key| key.tag_filter(request.data_filters));
         let mut kept = Vec::new();
         for part_file in unpruned.iter() {
+            if let Some(tag_filter) = tag_filter.as_ref()
+                && part_file
+                    .extensions
+                    .get::<super::partition_key::FilePartitionTags>()
+                    .is_some_and(|tags| tag_filter.excludes(&tags.0))
+            {
+                // Not counted by `track_scan_files`, whose counters measure the
+                // footer-statistics pruning of the files the key leaves.
+                tracing::debug!(
+                    table = %table_name,
+                    file = %part_file.object_meta.location,
+                    "Pruned Vortex file at listing time via its partition key"
+                );
+                continue;
+            }
             let prune = if let Some((col_idx, value)) = pk_eq {
                 super::file_pruning::should_prune_i64_eq(part_file, col_idx, value)
             } else if let Some(ref predicate) = listing_pruning_predicate {
@@ -49690,6 +54135,8 @@ impl CayenneTableProvider {
 fn conform_scan_to_planned_schema(
     plan: Arc<dyn ExecutionPlan>,
     planned: &SchemaRef,
+    provider: &CayenneTableProvider,
+    captured: &SchemaRef,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
     let input = plan.schema();
     let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> =
@@ -49701,9 +54148,64 @@ fn conform_scan_to_planned_schema(
                 field.name()
             ))
         })?;
+        // Arrow's checked integral casts reject overflow, but a checked cast
+        // from float to integer still silently discards a fractional part.
+        // Precision-reducing casts must never reshape a newly committed value.
+        let from = built.data_type();
+        let to = field.data_type();
+        let exact_type = from == to
+            || (from.is_integer() && to.is_integer())
+            || (!from.is_nested()
+                && !to.is_nested()
+                && arrow_tools::schema_evolution::is_widening_cast(from, to))
+            || matches!(
+                (from, to),
+                (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8View)
+                    | (
+                        DataType::Binary | DataType::LargeBinary,
+                        DataType::BinaryView
+                    )
+            );
+        let captured_field = captured.field_with_name(field.name())?;
+        let check_decimals = !exact_type && from.is_decimal() && to.is_decimal();
+        if (!exact_type && !check_decimals)
+            || (captured_field.is_nullable() && !field.is_nullable())
+        {
+            let origin = provider.weak_self.get().map(|weak| {
+                let erased: std::sync::Weak<dyn TableProvider> =
+                    std::sync::Weak::<CayenneTableProvider>::clone(weak);
+                erased
+            });
+            return Err(DataFusionError::External(Box::new(
+                runtime_datafusion::error::ScanSchemaChanged {
+                    table: provider.table_metadata.table_name.clone(),
+                    column: field.name().clone(),
+                    old_type: to.clone(),
+                    new_type: from.clone(),
+                    old_nullable: field.is_nullable(),
+                    new_nullable: captured_field.is_nullable(),
+                    planned: Arc::clone(planned),
+                    captured: Arc::new(arrow_schema::Schema::new(
+                        planned
+                            .fields()
+                            .iter()
+                            .map(|planned| captured.field_with_name(planned.name()).cloned())
+                            .collect::<std::result::Result<Vec<_>, _>>()?,
+                    )),
+                    origin,
+                },
+            )));
+        }
         let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-        let expr = if built.data_type() == field.data_type() {
+        let expr: Arc<dyn PhysicalExpr> = if built.data_type() == field.data_type() {
             column
+        } else if check_decimals {
+            Arc::new(super::exact_decimal_cast::ExactDecimalCast::new(
+                column,
+                to.clone(),
+                provider.table_metadata.table_name.clone(),
+                field.name().clone(),
+            ))
         } else {
             Arc::new(datafusion_physical_expr::expressions::CastExpr::new(
                 column,
@@ -50510,6 +55012,35 @@ impl CayenneTableProvider {
             && !mem_tier_any_rows
             && protected_map.is_empty()
             && inlined_batches.is_empty();
+        // Without that proof, the files may still each be a sorted run (see
+        // `sorted_runs`): then each partition advertises the order, and the
+        // branches of the union below that are not in it are the ones sorted. A
+        // selective scan reads too few rows for an order to pay for the footer
+        // reads that prove it.
+        // The global proof is consumed only by grouping files on their statistics,
+        // which the session may have turned off; the runs proof needs no setting.
+        let sorted_ordering = if allow_sorted_ordering
+            && state
+                .config_options()
+                .execution
+                .split_file_groups_by_statistics
+        {
+            SortedScanOrdering::GlobalSnapshot
+        } else if !is_pk_selective_scan
+            && let Some(order) = self.sorted_file_order(&file_statistics_schema)
+        {
+            SortedScanOrdering::Runs {
+                order,
+                // Only a query pushes tombstones; a rewrite merges more runs.
+                max_partitions: if push_tombstones {
+                    super::sorted_runs::MIN_QUERY_SORTED_RUNS
+                } else {
+                    super::sorted_runs::MAX_REWRITE_SORTED_RUNS
+                },
+            }
+        } else {
+            SortedScanOrdering::None
+        };
         // View-typed schema for the query scan output (string/binary -> view),
         // matching the advertised `TableProvider::schema()`. This is the schema
         // CAPTURED with the scan snapshot (above), threaded into every union branch
@@ -50540,7 +55071,7 @@ impl CayenneTableProvider {
                 scan_filters,
                 branch_limit,
                 scan_listing_config,
-                allow_sorted_ordering,
+                sorted_ordering,
                 Some(Arc::clone(&read_schema)),
                 Arc::clone(&file_statistics_schema),
                 is_pk_selective_scan,
@@ -50929,7 +55460,7 @@ impl TableProvider for CayenneTableProvider {
             Some(indices) => Arc::new(planned_schema.project(indices)?),
             None => planned_schema,
         };
-        conform_scan_to_planned_schema(plan, &planned)
+        conform_scan_to_planned_schema(plan, &planned, self, &captured_schema)
     }
 
     // Filter-pushdown exactness contract (read before changing the arms below):
@@ -51136,7 +55667,7 @@ impl TableProvider for CayenneTableProvider {
         // `InlineAwareDeletionSink::delete_from` rather than done here — a plan is
         // built and executed as two steps, and an apply landing between them was
         // invisible to sources frozen at build (#13828). See [`DeletionSinkSource`].
-        Ok(Arc::new(DeletionExec::new(self.taint_row_count_exactness(
+        Ok(Arc::new(DeletionExec::new(self.user_delete_sink(
             Arc::new(InlineAwareDeletionSink {
                 table: self.clone_for_write(),
                 file_sink: DeletionSinkSource::BuildAtExecution(DeletionRequestSource::User),
@@ -51662,7 +56193,7 @@ impl CayenneTableProvider {
             Arc::clone(&self.write_lock),
             Arc::clone(&self.listing_fence),
         ));
-        Ok(Arc::new(DeletionExec::new(self.taint_row_count_exactness(
+        Ok(Arc::new(DeletionExec::new(self.user_delete_sink(
             Arc::new(PkKeysetInvalidatingDeletionSink {
                 table: self.clone_for_write(),
                 inner: sink,
@@ -51678,6 +56209,15 @@ impl CayenneTableProvider {
         Arc::new(RowCountExactnessTaintingDeletionSink {
             table: self.clone_for_write(),
             inner,
+        })
+    }
+
+    /// The sink a user `DELETE` runs: `inner`, tainting the row count's
+    /// exactness first, admitted as one write ([`AdmittedDeletionSink`]).
+    fn user_delete_sink(&self, inner: Arc<dyn DeletionSink>) -> Arc<dyn DeletionSink> {
+        Arc::new(AdmittedDeletionSink {
+            table: self.clone_for_write(),
+            inner: self.taint_row_count_exactness(inner),
         })
     }
 
@@ -51960,6 +56500,7 @@ impl CayenneTableProvider {
     ) -> datafusion_common::Result<u64> {
         let _write_guard = self.write_lock.lock().await;
         self.ensure_publication_outcome_known()?;
+        let _permit = self.admit_write()?;
         self.mark_maintained_aggregates_stale();
 
         // MERGE key-probe deletes operate on listing-table files only, so
@@ -52167,8 +56708,7 @@ fn auto_switched_to_key_deletes_message(dataset: &str, max_position_bytes: u64) 
 
 /// How often a pass waiting for a whole-table reclaim permit re-checks its
 /// table's deletion index against the memory ceiling: over it, the reclaim is the
-/// OOM guard and runs without a permit. The same re-check ends the wait of a pass
-/// whose table [`CayenneTableProvider::quiesce`] has closed.
+/// OOM guard and runs without a permit.
 const RECLAIM_PERMIT_CEILING_RECHECK: Duration = Duration::from_secs(1);
 
 /// The line a table logs when `deletion_mode: auto` cannot size it as it loads,
@@ -52179,12 +56719,45 @@ fn auto_unsized_at_open_message(dataset: &str, error: &dyn std::fmt::Display) ->
     )
 }
 
+/// A maintenance tick's mark on its table's
+/// [`CayenneTableProvider::maintenance_ticks_running`], cleared when the tick
+/// returns, however it returns.
+struct MaintenanceTickRunning<'a>(&'a AtomicUsize);
+
+impl<'a> MaintenanceTickRunning<'a> {
+    fn enter(running: &'a AtomicUsize) -> Self {
+        running.fetch_add(1, Ordering::SeqCst);
+        Self(running)
+    }
+}
+
+impl Drop for MaintenanceTickRunning<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[async_trait::async_trait]
 impl super::compaction::CompactionRunner for CayenneTableProvider {
     async fn run_compaction_trigger(&self) -> std::result::Result<bool, String> {
         // A quiesced instance has been replaced or removed; its periodic tick may
         // still fire until the last copy drops, and must do nothing.
         if self.is_maintenance_closed() {
+            return Ok(false);
+        }
+        // Marked before the admission re-check, which pairs with `quiesce`'s
+        // close: either this trigger sees the close and returns, or `quiesce`
+        // sees the mark and waits for the trigger to return. A periodic tick
+        // runs this with no other mark the drain reads.
+        let _running = MaintenanceTickRunning::enter(&self.maintenance_ticks_running);
+        if !self.maintenance_still_admitted() {
+            return Ok(false);
+        }
+        // Only the instance that writes the dataset compacts it. A replica, or
+        // a table opened before this instance took the dataset over, would read
+        // and re-encode files only for the data-write gate to refuse their
+        // upload. A takeover reopens the table, and the reopened table compacts.
+        if !self.table_writes.allows() {
             return Ok(false);
         }
         // Compaction rewrites the table from its in-memory view, which may miss
@@ -52196,12 +56769,17 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         let Some(_pass) = super::compaction::try_track_compaction_pass() else {
             return Ok(false);
         };
+        // The held-back notes as this pass found them, before any step below
+        // reads what it chooses from. A bake or merge below that holds a snapshot
+        // back makes a new note, which a retire of the one found here leaves.
+        let merge_note_at_start = self.merge_held_back_by_pending_delete.observe();
+        let bake_note_at_start = self.bake_held_back_by_pending_delete.observe();
         // A switch to key deletes that an `auto` table requested where it could not
         // take `compaction_lock` happens here, before any pass below reads the
         // mode. A busy lock leaves the request pending for the next trigger.
         if let Some(auto) = self.pk_deletion_mode.auto()
             && auto.switch_requested()
-            && let Ok(_guard) = self.compaction_lock.try_write()
+            && let Some(_guard) = self.try_compaction_lock_exclusive()
             && self.maintenance_still_admitted()
         {
             self.switch_auto_to_key_deletes();
@@ -52249,6 +56827,9 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         // rather than returning early. Track it so the final result still reports
         // work done even when the size-tier pass finds nothing more to do.
         let mut baked = false;
+        // Whether this trigger's bake read whether a delete still holds back a
+        // snapshot it could take, and so noted any it does.
+        let mut bake_read_held_back = false;
         // Two separate questions decide whether the bake can run, and conflating
         // them mis-gates this pass in both directions:
         //   1. Does this table keep a KEY deletion index for the bake to prune?
@@ -52271,6 +56852,9 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         // because the bake is the action it forces: on a table the bake cannot
         // serve, forcing one only logs a warning for a pass that then declines.
         let over_mem_ceiling = key_mode && self.deletion_index_over_memory_ceiling();
+        // Read once: the adaptive controller can move it, and the decline metric,
+        // whether the bake runs, and whether the bake note is retired must agree.
+        let bake_trigger = self.context.effective_bake_deletion_index_trigger();
         let bake_table_name = self.table_metadata.table_name.as_str();
         if !key_mode {
             maintenance_metrics::track_compaction(
@@ -52278,9 +56862,7 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                 CompactionKind::Bake,
                 CompactionOutcome::DeclinedNotKeyMode,
             );
-        } else if deletion_index_len < self.context.effective_bake_deletion_index_trigger()
-            && !over_mem_ceiling
-        {
+        } else if deletion_index_len < bake_trigger && !over_mem_ceiling {
             // The trigger's INPUT is exported as `cayenne_deletion_index_len` on
             // the background tick and the threshold as
             // `cayenne_autotune_bake_deletion_index_trigger`, so this decline can
@@ -52291,10 +56873,8 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                 CompactionOutcome::DeclinedBelowTrigger,
             );
         }
-        if key_mode
-            && (deletion_index_len >= self.context.effective_bake_deletion_index_trigger()
-                || over_mem_ceiling)
-        {
+        let bake_owed = key_mode && (deletion_index_len >= bake_trigger || over_mem_ceiling);
+        if bake_owed {
             maintenance_metrics::track_trigger(
                 bake_table_name,
                 CompactionKind::Bake,
@@ -52337,7 +56917,10 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                         "Forcing seq-prefix bake: deletion index over memory ceiling (OOM backstop, overriding apply back-pressure)",
                     );
                 }
-                match self.bake_seq_prefix_protected_snapshots_on_trigger().await {
+                match self
+                    .bake_seq_prefix_protected_snapshots_on_trigger(&mut bake_read_held_back)
+                    .await
+                {
                     // Fall through to the size-tier subset pass below (same tick —
                     // both serialize on `compaction_lock`) so the consolidated output
                     // is leveled and superseded predecessors are reclaimed. Without
@@ -52356,9 +56939,27 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                 }
             }
         }
+        self.retire_bake_note_if_answered(
+            bake_note_at_start,
+            bake_read_held_back,
+            key_mode,
+            bake_owed,
+            bake_trigger,
+        );
+        // Once this instance's maintenance has closed (a reload or removal, which
+        // also ends a bake's wait for the bake slot), the pass stops here rather
+        // than read the catalog again: `quiesce` waits for it to return. A close
+        // that lands during the count below ends its read, and the pass stops
+        // there; one that lands later meets the admission re-check each later
+        // step that changes the table makes under the compaction lock.
+        if self.is_maintenance_closed() {
+            return Ok(baked);
+        }
         // The whole-table reclaim below reads how many key deletion vectors the
         // table holds; count them once a trigger.
-        self.refresh_key_deletion_vector_count().await;
+        if !self.refresh_key_deletion_vector_count().await {
+            return Ok(baked);
+        }
         // Attempt a pass of compacting current (i.e. append-based) data files.
         // When compaction runs, protected snapshots are folded in.
         let compaction_ran = self
@@ -52389,7 +56990,7 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         // re-check (and size-tiering) still happens under the fence inside
         // `compact_protected_snapshots_subset`; this guard only avoids wasted
         // work on the common path where nothing has accumulated yet.
-        let min_inputs = self.context.compaction_trigger_protected_snapshots().max(2);
+        let min_inputs = self.protected_merge_min_inputs();
         let protected_len = self.protected_snapshots.load().len();
         if protected_len < min_inputs {
             // The most common idle path for the protected-subset merge, so it
@@ -52408,6 +57009,11 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                 min_inputs,
                 "Skipping fast protected-snapshot compaction: protected set below trigger floor",
             );
+            // With fewer runs than a merge takes, no merge can be planned for the
+            // merge note this pass found: a merge that published beside another,
+            // or a full rewrite that folded every run, may have left the note
+            // with no merge to plan and retire it.
+            self.retire_held_back_merge_note(merge_note_at_start);
             return Ok(baked);
         }
 
@@ -52533,6 +57139,16 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
     fn background_interval_hint(&self) -> Option<std::time::Duration> {
         self.context.compaction_background_interval()
     }
+
+    /// The bake a held-back note asks for while no periodic compactor runs is
+    /// owed from now on ([`CayenneTableProvider::held_back_bake_owed`]), and no
+    /// clear may follow to ask for it, so ask now. While the note stays set,
+    /// that bake and any retry wait for the process-wide bake slot rather than
+    /// skip it, since no tick is left to try them again
+    /// ([`CayenneTableProvider::bake_seq_prefix_protected_snapshots_on_trigger`]).
+    fn periodic_compaction_stopped(&self) {
+        self.schedule_pass_held_back_by_pending_delete();
+    }
 }
 
 impl CayenneTableProvider {
@@ -52570,10 +57186,12 @@ impl CayenneTableProvider {
 
     /// Whether an interval background compactor was spawned for this provider.
     ///
-    /// Reports only that the task was spawned, not that it is still running: a
-    /// spawned compactor exits on its own once the shared compaction semaphore
-    /// is closed. Post-write compaction is scheduled independently of it, so a
-    /// provider without one still compacts as it is written to.
+    /// Reports only that the task was spawned, not that it is still running
+    /// ([`Self::periodic_compactor_running`]): a spawned compactor stops when
+    /// the provider it was spawned for is dropped, when its compaction
+    /// semaphore closes, when one of its passes panics, or when its runtime
+    /// drops its task. Post-write compaction is scheduled independently of it,
+    /// so a provider without one still compacts as it is written to.
     #[must_use]
     pub fn has_background_compactor(&self) -> bool {
         self.background_compactor.get().is_some()
@@ -52651,6 +57269,16 @@ impl super::compaction::ColdTierPromotionRunner for CayenneTableProvider {
         if self.is_maintenance_closed() {
             return;
         }
+        // Marked before the admission re-check, as a compaction trigger is: either
+        // this tick sees the close and returns, or `quiesce` sees the mark and
+        // waits for the tick, whose GC holds nothing else the drain waits for and
+        // stops once maintenance closes.
+        let _running = MaintenanceTickRunning::enter(&self.maintenance_ticks_running);
+        if !self.maintenance_still_admitted() {
+            return;
+        }
+        #[cfg(test)]
+        self.compaction_lock.run_cold_tier_tick_hook().await;
         // Moving data rewrites the table from its in-memory view, which may miss
         // rows after a write whose commit outcome is unknown.
         if self.ensure_publication_outcome_known().is_err() {
@@ -52741,6 +57369,10 @@ impl super::compaction::MemTierCheckpointRunner for CayenneTableProvider {
             emit_tick("no_advancer");
             return;
         }
+        // A source position refused after its checkpoint committed is owed, and
+        // an idle source sends nothing that would make a later checkpoint record
+        // it, nor does a tier the churn gate holds back: the tick records it.
+        self.record_owed_source_position().await;
         // Cheap lock-free early-out: skip taking the checkpoint lock on an idle
         // tick. `checkpoint_mem_tier` also early-returns `Ok(0)` on an empty
         // tier, so this is purely to avoid contending the lock with the write
@@ -53168,7 +57800,8 @@ mod tests {
             &mut first_seen,
             t0,
             grace,
-        );
+        )
+        .delete;
         assert!(del.is_empty(), "first sight deletes nothing");
         assert!(first_seen.contains_key(&url("s3://b/t/data/p1/orphan.vortex")));
         assert!(
@@ -53183,7 +57816,8 @@ mod tests {
             &mut first_seen,
             t0 + grace / 2,
             grace,
-        );
+        )
+        .delete;
         assert!(del.is_empty(), "before grace deletes nothing");
 
         // At grace (the second sweep): orphan deleted, live kept.
@@ -53193,7 +57827,8 @@ mod tests {
             &mut first_seen,
             t0 + grace,
             grace,
-        );
+        )
+        .delete;
         assert_eq!(del, vec![url("s3://b/t/data/p1/orphan.vortex")]);
     }
 
@@ -53215,7 +57850,8 @@ mod tests {
             &mut first_seen,
             t + grace * 10,
             grace,
-        );
+        )
+        .delete;
         assert!(
             del.is_empty(),
             "restart re-marks; never deletes on first sight"
@@ -53228,7 +57864,8 @@ mod tests {
             &mut first_seen,
             t + grace * 10 + grace,
             grace,
-        );
+        )
+        .delete;
         assert_eq!(del, vec![url("s3://b/orphan.vortex")]);
     }
 
@@ -53253,16 +57890,23 @@ mod tests {
         );
         assert!(first_seen.contains_key(&f));
 
-        // Now referenced by the manifest → pruned, and never deleted even past grace.
+        // Now referenced by the manifest → pruned, and never deleted even past
+        // grace; the store still holds it, so it is not gone.
         let live: HashSet<String> = [f.clone()].into_iter().collect();
-        let del = CayenneTableProvider::plan_cold_gc_deletions(
+        let plan = CayenneTableProvider::plan_cold_gc_deletions(
             std::slice::from_ref(&f),
             &live,
             &mut first_seen,
             t0 + grace * 2,
             grace,
         );
-        assert_eq!(del, [] as [String; 0]);
+        assert_eq!(
+            plan,
+            ColdGcPlan {
+                delete: vec![],
+                gone: vec![]
+            }
+        );
         assert!(!first_seen.contains_key(&f), "re-referenced entry pruned");
 
         // Re-mark, then it disappears from the store entirely → pruned.
@@ -53274,14 +57918,335 @@ mod tests {
             grace,
         );
         assert!(first_seen.contains_key(&f));
-        let del =
+        let plan =
             CayenneTableProvider::plan_cold_gc_deletions(&[], &empty, &mut first_seen, t0, grace);
-        assert_eq!(del, [] as [String; 0]);
-        assert!(first_seen.is_empty(), "gone-from-store entry pruned");
+        assert_eq!(
+            plan,
+            ColdGcPlan {
+                delete: vec![],
+                gone: vec![f.clone()]
+            },
+            "a marked orphan the store no longer holds is reported gone"
+        );
+        assert!(
+            first_seen.contains_key(&f),
+            "a gone mark stays until the caller has evicted its caches"
+        );
+        let plan =
+            CayenneTableProvider::plan_cold_gc_deletions(&[], &empty, &mut first_seen, t0, grace);
+        assert_eq!(
+            plan.gone,
+            vec![f.clone()],
+            "a pass that stopped before dropping it reports it again"
+        );
+        first_seen.clear();
+
+        // Only marks are reported gone: a referenced file was never marked, so
+        // it is not reported when it leaves the store, while the orphan marked
+        // beside it is.
+        let g = url("s3://b/g.vortex");
+        let l = url("s3://b/l.vortex");
+        let live_l: HashSet<String> = [l.clone()].into_iter().collect();
+        CayenneTableProvider::plan_cold_gc_deletions(
+            &[g.clone(), l],
+            &live_l,
+            &mut first_seen,
+            t0,
+            grace,
+        );
+        let plan =
+            CayenneTableProvider::plan_cold_gc_deletions(&[], &live_l, &mut first_seen, t0, grace);
+        assert_eq!(
+            plan,
+            ColdGcPlan {
+                delete: vec![],
+                gone: vec![g]
+            }
+        );
+    }
+
+    /// The cold-tier GC mark registry drops a table's marks only once no
+    /// provider holds them and a day has passed since the last one released
+    /// them: a replacement provider's first pass then finds a table's marks
+    /// after a hand-over, and a dropped table's marks do not stay for the life
+    /// of the process. Each table's idle time is read on its own clock, so a
+    /// table whose clock runs ahead expires no other table's marks early. A
+    /// provider taking a table's marks checks their expiry itself, and passes
+    /// sweep the rest at most once per sweep interval.
+    #[test]
+    fn cold_gc_marks_expire_only_when_idle_and_unheld() {
+        let t0 = Instant::now();
+        let key = |table: &str| ColdGcMarksKey {
+            table_id: table.to_string(),
+            prefix_url: format!("s3://b/{table}/data/"),
+        };
+        let released = |released_at| ReleasedColdGcMarks {
+            marks: Arc::default(),
+            released_at,
+            clock: ColdGcClock::default(),
+        };
+        let kept = |registry: &ColdGcMarksRegistry| {
+            let mut kept: Vec<String> = registry
+                .held
+                .keys()
+                .chain(registry.released.keys())
+                .map(|key| key.table_id.clone())
+                .collect();
+            kept.sort();
+            kept
+        };
+        let mut registry = ColdGcMarksRegistry::default();
+        registry.released.insert(key("idle"), released(t0));
+        registry
+            .released
+            .insert(key("recent"), released(t0 + Duration::from_hours(1)));
+        // As recent by the time it was released, on a clock an hour ahead: a
+        // day idle at the first sweep.
+        let ahead = released(t0 + Duration::from_hours(1));
+        ahead.clock.set_ahead(Duration::from_hours(1));
+        registry.released.insert(key("ahead"), ahead);
+        registry.held.insert(
+            key("held"),
+            HeldColdGcMarks {
+                marks: Arc::default(),
+                holders: 1,
+            },
+        );
+
+        registry.expire_released(t0 + COLD_GC_MARKS_IDLE_EXPIRY);
+        let at_expiry = kept(&registry);
+        registry.expire_released(t0 + COLD_GC_MARKS_IDLE_EXPIRY + Duration::from_hours(1));
+        let an_hour_later = kept(&registry);
+
+        // Expired marks no sweep has reached are not handed over.
+        let stale = released(t0);
+        let stale_marks = Arc::clone(&stale.marks);
+        registry.released.insert(key("stale"), stale);
+        let taken = registry.hold(&key("stale"), t0 + COLD_GC_MARKS_IDLE_EXPIRY);
+        let stale_handed_over = Arc::ptr_eq(&taken, &stale_marks);
+
+        let swept_at = t0 + 2 * COLD_GC_MARKS_IDLE_EXPIRY;
+        registry.sweep_released(swept_at);
+        registry.released.insert(key("late"), released(t0));
+        let just_short_of_the_interval = COLD_GC_MARKS_SWEEP_INTERVAL
+            .checked_sub(Duration::from_secs(1))
+            .expect("the sweep interval is longer than a second");
+        registry.sweep_released(swept_at + just_short_of_the_interval);
+        let within_the_sweep_interval = kept(&registry);
+        registry.sweep_released(swept_at + COLD_GC_MARKS_SWEEP_INTERVAL);
+        let at_the_sweep_interval = kept(&registry);
+
+        assert_eq!(
+            (
+                at_expiry,
+                an_hour_later,
+                stale_handed_over,
+                within_the_sweep_interval,
+                at_the_sweep_interval
+            ),
+            (
+                vec!["held".to_string(), "recent".to_string()],
+                vec!["held".to_string()],
+                false,
+                vec!["held".to_string(), "late".to_string(), "stale".to_string()],
+                vec!["held".to_string(), "stale".to_string()],
+            ),
+            "(kept at a day after the first releases, an hour later, expired marks handed over, \
+             kept by a sweep within the interval, kept by the sweep at the interval)"
+        );
+    }
+
+    /// Every lease on a table shares its marks until the last one is released,
+    /// however long the holders go without a pass. The last release starts
+    /// their idle expiry, so a lease taken a day after their last pass but
+    /// less than a day after that release still finds them, and the last
+    /// release of empty marks removes the table's entry.
+    #[test]
+    fn cold_gc_marks_are_shared_while_any_lease_holds_them() {
+        let day = Duration::from_hours(24);
+        let key = ColdGcMarksKey {
+            table_id: "cold_gc_lease_holders".to_string(),
+            prefix_url: "s3://b/cold_gc_lease_holders/data/".to_string(),
+        };
+        let clock = ColdGcClock::default();
+        let first = ColdGcMarksLease::acquire(key.clone(), &clock);
+        let second = ColdGcMarksLease::acquire(key.clone(), &clock);
+        drop(first);
+        let third = ColdGcMarksLease::acquire(key.clone(), &clock);
+        let shared_after_a_release = Arc::ptr_eq(&second.marks, &third.marks);
+
+        clock.set_ahead(day + Duration::from_hours(1));
+        let fourth = ColdGcMarksLease::acquire(key.clone(), &clock);
+        let shared_a_day_later = Arc::ptr_eq(&second.marks, &fourth.marks);
+        second.marks.lock().insert(
+            "s3://b/cold_gc_lease_holders/data/o.vortex".to_string(),
+            clock.now(),
+        );
+        drop(second);
+        drop(third);
+
+        clock.set_ahead(2 * day + Duration::from_hours(2));
+        drop(fourth);
+        clock.set_ahead(3 * day + Duration::from_hours(1));
+        let fifth = ColdGcMarksLease::acquire(key.clone(), &clock);
+        let marked_after_the_release = fifth.marks.lock().len();
+        fifth.marks.lock().clear();
+        drop(fifth);
+        let entry_left = COLD_GC_MARKS.lock().marks(&key).is_some();
+
+        assert_eq!(
+            (
+                shared_after_a_release,
+                shared_a_day_later,
+                marked_after_the_release,
+                entry_left
+            ),
+            (true, true, 1, false),
+            "(shared after one of two leases goes, shared after a day without a pass, marks \
+             found 23 hours after the last release, entry left after the last release of empty \
+             marks)"
+        );
+    }
+
+    #[test]
+    fn cold_gc_delete_failed_message_names_the_dataset_the_object_and_the_fix() {
+        assert_eq!(
+            cold_gc_delete_failed_message(
+                "events",
+                "s3://lake/events-0190/data/p1/a.vortex",
+                &"AccessDenied"
+            ),
+            "Failed to delete unused datalake file `s3://lake/events-0190/data/p1/a.vortex` of \
+             accelerated dataset 'events', so it keeps using storage until a later cleanup pass \
+             deletes it. If the store refused the delete, grant delete permission \
+             (`s3:DeleteObject`) on `cayenne_datalake_location`. Cause: AccessDenied. See: \
+             https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    /// How a cold-tier GC delete ends, in the cache-eviction tests.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum ColdDeleteOutcome {
+        /// The store deletes the object and says so.
+        Confirmed,
+        /// The store deletes the object, and the response is lost.
+        ResponseLost,
+        /// The store refuses the delete, and still holds the object.
+        Refused,
+        /// The store refuses the delete, a scan lists the object again, and
+        /// then the object is removed, as a delete applied after it reported
+        /// failure is.
+        LandsLate,
+    }
+
+    /// Which provider runs the cold-tier GC pass after the failed or confirmed
+    /// delete, in the cache-eviction tests.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum NextColdGcPass {
+        /// The provider that issued the delete.
+        SameProvider,
+        /// A replacement opened on the same table after the first is closed
+        /// and dropped, as a reload's hand-over does.
+        Replacement,
     }
 
     #[tokio::test]
     async fn cold_gc_invalidates_segments_for_deleted_objects() {
+        check_cold_gc_evicts_caches_for_a_deleted_object(
+            ColdDeleteOutcome::Confirmed,
+            NextColdGcPass::SameProvider,
+        )
+        .await;
+    }
+
+    /// A GC delete that removed its object but lost the response evicts its
+    /// directory's listing at once and keeps the object's mark. The next pass,
+    /// whose listing no longer holds the object, evicts its segments and footer
+    /// and drops the mark: no pass after it lists the object, so none would.
+    #[tokio::test]
+    async fn cold_gc_evicts_caches_for_a_delete_whose_response_is_lost() {
+        check_cold_gc_evicts_caches_for_a_deleted_object(
+            ColdDeleteOutcome::ResponseLost,
+            NextColdGcPass::SameProvider,
+        )
+        .await;
+    }
+
+    /// A GC delete the store refused, with the object still there, keeps the
+    /// object's cached segments and footer: evicting them scans the process-wide
+    /// segment cache, which a store that refuses every delete, as one missing a
+    /// delete grant does, would cost on every pass. The GC keeps its mark, and a
+    /// later pass the store allows deletes the object and evicts them.
+    #[tokio::test]
+    async fn cold_gc_keeps_caches_for_a_delete_the_store_refused() {
+        check_cold_gc_evicts_caches_for_a_deleted_object(
+            ColdDeleteOutcome::Refused,
+            NextColdGcPass::SameProvider,
+        )
+        .await;
+    }
+
+    /// An object a refused GC delete removes later, after a scan listed its
+    /// directory again, has its segments, its footer and that listing evicted
+    /// by the next pass, whose listing no longer holds it. No pass after that
+    /// one lists the object, and a key-delete scan reading the stale listing
+    /// would fail to open it.
+    #[tokio::test]
+    async fn cold_gc_evicts_caches_for_a_delete_that_lands_late() {
+        check_cold_gc_evicts_caches_for_a_deleted_object(
+            ColdDeleteOutcome::LandsLate,
+            NextColdGcPass::SameProvider,
+        )
+        .await;
+    }
+
+    /// A delete whose response was lost leaves its object marked, and the
+    /// marks are the table's, not the provider's: a replacement's first pass,
+    /// after a hand-over, finds the object gone and evicts its segments and
+    /// footer. A replacement that started from no marks never would.
+    #[tokio::test]
+    async fn cold_gc_replacement_evicts_caches_for_a_delete_whose_response_is_lost() {
+        check_cold_gc_evicts_caches_for_a_deleted_object(
+            ColdDeleteOutcome::ResponseLost,
+            NextColdGcPass::Replacement,
+        )
+        .await;
+    }
+
+    /// A replacement's first pass, after a hand-over, evicts the segments,
+    /// footer and stale listing of an object a refused delete removed late.
+    #[tokio::test]
+    async fn cold_gc_replacement_evicts_caches_for_a_delete_that_lands_late() {
+        check_cold_gc_evicts_caches_for_a_deleted_object(
+            ColdDeleteOutcome::LandsLate,
+            NextColdGcPass::Replacement,
+        )
+        .await;
+    }
+
+    /// A replacement inherits an orphan's mark with its age, so its first pass
+    /// deletes an orphan whose delete the first provider's store refused,
+    /// instead of marking it again and waiting another grace.
+    #[tokio::test]
+    async fn cold_gc_replacement_deletes_an_orphan_whose_delete_was_refused() {
+        check_cold_gc_evicts_caches_for_a_deleted_object(
+            ColdDeleteOutcome::Refused,
+            NextColdGcPass::Replacement,
+        )
+        .await;
+    }
+
+    /// Runs one cold-tier GC pass, and returns how many `HEAD` requests it made.
+    async fn cold_gc_pass_heads(provider: &CayenneTableProvider, gated: &GatedColdStore) -> usize {
+        let before = gated.heads.load(Ordering::SeqCst);
+        provider.run_cold_tier_gc_tick().await;
+        gated.heads.load(Ordering::SeqCst) - before
+    }
+
+    async fn check_cold_gc_evicts_caches_for_a_deleted_object(
+        outcome: ColdDeleteOutcome,
+        next_pass: NextColdGcPass,
+    ) {
         use crate::metadata::ObjectStoreConfig;
         use object_store::memory::InMemory;
 
@@ -53305,13 +58270,14 @@ mod tests {
         catalog.init().await.expect("catalog initialized");
 
         let cold_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let gated = Arc::new(GatedColdStore::new(Arc::clone(&cold_store)));
         let cold_store_url =
             url::Url::parse("s3://cold-segment-cache").expect("cold object-store URL should parse");
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
             .with_cold_object_store(ObjectStoreConfig {
-                url: cold_store_url,
-                store: Arc::clone(&cold_store),
+                url: cold_store_url.clone(),
+                store: Arc::clone(&gated) as Arc<dyn ObjectStore>,
             })
             .create(CreateTableOptions {
                 table_name: "cold_gc_segment_cache".to_string(),
@@ -53421,44 +58387,186 @@ mod tests {
             entries_before_gc > 0,
             "the cold scan must populate the cache"
         );
+        // Footer-cache keys are object-store locations, so the orphan's footer
+        // is the entry whose key names it.
+        let footers = || {
+            ctx.runtime_env()
+                .cache_manager
+                .get_file_metadata_cache()
+                .list_entries()
+                .into_keys()
+                .filter(|path| path.as_ref().ends_with("/data/orphan.vortex"))
+                .count()
+        };
+        let footers_before_gc = footers();
+        assert!(
+            footers_before_gc > 0,
+            "the cold scan must cache the orphan's footer"
+        );
 
-        provider.run_cold_tier_gc_tick().await;
+        let mut gc_heads = cold_gc_pass_heads(&provider, &gated).await;
         assert!(
             cold_store.head(&cold_path).await.is_ok(),
             "the first GC observation only marks the orphan"
         );
-        provider.run_cold_tier_gc_tick().await;
-        assert!(
-            matches!(
-                cold_store.head(&cold_path).await,
-                Err(object_store::Error::NotFound { .. })
-            ),
-            "the second GC pass must physically delete the aged orphan"
+        let removed = matches!(
+            outcome,
+            ColdDeleteOutcome::Confirmed | ColdDeleteOutcome::ResponseLost
         );
-        assert_eq!(
-            provider
-                .context()
-                .file_format()
-                .segment_cache_entry_count()
-                .await,
-            Some(0),
-            "cold GC must evict every segment cached for the deleted object"
-        );
-        assert!(
-            listing_cache.get(&listing_key).is_none(),
-            "cold GC must evict the directory listing that named the deleted object"
-        );
+        gated
+            .lose_delete_responses
+            .store(outcome == ColdDeleteOutcome::ResponseLost, Ordering::SeqCst);
+        gated.refuse_deletes.store(!removed, Ordering::SeqCst);
+        gc_heads += cold_gc_pass_heads(&provider, &gated).await;
+        gated.lose_delete_responses.store(false, Ordering::SeqCst);
+        // A late delete is the store's own, so the GC's next pass must not
+        // carry it out.
+        gated
+            .refuse_deletes
+            .store(outcome == ColdDeleteOutcome::LandsLate, Ordering::SeqCst);
+        let marked = provider.cold_gc_marked();
+        let present = cold_store.head(&cold_path).await.is_ok();
+        let segments = provider
+            .context()
+            .file_format()
+            .segment_cache_entry_count()
+            .await;
+        let footers_after_gc = footers();
+        let listing_cached = listing_cache.get(&listing_key).is_some();
         let post_gc_plan = cold_listing
             .scan(&ctx.state(), None, &[], None)
             .await
             .expect("post-GC cold scan plan");
         let post_gc_rows: usize = collect(post_gc_plan, ctx.task_ctx())
             .await
-            .expect("post-GC cold scan must not reopen the deleted object")
+            .expect("post-GC cold scan must not reopen a deleted object")
             .iter()
             .map(RecordBatch::num_rows)
             .sum();
-        assert_eq!(post_gc_rows, 0, "the deleted orphan must not be relisted");
+        if outcome == ColdDeleteOutcome::LandsLate {
+            assert!(
+                listing_cache.get(&listing_key).is_some(),
+                "the post-GC scan must cache a listing that names the object"
+            );
+            cold_store
+                .delete(&cold_path)
+                .await
+                .expect("the late delete removes the object");
+        }
+        let provider = match next_pass {
+            NextColdGcPass::SameProvider => provider,
+            // The replacement shares the runtime environment, and the context,
+            // which stands in for the process-wide segment cache every
+            // provider's format shares outside unit tests.
+            NextColdGcPass::Replacement => {
+                provider.quiesce().await;
+                let context = Arc::clone(provider.context());
+                drop(provider);
+                CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+                    .with_context(context)
+                    .with_cold_object_store(ObjectStoreConfig {
+                        url: cold_store_url,
+                        store: Arc::clone(&gated) as Arc<dyn ObjectStore>,
+                    })
+                    .open("cold_gc_segment_cache")
+                    .await
+                    .expect("replacement provider opened")
+            }
+        };
+        gc_heads += cold_gc_pass_heads(&provider, &gated).await;
+        gated.refuse_deletes.store(false, Ordering::SeqCst);
+        let marked_after_next_pass = provider.cold_gc_marked();
+        let present_after_next_pass = cold_store.head(&cold_path).await.is_ok();
+        let segments_after_next_pass = provider
+            .context()
+            .file_format()
+            .segment_cache_entry_count()
+            .await;
+        let footers_after_next_pass = footers();
+        let listing_cached_after_next_pass = listing_cache.get(&listing_key).is_some();
+        // A scan of an empty directory caches no listing: the list-files cache
+        // stores nothing for an entry of size zero.
+        let (cached_segments, cached_footers) = (Some(entries_before_gc), footers_before_gc);
+        let expected = match outcome {
+            ColdDeleteOutcome::Confirmed => (
+                false,
+                Some(0),
+                0,
+                false,
+                0,
+                0,
+                1,
+                0,
+                false,
+                Some(0),
+                0,
+                false,
+            ),
+            ColdDeleteOutcome::ResponseLost => (
+                false,
+                cached_segments,
+                cached_footers,
+                false,
+                1,
+                0,
+                1,
+                0,
+                false,
+                Some(0),
+                0,
+                false,
+            ),
+            ColdDeleteOutcome::Refused => (
+                true,
+                cached_segments,
+                cached_footers,
+                false,
+                1,
+                2_000,
+                2,
+                0,
+                false,
+                Some(0),
+                0,
+                false,
+            ),
+            ColdDeleteOutcome::LandsLate => (
+                true,
+                cached_segments,
+                cached_footers,
+                false,
+                1,
+                2_000,
+                1,
+                0,
+                false,
+                Some(0),
+                0,
+                false,
+            ),
+        };
+        assert_eq!(
+            (
+                present,
+                segments,
+                footers_after_gc,
+                listing_cached,
+                marked,
+                post_gc_rows,
+                gated.deletes.load(Ordering::SeqCst),
+                marked_after_next_pass,
+                present_after_next_pass,
+                segments_after_next_pass,
+                footers_after_next_pass,
+                listing_cached_after_next_pass,
+            ),
+            expected,
+            "{outcome:?}, {next_pass:?}: (object present, segments cached, footers cached, \
+             listing cached, marked, rows a scan reads, deletes after the next pass, marked after \
+             it, present after it, segments cached after it, footers cached after it, listing \
+             cached after it)"
+        );
+        assert_eq!(gc_heads, 0, "a cold-tier GC pass issues no `HEAD` request");
     }
 
     #[tokio::test]
@@ -54583,14 +59691,14 @@ mod tests {
     /// the current-snapshot small-file subset rewrite (P1-1).
     #[test]
     fn subset_rewrite_eligibility_covers_all_gate_branches() {
-        // Happy path: key-delete, unsorted, no protected, proper subset ≥2.
+        // Happy path: key-delete, no whole-table layout, no protected, proper subset ≥2.
         assert!(subset_rewrite_eligibility(false, false, 0, 4, 10, false));
         // Minimum candidate size (exactly 2) with one unpicked file.
         assert!(subset_rewrite_eligibility(false, false, 0, 2, 3, false));
 
         // Position-delete tables must full-rewrite.
         assert!(!subset_rewrite_eligibility(true, false, 0, 4, 10, false));
-        // Sort columns need a full ordered rewrite.
+        // `cayenne_cluster_by` and inferred sort columns need the whole-table rewrite.
         assert!(!subset_rewrite_eligibility(false, true, 0, 4, 10, false));
         // Protected snapshots are leveled by the protected-subset path.
         assert!(!subset_rewrite_eligibility(false, false, 1, 4, 10, false));
@@ -55583,6 +60691,9 @@ mod tests {
             .manifest_rebuild_pending
             .store(false, std::sync::atomic::Ordering::Release);
         provider.rebuild_live_snapshot_manifests_if_admitted().await;
+        // The passes the held lock turned away were for the writes the caller is
+        // arranging; a quiet release asks for none of them.
+        provider.compaction_lock.record.lock().turned_away = false;
         drop(guard);
         provider
             .drain_in_flight_maintenance()
@@ -56052,6 +61163,7 @@ mod tests {
                     folded: folded.clone(),
                 },
                 None,
+                None,
             )
             .await
             .expect("fenced compaction commit succeeds");
@@ -56286,6 +61398,219 @@ mod tests {
         );
     }
 
+    /// A position-delete protected-snapshot merge that waits for the visibility
+    /// lock, which a write's publish holds, gives up when its table's maintenance
+    /// closes, so `quiesce` does not wait for that publish. The test holds every
+    /// publish, runs the trigger as a periodic tick does on a table with a merge
+    /// due, and quiesces the table once the merge's wait is pending, holding
+    /// `write_lock`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn quiesce_ends_a_position_merges_wait_for_a_held_publish() {
+        use super::super::compaction::CompactionRunner as _;
+
+        let table_name = "quiesce_ends_a_position_merge_wait";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            table_name,
+            ctx.runtime_env(),
+            VortexConfig {
+                deletion_mode: crate::metadata::DeletionMode::Position,
+                inline_max_rows: 0,
+                compaction_trigger_protected_snapshots: 2,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let schema = provider.table_schema();
+        let no_merge = provider.compaction_lock.write().await;
+        for i in 0..3i64 {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[i], &[i * 10]),
+            )
+            .await;
+        }
+        release_compaction_quiet(&provider, no_merge).await;
+        let protected_before = provider.protected_snapshot_ids();
+        let held = provider.hold_publications().await;
+        let (reached, reached_rx) = tokio::sync::oneshot::channel::<()>();
+        *provider.compaction_lock.position_visibility_hook.lock() = Some(Box::new(move || {
+            let _ = reached.send(());
+        }));
+        let periodic = provider.clone_for_write();
+        let pass = tokio::spawn(async move {
+            super::super::compaction::run_holding_compaction_permit(
+                periodic.run_compaction_trigger(),
+            )
+            .await
+        });
+        let reached = tokio::time::timeout(Duration::from_secs(10), reached_rx)
+            .await
+            .is_ok_and(|reached| reached.is_ok());
+        let write_lock_held_by_the_merge = provider.write_lock_arc().try_lock().is_err();
+        let quiesced = tokio::time::timeout(Duration::from_secs(10), provider.quiesce())
+            .await
+            .is_ok();
+        let write_lock_released = provider.write_lock_arc().try_lock().is_ok();
+        drop(held);
+        let pass = tokio::time::timeout(Duration::from_secs(10), pass)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+        assert_eq!(
+            (
+                protected_before.len(),
+                reached,
+                write_lock_held_by_the_merge,
+                quiesced,
+                write_lock_released,
+                pass,
+                provider.protected_snapshot_ids() == protected_before,
+                collect_id_value_pairs(&ctx, &provider, table_name).await,
+            ),
+            (
+                3,
+                true,
+                true,
+                true,
+                true,
+                Some(Ok(false)),
+                true,
+                vec![(0, 0), (1, 10), (2, 20)]
+            ),
+            "quiescing ends a position-delete merge's wait for a held publish, the \
+             merge releases `write_lock` and does not run, and every row stays"
+        );
+    }
+
+    /// `quiesce` waits for a compaction trigger a periodic tick runs, which sets
+    /// none of the flags the drain reads and holds no lock while it counts the
+    /// table's deletion vectors, and the close ends that count's catalog read.
+    /// The test runs the trigger as the tick does, holding a compaction permit,
+    /// parks it in that read, and quiesces the table; once the close has ended
+    /// the read, it holds the trigger again and checks that `quiesce` waits for
+    /// it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn quiesce_waits_for_a_periodic_pass_and_ends_its_catalog_read() {
+        use super::super::compaction::CompactionRunner as _;
+
+        const UNREAD_DELETION_VECTOR_COUNT: usize = 987_654;
+        let table_name = "quiesce_ends_a_periodic_count_read";
+        let ctx = SessionContext::new();
+        let (provider, _tmp) = seeded_key_rewrite_table(table_name, &ctx).await;
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let (parked, parked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let reading = Arc::new(AtomicBool::new(false));
+        let read_flag = Arc::clone(&reading);
+        *provider.compaction_lock.deletion_vector_count_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                struct EndsRead(Arc<AtomicBool>);
+                impl Drop for EndsRead {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                read_flag.store(true, Ordering::SeqCst);
+                let _ends = EndsRead(read_flag);
+                let _ = parked.send(());
+                let _ = release_rx.await;
+            })
+        }));
+        let (ended, ended_rx) = tokio::sync::oneshot::channel::<bool>();
+        let (resume, resume_rx) = tokio::sync::oneshot::channel::<()>();
+        let reading_at_end = Arc::clone(&reading);
+        *provider
+            .compaction_lock
+            .deletion_vector_count_ended_hook
+            .lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let _ = ended.send(reading_at_end.load(Ordering::SeqCst));
+                let _ = resume_rx.await;
+            })
+        }));
+        // From here only the trigger below records outcomes.
+        let _ = crate::provider::maintenance_metrics::recorded_compactions::take(table_name);
+        let periodic = provider.clone_for_write();
+        let pass = tokio::spawn(async move {
+            super::super::compaction::run_holding_compaction_permit(
+                periodic.run_compaction_trigger(),
+            )
+            .await
+        });
+        let parked = tokio::time::timeout(Duration::from_secs(10), parked_rx)
+            .await
+            .is_ok_and(|parked| parked.is_ok());
+        provider
+            .context
+            .set_key_deletion_vector_files(UNREAD_DELETION_VECTOR_COUNT);
+        let quiescing = provider.clone_for_write();
+        let mut quiesce = Box::pin(async move { quiescing.quiesce().await });
+        // The close ends the parked read; the trigger then holds at the seam.
+        let mut quiesced = false;
+        let reading_once_ended = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                ended = ended_rx => ended.ok(),
+                () = quiesce.as_mut() => {
+                    quiesced = true;
+                    None
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+        let waits_for_the_trigger = !quiesced
+            && tokio::time::timeout(Duration::from_millis(200), quiesce.as_mut())
+                .await
+                .is_err();
+        quiesced = quiesced || !waits_for_the_trigger;
+        let _ = resume.send(());
+        if !quiesced {
+            quiesced = tokio::time::timeout(Duration::from_secs(10), quiesce.as_mut())
+                .await
+                .is_ok();
+        }
+        let ticks_once_quiesced = provider.maintenance_ticks_running.load(Ordering::SeqCst);
+        let _ = release.send(());
+        let pass = tokio::time::timeout(Duration::from_secs(10), pass)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+        assert_eq!(
+            (
+                settled,
+                parked,
+                reading_once_ended,
+                waits_for_the_trigger,
+                quiesced,
+                ticks_once_quiesced,
+                pass,
+                provider.context.key_deletion_vector_files(),
+                crate::provider::maintenance_metrics::recorded_compactions::take(table_name),
+            ),
+            (
+                true,
+                true,
+                Some(false),
+                true,
+                true,
+                0,
+                Some(Ok(false)),
+                UNREAD_DELETION_VECTOR_COUNT,
+                // The bake's decline, recorded before the count; a pass that went
+                // on past the count would record its later steps' declines.
+                vec![(
+                    CompactionKind::Bake,
+                    CompactionOutcome::DeclinedBelowTrigger
+                )]
+            ),
+            "the close ends the periodic pass's catalog read, quiesce waits for the \
+             pass to return, and the count stays unchanged"
+        );
+    }
+
     /// `quiesce` returns only once a maintenance pass that was already running —
     /// here a full rewrite parked just before its commit, holding
     /// `compaction_lock` — has finished, so nothing of the old instance is still
@@ -56338,6 +61663,1010 @@ mod tests {
         assert_eq!(
             collect_id_value_pairs(&ctx, &provider, table_name).await,
             vec![(0, 0), (1, 10), (2, 20)]
+        );
+    }
+
+    /// `quiesce` waits for a cold-tier tick that passed its admission re-check
+    /// before the close. Its promotion and datalake merge also take
+    /// `compaction_lock`, which the drain's barrier waits for, but its GC holds
+    /// nothing the drain waits for, so without its running mark its deletes could
+    /// outlive the hand-over. The tick is parked just past that re-check, on a
+    /// table with no cold tier, so a released tick finds no work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quiesce_waits_for_a_running_cold_tier_tick() {
+        let table_name = "quiesce_waits_for_cold_tier_tick";
+        let ctx = SessionContext::new();
+        let (provider, _tmp) = seeded_key_rewrite_table(table_name, &ctx).await;
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        *provider.compaction_lock.cold_tier_tick_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let _ = parked_tx.send(());
+                let _ = release_rx.await;
+            })
+        }));
+        let ticking = provider.clone_for_write();
+        let tick = tokio::spawn(async move {
+            <CayenneTableProvider as super::super::compaction::ColdTierPromotionRunner>::run_cold_tier_promotion_tick(&ticking).await;
+        });
+        let parked = tokio::time::timeout(Duration::from_secs(10), parked_rx)
+            .await
+            .is_ok_and(|parked| parked.is_ok());
+        let ticks_while_parked = provider.maintenance_ticks_running.load(Ordering::SeqCst);
+        let quiescing = provider.clone_for_write();
+        let mut quiesce = Box::pin(async move { quiescing.quiesce().await });
+        let mut quiesced = tokio::time::timeout(Duration::from_millis(200), quiesce.as_mut())
+            .await
+            .is_ok();
+        let waited = !quiesced;
+        let _ = release_tx.send(());
+        if !quiesced {
+            quiesced = tokio::time::timeout(Duration::from_secs(10), quiesce.as_mut())
+                .await
+                .is_ok();
+        }
+        let ticks_once_quiesced = provider.maintenance_ticks_running.load(Ordering::SeqCst);
+        let returned = tokio::time::timeout(Duration::from_secs(10), tick)
+            .await
+            .is_ok_and(|joined| joined.is_ok());
+        assert_eq!(
+            (
+                parked,
+                ticks_while_parked,
+                waited,
+                quiesced,
+                returned,
+                ticks_once_quiesced
+            ),
+            (true, 1, true, true, true, 0),
+            "quiesce waits for the running cold-tier tick, and returns once it has"
+        );
+    }
+
+    /// A datalake store over `inner` that can hold a listing or one delete in
+    /// flight, or lose the response to each delete it carries out.
+    #[derive(Debug)]
+    struct GatedColdStore {
+        inner: Arc<dyn ObjectStore>,
+        /// While set, a listing's first page signals `listing_held` and never
+        /// answers.
+        hold_listings: std::sync::atomic::AtomicBool,
+        listing_held: Arc<tokio::sync::watch::Sender<bool>>,
+        /// Deletes issued so far, a held one included.
+        deletes: std::sync::atomic::AtomicUsize,
+        /// The delete, counted from one, that signals `delete_held` and then waits
+        /// for `release_delete` before it reaches the store; zero holds none.
+        hold_delete: std::sync::atomic::AtomicUsize,
+        delete_held: Arc<tokio::sync::watch::Sender<bool>>,
+        release_delete: Arc<tokio::sync::watch::Sender<bool>>,
+        /// While set, a delete removes its object and then fails, as one whose
+        /// response was lost does.
+        lose_delete_responses: std::sync::atomic::AtomicBool,
+        /// While set, a delete fails without removing its object, as one the
+        /// store refused does.
+        refuse_deletes: std::sync::atomic::AtomicBool,
+        /// While set, each delete, counted from one, signals its number on
+        /// `delete_waiting` and waits until `deletes_released` reaches it.
+        step_deletes: std::sync::atomic::AtomicBool,
+        delete_waiting: Arc<tokio::sync::watch::Sender<usize>>,
+        deletes_released: Arc<tokio::sync::watch::Sender<usize>>,
+        /// `HEAD` requests made so far.
+        heads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl GatedColdStore {
+        fn new(inner: Arc<dyn ObjectStore>) -> Self {
+            Self {
+                inner,
+                hold_listings: std::sync::atomic::AtomicBool::new(false),
+                listing_held: Arc::new(tokio::sync::watch::channel(false).0),
+                deletes: std::sync::atomic::AtomicUsize::new(0),
+                hold_delete: std::sync::atomic::AtomicUsize::new(0),
+                delete_held: Arc::new(tokio::sync::watch::channel(false).0),
+                release_delete: Arc::new(tokio::sync::watch::channel(false).0),
+                lose_delete_responses: std::sync::atomic::AtomicBool::new(false),
+                refuse_deletes: std::sync::atomic::AtomicBool::new(false),
+                step_deletes: std::sync::atomic::AtomicBool::new(false),
+                delete_waiting: Arc::new(tokio::sync::watch::channel(0).0),
+                deletes_released: Arc::new(tokio::sync::watch::channel(0).0),
+                heads: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl std::fmt::Display for GatedColdStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("GatedColdStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for GatedColdStore {
+        async fn put_opts(
+            &self,
+            location: &ObjectStorePath,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjectStorePath,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjectStorePath,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if options.head {
+                self.heads.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>> {
+            let issued = self.deletes.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.refuse_deletes.load(Ordering::SeqCst) {
+                return futures::StreamExt::boxed(futures::stream::once(async {
+                    Err(object_store::Error::Generic {
+                        store: "GatedColdStore",
+                        source: "AccessDenied".into(),
+                    })
+                }));
+            }
+            let this_one_held = issued == self.hold_delete.load(Ordering::SeqCst);
+            let lose = self.lose_delete_responses.load(Ordering::SeqCst);
+            let inner = Arc::clone(&self.inner);
+            let held = Arc::clone(&self.delete_held);
+            let mut release = self.release_delete.subscribe();
+            let stepped = self.step_deletes.load(Ordering::SeqCst);
+            let step_signal = Arc::clone(&self.delete_waiting);
+            let mut step_gate = self.deletes_released.subscribe();
+            futures::StreamExt::boxed(futures::StreamExt::flatten(futures::stream::once(
+                async move {
+                    if this_one_held {
+                        held.send_replace(true);
+                        let _ = release.wait_for(|released| *released).await;
+                    }
+                    if stepped {
+                        step_signal.send_replace(issued);
+                        let _ = step_gate.wait_for(|through| *through >= issued).await;
+                    }
+                    let results = inner.delete_stream(locations);
+                    if lose {
+                        futures::StreamExt::boxed(futures::StreamExt::map(results, |result| {
+                            result.and_then(|_| {
+                                Err(object_store::Error::Generic {
+                                    store: "GatedColdStore",
+                                    source: "the response to the delete was lost".into(),
+                                })
+                            })
+                        }))
+                    } else {
+                        results
+                    }
+                },
+            )))
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjectStorePath>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            if !self.hold_listings.load(Ordering::SeqCst) {
+                return self.inner.list(prefix);
+            }
+            let held = Arc::clone(&self.listing_held);
+            futures::StreamExt::boxed(futures::stream::once(async move {
+                held.send_replace(true);
+                std::future::pending::<object_store::Result<object_store::ObjectMeta>>().await
+            }))
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectStorePath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjectStorePath,
+            to: &ObjectStorePath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// A cold-tier table on an in-memory store, seen through a
+    /// [`GatedColdStore`], with a list-files cache and a GC grace of zero, and
+    /// `orphans` `.vortex` objects no manifest names in one datalake directory: a
+    /// first GC pass marks them and a second deletes them. Returns the store
+    /// itself, the orphans' paths and their directory's URL.
+    async fn cold_tier_table_with_orphans(
+        table_name: &str,
+        root: &str,
+        orphans: usize,
+    ) -> (
+        CayenneTableProvider,
+        Arc<GatedColdStore>,
+        Arc<dyn ObjectStore>,
+        Vec<ObjectStorePath>,
+        String,
+        tempfile::TempDir,
+    ) {
+        cold_tier_table_with_orphans_swept_every(table_name, root, orphans, 0).await
+    }
+
+    /// As [`cold_tier_table_with_orphans`], with a GC interval, and so a grace,
+    /// of `gc_interval_ms`.
+    async fn cold_tier_table_with_orphans_swept_every(
+        table_name: &str,
+        root: &str,
+        orphans: usize,
+        gc_interval_ms: u64,
+    ) -> (
+        CayenneTableProvider,
+        Arc<GatedColdStore>,
+        Arc<dyn ObjectStore>,
+        Vec<ObjectStorePath>,
+        String,
+        tempfile::TempDir,
+    ) {
+        use crate::metadata::ObjectStoreConfig;
+        use object_store::memory::InMemory;
+
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::default(),
+            runtime_env_with_list_files_cache(),
+        );
+        let temp_dir = tempfile::tempdir().expect("temp dir created");
+        let metadata_dir = temp_dir.path().join("metadata");
+        let data_dir = temp_dir.path().join("data");
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir created");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!(
+                "sqlite://{}/cayenne.db",
+                metadata_dir
+                    .to_str()
+                    .expect("metadata path should be UTF-8")
+            ))
+            .expect("catalog created"),
+        ) as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog initialized");
+        let inner = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let gated = Arc::new(GatedColdStore::new(Arc::clone(&inner)));
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .with_cold_object_store(ObjectStoreConfig {
+                url: url::Url::parse("s3://cold-gc-close").expect("cold object-store URL parses"),
+                store: Arc::clone(&gated) as Arc<dyn ObjectStore>,
+            })
+            .create(CreateTableOptions {
+                table_name: table_name.to_string(),
+                schema,
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: data_dir.to_string_lossy().into_owned(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    cold_tier_location: Some(format!("s3://cold-gc-close/{root}")),
+                    cold_tier_gc_interval_ms: gc_interval_ms,
+                    cold_tier_background_interval_ms: 3_600_000,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("cold-tier table created");
+        let segment = provider.table_metadata.datalake_dir_segment();
+        let mut paths = Vec::with_capacity(orphans);
+        for i in 0..orphans {
+            let path = ObjectStorePath::parse(format!("{root}/{segment}/data/orphan-{i}.vortex"))
+                .expect("orphan key parses");
+            inner
+                .put(&path, b"orphan".to_vec().into())
+                .await
+                .expect("put an orphan object");
+            paths.push(path);
+        }
+        let dir_url = format!("s3://cold-gc-close/{root}/{segment}/data/");
+        (provider, gated, inner, paths, dir_url, temp_dir)
+    }
+
+    /// Cache a listing of `paths` for the directory `dir_url`, as a key-delete
+    /// scan of it does, and return its cache key.
+    fn cache_cold_listing(
+        provider: &CayenneTableProvider,
+        dir_url: &str,
+        paths: &[ObjectStorePath],
+    ) -> TableScopedPath {
+        let key = TableScopedPath {
+            table: None,
+            path: ListingTableUrl::parse(dir_url)
+                .expect("datalake directory URL parses")
+                .prefix()
+                .clone(),
+        };
+        provider
+            .context()
+            .runtime_env()
+            .cache_manager
+            .get_list_files_cache()
+            .expect("list-files cache enabled")
+            .put(
+                &key,
+                CachedFileList::new(
+                    paths
+                        .iter()
+                        .map(|path| test_object_meta(path.as_ref(), 6))
+                        .collect(),
+                ),
+            );
+        key
+    }
+
+    fn cold_listing_cached(provider: &CayenneTableProvider, key: &TableScopedPath) -> bool {
+        provider
+            .context()
+            .runtime_env()
+            .cache_manager
+            .get_list_files_cache()
+            .expect("list-files cache enabled")
+            .get(key)
+            .is_some()
+    }
+
+    /// A stand-in for a parsed footer, so a test can cache a footer for an
+    /// object that holds no Vortex file.
+    #[derive(Debug)]
+    struct StubFooter;
+
+    impl datafusion_execution::cache::cache_manager::FileMetadata for StubFooter {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn memory_size(&self) -> usize {
+            64
+        }
+
+        fn extra_info(&self) -> datafusion_common::HashMap<String, String> {
+            datafusion_common::HashMap::default()
+        }
+    }
+
+    /// Cache a footer for each of `paths` in `provider`'s footer cache, as a
+    /// scan that opened them does.
+    fn cache_stub_footers(provider: &CayenneTableProvider, paths: &[ObjectStorePath]) {
+        use datafusion_execution::cache::cache_manager::CachedFileMetadataEntry;
+        let cache = provider
+            .context()
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        for path in paths {
+            cache.put(
+                path,
+                CachedFileMetadataEntry::new(
+                    test_object_meta(path.as_ref(), 6),
+                    Arc::new(StubFooter),
+                ),
+            );
+        }
+    }
+
+    /// How many of `paths` have a footer in `provider`'s footer cache: those
+    /// the store no longer holds, then those it still holds.
+    async fn footers_cached(
+        provider: &CayenneTableProvider,
+        store: &Arc<dyn ObjectStore>,
+        paths: &[ObjectStorePath],
+    ) -> (usize, usize) {
+        let cached: HashSet<ObjectStorePath> = provider
+            .context()
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache()
+            .list_entries()
+            .into_keys()
+            .collect();
+        let (mut gone, mut present) = (0, 0);
+        for path in paths.iter().filter(|path| cached.contains(*path)) {
+            if store.head(path).await.is_ok() {
+                present += 1;
+            } else {
+                gone += 1;
+            }
+        }
+        (gone, present)
+    }
+
+    /// How many of `paths` the store still holds.
+    async fn objects_present(store: &Arc<dyn ObjectStore>, paths: &[ObjectStorePath]) -> usize {
+        let mut present = 0;
+        for path in paths {
+            if store.head(path).await.is_ok() {
+                present += 1;
+            }
+        }
+        present
+    }
+
+    fn run_cold_tier_tick(provider: &CayenneTableProvider) -> tokio::task::JoinHandle<()> {
+        let ticking = provider.clone_for_write();
+        tokio::spawn(async move {
+            <CayenneTableProvider as super::super::compaction::ColdTierPromotionRunner>::run_cold_tier_promotion_tick(&ticking).await;
+        })
+    }
+
+    /// Closing maintenance ends a cold-tier GC whose listing of the datalake is
+    /// pending, which is most of a sweep's time on a large datalake: the tick
+    /// that runs the GC holds `quiesce`, so a listing that went on would hold a
+    /// dataset reload until it finished. The GC marks no orphan and deletes
+    /// nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quiesce_ends_a_cold_tier_gc_whose_listing_is_pending() {
+        let (provider, gated, inner, paths, _dir, _tmp) =
+            cold_tier_table_with_orphans("cold_gc_close_listing", "root", 3).await;
+        gated.hold_listings.store(true, Ordering::SeqCst);
+        let mut listing_held = gated.listing_held.subscribe();
+        let tick = run_cold_tier_tick(&provider);
+        let held =
+            tokio::time::timeout(Duration::from_secs(10), listing_held.wait_for(|held| *held))
+                .await
+                .is_ok_and(|held| held.is_ok());
+        let quiesced = tokio::time::timeout(Duration::from_secs(10), provider.quiesce())
+            .await
+            .is_ok();
+        let returned = tokio::time::timeout(Duration::from_secs(10), tick)
+            .await
+            .is_ok_and(|joined| joined.is_ok());
+        let marked = provider.cold_gc_marked();
+        assert_eq!(
+            (
+                held,
+                quiesced,
+                returned,
+                marked,
+                gated.deletes.load(Ordering::SeqCst),
+                objects_present(&inner, &paths).await,
+            ),
+            (true, true, true, 0, 0, 3),
+            "quiesce ends a GC whose listing is pending; it marks no orphan and deletes nothing"
+        );
+    }
+
+    /// `quiesce` waits for a cold-tier GC delete already issued, and the GC
+    /// issues no further one. A delete dropped at the close could land after the
+    /// hand-over, after the GC evicted its directory's listing. The deletes made
+    /// before the close still evict that listing, which a key-delete scan would
+    /// otherwise read and then fail to open a deleted object, and the deleted
+    /// objects' footers, which no later pass would evict: none lists or marks
+    /// them again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quiesce_waits_for_an_issued_cold_tier_gc_delete_and_stops_the_rest() {
+        let (provider, gated, inner, paths, dir, _tmp) =
+            cold_tier_table_with_orphans("cold_gc_close_deletes", "root", 3).await;
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_marked();
+        let listing = cache_cold_listing(&provider, &dir, &paths);
+        cache_stub_footers(&provider, &paths);
+        let footers_before = footers_cached(&provider, &inner, &paths).await;
+        gated.hold_delete.store(2, Ordering::SeqCst);
+        let mut delete_held = gated.delete_held.subscribe();
+        let tick = run_cold_tier_tick(&provider);
+        let held =
+            tokio::time::timeout(Duration::from_secs(10), delete_held.wait_for(|held| *held))
+                .await
+                .is_ok_and(|held| held.is_ok());
+        let present_while_held = objects_present(&inner, &paths).await;
+        let quiescing = provider.clone_for_write();
+        let mut quiesce = Box::pin(async move { quiescing.quiesce().await });
+        let mut quiesced = tokio::time::timeout(Duration::from_millis(300), quiesce.as_mut())
+            .await
+            .is_ok();
+        let waited = !quiesced;
+        let tick_pending_while_waited = !tick.is_finished();
+        gated.release_delete.send_replace(true);
+        if !quiesced {
+            quiesced = tokio::time::timeout(Duration::from_secs(10), quiesce.as_mut())
+                .await
+                .is_ok();
+        }
+        let returned = tokio::time::timeout(Duration::from_secs(10), tick)
+            .await
+            .is_ok_and(|joined| joined.is_ok());
+        let marked_after = provider.cold_gc_marked();
+        let deletes = gated.deletes.load(Ordering::SeqCst);
+        let present_after = objects_present(&inner, &paths).await;
+        let listing_cached = cold_listing_cached(&provider, &listing);
+        let footers_after = footers_cached(&provider, &inner, &paths).await;
+        assert_eq!(
+            (marked, footers_before, held, present_while_held),
+            (3, (0, 3), true, 2),
+            "premise: (the first pass marks every orphan, each footer is cached, the second \
+             delete is held, the first has removed its object)"
+        );
+        assert_eq!(
+            (
+                waited,
+                tick_pending_while_waited,
+                quiesced,
+                returned,
+                deletes,
+                present_after,
+                marked_after,
+                listing_cached,
+                footers_after,
+            ),
+            (true, true, true, true, 2, 1, 1, false, (0, 1)),
+            "quiesce waits for the issued delete, the GC issues no third one, and the \
+             directory's cached listing and the deleted objects' footers are evicted"
+        );
+    }
+
+    /// A cold-tier GC deletes an orphan whose key holds a character an object
+    /// store path escapes, here a `~` in the datalake root. It must delete the key
+    /// its listing returned: a re-encoded key does not exist, the store reports
+    /// it deleted, and the orphan stays, marked again by every pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cold_tier_gc_deletes_an_orphan_whose_key_holds_an_escaped_character() {
+        let (provider, gated, inner, paths, _dir, _tmp) =
+            cold_tier_table_with_orphans("cold_gc_escaped_key", "lake~archive", 1).await;
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_marked();
+        provider.run_cold_tier_gc_tick().await;
+        let marked_after = provider.cold_gc_marked();
+        assert_eq!(
+            (
+                marked,
+                gated.deletes.load(Ordering::SeqCst),
+                objects_present(&inner, &paths).await,
+                marked_after,
+            ),
+            (1, 1, 0, 0),
+            "the GC deletes the listed key of an orphan under a `~` root"
+        );
+    }
+
+    /// A cold-tier GC evicts a directory listing as soon as it knows the
+    /// listing may name an object that is gone, before it issues another
+    /// delete: an orphan found gone before the first delete, and each delete's
+    /// directory as soon as that delete returns. A delete can wait as long as
+    /// the store client's timeouts and retries allow, and a key-delete scan
+    /// reading the stale listing meanwhile would fail to open the object. Once
+    /// the pass leaves nothing marked, the registry drops the table's entry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cold_tier_gc_evicts_a_stale_listing_before_its_next_delete() {
+        let (provider, gated, inner, paths, dir, _tmp) =
+            cold_tier_table_with_orphans("cold_gc_listing_order", "root", 3).await;
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_marked();
+        // The first orphan goes behind the GC's back, as a late delete does,
+        // after a scan cached a listing that names it.
+        let listing = cache_cold_listing(&provider, &dir, &paths);
+        inner
+            .delete(&paths[0])
+            .await
+            .expect("remove the first orphan");
+        gated.step_deletes.store(true, Ordering::SeqCst);
+        let mut waiting = gated.delete_waiting.subscribe();
+        let ticking = provider.clone_for_write();
+        let tick = tokio::spawn(async move { ticking.run_cold_tier_gc_tick().await });
+        let first_out = tokio::time::timeout(
+            Duration::from_secs(10),
+            waiting.wait_for(|issued| *issued == 1),
+        )
+        .await
+        .is_ok_and(|waited| waited.is_ok());
+        let cached_at_first_delete = cold_listing_cached(&provider, &listing);
+        // A scan lists the directory again while the first delete is out.
+        let listing = cache_cold_listing(&provider, &dir, &paths[1..]);
+        gated.deletes_released.send_replace(1);
+        let second_out = tokio::time::timeout(
+            Duration::from_secs(10),
+            waiting.wait_for(|issued| *issued == 2),
+        )
+        .await
+        .is_ok_and(|waited| waited.is_ok());
+        let cached_at_second_delete = cold_listing_cached(&provider, &listing);
+        gated.deletes_released.send_replace(2);
+        let returned = tokio::time::timeout(Duration::from_secs(10), tick)
+            .await
+            .is_ok_and(|joined| joined.is_ok());
+        let entry_while_held = provider.cold_gc_marks_entry();
+        let key = provider.cold_gc_marks_key().expect("a datalake tier");
+        drop(provider);
+        let entry_once_dropped = COLD_GC_MARKS.lock().marks(&key).is_some();
+        assert_eq!(
+            (
+                marked,
+                first_out,
+                cached_at_first_delete,
+                second_out,
+                cached_at_second_delete,
+                returned,
+                gated.deletes.load(Ordering::SeqCst),
+                objects_present(&inner, &paths).await,
+                entry_while_held,
+                entry_once_dropped,
+            ),
+            (3, true, false, true, false, true, 2, 0, Some(0), false),
+            "the gone orphan's listing is evicted before the first delete, the first \
+             delete's before the second, the provider holds its drained marks, and they \
+             leave the registry once it is dropped"
+        );
+    }
+
+    /// A cold-tier GC pass cut short after planning, before it evicts a gone
+    /// orphan's caches, keeps the orphan's mark, so the next pass reports it
+    /// gone again and evicts its directory's listing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cold_tier_gc_pass_cut_short_leaves_a_gone_orphan_for_the_next() {
+        let (provider, gated, inner, paths, dir, _tmp) =
+            cold_tier_table_with_orphans("cold_gc_cut_short", "root", 2).await;
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_marked();
+        inner
+            .delete(&paths[0])
+            .await
+            .expect("remove the first orphan");
+        gated.step_deletes.store(true, Ordering::SeqCst);
+        let mut waiting = gated.delete_waiting.subscribe();
+        let ticking = provider.clone_for_write();
+        let tick = tokio::spawn(async move { ticking.run_cold_tier_gc_tick().await });
+        let out = tokio::time::timeout(
+            Duration::from_secs(10),
+            waiting.wait_for(|issued| *issued == 1),
+        )
+        .await
+        .is_ok_and(|waited| waited.is_ok());
+        tick.abort();
+        let cut_short = tick.await.is_err_and(|error| error.is_cancelled());
+        let marked_after_cut = provider.cold_gc_marked();
+        // A scan caches a listing that names the gone orphan.
+        let listing = cache_cold_listing(&provider, &dir, &paths);
+        gated.step_deletes.store(false, Ordering::SeqCst);
+        provider.run_cold_tier_gc_tick().await;
+        assert_eq!(
+            (
+                marked,
+                out,
+                cut_short,
+                marked_after_cut,
+                cold_listing_cached(&provider, &listing),
+                gated.deletes.load(Ordering::SeqCst),
+                objects_present(&inner, &paths).await,
+                provider.cold_gc_marked(),
+            ),
+            (2, true, true, 2, false, 2, 0, 0),
+            "the cut-short pass keeps the gone orphan's mark, and the next pass evicts its \
+             listing and deletes the other orphan"
+        );
+    }
+
+    /// A cold-tier GC pass stopped after one delete succeeded, before it evicts
+    /// that object's caches, leaves the object marked, so the next pass finds it
+    /// gone and evicts its footer: no later listing names it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cold_tier_gc_pass_cut_short_after_a_delete_leaves_its_caches_to_the_next() {
+        let (provider, gated, inner, paths, _dir, _tmp) =
+            cold_tier_table_with_orphans("cold_gc_cut_after_delete", "root", 2).await;
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_marked();
+        cache_stub_footers(&provider, &paths);
+        let footers_before = footers_cached(&provider, &inner, &paths).await;
+        gated.step_deletes.store(true, Ordering::SeqCst);
+        let mut waiting = gated.delete_waiting.subscribe();
+        let ticking = provider.clone_for_write();
+        let tick = tokio::spawn(async move { ticking.run_cold_tier_gc_tick().await });
+        let first_out = tokio::time::timeout(
+            Duration::from_secs(10),
+            waiting.wait_for(|issued| *issued == 1),
+        )
+        .await
+        .is_ok_and(|waited| waited.is_ok());
+        gated.deletes_released.send_replace(1);
+        // The second delete is issued only once the first has returned and the
+        // pass has handled its outcome.
+        let second_out = tokio::time::timeout(
+            Duration::from_secs(10),
+            waiting.wait_for(|issued| *issued == 2),
+        )
+        .await
+        .is_ok_and(|waited| waited.is_ok());
+        tick.abort();
+        let cut_short = tick.await.is_err_and(|error| error.is_cancelled());
+        let present_after_cut = objects_present(&inner, &paths).await;
+        gated.step_deletes.store(false, Ordering::SeqCst);
+        provider.run_cold_tier_gc_tick().await;
+        let footers_after = footers_cached(&provider, &inner, &paths).await;
+        assert_eq!(
+            (
+                marked,
+                footers_before,
+                first_out,
+                second_out,
+                cut_short,
+                present_after_cut
+            ),
+            (2, (0, 2), true, true, true, 1),
+            "premise: (the first pass marks both orphans, both footers are cached, the first \
+             delete runs, the second is issued, the pass is cut short there, one object is gone)"
+        );
+        assert_eq!(
+            (
+                footers_after,
+                objects_present(&inner, &paths).await,
+                provider.cold_gc_marked()
+            ),
+            ((0, 0), 0, 0),
+            "the next pass evicts the footer of the object the cut-short pass deleted, deletes \
+             the other, and leaves no mark"
+        );
+    }
+
+    /// A key-delete scan that listed a datalake directory before the GC deleted
+    /// its orphan can cache that listing after the GC evicted the directory,
+    /// while the GC waits on a delete in another directory. The pass evicts
+    /// every directory it touched once more after its last await, so the stale
+    /// listing does not outlive it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cold_tier_gc_evicts_a_listing_cached_during_a_later_delete() {
+        let (provider, gated, inner, mut paths, dir, _tmp) =
+            cold_tier_table_with_orphans("cold_gc_late_listing", "root", 1).await;
+        // A second orphan in a subdirectory, which the store lists after the
+        // first, so its delete comes second.
+        let segment = provider.table_metadata.datalake_dir_segment();
+        let other = ObjectStorePath::parse(format!("root/{segment}/data/z/orphan-z.vortex"))
+            .expect("orphan key parses");
+        inner
+            .put(&other, b"orphan".to_vec().into())
+            .await
+            .expect("put an orphan object");
+        paths.push(other);
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_marked();
+        gated.step_deletes.store(true, Ordering::SeqCst);
+        let mut waiting = gated.delete_waiting.subscribe();
+        let ticking = provider.clone_for_write();
+        let tick = tokio::spawn(async move { ticking.run_cold_tier_gc_tick().await });
+        let first_out = tokio::time::timeout(
+            Duration::from_secs(10),
+            waiting.wait_for(|issued| *issued == 1),
+        )
+        .await
+        .is_ok_and(|waited| waited.is_ok());
+        gated.deletes_released.send_replace(1);
+        let second_out = tokio::time::timeout(
+            Duration::from_secs(10),
+            waiting.wait_for(|issued| *issued == 2),
+        )
+        .await
+        .is_ok_and(|waited| waited.is_ok());
+        let first_deleted = objects_present(&inner, &paths[..1]).await == 0;
+        // The scan's listing, taken before the first delete, lands now.
+        let listing = cache_cold_listing(&provider, &dir, &paths[..1]);
+        gated.deletes_released.send_replace(2);
+        let returned = tokio::time::timeout(Duration::from_secs(10), tick)
+            .await
+            .is_ok_and(|joined| joined.is_ok());
+        assert_eq!(
+            (marked, first_out, second_out, first_deleted, returned),
+            (2, true, true, true, true),
+            "premise: (the first pass marks both orphans, the first delete runs and removes \
+             its object, the second is issued, the pass returns)"
+        );
+        assert_eq!(
+            (
+                cold_listing_cached(&provider, &listing),
+                objects_present(&inner, &paths).await,
+                provider.cold_gc_marked()
+            ),
+            (false, 0, 0),
+            "the listing cached while the second delete was out is evicted by the end of the pass"
+        );
+    }
+
+    /// A table whose GC runs a day or more apart, as `cold_tier_gc_interval_ms`
+    /// allows, keeps its marks from one pass to the next while its provider
+    /// lives, so an orphan marked by one pass is deleted by the next.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cold_tier_gc_run_a_day_apart_deletes_the_orphans_it_marked() {
+        let day = Duration::from_hours(24);
+        let (provider, _gated, inner, paths, _dir, _tmp) =
+            cold_tier_table_with_orphans_swept_every(
+                "cold_gc_a_day_apart",
+                "root",
+                1,
+                u64::try_from(day.as_millis()).expect("fits"),
+            )
+            .await;
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_marked();
+        provider
+            .cold_gc_clock
+            .set_ahead(day + Duration::from_mins(1));
+        provider.run_cold_tier_gc_tick().await;
+        assert_eq!(
+            (
+                marked,
+                objects_present(&inner, &paths).await,
+                provider.cold_gc_marked()
+            ),
+            (1, 0, 0),
+            "(the first pass marks the orphan, the store holds it after the pass a day later, \
+             marks left)"
+        );
+    }
+
+    /// A table whose GC runs a day or more apart can be handed over to a
+    /// replacement more than a day after its last pass. The marks its provider
+    /// held expire a day after that provider releases them, not a day after
+    /// the pass, so the replacement's first pass takes them over with their
+    /// ages and deletes the orphan they marked, rather than marking it again
+    /// for another grace.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replacement_takes_over_marks_released_more_than_a_day_after_their_last_pass() {
+        use crate::metadata::ObjectStoreConfig;
+
+        const NAME: &str = "cold_gc_released_a_day_later";
+        let day = Duration::from_hours(24);
+        let (provider, gated, inner, paths, _dir, _tmp) = cold_tier_table_with_orphans_swept_every(
+            NAME,
+            "root",
+            1,
+            u64::try_from(day.as_millis()).expect("fits"),
+        )
+        .await;
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_marked();
+        let later = day + Duration::from_hours(1);
+        provider.cold_gc_clock.set_ahead(later);
+        provider.quiesce().await;
+        let catalog = Arc::clone(provider.catalog());
+        let context = Arc::clone(provider.context());
+        let runtime_env = Arc::clone(context.runtime_env());
+        drop(provider);
+        let replacement = CayenneTableProviderBuilder::new(catalog, runtime_env)
+            .with_context(context)
+            .with_cold_object_store(ObjectStoreConfig {
+                url: url::Url::parse("s3://cold-gc-close").expect("cold object-store URL parses"),
+                store: Arc::clone(&gated) as Arc<dyn ObjectStore>,
+            })
+            .open(NAME)
+            .await
+            .expect("replacement provider opened");
+        replacement.cold_gc_clock.set_ahead(later);
+        replacement.run_cold_tier_gc_tick().await;
+        assert_eq!(
+            (
+                marked,
+                objects_present(&inner, &paths).await,
+                replacement.cold_gc_marked()
+            ),
+            (1, 0, 0),
+            "(the first provider's pass marks the orphan, the store holds it after the \
+             replacement's first pass, marks left)"
+        );
+    }
+
+    /// Two providers of one table that are dropped at the same time, as a
+    /// reload drops the provider it replaced while the replacement goes too,
+    /// still release the marks they held as their last holder: the marks
+    /// expire a day after that release, so a provider opened more than a day
+    /// after their last pass takes them over and deletes the orphan they
+    /// marked. The first provider's release finishes before the second's
+    /// begins, and its lease is dropped only after the second's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn providers_dropped_together_release_their_marks_to_the_next_provider() {
+        use crate::metadata::ObjectStoreConfig;
+
+        const NAME: &str = "cold_gc_dropped_together";
+        let day = Duration::from_hours(24);
+        let (first, gated, inner, paths, _dir, _tmp) = cold_tier_table_with_orphans_swept_every(
+            NAME,
+            "root",
+            1,
+            u64::try_from(day.as_millis()).expect("fits"),
+        )
+        .await;
+        let catalog = Arc::clone(first.catalog());
+        let context = Arc::clone(first.context());
+        let open = || {
+            CayenneTableProviderBuilder::new(
+                Arc::clone(&catalog),
+                Arc::clone(context.runtime_env()),
+            )
+            .with_context(Arc::clone(&context))
+            .with_cold_object_store(ObjectStoreConfig {
+                url: url::Url::parse("s3://cold-gc-close").expect("cold object-store URL parses"),
+                store: Arc::clone(&gated) as Arc<dyn ObjectStore>,
+            })
+            .open(NAME)
+        };
+        first.run_cold_tier_gc_tick().await;
+        let marked = first.cold_gc_marked();
+        let second = open().await.expect("second provider opened");
+        second.run_cold_tier_gc_tick().await;
+        let marked_by_both = (first.cold_gc_marked(), second.cold_gc_marked());
+
+        let later = day + Duration::from_hours(1);
+        first.cold_gc_clock.set_ahead(later);
+        second.cold_gc_clock.set_ahead(later);
+        first.quiesce().await;
+        second.quiesce().await;
+        let second_dropped = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::clone(&second_dropped);
+        first
+            .cold_gc_marks
+            .lock()
+            .as_mut()
+            .expect("the first provider's pass holds the marks")
+            .after_release = Some(Box::new(move || {
+            drop(second);
+            dropped.store(true, Ordering::SeqCst);
+        }));
+        drop(first);
+        let dropped_inside_the_first_release = second_dropped.load(Ordering::SeqCst);
+
+        let next = open().await.expect("next provider opened");
+        next.cold_gc_clock.set_ahead(later);
+        next.run_cold_tier_gc_tick().await;
+        assert_eq!(
+            (
+                marked,
+                marked_by_both,
+                dropped_inside_the_first_release,
+                objects_present(&inner, &paths).await,
+                next.cold_gc_marked()
+            ),
+            (1, (1, 1), true, 0, 0),
+            "(the first provider's pass marks the orphan, both providers share the mark, the \
+             second provider is dropped inside the first's release, the store holds it after \
+             the next provider's first pass, marks left)"
+        );
+    }
+
+    /// A provider holds its table's marks for as long as it lives, so a pass
+    /// that sweeps a large backlog of orphans gives back the marks' allocation
+    /// rather than keeping its peak until the provider is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_swept_backlog_gives_back_the_allocation_of_its_marks() {
+        const ORPHANS: usize = 1000;
+        let empty_table_room = COLD_GC_MARKS_SPARE_FACTOR * COLD_GC_MARKS_SPARE_FLOOR;
+        let (provider, _gated, inner, paths, _dir, _tmp) =
+            cold_tier_table_with_orphans("cold_gc_swept_backlog", "root", ORPHANS).await;
+        provider.run_cold_tier_gc_tick().await;
+        let marked = provider.cold_gc_marked();
+        let room_marked = provider.cold_gc_marks_capacity();
+        provider.run_cold_tier_gc_tick().await;
+        let room_swept = provider.cold_gc_marks_capacity();
+        assert_eq!(
+            (
+                marked,
+                room_marked > empty_table_room,
+                objects_present(&inner, &paths).await,
+                provider.cold_gc_marked(),
+                room_swept <= empty_table_room
+            ),
+            (ORPHANS, true, 0, 0, true),
+            "(the first pass marks every orphan, its marks hold more room than an empty table's, \
+             the store holds none after the second pass, marks left, the swept marks hold no more \
+             room than an empty table's: {room_swept} after {room_marked}, of {empty_table_room})"
         );
     }
 
@@ -57738,6 +64067,60 @@ mod tests {
             scanned_rows, expected_rows,
             "position-mode merge must preserve every visible row"
         );
+    }
+
+    #[test]
+    fn the_post_write_compaction_warning_names_the_table_its_impact_and_its_cause() {
+        assert_eq!(
+            post_write_compaction_failed_message("orders", &"Object store error: timed out", None),
+            "Failed to compact table 'orders' after a write, so queries read its unmerged files \
+             until a later compaction succeeds; compaction runs again after later writes. See \
+             https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: Object store \
+             error: timed out"
+        );
+        // An earlier change's outcome is unknown and the cause is another failure:
+        // the warning names what the table refuses and how it reloads.
+        for (refuses_queries, refused) in [
+            (false, "writes until it is reloaded"),
+            (true, "writes and queries until it reloads"),
+        ] {
+            let refusal = refused_until_reload(refuses_queries);
+            assert_eq!(
+                post_write_compaction_failed_message(
+                    "orders",
+                    &"Object store error: timed out",
+                    Some(refuses_queries)
+                ),
+                format!(
+                    "Failed to compact table 'orders' after a write, and the outcome of an \
+                     earlier change is unknown, so {refusal}. See \
+                     https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: Object \
+                     store error: timed out"
+                )
+            );
+            // The compaction's own commit is the unknown one: its error already
+            // names the refusal, so the warning names only what is refused.
+            let unresolved = unresolved_commit_error(
+                "orders".to_string(),
+                "a compaction",
+                &"connection reset",
+                &"timed out",
+                refuses_queries,
+            );
+            let warning =
+                post_write_compaction_failed_message("orders", &unresolved, Some(refuses_queries));
+            assert_eq!(
+                (warning.clone(), warning.matches(refusal).count()),
+                (
+                    format!(
+                        "Failed to compact table 'orders' after a write, so it refuses {refused}. \
+                         See https://spiceai.org/docs/components/data-accelerators/cayenne. \
+                         Cause: {unresolved}"
+                    ),
+                    1
+                )
+            );
+        }
     }
 
     #[test]
@@ -67217,6 +73600,76 @@ mod tests {
         assert_eq!(custom_writer, cores, "compaction-writer session");
     }
 
+    /// A delta whose stream lacks a nullable sort column is sorted as it is
+    /// written — the missing column filled with NULLs — so the file records the
+    /// order its rows are in, instead of failing the sink's order check.
+    #[tokio::test]
+    async fn a_delta_missing_a_sort_column_is_written_sorted() {
+        use arrow::array::Int64Array;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("k", DataType::Int64, true),
+        ]));
+        let ctx = SessionContext::new();
+        let (provider, _temp_dir) = create_cayenne_table_with_config(
+            "delta_missing_sort_column",
+            Arc::clone(&schema),
+            VortexConfig {
+                sort_columns: vec!["k".to_string(), "id".to_string()],
+                inline_max_rows: 0,
+                ..VortexConfig::default()
+            },
+            vec![],
+            ctx.runtime_env(),
+        )
+        .await;
+
+        let narrow = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&narrow),
+            vec![Arc::new(Int64Array::from(vec![5_i64, 1, 4, 2, 3]))],
+        )
+        .expect("batch");
+        let snapshot_id = provider.get_current_snapshot_id();
+        let (rows, _, _) = provider
+            .write_to_snapshot(
+                single_batch_stream(batch),
+                provider.target_file_size_bytes(),
+                &snapshot_id,
+                1,
+                None,
+                super::super::delta_encoding::WritePolicy::DELTA,
+            )
+            .await
+            .expect("the delta is sorted on the columns it is written with");
+        assert_eq!(rows, 5);
+
+        let plan = provider
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect("scan plan");
+        assert!(
+            plan.properties().output_ordering().is_some(),
+            "the delta's file records its order"
+        );
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("scan");
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+    }
+
     #[tokio::test]
     async fn test_declared_sort_order_does_not_serialize_an_unsorted_write() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
@@ -70562,6 +77015,7 @@ mod tests {
                 max_sequence: 0,
                 digest: None,
                 recorded_statistics: None,
+                partition_values: None,
             })
             .await
             .expect("seed a sentinel manifest row");
@@ -70741,6 +77195,7 @@ mod tests {
                     max_sequence: seq,
                     digest: None,
                     recorded_statistics: None,
+                    partition_values: None,
                 })
                 .await
                 .expect("upsert manifest row");
@@ -70808,6 +77263,7 @@ mod tests {
                     max_sequence: max_seq,
                     digest: None,
                     recorded_statistics: None,
+                    partition_values: None,
                 })
                 .await
                 .expect("upsert manifest row");
@@ -71011,6 +77467,7 @@ mod tests {
                         max_sequence: seq,
                         digest: None,
                         recorded_statistics: None,
+                        partition_values: None,
                     })
                     .await
                     .expect("pin manifest sequence");
@@ -72346,6 +78803,7 @@ mod tests {
                         max_sequence: seq,
                         digest: None,
                         recorded_statistics: None,
+                        partition_values: None,
                     })
                     .await
                     .expect("pin manifest sequence");
@@ -73272,21 +79730,471 @@ mod tests {
         );
     }
 
-    /// REGRESSION: the seq-prefix bake has the same above-fence hazard as the
-    /// size-tier subset pass — its older prefix can contain a snapshot whose
-    /// merge-on-read threshold exceeds the capped fence (a key updated at least
-    /// `BAKE_KEEP_RECENT_SNAPSHOTS` snapshots ago), and folding it retags that
-    /// key's live row at the fence, so scans re-apply the `(fence, threshold]`
-    /// supersede deletes and the row vanishes. The bake must stop its prefix at
-    /// the first above-fence input while a pending mem-tier delete caps the
-    /// fence, and still bake the eligible below-fence prefix.
-    #[tokio::test]
-    async fn bake_stops_prefix_at_first_input_above_delete_fence() {
+    /// What [`held_back_merge_fixture`] observed while it arranged its state.
+    type HeldBackSetup = (
+        usize,
+        (bool, usize),
+        Option<bool>,
+        Option<bool>,
+        (bool, usize, bool),
+    );
+
+    /// The setup [`held_back_merge_fixture`] arranges, as it observes it.
+    const HELD_BACK_SETUP: HeldBackSetup = (3, (true, 3), Some(true), Some(false), (true, 2, true));
+
+    /// A key-mode CDC upsert table whose protected-snapshot merge a delete still in
+    /// the mem tier holds back: three upserts of key 1, each its own protected
+    /// snapshot; a pending delete at the durable max caps the fence below the
+    /// newest snapshot's threshold, so the two older runs merge and the merged run
+    /// and the newest are then held back, with the merge's note set.
+    async fn held_back_merge_fixture(
+        name: &str,
+        ctx: &SessionContext,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn MetadataCatalog>,
+        TempDir,
+        HeldBackSetup,
+    ) {
+        held_back_merge_fixture_with(name, ctx, held_back_merge_config()).await
+    }
+
+    /// The table configuration of [`held_back_merge_fixture`].
+    fn held_back_merge_config() -> VortexConfig {
+        VortexConfig {
+            inline_max_rows: 0,
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            compaction_trigger_protected_snapshots: 2,
+            ..VortexConfig::default()
+        }
+    }
+
+    /// [`held_back_merge_fixture`] on a table with `config`.
+    async fn held_back_merge_fixture_with(
+        name: &str,
+        ctx: &SessionContext,
+        config: VortexConfig,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn MetadataCatalog>,
+        TempDir,
+        HeldBackSetup,
+    ) {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let (provider, catalog, tmp) =
+            create_cdc_upsert_table_with_vortex_config(name, ctx.runtime_env(), config).await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+
+        // Three upserts of one key, each its own protected snapshot, while the
+        // compaction lock keeps the write-driven pass from merging them.
+        let setup_guard = provider.compaction_lock.write().await;
+        for value in [10_i64, 20, 30] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[1], &[value]),
+            )
+            .await;
+        }
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected_count = 0;
+        for _ in 0..100 {
+            protected_count = provider.protected_snapshots.load_full().len();
+            if protected_count >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let durable_max = provider
+            .deletion_index_max_sequence()
+            .expect("the supersede deletes are durable");
+        let settled_after_writes = write_driven_maintenance_settles(&provider).await;
+        let protected_after_writes = provider.protected_snapshots.load_full().len();
+
+        let mut seg = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([999_i64]);
+        seg.stamp(durable_max);
+        let cur = provider.mem_tier.shard(0).load();
+        let next = cur.append_segment(Arc::new(vec![]), durable_max, seg, 0, 0, 0);
+        provider.mem_tier.shard(0).store(Arc::new(next));
+        let first = provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .ok();
+        let held_back = provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .ok();
+        // Nothing asks for a pass while the delete stays in the tier.
+        let settled_held_back = write_driven_maintenance_settles(&provider).await;
+        let protected_held_back = provider.protected_snapshots.load_full().len();
+        let noted = provider.merge_held_back_by_pending_delete.is_set();
+        (
+            provider,
+            catalog,
+            tmp,
+            (
+                protected_count,
+                (settled_after_writes, protected_after_writes),
+                first,
+                held_back,
+                (settled_held_back, protected_held_back, noted),
+            ),
+        )
+    }
+
+    /// A protected-snapshot merge held back by a delete still in the mem tier runs
+    /// once a checkpoint makes that delete durable, with no write after it: the
+    /// merge notes the runs it left, the checkpoint's clear of the tier, which
+    /// lifts the fence's cap, asks for the pass, and the pass's plan, holding
+    /// nothing back, retires the note.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_checkpoint_that_lifts_the_delete_fence_runs_the_merge_it_held_back() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, setup) =
+            held_back_merge_fixture("checkpoint_lifts_the_delete_fence", &ctx).await;
+
+        // The checkpoint makes the delete durable; nothing writes after it.
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let noted_after = provider.merge_held_back_by_pending_delete.is_set();
+        let pairs =
+            collect_id_value_pairs(&ctx, &provider, "checkpoint_lifts_the_delete_fence").await;
+        assert_eq!(
+            (setup, checkpointed, merged, (settled, noted_after), pairs),
+            (HELD_BACK_SETUP, Some(0), true, (true, false), vec![(1, 30)]),
+            "the merge the pending delete held back runs after the checkpoint without another write, retires the note, and the live row stays"
+        );
+    }
+
+    /// A pass that tries the compaction lock as a guard's release acts on the
+    /// record gets the lock: the guard releases the lock before it reads the
+    /// record, so no pass can be turned away by that guard after the record was
+    /// read and leave its refusal unread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pass_trying_the_compaction_lock_as_a_guard_releases_it_gets_it() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "pass_trying_the_lock_as_it_is_released",
+            ctx.runtime_env(),
+            VortexConfig::default(),
+        )
+        .await;
+        let let_in = Arc::new(AtomicBool::new(false));
+        {
+            let table = provider.clone_for_write();
+            let let_in = Arc::clone(&let_in);
+            *provider.compaction_lock.release_hook.lock() = Some(Box::new(move || {
+                let got = table.try_compaction_lock_exclusive().is_some();
+                let_in.store(got, Ordering::SeqCst);
+            }));
+        }
+        drop(provider.compaction_lock_exclusive().await);
+        assert_eq!(
+            (
+                let_in.load(Ordering::SeqCst),
+                *provider.compaction_lock.record.lock()
+            ),
+            (true, CompactionLockRecord::default()),
+            "the guard released the lock before it read the record, so the pass trying the lock then got it, and the record shows no hold and no refusal"
+        );
+    }
+
+    /// A held-back merge's pass that another pass turns away by holding
+    /// `compaction_lock` runs when that pass releases the lock: the lock records
+    /// the pass it turned away, and its release asks for the pass the note is
+    /// owed, so the runs merge with no further write or clear.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_merge_turned_away_by_the_compaction_lock_runs_when_it_is_released() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, setup) =
+            held_back_merge_fixture("held_back_merge_runs_at_the_lock_release", &ctx).await;
+
+        // Another pass holds the compaction lock while the checkpoint lifts the
+        // cap, so the pass its clear asks for gives up.
+        let other_pass = provider.compaction_lock_exclusive().await;
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let turned_away = (
+            settled,
+            provider.protected_snapshots.load_full().len(),
+            provider.merge_held_back_by_pending_delete.is_set(),
+            provider.compaction_lock.record.lock().turned_away,
+        );
+
+        // The other pass releases the lock; nothing writes or clears the tier.
+        drop(other_pass);
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let pairs =
+            collect_id_value_pairs(&ctx, &provider, "held_back_merge_runs_at_the_lock_release")
+                .await;
+        assert_eq!(
+            (
+                setup,
+                checkpointed,
+                turned_away,
+                (merged, settled_after),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                HELD_BACK_SETUP,
+                Some(0),
+                (true, 2, true, true),
+                (true, true),
+                false,
+                vec![(1, 30)]
+            ),
+            "the pass the lock turned away leaves the note, and the lock's release asks for the pass that merges the runs and retires it"
+        );
+    }
+
+    /// A seq-prefix bake the compaction lock turns away while another pass shares
+    /// it, as a datalake merge does, is asked for once the lock is free, and not
+    /// before: the write-driven pass's merge then shares the lock beside the
+    /// other pass, declines for the delete still in the mem tier, and releases its
+    /// share with the lock still held, so it asks for nothing. The pass makes one
+    /// attempt and settles, rather than asking for itself on every release of its
+    /// own share.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_bake_turned_away_by_a_sharer_is_asked_for_once_the_lock_is_free() {
+        use crate::provider::maintenance_metrics::{
+            CompactionKind, CompactionOutcome, recorded_compactions,
+        };
+
+        const NAME: &str = "bake_turned_away_by_a_sharer";
+        let bakes = || -> Vec<CompactionOutcome> {
+            recorded_compactions::take(NAME)
+                .into_iter()
+                .filter(|(kind, _)| *kind == CompactionKind::Bake)
+                .map(|(_, outcome)| outcome)
+                .collect()
+        };
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, setup) = held_back_merge_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                // The fixture's supersede deletes make the bake due.
+                bake_deletion_index_trigger: 1,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let _ = bakes();
+
+        // Another pass shares the lock, and the write-driven pass runs beside it.
+        let sharer = provider.compaction_lock_shared().await;
+        provider.schedule_post_write_compaction();
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let while_shared = (
+            settled,
+            bakes(),
+            provider.compaction_lock.record.lock().turned_away,
+        );
+
+        // The other pass releases the lock and leaves it free.
+        drop(sharer);
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let after = bakes();
+        assert_eq!(
+            (
+                setup,
+                while_shared,
+                (
+                    settled_after,
+                    after.len(),
+                    after.contains(&CompactionOutcome::DeclinedLockBusy)
+                ),
+                provider.compaction_lock.record.lock().turned_away,
+            ),
+            (
+                HELD_BACK_SETUP,
+                (true, vec![CompactionOutcome::DeclinedLockBusy], true),
+                (true, 1, false),
+                false,
+            ),
+            "the bake turned away beside the sharer is tried once while the lock stays shared, and once more, holding the lock, after the sharer leaves it free"
+        );
+    }
+
+    /// The pass a checkpoint asks for, while a running merge claims a protected
+    /// run, plans around the claim and declines, and the running merge then fails
+    /// and publishes nothing. The declining plan waits for the claims to clear, so
+    /// the release of the lock share the failed merge held asks for the pass
+    /// again, and the held-back runs merge with no further write or clear.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_declined_beside_a_claim_runs_when_the_claimant_releases_the_lock() {
+        const NAME: &str = "merge_declined_beside_a_claim";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, setup) = held_back_merge_fixture(NAME, &ctx).await;
+
+        // A running key-delete merge: its share of the lock, then its claim on the
+        // newest run.
+        let running_merge = provider.compaction_lock_shared().await;
+        let mut runs: Vec<String> = provider.protected_snapshot_ids().into_iter().collect();
+        runs.sort();
+        let newest = runs.last().cloned().expect("two runs");
+        let claim = ProtectedMergeClaimGuard::try_claim(
+            &provider.protected_merge_claims,
+            vec![newest],
+            0,
+            0,
+            None,
+            |_| true,
+        );
+        let claimed = claim.is_some();
+
+        // The checkpoint makes the pending delete durable, writing no row, and its
+        // clear asks for the pass, which plans around the claim and declines.
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let declined = (
+            settled,
+            provider.protected_snapshots.load_full().len(),
+            provider.merge_held_back_by_pending_delete.is_set(),
+        );
+
+        // The running merge fails: it drops its claim, then its share of the lock,
+        // and publishes nothing. Nothing writes or clears the tier.
+        drop(claim);
+        drop(running_merge);
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                claimed,
+                checkpointed,
+                declined,
+                (merged, settled_after),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                HELD_BACK_SETUP,
+                true,
+                Some(0),
+                (true, 2, true),
+                (true, true),
+                false,
+                vec![(1, 30)]
+            ),
+            "the plan that declined beside the claim waits for it, and the release of the failed merge's share asks for the pass that merges the runs and retires the note"
+        );
+    }
+
+    /// A refusal the compaction lock records stays recorded until a release that
+    /// leaves the lock free finds a pass owed: a release while no held-back merge
+    /// is noted leaves it for a later release.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_stays_recorded_until_a_pass_is_owed() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "refusal_stays_until_a_pass_is_owed",
+            ctx.runtime_env(),
+            VortexConfig::default(),
+        )
+        .await;
+        let holder = provider.compaction_lock_exclusive().await;
+        let refused = provider.try_compaction_lock_shared().is_none();
+        drop(holder);
+        assert_eq!(
+            (
+                refused,
+                provider.merge_held_back_by_pending_delete.is_set(),
+                *provider.compaction_lock.record.lock()
+            ),
+            (
+                true,
+                false,
+                CompactionLockRecord {
+                    turned_away: true,
+                    ..CompactionLockRecord::default()
+                }
+            ),
+            "with no pass owed, the release leaves the lock free and the refusal recorded"
+        );
+    }
+
+    /// A merge plan's wait for running merges' claims stays recorded until the
+    /// release that finds them cleared also finds a pass owed: the release of the
+    /// last claimant's guard while no held-back merge is noted leaves the wait
+    /// for a later release.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wait_for_claims_stays_recorded_until_a_pass_is_owed() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "wait_for_claims_stays_until_a_pass_is_owed",
+            ctx.runtime_env(),
+            VortexConfig::default(),
+        )
+        .await;
+        // A running merge shares the lock and claims a run.
+        let running_merge = provider.compaction_lock_shared().await;
+        let claim = ProtectedMergeClaimGuard::try_claim(
+            &provider.protected_merge_claims,
+            vec!["run".to_string()],
+            0,
+            0,
+            None,
+            |_| true,
+        );
+        let claimed = claim.is_some();
+        // A plan that saw the claim declines and waits for it.
+        provider.wait_for_protected_merge_claims();
+        let waited = provider.protected_merge_claims.lock().is_waited_on();
+        // The running merge ends: its claim, then its share of the lock.
+        drop(claim);
+        drop(running_merge);
+        assert_eq!(
+            (
+                claimed,
+                waited,
+                provider.merge_held_back_by_pending_delete.is_set(),
+                provider.protected_merge_claims.lock().is_waited_on()
+            ),
+            (true, true, false, true),
+            "with no pass owed, the release that clears the last claim leaves the wait recorded"
+        );
+    }
+
+    /// Two protected-snapshot merges plan at once (key-delete merges share the
+    /// compaction lock): one that read the floor with no delete pending, and so
+    /// holds nothing back, publishes, and cannot retire the note another merge
+    /// made since, after it read a floor a new pending delete capped, so a clear
+    /// still asks for the pass that note is owed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_that_held_nothing_back_keeps_a_note_made_since_it_read_the_floor() {
         use arrow::datatypes::{DataType, Field, Schema};
 
         let ctx = SessionContext::new();
         let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
-            "bake_fence_exclusion",
+            "merge_keeps_a_newer_held_back_note",
             ctx.runtime_env(),
             VortexConfig {
                 inline_max_rows: 0,
@@ -73296,6 +80204,3569 @@ mod tests {
             },
         )
         .await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let setup_guard = provider.compaction_lock.write().await;
+        for value in [10_i64, 20, 30] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[1], &[value]),
+            )
+            .await;
+        }
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected = 0;
+        for _ in 0..100 {
+            protected = provider.protected_snapshots.load_full().len();
+            if protected >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let durable_max = provider
+            .deletion_index_max_sequence()
+            .expect("the supersede deletes are durable");
+        // The tier without and with a pending delete at the durable max, which
+        // caps the fence below the newest run.
+        let without_delete = provider.mem_tier.shard(0).load_full();
+        let mut seg = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([999_i64]);
+        seg.stamp(durable_max);
+        let with_delete =
+            Arc::new(without_delete.append_segment(Arc::new(vec![]), durable_max, seg, 0, 0, 0));
+
+        // A merge that reads the capped floor notes the newest run it holds back.
+        provider.mem_tier.shard(0).store(Arc::clone(&with_delete));
+        let checked = provider
+            .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Check)
+            .await
+            .is_ok();
+        let noted = provider.merge_held_back_by_pending_delete.is_set();
+        let original = provider.merge_held_back_by_pending_delete.observe();
+
+        // With the delete gone from the tier, a merge reads the floor, holds
+        // nothing back, and parks once it has chosen all three runs, before it
+        // sizes them.
+        provider
+            .mem_tier
+            .shard(0)
+            .store(Arc::clone(&without_delete));
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
+        let parked_tx = Arc::new(std::sync::Mutex::new(Some(parked_tx)));
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+            let parked = (step == "ProtectedMergeSizing")
+                .then(|| parked_tx.lock().expect("the sizing signal").take())
+                .flatten();
+            let mut released = release_rx.clone();
+            Box::pin(async move {
+                if let Some(parked) = parked {
+                    let _ = parked.send(());
+                    let _ = released.wait_for(|released| *released).await;
+                }
+            })
+        }));
+        let first = {
+            let table = provider.clone_for_write();
+            tokio::spawn(async move {
+                table
+                    .compact_protected_snapshots_subset(usize::MAX)
+                    .await
+                    .ok()
+            })
+        };
+        let parked = tokio::time::timeout(std::time::Duration::from_secs(10), parked_rx)
+            .await
+            .is_ok_and(|arrived| arrived.is_ok());
+        // The parked merge has not published, so the note it observed stands.
+        let while_parked = provider.merge_held_back_by_pending_delete.observe();
+
+        // A new delete caps the fence again, and a second merge, reading that
+        // floor, holds the newest run back and notes it.
+        provider.mem_tier.shard(0).store(Arc::clone(&with_delete));
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            provider.plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Merge),
+        )
+        .await
+        .ok()
+        .map(|planned| planned.is_ok());
+        let newer = provider.merge_held_back_by_pending_delete.observe();
+
+        // The first merge merges the three runs it chose and publishes.
+        let _ = release_tx.send(true);
+        let first_merged = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+        *provider.test_mem_tier_step_hook.lock() = None;
+        assert_eq!(
+            (
+                (protected, settled),
+                (checked, noted),
+                (parked, while_parked == original),
+                (second, newer != original && newer & 1 == 1),
+                first_merged,
+                provider.protected_snapshots.load_full().len(),
+                provider.merge_held_back_by_pending_delete.observe() == newer
+            ),
+            (
+                (3, true),
+                (true, true),
+                (true, true),
+                (Some(true), true),
+                Some(Some(true)),
+                1,
+                true
+            ),
+            "the merge that planned with nothing held back keeps the note it observed until it publishes, and then leaves the exact note the second merge made after it read the floor"
+        );
+    }
+
+    /// A merge plans from the runs no running merge claims. While a running merge
+    /// claims the run a pending delete holds back, a merge that holds nothing back
+    /// of the rest keeps the held-back note: when that running merge fails and
+    /// publishes nothing, a tombstone-only checkpoint, which lifts the cap and
+    /// writes no row, still asks for the pass, and the runs merge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_that_claims_hide_a_held_back_run_from_keeps_the_note() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        const NAME: &str = "merge_keeps_the_note_while_claims_hide_a_run";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            NAME,
+            ctx.runtime_env(),
+            VortexConfig {
+                inline_max_rows: 0,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                compaction_trigger_protected_snapshots: 2,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let setup_guard = provider.compaction_lock.write().await;
+        for value in [10_i64, 20, 30] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[1], &[value]),
+            )
+            .await;
+        }
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected = 0;
+        for _ in 0..100 {
+            protected = provider.protected_snapshots.load_full().len();
+            if protected >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let durable_max = provider
+            .deletion_index_max_sequence()
+            .expect("the supersede deletes are durable");
+        // A pending delete at the durable max caps the fence below the newest
+        // run, and a check notes the run it holds back.
+        let mut seg = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([999_i64]);
+        seg.stamp(durable_max);
+        let cur = provider.mem_tier.shard(0).load();
+        let next = cur.append_segment(Arc::new(vec![]), durable_max, seg, 0, 0, 0);
+        provider.mem_tier.shard(0).store(Arc::new(next));
+        let checked = provider
+            .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Check)
+            .await
+            .is_ok();
+        let noted = provider.merge_held_back_by_pending_delete.is_set();
+
+        // A running merge claims the newest run, the one the floor holds back. A
+        // merge then plans from the two older runs, which the floor holds back
+        // none of; it declines, since the running merge holds the lowest tier.
+        let mut runs: Vec<String> = provider.protected_snapshot_ids().into_iter().collect();
+        runs.sort();
+        let newest = runs.last().cloned().expect("three runs");
+        let running_merge = ProtectedMergeClaimGuard::try_claim(
+            &provider.protected_merge_claims,
+            vec![newest],
+            0,
+            0,
+            None,
+            |_| true,
+        );
+        let claimed = running_merge.is_some();
+        let planned_beside_it = provider
+            .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Merge)
+            .await
+            .is_ok();
+        let noted_beside_it = provider.merge_held_back_by_pending_delete.is_set();
+
+        // The running merge fails and publishes nothing. A checkpoint makes the
+        // pending delete durable, writing no row, and its clear lifts the cap.
+        drop(running_merge);
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                (protected, settled),
+                (checked, noted),
+                (claimed, planned_beside_it, noted_beside_it),
+                checkpointed,
+                (merged, settled_after),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                (3, true),
+                (true, true),
+                (true, false, true),
+                Some(0),
+                (true, true),
+                false,
+                vec![(1, 30)]
+            ),
+            "the merge beside the running merge's claim keeps the note, so after that merge fails the checkpoint's clear asks for the pass that merges the runs and retires the note"
+        );
+    }
+
+    /// A key-mode CDC upsert table with three protected runs of key 1, and a merge
+    /// check's note that a delete pending in the mem tier at the durable max holds
+    /// the newest run back. Returns the mem tier without that delete, which a test
+    /// stores to lift the cap with no clear of the tier and so no request for a
+    /// pass, and the protected-run count, whether the write-driven task settled,
+    /// whether the check planned, and the note.
+    async fn newest_run_held_back_fixture(
+        name: &str,
+        ctx: &SessionContext,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn MetadataCatalog>,
+        TempDir,
+        Arc<crate::provider::mem_tier::MemTier>,
+        (usize, bool, bool, bool),
+    ) {
+        newest_run_held_back_fixture_with(name, ctx, held_back_merge_config()).await
+    }
+
+    /// [`newest_run_held_back_fixture`] on a table with `config`.
+    async fn newest_run_held_back_fixture_with(
+        name: &str,
+        ctx: &SessionContext,
+        config: VortexConfig,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn MetadataCatalog>,
+        TempDir,
+        Arc<crate::provider::mem_tier::MemTier>,
+        (usize, bool, bool, bool),
+    ) {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let (provider, catalog, tmp) =
+            create_cdc_upsert_table_with_vortex_config(name, ctx.runtime_env(), config).await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let setup_guard = provider.compaction_lock.write().await;
+        for value in [10_i64, 20, 30] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[1], &[value]),
+            )
+            .await;
+        }
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected = 0;
+        for _ in 0..100 {
+            protected = provider.protected_snapshots.load_full().len();
+            if protected >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let durable_max = provider
+            .deletion_index_max_sequence()
+            .expect("the supersede deletes are durable");
+        let without_delete = provider.mem_tier.shard(0).load_full();
+        let mut seg = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([999_i64]);
+        seg.stamp(durable_max);
+        provider
+            .mem_tier
+            .shard(0)
+            .store(Arc::new(without_delete.append_segment(
+                Arc::new(vec![]),
+                durable_max,
+                seg,
+                0,
+                0,
+                0,
+            )));
+        let checked = provider
+            .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Check)
+            .await
+            .is_ok();
+        let noted = provider.merge_held_back_by_pending_delete.is_set();
+        (
+            provider,
+            catalog,
+            tmp,
+            without_delete,
+            (protected, settled, checked, noted),
+        )
+    }
+
+    /// What [`newest_run_held_back_fixture`] reports on success.
+    const NEWEST_RUN_HELD_BACK: (usize, bool, bool, bool) = (3, true, true, true);
+
+    /// A merge chooses its inputs while no merge claims any, and before it
+    /// claims them another merge claims one of them first. The merge declines at
+    /// admission and waits for the claims to clear, so the release of the lock
+    /// share the claiming merge held, after it fails and publishes nothing, asks
+    /// for the pass again, and the two runs the floor does not hold back merge
+    /// with no further write or clear, leaving the note for the run it does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_claimed_out_at_admission_runs_when_the_claimant_releases_the_lock() {
+        const NAME: &str = "merge_claimed_out_at_admission";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, _without_delete, setup) =
+            newest_run_held_back_fixture(NAME, &ctx).await;
+        let mut runs: Vec<String> = provider.protected_snapshot_ids().into_iter().collect();
+        runs.sort();
+
+        // The write-driven pass's merge parks once it has chosen the two older
+        // runs, before it sizes and claims them.
+        let (parked, at_the_sizing) = tokio::sync::oneshot::channel::<()>();
+        let parked = Arc::new(std::sync::Mutex::new(Some(parked)));
+        let (release, released) = tokio::sync::watch::channel(false);
+        *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+            let parked = (step == "ProtectedMergeSizing")
+                .then(|| parked.lock().expect("the sizing signal").take())
+                .flatten();
+            let mut released = released.clone();
+            Box::pin(async move {
+                if let Some(parked) = parked {
+                    let _ = parked.send(());
+                    let _ = released.wait_for(|released| *released).await;
+                }
+            })
+        }));
+        provider.schedule_post_write_compaction();
+        let sizing = tokio::time::timeout(std::time::Duration::from_secs(10), at_the_sizing)
+            .await
+            .is_ok_and(|signal| signal.is_ok());
+
+        // Meanwhile another merge shares the lock and claims the second-oldest run.
+        let running_merge = provider.compaction_lock_shared().await;
+        let claim = ProtectedMergeClaimGuard::try_claim(
+            &provider.protected_merge_claims,
+            vec![runs[1].clone()],
+            0,
+            0,
+            None,
+            |_| true,
+        );
+        let claimed = claim.is_some();
+        let _ = release.send(true);
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let declined = (settled, provider.protected_snapshots.load_full().len());
+
+        // The claiming merge fails: it drops its claim, then its share of the lock,
+        // and publishes nothing. Nothing writes or clears the tier.
+        drop(claim);
+        drop(running_merge);
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        *provider.test_mem_tier_step_hook.lock() = None;
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                (sizing, claimed),
+                declined,
+                (merged, settled_after),
+                provider.protected_snapshots.load_full().len(),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                (true, true),
+                (true, 3),
+                (true, true),
+                2,
+                true,
+                vec![(1, 30)]
+            ),
+            "the merge claimed out at admission waits for the claim, and the release of the failed claimant's share asks for the pass that merges the two older runs"
+        );
+    }
+
+    /// A merge plan that saw running merges' claims and declined, whose claims
+    /// cleared before it recorded its wait, asks for the pass itself: the release
+    /// that cleared the last claim may have read the record before the wait was
+    /// in it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wait_for_claims_that_already_cleared_asks_for_the_pass_itself() {
+        const NAME: &str = "wait_for_claims_already_cleared";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            newest_run_held_back_fixture(NAME, &ctx).await;
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let before = (settled, provider.protected_snapshots.load_full().len());
+
+        // A plan that saw claims, all gone by now, records its wait.
+        provider.wait_for_protected_merge_claims();
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                before,
+                (merged, settled_after),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                (true, 3),
+                (true, true),
+                false,
+                vec![(1, 30)]
+            ),
+            "the wait finds no claim left, so it asks for the pass, which merges the runs and retires the note"
+        );
+    }
+
+    /// A merge plan that chose among runs while a running merge held a claim, and
+    /// declined, asks for the pass itself when the claim cleared before the plan
+    /// recorded its wait: the claimant's release came first and found no wait to
+    /// answer. The runs the floor does not hold back then merge with no further
+    /// write or clear.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_plan_whose_claims_cleared_before_it_waited_asks_for_the_pass_itself() {
+        const NAME: &str = "plan_claims_cleared_before_it_waited";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, _without_delete, setup) =
+            newest_run_held_back_fixture(NAME, &ctx).await;
+        let mut runs: Vec<String> = provider.protected_snapshot_ids().into_iter().collect();
+        runs.sort();
+
+        // A running merge claims the oldest run, and a merge plans around it; it
+        // parks once it has read the floor, which holds the newest run back.
+        let claim = ProtectedMergeClaimGuard::try_claim(
+            &provider.protected_merge_claims,
+            vec![runs[0].clone()],
+            0,
+            0,
+            None,
+            |_| true,
+        );
+        let claimed = claim.is_some();
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        *provider.test_merge_floor_read_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let _ = parked_tx.send(());
+                let _ = release_rx.await;
+            })
+        }));
+        let plan = {
+            let table = provider.clone_for_write();
+            tokio::spawn(async move {
+                table
+                    .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Merge)
+                    .await
+                    .is_err()
+            })
+        };
+        let parked = tokio::time::timeout(std::time::Duration::from_secs(10), parked_rx)
+            .await
+            .is_ok_and(|arrived| arrived.is_ok());
+
+        // The running merge fails and drops its claim; its release, which would
+        // answer a recorded wait, has run already. The plan then declines.
+        drop(claim);
+        let _ = release_tx.send(());
+        let declined = tokio::time::timeout(std::time::Duration::from_secs(10), plan)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                (claimed, parked, declined),
+                (merged, settled),
+                provider.protected_snapshots.load_full().len(),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                (true, true, Some(true)),
+                (true, true),
+                2,
+                true,
+                vec![(1, 30)]
+            ),
+            "the plan that declined after the claim cleared asks for the pass itself, which merges the two runs the floor does not hold back"
+        );
+    }
+
+    /// The pass a checkpoint asks for, while a datalake merge shares the lock and
+    /// reserves the whole pass budget, plans with nothing held back and declines
+    /// for the budget the reservation holds. A reservation claims no run, but the
+    /// plan keeps the held-back note and waits for it, so the release of the
+    /// datalake merge's share, after it drops its reservation, asks for the pass,
+    /// and the runs merge with no further write or clear.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_declined_beside_a_reservation_runs_when_the_datalake_merge_releases_the_lock()
+    {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+        const NAME: &str = "merge_declined_beside_a_reservation";
+        // A finite pool, so merges have a pass budget for the reservation to hold.
+        let finite = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::new(GreedyMemoryPool::new(256 * 1024 * 1024)))
+                .build()
+                .expect("finite-pool runtime env"),
+        );
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), finite);
+        let (provider, _catalog, _tmp, _without_delete, setup) =
+            newest_run_held_back_fixture(NAME, &ctx).await;
+
+        // A datalake merge: its share of the lock, then its reservation of the
+        // whole pass budget.
+        let datalake = provider.compaction_lock_shared().await;
+        let budget = provider.protected_merge_input_budget_bytes();
+        let reservation = budget.and_then(|budget| {
+            ProtectedMergeClaimGuard::try_reserve(
+                &provider.protected_merge_claims,
+                budget,
+                Some(budget),
+            )
+        });
+        let reserved = reservation.is_some();
+
+        // The checkpoint makes the pending delete durable, writing no row, and its
+        // clear lifts the cap and asks for the pass, which declines for the budget.
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let declined = (
+            settled,
+            provider.protected_snapshots.load_full().len(),
+            provider.merge_held_back_by_pending_delete.is_set(),
+            provider.protected_merge_claims.lock().is_waited_on(),
+        );
+
+        // The datalake merge ends: it drops its reservation, then its share of the
+        // lock. Nothing writes or clears the tier.
+        drop(reservation);
+        drop(datalake);
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                reserved,
+                checkpointed,
+                declined,
+                (merged, settled_after),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                true,
+                Some(0),
+                (true, 3, true, true),
+                (true, true),
+                false,
+                vec![(1, 30)]
+            ),
+            "the plan that declined beside the reservation keeps the note and waits, and the release of the datalake merge's share asks for the pass that merges the runs and retires the note"
+        );
+    }
+
+    /// A merge that plans beside a datalake merge's reservation merges the
+    /// oldest runs the budget the reservation leaves can hold, and publishes. It
+    /// keeps the held-back note and waits for the reservation, which kept a run
+    /// out of it, so the release of the datalake merge's share, after it drops
+    /// its reservation, asks for the pass that merges the rest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_that_a_reservation_left_short_asks_for_the_rest_when_the_datalake_merge_releases_the_lock()
+     {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+        const NAME: &str = "merge_a_reservation_left_short";
+        // A finite pool, so merges have a pass budget for the reservation to hold.
+        let finite = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::new(GreedyMemoryPool::new(256 * 1024 * 1024)))
+                .build()
+                .expect("finite-pool runtime env"),
+        );
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), finite);
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            newest_run_held_back_fixture(NAME, &ctx).await;
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let mut runs: Vec<String> = provider.protected_snapshot_ids().into_iter().collect();
+        runs.sort();
+        let mut sizes = Vec::with_capacity(runs.len());
+        for run in &runs {
+            let files = provider
+                .list_snapshot_files_with_sizes(run)
+                .await
+                .expect("the run is sized");
+            sizes.push(files.iter().map(|(_, bytes)| *bytes).sum::<u64>());
+        }
+
+        // A datalake merge shares the lock and reserves all of the pass budget
+        // but the two oldest runs' bytes.
+        let datalake = provider.compaction_lock_shared().await;
+        let budget = provider.protected_merge_input_budget_bytes();
+        let reservation = budget.and_then(|budget| {
+            ProtectedMergeClaimGuard::try_reserve(
+                &provider.protected_merge_claims,
+                budget.saturating_sub(sizes[0] + sizes[1]),
+                Some(budget),
+            )
+        });
+        let reserved = reservation.is_some();
+
+        // A pass merges the two oldest runs beside it.
+        provider.schedule_post_write_compaction();
+        let settled_beside = write_driven_maintenance_settles(&provider).await;
+        let remaining: std::collections::HashSet<String> = provider.protected_snapshot_ids();
+        let beside = (
+            settled_beside,
+            remaining.len(),
+            remaining.contains(&runs[2]),
+            provider.merge_held_back_by_pending_delete.is_set(),
+            provider.protected_merge_claims.lock().is_waited_on(),
+        );
+
+        // The datalake merge ends: it drops its reservation, then its share of the
+        // lock. Nothing writes or clears the tier.
+        drop(reservation);
+        drop(datalake);
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                (settled, sizes.iter().all(|bytes| *bytes > 0), reserved),
+                beside,
+                (merged, settled_after),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                (true, true, true),
+                (true, 2, true, true, true),
+                (true, true),
+                false,
+                vec![(1, 30)]
+            ),
+            "the merge the reservation left short keeps the note and waits, and the release of the datalake merge's share asks for the pass that merges the rest and retires the note"
+        );
+    }
+
+    /// A merge plan that holds nothing back and declines for the runs themselves
+    /// (fewer runs than the trigger) retires the held-back note, since no pass is
+    /// owed for it; beside a running merge's reservation it keeps the note, since
+    /// the reservation may be what stopped it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plan_declining_for_the_runs_themselves_retires_the_note_unless_a_reservation_is_held()
+     {
+        const NAME: &str = "plan_declining_for_the_runs_retires_the_note";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) = newest_run_held_back_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                // Three runs never fill a tier.
+                compaction_trigger_protected_snapshots: 4,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+
+        let reservation =
+            ProtectedMergeClaimGuard::try_reserve(&provider.protected_merge_claims, 0, None);
+        let beside_reservation = (
+            reservation.is_some(),
+            matches!(
+                provider
+                    .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Merge)
+                    .await,
+                Err(ProtectedMergeDecline::TooFewRuns)
+            ),
+            provider.merge_held_back_by_pending_delete.is_set(),
+        );
+        drop(reservation);
+        let alone = (
+            matches!(
+                provider
+                    .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Merge)
+                    .await,
+                Err(ProtectedMergeDecline::TooFewRuns)
+            ),
+            provider.merge_held_back_by_pending_delete.is_set(),
+        );
+        assert_eq!(
+            (setup, beside_reservation, alone),
+            ((3, true, false, true), (true, true, true), (true, false)),
+            "the plan declining for too few runs keeps the note beside the reservation and retires it with none held"
+        );
+    }
+
+    /// A merge plan that drops a run it cannot size under a pass budget chose
+    /// without that run, so a decline then is not the runs' own, and the plan
+    /// keeps the held-back note even though it held nothing back and saw no
+    /// claim or reservation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plan_that_could_not_size_a_run_keeps_the_note() {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+        const NAME: &str = "plan_that_could_not_size_a_run";
+        // A finite pool, so the plan drops a run it cannot size.
+        let finite = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::new(GreedyMemoryPool::new(256 * 1024 * 1024)))
+                .build()
+                .expect("finite-pool runtime env"),
+        );
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), finite);
+        let (provider, _catalog, _tmp, without_delete, setup) = newest_run_held_back_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                // All three runs must fill the tier.
+                compaction_trigger_protected_snapshots: 3,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+        let budgeted = provider.protected_merge_input_budget_bytes().is_some();
+
+        // The oldest run's directory is a file for the plan's sizing, which then
+        // fails.
+        let mut runs: Vec<String> = provider.protected_snapshot_ids().into_iter().collect();
+        runs.sort();
+        let dir = provider.snapshot_dir_path_for(&runs[0]);
+        let aside = dir.with_extension("aside");
+        std::fs::rename(&dir, &aside).expect("move the oldest run's directory aside");
+        std::fs::write(&dir, b"").expect("a file in its place");
+        let declined = matches!(
+            provider
+                .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Merge)
+                .await,
+            Err(ProtectedMergeDecline::NoQualifyingTier { .. })
+        );
+        let noted = provider.merge_held_back_by_pending_delete.is_set();
+
+        // With the directory back, the three runs fill the tier.
+        std::fs::remove_file(&dir).expect("remove the file");
+        std::fs::rename(&aside, &dir).expect("move the directory back");
+        let restored = provider
+            .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Merge)
+            .await
+            .is_ok();
+        assert_eq!(
+            (setup, budgeted, (declined, noted), restored),
+            ((3, true, false, true), true, (true, true), true),
+            "the plan that could not size the oldest run declines without it and keeps the note"
+        );
+    }
+
+    /// A merge plan its caller limits to fewer runs than it could choose from
+    /// declines for that limit, not for the runs, so it keeps the held-back note
+    /// even though it held nothing back and saw no claim or reservation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plan_limited_to_fewer_runs_than_it_could_choose_keeps_the_note() {
+        const NAME: &str = "plan_limited_to_fewer_runs_keeps_the_note";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) = newest_run_held_back_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                // All three runs must fill the tier.
+                compaction_trigger_protected_snapshots: 3,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+
+        let limited = matches!(
+            provider
+                .plan_protected_snapshot_merge(2, MergePlanPurpose::Merge)
+                .await,
+            Err(ProtectedMergeDecline::TooFewRuns)
+        );
+        let kept = provider.merge_held_back_by_pending_delete.is_set();
+        let unlimited = provider
+            .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Merge)
+            .await
+            .is_ok();
+        assert_eq!(
+            (setup, (limited, kept), unlimited),
+            ((3, true, false, true), (true, true), true),
+            "the plan limited to two of three runs declines for too few runs and keeps the note"
+        );
+    }
+
+    /// A merge that plans beside a running merge's claim and merges the runs that
+    /// claim left it waits for the claims to clear only once it has claimed its
+    /// inputs: when the other claim clears first, it asks for no pass that would
+    /// run beside it and find its runs claimed, and the release of its own guard
+    /// asks for the pass that merges what is left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_beside_a_claim_waits_once_it_has_claimed_its_inputs() {
+        use crate::provider::maintenance_metrics::{CompactionKind, recorded_compactions};
+
+        const NAME: &str = "merge_beside_a_claim_waits_once_admitted";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            newest_run_held_back_fixture(NAME, &ctx).await;
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let _ = recorded_compactions::take(NAME);
+        let mut runs: Vec<String> = provider.protected_snapshot_ids().into_iter().collect();
+        runs.sort();
+
+        // A running merge in a higher tier claims the newest run.
+        let claim = ProtectedMergeClaimGuard::try_claim(
+            &provider.protected_merge_claims,
+            vec![runs[2].clone()],
+            5,
+            0,
+            None,
+            |_| true,
+        );
+        let claimed = claim.is_some();
+
+        // A merge plans beside it and parks while it sizes the two older runs, and
+        // again before it publishes.
+        let (sizing_tx, sizing_rx) = tokio::sync::oneshot::channel::<()>();
+        let sizing_tx = Arc::new(std::sync::Mutex::new(Some(sizing_tx)));
+        let (sized_tx, sized_rx) = tokio::sync::watch::channel(false);
+        *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+            let parked = (step == "ProtectedMergeSizing")
+                .then(|| sizing_tx.lock().expect("the sizing signal").take())
+                .flatten();
+            let mut sized = sized_rx.clone();
+            Box::pin(async move {
+                if let Some(parked) = parked {
+                    let _ = parked.send(());
+                    let _ = sized.wait_for(|sized| *sized).await;
+                }
+            })
+        }));
+        let (publishing_tx, publishing_rx) = tokio::sync::oneshot::channel::<()>();
+        let (publish_tx, publish_rx) = tokio::sync::oneshot::channel::<()>();
+        *provider.test_pre_publish_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let _ = publishing_tx.send(());
+                let _ = publish_rx.await;
+            })
+        }));
+        let merge = {
+            let table = provider.clone_for_write();
+            tokio::spawn(async move {
+                table
+                    .compact_protected_snapshots_subset(usize::MAX)
+                    .await
+                    .ok()
+            })
+        };
+        let sizing = tokio::time::timeout(std::time::Duration::from_secs(10), sizing_rx)
+            .await
+            .is_ok_and(|arrived| arrived.is_ok());
+
+        // The running merge's claim clears while the merge sizes its runs.
+        drop(claim);
+        let _ = sized_tx.send(true);
+        let publishing = tokio::time::timeout(std::time::Duration::from_secs(10), publishing_rx)
+            .await
+            .is_ok_and(|arrived| arrived.is_ok());
+        let settled_while_merging = write_driven_maintenance_settles(&provider).await;
+        let waits_on_its_claim = provider.protected_merge_claims.lock().is_waited_on();
+        let _ = publish_tx.send(());
+        let merged_two = tokio::time::timeout(std::time::Duration::from_secs(10), merge)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+        *provider.test_mem_tier_step_hook.lock() = None;
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let turned_away_by_claims = recorded_compactions::take(NAME)
+            .into_iter()
+            .filter(|(kind, outcome)| {
+                *kind == CompactionKind::ProtectedSubset
+                    && *outcome == CompactionOutcome::DeclinedLockBusy
+            })
+            .count();
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                settled,
+                claimed,
+                (
+                    sizing,
+                    publishing,
+                    settled_while_merging,
+                    waits_on_its_claim
+                ),
+                merged_two,
+                (merged, settled_after),
+                turned_away_by_claims,
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                true,
+                true,
+                (true, true, true, true),
+                Some(Some(true)),
+                (true, true),
+                0,
+                false,
+                vec![(1, 30)]
+            ),
+            "the merge beside the claim asks for no pass while it runs, and its release asks for the pass that merges the rest"
+        );
+    }
+
+    /// A guard's release reads whether a pass is owed only once it has released
+    /// the lock: a held-back note made while the guard still held the lock, after
+    /// the lock turned a pass away, is seen, so the release that leaves the lock
+    /// free asks for the merge, and the runs merge with no further write or clear.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_note_made_while_the_guard_holds_the_lock_is_seen_by_its_release() {
+        const NAME: &str = "note_made_before_the_unlock";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            newest_run_held_back_fixture(NAME, &ctx).await;
+        // The cap lifts with no clear of the tier, so nothing asks for a pass, and
+        // the note is retired, as a merge that held nothing back would.
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let note = Arc::clone(&provider.merge_held_back_by_pending_delete);
+        note.retire_if_unchanged(note.observe());
+        let before = (
+            settled,
+            provider.protected_snapshots.load_full().len(),
+            note.is_set(),
+        );
+
+        // A pass holds the lock alone and turns another away; the note is made
+        // while it still holds the lock.
+        let holder = provider.compaction_lock_exclusive().await;
+        let refused = provider.try_compaction_lock_shared().is_none();
+        *provider.compaction_lock.unlock_hook.lock() = Some(Box::new(move || note.note()));
+        drop(holder);
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                before,
+                refused,
+                (merged, settled_after),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                (true, 3, false),
+                true,
+                (true, true),
+                false,
+                vec![(1, 30)]
+            ),
+            "the release reads the note made before its unlock and asks for the pass that merges the runs and retires it"
+        );
+    }
+
+    /// A pass waiting for the compaction lock is counted from before it waits:
+    /// the release of the guard it queues behind asks for nothing while it waits,
+    /// and when it stops waiting without the lock, which leaves the lock free,
+    /// the end of its wait asks for the pass the lock turned away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pass_waiting_for_the_compaction_lock_leaves_the_refusal_to_the_end_of_its_wait() {
+        use crate::provider::maintenance_metrics::recorded_compactions;
+
+        const NAME: &str = "pass_waiting_for_the_compaction_lock";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            newest_run_held_back_fixture(NAME, &ctx).await;
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let _ = recorded_compactions::take(NAME);
+
+        // A test holds the lock shared outside the record, a pass shares it, and a
+        // pass that needs it alone is turned away.
+        let outside = provider
+            .compaction_lock
+            .try_read()
+            .expect("the lock is free");
+        let sharer = provider.compaction_lock_shared().await;
+        let refused = provider.try_compaction_lock_exclusive().is_none();
+
+        // A pass queues for the lock alone behind both.
+        let waiter = {
+            let table = provider.clone_for_write();
+            tokio::spawn(async move {
+                let _held = table.compaction_lock_exclusive().await;
+                std::future::pending::<()>().await;
+            })
+        };
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.compaction_lock.record.lock().waiting != 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+
+        // The sharer releases while the pass waits; no pass is asked for.
+        drop(sharer);
+        let settled_while_waiting = write_driven_maintenance_settles(&provider).await;
+        let while_waiting = (
+            settled_while_waiting,
+            recorded_compactions::take(NAME),
+            provider.protected_snapshots.load_full().len(),
+            *provider.compaction_lock.record.lock(),
+        );
+
+        // The waiting pass stops waiting, as when its task is dropped.
+        waiter.abort();
+        let _ = waiter.await;
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        drop(outside);
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                settled,
+                (refused, queued),
+                while_waiting,
+                (merged, settled_after),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                true,
+                (true, true),
+                (
+                    true,
+                    vec![],
+                    3,
+                    CompactionLockRecord {
+                        waiting: 1,
+                        turned_away: true,
+                        ..CompactionLockRecord::default()
+                    }
+                ),
+                (true, true),
+                false,
+                vec![(1, 30)]
+            ),
+            "the release while the pass waits asks for nothing, and the end of its wait asks for the pass that merges the runs beside the outside hold"
+        );
+    }
+
+    /// A guard released while the drain's final barrier waits behind it leaves
+    /// the refusal of a pass the lock turned away to the barrier, as to any pass
+    /// waiting for the lock; the barrier's release asks for that pass, and the
+    /// drain waits for it, so nothing runs once the drain returns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_drain_barrier_asks_for_a_pass_a_release_leaves_to_it() {
+        const NAME: &str = "drain_barrier_asks_for_a_pass_left_to_it";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            newest_run_held_back_fixture(NAME, &ctx).await;
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = write_driven_maintenance_settles(&provider).await;
+
+        // A pass shares the lock and another is turned away; the drain finds
+        // nothing scheduled and its barrier queues behind the sharer.
+        let sharer = provider.compaction_lock_shared().await;
+        let refused = provider.try_compaction_lock_exclusive().is_none();
+        let drain = {
+            let table = provider.clone_for_write();
+            tokio::spawn(async move { table.drain_in_flight_maintenance().await.is_ok() })
+        };
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.compaction_lock.try_read().is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+
+        // The sharer releases while the barrier waits.
+        drop(sharer);
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(30), drain)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+        let at_return = (
+            provider.detached_maintenance_scheduled(),
+            provider.protected_snapshots.load_full().len(),
+        );
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                (settled, refused, queued),
+                drained,
+                at_return,
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                (true, true, true),
+                Some(true),
+                (false, 1),
+                false,
+                vec![(1, 30)]
+            ),
+            "the barrier's release asks for the pass the sharer's release left to it, and the drain waits for that pass, which merges the runs"
+        );
+    }
+
+    /// A guard's release that left the lock free and is still asking for a pass
+    /// when the drain takes its barrier, after the drain found none scheduled,
+    /// holds the drain until it has asked; the drain then waits for the pass it
+    /// asked for, so nothing runs once the drain returns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_drain_waits_for_a_release_still_asking_for_a_pass() {
+        const NAME: &str = "drain_waits_for_a_release_still_asking";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            newest_run_held_back_fixture(NAME, &ctx).await;
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = write_driven_maintenance_settles(&provider).await;
+
+        // A pass shares the lock, and another is turned away.
+        let (shared_tx, shared_rx) = tokio::sync::oneshot::channel::<()>();
+        let (end_tx, end_rx) = tokio::sync::oneshot::channel::<()>();
+        let sharer = {
+            let table = provider.clone_for_write();
+            tokio::spawn(async move {
+                let held = table.compaction_lock_shared().await;
+                let _ = shared_tx.send(());
+                let _ = end_rx.await;
+                drop(held);
+            })
+        };
+        let holding = tokio::time::timeout(std::time::Duration::from_secs(10), shared_rx)
+            .await
+            .is_ok_and(|arrived| arrived.is_ok());
+        let refused = provider.try_compaction_lock_exclusive().is_none();
+
+        // The sharer's release leaves the lock free and takes the refusal, then
+        // stops before it asks for the pass until the test lets it go.
+        let (ask_tx, ask_rx) = std::sync::mpsc::channel::<()>();
+        *provider.compaction_lock.release_hook.lock() = Some(Box::new(move || {
+            let _ = ask_rx.recv_timeout(std::time::Duration::from_secs(30));
+        }));
+        let _ = end_tx.send(());
+        let asking = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !(provider.compaction_lock.is_asking()
+                && provider.compaction_lock.try_read().is_ok())
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+
+        // The drain finds nothing scheduled, takes and releases its barrier, and
+        // does not return while the release is still asking.
+        let mut drain = {
+            let table = provider.clone_for_write();
+            tokio::spawn(async move { table.drain_in_flight_maintenance().await.is_ok() })
+        };
+        let held_by_the_release =
+            tokio::time::timeout(std::time::Duration::from_millis(500), &mut drain)
+                .await
+                .is_err();
+        let _ = ask_tx.send(());
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(30), drain)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+        let _ = sharer.await;
+        let at_return = (
+            provider.detached_maintenance_scheduled(),
+            provider.protected_snapshots.load_full().len(),
+        );
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                settled,
+                (holding, refused, asking),
+                held_by_the_release,
+                drained,
+                at_return,
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                true,
+                (true, true, true),
+                true,
+                Some(true),
+                (false, 1),
+                false,
+                vec![(1, 30)]
+            ),
+            "the drain waits for the release still asking, then for the pass it asked for, which merges the runs"
+        );
+    }
+
+    /// A pass the drain's final barrier turns away while it holds the lock is
+    /// asked for by the barrier's release, as by any guard's, and the drain waits
+    /// for that pass, so it returns with no pass owed and none running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_drain_asks_for_a_pass_its_barrier_turned_away() {
+        const NAME: &str = "drain_asks_for_a_pass_its_barrier_turned_away";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            newest_run_held_back_fixture(NAME, &ctx).await;
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = write_driven_maintenance_settles(&provider).await;
+
+        // The drain finds nothing scheduled, and its barrier holds the lock until
+        // the test lets it go.
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        *provider.compaction_lock.barrier_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let _ = held_tx.send(());
+                let _ = release_rx.await;
+            })
+        }));
+        let drain = {
+            let table = provider.clone_for_write();
+            tokio::spawn(async move { table.drain_in_flight_maintenance().await.is_ok() })
+        };
+        let held = tokio::time::timeout(std::time::Duration::from_secs(10), held_rx)
+            .await
+            .is_ok_and(|arrived| arrived.is_ok());
+
+        // The barrier turns a pass away; then it is released.
+        let refused = provider.try_compaction_lock_shared().is_none();
+        let _ = release_tx.send(());
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(30), drain)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+        let at_return = (
+            provider.detached_maintenance_scheduled(),
+            provider.protected_snapshots.load_full().len(),
+            *provider.compaction_lock.record.lock(),
+        );
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                settled,
+                (held, refused),
+                drained,
+                at_return,
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                true,
+                (true, true),
+                Some(true),
+                (false, 1, CompactionLockRecord::default()),
+                false,
+                vec![(1, 30)]
+            ),
+            "the barrier's release asks for the pass it turned away, and the drain waits for that pass, which merges the runs"
+        );
+    }
+
+    /// A pass's wait for the compaction lock, dropped outside any Tokio runtime
+    /// after the lock turned a pass away, asks for that pass on the runtime the
+    /// table was opened on rather than panicking, and the runs merge.
+    #[test]
+    fn a_wait_dropped_outside_any_runtime_asks_for_the_pass_on_the_tables_runtime() {
+        use std::future::Future;
+
+        const NAME: &str = "wait_dropped_outside_any_runtime";
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("a runtime for the table");
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            runtime.block_on(newest_run_held_back_fixture(NAME, &ctx));
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = runtime.block_on(write_driven_maintenance_settles(&provider));
+
+        // A pass shares the lock, another is turned away, and a third queues for
+        // the lock alone.
+        let sharer = runtime.block_on(provider.compaction_lock_shared());
+        let refused = provider.try_compaction_lock_exclusive().is_none();
+        let mut wait = Box::pin(provider.compaction_lock_exclusive());
+        let waiting = runtime.block_on(std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(wait.as_mut().poll(cx).is_pending())
+        }));
+        // The sharer releases while the pass waits, which leaves the refusal to
+        // the end of that wait; then the waiting future is dropped on a thread
+        // outside any runtime.
+        drop(sharer);
+        let dropped = std::thread::scope(|scope| scope.spawn(move || drop(wait)).join().is_ok());
+        let merged = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while provider.protected_snapshots.load_full().len() > 1 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        });
+        let settled_after = runtime.block_on(write_driven_maintenance_settles(&provider));
+        let pairs = runtime.block_on(collect_id_value_pairs(&ctx, &provider, NAME));
+        assert_eq!(
+            (
+                setup,
+                settled,
+                (refused, waiting),
+                dropped,
+                (merged, settled_after),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                true,
+                (true, true),
+                true,
+                (true, true),
+                false,
+                vec![(1, 30)]
+            ),
+            "the wait dropped outside any runtime asks for the pass on the table's runtime, which merges the runs"
+        );
+    }
+
+    /// A pass asked for outside any runtime once the runtime the table was opened
+    /// on has shut down never runs, and leaves the write-driven compaction task
+    /// idle rather than claimed by a task that never started, which would turn
+    /// every later request away and hold a drain forever.
+    #[test]
+    fn a_pass_asked_for_after_the_tables_runtime_shut_down_leaves_the_task_idle() {
+        const NAME: &str = "pass_asked_after_the_runtime_shut_down";
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime for the table");
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            runtime.block_on(newest_run_held_back_fixture(NAME, &ctx));
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = runtime.block_on(write_driven_maintenance_settles(&provider));
+        let due = provider.post_write_compaction_due();
+        runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+
+        let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            provider.schedule_post_write_compaction();
+        }))
+        .is_ok();
+        assert_eq!(
+            (
+                setup,
+                (settled, due),
+                asked,
+                provider.post_write_compaction_state.load(Ordering::Acquire),
+                provider.protected_snapshots.load_full().len()
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                (true, true),
+                true,
+                COALESCED_TASK_IDLE,
+                3
+            ),
+            "the pass asked for after the runtime shut down never runs and leaves the task idle"
+        );
+    }
+
+    /// A pass's wait for the compaction lock, dropped outside any Tokio runtime
+    /// after the lock turned a pass away, skips that pass when the runtime the
+    /// table was opened on is a current-thread runtime that no thread is driving,
+    /// rather than spawning it there, where it would never run: the write-driven
+    /// task stays idle, and quiescing the table on another runtime returns.
+    #[test]
+    fn a_wait_dropped_outside_any_runtime_skips_the_pass_on_an_idle_current_thread_runtime() {
+        use std::future::Future;
+
+        const NAME: &str = "wait_dropped_beside_an_idle_current_thread_runtime";
+        let opened_on = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime for the table");
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, without_delete, setup) =
+            opened_on.block_on(newest_run_held_back_fixture(NAME, &ctx));
+        // The cap lifts with no clear of the tier, so nothing asks for a pass.
+        provider.mem_tier.shard(0).store(without_delete);
+        let settled = opened_on.block_on(write_driven_maintenance_settles(&provider));
+
+        // A pass shares the lock, another is turned away, and a third queues for
+        // the lock alone.
+        let sharer = opened_on.block_on(provider.compaction_lock_shared());
+        let refused = provider.try_compaction_lock_exclusive().is_none();
+        let mut wait = Box::pin(provider.compaction_lock_exclusive());
+        let waiting = opened_on.block_on(std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(wait.as_mut().poll(cx).is_pending())
+        }));
+        drop(sharer);
+        // From here no thread enters the opening runtime's `block_on`. The wait is
+        // dropped on a thread outside any runtime, with a pass owed.
+        let owed = provider.merge_held_back_by_pending_delete.is_set()
+            && provider.post_write_compaction_due();
+        let dropped = std::thread::scope(|scope| scope.spawn(move || drop(wait)).join().is_ok());
+        let task_after_drop = provider.post_write_compaction_state.load(Ordering::Acquire);
+        let refusal_kept = provider.compaction_lock.record.lock().turned_away;
+
+        let elsewhere = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("another runtime");
+        let quiesced = elsewhere.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), provider.quiesce())
+                .await
+                .is_ok()
+        });
+        assert_eq!(
+            (
+                setup,
+                settled,
+                (refused, waiting, owed),
+                dropped,
+                (task_after_drop, refusal_kept),
+                quiesced,
+                provider.protected_snapshots.load_full().len()
+            ),
+            (
+                NEWEST_RUN_HELD_BACK,
+                true,
+                (true, true, true),
+                true,
+                (COALESCED_TASK_IDLE, true),
+                true,
+                3
+            ),
+            "the wait dropped outside any runtime skips the pass rather than spawn it on the idle current-thread runtime, keeps the refusal for a later release, and the table quiesces"
+        );
+    }
+
+    /// A pending delete holds back runs in two size tiers. The pass the
+    /// checkpoint's clear asks for merges the lower tier only; while a pass is
+    /// still due it leaves the held-back note to the pass it asks for, which
+    /// merges the other tier, and the plan after that declines for the runs and
+    /// retires the note, with no further write, clear or tick.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_merge_that_leaves_another_tier_asks_for_the_pass_that_merges_it() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        const NAME: &str = "held_back_merge_leaves_another_tier";
+        const LARGE_ROWS: i64 = 40_000;
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            NAME,
+            ctx.runtime_env(),
+            held_back_merge_config(),
+        )
+        .await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        // Two large runs of the same keys, then two small ones. The values come
+        // from a fixed-seed xorshift generator, so the large runs do not
+        // compress into the lowest size tier.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            i64::from_ne_bytes(state.to_ne_bytes())
+        };
+        let ids: Vec<i64> = (1..=LARGE_ROWS).collect();
+        let first: Vec<i64> = ids.iter().map(|_| next()).collect();
+        let second: Vec<i64> = ids.iter().map(|_| next()).collect();
+        let setup_guard = provider.compaction_lock.write().await;
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &ids, &first)).await;
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &ids, &second),
+        )
+        .await;
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[1], &[10])).await;
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[2], &[20])).await;
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected = 0;
+        for _ in 0..100 {
+            protected = provider.protected_snapshots.load_full().len();
+            if protected >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let mut runs: Vec<(String, i64)> = provider
+            .protected_snapshots
+            .load_full()
+            .iter()
+            .map(|(id, threshold)| (id.clone(), *threshold))
+            .collect();
+        runs.sort();
+        let mut tiers = Vec::with_capacity(runs.len());
+        for (id, _) in &runs {
+            let bytes: u64 = provider
+                .list_snapshot_files_with_sizes(id)
+                .await
+                .expect("size a run")
+                .iter()
+                .map(|(_, bytes)| *bytes)
+                .sum();
+            tiers.push(protected_snapshot_size_tier(
+                bytes,
+                PROTECTED_TIER_BASE_BYTES,
+                PROTECTED_TIER_GROWTH,
+            ));
+        }
+        let thresholds: Vec<i64> = runs.iter().map(|(_, threshold)| *threshold).collect();
+
+        // A delete pending in the mem tier at the second run's threshold caps the
+        // fence below every run but the oldest, and a check notes the runs it
+        // holds back.
+        let floor = runs.get(1).map_or(0, |(_, threshold)| *threshold);
+        let mut seg =
+            crate::provider::mem_tier::SegmentTombstones::from_int64_keys([LARGE_ROWS + 1]);
+        seg.stamp(floor);
+        let cur = provider.mem_tier.shard(0).load();
+        let next_tier = cur.append_segment(Arc::new(vec![]), floor, seg, 0, 0, 0);
+        provider.mem_tier.shard(0).store(Arc::new(next_tier));
+        let checked = matches!(
+            provider
+                .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Check)
+                .await,
+            Err(ProtectedMergeDecline::AboveDeleteFence { .. })
+        );
+        let noted = provider.merge_held_back_by_pending_delete.is_set();
+
+        // The checkpoint makes the pending delete durable, writing no row, and its
+        // clear lifts the cap and asks for a pass. Nothing writes, clears or
+        // ticks after it.
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while provider.protected_snapshots.load_full().len() > 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let remaining = provider.protected_snapshot_ids();
+        let inputs_left = runs.iter().filter(|(id, _)| remaining.contains(id)).count();
+        // Every key holds the second large write's value but keys 1 and 2, which
+        // hold the small writes'.
+        let mut expected: Vec<(i64, i64)> =
+            ids.iter().copied().zip(second.iter().copied()).collect();
+        expected[0].1 = 10;
+        expected[1].1 = 20;
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                (protected, settled),
+                thresholds.windows(2).all(|pair| pair[0] < pair[1]),
+                tiers,
+                (checked, noted),
+                checkpointed,
+                (merged, settled_after),
+                (remaining.len(), inputs_left),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs.len(),
+                pairs == expected
+            ),
+            (
+                (4, true),
+                true,
+                vec![1, 1, 0, 0],
+                (true, true),
+                Some(0),
+                (true, true),
+                (2, 0),
+                false,
+                expected.len(),
+                true
+            ),
+            "the pass the clear asks for merges the small runs and asks for the pass that merges the large ones, after which the note is retired"
+        );
+    }
+
+    /// A pending delete holds back three small runs beside one large one. The
+    /// pass the checkpoint's clear asks for merges the small runs and leaves two,
+    /// fewer than a merge takes, while the large run's age keeps a pass due. The
+    /// merge retires the held-back note: the pass it would ask for skips the merge
+    /// before it plans, so nothing else would retire it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_merge_that_leaves_too_few_runs_retires_the_note_while_a_pass_stays_due() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        const NAME: &str = "held_back_merge_leaves_too_few_runs";
+        const LARGE_ROWS: i64 = 40_000;
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            NAME,
+            ctx.runtime_env(),
+            VortexConfig {
+                compaction_trigger_protected_snapshots: 3,
+                // Every run is due by age a millisecond after it is written.
+                compaction_trigger_snapshot_age_ms: 1,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        // One large run, then three small ones. The values come from a
+        // fixed-seed xorshift generator, so the large run does not compress into
+        // the lowest size tier.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            i64::from_ne_bytes(state.to_ne_bytes())
+        };
+        let ids: Vec<i64> = (1..=LARGE_ROWS).collect();
+        let large: Vec<i64> = ids.iter().map(|_| next()).collect();
+        let setup_guard = provider.compaction_lock.write().await;
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &ids, &large)).await;
+        for (id, value) in [(1_i64, 10_i64), (2, 20), (3, 30)] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[id], &[value]),
+            )
+            .await;
+        }
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected = 0;
+        for _ in 0..100 {
+            protected = provider.protected_snapshots.load_full().len();
+            if protected >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let mut runs: Vec<(String, i64)> = provider
+            .protected_snapshots
+            .load_full()
+            .iter()
+            .map(|(id, threshold)| (id.clone(), *threshold))
+            .collect();
+        runs.sort();
+        let mut tiers = Vec::with_capacity(runs.len());
+        for (id, _) in &runs {
+            let bytes: u64 = provider
+                .list_snapshot_files_with_sizes(id)
+                .await
+                .expect("size a run")
+                .iter()
+                .map(|(_, bytes)| *bytes)
+                .sum();
+            tiers.push(protected_snapshot_size_tier(
+                bytes,
+                PROTECTED_TIER_BASE_BYTES,
+                PROTECTED_TIER_GROWTH,
+            ));
+        }
+
+        // A delete pending in the mem tier at the second run's threshold caps the
+        // fence below every small run, and a check notes the runs it holds back.
+        let floor = runs.get(1).map_or(0, |(_, threshold)| *threshold);
+        let mut seg =
+            crate::provider::mem_tier::SegmentTombstones::from_int64_keys([LARGE_ROWS + 1]);
+        seg.stamp(floor);
+        let cur = provider.mem_tier.shard(0).load();
+        let next_tier = cur.append_segment(Arc::new(vec![]), floor, seg, 0, 0, 0);
+        provider.mem_tier.shard(0).store(Arc::new(next_tier));
+        let checked = matches!(
+            provider
+                .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::Check)
+                .await,
+            Err(ProtectedMergeDecline::AboveDeleteFence { .. })
+        );
+        let noted = provider.merge_held_back_by_pending_delete.is_set();
+
+        // The checkpoint makes the pending delete durable, writing no row, and its
+        // clear lifts the cap and asks for a pass. Nothing writes, clears or
+        // ticks after it.
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while provider.protected_snapshots.load_full().len() > 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let remaining = provider.protected_snapshot_ids();
+        let large_run_left = runs.first().is_some_and(|(id, _)| remaining.contains(id));
+        let small_runs_left = runs
+            .iter()
+            .skip(1)
+            .filter(|(id, _)| remaining.contains(id))
+            .count();
+        let due_by_age = matches!(
+            provider.protected_snapshot_maintenance_trigger(),
+            Some(SnapshotMaintenanceTrigger::ProtectedSnapshotAge { .. })
+        );
+        // Every key holds the large write's value but keys 1 to 3, which hold the
+        // small writes'.
+        let mut expected: Vec<(i64, i64)> =
+            ids.iter().copied().zip(large.iter().copied()).collect();
+        expected[0].1 = 10;
+        expected[1].1 = 20;
+        expected[2].1 = 30;
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                (protected, settled),
+                tiers,
+                (checked, noted),
+                checkpointed,
+                (merged, settled_after),
+                (remaining.len(), large_run_left, small_runs_left),
+                due_by_age,
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs.len(),
+                pairs == expected
+            ),
+            (
+                (4, true),
+                vec![1, 0, 0, 0],
+                (true, true),
+                Some(0),
+                (true, true),
+                (2, true, 0),
+                true,
+                false,
+                expected.len(),
+                true
+            ),
+            "the merge that leaves two runs, fewer than a merge takes, retires the note though the large run's age keeps a pass due"
+        );
+    }
+
+    /// A table with one large protected run and three small ones, the small runs
+    /// in the lowest size tier, a merge taking three runs, and every run due by
+    /// age a millisecond after it is written. Returns the large run's values.
+    async fn one_large_and_three_small_runs(
+        name: &str,
+        ctx: &SessionContext,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn MetadataCatalog>,
+        TempDir,
+        Vec<i64>,
+        usize,
+    ) {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        const LARGE_ROWS: i64 = 40_000;
+        let (provider, catalog, tmp) = create_cdc_upsert_table_with_vortex_config(
+            name,
+            ctx.runtime_env(),
+            VortexConfig {
+                compaction_trigger_protected_snapshots: 3,
+                compaction_trigger_snapshot_age_ms: 1,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        // Fixed-seed xorshift values, so the large run does not compress into the
+        // lowest size tier.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            i64::from_ne_bytes(state.to_ne_bytes())
+        };
+        let ids: Vec<i64> = (1..=LARGE_ROWS).collect();
+        let large: Vec<i64> = ids.iter().map(|_| next()).collect();
+        let setup_guard = provider.compaction_lock.write().await;
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &ids, &large)).await;
+        for (id, value) in [(1_i64, 10_i64), (2, 20), (3, 30)] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[id], &[value]),
+            )
+            .await;
+        }
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected = 0;
+        for _ in 0..100 {
+            protected = provider.protected_snapshots.load_full().len();
+            if protected >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        (provider, catalog, tmp, large, protected)
+    }
+
+    /// A merge that publishes leaving fewer runs than a merge takes, but as many as
+    /// a bake takes, leaves the bake that a delete held back owed its turn. The
+    /// pass the clear asked for found the compaction lock shared and its bake was
+    /// turned away; the merge beside the lock publishes and leaves five runs; the
+    /// release that leaves the lock free asks for the pass again, and the bake
+    /// runs with no write after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_that_leaves_too_few_runs_for_another_still_runs_the_bake_held_back() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        const NAME: &str = "merge_leaves_the_held_back_bake_owed";
+        const LARGE_ROWS: i64 = 40_000;
+        let ctx = SessionContext::new();
+        // A merge takes six runs, and a bake five: the newest three it keeps,
+        // and two to merge. Every run is due by age a millisecond after it is
+        // written, and any key tombstone makes a bake owed.
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            NAME,
+            ctx.runtime_env(),
+            VortexConfig {
+                compaction_trigger_protected_snapshots: 6,
+                compaction_trigger_snapshot_age_ms: 1,
+                bake_deletion_index_trigger: 1,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        // Fixed-seed xorshift values, so the large runs do not compress into the
+        // lowest size tier.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            i64::from_ne_bytes(state.to_ne_bytes())
+        };
+        let mut expected = std::collections::BTreeMap::<i64, i64>::new();
+        let setup_guard = provider.compaction_lock.write().await;
+        // Four large runs above the lowest size tier. Each writes key 1, so each
+        // after the first supersedes it and has a higher deletion threshold than
+        // the run before.
+        for run in 0..4_i64 {
+            let ids: Vec<i64> = std::iter::once(1)
+                .chain(run * LARGE_ROWS + 2..=(run + 1) * LARGE_ROWS)
+                .collect();
+            let values: Vec<i64> = ids.iter().map(|_| next()).collect();
+            expected.extend(ids.iter().copied().zip(values.iter().copied()));
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &ids, &values),
+            )
+            .await;
+        }
+        // Six one-row runs in the lowest size tier, each superseding key 2.
+        for value in 1..=6_i64 {
+            expected.insert(2, value);
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[2], &[value]),
+            )
+            .await;
+        }
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected = 0;
+        for _ in 0..100 {
+            protected = provider.protected_snapshots.load_full().len();
+            if protected >= 10 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let settled = write_driven_maintenance_settles(&provider).await;
+
+        // A delete still in the mem tier, of a key no run holds, caps the fence
+        // at the oldest run's threshold, so a bake takes the oldest run, stops at
+        // the second, and notes the run it held back.
+        let mut thresholds: Vec<i64> = provider
+            .protected_snapshots
+            .load_full()
+            .values()
+            .copied()
+            .collect();
+        thresholds.sort_unstable();
+        let pending_floor = thresholds[0] + 1;
+        let mut seg = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([-1_i64]);
+        seg.stamp(pending_floor);
+        let cur = provider.mem_tier.shard(0).load();
+        let next_shard = cur.append_segment(Arc::new(vec![]), pending_floor, seg, 0, 0, 0);
+        provider.mem_tier.shard(0).store(Arc::new(next_shard));
+        let held_back = provider.bake_seq_prefix_protected_snapshots().await.ok();
+        let after_held_back_bake = provider.protected_snapshots.load_full().len();
+
+        // The process-wide bake slot may be held by another table's bake in this
+        // process; after this many skips in a row, a trigger's bake waits for it.
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        // Another pass shares the compaction lock. A checkpoint makes the
+        // pending delete durable, writing no row, and its clear lifts the cap and
+        // asks for the pass, whose bake the shared lock turns away.
+        let sharer = provider.compaction_lock_shared().await;
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let settled_after_checkpoint = write_driven_maintenance_settles(&provider).await;
+        // A merge beside the sharer merges the six small runs into one, if the
+        // pass the clear asked for has not, and leaves five.
+        let merged = provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .is_ok();
+        let after_merge = (
+            provider.protected_snapshots.load_full().len(),
+            provider.compaction_lock.record.lock().turned_away,
+            provider.post_write_compaction_due(),
+        );
+
+        // The bake turned away by the lock took the slot first, which resets the
+        // skips; the pass the release asks for waits for the slot too.
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        // The sharer leaves the lock free; nothing writes.
+        drop(sharer);
+        let baked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() >= 5 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let expected: Vec<(i64, i64)> = expected.into_iter().collect();
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                (protected, settled),
+                (held_back, after_held_back_bake),
+                (checkpointed, settled_after_checkpoint, merged),
+                after_merge,
+                (baked, settled_after),
+                provider.protected_snapshots.load_full().len(),
+                pairs.len(),
+                pairs == expected
+            ),
+            (
+                (10, true),
+                (Some(false), 10),
+                (Some(0), true, true),
+                (5, true, true),
+                (true, true),
+                4,
+                expected.len(),
+                true
+            ),
+            "the merge that leaves five runs leaves the bake owed, and the sharer's release asks for the pass that bakes the two oldest runs, with every row kept"
+        );
+    }
+
+    /// A compaction trigger owed no bake, its deletion index below the bake's
+    /// trigger, retires the bake's held-back note it found: no bake can be owed
+    /// for it until the index grows, and a bake then reads the floor again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_trigger_owed_no_bake_retires_the_bake_note() {
+        const NAME: &str = "trigger_owed_no_bake_retires_the_bake_note";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, large, protected) =
+            one_large_and_three_small_runs(NAME, &ctx).await;
+        let settled = write_driven_maintenance_settles(&provider).await;
+        provider.bake_held_back_by_pending_delete.note();
+        let before = (
+            provider.bake_held_back_by_pending_delete.is_set(),
+            provider.pk_deletion_snapshot().delete_len()
+                < provider.context.effective_bake_deletion_index_trigger(),
+        );
+        let ran = crate::provider::compaction::CompactionRunner::run_compaction_trigger(&provider)
+            .await
+            .is_ok();
+        let mut expected: Vec<(i64, i64)> = (1..).zip(large.iter().copied()).collect();
+        expected[0].1 = 10;
+        expected[1].1 = 20;
+        expected[2].1 = 30;
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                (protected, settled),
+                before,
+                ran,
+                provider.bake_held_back_by_pending_delete.is_set(),
+                pairs == expected
+            ),
+            ((4, true), (true, true), true, false, true),
+            "a trigger whose deletion index is below the bake's trigger retires the bake note"
+        );
+    }
+
+    /// A compaction trigger that owes no bake keeps the bake's note while a
+    /// delete is still in the mem tier: that delete's checkpoint can add the
+    /// tombstones that make a bake owed, and its clear asks for the pass only
+    /// while the note is set. The pass that clear asks for, with no delete
+    /// pending, retires it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_trigger_owed_no_bake_keeps_the_bake_note_while_a_delete_is_pending() {
+        const NAME: &str = "trigger_owed_no_bake_keeps_the_note_while_a_delete_is_pending";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, snapshots) = bake_above_fence_fixture(NAME, &ctx).await;
+        let settled = write_driven_maintenance_settles(&provider).await;
+        provider.bake_held_back_by_pending_delete.note();
+        let before = (
+            provider.min_pending_mem_tier_delete_sequence().is_some(),
+            provider.pk_deletion_snapshot().delete_len()
+                < provider.context.effective_bake_deletion_index_trigger(),
+        );
+        let triggered =
+            crate::provider::compaction::CompactionRunner::run_compaction_trigger(&provider)
+                .await
+                .ok();
+        let kept = provider.bake_held_back_by_pending_delete.is_set();
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let after = (
+            provider.min_pending_mem_tier_delete_sequence(),
+            provider.bake_held_back_by_pending_delete.is_set(),
+        );
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                (settled, snapshots > 0),
+                before,
+                triggered.is_some(),
+                kept,
+                (checkpointed, settled_after),
+                after,
+                pairs
+            ),
+            (
+                (true, true),
+                (true, true),
+                true,
+                true,
+                (Some(0), true),
+                (None, false),
+                vec![(1, 20), (2, 300), (10, 111)]
+            ),
+            "a trigger owed no bake keeps the bake note while a delete is pending, and the pass after its checkpoint retires it"
+        );
+    }
+
+    /// A trigger that read the deletion index below the bake's trigger keeps
+    /// the bake note when a delete's checkpoint, between that read and the
+    /// retire, made a bake owed: it re-reads the index once it sees the tier
+    /// empty, since the checkpoint published its tombstones before emptying the
+    /// tier, and that checkpoint's clear asks for the pass only while the note
+    /// is set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_trigger_owed_no_bake_keeps_the_bake_note_a_checkpoint_made_owed() {
+        const NAME: &str = "trigger_owed_no_bake_keeps_the_note_a_checkpoint_made_owed";
+        const TRIGGER: usize = 5;
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, _snapshots) = bake_above_fence_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                bake_deletion_index_trigger: TRIGGER,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        // Two more pending deletes (unrelated keys) for the checkpoint to make
+        // durable.
+        let floor = provider
+            .min_pending_mem_tier_delete_sequence()
+            .expect("the fixture's pending delete");
+        let mut seg = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([-3_i64, -4]);
+        seg.stamp(floor);
+        let cur = provider.mem_tier.shard(0).load();
+        let next = cur.append_segment(Arc::new(vec![]), floor, seg, 0, 0, 0);
+        provider.mem_tier.shard(0).store(Arc::new(next));
+        let settled = write_driven_maintenance_settles(&provider).await;
+        provider.bake_held_back_by_pending_delete.note();
+        let observed = provider.bake_held_back_by_pending_delete.observe();
+        // The trigger reads the index below the bake's trigger and owes no bake.
+        let before = provider.pk_deletion_snapshot().delete_len();
+        let owed_as_read = before >= provider.context.effective_bake_deletion_index_trigger();
+        // A pass the clear asks for coalesces into one marked running, so only
+        // the retire below reads the note.
+        provider
+            .post_write_compaction_state
+            .store(COALESCED_TASK_RUNNING, Ordering::Release);
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let after = (
+            provider.mem_tier_holds_a_delete(),
+            provider.pk_deletion_snapshot().delete_len() >= TRIGGER,
+            provider.post_write_compaction_state.load(Ordering::Acquire)
+                == COALESCED_TASK_RUNNING_DIRTY,
+        );
+        provider.retire_bake_note_if_answered(
+            observed,
+            false,
+            true,
+            owed_as_read,
+            provider.context.effective_bake_deletion_index_trigger(),
+        );
+        let kept = provider.bake_held_back_by_pending_delete.is_set();
+        provider
+            .post_write_compaction_state
+            .store(COALESCED_TASK_IDLE, Ordering::Release);
+        assert_eq!(
+            (
+                settled,
+                before < TRIGGER,
+                owed_as_read,
+                checkpointed,
+                after,
+                kept
+            ),
+            (true, true, false, Some(0), (false, true, true), true),
+            "a retire after a checkpoint made a bake owed keeps the bake note"
+        );
+    }
+
+    /// The retire reads the mem tier before the deletion index, and a delete in
+    /// the tier keeps the note without the index being read: the seam between
+    /// the two reads, which would run a checkpoint that makes the delete durable
+    /// and crosses the bake's trigger, never runs. Read the other way round, the
+    /// index would be read before that checkpoint and the tier after it, and a
+    /// bake the checkpoint made owed would lose its note.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_retire_that_finds_a_delete_in_the_tier_keeps_the_bake_note_unread() {
+        const NAME: &str = "retire_finds_a_delete_in_the_tier";
+        const TRIGGER: usize = 5;
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, _snapshots) = bake_above_fence_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                bake_deletion_index_trigger: TRIGGER,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let floor = provider
+            .min_pending_mem_tier_delete_sequence()
+            .expect("the fixture's pending delete");
+        let mut seg = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([-3_i64, -4]);
+        seg.stamp(floor);
+        let cur = provider.mem_tier.shard(0).load();
+        let next = cur.append_segment(Arc::new(vec![]), floor, seg, 0, 0, 0);
+        provider.mem_tier.shard(0).store(Arc::new(next));
+        let settled = write_driven_maintenance_settles(&provider).await;
+        provider.bake_held_back_by_pending_delete.note();
+        let observed = provider.bake_held_back_by_pending_delete.observe();
+        let before = provider.pk_deletion_snapshot().delete_len();
+        // A pass the clear asks for coalesces into one marked running, so only
+        // the retire reads the note.
+        provider
+            .post_write_compaction_state
+            .store(COALESCED_TASK_RUNNING, Ordering::Release);
+        // The checkpoint runs between the retire's two reads, if the retire gets
+        // past its first.
+        let checkpointed = Arc::new(parking_lot::Mutex::new(None));
+        let table = provider.clone_for_write();
+        let result = Arc::clone(&checkpointed);
+        let runtime = tokio::runtime::Handle::current();
+        *provider.compaction_lock.bake_retire_hook.lock() = Some(Box::new(move || {
+            let outcome = tokio::task::block_in_place(|| {
+                runtime.block_on(async { table.checkpoint_mem_tier().await.ok() })
+            });
+            *result.lock() = Some(outcome);
+        }));
+        provider.retire_bake_note_if_answered(
+            observed,
+            false,
+            true,
+            false,
+            provider.context.effective_bake_deletion_index_trigger(),
+        );
+        let kept = provider.bake_held_back_by_pending_delete.is_set();
+        let hook_ran = checkpointed.lock().is_some();
+        provider.compaction_lock.bake_retire_hook.lock().take();
+        let after_checkpoint = if hook_ran {
+            checkpointed.lock().take().flatten()
+        } else {
+            provider.checkpoint_mem_tier().await.ok()
+        };
+        provider
+            .post_write_compaction_state
+            .store(COALESCED_TASK_IDLE, Ordering::Release);
+        assert_eq!(
+            (
+                settled,
+                before < TRIGGER,
+                kept,
+                hook_ran,
+                after_checkpoint,
+                provider.pk_deletion_snapshot().delete_len() >= TRIGGER
+            ),
+            (true, true, true, false, Some(0), true),
+            "the retire sees a delete in the tier before it reads the index, and keeps the note"
+        );
+    }
+
+    /// The retire reads the deletion index only after it finds no delete in the
+    /// mem tier: a delete that arrives after that read and whose checkpoint
+    /// crosses the bake's trigger before the index read is seen in the index, and
+    /// the note stays. An index read taken before the tier read, wherever the
+    /// seam sits after it, misses that checkpoint and retires the note.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_delete_checkpointed_after_the_retire_finds_the_tier_empty_keeps_the_bake_note() {
+        const NAME: &str = "delete_checkpointed_after_the_retire_finds_the_tier_empty";
+        const TRIGGER: usize = 5;
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, _snapshots) = bake_above_fence_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                bake_deletion_index_trigger: TRIGGER,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        // The fixture's pending delete made durable, so the retire finds the tier
+        // empty.
+        let emptied = provider.checkpoint_mem_tier().await.ok();
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let tier_empty = !provider.mem_tier_holds_a_delete();
+        let before = provider.pk_deletion_snapshot().delete_len();
+        let sequence = provider
+            .protected_snapshots
+            .load_full()
+            .values()
+            .copied()
+            .chain(provider.pk_deletion_snapshot().max_sequence_number())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        provider.bake_held_back_by_pending_delete.note();
+        let observed = provider.bake_held_back_by_pending_delete.observe();
+        // A pass the clear asks for coalesces into one marked running, so only
+        // the retire reads the note.
+        provider
+            .post_write_compaction_state
+            .store(COALESCED_TASK_RUNNING, Ordering::Release);
+        // Between the retire's two reads: a delete of two keys arrives and its
+        // checkpoint makes it durable.
+        let checkpointed = Arc::new(parking_lot::Mutex::new(None));
+        let table = provider.clone_for_write();
+        let result = Arc::clone(&checkpointed);
+        let runtime = tokio::runtime::Handle::current();
+        *provider.compaction_lock.bake_retire_hook.lock() = Some(Box::new(move || {
+            let mut seg =
+                crate::provider::mem_tier::SegmentTombstones::from_int64_keys([-3_i64, -4]);
+            seg.stamp(sequence);
+            let cur = table.mem_tier.shard(0).load();
+            let next = cur.append_segment(Arc::new(vec![]), sequence, seg, 0, 0, 0);
+            table.mem_tier.shard(0).store(Arc::new(next));
+            let outcome = tokio::task::block_in_place(|| {
+                runtime.block_on(async { table.checkpoint_mem_tier().await.ok() })
+            });
+            *result.lock() = Some(outcome);
+        }));
+        provider.retire_bake_note_if_answered(
+            observed,
+            false,
+            true,
+            false,
+            provider.context.effective_bake_deletion_index_trigger(),
+        );
+        let kept = provider.bake_held_back_by_pending_delete.is_set();
+        provider.compaction_lock.bake_retire_hook.lock().take();
+        let hook_outcome = checkpointed.lock().take();
+        provider
+            .post_write_compaction_state
+            .store(COALESCED_TASK_IDLE, Ordering::Release);
+        assert_eq!(
+            (
+                emptied,
+                settled,
+                tier_empty,
+                before < TRIGGER,
+                kept,
+                hook_outcome,
+                provider.pk_deletion_snapshot().delete_len() >= TRIGGER
+            ),
+            (Some(0), true, true, true, true, Some(Some(0)), true),
+            "a delete checkpointed after the retire finds the tier empty crosses the trigger \
+             before the index read, and the note stays"
+        );
+    }
+
+    /// The bake note asks for its pass when a bake is owed, with no pass due:
+    /// with fewer runs than a merge takes, the checkpoint that makes the held-back
+    /// delete durable pushes the deletion index to the bake's trigger, and its
+    /// clear asks for the bake, which runs with no write after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_bake_runs_after_its_checkpoint_with_no_pass_due() {
+        const NAME: &str = "held_back_bake_runs_with_no_pass_due";
+        // A merge takes 7 runs, so the bake leaves the newest 3 of the fixture's
+        // 6 and the pending delete holds back the third oldest.
+        const MERGE_TRIGGER: usize = 7;
+        const BAKE_TRIGGER: usize = 4;
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, snapshots) = bake_above_fence_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                compaction_trigger_protected_snapshots: MERGE_TRIGGER,
+                bake_deletion_index_trigger: BAKE_TRIGGER,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        // A second pending delete caps the fence at the oldest run, so the bake
+        // finds one run below it, declines, and notes the runs the deletes hold
+        // back. Maintenance runs while this holds the lock, so nothing else bakes
+        // or merges before the checkpoint.
+        let _ = cap_the_fence_at_the_oldest_run(&provider);
+        let _ = bake_outcomes(NAME);
+        let baked = provider.bake_seq_prefix_protected_snapshots().await.ok();
+        let (settled, after_bake, noted, due, index_before) = {
+            let _hold = provider.compaction_lock.write().await;
+            (
+                write_driven_maintenance_settles(&provider).await,
+                provider.protected_snapshots.load_full().len(),
+                provider.bake_held_back_by_pending_delete.is_set(),
+                provider.post_write_compaction_due(),
+                provider.pk_deletion_snapshot().delete_len(),
+            )
+        };
+        let first = bake_outcomes(NAME);
+        // The process-wide bake slot may be held by another table's bake in this
+        // process; after this many skips in a row, a trigger's bake waits for it.
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        // The checkpoint makes both pending deletes durable, which brings the
+        // deletion index from two below the bake's trigger to it; nothing writes
+        // after it.
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let due_after_checkpoint = provider.post_write_compaction_due();
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() >= after_bake {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let after_checkpoint = bake_outcomes(NAME);
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                baked,
+                (settled, after_bake, noted, due, index_before),
+                first,
+                (checkpointed, due_after_checkpoint),
+                (merged, settled_after, after_checkpoint),
+                pairs
+            ),
+            (
+                Some(false),
+                (true, snapshots, true, false, BAKE_TRIGGER - 2),
+                vec![CompactionOutcome::DeclinedAboveDeleteFence],
+                (Some(0), false),
+                (true, true, vec![CompactionOutcome::Committed]),
+                vec![(1, 20), (2, 300), (10, 111)]
+            ),
+            "the checkpoint's clear asks for the bake its delete held back once a bake is owed, \
+             with no pass due, and every live row stays"
+        );
+    }
+
+    /// A clear that asks for the bake a delete held back while a write-driven
+    /// pass runs, with no pass due but a bake owed, has that pass run again once
+    /// it ends: the request is recorded on the running pass, which runs again
+    /// for a held-back pass owed as well as for a pass due.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_bake_asked_for_while_a_pass_runs_runs_after_it() {
+        const NAME: &str = "held_back_bake_asked_for_while_a_pass_runs";
+        const MERGE_TRIGGER: usize = 7;
+        const BAKE_TRIGGER: usize = 4;
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, snapshots) = bake_above_fence_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                compaction_trigger_protected_snapshots: MERGE_TRIGGER,
+                bake_deletion_index_trigger: BAKE_TRIGGER,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let _ = cap_the_fence_at_the_oldest_run(&provider);
+        let _ = bake_outcomes(NAME);
+        let baked = provider.bake_seq_prefix_protected_snapshots().await.ok();
+        let (settled, after_bake, noted) = {
+            let _hold = provider.compaction_lock.write().await;
+            (
+                write_driven_maintenance_settles(&provider).await,
+                provider.protected_snapshots.load_full().len(),
+                provider.bake_held_back_by_pending_delete.is_set(),
+            )
+        };
+        let first = bake_outcomes(NAME);
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        // The first pass finds the deletion index below the bake's trigger. Once it
+        // has run, the checkpoint makes both pending deletes durable, which brings
+        // the index past the trigger, and its clear asks for the bake while that
+        // pass still holds the write-driven task.
+        let checkpointed = Arc::new(parking_lot::Mutex::new(None));
+        let result = Arc::clone(&checkpointed);
+        let table = provider.clone_for_write();
+        *provider.compaction_lock.pass_ran_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let outcome = table.checkpoint_mem_tier().await.ok();
+                let state = table.post_write_compaction_state.load(Ordering::Acquire);
+                *result.lock() = Some((outcome, state));
+            })
+        }));
+        provider.schedule_compaction_pass_if(|_| true);
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() >= after_bake {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let hook_ran = checkpointed.lock().take();
+        let after_checkpoint = bake_outcomes(NAME);
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                baked,
+                (settled, after_bake, noted),
+                first,
+                hook_ran,
+                (merged, settled_after, after_checkpoint),
+                pairs
+            ),
+            (
+                Some(false),
+                (true, snapshots, true),
+                vec![CompactionOutcome::DeclinedAboveDeleteFence],
+                Some((Some(0), COALESCED_TASK_RUNNING_DIRTY)),
+                (
+                    true,
+                    true,
+                    vec![
+                        CompactionOutcome::DeclinedBelowTrigger,
+                        CompactionOutcome::Committed
+                    ]
+                ),
+                vec![(1, 20), (2, 300), (10, 111)]
+            ),
+            "a bake asked for while a pass runs runs once that pass ends, and every live row stays"
+        );
+    }
+
+    /// While the table's periodic compactor runs, a clear asks for no pass for a
+    /// bake owed with no pass due below the memory ceiling: the compactor's next
+    /// tick runs that bake. As in
+    /// `a_held_back_bake_runs_after_its_checkpoint_with_no_pass_due`, the
+    /// checkpoint that makes the held-back deletes durable pushes the deletion
+    /// index to the bake's trigger, but no pass runs after it. The test then
+    /// calls the trigger the tick runs, directly, and it bakes; the compactor's
+    /// loop is covered by its own tests and by
+    /// `a_held_back_bake_owed_alone_runs_once_the_periodic_compactor_stops`. A
+    /// held-back note still asks for a pass due.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_bake_owed_below_the_ceiling_is_left_to_a_running_periodic_compactor() {
+        const NAME: &str = "held_back_bake_waits_for_the_periodic_compactor";
+        const MERGE_TRIGGER: usize = 7;
+        const BAKE_TRIGGER: usize = 4;
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, snapshots) = bake_above_fence_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                compaction_trigger_protected_snapshots: MERGE_TRIGGER,
+                bake_deletion_index_trigger: BAKE_TRIGGER,
+                // The compactor's first tick is an hour away: the test runs the
+                // tick's trigger itself.
+                compaction_background_interval_ms: 3_600_000,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let provider = Arc::new(provider);
+        let spawned =
+            provider.spawn_background_compaction(Arc::new(tokio::sync::Semaphore::new(1)));
+        let _ = cap_the_fence_at_the_oldest_run(&provider);
+        let _ = bake_outcomes(NAME);
+        let baked = provider.bake_seq_prefix_protected_snapshots().await.ok();
+        let (settled, after_bake, noted, due) = {
+            let _hold = provider.compaction_lock.write().await;
+            (
+                write_driven_maintenance_settles(&provider).await,
+                provider.protected_snapshots.load_full().len(),
+                provider.bake_held_back_by_pending_delete.is_set(),
+                provider.post_write_compaction_due(),
+            )
+        };
+        let first = bake_outcomes(NAME);
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        // A pass the clear asked for is claimed before the checkpoint returns,
+        // so the settle waits for it to finish.
+        let settled_after_checkpoint = write_driven_maintenance_settles(&provider).await;
+        let after_checkpoint = (
+            bake_outcomes(NAME),
+            provider.protected_snapshots.load_full().len(),
+            provider.bake_owed_now(),
+            provider.bake_held_back_by_pending_delete.is_set(),
+            provider.held_back_pass_owed(),
+        );
+        let ticked =
+            crate::provider::compaction::CompactionRunner::run_compaction_trigger(&*provider).await;
+        let after_tick = (
+            bake_outcomes(NAME),
+            provider.protected_snapshots.load_full().len() < after_bake,
+        );
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        // With a held-back note set and a pass due, the note still asks.
+        provider.bake_held_back_by_pending_delete.note();
+        provider.new_files_since_last_compaction.store(
+            provider.context.compaction_picker_config().trigger_files,
+            Ordering::Relaxed,
+        );
+        let owed_with_a_pass_due = provider.held_back_pass_owed();
+        assert_eq!(
+            (
+                (spawned, baked),
+                (settled, after_bake, noted, due),
+                first,
+                (checkpointed, settled_after_checkpoint),
+                after_checkpoint,
+                (ticked, after_tick),
+                pairs,
+                owed_with_a_pass_due
+            ),
+            (
+                (true, Some(false)),
+                (true, snapshots, true, false),
+                vec![CompactionOutcome::DeclinedAboveDeleteFence],
+                (Some(0), true),
+                (Vec::new(), snapshots, true, true, false),
+                (Ok(true), (vec![CompactionOutcome::Committed], true)),
+                vec![(1, 20), (2, 300), (10, 111)],
+                true
+            ),
+            "a clear asks for no pass for a bake owed alone on a table with a periodic \
+             compactor, whose tick bakes, and every live row stays"
+        );
+    }
+
+    /// A held-back bake fixture whose table runs a periodic compactor every 10
+    /// ms on `semaphore`. The caller holds the semaphore's only permit, so every
+    /// tick waits for it and none runs a trigger. The fixture's bake has noted
+    /// the runs two pending deletes hold back, and nothing has run since.
+    /// Returns the provider, its catalog and directory, the fixture's protected
+    /// snapshot count, and what the bake left: the protected snapshot count,
+    /// whether the bake note is set, whether a pass is due, and the bake's
+    /// outcomes.
+    async fn held_back_bake_beside_a_blocked_compactor(
+        name: &str,
+        ctx: &SessionContext,
+        bake_trigger: usize,
+        semaphore: &Arc<tokio::sync::Semaphore>,
+    ) -> (
+        Arc<CayenneTableProvider>,
+        Arc<dyn MetadataCatalog>,
+        TempDir,
+        usize,
+        (bool, usize, bool, bool, Vec<CompactionOutcome>),
+    ) {
+        let (provider, catalog, tmp, snapshots) = bake_above_fence_fixture_with(
+            name,
+            ctx,
+            VortexConfig {
+                compaction_trigger_protected_snapshots: 7,
+                bake_deletion_index_trigger: bake_trigger,
+                compaction_background_interval_ms: 10,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let provider = Arc::new(provider);
+        let spawned = provider.spawn_background_compaction(Arc::clone(semaphore));
+        let _ = cap_the_fence_at_the_oldest_run(&provider);
+        let _ = bake_outcomes(name);
+        let _ = provider.bake_seq_prefix_protected_snapshots().await;
+        let (settled, after_bake, noted, due) = {
+            let _hold = provider.compaction_lock.write().await;
+            (
+                write_driven_maintenance_settles(&provider).await,
+                provider.protected_snapshots.load_full().len(),
+                provider.bake_held_back_by_pending_delete.is_set(),
+                provider.post_write_compaction_due(),
+            )
+        };
+        (
+            provider,
+            catalog,
+            tmp,
+            snapshots,
+            (
+                spawned && settled,
+                after_bake,
+                noted,
+                due,
+                bake_outcomes(name),
+            ),
+        )
+    }
+
+    /// Wait up to 10 s for `provider`'s protected snapshots to drop below
+    /// `count`.
+    async fn protected_snapshots_drop_below(provider: &CayenneTableProvider, count: usize) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() >= count {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// A periodic compactor that stops while its table lives hands the table
+    /// the bake a held-back note leaves owed with no pass due: once its
+    /// compaction semaphore closes, the bake runs with no write or clear after
+    /// it. Until then, the checkpoint that made the bake owed asked for no pass,
+    /// since the compactor ran, and no tick ran a trigger, since the test holds
+    /// the semaphore's only permit. The test also holds the table's bake slot
+    /// (one of its own, in place of the process-wide one) when the compactor
+    /// stops, with no skip counted: the bake the stop asks for waits for the
+    /// slot rather than skip it, since nothing would ask again, and runs once
+    /// the slot is released.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_bake_owed_alone_runs_once_the_periodic_compactor_stops() {
+        const NAME: &str = "held_back_bake_runs_once_the_compactor_stops";
+        const BAKE_TRIGGER: usize = 4;
+        let ctx = SessionContext::new();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is open");
+        let (provider, _catalog, _tmp, snapshots, setup) =
+            held_back_bake_beside_a_blocked_compactor(NAME, &ctx, BAKE_TRIGGER, &semaphore).await;
+        let after_bake = setup.1;
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let settled_after_checkpoint = write_driven_maintenance_settles(&provider).await;
+        let after_checkpoint = (
+            bake_outcomes(NAME),
+            provider.protected_snapshots.load_full().len(),
+            provider.bake_owed_now(),
+            provider.periodic_compactor_running(),
+            provider.bake_slot_skips.load(Ordering::Relaxed),
+        );
+        let slot = give_a_bake_slot_of_its_own(&provider);
+        let held = Arc::clone(&slot)
+            .try_acquire_owned()
+            .expect("the table's own bake slot is free");
+        let choice = next_bake_slot_choice(&provider);
+        semaphore.close();
+        let waited = bake_slot_choice_within_10s(choice).await;
+        let skips_while_held = provider.bake_slot_skips.load(Ordering::Relaxed);
+        drop(held);
+        let baked = protected_snapshots_drop_below(&provider, after_bake).await;
+        let settled_after_stop = write_driven_maintenance_settles(&provider).await;
+        let after_stop = (
+            bake_outcomes(NAME),
+            provider.periodic_compactor_running(),
+            provider.has_background_compactor(),
+            provider.bake_slot_skips.load(Ordering::Relaxed),
+        );
+        // With the note retired, a trigger's bake on the stopped table skips a
+        // busy slot as on a table with no compactor: it returns at once, counts
+        // the skip, and records no outcome.
+        let noted_after_bake = provider.bake_held_back_by_pending_delete.is_set();
+        let held = Arc::clone(&slot)
+            .try_acquire_owned()
+            .expect("the table's own bake slot is free");
+        let choice = next_bake_slot_choice(&provider);
+        let without_note = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            provider.bake_seq_prefix_protected_snapshots_on_trigger(&mut false),
+        )
+        .await
+        .ok()
+        .map(std::result::Result::ok);
+        let without_note = (
+            noted_after_bake,
+            bake_slot_choice_within_10s(choice).await,
+            without_note,
+            provider.bake_slot_skips.load(Ordering::Relaxed),
+            bake_outcomes(NAME),
+        );
+        drop(held);
+        // With the slot free, the same bake runs its body, which declines for its
+        // inputs: the bake folded the prefix, leaving fewer than the
+        // `keep_recent + 2` runs a bake needs.
+        let choice = next_bake_slot_choice(&provider);
+        let free_slot = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            provider.bake_seq_prefix_protected_snapshots_on_trigger(&mut false),
+        )
+        .await
+        .ok()
+        .map(std::result::Result::ok);
+        let free_slot = (
+            bake_slot_choice_within_10s(choice).await,
+            free_slot,
+            provider.bake_slot_skips.load(Ordering::Relaxed),
+            bake_outcomes(NAME),
+        );
+        drop(permit);
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                (checkpointed, settled_after_checkpoint),
+                after_checkpoint,
+                (waited, skips_while_held, baked, settled_after_stop),
+                after_stop,
+                without_note,
+                free_slot,
+                pairs
+            ),
+            (
+                (
+                    true,
+                    snapshots,
+                    true,
+                    false,
+                    vec![CompactionOutcome::DeclinedAboveDeleteFence]
+                ),
+                (Some(0), true),
+                (Vec::new(), snapshots, true, true, 0),
+                (Some(true), 0, true, true),
+                (vec![CompactionOutcome::Committed], false, true, 0),
+                (false, Some(false), Some(Some(false)), 1, Vec::new()),
+                (
+                    Some(false),
+                    Some(Some(false)),
+                    0,
+                    vec![CompactionOutcome::DeclinedNoCandidates]
+                ),
+                vec![(1, 20), (2, 300), (10, 111)]
+            ),
+            "a compactor that stops hands its table the bake a held-back note leaves \
+             owed, which waits for a busy bake slot while the note is set, a bake \
+             with no note skips a busy slot and runs on a free one, and every live \
+             row stays"
+        );
+    }
+
+    /// Give `provider` a bake slot of its own, used in place of the
+    /// process-wide one, and return it.
+    fn give_a_bake_slot_of_its_own(provider: &CayenneTableProvider) -> Arc<tokio::sync::Semaphore> {
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+        *provider.compaction_lock.bake_slot_override.lock() = Some(Arc::clone(&slot));
+        slot
+    }
+
+    /// Whether `provider`'s next bake waits for a busy bake slot (`true`) or
+    /// skips it (`false`), sent as the bake chooses, before it takes the slot.
+    fn next_bake_slot_choice(
+        provider: &CayenneTableProvider,
+    ) -> tokio::sync::oneshot::Receiver<bool> {
+        let (sent, choice) = tokio::sync::oneshot::channel();
+        *provider.compaction_lock.bake_slot_hook.lock() = Some(Box::new(move |waits| {
+            let _ = sent.send(waits);
+        }));
+        choice
+    }
+
+    async fn bake_slot_choice_within_10s(
+        choice: tokio::sync::oneshot::Receiver<bool>,
+    ) -> Option<bool> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), choice)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+    }
+
+    /// A bake waiting for a busy bake slot gives up when its instance's
+    /// maintenance closes, so quiescing the table for a reload or removal does
+    /// not wait for another table's bake, and its pass stops before it reads the
+    /// catalog again. The test parks the bake a stopped compactor hands back on
+    /// the table's own bake slot, which it holds, and quiesces the table before
+    /// it releases the slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn quiesce_ends_a_bakes_wait_for_a_busy_bake_slot() {
+        const NAME: &str = "quiesce_ends_a_bake_slot_wait";
+        const BAKE_TRIGGER: usize = 4;
+        const UNREAD_DELETION_VECTOR_COUNT: usize = 987_654;
+        let ctx = SessionContext::new();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is open");
+        let (provider, _catalog, _tmp, snapshots, setup) =
+            held_back_bake_beside_a_blocked_compactor(NAME, &ctx, BAKE_TRIGGER, &semaphore).await;
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let settled_after_checkpoint = write_driven_maintenance_settles(&provider).await;
+        let slot = give_a_bake_slot_of_its_own(&provider);
+        let held = Arc::clone(&slot)
+            .try_acquire_owned()
+            .expect("the table's own bake slot is free");
+        let choice = next_bake_slot_choice(&provider);
+        // The outcomes recorded before the compactor stops are not under test
+        // here; from now on only the pass it hands back records any.
+        let _ = crate::provider::maintenance_metrics::recorded_compactions::take(NAME);
+        semaphore.close();
+        let waited = bake_slot_choice_within_10s(choice).await;
+        // A count no pass would read from the catalog: a pass that went on past
+        // its bake would replace it with the table's own count.
+        provider
+            .context
+            .set_key_deletion_vector_files(UNREAD_DELETION_VECTOR_COUNT);
+        let quiesced = tokio::time::timeout(std::time::Duration::from_secs(10), provider.quiesce())
+            .await
+            .is_ok();
+        // Outcomes of every kind: a pass that went on past its bake would record
+        // its later steps' declines.
+        let while_held = (
+            crate::provider::maintenance_metrics::recorded_compactions::take(NAME),
+            provider.protected_snapshots.load_full().len(),
+            provider.is_maintenance_closed(),
+            provider.context.key_deletion_vector_files(),
+        );
+        drop(held);
+        let settled_after_release = write_driven_maintenance_settles(&provider).await;
+        let after_release = (
+            bake_outcomes(NAME),
+            provider.protected_snapshots.load_full().len(),
+        );
+        drop(permit);
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                (checkpointed, settled_after_checkpoint),
+                (waited, quiesced),
+                while_held,
+                (settled_after_release, after_release),
+                pairs
+            ),
+            (
+                (
+                    true,
+                    snapshots,
+                    true,
+                    false,
+                    vec![CompactionOutcome::DeclinedAboveDeleteFence]
+                ),
+                (Some(0), true),
+                (Some(true), true),
+                (Vec::new(), snapshots, true, UNREAD_DELETION_VECTOR_COUNT),
+                (true, (Vec::new(), snapshots)),
+                vec![(1, 20), (2, 300), (10, 111)]
+            ),
+            "quiescing ends a bake's wait for a busy bake slot and the rest of its \
+             pass, the bake does not run once the slot frees, and every live row stays"
+        );
+    }
+
+    /// A held-back bake that a stopped compactor hands back, and that the
+    /// compaction lock turns away, waits for the bake slot when the lock's
+    /// release asks for it again, as a bake of a table whose compactor stopped
+    /// does while the bake note is set: nothing else would ask again. The test holds a pass's
+    /// compaction-lock guard when the compactor stops, then the table's own
+    /// bake slot while it releases the guard.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_bake_a_stopped_compactor_hands_back_waits_for_the_bake_slot_after_the_lock_turns_it_away()
+     {
+        const NAME: &str = "held_back_bake_waits_after_the_lock";
+        const BAKE_TRIGGER: usize = 4;
+        let ctx = SessionContext::new();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is open");
+        let (provider, _catalog, _tmp, snapshots, setup) =
+            held_back_bake_beside_a_blocked_compactor(NAME, &ctx, BAKE_TRIGGER, &semaphore).await;
+        let after_bake = setup.1;
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let settled_after_checkpoint = write_driven_maintenance_settles(&provider).await;
+        let after_checkpoint = bake_outcomes(NAME);
+        let slot = give_a_bake_slot_of_its_own(&provider);
+        let guard = provider
+            .try_compaction_lock_exclusive()
+            .expect("the compaction lock is free");
+        semaphore.close();
+        let turned_away = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let outcomes = bake_outcomes(NAME);
+                if !outcomes.is_empty() {
+                    return outcomes;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .ok();
+        let held = Arc::clone(&slot)
+            .acquire_owned()
+            .await
+            .expect("the table's own bake slot is open");
+        let choice = next_bake_slot_choice(&provider);
+        drop(guard);
+        let waited = bake_slot_choice_within_10s(choice).await;
+        let skips_while_held = provider.bake_slot_skips.load(Ordering::Relaxed);
+        drop(held);
+        let baked = protected_snapshots_drop_below(&provider, after_bake).await;
+        let settled_after_retry = write_driven_maintenance_settles(&provider).await;
+        let after_retry = (bake_outcomes(NAME), provider.periodic_compactor_running());
+        drop(permit);
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                setup,
+                (checkpointed, settled_after_checkpoint, after_checkpoint),
+                turned_away,
+                (waited, skips_while_held, baked, settled_after_retry),
+                after_retry,
+                pairs
+            ),
+            (
+                (
+                    true,
+                    snapshots,
+                    true,
+                    false,
+                    vec![CompactionOutcome::DeclinedAboveDeleteFence]
+                ),
+                (Some(0), true, Vec::new()),
+                Some(vec![CompactionOutcome::DeclinedLockBusy]),
+                (Some(true), 0, true, true),
+                (vec![CompactionOutcome::Committed], false),
+                vec![(1, 20), (2, 300), (10, 111)]
+            ),
+            "a stopped compactor's held-back bake, turned away by the lock, waits for \
+             a busy bake slot when it is asked for again, and every live row stays"
+        );
+    }
+
+    /// A held-back bake over its deletion index's memory ceiling is asked for at
+    /// the clear that lifts its delete even while the periodic compactor runs:
+    /// nothing defers a bake over the ceiling, so it is not left to the tick. The
+    /// test holds the compactor's only permit, so no tick runs a trigger; the
+    /// bake commits at the checkpoint's clear and prunes the index under the
+    /// ceiling. Its count trigger is out of reach, so only the ceiling makes it
+    /// owed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_bake_over_the_memory_ceiling_runs_at_its_clear_beside_a_running_compactor()
+    {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        const NAME: &str = "held_back_bake_over_the_ceiling";
+        // About 32 bytes a tombstone: a million are far over a quarter of the
+        // 64 MiB pool, which leaves the test's own reads room beside them.
+        const POOL_BYTES: usize = 64 * 1024 * 1024;
+        const EXTRA_TOMBSTONES: i64 = 1_000_000;
+        let runtime = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::new(GreedyMemoryPool::new(POOL_BYTES)))
+                .build()
+                .expect("a runtime env with a finite pool"),
+        );
+        // The final read charges this pool for each batch it decodes at once,
+        // and the default partition count, like the decodes per partition,
+        // grows with the host's cores: at 32 partitions the read alone fills
+        // the 64 MiB pool. Four partitions bound that fan-out, so the read's
+        // charge no longer grows with the host and stays well under the pool
+        // sized for the ceiling the test checks.
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(4),
+            runtime,
+        );
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is open");
+        let (provider, _catalog, _tmp, snapshots, setup) =
+            held_back_bake_beside_a_blocked_compactor(NAME, &ctx, 100_000_000, &semaphore).await;
+        let after_bake = setup.1;
+        // Tombstones at sequence 1 for keys no file holds: below every run's
+        // threshold, so a committed bake prunes them, and they hide no row.
+        let PkDeletionStrategyWithCache::Int64Pk {
+            deletion_snapshot, ..
+        } = provider.pk_deletion_strategy()
+        else {
+            panic!("the fixture keys its rows by an Int64 primary key");
+        };
+        let current = deletion_snapshot.load_full();
+        deletion_snapshot.store(Arc::new(Int64PkDeletionSnapshot::from_index(
+            current
+                .tombstones
+                .extend_max_deletes((0..EXTRA_TOMBSTONES).map(|offset| (1_000_000 + offset, 1))),
+        )));
+        let extra_tombstones_left = || {
+            deletion_snapshot
+                .load_full()
+                .tombstones
+                .iter_entries()
+                .filter(|(key, _)| *key >= 1_000_000)
+                .count()
+        };
+        let before_checkpoint = (
+            extra_tombstones_left(),
+            provider.deletion_index_over_memory_ceiling(),
+            provider.periodic_compactor_running(),
+        );
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let baked = protected_snapshots_drop_below(&provider, after_bake).await;
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let after_clear = (
+            bake_outcomes(NAME),
+            extra_tombstones_left(),
+            provider.deletion_index_over_memory_ceiling(),
+            provider.periodic_compactor_running(),
+        );
+        drop(permit);
+        // Asserted before the rows are read: with the added tombstones still in
+        // the index, the read can run out of the pool.
+        assert_eq!(
+            (
+                setup,
+                before_checkpoint,
+                checkpointed,
+                (baked, settled),
+                after_clear
+            ),
+            (
+                (
+                    true,
+                    snapshots,
+                    true,
+                    false,
+                    vec![CompactionOutcome::DeclinedAboveDeleteFence]
+                ),
+                (1_000_000, true, true),
+                Some(0),
+                (true, true),
+                (vec![CompactionOutcome::Committed], 0, false, true)
+            ),
+            "a bake over its memory ceiling runs at the clear that lifts its delete while \
+             the periodic compactor runs"
+        );
+        assert_eq!(
+            collect_id_value_pairs(&ctx, &provider, NAME).await,
+            vec![(1, 20), (2, 300), (10, 111)],
+            "every live row stays after the bake over the memory ceiling"
+        );
+    }
+
+    /// A manifest rebuild that finds the compaction lock held retries on its own
+    /// and records no refusal: a recorded one would have the release ask for a
+    /// held-back compaction pass that no compaction pass was turned away from.
+    /// The test releases the lock only once the retry has been turned away, and
+    /// the retry then takes the lock and consumes the pending rebuild.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_manifest_rebuild_the_compaction_lock_turns_away_records_no_refusal() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "manifest_rebuild_records_no_refusal",
+            ctx.runtime_env(),
+            VortexConfig::default(),
+        )
+        .await;
+        let holder = provider.compaction_lock_exclusive().await;
+        provider.schedule_manifest_rebuild_retry();
+        // The holder keeps the lock until the retry has tried it and been turned
+        // away.
+        let turned_away = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider
+                .compaction_lock
+                .unrecorded_refusals
+                .load(Ordering::SeqCst)
+                == 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let pending_while_held = provider.manifest_rebuild_pending.load(Ordering::Acquire);
+        let record = *provider.compaction_lock.record.lock();
+        drop(holder);
+        let took_the_lock = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.manifest_rebuild_pending.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert_eq!(
+            (turned_away, pending_while_held, record, took_the_lock),
+            (
+                true,
+                true,
+                CompactionLockRecord {
+                    alone: true,
+                    ..CompactionLockRecord::default()
+                },
+                true
+            ),
+            "a manifest rebuild turned away by the lock records no refusal, and takes the lock \
+             once it is free"
+        );
+    }
+
+    /// Quiescing a table ends its manifest-rebuild retry's backoff at once. The
+    /// retry holds a slot the drain waits for while it sleeps, so a retry that
+    /// saw the close only when it woke would hold a reload for the rest of its
+    /// backoff, up to a second. The backoff is moved past the test's bound here,
+    /// so only the close can end it. The pending rebuild is left, as a retry
+    /// that wakes to a closed table leaves it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quiesce_ends_a_manifest_rebuild_retrys_backoff() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "quiesce_ends_manifest_rebuild_backoff",
+            ctx.runtime_env(),
+            VortexConfig::default(),
+        )
+        .await;
+        *provider
+            .compaction_lock
+            .manifest_rebuild_backoff_override
+            .lock() = Some(std::time::Duration::from_secs(3600));
+        let (sleeping, sleeping_rx) = tokio::sync::oneshot::channel::<()>();
+        *provider
+            .compaction_lock
+            .manifest_rebuild_backoff_hook
+            .lock() = Some(Box::new(move || {
+            let _ = sleeping.send(());
+        }));
+        provider.schedule_manifest_rebuild_retry();
+        let backing_off = tokio::time::timeout(std::time::Duration::from_secs(10), sleeping_rx)
+            .await
+            .is_ok_and(|sleeping| sleeping.is_ok());
+        let scheduled = provider
+            .manifest_rebuild_retry_scheduled
+            .load(Ordering::Acquire);
+        let quiesced = tokio::time::timeout(std::time::Duration::from_secs(5), provider.quiesce())
+            .await
+            .is_ok();
+        assert_eq!(
+            (
+                backing_off,
+                scheduled,
+                quiesced,
+                provider
+                    .manifest_rebuild_retry_scheduled
+                    .load(Ordering::Acquire),
+                provider.manifest_rebuild_pending.load(Ordering::Acquire),
+            ),
+            (true, true, true, false, true),
+            "quiesce ends a manifest-rebuild retry's backoff, which releases its slot and \
+             leaves the rebuild pending"
+        );
+    }
+
+    /// A compaction trigger whose bake reads the protected set under the
+    /// compaction lock retires the bake's held-back note it found: a bake that a
+    /// delete still held back would have noted again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_trigger_whose_bake_has_its_turn_retires_the_bake_note() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        const NAME: &str = "trigger_whose_bake_has_its_turn_retires_the_bake_note";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            NAME,
+            ctx.runtime_env(),
+            VortexConfig {
+                bake_deletion_index_trigger: 1,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let setup_guard = provider.compaction_lock.write().await;
+        for value in [10_i64, 20, 30] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[1], &[value]),
+            )
+            .await;
+        }
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected = 0;
+        for _ in 0..100 {
+            protected = provider.protected_snapshots.load_full().len();
+            if protected >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let settled = write_driven_maintenance_settles(&provider).await;
+        provider.bake_held_back_by_pending_delete.note();
+        // The process-wide bake slot may be held by another table's bake in this
+        // process; after this many skips in a row, a trigger's bake waits for it.
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        // The two supersede deletes put the index at the bake's trigger, so the
+        // trigger owes a bake and runs it.
+        let before = (
+            provider.bake_held_back_by_pending_delete.is_set(),
+            provider.pk_deletion_snapshot().delete_len()
+                >= provider.context.effective_bake_deletion_index_trigger(),
+        );
+        let ran = crate::provider::compaction::CompactionRunner::run_compaction_trigger(&provider)
+            .await
+            .is_ok();
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                (protected, settled),
+                before,
+                ran,
+                provider.bake_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            ((3, true), (true, true), true, false, vec![(1, 30)]),
+            "a trigger whose bake has its turn retires the bake note it found"
+        );
+    }
+
+    /// A compaction trigger that owes a bake but finds too few protected
+    /// snapshots for one retires the bake note it found: no delete holds a run
+    /// back from a bake that cannot run, and the write that adds the runs it
+    /// needs asks for the pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_trigger_whose_bake_finds_too_few_runs_retires_the_bake_note() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        const NAME: &str = "trigger_whose_bake_finds_too_few_runs";
+        let ctx = SessionContext::new();
+        // A trigger of 6 leaves the 3 newest runs out of a bake, so a bake needs
+        // 5 runs, and a merge 6.
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            NAME,
+            ctx.runtime_env(),
+            VortexConfig {
+                bake_deletion_index_trigger: 1,
+                compaction_trigger_protected_snapshots: 6,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let setup_guard = provider.compaction_lock.write().await;
+        for value in [10_i64, 20, 30] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[1], &[value]),
+            )
+            .await;
+        }
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected = 0;
+        for _ in 0..100 {
+            protected = provider.protected_snapshots.load_full().len();
+            if protected >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let settled = write_driven_maintenance_settles(&provider).await;
+        provider.bake_held_back_by_pending_delete.note();
+        // The process-wide bake slot may be held by another table's bake in this
+        // process; after this many skips in a row, a trigger's bake waits for it.
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        // The two supersede deletes put the index past the bake's trigger, so the
+        // trigger owes a bake, which finds 3 runs where it needs 5.
+        let before = (
+            provider.bake_held_back_by_pending_delete.is_set(),
+            provider.pk_deletion_snapshot().delete_len()
+                >= provider.context.effective_bake_deletion_index_trigger(),
+            provider.bake_keep_recent_snapshots() + 2,
+        );
+        let _ = bake_outcomes(NAME);
+        let ran = crate::provider::compaction::CompactionRunner::run_compaction_trigger(&provider)
+            .await
+            .is_ok();
+        let outcomes = bake_outcomes(NAME);
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                (protected, settled),
+                before,
+                ran,
+                outcomes,
+                provider.bake_held_back_by_pending_delete.is_set(),
+                pairs
+            ),
+            (
+                (3, true),
+                (true, true, 5),
+                true,
+                vec![CompactionOutcome::DeclinedNoCandidates],
+                false,
+                vec![(1, 30)]
+            ),
+            "a trigger whose bake finds too few runs retires the bake note it found"
+        );
+    }
+
+    /// A pass that finds fewer runs than a merge takes retires the held-back note
+    /// it found, though a run's age keeps a pass due: no merge can be planned for
+    /// it, and a merge that published beside another, or a full rewrite that
+    /// folded every run, may have left it with no merge to plan and retire it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pass_below_the_run_minimum_retires_the_held_back_note() {
+        const NAME: &str = "pass_below_the_run_minimum_retires_the_note";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, large, protected) =
+            one_large_and_three_small_runs(NAME, &ctx).await;
+        let settled = write_driven_maintenance_settles(&provider).await;
+        // The three small runs merge into one, leaving two runs.
+        let merged = provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .ok();
+        // Then a note is left, as by a merge that published beside this one.
+        provider.merge_held_back_by_pending_delete.note();
+        let before = (
+            provider.protected_snapshots.load_full().len(),
+            provider.merge_held_back_by_pending_delete.is_set(),
+            provider.post_write_compaction_due(),
+        );
+        let ran = crate::provider::compaction::CompactionRunner::run_compaction_trigger(&provider)
+            .await
+            .ok();
+        let mut expected: Vec<(i64, i64)> = (1..).zip(large.iter().copied()).collect();
+        expected[0].1 = 10;
+        expected[1].1 = 20;
+        expected[2].1 = 30;
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                (protected, settled),
+                merged,
+                before,
+                ran,
+                provider.protected_snapshots.load_full().len(),
+                provider.merge_held_back_by_pending_delete.is_set(),
+                pairs == expected
+            ),
+            (
+                (4, true),
+                Some(true),
+                (2, true, true),
+                Some(false),
+                2,
+                false,
+                true
+            ),
+            "the pass below the run minimum retires the note though a pass stays due"
+        );
+    }
+
+    /// A key-mode CDC upsert table whose seq-prefix bake stops short at an
+    /// above-fence input: an untouched key (10) in the oldest protected snapshot,
+    /// key 1 superseded once so its live version sits in the prefix's newest
+    /// snapshot, `BAKE_KEEP_RECENT_SNAPSHOTS` fillers on key 2, and a pending
+    /// mem-tier delete that caps the fence at the second-oldest snapshot's
+    /// threshold. Returns the protected-snapshot count.
+    async fn bake_above_fence_fixture(
+        name: &str,
+        ctx: &SessionContext,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn MetadataCatalog>,
+        TempDir,
+        usize,
+    ) {
+        bake_above_fence_fixture_with(name, ctx, held_back_merge_config()).await
+    }
+
+    /// [`bake_above_fence_fixture`] on a table with `config`, which must keep
+    /// key deletes and no inline rows. Its protected-snapshot trigger decides how
+    /// many of the newest runs the bake leaves: none at 2, three at 7.
+    async fn bake_above_fence_fixture_with(
+        name: &str,
+        ctx: &SessionContext,
+        config: VortexConfig,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn MetadataCatalog>,
+        TempDir,
+        usize,
+    ) {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let (provider, catalog, tmp) =
+            create_cdc_upsert_table_with_vortex_config(name, ctx.runtime_env(), config).await;
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("value", DataType::Int64, false),
@@ -73325,11 +83796,8 @@ mod tests {
             )
             .await;
         }
-        provider
-            .flush_pending_maintenance()
-            .await
-            .expect("drain pending post-write maintenance");
-        drop(setup_guard);
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
 
         let expected_snapshots = BAKE_KEEP_RECENT_SNAPSHOTS + 3;
         let mut protected_count = 0;
@@ -73367,6 +83835,513 @@ mod tests {
             Some(pending_floor),
             "the pending floor must cap the fence below key 1's supersede delete"
         );
+        (provider, catalog, tmp, expected_snapshots)
+    }
+
+    /// Whether the table's write-driven maintenance has nothing running or queued,
+    /// polled for up to 30 s, then again after 300 ms, so a debounced request
+    /// raised meanwhile has had its turn.
+    async fn write_driven_maintenance_settles(provider: &CayenneTableProvider) -> bool {
+        let idle = || async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while provider
+                    .post_write_maintenance
+                    .scheduled
+                    .load(Ordering::Acquire)
+                    || !provider.post_write_maintenance.state.lock().is_empty()
+                    || provider.post_write_compaction_state.load(Ordering::Acquire)
+                        != COALESCED_TASK_IDLE
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_ok()
+        };
+        let first = idle().await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        first && idle().await
+    }
+
+    /// A seq-prefix bake that a delete still in the mem tier stops short runs the
+    /// rest once a checkpoint makes that delete durable, with no write after it: the
+    /// bake notes the snapshots it left, and the checkpoint's clear of the tier asks
+    /// for the pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_checkpoint_that_lifts_the_delete_fence_runs_the_bake_it_held_back() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, snapshots) =
+            bake_above_fence_fixture("checkpoint_lifts_the_bake_fence", &ctx).await;
+        let baked = provider.bake_seq_prefix_protected_snapshots().await.ok();
+        // Maintenance the bake's commit queued runs while this holds the compaction
+        // lock, so its passes decline before they plan: the note is the bake's, and
+        // nothing merges while the delete stays in the tier.
+        let (settled, after_bake, noted) = {
+            let _hold = provider.compaction_lock.write().await;
+            (
+                write_driven_maintenance_settles(&provider).await,
+                provider.protected_snapshots.load_full().len(),
+                provider.bake_held_back_by_pending_delete.is_set(),
+            )
+        };
+
+        // The checkpoint makes the pending delete durable; nothing writes after it.
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() >= after_bake {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let pairs =
+            collect_id_value_pairs(&ctx, &provider, "checkpoint_lifts_the_bake_fence").await;
+        assert_eq!(
+            (
+                baked,
+                (settled, after_bake, noted),
+                checkpointed,
+                merged,
+                pairs
+            ),
+            (
+                Some(true),
+                (true, snapshots - 1, true),
+                Some(0),
+                true,
+                vec![(1, 20), (2, 300), (10, 111)]
+            ),
+            "the snapshots the pending delete held out of the bake merge after the checkpoint without another write, and every live row stays"
+        );
+    }
+
+    /// The bake outcomes recorded for `table` since the last call, oldest first.
+    fn bake_outcomes(table: &str) -> Vec<CompactionOutcome> {
+        crate::provider::maintenance_metrics::recorded_compactions::take(table)
+            .into_iter()
+            .filter(|(kind, _)| *kind == CompactionKind::Bake)
+            .map(|(_, outcome)| outcome)
+            .collect()
+    }
+
+    /// Caps the fence of a [`bake_above_fence_fixture`] table at its oldest run's
+    /// threshold with a second pending delete (an unrelated key), so only that
+    /// run is below it. Returns the protected snapshot ids, oldest first, and the
+    /// pending floor.
+    fn cap_the_fence_at_the_oldest_run(provider: &CayenneTableProvider) -> (Vec<String>, i64) {
+        let protected = provider.protected_snapshots.load_full();
+        let mut ids: Vec<String> = protected.keys().cloned().collect();
+        ids.sort();
+        let floor = protected[&ids[0]] + 1;
+        let mut seg = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([-2_i64]);
+        seg.stamp(floor);
+        let cur = provider.mem_tier.shard(0).load();
+        let next = cur.append_segment(Arc::new(vec![]), floor, seg, 0, 0, 0);
+        provider.mem_tier.shard(0).store(Arc::new(next));
+        (ids, floor)
+    }
+
+    /// Puts a file where `snapshot_id`'s directory was, so listing it fails
+    /// (`ENOTDIR`, whatever the user), and returns what restores it.
+    fn break_the_snapshot_dir(
+        provider: &CayenneTableProvider,
+        snapshot_id: &str,
+    ) -> impl FnOnce() + use<> {
+        let dir = provider.snapshot_dir_path_for(snapshot_id);
+        let aside = dir.with_extension("aside");
+        std::fs::rename(&dir, &aside).expect("move the run's directory aside");
+        std::fs::write(&dir, b"not a directory").expect("put a file where the directory was");
+        move || {
+            std::fs::remove_file(&dir).expect("remove the file put where the directory was");
+            std::fs::rename(&aside, &dir).expect("restore the run's directory");
+        }
+    }
+
+    /// A compaction trigger whose bake stops at a run it cannot size, before the
+    /// snapshot a delete still in the mem tier holds back, keeps the bake's note:
+    /// the bake notes that snapshot from the thresholds it captured, whatever its
+    /// prefix does. So the checkpoint that makes the delete durable still asks for
+    /// the bake, which then commits with no write after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_bake_that_stops_at_a_run_it_cannot_size_keeps_the_bake_note() {
+        const NAME: &str = "bake_that_stops_at_a_run_it_cannot_size";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, snapshots) = bake_above_fence_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                bake_deletion_index_trigger: 1,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let (ids, floor) = cap_the_fence_at_the_oldest_run(&provider);
+        let capped = provider.min_pending_mem_tier_delete_sequence() == Some(floor);
+        let _ = bake_outcomes(NAME);
+        // The bake sizes the oldest run and stops at the next, which the pending
+        // delete holds above its fence; with one run to fold it declines, and
+        // notes the run it left.
+        let declined = provider.bake_seq_prefix_protected_snapshots().await.ok();
+        let noted = provider.bake_held_back_by_pending_delete.is_set();
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let first = bake_outcomes(NAME);
+
+        // Sizing the oldest run now fails, so the next bake stops there, before
+        // the run the delete holds back.
+        let restore = break_the_snapshot_dir(&provider, &ids[0]);
+        // The process-wide bake slot may be held by another table's bake in this
+        // process; after this many skips in a row, a trigger's bake waits for it.
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        let triggered =
+            crate::provider::compaction::CompactionRunner::run_compaction_trigger(&provider)
+                .await
+                .ok();
+        let after_trigger = (
+            provider.protected_snapshots.load_full().len(),
+            provider.bake_held_back_by_pending_delete.is_set(),
+            bake_outcomes(NAME),
+        );
+        restore();
+
+        // The checkpoint makes both pending deletes durable; nothing writes after
+        // it. The trigger's bake took the slot and reset its skips, so the pass
+        // the clear asks for waits for the slot again.
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        let checkpointed = provider.checkpoint_mem_tier().await.ok();
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() >= snapshots {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let settled_after = write_driven_maintenance_settles(&provider).await;
+        let after_checkpoint = bake_outcomes(NAME);
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (
+                capped,
+                (declined, noted, settled, first),
+                triggered,
+                after_trigger,
+                checkpointed,
+                (merged, settled_after, after_checkpoint.first().copied()),
+                pairs
+            ),
+            (
+                true,
+                (
+                    Some(false),
+                    true,
+                    true,
+                    vec![CompactionOutcome::DeclinedAboveDeleteFence]
+                ),
+                Some(false),
+                (
+                    snapshots,
+                    true,
+                    vec![CompactionOutcome::DeclinedSizingFailed]
+                ),
+                Some(0),
+                (true, true, Some(CompactionOutcome::Committed)),
+                vec![(1, 20), (2, 300), (10, 111)]
+            ),
+            "a bake that stops at a run it cannot size keeps its note, so the checkpoint that lifts the delete runs the bake"
+        );
+    }
+
+    /// A first bake that cannot size the run before the one a delete still in
+    /// the mem tier holds back notes that run, though its prefix never reaches
+    /// it: with no note set before, the checkpoint that lifts the delete would
+    /// otherwise ask for no bake.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_bake_that_cannot_size_the_run_before_a_held_back_one_notes_it() {
+        const NAME: &str = "bake_that_cannot_size_the_run_before_a_held_back_one";
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, snapshots) = bake_above_fence_fixture_with(
+            NAME,
+            &ctx,
+            VortexConfig {
+                bake_deletion_index_trigger: 1,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let (ids, _floor) = cap_the_fence_at_the_oldest_run(&provider);
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let _ = bake_outcomes(NAME);
+        let before = (
+            provider.bake_held_back_by_pending_delete.is_set(),
+            provider.merge_held_back_by_pending_delete.is_set(),
+        );
+        let restore = break_the_snapshot_dir(&provider, &ids[0]);
+        // The process-wide bake slot may be held by another table's bake in this
+        // process; after this many skips in a row, a trigger's bake waits for it.
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        let mut read_held_back = false;
+        let baked = provider
+            .bake_seq_prefix_protected_snapshots_on_trigger(&mut read_held_back)
+            .await
+            .ok();
+        let after = (
+            read_held_back,
+            provider.bake_held_back_by_pending_delete.is_set(),
+            provider.protected_snapshots.load_full().len(),
+            bake_outcomes(NAME),
+        );
+        restore();
+        let pairs = collect_id_value_pairs(&ctx, &provider, NAME).await;
+        assert_eq!(
+            (settled, before, baked, after, pairs),
+            (
+                true,
+                (false, false),
+                Some(false),
+                (
+                    true,
+                    true,
+                    snapshots,
+                    vec![CompactionOutcome::DeclinedSizingFailed]
+                ),
+                vec![(1, 20), (2, 300), (10, 111)]
+            ),
+            "a bake that stops before the held-back run still notes it"
+        );
+    }
+
+    /// A compaction trigger whose bake the pass budget stops before it holds two
+    /// runs keeps the bake's note while a delete still in the mem tier holds back
+    /// a later snapshot: a size-tier merge can fold the runs that filled the
+    /// budget, after which a bake can reach that snapshot once the delete clears.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_bake_the_pass_budget_stops_short_of_two_runs_keeps_the_bake_note() {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        const NAME: &str = "bake_the_pass_budget_stops_short_of_two_runs";
+        // 4x this is the bake's pass budget, below one run's on-disk size, which
+        // the precondition below checks against the real sizes.
+        const POOL_BYTES: usize = 512;
+        let finite_rt = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::new(GreedyMemoryPool::new(POOL_BYTES)))
+                .build()
+                .expect("finite-pool runtime env"),
+        );
+        let finite_ctx = SessionContext::new_with_config_rt(
+            datafusion::prelude::SessionConfig::new(),
+            finite_rt,
+        );
+        let (provider, _catalog, _tmp, snapshots) = bake_above_fence_fixture_with(
+            NAME,
+            &finite_ctx,
+            VortexConfig {
+                bake_deletion_index_trigger: 1,
+                ..held_back_merge_config()
+            },
+        )
+        .await;
+        let mut ids: Vec<String> = provider
+            .protected_snapshots
+            .load_full()
+            .keys()
+            .cloned()
+            .collect();
+        ids.sort();
+        let oldest_bytes: u64 = provider
+            .list_snapshot_files_with_sizes(&ids[0])
+            .await
+            .expect("size the oldest run")
+            .iter()
+            .map(|(_, bytes)| *bytes)
+            .sum();
+        let budget = provider.protected_merge_input_budget_bytes();
+        let settled = write_driven_maintenance_settles(&provider).await;
+        let _ = bake_outcomes(NAME);
+        // A note left by a bake the pending delete held back at the third run.
+        provider.bake_held_back_by_pending_delete.note();
+        // The process-wide bake slot may be held by another table's bake in this
+        // process; after this many skips in a row, a trigger's bake waits for it.
+        provider
+            .bake_slot_skips
+            .store(BAKE_SLOT_SKIPS_BEFORE_WAIT, Ordering::Relaxed);
+        let before = (
+            provider.min_pending_mem_tier_delete_sequence().is_some(),
+            provider.pk_deletion_snapshot().delete_len()
+                >= provider.context.effective_bake_deletion_index_trigger(),
+        );
+        let triggered =
+            crate::provider::compaction::CompactionRunner::run_compaction_trigger(&provider)
+                .await
+                .ok();
+        let after_trigger = (
+            provider.protected_snapshots.load_full().len(),
+            provider.bake_held_back_by_pending_delete.is_set(),
+            bake_outcomes(NAME),
+        );
+        let pairs = collect_id_value_pairs(&SessionContext::new(), &provider, NAME).await;
+        assert_eq!(
+            (
+                (budget.is_some_and(|budget| oldest_bytes > budget), settled),
+                before,
+                triggered,
+                after_trigger,
+                pairs
+            ),
+            (
+                (true, true),
+                (true, true),
+                Some(false),
+                (
+                    snapshots,
+                    true,
+                    vec![CompactionOutcome::DeclinedOverPassBudget]
+                ),
+                vec![(1, 20), (2, 300), (10, 111)]
+            ),
+            "a bake the pass budget stops short of two runs keeps the bake note while a delete holds a snapshot back"
+        );
+    }
+
+    /// A clear of the mem tier that runs after a merge read the pending-delete floor
+    /// and before it noted the run that floor held back still gets that run merged
+    /// with no write after it: the clear finds no note, so the merge, seeing that a
+    /// clear ran since it read the floor, asks for the pass itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_clear_between_a_merge_floor_read_and_its_note_still_runs_the_merge() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "clear_between_floor_read_and_note",
+            ctx.runtime_env(),
+            VortexConfig {
+                inline_max_rows: 0,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                compaction_trigger_protected_snapshots: 2,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let setup_guard = provider.compaction_lock.write().await;
+        for value in [10_i64, 20, 30] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[1], &[value]),
+            )
+            .await;
+        }
+        // Nothing the writes queued runs once the lock is released.
+        release_compaction_quiet(&provider, setup_guard).await;
+        let mut protected_after_writes = 0;
+        for _ in 0..100 {
+            protected_after_writes = provider.protected_snapshots.load_full().len();
+            if protected_after_writes >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let settled = write_driven_maintenance_settles(&provider).await;
+
+        // Two runs, from a merge with no delete pending, so no merge has noted a run
+        // held back. A delete in the tier then caps the fence below both, so the next
+        // plan holds them back and declines, and plans no further pass.
+        let first = provider.compact_protected_snapshots_subset(2).await.ok();
+        let settled_after_merge = write_driven_maintenance_settles(&provider).await;
+        let protected_after_merge = provider.protected_snapshots.load_full().len();
+        let durable_max = provider
+            .deletion_index_max_sequence()
+            .expect("the supersede deletes are durable");
+        let mut seg = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([999_i64]);
+        seg.stamp(durable_max);
+        let cur = provider.mem_tier.shard(0).load();
+        let next = cur.append_segment(Arc::new(vec![]), durable_max, seg, 0, 0, 0);
+        provider.mem_tier.shard(0).store(Arc::new(next));
+        let noted_before = provider.merge_held_back_by_pending_delete.is_set();
+
+        // Park the write-driven merge after it reads the floor, before its note.
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        *provider.test_merge_floor_read_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let _ = arrived_tx.send(());
+                let _ = release_rx.await;
+            })
+        }));
+        provider.schedule_post_write_compaction();
+        let parked = tokio::time::timeout(std::time::Duration::from_secs(10), arrived_rx)
+            .await
+            .is_ok_and(|arrived| arrived.is_ok());
+
+        // A delete of every row discards the tier, lifting the floor, while the
+        // merge is parked; it takes no listing fence, so the parked plan's read
+        // side does not hold it off.
+        let purged = {
+            let _write = provider.write_lock().lock().await;
+            provider.purge_mem_tier_all().await.ok()
+        };
+        let floor_after_purge = provider.min_pending_mem_tier_delete_sequence();
+        let _ = release_tx.send(());
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while provider.protected_snapshots.load_full().len() > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let pairs =
+            collect_id_value_pairs(&ctx, &provider, "clear_between_floor_read_and_note").await;
+        assert_eq!(
+            (
+                (protected_after_writes, settled),
+                (
+                    first,
+                    settled_after_merge,
+                    protected_after_merge,
+                    noted_before
+                ),
+                parked,
+                purged,
+                floor_after_purge,
+                merged,
+                pairs
+            ),
+            (
+                (3, true),
+                (Some(true), true, 2, false),
+                true,
+                Some(0),
+                None,
+                true,
+                vec![(1, 30)]
+            ),
+            "the run held back by a floor a clear lifted mid-plan merges without another write"
+        );
+    }
+
+    /// REGRESSION: the seq-prefix bake has the same above-fence hazard as the
+    /// size-tier subset pass — its older prefix can contain a snapshot whose
+    /// merge-on-read threshold exceeds the capped fence (a key updated at least
+    /// `BAKE_KEEP_RECENT_SNAPSHOTS` snapshots ago), and folding it retags that
+    /// key's live row at the fence, so scans re-apply the `(fence, threshold]`
+    /// supersede deletes and the row vanishes. The bake must stop its prefix at
+    /// the first above-fence input while a pending mem-tier delete caps the
+    /// fence, and still bake the eligible below-fence prefix.
+    #[tokio::test]
+    async fn bake_stops_prefix_at_first_input_above_delete_fence() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp, expected_snapshots) =
+            bake_above_fence_fixture("bake_fence_exclusion", &ctx).await;
 
         let baked = provider
             .bake_seq_prefix_protected_snapshots()
@@ -73455,6 +84430,7 @@ mod tests {
                         max_sequence: seq,
                         digest: None,
                         recorded_statistics: None,
+                        partition_values: None,
                     })
                     .await
                     .expect("re-pin manifest sequence");
@@ -73562,6 +84538,7 @@ mod tests {
                     max_sequence: 5,
                     digest: None,
                     recorded_statistics: None,
+                    partition_values: None,
                 })
                 .await
                 .expect("pin low write-range");
@@ -74277,6 +85254,7 @@ mod tests {
                 &table_id,
                 &provider.get_current_snapshot_id(),
                 &new_snapshot,
+                None,
             )
             .await
             .expect("make it current");
@@ -74424,6 +85402,7 @@ mod tests {
             max_sequence: 1,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
         let all_rows = vec![
             // current snapshot owns one file...
@@ -74474,6 +85453,7 @@ mod tests {
             max_sequence: 1,
             digest: None,
             recorded_statistics: None,
+            partition_values: None,
         };
         for row in [
             mk("snapA", "a0.vortex"),
@@ -75610,24 +86590,21 @@ mod tests {
 
     /// [sound `output_ordering`] A snapshot freshly produced by the sorted compaction
     /// rewrite, with no unsorted union branches, advertises `output_ordering` by the
-    /// sort columns; a subsequent append delta-adds an UNSORTED file in place and
-    /// MUST clear the attestation so ordering is no longer advertised. Also locks the
-    /// bare-column `SortOptions` (ascending, NULLs-last) the writer sorted by.
+    /// sort columns. A subsequent append writes its rows as a sorted run of their
+    /// own, which overlaps the rewritten files: the scan keeps advertising the order
+    /// only per partition, a run to each, and an `ORDER BY` merges the runs rather
+    /// than sorting them, returning every row in order. Also locks the bare-column
+    /// `SortOptions` (ascending, NULLs-last) the writer sorted by.
     #[tokio::test]
-    async fn test_sorted_rewrite_advertises_output_ordering_then_append_clears_it() {
+    async fn test_sorted_rewrite_advertises_output_ordering_then_append_adds_a_run() {
         use arrow::array::Int64Array;
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("value", DataType::Int64, false),
         ]));
-        // Statistics-based file grouping must be on for the sorted file set to be
-        // grouped into a non-overlapping run (the soundness precondition).
-        let mut config = datafusion::prelude::SessionConfig::new();
-        config
-            .options_mut()
-            .execution
-            .split_file_groups_by_statistics = true;
-        let ctx = SessionContext::new_with_config(config);
+        // The session default, as `spiced` runs it: statistics-based file grouping
+        // is off, so the order is advertised from the files' own attestations.
+        let ctx = SessionContext::new();
         // `inline_max_rows: 0` forces writes to files (not the inline memtable), so
         // the rewrite actually sorts them and the inline-branch gate stays clear.
         let (provider, _tmp) = create_cayenne_table_with_config(
@@ -75685,9 +86662,83 @@ mod tests {
             .await
             .expect("scan plan after append");
         assert!(
-            plan_after.properties().output_ordering().is_none(),
-            "after an append delta-adds an unsorted file, output_ordering must NOT be advertised"
+            plan_after.properties().output_ordering().is_some(),
+            "the appended file is a sorted run, so each partition is still ordered"
         );
+        // Each partition is in order on its own; the two runs overlap ([1, 5] and
+        // [0, 9]), so no partition may read both.
+        let task_ctx = ctx.task_ctx();
+        let mut runs = Vec::new();
+        for partition in 0..plan_after
+            .properties()
+            .output_partitioning()
+            .partition_count()
+        {
+            let batches = datafusion::physical_plan::common::collect(
+                plan_after
+                    .execute(partition, Arc::clone(&task_ctx))
+                    .expect("execute partition"),
+            )
+            .await
+            .expect("collect partition");
+            let ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("id column")
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            assert!(
+                ids.is_sorted(),
+                "partition {partition} is out of order: {ids:?}"
+            );
+            if !ids.is_empty() {
+                runs.push(ids);
+            }
+        }
+        runs.sort();
+        assert_eq!(runs, vec![vec![0, 9], vec![1, 2, 3, 4, 5]]);
+
+        // An ORDER BY merges the runs instead of sorting them.
+        let provider = Arc::new(provider);
+        ctx.register_table("ordering_lifecycle", Arc::clone(&provider) as _)
+            .expect("register");
+        let df = ctx
+            .sql("SELECT id FROM ordering_lifecycle ORDER BY id")
+            .await
+            .expect("plan");
+        let physical = df
+            .clone()
+            .create_physical_plan()
+            .await
+            .expect("physical plan");
+        let shown = datafusion::physical_plan::displayable(physical.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(shown.contains("SortPreservingMergeExec"), "{shown}");
+        assert!(!shown.contains("SortExec:"), "{shown}");
+        let batches = df.collect().await.expect("collect");
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        // The oracle: every inserted id, sorted.
+        let mut expected = vec![5_i64, 1, 4, 2, 3, 0, 9];
+        expected.sort_unstable();
+        assert_eq!(ids, expected);
     }
 
     /// Retirement releases both of the caches a Vortex file occupies, in one
@@ -84081,6 +95132,249 @@ mod tests {
             .load(Ordering::Relaxed);
         assert!(carried > 0, "{case}: no build carried a segment forward");
         assert!(extended > 0, "{case}: no build extended a previous merge");
+    }
+
+    /// A reader binds the integer column, then the writer widens it and publishes
+    /// a fractional row before that reader captures its files and memory segments.
+    #[tokio::test]
+    async fn stale_scan_cannot_truncate_a_row_inserted_after_column_widening() {
+        use arrow::array::{Float64Array, Int64Array};
+        use datafusion_table_providers::util::column_reference::ColumnReference;
+
+        let ctx = SessionContext::new();
+        let schema = |kind| {
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("k", kind, true),
+            ]))
+        };
+        let narrow = schema(DataType::Int32);
+        let wide = schema(DataType::Float64);
+        let key = vec!["id".to_owned()];
+        let (provider, _catalog, _dir) = create_cdc_table_with_schema(
+            "w",
+            ctx.runtime_env(),
+            Arc::clone(&narrow),
+            key.clone(),
+            VortexConfig::default(),
+            OnConflict::Upsert(ColumnReference::new(key.clone())),
+        )
+        .await;
+        let provider = Arc::new(provider);
+        provider.init_scan_view_cache();
+        let (entered, at_admission) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        *provider.test_pre_scan_view_admission_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                entered.send(()).expect("report scan binding");
+                resume.await.expect("resume after the insert");
+            })
+        }));
+        let state = ctx.state();
+        let mut scan = Box::pin(provider.scan(&state, None, &[], None));
+        tokio::select! {
+            result = &mut scan => panic!("expected the scan to park before capture, got {result:?}"),
+            entered = tokio::time::timeout(Duration::from_secs(10), at_admission) => {
+                entered.expect("scan reaches admission").expect("binding signal");
+            }
+        }
+        let SchemaEvolution::Widening(plan) = classify(
+            &narrow,
+            &wide,
+            &EvolutionContext {
+                constraint_columns: &key,
+            },
+        ) else {
+            panic!("integer to double is a legal widening");
+        };
+        provider
+            .evolve_schema_live(&plan)
+            .await
+            .expect("publish wider schema");
+        let inserted = RecordBatch::try_new(
+            Arc::clone(&wide),
+            vec![
+                Arc::new(Int64Array::from(vec![4])),
+                Arc::new(Float64Array::from(vec![1.5])),
+            ],
+        )
+        .expect("fractional input");
+        provider
+            .write_cdc_append_stream(single_batch_stream(inserted), &ctx.task_ctx())
+            .await
+            .expect("stage id 4")
+            .finish()
+            .await
+            .expect("publish id 4");
+
+        release.send(()).expect("release narrow reader");
+        let captured_scan = tokio::time::timeout(Duration::from_secs(10), scan)
+            .await
+            .expect("stale scan returns");
+        let fresh = provider
+            .scan(&state, None, &[], None)
+            .await
+            .expect("plan from the wide schema");
+        assert_eq!(fresh.schema().fields(), wide.fields());
+        let batches = collect(fresh, ctx.task_ctx())
+            .await
+            .expect("scan after widening");
+        let rows = arrow::compute::concat_batches(&wide, &batches).expect("combine rows");
+        assert_eq!(
+            &rows,
+            &RecordBatch::try_new(
+                Arc::clone(&wide),
+                vec![
+                    Arc::new(Int64Array::from(vec![4])),
+                    Arc::new(Float64Array::from(vec![1.5])),
+                ]
+            )
+            .expect("expected committed row")
+        );
+        match captured_scan {
+            Ok(plan) => {
+                let schema = plan.schema();
+                let batches = collect(plan, ctx.task_ctx())
+                    .await
+                    .expect("execute stale plan");
+                let rows = arrow::util::pretty::pretty_format_batches(&batches)
+                    .expect("render returned rows");
+                panic!("scan of a newly widened column returned {schema:?} with rows\n{rows}");
+            }
+            Err(DataFusionError::External(error)) => {
+                let drift = error
+                    .downcast_ref::<runtime_datafusion::error::ScanSchemaChanged>()
+                    .expect("typed schema-change refusal");
+                assert_eq!(
+                    drift.to_string(),
+                    "Column 'k' of table 'w' changed from Int32 (nullable: true) to Float64 (nullable: true) during query planning. Plan the query again with the current schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                );
+                assert_eq!(drift.table, "w");
+                assert_eq!(drift.column, "k");
+                assert_eq!(drift.old_type, DataType::Int32);
+                assert_eq!(drift.new_type, DataType::Float64);
+                assert_eq!(drift.planned.fields(), narrow.fields());
+                assert_eq!(drift.captured.fields(), wide.fields());
+                let expected: Arc<dyn TableProvider> = provider;
+                assert!(Arc::ptr_eq(
+                    &expected,
+                    &drift
+                        .origin
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade)
+                        .expect("same provider")
+                ));
+            }
+            Err(error) => panic!("expected a typed schema-change refusal, got {error:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_capture_waits_for_live_schema_evolution_without_holding_admission() {
+        use arrow::array::AsArray;
+        use arrow::datatypes::Int64Type;
+
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_position_based_table_with_vortex_config(
+            "scan_during_evolution",
+            ctx.runtime_env(),
+            VortexConfig {
+                inline_max_rows: 0,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let provider = Arc::new(provider);
+        provider.init_scan_view_cache();
+        let schema = provider.table_schema();
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        provider
+            .flush_pending_maintenance()
+            .await
+            .expect("finish writing seed rows");
+        let mut fields = schema.fields().to_vec();
+        fields.push(Arc::new(Field::new("added", DataType::Int32, true)));
+        let evolved = Schema::new(fields);
+        let SchemaEvolution::Widening(plan) = classify(
+            &schema,
+            &evolved,
+            &EvolutionContext {
+                constraint_columns: &[],
+            },
+        ) else {
+            panic!("adding a nullable column must widen the schema");
+        };
+
+        // Park a real evolution during publication, after its structural guard
+        // has gone odd. A scan can run for any number of polls in this window.
+        let statistics = provider.table_statistics_persistence_lock.lock().await;
+        let (entered, at_fence) = tokio::sync::oneshot::channel();
+        *provider.test_schema_statistics_lock_probe.lock() =
+            Some((entered, Arc::new(AtomicBool::new(false))));
+        let writer = Arc::clone(&provider);
+        let evolution = tokio::spawn(async move { writer.evolve_schema_live(&plan).await });
+        tokio::time::timeout(Duration::from_secs(10), at_fence)
+            .await
+            .expect("evolution reaches publication")
+            .expect("writer at fence");
+
+        let mut scan =
+            Box::pin(provider.scan_view_at_current_input(ScanViewReuse::UntilInvalidated));
+        assert!(
+            futures::poll!(&mut scan).is_pending(),
+            "scan waits for the new schema"
+        );
+        let admission = provider
+            .scan_view_cache
+            .build_lock
+            .try_lock()
+            .expect("a scan waiting for a mutation must release build admission");
+        drop(admission);
+        drop(statistics);
+        evolution
+            .await
+            .expect("join evolution")
+            .expect("publish the new schema");
+        let view = tokio::time::timeout(Duration::from_secs(10), scan)
+            .await
+            .expect("publication wakes the scan")
+            .expect("capture a stable view");
+        assert_eq!(
+            view.structural_version,
+            provider.structural_version.current()
+        );
+        assert_eq!(provider.table_schema().as_ref(), &evolved);
+        let physical_plan = provider
+            .plan_scan_from_view(
+                &ctx.state(),
+                None,
+                &[],
+                None,
+                view,
+                ViewScanFor::Query {
+                    read_deadline: None,
+                },
+            )
+            .await
+            .expect("plan the captured view");
+        assert_eq!(physical_plan.schema().fields(), evolved.fields());
+        let batches = collect(physical_plan, ctx.task_ctx())
+            .await
+            .expect("read seed rows through the captured view");
+        let mut rows = Vec::new();
+        for batch in batches {
+            let ids = batch.column(0).as_primitive::<Int64Type>();
+            let values = batch.column(1).as_primitive::<Int64Type>();
+            assert_eq!(batch.column(2).null_count(), batch.num_rows());
+            rows.extend(ids.iter().zip(values.iter()));
+        }
+        rows.sort_unstable();
+        assert_eq!(rows, vec![(Some(1), Some(10)), (Some(2), Some(20))]);
     }
 
     /// [`ScanViewReuse::UntilInvalidated`] — the full/append path. A scan through
@@ -93431,13 +104725,18 @@ mod tests {
         );
     }
 
+    mod final_key_append_compaction;
     mod layered_upsert_state;
     mod object_native_append_during_compaction;
     mod object_native_index_run_reload;
     mod object_native_scan_consistency;
     mod object_native_unknown_outcome_reopen;
+    mod partitioned_compaction_path;
+    mod partitioned_compaction_trigger;
+    mod partitioned_encode_budget;
     mod repeated_keys;
     mod replica_read_deadline;
     mod scan_deletes_across_compaction;
+    mod staged_publish_drain;
     mod update_visibility;
 }
