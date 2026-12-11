@@ -26,7 +26,7 @@ pub mod partitioned_table_scan_rewrite;
 pub use partitioned_table_scan_rewrite::*;
 
 pub mod correlated_filter_push_down;
-pub use correlated_filter_push_down::federation_analyzer_rule;
+pub use correlated_filter_push_down::{CorrelatedFilterPushDown, federation_analyzer_rule};
 
 use std::sync::Arc;
 
