@@ -175,9 +175,10 @@ impl FlightSQLFactory {
     }
 
     /// Authenticate every call with `auth`, which logs in again when the server rejects
-    /// its token.
+    /// its token. The client also carries the current token, for code that copies it.
     #[must_use]
     pub fn with_auth(mut self, auth: Arc<FlightSqlAuth>) -> Self {
+        auth.apply(&mut self.client);
         self.auth = auth;
         self
     }
@@ -263,16 +264,18 @@ impl FlightSQLTable {
         .await
     }
 
-    /// [`Self::create`], authenticating every call with `auth`.
+    /// [`Self::create`], authenticating every call with `auth`. The client also carries the
+    /// current token, for code that copies it.
     pub async fn create_with_auth(
         name: &'static str,
         endpoint: &str,
-        client: FlightSqlClient,
+        mut client: FlightSqlClient,
         table_reference: impl Into<TableReference>,
         cookie_store: Arc<CookieStore>,
         auth: Arc<FlightSqlAuth>,
     ) -> Result<Self> {
         let table_reference: TableReference = table_reference.into();
+        auth.apply(&mut client);
         let schema =
             Self::get_schema_with_auth(client.clone(), table_reference.clone(), &auth).await?;
         // A server is free to declare a MAP's `entries` field nullable, which the Arrow map
@@ -330,9 +333,10 @@ impl FlightSQLTable {
     }
 
     /// Authenticate every call with `auth`, which logs in again when the server rejects
-    /// its token.
+    /// its token. The client also carries the current token, for code that copies it.
     #[must_use]
     pub fn with_auth(mut self, auth: Arc<FlightSqlAuth>) -> Self {
+        auth.apply(&mut self.client);
         self.auth = auth;
         self
     }
@@ -707,11 +711,20 @@ impl FlightSqlExec {
     }
 
     /// Authenticate the scan's calls with `auth`, which logs in again when the server
-    /// rejects its token.
+    /// rejects its token. The client also carries the current token, for code that copies it.
     #[must_use]
     pub fn with_auth(mut self, auth: Arc<FlightSqlAuth>) -> Self {
+        auth.apply(&mut self.client);
         self.auth = auth;
         self
+    }
+
+    /// The credentials and current bearer token the scan authenticates with. A plan that
+    /// replaces the scan passes them to [`query_to_stream_with_auth`] to keep logging in again
+    /// when the server rejects the token.
+    #[must_use]
+    pub fn auth(&self) -> &Arc<FlightSqlAuth> {
+        &self.auth
     }
 
     /// Returns the currently configured W3C `traceparent` value, if any.
@@ -2427,8 +2440,13 @@ mod tests {
     // -----------------------------------------------------------------------
     const SESSION_USERNAME: &str = "spice";
     const SESSION_PASSWORD: &str = "secret";
-    /// `Basic` credentials for `spice:secret`.
-    const SESSION_BASIC: &str = "Basic c3BpY2U6c2VjcmV0";
+
+    /// The `Basic` authorization header for `SESSION_USERNAME` and `SESSION_PASSWORD`.
+    fn session_basic() -> String {
+        use base64::{Engine, prelude::BASE64_STANDARD};
+        let credentials = BASE64_STANDARD.encode(format!("{SESSION_USERNAME}:{SESSION_PASSWORD}"));
+        format!("Basic {credentials}")
+    }
 
     #[derive(Clone, Copy)]
     enum SessionMode {
@@ -2553,7 +2571,7 @@ mod tests {
                 .metadata()
                 .get("authorization")
                 .and_then(|v| v.to_str().ok());
-            if basic != Some(SESSION_BASIC) {
+            if basic != Some(session_basic().as_str()) {
                 return Err(Status::unauthenticated("Invalid credentials"));
             }
             let n = self.handshakes.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2823,6 +2841,51 @@ mod tests {
         .expect_err("the forgotten session should be rejected");
         assert!(error.to_string().contains("Invalid credentials"), "{error}");
         assert_eq!(service.handshakes(), 1);
+
+        server.shutdown().await;
+    }
+
+    /// Plans that replace a scan, such as the cluster's partial aggregate pushdown, copy the
+    /// scan's client. The client carries the login token, so those copies are authenticated.
+    #[tokio::test]
+    async fn scan_client_carries_the_login_token() {
+        let service = SessionFlightSqlService::new(SessionMode::OneEndpoint);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+        assert_eq!(
+            client.token(),
+            None,
+            "login leaves the client it was given unchanged"
+        );
+
+        let table = super::FlightSQLTable::create_with_auth(
+            "flightsql",
+            &format!("http://{}", server.addr),
+            client,
+            TableReference::bare("t"),
+            Arc::clone(&cookie_store),
+            Arc::clone(&auth),
+        )
+        .await
+        .expect("table should be created");
+        let plan = table
+            .create_physical_plan(None, &table.schema, &[], None)
+            .expect("plan should build");
+        let exec = plan
+            .downcast_ref::<FlightSqlExec>()
+            .expect("scan should be a FlightSqlExec");
+        assert_eq!(exec.client().token(), auth.token().as_ref());
+
+        let batches = query_to_stream(
+            exec.client().clone(),
+            "SELECT id FROM t".to_string(),
+            cookie_store,
+            "\"t\"".to_string(),
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("a copy of the scan's client should be authenticated");
+        assert_eq!(ids(&batches), vec![1, 2, 3]);
 
         server.shutdown().await;
     }

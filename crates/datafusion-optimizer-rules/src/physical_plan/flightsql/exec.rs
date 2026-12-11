@@ -43,8 +43,9 @@ use datafusion::physical_plan::{
     SendableRecordBatchStream,
 };
 
+use data_components::flightsql::auth::FlightSqlAuth;
 use data_components::flightsql::{
-    FlightSqlClient, FlightSqlExec, query_to_stream, trace_parent_from_task_context,
+    FlightSqlClient, FlightSqlExec, query_to_stream_with_auth, trace_parent_from_task_context,
 };
 use data_components::sql_expr::to_sql_preserving_precedence;
 use flight_client::cookie::CookieStore;
@@ -157,6 +158,9 @@ pub struct PartialAggregationFlightSqlExec {
     input_schema: SchemaRef,
     /// The `FlightSQL` client.
     client: FlightSqlClient,
+    /// Credentials and current bearer token of the source scan, so the pushed-down query
+    /// logs in again when the server rejects the token.
+    auth: Arc<FlightSqlAuth>,
     /// Cookie store for authentication propagation.
     cookie_store: Arc<CookieStore>,
     /// Cached plan properties.
@@ -197,6 +201,7 @@ impl PartialAggregationFlightSqlExec {
             input_schema: source.schema(),
             column_substitutions,
             client: source.client().clone(),
+            auth: Arc::clone(source.auth()),
             cookie_store: Arc::clone(source.cookie_store()),
             properties,
             trace_parent: source.trace_parent().map(str::to_string),
@@ -339,11 +344,12 @@ impl ExecutionPlan for PartialAggregationFlightSqlExec {
             client.set_header("traceparent", value);
         }
 
-        let stream = query_to_stream(
+        let stream = query_to_stream_with_auth(
             client,
             query.sql,
             Arc::clone(&self.cookie_store),
             self.table_reference.to_quoted_string(),
+            Arc::clone(&self.auth),
         )
         .map(move |result: std::result::Result<_, DataFusionError>| {
             result.and_then(|batch| remap_batch(&batch, &column_mapping, &target_schema))

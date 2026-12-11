@@ -1874,4 +1874,249 @@ mod tests {
         );
         Ok(())
     }
+
+    // ─── Authentication ──────────────────────────────────────────────
+
+    /// A Flight SQL server that issues a session token from `Handshake`, forgets every session
+    /// on `restart`, and answers every query with one `Int64` value.
+    #[derive(Clone, Default)]
+    struct SessionServer {
+        sessions: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        handshakes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SessionServer {
+        fn restart(&self) {
+            self.sessions.lock().expect("sessions lock").clear();
+        }
+
+        fn handshakes(&self) -> usize {
+            self.handshakes.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn authorize<T>(&self, request: &tonic::Request<T>) -> Result<(), tonic::Status> {
+            let token = request
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .ok_or_else(|| tonic::Status::unauthenticated("Missing authorization header"))?;
+            if self.sessions.lock().expect("sessions lock").contains(token) {
+                Ok(())
+            } else {
+                Err(tonic::Status::unauthenticated("Invalid credentials"))
+            }
+        }
+    }
+
+    type ServerStream<T> = std::pin::Pin<
+        Box<dyn futures::Stream<Item = std::result::Result<T, tonic::Status>> + Send>,
+    >;
+
+    #[tonic::async_trait]
+    impl arrow_flight::flight_service_server::FlightService for SessionServer {
+        type HandshakeStream = ServerStream<arrow_flight::HandshakeResponse>;
+        type ListFlightsStream = ServerStream<arrow_flight::FlightInfo>;
+        type DoGetStream = ServerStream<arrow_flight::FlightData>;
+        type DoPutStream = ServerStream<arrow_flight::PutResult>;
+        type DoExchangeStream = ServerStream<arrow_flight::FlightData>;
+        type DoActionStream = ServerStream<arrow_flight::Result>;
+        type ListActionsStream = ServerStream<arrow_flight::ActionType>;
+
+        async fn handshake(
+            &self,
+            request: tonic::Request<tonic::Streaming<arrow_flight::HandshakeRequest>>,
+        ) -> std::result::Result<tonic::Response<Self::HandshakeStream>, tonic::Status> {
+            let basic = request
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok());
+            if !basic.is_some_and(|v| v.starts_with("Basic ")) {
+                return Err(tonic::Status::unauthenticated("Invalid credentials"));
+            }
+            let n = self
+                .handshakes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let token = format!("session-{n}");
+            self.sessions
+                .lock()
+                .expect("sessions lock")
+                .insert(token.clone());
+            let mut response: tonic::Response<Self::HandshakeStream> =
+                tonic::Response::new(Box::pin(futures::stream::empty()));
+            response.metadata_mut().insert(
+                "authorization",
+                format!("Bearer {token}")
+                    .parse()
+                    .expect("header should parse"),
+            );
+            Ok(response)
+        }
+
+        async fn list_flights(
+            &self,
+            _request: tonic::Request<arrow_flight::Criteria>,
+        ) -> std::result::Result<tonic::Response<Self::ListFlightsStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("list_flights"))
+        }
+
+        async fn get_flight_info(
+            &self,
+            request: tonic::Request<arrow_flight::FlightDescriptor>,
+        ) -> std::result::Result<tonic::Response<arrow_flight::FlightInfo>, tonic::Status> {
+            self.authorize(&request)?;
+            let endpoint = arrow_flight::FlightEndpoint::new()
+                .with_ticket(arrow_flight::Ticket::new("partial"));
+            Ok(tonic::Response::new(
+                arrow_flight::FlightInfo::new().with_endpoint(endpoint),
+            ))
+        }
+
+        async fn poll_flight_info(
+            &self,
+            _request: tonic::Request<arrow_flight::FlightDescriptor>,
+        ) -> std::result::Result<tonic::Response<arrow_flight::PollInfo>, tonic::Status> {
+            Err(tonic::Status::unimplemented("poll_flight_info"))
+        }
+
+        async fn get_schema(
+            &self,
+            _request: tonic::Request<arrow_flight::FlightDescriptor>,
+        ) -> std::result::Result<tonic::Response<arrow_flight::SchemaResult>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("get_schema"))
+        }
+
+        async fn do_get(
+            &self,
+            request: tonic::Request<arrow_flight::Ticket>,
+        ) -> std::result::Result<tonic::Response<Self::DoGetStream>, tonic::Status> {
+            self.authorize(&request)?;
+            let batch = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new("max", DataType::Int64, true)])),
+                vec![Arc::new(arrow::array::Int64Array::from(vec![42]))],
+            )
+            .map_err(|e| tonic::Status::internal(e.to_string()))?;
+            let data =
+                arrow_flight::utils::batches_to_flight_data(batch.schema().as_ref(), vec![batch])
+                    .map_err(|e| tonic::Status::internal(e.to_string()))?;
+            Ok(tonic::Response::new(Box::pin(futures::stream::iter(
+                data.into_iter().map(Ok),
+            ))))
+        }
+
+        async fn do_put(
+            &self,
+            _request: tonic::Request<tonic::Streaming<arrow_flight::FlightData>>,
+        ) -> std::result::Result<tonic::Response<Self::DoPutStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("do_put"))
+        }
+
+        async fn do_exchange(
+            &self,
+            _request: tonic::Request<tonic::Streaming<arrow_flight::FlightData>>,
+        ) -> std::result::Result<tonic::Response<Self::DoExchangeStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("do_exchange"))
+        }
+
+        async fn do_action(
+            &self,
+            _request: tonic::Request<arrow_flight::Action>,
+        ) -> std::result::Result<tonic::Response<Self::DoActionStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("do_action"))
+        }
+
+        async fn list_actions(
+            &self,
+            _request: tonic::Request<arrow_flight::Empty>,
+        ) -> std::result::Result<tonic::Response<Self::ListActionsStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("list_actions"))
+        }
+    }
+
+    /// A pushed-down partial aggregate authenticates like the scan it replaces, and logs in
+    /// again after the server forgets the session.
+    #[tokio::test]
+    async fn pushed_down_partial_aggregate_logs_in_again_after_the_server_forgets_its_session()
+    -> Result<()> {
+        let service = SessionServer::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener should bind");
+        let addr = listener.local_addr().expect("listener should have addr");
+        let server = service.clone();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(arrow_flight::flight_service_server::FlightServiceServer::new(server))
+                .serve_with_incoming_shutdown(
+                    tokio_stream::wrappers::TcpListenerStream::new(listener),
+                    async move {
+                        let _ = shutdown_rx.await;
+                    },
+                )
+                .await
+        });
+
+        let cookie_store = Arc::new(CookieStore::new());
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .expect("channel should parse")
+            .connect()
+            .await
+            .expect("channel should connect");
+        let client = FlightSqlServiceClient::new(flight_client::cookie::CookieService::new(
+            channel,
+            Arc::clone(&cookie_store),
+        ));
+        let auth = Arc::new(
+            data_components::flightsql::auth::FlightSqlAuth::login(
+                &client,
+                "spice",
+                secrecy::SecretString::from("secret"),
+            )
+            .await
+            .expect("login should succeed"),
+        );
+
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]));
+        let scan = FlightSqlExec::new(
+            None,
+            &schema,
+            &TableReference::bare("t"),
+            client,
+            &[],
+            None,
+            cookie_store,
+        )?
+        .with_auth(auth);
+        let max_expr = AggregateExprBuilder::new(max_udaf(), vec![Arc::new(Column::new("x", 0))])
+            .schema(Arc::clone(&schema))
+            .alias("max(x)")
+            .build()?;
+        let plan = full_aggregate(Arc::new(scan), &[], vec![Arc::new(max_expr)])?;
+        let optimized = optimize(plan)?;
+        let displayed = plan_display(&optimized);
+        assert!(
+            displayed.contains("PartialAggregationFlightSqlExec"),
+            "the partial aggregate should be pushed down, got:\n{displayed}"
+        );
+
+        service.restart();
+        let result = execute_plan(optimized).await?;
+        let max = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("max should be Int64");
+        assert_eq!(max.values().to_vec(), vec![42]);
+        assert_eq!(service.handshakes(), 2);
+
+        let _ = shutdown_tx.send(());
+        handle
+            .await
+            .expect("server should finish")
+            .expect("server should exit cleanly");
+        Ok(())
+    }
 }
