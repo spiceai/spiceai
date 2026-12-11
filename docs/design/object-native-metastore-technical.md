@@ -104,7 +104,10 @@ The design needs two conditional primitives, which `object_store` and
   spilled records) and for transaction decisions: S3 `If-None-Match: *`, GCS
   `ifGenerationMatch=0`, and locally a staged file, then `link`. A create that
   fails, even with a transport error, reads the object back and accepts equal
-  bytes.
+  bytes. The head log uses `put_immutable` for these exclusively immutable
+  keys. Locally this bypasses mutable publication locks; an equal-byte retry
+  establishes file and directory durability before it succeeds. Ordinary
+  `PutMode::Create` remains on the guarded mutable path.
 - **Compare-and-swap on a version** for the head and leases. At open,
   `probe_conditional_writes` refuses a store that accepts conditions but ignores
   them.
@@ -209,13 +212,27 @@ retry, so a dataset completes about one head replacement per round trip.
 **Local directories: each durable write does its own full flush.** A local
 directory is the local and on-prem path, for development, testing and getting
 started. Its state survives a process crash or kill, with no promise for an OS
-crash or a power loss. A local create or CAS syncs its staged file, links or
-renames it into place, then syncs the directory, both with `sync_all`, which
-Rust's standard library implements with `F_FULLFSYNC` on macOS: two full
-flushes per write (`LocalConditionalPut`). A head is written only after every
-object it references has returned. A `file://` location uses the same writes,
-and so do local data files ([Storage](#storage-one-store-per-dataset)). A
-prototype's durable local CAS measured P99 14.4 ms and P99.9 19.3 ms
+crash or a power loss. An explicit immutable create syncs its staged file,
+links it into place, then syncs the directory. A mutable put or CAS also
+persists the timestamp floor that protects native inode/time/size ETags from
+reuse; its floor and staged-file syncs run concurrently before publication.
+Cold floor names and directory ancestry require additional synchronization.
+All use `sync_all`, which Rust's standard library implements with
+`F_FULLFSYNC` on macOS. These syncs run outside publication locks. A short
+reservation precedes them; the final per-object lock protects the version
+recheck and rename/link. Contended acquisition is rescheduled and bounded,
+but this does not revoke a frozen holder or bound filesystem I/O. See
+[`object_store_occ` concurrency control](../../crates/object_store_occ/README.md#concurrency-control)
+for compatibility and stable-directory requirements.
+
+A head is written only after every object it references has returned. Local
+reads used to resolve commit evidence sync the returned file descriptor and
+its directory ancestry before accepting a visible head after an uncertain
+write. These backend rules implement the store contract below; the head CAS,
+lease fencing, and log recovery protocol remain the same. A `file://` location
+uses the same store, as do local data files
+([Storage](#storage-one-store-per-dataset)). An earlier two-flush prototype's
+durable local CAS measured P99 14.4 ms and P99.9 19.3 ms
 (n = 10,000), less than an S3 PUT, so Cayenne has to perform well at
 object-store latency anyway. The cost is cut by committing less often, not by a
 faster flush.
@@ -920,7 +937,7 @@ in front of the location is
   store and credentials (`runtime.state.params`). Datasets are kept apart by
   prefix.
 
-**Evidence: the interface costs nothing; the flush tier and the layout do.** A
+**Historical prototype evidence, before the timestamp-floor durability barrier.** A
 microbenchmark wrote one 1 MiB data file per operation under each design,
 arms interleaved, n = 10,000 per arm, on a macOS APFS SSD:
 
