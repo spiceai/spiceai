@@ -4193,9 +4193,12 @@ impl DataFusion {
                 // replaced: left in place, a full refresh finds the checkpoint and skips the
                 // initial load, and a CDC source resumes past every row the table lost. A
                 // snapshot it bootstrapped from carries its own state, so that is kept.
+                // A recreate that waits until this instance writes the dataset kept
+                // the table, and the state describing it is cleared when it drops.
                 if dataset.acceleration.as_ref().is_some_and(|acceleration| {
                     acceleration.mode == crate::component::dataset::acceleration::Mode::FileCreate
                 }) && matches!(status, BootstrapStatus::None)
+                    && !accelerator.recreate_awaits_writer(dataset.as_ref())
                 {
                     clear_recreated_acceleration_state(dataset.as_ref(), registry)
                         .await
@@ -5262,17 +5265,24 @@ impl DataFusion {
         // write this one: then this instance serves its queries, runs no refresh
         // and consumes no change stream, and the dataset reloads when that
         // changes (see `watch_writer_role`).
-        let writer_role = match self
+        let (writer_role, recreate_awaits_writer) = match self
             .accelerator_engine_registry
             .get_accelerator_engine(acceleration_settings.engine)
             .await
         {
-            Some(engine) => engine.writer_role(dataset).await,
-            None => None,
+            Some(engine) => (
+                engine.writer_role(dataset).await,
+                engine.recreate_awaits_writer(dataset),
+            ),
+            None => (None, false),
         };
+        // A `mode: file_create` that waited for this instance to write the
+        // dataset has not dropped the acceleration yet: the table serves the
+        // committed state as a replica even if writing began since, and the
+        // change of writer reloads it through the drop.
         let replica = writer_role
             .as_ref()
-            .is_some_and(|role| !*role.writes.borrow());
+            .is_some_and(|role| !*role.writes.borrow() || recreate_awaits_writer);
         if let Some(role) = &writer_role {
             self.runtime_status()
                 .set_dataset_writer(&dataset.name, role.writer.clone());

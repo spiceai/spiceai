@@ -223,7 +223,10 @@ impl Source for Mysql {
         columns: &[String],
         rows: &mut (dyn Iterator<Item = Vec<Option<String>>> + Send),
     ) -> Result<u64> {
-        let head = format!("INSERT INTO {table} ({}) VALUES ", columns.join(", "));
+        let head = format!(
+            "INSERT INTO {table} ({}) VALUES ",
+            crate::generate::Dialect::Mysql.quote_all(columns)
+        );
         let count = std::sync::atomic::AtomicU64::new(0);
         let mut statements = std::iter::from_fn(|| {
             let mut statement = head.clone();

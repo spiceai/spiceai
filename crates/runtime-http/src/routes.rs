@@ -670,6 +670,10 @@ pub(crate) fn routes(
     authenticated_router =
         authenticated_router.route_layer(RequestBodyLimitLayer::new(DEFAULT_REQUEST_BODY_LIMIT));
 
+    // Inside the auth and mTLS layers added below, so only a caller they admitted learns the
+    // instance; the probe routes merged in later are open to anyone and never name it.
+    authenticated_router = authenticated_router.route_layer(middleware::from_fn(name_instance));
+
     // Inside authentication and the client certificate gate below, so a request
     // either of them refuses never initializes a component from its headers.
     authenticated_router = authenticated_router.route_layer(middleware::from_fn_with_state(
@@ -796,8 +800,7 @@ async fn package_generate_deprecation(req: Request<Body>, next: Next) -> axum::r
 }
 
 /// Whether authentication (`401`) or the request-origin check refused the caller.
-/// Such a response names no instance, and its metrics carry no client dimensions,
-/// since the caller never proved who it is.
+/// Its metrics carry no client dimensions, since the caller never proved who it is.
 fn caller_was_refused(status: http::StatusCode, request_context: &RequestContext) -> bool {
     status == http::StatusCode::UNAUTHORIZED
         || request_context
@@ -860,9 +863,6 @@ async fn track_metrics(
             let (mut parts, body) = response.into_parts();
             runtime_request_context::attach_trace_id(&mut parts.headers, &request_context);
             let refused = caller_was_refused(parts.status, &request_context);
-            if !refused {
-                runtime_request_context::attach_instance_id(&mut parts.headers);
-            }
             let body = axum::body::Body::new(util::cancel_guard_body::CancelGuardBody::new(
                 body,
                 cancel_guard,
@@ -1377,6 +1377,17 @@ fn http_status_label(code: u16) -> Cow<'static, str> {
         503 => Cow::Borrowed("503"),
         other => Cow::Owned(other.to_string()),
     }
+}
+
+/// Names the instance that served a response on a route that requires authentication.
+///
+/// A 401 from an inner layer (such as `/v1/mcp` without `runtime.auth`) still names no instance.
+async fn name_instance(req: Request<Body>, next: Next) -> axum::response::Response {
+    let mut response = next.run(req).await;
+    if response.status() != http::StatusCode::UNAUTHORIZED {
+        runtime_request_context::attach_instance_id(response.headers_mut());
+    }
+    response
 }
 
 async fn check_shutdown(

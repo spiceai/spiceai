@@ -161,7 +161,7 @@ impl Source for ClickHouse {
         });
         let insert = format!(
             "INSERT INTO {table} ({}) FORMAT TabSeparated",
-            columns.join(", ")
+            crate::generate::Dialect::ClickHouse.quote_all(columns)
         );
         let cmd = Self::client(namespace, &insert);
         let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
