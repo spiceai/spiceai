@@ -29,7 +29,7 @@ use datafusion::{
         LogicalPlan, LogicalPlanBuilder, Operator, SortExpr, TableProviderFilterPushDown,
     },
     physical_plan::ExecutionPlan,
-    prelude::{Expr, array_element, binary_expr, cast, col, ident, lit, substring},
+    prelude::{Expr, array_element, binary_expr, cast, ident, lit, substring},
 };
 use datafusion_expr::select_expr::SelectExpr;
 use futures::future::BoxFuture;
@@ -411,8 +411,8 @@ impl SearchQueryProvider {
             return Ok(input);
         }
 
-        let first = array_element(col(&search_offset), lit(1));
-        let second = array_element(col(&search_offset), lit(2));
+        let first = array_element(ident(&search_offset), lit(1));
+        let second = array_element(ident(&search_offset), lit(2));
 
         let input_with_match: Vec<Expr> = [
             input

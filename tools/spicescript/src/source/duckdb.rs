@@ -112,10 +112,9 @@ impl Source for DuckDb {
     }
 
     async fn query(&self, namespace: &str, sql: &str) -> Result<TextResult> {
-        let text = self
-            .run(namespace, &duckdb_cli::copy_to_stdout(sql), true)
-            .await?;
-        duckdb_cli::parse(&text)
+        let answer = duckdb_cli::Answer::new()?;
+        self.run(namespace, &answer.copy(sql), true).await?;
+        answer.read().await
     }
 
     fn dialect(&self) -> Dialect {

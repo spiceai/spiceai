@@ -230,10 +230,9 @@ impl Source for Iceberg {
     }
 
     async fn query(&self, namespace: &str, sql: &str) -> Result<TextResult> {
-        let text = self
-            .duckdb(Some(namespace), &duckdb_cli::copy_to_stdout(sql), "")
-            .await?;
-        duckdb_cli::parse(&text)
+        let answer = duckdb_cli::Answer::new()?;
+        self.duckdb(Some(namespace), &answer.copy(sql), "").await?;
+        answer.read().await
     }
 
     fn dialect(&self) -> Dialect {
