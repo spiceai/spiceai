@@ -85,6 +85,29 @@ pub struct SearchRequest<'a> {
     pub column: &'a str,
     /// Maximum number of hits to return.
     pub limit: usize,
+    regexes_allowed: bool,
+}
+
+impl<'a> SearchRequest<'a> {
+    /// A request with regexes disabled, as in Tantivy's `QueryParser`.
+    #[must_use]
+    pub fn new(query: &'a str, column: &'a str, limit: usize) -> Self {
+        Self {
+            query,
+            column,
+            limit,
+            regexes_allowed: false,
+        }
+    }
+
+    /// Evaluate regex clauses such as `body:/fo.*/`.
+    ///
+    /// Without this, a query with a regex is searched as optional bare words,
+    /// like any other query that Tantivy's query parser rejects. A regex runs
+    /// over every term in the run dictionaries.
+    pub fn allow_regexes(&mut self) {
+        self.regexes_allowed = true;
+    }
 }
 
 /// A hit's physical Vortex address and score.
@@ -169,7 +192,13 @@ pub async fn search(
     analyzer: &mut TextAnalyzer,
     request: &SearchRequest<'_>,
 ) -> Result<Vec<Hit>> {
-    let Some(mut plan) = plan::plan(request.query, request.column, analyzer)? else {
+    let Some(mut plan) = plan::plan(
+        request.query,
+        request.column,
+        request.regexes_allowed,
+        analyzer,
+    )?
+    else {
         return Ok(Vec::new());
     };
     if request.limit == 0 {
