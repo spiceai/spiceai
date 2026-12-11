@@ -261,7 +261,11 @@ impl Units {
         let request = request_path(&path);
         let unit = Arc::new(UnitLease {
             units: Arc::downgrade(self),
-            lease: Lease::new(holder, self.settings.duration),
+            // The head's generation fences every commit of a previous holder,
+            // so a lease a previous run of this instance left is taken over at
+            // once rather than waited out (#17298).
+            lease: Lease::new(holder, self.settings.duration)
+                .taking_over_at_restart(Arc::clone(&self.location)),
             store: Arc::clone(&self.store),
             path,
             request,
@@ -905,9 +909,10 @@ impl UnitLease {
 
     /// Log, once, that another running process uses this instance's identity:
     /// a live lease under our identity that another process renewed since we
-    /// last read it. A lease that stayed unchanged is a restart of the previous
-    /// run (for example a restarted pod, whose new process has a new process
-    /// ID), which stands by until the lease lapses, not a duplicate.
+    /// last read it. A restart (for example a restarted pod, whose new process
+    /// has a new process ID) takes its previous run's lease over at its first
+    /// sight of it and logs nothing; the previous run, if it still runs, is
+    /// the process that finds the lease changed under it and logs.
     fn log_duplicate_identity(&self, role: &Role, previous: Option<&UpdateVersion>) {
         if let Role::Standby { holder, .. } = role
             && holder.as_deref() == Some(self.lease.holder().identity())
@@ -1006,7 +1011,7 @@ impl UnitLease {
         self.member_leases
             .lock()
             .entry(prefix.to_string())
-            .or_insert_with(|| Lease::new(self.lease.holder().clone(), self.lease.duration()))
+            .or_insert_with(|| self.lease.new_like())
             .clone()
     }
 
@@ -2581,30 +2586,43 @@ mod tests {
             )
         }
 
-        /// A process of an identity another live process renews the lease of
-        /// logs one error, however many times either renews after.
+        /// A second live process of one identity takes the unit over once, at
+        /// its first sight of the lease, under a new generation that fences
+        /// the first; the first then stands by and logs one error, however
+        /// many times either renews after, and neither takes it back.
+        /// Process names are unique in the test binary, as first sights are
+        /// per process.
         #[tokio::test]
         async fn another_process_renewing_our_identity_logs_exactly_one_error() {
             let (logs, _guard) = capture_logs();
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-            let first = units_of_process(&store, "x", "p1");
-            let second = units_of_process(&store, "x", "p2");
+            let first = units_of_process(&store, "x", "duplicate-test-p1");
+            let second = units_of_process(&store, "x", "duplicate-test-p2");
             let holder = open(&store, &first, "x", "a", true).await;
             keep(&holder).await;
-            let standby = open(&store, &second, "x", "a", false).await;
+            let first_generation = holder.writer_generation().await;
+            assert!(first_generation.is_some(), "the first process writes");
+            let newcomer = open(&store, &second, "x", "a", false).await;
             assert!(
-                !standby.data_writes.allows(),
-                "the second process stands by"
+                newcomer.data_writes.allows(),
+                "the second process takes the unit over at its first sight"
             );
-            keep(&standby).await;
+            let taken_at = newcomer.writer_generation().await;
+            assert!(
+                taken_at > first_generation,
+                "the takeover raises the generation: {taken_at:?} after {first_generation:?}"
+            );
             assert_eq!(
-                duplicate_errors(&logs),
-                Vec::<String>::new(),
-                "nothing renewed yet, so the second process saw only one lease"
+                head(&store, "a").await,
+                taken_at,
+                "the head is taken over at the new generation, which fences the first process"
             );
             for _ in 0..3 {
                 keep(&holder).await;
-                keep(&standby).await;
+                keep(&newcomer).await;
+                assert!(!holder.data_writes.allows(), "the first process stands by");
+                assert_eq!(holder.writer_generation().await, None);
+                assert_eq!(newcomer.writer_generation().await, taken_at);
             }
             let errors = duplicate_errors(&logs);
             assert_eq!(errors.len(), 1, "one error per process, got {errors:?}");
@@ -2620,22 +2638,30 @@ mod tests {
             );
         }
 
-        /// A restart whose previous run's lease stays unchanged, for the whole
-        /// time this process watches it, is no duplicate: it stands by until the lapse.
+        /// A restart takes the unit its previous run left over at once,
+        /// without waiting for the lease to lapse, keeps it, and logs no
+        /// error: the previous run is no duplicate (#17298). Process names are
+        /// unique in the test binary, as first sights are per process.
         #[tokio::test]
-        async fn a_restart_watching_an_unchanged_lease_logs_no_error() {
+        async fn a_restart_takes_its_previous_runs_unit_over_at_once_and_logs_no_error() {
             let (logs, _guard) = capture_logs();
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-            let previous = units_of_process(&store, "x", "p1");
+            let previous = units_of_process(&store, "x", "restart-test-p1");
             let holder = open(&store, &previous, "x", "a", true).await;
             keep(&holder).await;
+            let previous_generation = holder.writer_generation().await;
             // The previous run stops renewing: its units go away with it.
-            let restarted = units_of_process(&store, "x", "p2");
-            let standby = open(&store, &restarted, "x", "a", false).await;
-            assert!(!standby.data_writes.allows(), "the restart waits");
+            let restarted = units_of_process(&store, "x", "restart-test-p2");
+            let writer = open(&store, &restarted, "x", "a", false).await;
+            assert!(writer.data_writes.allows(), "the restart writes at once");
+            let taken_at = writer.writer_generation().await;
+            assert!(
+                taken_at > previous_generation,
+                "the takeover raises the generation: {taken_at:?} after {previous_generation:?}"
+            );
             for tick in 1..=5 {
-                keep(&standby).await;
-                assert_eq!(standby.writer_generation().await, None, "renewal {tick}");
+                keep(&writer).await;
+                assert_eq!(writer.writer_generation().await, taken_at, "renewal {tick}");
             }
             assert_eq!(
                 duplicate_errors(&logs),
