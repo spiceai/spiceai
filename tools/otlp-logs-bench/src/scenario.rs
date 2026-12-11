@@ -59,6 +59,111 @@ const LATENCY_BOUNDS_MS: &[f64] = &[
 ];
 
 const MAX_GRPC_MSG_BYTES: usize = 32 * 1024 * 1024;
+const INGEST_TENANT_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
+const QUERY_TENANT_SALT: u64 = 0xbf58_476d_1ce4_e5b9;
+const FRESHNESS_TENANT_SALT: u64 = 0x94d0_49bb_1331_11eb;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum TenantDistribution {
+    Zipf,
+    Uniform,
+}
+
+impl TenantDistribution {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Zipf => "zipf",
+            Self::Uniform => "uniform",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TenantPool {
+    column: String,
+    distribution: TenantDistribution,
+    names: Vec<String>,
+    zipf_cdf: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TenantScope<'a> {
+    column: &'a str,
+    tenant: &'a str,
+}
+
+impl TenantPool {
+    fn from_args(args: &ScenarioArgs) -> Result<Option<Self>> {
+        if args.tenants == 0 {
+            return Ok(None);
+        }
+        let col = args.tenant_column.trim();
+        if col != "scope_name" {
+            anyhow::bail!("Unsupported --tenant-column '{col}'; supported values: scope_name");
+        }
+        let width = args.tenants.to_string().len().max(2);
+        let names: Vec<String> = (1..=args.tenants)
+            .map(|i| format!("tenant-{i:0width$}"))
+            .collect();
+        let mut zipf_cdf = Vec::with_capacity(args.tenants);
+        let mut sum = 0.0f64;
+        for rank in 1..=args.tenants {
+            #[expect(clippy::cast_precision_loss, reason = "tenant rank fits in f64")]
+            {
+                sum += 1.0 / (rank as f64);
+            }
+            zipf_cdf.push(sum);
+        }
+        if sum > 0.0 {
+            for v in &mut zipf_cdf {
+                *v /= sum;
+            }
+            if let Some(last) = zipf_cdf.last_mut() {
+                *last = 1.0;
+            }
+        }
+        Ok(Some(Self {
+            column: col.to_string(),
+            distribution: args.tenant_distribution,
+            names,
+            zipf_cdf,
+        }))
+    }
+
+    fn pick(&self, seq: u64, salt: u64) -> &str {
+        let h = splitmix64(seq.wrapping_add(salt));
+        match self.distribution {
+            TenantDistribution::Uniform => {
+                #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
+                let idx = (h % self.names.len() as u64) as usize;
+                &self.names[idx]
+            }
+            TenantDistribution::Zipf => {
+                #[expect(clippy::cast_precision_loss, reason = "53-bit uniform mantissa")]
+                let u = ((h >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                let idx = self
+                    .zipf_cdf
+                    .partition_point(|&c| c <= u)
+                    .min(self.names.len() - 1);
+                &self.names[idx]
+            }
+        }
+    }
+
+    fn scope<'a>(&'a self, tenant: &'a str) -> TenantScope<'a> {
+        TenantScope {
+            column: &self.column,
+            tenant,
+        }
+    }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
 
 #[derive(Debug, Clone, Parser)]
 pub struct ScenarioArgs {
@@ -233,12 +338,30 @@ pub struct ScenarioArgs {
     /// Allow synthetic logs when no corpus is provided (for local dev/CI self-tests only).
     #[arg(long, default_value_t = false)]
     pub synthetic_fallback: bool,
+
+    /// Number of simulated tenants (`0` disables multi-tenant scoping).
+    #[arg(long, env = "SCENARIO_TENANTS", default_value_t = 0)]
+    pub tenants: usize,
+
+    /// `otel_logs` column used to carry tenant identity when `--tenants > 0`.
+    #[arg(long, env = "SCENARIO_TENANT_COLUMN", default_value = "scope_name")]
+    pub tenant_column: String,
+
+    /// Tenant traffic distribution when `--tenants > 0`.
+    #[arg(
+        long,
+        value_enum,
+        env = "SCENARIO_TENANT_DISTRIBUTION",
+        default_value_t = TenantDistribution::Zipf
+    )]
+    pub tenant_distribution: TenantDistribution,
 }
 
 #[derive(Debug, Clone)]
 struct ScenarioConfig {
     args: ScenarioArgs,
     ramp_steps_mib: Vec<f64>,
+    tenant_pool: Option<TenantPool>,
     write_key: String,
     read_key: String,
     corpus_s3_access_key: String,
@@ -258,6 +381,7 @@ struct RampStepResult {
     query_errors: u64,
     query_p99_ms: Option<f64>,
     freshness_p99_ms: Option<f64>,
+    cross_tenant_leaks: u64,
     passed: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     breach_reason: String,
@@ -296,6 +420,12 @@ struct Headline {
     units: f64,
     unit_cores: f64,
     unit_memory_gib: f64,
+    tenants: usize,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    tenant_column: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    tenant_distribution: String,
+    cross_tenant_leaks: u64,
     corpus_synthetic: bool,
     corpus_chunks_loaded: usize,
     corpus_ring_frames: usize,
@@ -360,9 +490,11 @@ struct ScenarioCorpusRing {
 /// after flushing partial metrics and writing `headline.json`/`summary.json`.
 pub async fn run_scenario(args: &ScenarioArgs) -> Result<bool> {
     let ramp_steps_mib = parse_ramp_steps(&args.ramp_steps_mib)?;
+    let tenant_pool = TenantPool::from_args(args)?;
     let cfg = ScenarioConfig {
         args: args.clone(),
         ramp_steps_mib,
+        tenant_pool,
         write_key: std::env::var("SPICE_WRITE_KEY").unwrap_or_default(),
         read_key: std::env::var("SPICE_API_KEY").unwrap_or_default(),
         corpus_s3_access_key: std::env::var("CORPUS_S3_ACCESS_KEY").unwrap_or_default(),
@@ -399,12 +531,13 @@ pub async fn run_scenario(args: &ScenarioArgs) -> Result<bool> {
         String::new()
     };
     eprintln!(
-        "RESULT: {:.1} GB/day per unit ({:.2} MB/s/core) | query_errors={} ingest_errors={} cache_hits={}{status_suffix}",
+        "RESULT: {:.1} GB/day per unit ({:.2} MB/s/core) | query_errors={} ingest_errors={} cache_hits={} cross_tenant_leaks={}{status_suffix}",
         headline.tb_per_day_per_unit * 1000.0,
         headline.mb_per_sec_per_core,
         headline.query_errors,
         headline.ingest_errors,
-        headline.query_cache_hits
+        headline.query_cache_hits,
+        headline.cross_tenant_leaks
     );
 
     Ok(headline.cancelled)
@@ -702,6 +835,7 @@ struct WindowScalarCounters {
     query_dropped: u64,
     query_offered: u64,
     query_cache_hit: u64,
+    cross_tenant_leaks: u64,
     freshness_err: u64,
 }
 
@@ -753,6 +887,7 @@ impl WindowCounters {
             if res.cache_hit {
                 st.query_cache_hit += 1;
             }
+            st.cross_tenant_leaks += res.cross_tenant_leaks;
             if res.err.is_some() {
                 st.query_err += 1;
             } else {
@@ -816,6 +951,7 @@ struct MetricsRegistry {
     resource_attrs: BTreeMap<String, String>,
     units: f64,
     unit_cores: f64,
+    multi_tenant: bool,
     state: Mutex<MetricsState>,
     ingest_hist_ramp: Histogram,
     ingest_hist_soak: Histogram,
@@ -842,6 +978,7 @@ struct MetricsState {
     query_err: PhaseCounters,
     query_cache: PhaseCounters,
     query_dropped: PhaseCounters,
+    cross_tenant_leaks: PhaseCounters,
     freshness_err: PhaseCounters,
 }
 
@@ -870,7 +1007,12 @@ impl PhaseCounters {
 }
 
 impl MetricsRegistry {
-    fn new(resource_attrs: BTreeMap<String, String>, units: f64, unit_cores: f64) -> Self {
+    fn new(
+        resource_attrs: BTreeMap<String, String>,
+        units: f64,
+        unit_cores: f64,
+        multi_tenant: bool,
+    ) -> Self {
         let mut query_hists = BTreeMap::new();
         for phase in ["ramp", "soak"] {
             let cap = if phase == "soak" { 100_000 } else { 50_000 };
@@ -883,6 +1025,7 @@ impl MetricsRegistry {
             resource_attrs,
             units: units.max(1e-6),
             unit_cores: unit_cores.max(1e-6),
+            multi_tenant,
             state: Mutex::new(MetricsState {
                 phase_name: "ramp",
                 phase_num: 0.0,
@@ -901,6 +1044,7 @@ impl MetricsRegistry {
                 query_err: PhaseCounters::default(),
                 query_cache: PhaseCounters::default(),
                 query_dropped: PhaseCounters::default(),
+                cross_tenant_leaks: PhaseCounters::default(),
                 freshness_err: PhaseCounters::default(),
             }),
             ingest_hist_ramp: Histogram::new(100_000),
@@ -962,6 +1106,9 @@ impl MetricsRegistry {
             if res.cache_hit {
                 st.query_cache.add(phase, 1);
             }
+            if res.cross_tenant_leaks > 0 {
+                st.cross_tenant_leaks.add(phase, res.cross_tenant_leaks);
+            }
             if res.err.is_some() {
                 st.query_err.add(phase, 1);
                 return;
@@ -971,6 +1118,11 @@ impl MetricsRegistry {
         if let Some(h) = self.query_hists.get(&(phase, family)) {
             h.observe(res.duration_ms);
         }
+    }
+
+    fn total_cross_tenant_leaks(&self) -> u64 {
+        let c = lock_unpoisoned(&self.state).cross_tenant_leaks;
+        c.ramp.saturating_add(c.soak)
     }
 
     fn record_query_dropped(&self, phase: &str) {
@@ -1006,6 +1158,7 @@ impl MetricsRegistry {
             q_err,
             q_cache,
             q_drop,
+            q_leaks,
             f_err,
         ) = {
             let st = lock_unpoisoned(&self.state);
@@ -1025,6 +1178,7 @@ impl MetricsRegistry {
                 st.query_err,
                 st.query_cache,
                 st.query_dropped,
+                st.cross_tenant_leaks,
                 st.freshness_err,
             )
         };
@@ -1126,6 +1280,15 @@ impl MetricsRegistry {
                 now_ns,
             ),
         ];
+
+        if self.multi_tenant {
+            metrics.push(sum_phase_metric(
+                "log_ingest_query_cross_tenant_leaks_total",
+                q_leaks,
+                self.start_time_ns,
+                now_ns,
+            ));
+        }
 
         if has_soak_tb {
             let (cancelled_str, cancelled_num) = if soak_cancelled {
@@ -1308,7 +1471,40 @@ struct QuerySpec {
     name: &'static str,
     family: &'static str,
     weight: usize,
-    build: fn(u64, &ScenarioCorpusRing) -> String,
+    build: fn(u64, &ScenarioCorpusRing, Option<TenantScope<'_>>) -> String,
+}
+
+fn tenant_where_prefix(scope: Option<TenantScope<'_>>) -> String {
+    match scope {
+        Some(s) => format!("{} = '{}' AND ", s.column, sql_str_lit(s.tenant)),
+        None => String::new(),
+    }
+}
+
+fn fetch_select_cols(scope: Option<TenantScope<'_>>) -> String {
+    match scope {
+        Some(s) => format!("timestamp, {}, service_name, severity_text, body", s.column),
+        None => "timestamp, service_name, severity_text, body".to_string(),
+    }
+}
+
+fn build_scenario_sql(
+    spec: &QuerySpec,
+    seq: u64,
+    ring: &ScenarioCorpusRing,
+    scope: Option<TenantScope<'_>>,
+) -> Result<String> {
+    let sql = (spec.build)(seq, ring, scope);
+    if let Some(s) = scope {
+        let required = format!("WHERE {} = '{}'", s.column, sql_str_lit(s.tenant));
+        if !sql.contains(&required) {
+            anyhow::bail!(
+                "query '{}' missing required tenant predicate '{required}'",
+                spec.name
+            );
+        }
+    }
+    Ok(sql)
 }
 
 const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
@@ -1317,10 +1513,11 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "count_term_hi",
         family: "count",
         weight: 10,
-        build: |seq, v| {
+        build: |seq, v, scope| {
+            let tp = tenant_where_prefix(scope);
             let t = sql_like_lit(pick(&v.high_terms, seq));
             format!(
-                "SELECT count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND body LIKE '%{t}%' ESCAPE '\\'"
+                "SELECT count(*) AS cnt FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '1 hour' AND body LIKE '%{t}%' ESCAPE '\\'"
             )
         },
     },
@@ -1328,10 +1525,11 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "count_term_lo",
         family: "count",
         weight: 10,
-        build: |seq, v| {
+        build: |seq, v, scope| {
+            let tp = tenant_where_prefix(scope);
             let t = sql_like_lit(pick(&v.low_terms, seq));
             format!(
-                "SELECT count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND body LIKE '%{t}%' ESCAPE '\\'"
+                "SELECT count(*) AS cnt FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '1 hour' AND body LIKE '%{t}%' ESCAPE '\\'"
             )
         },
     },
@@ -1339,11 +1537,12 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "count_and_2",
         family: "count",
         weight: 10,
-        build: |seq, v| {
+        build: |seq, v, scope| {
+            let tp = tenant_where_prefix(scope);
             let t1 = sql_like_lit(pick(&v.high_terms, seq));
             let t2 = sql_like_lit(pick(&v.low_terms, seq + 1));
             format!(
-                "SELECT count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND body LIKE '%{t1}%' ESCAPE '\\' AND body LIKE '%{t2}%' ESCAPE '\\'"
+                "SELECT count(*) AS cnt FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '1 hour' AND body LIKE '%{t1}%' ESCAPE '\\' AND body LIKE '%{t2}%' ESCAPE '\\'"
             )
         },
     },
@@ -1351,11 +1550,12 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "count_or_2",
         family: "count",
         weight: 8,
-        build: |seq, v| {
+        build: |seq, v, scope| {
+            let tp = tenant_where_prefix(scope);
             let t1 = sql_like_lit(pick(&v.low_terms, seq));
             let t2 = sql_like_lit(pick(&v.low_terms, seq + 1));
             format!(
-                "SELECT count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND (body LIKE '%{t1}%' ESCAPE '\\' OR body LIKE '%{t2}%' ESCAPE '\\')"
+                "SELECT count(*) AS cnt FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '1 hour' AND (body LIKE '%{t1}%' ESCAPE '\\' OR body LIKE '%{t2}%' ESCAPE '\\')"
             )
         },
     },
@@ -1363,19 +1563,23 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "count_window_15m",
         family: "count",
         weight: 6,
-        build: |_, _| {
-            "SELECT count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '15 minutes' AND severity_text IN ('ERROR', 'WARN')".to_string()
+        build: |_, _, scope| {
+            let tp = tenant_where_prefix(scope);
+            format!(
+                "SELECT count(*) AS cnt FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '15 minutes' AND severity_text IN ('ERROR', 'WARN')"
+            )
         },
     },
     QuerySpec {
         name: "count_service_term",
         family: "count",
         weight: 6,
-        build: |seq, v| {
+        build: |seq, v, scope| {
+            let tp = tenant_where_prefix(scope);
             let svc = sql_str_lit(pick(&v.services, seq));
             let t = sql_like_lit(pick(&v.high_terms, seq));
             format!(
-                "SELECT count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND service_name = '{svc}' AND body LIKE '%{t}%' ESCAPE '\\'"
+                "SELECT count(*) AS cnt FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '1 hour' AND service_name = '{svc}' AND body LIKE '%{t}%' ESCAPE '\\'"
             )
         },
     },
@@ -1384,26 +1588,33 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "groupby_severity",
         family: "groupby",
         weight: 9,
-        build: |_, _| {
-            "SELECT severity_text, count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' GROUP BY severity_text ORDER BY cnt DESC".to_string()
+        build: |_, _, scope| {
+            let tp = tenant_where_prefix(scope);
+            format!(
+                "SELECT severity_text, count(*) AS cnt FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '1 hour' GROUP BY severity_text ORDER BY cnt DESC"
+            )
         },
     },
     QuerySpec {
         name: "groupby_top20_service",
         family: "groupby",
         weight: 9,
-        build: |_, _| {
-            "SELECT service_name, count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' GROUP BY service_name ORDER BY cnt DESC LIMIT 20".to_string()
+        build: |_, _, scope| {
+            let tp = tenant_where_prefix(scope);
+            format!(
+                "SELECT service_name, count(*) AS cnt FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '1 hour' GROUP BY service_name ORDER BY cnt DESC LIMIT 20"
+            )
         },
     },
     QuerySpec {
         name: "groupby_minute_hist",
         family: "groupby",
         weight: 7,
-        build: |seq, v| {
+        build: |seq, v, scope| {
+            let tp = tenant_where_prefix(scope);
             let t = sql_like_lit(pick(&v.high_terms, seq));
             format!(
-                "SELECT date_trunc('minute', timestamp) AS bucket, count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND body LIKE '%{t}%' ESCAPE '\\' GROUP BY bucket ORDER BY bucket DESC LIMIT 60"
+                "SELECT date_trunc('minute', timestamp) AS bucket, count(*) AS cnt FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '1 hour' AND body LIKE '%{t}%' ESCAPE '\\' GROUP BY bucket ORDER BY bucket DESC LIMIT 60"
             )
         },
     },
@@ -1412,26 +1623,36 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "fetch_recent_top100",
         family: "fetch",
         weight: 9,
-        build: |_, _| {
-            "SELECT timestamp, service_name, severity_text, body FROM otel_logs WHERE timestamp >= now() - INTERVAL '30 minutes' ORDER BY timestamp DESC LIMIT 100".to_string()
+        build: |_, _, scope| {
+            let cols = fetch_select_cols(scope);
+            let tp = tenant_where_prefix(scope);
+            format!(
+                "SELECT {cols} FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '30 minutes' ORDER BY timestamp DESC LIMIT 100"
+            )
         },
     },
     QuerySpec {
         name: "fetch_error_top100",
         family: "fetch",
         weight: 8,
-        build: |_, _| {
-            "SELECT timestamp, service_name, severity_text, body FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND severity_text IN ('ERROR', 'FATAL') ORDER BY timestamp DESC LIMIT 100".to_string()
+        build: |_, _, scope| {
+            let cols = fetch_select_cols(scope);
+            let tp = tenant_where_prefix(scope);
+            format!(
+                "SELECT {cols} FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '1 hour' AND severity_text IN ('ERROR', 'FATAL') ORDER BY timestamp DESC LIMIT 100"
+            )
         },
     },
     QuerySpec {
         name: "fetch_service_top100",
         family: "fetch",
         weight: 8,
-        build: |seq, v| {
+        build: |seq, v, scope| {
+            let cols = fetch_select_cols(scope);
+            let tp = tenant_where_prefix(scope);
             let svc = sql_str_lit(pick(&v.services, seq));
             format!(
-                "SELECT timestamp, service_name, severity_text, body FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND service_name = '{svc}' ORDER BY timestamp DESC LIMIT 100"
+                "SELECT {cols} FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '1 hour' AND service_name = '{svc}' ORDER BY timestamp DESC LIMIT 100"
             )
         },
     },
@@ -1444,11 +1665,23 @@ struct WeightedPicker {
 
 impl WeightedPicker {
     fn new(specs: &[QuerySpec]) -> Self {
-        let mut slots = Vec::new();
-        for s in specs {
-            for _ in 0..s.weight {
-                slots.push(*s);
+        let total_weight: usize = specs.iter().map(|s| s.weight).sum();
+        let mut slots = Vec::with_capacity(total_weight);
+        // Smooth weighted round-robin so short ramp steps hit all query families evenly.
+        let mut cur: Vec<isize> = vec![0; specs.len()];
+        let total_i = isize::try_from(total_weight).unwrap_or(isize::MAX);
+        for _ in 0..total_weight {
+            let mut best_idx = 0usize;
+            let mut best_val = isize::MIN;
+            for (i, s) in specs.iter().enumerate() {
+                cur[i] += isize::try_from(s.weight).unwrap_or(0);
+                if cur[i] > best_val {
+                    best_val = cur[i];
+                    best_idx = i;
+                }
             }
+            cur[best_idx] -= total_i;
+            slots.push(specs[best_idx]);
         }
         Self {
             slots,
@@ -1468,6 +1701,7 @@ struct QueryResult {
     duration_ms: f64,
     rows: usize,
     cache_hit: bool,
+    cross_tenant_leaks: u64,
     err: Option<String>,
 }
 
@@ -1477,6 +1711,7 @@ async fn execute_sql(
     read_key: &str,
     sql: &str,
     timeout: Duration,
+    verify_tenant_rows: Option<TenantScope<'_>>,
 ) -> QueryResult {
     let start = Instant::now();
     let url = format!("{}/v1/sql", endpoint.trim_end_matches('/'));
@@ -1496,6 +1731,7 @@ async fn execute_sql(
                 duration_ms: start.elapsed().as_secs_f64() * 1000.0,
                 rows: 0,
                 cache_hit: false,
+                cross_tenant_leaks: 0,
                 err: Some(err.to_string()),
             };
         }
@@ -1516,6 +1752,7 @@ async fn execute_sql(
                 duration_ms: start.elapsed().as_secs_f64() * 1000.0,
                 rows: 0,
                 cache_hit,
+                cross_tenant_leaks: 0,
                 err: Some(err.to_string()),
             };
         }
@@ -1534,20 +1771,34 @@ async fn execute_sql(
             duration_ms: dur,
             rows: 0,
             cache_hit,
+            cross_tenant_leaks: 0,
             err: Some(format!("HTTP {}: {msg}", status.as_u16())),
         };
     }
     match serde_json::from_slice::<Vec<serde_json::Value>>(&body) {
-        Ok(rows) => QueryResult {
-            duration_ms: dur,
-            rows: rows.len(),
-            cache_hit,
-            err: None,
-        },
+        Ok(rows) => {
+            let mut cross_tenant_leaks = 0u64;
+            if let Some(scope) = verify_tenant_rows {
+                for row in &rows {
+                    let got = row.get(scope.column).and_then(serde_json::Value::as_str);
+                    if got != Some(scope.tenant) {
+                        cross_tenant_leaks += 1;
+                    }
+                }
+            }
+            QueryResult {
+                duration_ms: dur,
+                rows: rows.len(),
+                cache_hit,
+                cross_tenant_leaks,
+                err: None,
+            }
+        }
         Err(err) => QueryResult {
             duration_ms: dur,
             rows: 0,
             cache_hit,
+            cross_tenant_leaks: 0,
             err: Some(format!("decode SQL JSON: {err}")),
         },
     }
@@ -1599,6 +1850,7 @@ async fn run_benchmark(
         res_attrs,
         cfg.args.units,
         cfg.args.unit_cores,
+        cfg.tenant_pool.is_some(),
     ));
 
     let work_cancel = Arc::new(CancelToken::new());
@@ -1608,6 +1860,8 @@ async fn run_benchmark(
     let total_ack_bytes = Arc::new(AtomicU64::new(0));
     let logged_ingest_err = Arc::new(AtomicU64::new(0));
     let logged_query_err = Arc::new(AtomicU64::new(0));
+    let logged_tenant_leak = Arc::new(AtomicU64::new(0));
+    let tenant_pool = cfg.tenant_pool.clone().map(Arc::new);
 
     let mut worker_tasks = JoinSet::new();
 
@@ -1631,6 +1885,7 @@ async fn run_benchmark(
         let logged_ingest_err = Arc::clone(&logged_ingest_err);
         let run_id = cfg.args.run_id.clone();
         let auth_header = auth_header.clone();
+        let tenant_pool = tenant_pool.clone();
 
         worker_tasks.spawn(async move {
             let mut client = LogsServiceClient::new(ch)
@@ -1643,7 +1898,10 @@ async fn run_benchmark(
                 if !limiter.wait(&work_cancel, frame.raw_bytes).await {
                     return;
                 }
-                let payload = clone_for_replay(frame, &run_id, now_unix_nanos());
+                let tenant = tenant_pool
+                    .as_deref()
+                    .map(|p| p.pick(idx, INGEST_TENANT_SALT));
+                let payload = clone_for_replay(frame, &run_id, now_unix_nanos(), tenant);
                 let mut req = tonic::Request::new(payload);
                 req.set_timeout(Duration::from_secs(30));
                 if let Some(ref auth) = auth_header {
@@ -1692,6 +1950,8 @@ async fn run_benchmark(
         let query_qps = cfg.args.query_qps;
         let max_in_flight = cfg.args.max_query_in_flight.max(1);
         let logged_query_err = Arc::clone(&logged_query_err);
+        let logged_tenant_leak = Arc::clone(&logged_tenant_leak);
+        let tenant_pool = tenant_pool.clone();
 
         worker_tasks.spawn(async move {
             let picker = Arc::new(WeightedPicker::new(SCENARIO_QUERY_MIX));
@@ -1710,7 +1970,32 @@ async fn run_benchmark(
                         w.record_query_offered();
                         if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
                             let (spec, seq) = picker.next();
-                            let sql = (spec.build)(seq, &ring);
+                            let chosen_tenant = tenant_pool
+                                .as_deref()
+                                .map(|p| (p.column.clone(), p.pick(seq, QUERY_TENANT_SALT).to_string()));
+                            let scope = chosen_tenant
+                                .as_ref()
+                                .map(|(col, tenant)| TenantScope { column: col.as_str(), tenant: tenant.as_str() });
+                            let sql = match build_scenario_sql(&spec, seq, &ring, scope) {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    if logged_query_err.fetch_add(1, Ordering::Relaxed) < 5 {
+                                        eprintln!("warn: query {} build error: {err}", spec.name);
+                                    }
+                                    let res = QueryResult {
+                                        duration_ms: 0.0,
+                                        rows: 0,
+                                        cache_hit: false,
+                                        cross_tenant_leaks: 0,
+                                        err: Some(err.to_string()),
+                                    };
+                                    let phase = metrics.phase();
+                                    metrics.record_query(phase, spec.family, &res);
+                                    active_win.get().record_query(&spec, &res);
+                                    drop(permit);
+                                    continue;
+                                }
+                            };
                             let sql_client = sql_client.clone();
                             let http_endpoint = http_endpoint.clone();
                             let read_key = read_key.clone();
@@ -1718,11 +2003,18 @@ async fn run_benchmark(
                             let metrics = Arc::clone(&metrics);
                             let active_win = Arc::clone(&active_win);
                             let logged_query_err = Arc::clone(&logged_query_err);
+                            let logged_tenant_leak = Arc::clone(&logged_tenant_leak);
                             in_flight.spawn(async move {
                                 let _permit = permit;
+                                let verify_rows = (spec.family == "fetch").then(|| {
+                                    chosen_tenant.as_ref().map(|(col, tenant)| TenantScope {
+                                        column: col.as_str(),
+                                        tenant: tenant.as_str(),
+                                    })
+                                }).flatten();
                                 let res = tokio::select! {
                                     () = work_cancel.cancelled() => return,
-                                    r = execute_sql(&sql_client, &http_endpoint, &read_key, &sql, query_timeout) => r,
+                                    r = execute_sql(&sql_client, &http_endpoint, &read_key, &sql, query_timeout, verify_rows) => r,
                                 };
                                 if work_cancel.is_cancelled() {
                                     return;
@@ -1732,6 +2024,16 @@ async fn run_benchmark(
                                     && logged_query_err.fetch_add(1, Ordering::Relaxed) < 5
                                 {
                                     eprintln!("warn: query {} error: {err}", spec.name);
+                                }
+                                if res.cross_tenant_leaks > 0
+                                    && logged_tenant_leak.fetch_add(1, Ordering::Relaxed) < 5
+                                {
+                                    eprintln!(
+                                        "error: cross-tenant leak on {} (expected {:?}, leaked_rows={})",
+                                        spec.name,
+                                        chosen_tenant.as_ref().map(|(_, t)| t.as_str()),
+                                        res.cross_tenant_leaks
+                                    );
                                 }
                                 metrics.record_query(phase, spec.family, &res);
                                 active_win.get().record_query(&spec, &res);
@@ -1992,6 +2294,11 @@ async fn run_benchmark(
     #[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
     let query_achieved_qps = round2(s.query_ok as f64 / soak_dur_sec);
 
+    let (tenant_column, tenant_distribution) = cfg.tenant_pool.as_ref().map_or_else(
+        || (String::new(), String::new()),
+        |p| (p.column.clone(), p.distribution.as_str().to_string()),
+    );
+
     Ok(Headline {
         run_id: cfg.args.run_id.clone(),
         profile: cfg.args.profile.clone(),
@@ -2000,6 +2307,10 @@ async fn run_benchmark(
         units: cfg.args.units,
         unit_cores: cfg.args.unit_cores,
         unit_memory_gib: cfg.args.unit_memory_gib,
+        tenants: cfg.args.tenants,
+        tenant_column,
+        tenant_distribution,
+        cross_tenant_leaks: metrics.total_cross_tenant_leaks(),
         corpus_synthetic: ring.synthetic,
         corpus_chunks_loaded: ring.chunks_loaded,
         corpus_ring_frames: ring.frames.len(),
@@ -2098,6 +2409,12 @@ fn evaluate_step_sla(
             cfg.args.max_freshness_p99_ms
         ));
     }
+    if s.cross_tenant_leaks > 0 {
+        reasons.push(format!(
+            "cross-tenant leaks detected: {}",
+            s.cross_tenant_leaks
+        ));
+    }
 
     RampStepResult {
         step: step_idx + 1,
@@ -2111,6 +2428,7 @@ fn evaluate_step_sla(
         query_errors: s.query_err,
         query_p99_ms: q_p99,
         freshness_p99_ms: f_p99,
+        cross_tenant_leaks: s.cross_tenant_leaks,
         passed: reasons.is_empty(),
         breach_reason: reasons.join("; "),
     }
@@ -2125,6 +2443,10 @@ async fn run_freshness_probe(
     seq: u64,
 ) -> (f64, bool) {
     let marker = format!("freshness-probe-{}-{seq}", cfg.args.run_id);
+    let probe_scope = cfg
+        .tenant_pool
+        .as_ref()
+        .map(|p| p.scope(p.pick(seq, FRESHNESS_TENANT_SALT)));
     let start = Instant::now();
     let now_ns = now_unix_nanos();
     let payload = ExportLogsServiceRequest {
@@ -2138,6 +2460,10 @@ async fn run_freshness_probe(
                 ..Resource::default()
             }),
             scope_logs: vec![ScopeLogs {
+                scope: probe_scope.map(|s| InstrumentationScope {
+                    name: s.tenant.to_string(),
+                    ..InstrumentationScope::default()
+                }),
                 log_records: vec![LogRecord {
                     time_unix_nano: now_ns,
                     observed_time_unix_nano: now_ns,
@@ -2166,8 +2492,9 @@ async fn run_freshness_probe(
         return (start.elapsed().as_secs_f64() * 1000.0, false);
     }
 
+    let tp = tenant_where_prefix(probe_scope);
     let sql = format!(
-        "SELECT count(*) AS n FROM otel_logs WHERE timestamp >= now() - INTERVAL '5 minutes' AND body = '{}'",
+        "SELECT count(*) AS n FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '5 minutes' AND body = '{}'",
         sql_str_lit(&marker)
     );
     let deadline = start + Duration::from_secs(cfg.args.freshness_timeout_seconds.max(1));
@@ -2817,7 +3144,12 @@ fn finalize_vocabulary(
     (services, high_terms, low_terms)
 }
 
-fn clone_for_replay(frame: &ReplayFrame, run_id: &str, base_ns: u64) -> ExportLogsServiceRequest {
+fn clone_for_replay(
+    frame: &ReplayFrame,
+    run_id: &str,
+    base_ns: u64,
+    tenant: Option<&str>,
+) -> ExportLogsServiceRequest {
     let mut cloned = frame.template.clone();
     let mut idx = 0u64;
     for rl in &mut cloned.resource_logs {
@@ -2825,6 +3157,11 @@ fn clone_for_replay(frame: &ReplayFrame, run_id: &str, base_ns: u64) -> ExportLo
         upsert_attr(&mut res.attributes, "log.source", "cloud_replay");
         upsert_attr(&mut res.attributes, "run_id", run_id);
         for sl in &mut rl.scope_logs {
+            if let Some(t) = tenant {
+                sl.scope
+                    .get_or_insert_with(InstrumentationScope::default)
+                    .name = t.to_string();
+            }
             for lr in &mut sl.log_records {
                 let ts = base_ns.saturating_add(idx);
                 idx += 1;
@@ -3025,8 +3362,10 @@ mod tests {
 
     struct MockLogsServer {
         write_key: String,
-        markers: Arc<Mutex<HashSet<String>>>,
+        markers: Arc<Mutex<HashSet<(String, String)>>>,
         records: Arc<AtomicU64>,
+        seen_scopes: Arc<Mutex<HashSet<String>>>,
+        empty_scopes: Arc<AtomicU64>,
     }
 
     #[tonic::async_trait]
@@ -3047,13 +3386,24 @@ mod tests {
             let req = request.into_inner();
             for rl in &req.resource_logs {
                 for sl in &rl.scope_logs {
+                    let scope_name = sl
+                        .scope
+                        .as_ref()
+                        .map(|s| s.name.as_str())
+                        .unwrap_or_default();
+                    if scope_name.is_empty() {
+                        self.empty_scopes.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        lock_unpoisoned(&self.seen_scopes).insert(scope_name.to_string());
+                    }
                     for lr in &sl.log_records {
                         self.records.fetch_add(1, Ordering::Relaxed);
                         if let Some(any_value::Value::StringValue(body)) =
                             lr.body.as_ref().and_then(|b| b.value.as_ref())
                             && body.starts_with("freshness-probe-")
                         {
-                            lock_unpoisoned(&self.markers).insert(body.clone());
+                            lock_unpoisoned(&self.markers)
+                                .insert((scope_name.to_string(), body.clone()));
                         }
                     }
                 }
@@ -3065,10 +3415,13 @@ mod tests {
     #[derive(Clone)]
     struct MockHttpState {
         read_key: String,
-        markers: Arc<Mutex<HashSet<String>>>,
+        markers: Arc<Mutex<HashSet<(String, String)>>>,
         manifest: Bytes,
         chunk: Bytes,
         metrics_reqs: Arc<Mutex<Vec<ExportMetricsServiceRequest>>>,
+        require_tenant_predicate: bool,
+        inject_tenant_leak: bool,
+        seen_queries: Arc<Mutex<Vec<String>>>,
     }
 
     fn build_test_chunk() -> Result<(Bytes, Bytes, String)> {
@@ -3124,6 +3477,11 @@ mod tests {
         Ok((Bytes::from(manifest_line), Bytes::from(compressed), rel))
     }
 
+    fn extract_scope_name_literal(sql: &str) -> Option<&str> {
+        let rest = sql.split("WHERE scope_name = '").nth(1)?;
+        rest.split('\'').next()
+    }
+
     async fn handle_sql(
         State(st): State<MockHttpState>,
         headers: HeaderMap,
@@ -3143,13 +3501,36 @@ mod tests {
         if cc != "no-cache" {
             return (StatusCode::BAD_REQUEST, "missing no-cache".to_string());
         }
+        lock_unpoisoned(&st.seen_queries).push(body.clone());
+        let tenant = extract_scope_name_literal(&body);
+        if st.require_tenant_predicate && tenant.is_none() {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("missing scope_name predicate in SQL: {body}"),
+            );
+        }
         if body.contains("freshness-probe-") {
             let found = {
                 let markers = lock_unpoisoned(&st.markers);
-                markers.iter().any(|m| body.contains(m))
+                markers
+                    .iter()
+                    .any(|(scope, m)| body.contains(m) && tenant.unwrap_or("") == scope.as_str())
             };
             let n = u8::from(found);
             return (StatusCode::OK, format!("[{{\"n\":{n}}}]"));
+        }
+        if body.starts_with("SELECT timestamp, scope_name,") {
+            let returned_tenant = if st.inject_tenant_leak {
+                "tenant-leaked"
+            } else {
+                tenant.unwrap_or("")
+            };
+            return (
+                StatusCode::OK,
+                format!(
+                    "[{{\"timestamp\":\"2026-12-11T00:00:00Z\",\"scope_name\":\"{returned_tenant}\",\"service_name\":\"spiced/smoke\",\"severity_text\":\"INFO\",\"body\":\"ok\"}}]"
+                ),
+            );
         }
         (StatusCode::OK, "[{\"cnt\":1}]".to_string())
     }
@@ -3175,15 +3556,26 @@ mod tests {
         }
     }
 
-    async fn start_mock_servers() -> Result<(
-        String,
-        String,
-        Arc<Mutex<Vec<ExportMetricsServiceRequest>>>,
-        tokio::task::JoinHandle<()>,
-        tokio::task::JoinHandle<()>,
-    )> {
+    struct MockServers {
+        grpc_ep: String,
+        http_ep: String,
+        metrics_reqs: Arc<Mutex<Vec<ExportMetricsServiceRequest>>>,
+        seen_scopes: Arc<Mutex<HashSet<String>>>,
+        empty_scopes: Arc<AtomicU64>,
+        seen_queries: Arc<Mutex<Vec<String>>>,
+        grpc_handle: tokio::task::JoinHandle<()>,
+        http_handle: tokio::task::JoinHandle<()>,
+    }
+
+    async fn start_mock_servers(
+        require_tenant_predicate: bool,
+        inject_tenant_leak: bool,
+    ) -> Result<MockServers> {
         let markers = Arc::new(Mutex::new(HashSet::new()));
         let records = Arc::new(AtomicU64::new(0));
+        let seen_scopes = Arc::new(Mutex::new(HashSet::new()));
+        let empty_scopes = Arc::new(AtomicU64::new(0));
+        let seen_queries = Arc::new(Mutex::new(Vec::new()));
         let metrics_reqs = Arc::new(Mutex::new(Vec::new()));
         let (manifest, chunk, rel) = build_test_chunk()?;
 
@@ -3193,6 +3585,8 @@ mod tests {
             write_key: "test-write-key".to_string(),
             markers: Arc::clone(&markers),
             records: Arc::clone(&records),
+            seen_scopes: Arc::clone(&seen_scopes),
+            empty_scopes: Arc::clone(&empty_scopes),
         };
         let grpc_handle = tokio::spawn(async move {
             let incoming = futures::stream::unfold(grpc_lis, |lis| async move {
@@ -3215,6 +3609,9 @@ mod tests {
             manifest,
             chunk,
             metrics_reqs: Arc::clone(&metrics_reqs),
+            require_tenant_predicate,
+            inject_tenant_leak,
+            seen_queries: Arc::clone(&seen_queries),
         };
         let manifest_route = "/log-corpus/manifest/chunks.jsonl";
         let expected_rel = rel;
@@ -3249,13 +3646,16 @@ mod tests {
             let _ = axum::serve(http_lis, app).await;
         });
 
-        Ok((
-            format!("{grpc_addr}"),
-            format!("http://{http_addr}"),
+        Ok(MockServers {
+            grpc_ep: format!("{grpc_addr}"),
+            http_ep: format!("http://{http_addr}"),
             metrics_reqs,
+            seen_scopes,
+            empty_scopes,
+            seen_queries,
             grpc_handle,
             http_handle,
-        ))
+        })
     }
 
     fn base_scenario_config(
@@ -3264,50 +3664,55 @@ mod tests {
         ramp_step_seconds: u64,
         soak_seconds: u64,
     ) -> ScenarioConfig {
+        let args = ScenarioArgs {
+            flight_endpoint: grpc_ep,
+            http_endpoint: http_ep.clone(),
+            otel_metrics_endpoint: format!("{http_ep}/v1/metrics"),
+            run_id: "unit-test-run".to_string(),
+            config: "recommended".to_string(),
+            profile: "smoke".to_string(),
+            github_run_id: "1".to_string(),
+            github_run_attempt: "1".to_string(),
+            github_ref: "trunk".to_string(),
+            git_sha: "abc12345".to_string(),
+            version: "2.5.0-test".to_string(),
+            variant: "jemalloc".to_string(),
+            trigger: "test".to_string(),
+            units: 1.0,
+            unit_cores: 16.0,
+            unit_memory_gib: 48.0,
+            ingest_workers: 2,
+            grpc_conns: 1,
+            ramp_step_seconds,
+            soak_seconds,
+            ramp_steps_mib: "0.2".to_string(),
+            query_qps: 5.0,
+            max_query_in_flight: 4,
+            query_timeout_seconds: 5,
+            freshness_interval_seconds: 1,
+            freshness_timeout_seconds: 5,
+            max_ingest_error_ratio: 0.05,
+            min_achieved_ratio: 0.5,
+            max_ingest_p99_ms: 5000.0,
+            max_query_p99_ms: 5000.0,
+            max_freshness_p99_ms: 5000.0,
+            headline_path: PathBuf::new(),
+            summary_path: PathBuf::new(),
+            corpus_dir: String::new(),
+            corpus_s3_endpoint: http_ep,
+            corpus_s3_bucket: "log-corpus".to_string(),
+            corpus_s3_prefix: String::new(),
+            corpus_s3_region: "us-east-1".to_string(),
+            ring_mib: 16,
+            synthetic_fallback: false,
+            tenants: 0,
+            tenant_column: "scope_name".to_string(),
+            tenant_distribution: TenantDistribution::Zipf,
+        };
         ScenarioConfig {
-            args: ScenarioArgs {
-                flight_endpoint: grpc_ep,
-                http_endpoint: http_ep.clone(),
-                otel_metrics_endpoint: format!("{http_ep}/v1/metrics"),
-                run_id: "unit-test-run".to_string(),
-                config: "recommended".to_string(),
-                profile: "smoke".to_string(),
-                github_run_id: "1".to_string(),
-                github_run_attempt: "1".to_string(),
-                github_ref: "trunk".to_string(),
-                git_sha: "abc12345".to_string(),
-                version: "2.5.0-test".to_string(),
-                variant: "jemalloc".to_string(),
-                trigger: "test".to_string(),
-                units: 1.0,
-                unit_cores: 16.0,
-                unit_memory_gib: 48.0,
-                ingest_workers: 2,
-                grpc_conns: 1,
-                ramp_step_seconds,
-                soak_seconds,
-                ramp_steps_mib: "0.2".to_string(),
-                query_qps: 5.0,
-                max_query_in_flight: 4,
-                query_timeout_seconds: 5,
-                freshness_interval_seconds: 1,
-                freshness_timeout_seconds: 5,
-                max_ingest_error_ratio: 0.05,
-                min_achieved_ratio: 0.5,
-                max_ingest_p99_ms: 5000.0,
-                max_query_p99_ms: 5000.0,
-                max_freshness_p99_ms: 5000.0,
-                headline_path: PathBuf::new(),
-                summary_path: PathBuf::new(),
-                corpus_dir: String::new(),
-                corpus_s3_endpoint: http_ep,
-                corpus_s3_bucket: "log-corpus".to_string(),
-                corpus_s3_prefix: String::new(),
-                corpus_s3_region: "us-east-1".to_string(),
-                ring_mib: 16,
-                synthetic_fallback: false,
-            },
+            args,
             ramp_steps_mib: vec![0.2],
+            tenant_pool: None,
             write_key: "test-write-key".to_string(),
             read_key: "test-read-key".to_string(),
             corpus_s3_access_key: "smoke".to_string(),
@@ -3317,8 +3722,8 @@ mod tests {
 
     #[tokio::test]
     async fn scenario_e2e_s3_corpus_ramp_soak_and_otlp_metrics() -> Result<()> {
-        let (grpc_ep, http_ep, metrics_reqs, grpc_h, http_h) = start_mock_servers().await?;
-        let cfg = base_scenario_config(grpc_ep, http_ep, 1, 2);
+        let srv = start_mock_servers(false, false).await?;
+        let cfg = base_scenario_config(srv.grpc_ep, srv.http_ep, 1, 2);
 
         let ring = Arc::new(load_scenario_corpus(&cfg).await?);
         assert!(!ring.synthetic);
@@ -3326,18 +3731,19 @@ mod tests {
 
         let cancel = Arc::new(CancelToken::new());
         let headline = run_benchmark(&cfg, &ring, cancel).await?;
-        grpc_h.abort();
-        http_h.abort();
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
 
         assert!(!headline.cancelled);
         assert!(headline.tb_per_day_per_unit > 0.0);
         assert_eq!(headline.ingest_errors, 0);
         assert_eq!(headline.query_errors, 0);
+        assert_eq!(headline.cross_tenant_leaks, 0);
         assert!(headline.query_requests > 0);
         assert!(headline.freshness_samples > 0);
         assert!(!headline.corpus_synthetic);
 
-        let pushed = lock_unpoisoned(&metrics_reqs);
+        let pushed = lock_unpoisoned(&srv.metrics_reqs);
         assert!(!pushed.is_empty(), "final OTLP metrics must be pushed");
         let last = pushed.last().context("last metrics request")?;
         let names: HashSet<&str> = last.resource_metrics[0].scope_metrics[0]
@@ -3355,13 +3761,17 @@ mod tests {
         ] {
             assert!(names.contains(required), "missing metric {required}");
         }
+        assert!(
+            !names.contains("log_ingest_query_cross_tenant_leaks_total"),
+            "single-tenant run must not publish cross_tenant_leaks series"
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn scenario_e2e_graceful_cancel_preserves_metrics_and_marks_cancelled() -> Result<()> {
-        let (grpc_ep, http_ep, metrics_reqs, grpc_h, http_h) = start_mock_servers().await?;
-        let cfg = base_scenario_config(grpc_ep, http_ep, 1, 30);
+        let srv = start_mock_servers(false, false).await?;
+        let cfg = base_scenario_config(srv.grpc_ep, srv.http_ep, 1, 30);
 
         let ring = Arc::new(load_scenario_corpus(&cfg).await?);
         let cancel = Arc::new(CancelToken::new());
@@ -3372,15 +3782,15 @@ mod tests {
         });
 
         let headline = run_benchmark(&cfg, &ring, cancel).await?;
-        grpc_h.abort();
-        http_h.abort();
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
 
         assert!(headline.cancelled);
         assert_eq!(headline.cancelled_phase, "soak");
         assert!(headline.tb_per_day_per_unit > 0.0);
         assert!(headline.soak_duration_seconds < 10.0);
 
-        let pushed = lock_unpoisoned(&metrics_reqs);
+        let pushed = lock_unpoisoned(&srv.metrics_reqs);
         let last = pushed.last().context("final cancelled metrics push")?;
         let cancelled_metric = last.resource_metrics[0].scope_metrics[0]
             .metrics
@@ -3412,6 +3822,167 @@ mod tests {
             _ => false,
         };
         assert!(has_cancelled_true, "soak gauge must carry cancelled=true");
+        Ok(())
+    }
+
+    #[test]
+    fn tenant_pool_zipf_and_uniform_and_column_validation() -> Result<()> {
+        let mut cfg = base_scenario_config(
+            "127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+            1,
+            1,
+        );
+        cfg.args.tenants = 32;
+        cfg.args.tenant_column = "tenant_id".to_string();
+        assert!(
+            TenantPool::from_args(&cfg.args).is_err(),
+            "unsupported tenant column must be rejected"
+        );
+
+        cfg.args.tenant_column = "scope_name".to_string();
+        cfg.args.tenant_distribution = TenantDistribution::Zipf;
+        let zipf = TenantPool::from_args(&cfg.args)?.context("zipf pool")?;
+        let mut counts: HashMap<&str, u64> = HashMap::new();
+        for seq in 0..10_000u64 {
+            *counts
+                .entry(zipf.pick(seq, INGEST_TENANT_SALT))
+                .or_insert(0) += 1;
+        }
+        assert_eq!(counts.len(), 32, "all 32 tenants must be sampled");
+        let top = counts["tenant-01"];
+        let tail = counts["tenant-32"];
+        assert!(
+            top > tail * 5,
+            "zipf top tenant ({top}) must dominate tail ({tail})"
+        );
+
+        cfg.args.tenant_distribution = TenantDistribution::Uniform;
+        let uniform = TenantPool::from_args(&cfg.args)?.context("uniform pool")?;
+        let mut ucounts: HashMap<&str, u64> = HashMap::new();
+        for seq in 0..32_000u64 {
+            *ucounts
+                .entry(uniform.pick(seq, QUERY_TENANT_SALT))
+                .or_insert(0) += 1;
+        }
+        assert_eq!(ucounts.len(), 32);
+        assert!(
+            ucounts.values().all(|&c| (850..=1150).contains(&c)),
+            "uniform hashed distribution out of expected band: {ucounts:?}"
+        );
+        // Salt decorrelates uniform picks from raw sequence modulo.
+        assert_ne!(
+            (0..16u64)
+                .map(|s| uniform.pick(s, INGEST_TENANT_SALT))
+                .collect::<Vec<_>>(),
+            (0..16u64)
+                .map(|s| uniform.pick(s, QUERY_TENANT_SALT))
+                .collect::<Vec<_>>()
+        );
+
+        // Verify all 12 scenario queries include the tenant predicate and fetches select scope_name.
+        let ring = build_synthetic_ring();
+        let scope = zipf.scope("tenant-07");
+        for spec in SCENARIO_QUERY_MIX {
+            let sql = build_scenario_sql(spec, 3, &ring, Some(scope))?;
+            assert!(
+                sql.contains("WHERE scope_name = 'tenant-07' AND "),
+                "{} missing tenant predicate: {sql}",
+                spec.name
+            );
+            if spec.family == "fetch" {
+                assert!(
+                    sql.starts_with("SELECT timestamp, scope_name,"),
+                    "{} must project scope_name for leak checks: {sql}",
+                    spec.name
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scenario_e2e_multi_tenant_scoping() -> Result<()> {
+        let srv = start_mock_servers(true, false).await?;
+        let mut cfg = base_scenario_config(srv.grpc_ep, srv.http_ep, 1, 2);
+        cfg.args.tenants = 8;
+        cfg.args.tenant_column = "scope_name".to_string();
+        cfg.args.tenant_distribution = TenantDistribution::Zipf;
+        cfg.args.query_qps = 20.0;
+        cfg.tenant_pool = TenantPool::from_args(&cfg.args)?;
+
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        let headline = run_benchmark(&cfg, &ring, Arc::new(CancelToken::new())).await?;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+
+        assert_eq!(headline.tenants, 8);
+        assert_eq!(headline.tenant_column, "scope_name");
+        assert_eq!(headline.tenant_distribution, "zipf");
+        assert_eq!(headline.query_errors, 0);
+        assert_eq!(headline.cross_tenant_leaks, 0);
+        assert!(headline.freshness_samples > 0);
+        assert_eq!(
+            srv.empty_scopes.load(Ordering::Relaxed),
+            0,
+            "all multi-tenant batches and probes must stamp ScopeLogs.scope.name"
+        );
+        let scopes = lock_unpoisoned(&srv.seen_scopes);
+        assert!(!scopes.is_empty());
+        assert!(
+            scopes.iter().all(|s| s.starts_with("tenant-")),
+            "unexpected scopes: {scopes:?}"
+        );
+        drop(scopes);
+        let queries = lock_unpoisoned(&srv.seen_queries);
+        assert!(!queries.is_empty());
+        assert!(
+            queries
+                .iter()
+                .all(|q| q.contains("WHERE scope_name = 'tenant-")),
+            "every query and probe must carry single-tenant WHERE scope_name = '...'"
+        );
+        drop(queries);
+        let pushed = lock_unpoisoned(&srv.metrics_reqs);
+        let last = pushed.last().context("final multi-tenant metrics push")?;
+        assert!(
+            last.resource_metrics[0].scope_metrics[0]
+                .metrics
+                .iter()
+                .any(|m| m.name == "log_ingest_query_cross_tenant_leaks_total"),
+            "multi-tenant run must publish cross_tenant_leaks metric"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scenario_e2e_cross_tenant_leak_detected() -> Result<()> {
+        let leak_srv = start_mock_servers(true, true).await?;
+        let mut leak_cfg = base_scenario_config(leak_srv.grpc_ep, leak_srv.http_ep, 1, 1);
+        leak_cfg.args.tenants = 8;
+        leak_cfg.args.tenant_column = "scope_name".to_string();
+        leak_cfg.args.tenant_distribution = TenantDistribution::Uniform;
+        leak_cfg.args.query_qps = 40.0;
+        leak_cfg.tenant_pool = TenantPool::from_args(&leak_cfg.args)?;
+
+        let leak_ring = Arc::new(load_scenario_corpus(&leak_cfg).await?);
+        let leak_headline =
+            run_benchmark(&leak_cfg, &leak_ring, Arc::new(CancelToken::new())).await?;
+        leak_srv.grpc_handle.abort();
+        leak_srv.http_handle.abort();
+
+        assert!(
+            leak_headline.cross_tenant_leaks > 0,
+            "leaked rows from another tenant must be counted"
+        );
+        assert!(
+            !leak_headline.ramp_steps[0].passed
+                && leak_headline.ramp_steps[0]
+                    .breach_reason
+                    .contains("cross-tenant leaks detected"),
+            "cross-tenant leak must fail the ramp step SLA: {:?}",
+            leak_headline.ramp_steps[0]
+        );
         Ok(())
     }
 }

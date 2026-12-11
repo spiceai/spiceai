@@ -76,7 +76,7 @@ cargo run --release -p otlp-logs-bench -- run \
 
 ## Cluster Scenario (`scenario`)
 
-`otlp-logs-bench scenario` drives an external Spice runtime with adaptive raw-MiB/s ramp steps followed by a sustained soak using real `.otlp.zst` corpus chunks from S3/RustFS or local disk, concurrent log-analytics SQL queries, end-to-end freshness probes, and periodic OTLP/HTTP protobuf metrics export. On `SIGTERM`/`SIGINT`, it flushes final metrics with `cancelled=true`, writes `headline.json` and `summary.json`, and exits `130`.
+`otlp-logs-bench scenario` drives an external Spice runtime with adaptive raw-MiB/s ramp steps followed by a sustained soak using real `.otlp.zst` corpus chunks from S3/RustFS or local disk, concurrent log-analytics SQL queries, end-to-end freshness probes, and periodic OTLP/HTTP protobuf metrics export. Passing `--tenants <N>` enables multi-tenant mode: each OTLP export batch and freshness probe stamps tenant identity onto the configured `--tenant-column` (default `scope_name`, via `ScopeLogs.scope.name`) using `--tenant-distribution` (`zipf` or `uniform`), scopes every SQL query and freshness probe to a single tenant, and verifies returned fetch rows for zero `cross_tenant_leaks`. On `SIGTERM`/`SIGINT`, it flushes final metrics with `cancelled=true`, writes `headline.json` and `summary.json`, and exits `130`.
 
 ```bash
 otlp-logs-bench scenario \
@@ -85,6 +85,9 @@ otlp-logs-bench scenario \
   --otel-metrics-endpoint http://otel-collector:4318/v1/metrics \
   --corpus-s3-endpoint http://rustfs:9000 \
   --corpus-s3-bucket log-corpus \
+  --tenants 32 \
+  --tenant-column scope_name \
+  --tenant-distribution zipf \
   --headline-path /results/headline.json \
   --summary-path /results/summary.json
 ```
