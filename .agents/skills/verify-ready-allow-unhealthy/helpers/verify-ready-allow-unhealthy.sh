@@ -111,9 +111,15 @@ release_signals() {
 # stops the child); a caller that has closed compare's stdout, or gone, loses the output,
 # but neither compare's status nor its evidence depends on it. A failed write is not
 # reported: the stream it would be reported on may be gone too.
-write_out() {
+write_out() { # [--stderr] command...
+  local to_err=""
+  [[ "$1" != --stderr ]] || { to_err=1; shift; }
   hold_signals
-  "$@" 2>/dev/null &
+  if [[ -n "$to_err" ]]; then
+    "$@" >&2 2>/dev/null &
+  else
+    "$@" 2>/dev/null &
+  fi
   RELAY_OUT_PID=$!
   release_signals
   while own_unreaped_child "$RELAY_OUT_PID"; do
@@ -126,15 +132,24 @@ write_out() {
 # Writes $1 to stderr from a background child, waiting at most 2 s for it: a caller that
 # has stopped reading compare's stderr cannot hold compare here.
 say_bounded() {
-  local p i
+  local i
+  [[ -z "$NOTES_FILE" ]] || printf '%s\n' "$1" 2>/dev/null >>"$NOTES_FILE" || true
   printf '%s\n' "$1" >&2 &
-  p=$!
+  SAY_PID=$!
   for i in 1 2 3 4 5 6 7 8 9 10; do
-    own_unreaped_child "$p" || break
+    own_unreaped_child "$SAY_PID" || break
     sleep 0.2 || true
   done
-  ! own_unreaped_child "$p" || kill -KILL "$p" 2>/dev/null || true
-  wait "$p" 2>/dev/null || true
+  ! own_unreaped_child "$SAY_PID" || kill -KILL "$SAY_PID" 2>/dev/null || true
+  wait "$SAY_PID" 2>/dev/null || true
+  SAY_PID=""
+}
+# The size of file $1 in bytes, 0 when it cannot be read.
+file_size() {
+  local n
+  n="$(wc -c 2>/dev/null <"$1" || true)"
+  n="${n//[!0-9]/}"
+  printf '%s' "${n:-0}"
 }
 # A side writes its stdout and stderr to files in SIDE_OUTPUT, not to compare's output, so
 # nothing a side leaves running holds a caller's pipe open. compare copies them to its own
@@ -151,10 +166,13 @@ relay_stream() { # $1 = stdout or stderr, $2 = 1 or 2
   fi
   [[ -z "$pid" ]] || wait "$pid" 2>/dev/null || true
   pid=""
-  size="$(wc -c <"$f" 2>/dev/null || true)"
-  size="${size//[!0-9]/}"
-  if [[ -n "$size" ]] && (( size > sent )); then
-    { tail -c +"$(( sent + 1 ))" "$f" | head -c "$(( size - sent ))"; } >"$chunk" 2>/dev/null || true
+  size="$(file_size "$f")"
+  # The cursor moves only once the chunk holds every byte asked for: otherwise the next
+  # poll stages them again, and wait_side keeps the side's files if they never are. Errors
+  # go nowhere, as they would land on compare's stderr.
+  if (( size > sent )) \
+    && { { tail -c +"$(( sent + 1 ))" "$f" | head -c "$(( size - sent ))"; } >"$chunk"; } 2>/dev/null \
+    && [[ "$(file_size "$chunk")" == "$(( size - sent ))" ]]; then
     # The copy's own errors go nowhere: they would land on the stream it copies to.
     cat "$chunk" >&"$2" 2>/dev/null &
     pid=$!
@@ -172,7 +190,7 @@ relay_side_output() {
 # Stops the running copies: this shell's unreaped children, so their pids are still theirs.
 stop_relays() {
   local p
-  for p in "$RELAY_OUT_PID" "$RELAY_ERR_PID"; do
+  for p in "$RELAY_OUT_PID" "$RELAY_ERR_PID" "$SAY_PID"; do
     if [[ -n "$p" ]] && own_unreaped_child "$p"; then
       kill -KILL "$p" 2>/dev/null || true
       wait "$p" 2>/dev/null || true
@@ -180,12 +198,16 @@ stop_relays() {
   done
   RELAY_OUT_PID=""
   RELAY_ERR_PID=""
+  SAY_PID=""
 }
 # At compare's deadline after a signal, with $1 set while the side still runs: stops the
 # copies, says what is left, and exits with the signal's status. A side still running is
 # left to finish its own cleanup.
 abandon_side() { # $1 = the side's pid while it still runs
   local msg
+  # compare exits from here: a further signal is ignored, so it cannot end compare
+  # before its diagnostic below is written or abandoned at its bound.
+  trap '' TERM INT
   stop_relays
   if [[ -n "$1" ]]; then
     msg="error: the side in ${SIDE_RUNNING_WORK} (pid ${SIDE_PID}) still runs ${SIDE_STOP_SECONDS} s after the signal, so compare exits without it, and what it launched may still run. Its output is in ${SIDE_OUTPUT}/stdout and stderr. Check it with ps -p ${SIDE_PID}, and once it has exited, run cleanup --work ${SIDE_RUNNING_WORK}"
@@ -244,7 +266,12 @@ wait_side() {
     sleep 0.2 || true
   done
   SIDE_FLUSHING=""
-  rm -rf "$SIDE_OUTPUT"
+  # Output compare could not stage stays in the side's files, which are kept and named.
+  if (( SIDE_OUT_SENT < $(file_size "$SIDE_OUTPUT/stdout") || SIDE_ERR_SENT < $(file_size "$SIDE_OUTPUT/stderr") )); then
+    say_bounded "compare could not copy all of the output of the side in ${SIDE_RUNNING_WORK} to its own; it is kept in ${SIDE_OUTPUT}/stdout and stderr"
+  else
+    rm -rf "$SIDE_OUTPUT"
+  fi
   SIDE_OUTPUT=""
   [[ -z "$SIGNAL_STATUS" ]] || exit "$SIGNAL_STATUS"
   return "$rc"
@@ -379,6 +406,10 @@ RELAY_OUT_PID=""
 RELAY_ERR_PID=""
 RELAY_BUSY=""
 SIDE_RUNNING_WORK=""
+# say_bounded's writer, stopped by the EXIT trap if compare exits while it runs.
+SAY_PID=""
+# compare's notes file in its evidence directory: what say_bounded writes is kept there too.
+NOTES_FILE=""
 # Set while compare copies the rest of the output of a side that has exited: a signal
 # meanwhile is only recorded (on_signal), and wait_side acts on it.
 SIDE_FLUSHING=""
@@ -486,8 +517,9 @@ parse_args() {
       --evidence) EVIDENCE="$2"; shift 2 ;;
       --label) LABEL="$2"; shift 2 ;;
       --seconds)
-        # A poll of no time takes no samples, and would pass with 0 flips.
-        [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "--seconds must be a whole number of seconds above 0, such as 330; not '${2:-}'"
+        # A poll of no time took no samples and passed with 0 flips; a number past bash's
+        # integers wraps, to 0 or below.
+        [[ "${2:-}" =~ ^[1-9][0-9]{0,5}$ ]] || die "--seconds must be a whole number of seconds from 1 to 999999, such as 330; not '${2:-}'"
         SECONDS_N="$2"; shift 2 ;;
       --baseline-spiced) BASELINE_SPICED="$2"; shift 2 ;;
       --candidate-spiced) CANDIDATE_SPICED="$2"; shift 2 ;;
@@ -906,6 +938,26 @@ CSV
   echo "seeded $WORK"
 }
 
+# The absolute path of the file $1 names, every symlink resolved: readlink -f where it
+# exists (Linux, macOS 12.3 and later), otherwise each link followed with plain readlink.
+real_path() {
+  local p="$1" t n=0
+  t="$(readlink -f -- "$p" 2>/dev/null || true)"
+  if [[ -n "$t" ]]; then
+    printf '%s\n' "$t"
+    return 0
+  fi
+  [[ "$p" == /* ]] || p="$(pwd -P)/$p"
+  while [[ -L "$p" ]] && (( n < 40 )); do
+    t="$(readlink -- "$p" 2>/dev/null)" || return 1
+    [[ "$t" == /* ]] || t="$(dirname -- "$p")/$t"
+    p="$t"
+    n=$((n + 1))
+  done
+  t="$(cd "$(dirname -- "$p")" 2>/dev/null && pwd -P)" || return 1
+  printf '%s/%s\n' "$t" "$(basename -- "$p")"
+}
+
 cmd_launch() {
   parse_args "$@"
   require_cmd curl
@@ -916,7 +968,7 @@ cmd_launch() {
   # The identity records the file the path names now, so a symlink moved after launch
   # still names the running spiced.
   local given="$SPICED"
-  SPICED="$(readlink -f "$given" 2>/dev/null)" || SPICED=""
+  SPICED="$(real_path "$given")" || SPICED=""
   [[ -n "$SPICED" && -x "$SPICED" ]] || die "not executable: $given"
   WORK="$(cd "$WORK" && pwd)"
   require_regular_records "$(pidfile)" "$(identityfile)" "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)" "$WORK/spiced.version" "$WORK/http.addr"
@@ -1050,7 +1102,7 @@ cmd_doctor() {
     # the identity file.
     SPICED="$(cd "$(dirname "$SPICED")" && pwd)/$(basename "$SPICED")"
     local want
-    want="$(readlink -f "$SPICED")"
+    want="$(real_path "$SPICED")"
     same_exe "$MATCHED_EXE" "$want" || die "pid $pid runs $MATCHED_EXE, not $want"
   fi
   local health ready
@@ -1114,8 +1166,10 @@ cmd_poll() {
   local plain_503=0
   local plain_failed=0
   local allow_failed=0
-  local deadline=$((SECONDS + SECONDS_N))
-  while (( SECONDS < deadline )); do
+  local deadline=$((SECONDS + SECONDS_N)) first=1
+  # The first sample is taken whatever the clock says, so no poll is empty.
+  while [[ -n "$first" ]] || (( SECONDS < deadline )); do
+    first=""
     local ts plain allow datasets nation missing
     ts="$(date +%s)"
     plain="$(http_code "http://${HTTP_ADDR}/v1/ready")"
@@ -1398,6 +1452,7 @@ cmd_compare() {
   EVIDENCE="$(cd "$EVIDENCE" && pwd)"
   # Each compare writes into a new directory, so its sides never sit beside another run's.
   EVIDENCE="$(mktemp -d "${EVIDENCE}/compare.XXXXXX")"
+  NOTES_FILE="$EVIDENCE/notes.txt"
   write_out printf '%s\n' "compare baseline=${BASELINE_SPICED} candidate=${CANDIDATE_SPICED} evidence=${EVIDENCE}"
   require_cmd python3
   run_side_on_free_ports "$BASELINE_SPICED" baseline "$EVIDENCE" "$SECONDS_N"

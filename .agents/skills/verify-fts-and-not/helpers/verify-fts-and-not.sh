@@ -8,8 +8,8 @@ case "$SEARCH" in
   require | skip) ;;
   *) echo "SEARCH must be require or skip, not '${SEARCH}'"; exit 2 ;;
 esac
-# Builds request bodies and reads answers with python3, as it checks, with /proc, which
-# process holds HTTP_ADDR.
+# python3 builds request bodies and reads answers, and where /proc exists (Linux) it finds
+# which process holds HTTP_ADDR; without /proc, lsof does.
 command -v python3 >/dev/null 2>&1 || { echo "missing command: python3 (needed to build requests and read answers)"; exit 2; }
 
 # The integer COLUMN of a /v1/sql answer: of its one row (mode `one`) or of every row,

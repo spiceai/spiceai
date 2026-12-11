@@ -49,6 +49,10 @@ RELAY_OUT_PID=""
 RELAY_ERR_PID=""
 RELAY_BUSY=""
 SIDE_RUNNING_WORK=""
+# say_bounded's writer, stopped by the EXIT trap if compare exits while it runs.
+SAY_PID=""
+# compare's notes file in its evidence directory: what say_bounded writes is kept there too.
+NOTES_FILE=""
 # Set while compare copies the rest of the output of a side that has exited: a signal
 # meanwhile is only recorded (on_signal), and wait_side acts on it.
 SIDE_FLUSHING=""
@@ -183,9 +187,15 @@ release_signals() {
 # stops the child); a caller that has closed compare's stdout, or gone, loses the output,
 # but neither compare's status nor its evidence depends on it. A failed write is not
 # reported: the stream it would be reported on may be gone too.
-write_out() {
+write_out() { # [--stderr] command...
+  local to_err=""
+  [[ "$1" != --stderr ]] || { to_err=1; shift; }
   hold_signals
-  "$@" 2>/dev/null &
+  if [[ -n "$to_err" ]]; then
+    "$@" >&2 2>/dev/null &
+  else
+    "$@" 2>/dev/null &
+  fi
   RELAY_OUT_PID=$!
   release_signals
   while own_unreaped_child "$RELAY_OUT_PID"; do
@@ -198,15 +208,24 @@ write_out() {
 # Writes $1 to stderr from a background child, waiting at most 2 s for it: a caller that
 # has stopped reading compare's stderr cannot hold compare here.
 say_bounded() {
-  local p i
+  local i
+  [[ -z "$NOTES_FILE" ]] || printf '%s\n' "$1" 2>/dev/null >>"$NOTES_FILE" || true
   printf '%s\n' "$1" >&2 &
-  p=$!
+  SAY_PID=$!
   for i in 1 2 3 4 5 6 7 8 9 10; do
-    own_unreaped_child "$p" || break
+    own_unreaped_child "$SAY_PID" || break
     sleep 0.2 || true
   done
-  ! own_unreaped_child "$p" || kill -KILL "$p" 2>/dev/null || true
-  wait "$p" 2>/dev/null || true
+  ! own_unreaped_child "$SAY_PID" || kill -KILL "$SAY_PID" 2>/dev/null || true
+  wait "$SAY_PID" 2>/dev/null || true
+  SAY_PID=""
+}
+# The size of file $1 in bytes, 0 when it cannot be read.
+file_size() {
+  local n
+  n="$(wc -c 2>/dev/null <"$1" || true)"
+  n="${n//[!0-9]/}"
+  printf '%s' "${n:-0}"
 }
 # A side writes its stdout and stderr to files in SIDE_OUTPUT, not to compare's output, so
 # nothing a side leaves running holds a caller's pipe open. compare copies them to its own
@@ -223,10 +242,13 @@ relay_stream() { # $1 = stdout or stderr, $2 = 1 or 2
   fi
   [[ -z "$pid" ]] || wait "$pid" 2>/dev/null || true
   pid=""
-  size="$(wc -c <"$f" 2>/dev/null || true)"
-  size="${size//[!0-9]/}"
-  if [[ -n "$size" ]] && (( size > sent )); then
-    { tail -c +"$(( sent + 1 ))" "$f" | head -c "$(( size - sent ))"; } >"$chunk" 2>/dev/null || true
+  size="$(file_size "$f")"
+  # The cursor moves only once the chunk holds every byte asked for: otherwise the next
+  # poll stages them again, and wait_side keeps the side's files if they never are. Errors
+  # go nowhere, as they would land on compare's stderr.
+  if (( size > sent )) \
+    && { { tail -c +"$(( sent + 1 ))" "$f" | head -c "$(( size - sent ))"; } >"$chunk"; } 2>/dev/null \
+    && [[ "$(file_size "$chunk")" == "$(( size - sent ))" ]]; then
     # The copy's own errors go nowhere: they would land on the stream it copies to.
     cat "$chunk" >&"$2" 2>/dev/null &
     pid=$!
@@ -244,7 +266,7 @@ relay_side_output() {
 # Stops the running copies: this shell's unreaped children, so their pids are still theirs.
 stop_relays() {
   local p
-  for p in "$RELAY_OUT_PID" "$RELAY_ERR_PID"; do
+  for p in "$RELAY_OUT_PID" "$RELAY_ERR_PID" "$SAY_PID"; do
     if [[ -n "$p" ]] && own_unreaped_child "$p"; then
       kill -KILL "$p" 2>/dev/null || true
       wait "$p" 2>/dev/null || true
@@ -252,12 +274,16 @@ stop_relays() {
   done
   RELAY_OUT_PID=""
   RELAY_ERR_PID=""
+  SAY_PID=""
 }
 # At compare's deadline after a signal, with $1 set while the side still runs: stops the
 # copies, says what is left, and exits with the signal's status. A side still running is
 # left to finish its own cleanup.
 abandon_side() { # $1 = the side's pid while it still runs
   local msg
+  # compare exits from here: a further signal is ignored, so it cannot end compare
+  # before its diagnostic below is written or abandoned at its bound.
+  trap '' TERM INT
   stop_relays
   if [[ -n "$1" ]]; then
     msg="error: the side in ${SIDE_RUNNING_WORK} (pid ${SIDE_PID}) still runs ${SIDE_STOP_SECONDS} s after the signal, so compare exits without it, and what it launched may still run. Its output is in ${SIDE_OUTPUT}/stdout and stderr. Check it with ps -p ${SIDE_PID}, and once it has exited, run cleanup --work ${SIDE_RUNNING_WORK}"
@@ -316,7 +342,12 @@ wait_side() {
     sleep 0.2 || true
   done
   SIDE_FLUSHING=""
-  rm -rf "$SIDE_OUTPUT"
+  # Output compare could not stage stays in the side's files, which are kept and named.
+  if (( SIDE_OUT_SENT < $(file_size "$SIDE_OUTPUT/stdout") || SIDE_ERR_SENT < $(file_size "$SIDE_OUTPUT/stderr") )); then
+    say_bounded "compare could not copy all of the output of the side in ${SIDE_RUNNING_WORK} to its own; it is kept in ${SIDE_OUTPUT}/stdout and stderr"
+  else
+    rm -rf "$SIDE_OUTPUT"
+  fi
   SIDE_OUTPUT=""
   [[ -z "$SIGNAL_STATUS" ]] || exit "$SIGNAL_STATUS"
   return "$rc"
@@ -620,19 +651,32 @@ require_work() {
 
 # Resolve `--spiced` in the caller's directory. `cmd_launch` then cds to
 # `$WORK`; a relative path such as `target/debug/spiced` would miss there.
+# The absolute path of the file $1 names, every symlink resolved: readlink -f where it
+# exists (Linux, macOS 12.3 and later), otherwise each link followed with plain readlink.
+real_path() {
+  local p="$1" t n=0
+  t="$(readlink -f -- "$p" 2>/dev/null || true)"
+  if [[ -n "$t" ]]; then
+    printf '%s\n' "$t"
+    return 0
+  fi
+  [[ "$p" == /* ]] || p="$(pwd -P)/$p"
+  while [[ -L "$p" ]] && (( n < 40 )); do
+    t="$(readlink -- "$p" 2>/dev/null)" || return 1
+    [[ "$t" == /* ]] || t="$(dirname -- "$p")/$t"
+    p="$t"
+    n=$((n + 1))
+  done
+  t="$(cd "$(dirname -- "$p")" 2>/dev/null && pwd -P)" || return 1
+  printf '%s/%s\n' "$t" "$(basename -- "$p")"
+}
+
 resolve_spiced() {
   local path="$1"
   [[ -n "$path" ]] || die "spiced path is empty"
   [[ -x "$path" ]] || die "spiced is not executable: $path"
   local resolved
-  resolved="$(readlink -f -- "$path" 2>/dev/null || true)"
-  if [[ -z "$resolved" ]]; then
-    if [[ "$path" == /* ]]; then
-      resolved="$path"
-    else
-      resolved="$(cd "$(dirname -- "$path")" && pwd)/$(basename -- "$path")"
-    fi
-  fi
+  resolved="$(real_path "$path")" || resolved=""
   [[ -x "$resolved" ]] || die "spiced is not executable: $resolved"
   printf '%s\n' "$resolved"
 }
@@ -1021,7 +1065,7 @@ cmd_doctor() {
   exe="$(process_exe "$pid")"
   if [[ -n "$SPICED" ]]; then
     local want
-    want="$(readlink -f "$SPICED")"
+    want="$(real_path "$SPICED")"
     same_exe "$want" "$want_exe" && same_exe "$exe" "$want" || \
       die "pid $pid exe is ${exe}, expected ${want} (launch identity ${want_exe})"
   fi
@@ -1640,8 +1684,9 @@ cmd_cleanup() {
 }
 
 write_compare_report() {
-  local ev="$1"
-  python3 - "$ev" <<'PY'
+  local ev="$1" rc=0
+  # Python's errors go to a file, written to compare's stderr like its own lines.
+  python3 - "$ev" 2>"$ev/COMPARE.err" <<'PY' || rc=$?
 import pathlib, sys
 ev = pathlib.Path(sys.argv[1])
 report = ev / "COMPARE.md"
@@ -1803,6 +1848,11 @@ lines += [
 ]
 report.write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
+  if (( rc != 0 )); then
+    write_out --stderr cat "$ev/COMPARE.err"
+    return "$rc"
+  fi
+  rm -f "$ev/COMPARE.err"
   write_out cat "$ev/COMPARE.md"
 }
 
@@ -1893,6 +1943,7 @@ cmd_compare() {
   mkdir -p "$EVIDENCE"
   # Each compare writes into a new directory, so its sides never sit beside another run's.
   EVIDENCE="$(mktemp -d "${EVIDENCE}/compare.XXXXXX")"
+  NOTES_FILE="$EVIDENCE/notes.txt"
   write_out printf '%s\n' "compare baseline=${BASELINE_SPICED} candidate=${CANDIDATE_SPICED} evidence=${EVIDENCE}"
   run_one_side baseline "$BASELINE_SPICED" "$EVIDENCE"
   run_one_side candidate "$CANDIDATE_SPICED" "$EVIDENCE"

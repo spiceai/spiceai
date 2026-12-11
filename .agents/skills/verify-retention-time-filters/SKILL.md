@@ -23,7 +23,10 @@ the host zone shows up):
    24 h back plus 5 s) equals the parquet's, and the 4 NULL-time rows remain. A text
    compare of the cutoff keeps or drops rows by string order, and can fail with
    `LargeUtf8 >= Utf8`. A parse that drops `ts_iso_off`'s offsets or reads
-   `ts_iso_naive` in the host zone deletes or keeps hours of rows.
+   `ts_iso_naive` in the host zone deletes or keeps hours of rows. Rows between the two
+   cutoffs, the seconds between the loads and the query on either side of the 24 h
+   mark, are not checked, because when `spiced` applied its cutoff cannot be seen
+   from outside: a cutoff wrong by hours fails, one wrong by a few seconds does not.
 2. **NULL time with retention only.** `retention_period: 24h` without
    `refresh_data_window` keeps the 4 NULL-time rows.
 3. **DATE partition window.** `time_partition_column: ts_date`,
