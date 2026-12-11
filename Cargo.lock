@@ -14907,14 +14907,18 @@ name = "otlp-logs-bench"
 version = "2.5.0-unstable"
 dependencies = [
  "anyhow",
+ "arrow",
  "axum",
  "bytes",
+ "cayenne",
  "chrono",
  "clap",
  "cpu-budget",
+ "datafusion",
  "futures",
  "hex",
  "http 1.4.1",
+ "object_store 0.13.2",
  "opentelemetry-proto 0.32.0",
  "prost 0.14.3",
  "rand 0.10.4",
@@ -14926,6 +14930,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tonic",
+ "url",
  "zip",
  "zstd 0.13.6",
 ]

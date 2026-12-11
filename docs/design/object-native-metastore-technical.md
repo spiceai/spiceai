@@ -392,13 +392,48 @@ checked at replay, and the old writer's unacknowledged buffer is discarded.
   which keeps two live instances from fencing each other back and forth. The
   lapse is judged on the observer's monotonic clock, so skew cannot expire a
   live holder.
+- **A restart takes its own lease over at once.** A lease names the instance
+  identity (`SPICE_INSTANCE_ID`, else the host name) and the process. The first
+  time a process decides on a unit's lease, or on a member dataset's own lease,
+  it takes over a live lease under its own identity that another process wrote
+  and that names no other instance as its handoff target. It does not wait for
+  that lease to lapse. That process is the instance's previous run, such as a
+  pod restarted after a crash, or a live process misconfigured with the same
+  identity. The takeover raises the generation in the head, so the other
+  process commits nothing after it. A live duplicate finds the lease changed at
+  its next renewal. It has seen that lease before, so it stands by and logs the
+  duplicate identity rather than take the lease back. Each process takes a lease
+  over this way at most once, so two duplicates cannot flap. Only one of them
+  ever commits, which is the "never both write" guarantee
+  ([#16977](https://github.com/spiceai/spiceai/issues/16977)).
+  A live duplicate keeps uploading until it learns. Its uploads have unique keys
+  and no commit names them, so they are orphans. Its other effects wait for a
+  commit:
+  - Sources acknowledge only after a commit.
+  - The orphan sweep retires files only through a commit.
+  - A PostgreSQL slot admits one active consumer.
+  "Decides" covers any acquisition that reads the lease and gets an answer.
+  A failed read or write, or conflicts on every attempt, leaves the first
+  sight for the next acquisition. The sight is kept per process, per state
+  location and per lease path. Snapshot writer leases keep waiting for the
+  lapse, as their uploads are not fenced by a head generation. The model
+  checks the safety of such takeovers, not the at-most-once rule:
+  - It lets a restarted instance take over its identity's live lease at any
+    point until it first acquires a lease, which allows more than the code
+    does.
+  - `standby-restart` keeps every timed property.
+  - `standby-restart-dup` lets every instance share one identity and stays
+    safe.
+  - `standby-restart-dup-no-generation` drops the head generation and accepts
+    a stale commit.
+  Lease unit tests check the at-most-once rule and that no lease flaps.
 - **Lease timing affects availability only.** A standby that takes the lease
   early, while the holder still renews, makes two instances ingest briefly, but
   the generation in the head fences the old one, and no safety property breaks.
   After the holder fails, some instance is ingesting again within the lease
   duration.
 
-Model: `commit-no-lease`, `commits-commit*`; standbys: `standby`, `standby-three`, `standby-early-safety` (early acquisition stays safe), `standby-no-generation` (fencing by the lease object alone accepts a stale commit), `standby-early-acquire`, `standby-no-renew`.
+Model: `commit-no-lease`, `commits-commit*`; standbys: `standby`, `standby-three`, `standby-early-safety` (early acquisition stays safe), `standby-no-generation` (fencing by the lease object alone accepts a stale commit), `standby-restart`, `standby-restart-dup`, `standby-restart-dup-no-generation` (restart takeover, above), `standby-early-acquire`, `standby-no-renew`.
 
 ### Instances sharing a location
 
