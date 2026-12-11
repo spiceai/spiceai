@@ -19,14 +19,15 @@ the host zone shows up):
 1. **ISO 8601 retention.** One dataset per string column, `time_format: iso8601`,
    `retention_period: 24h`. No row older than `24h` before the loads start stays
    (a row that ages out after its load waits for the hourly check), the count of
-   rows at or after one cutoff (a timestamp taken from the clock after the loads,
-   24 h back plus 5 s) equals the parquet's, and the 4 NULL-time rows remain. A text
+   rows at or after one cutoff (30 s past the query's start, 24 h back) equals the
+   parquet's, and the 4 NULL-time rows remain. A text
    compare of the cutoff keeps or drops rows by string order, and can fail with
    `LargeUtf8 >= Utf8`. A parse that drops `ts_iso_off`'s offsets or reads
    `ts_iso_naive` in the host zone deletes or keeps hours of rows. Rows between the two
-   cutoffs, the seconds between the loads and the query on either side of the 24 h
-   mark, are not checked, because when `spiced` applied its cutoff cannot be seen
-   from outside: a cutoff wrong by hours fails, one wrong by a few seconds does not.
+   cutoffs are not checked: `spiced` also hides, at scan time, rows older than 24 h
+   before the scan by its own clock, which cannot be read from outside, so the live
+   cutoff sits 30 s past the query's start, and a query that takes 30 s or more fails
+   as unchecked. A cutoff wrong by hours fails; one wrong by seconds does not.
 2. **NULL time with retention only.** `retention_period: 24h` without
    `refresh_data_window` keeps the 4 NULL-time rows.
 3. **DATE partition window.** `time_partition_column: ts_date`,

@@ -2,6 +2,9 @@
 # Drive text_search and POST /v1/search AND NOT queries on a real spiced.
 # usage: [SEARCH=require|skip] verify-fts-and-not.sh <spiced-binary> | --url http://host:port
 set -euo pipefail
+# A caller's CDPATH would make cd print the directory it enters, into the paths this
+# helper takes from $(cd ... && pwd).
+unset CDPATH
 
 SEARCH="${SEARCH:-require}"
 case "$SEARCH" in
@@ -141,9 +144,6 @@ http_addr_ok() {
   [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ && "${1%:*}" != "0.0.0.0" ]]
 }
 
-# Whether the spiced this run started still runs. It is this shell's child, which bash
-# lists as a running or stopped job until it reaps it, and until then its pid cannot name
-# another process. Call it from this shell, not a subshell, which lists its own children.
 # The absolute path of the existing file $1 names, every symlink resolved: readlink -f
 # where it exists (Linux, macOS 12.3 and later), otherwise the same walk by hand. Fails
 # when no file is there (a missing directory or file, a dangling link, a link loop).
@@ -171,6 +171,9 @@ real_path() {
   printf '%s\n' "$p"
 }
 
+# Whether the spiced this run started still runs. It is this shell's child, which bash
+# lists as a running or stopped job until it reaps it, and until then its pid cannot name
+# another process. Call it from this shell, not a subshell, which lists its own children.
 spiced_running() {
   local p
   [[ -n "$PID" ]] || return 1

@@ -2,11 +2,16 @@
 # Verify retention / refresh_data_window time filters against a running spiced.
 # Exits non-zero on any FAIL. See SKILL.md.
 set -u
+# A caller's CDPATH would make cd print the directory it enters, into the paths this
+# helper takes from $(cd ... && pwd).
+unset CDPATH
 HERE=$(cd "$(dirname "$0")" && pwd)
 SPICED=${SPICED:-spiced}
 PY=${PY:-python3}                      # needs pyarrow
 HP=${HP:-18190}; FP=${FP:-50161}
 MODES=${MODES:-"memory file"}          # Cayenne acceleration modes to cover
+# Seconds past a query's start at which its live cutoff falls; see check 1.
+LIVE_MARGIN=30
 # ENGINES selects accelerators, which this script does not run: refuse it, so a caller
 # expecting that matrix is not given the MODES matrix instead.
 [ -z "${ENGINES+set}" ] || { echo "ENGINES is not read: set MODES to the Cayenne modes to cover (memory, file; default \"memory file\")"; exit 2; }
@@ -180,12 +185,23 @@ EXPIRED_BEFORE=$($PY -c "import datetime as d, sys; print((d.datetime.fromtimest
 start_pod iso
 for m in $MODES; do for c in ts_iso ts_iso_off ts_iso_naive; do
   t=${c}_$m
-  # One cutoff for the query and the parquet: a timestamp literal taken from the clock
-  # after the loads, 24 h back plus 5 s. A row at or after it was inside the window at
-  # every load and retention check, so the dataset holds exactly the parquet's rows from it.
-  LIVE_FROM=$($PY -c "import datetime as d; print((d.datetime.now(d.timezone.utc).replace(microsecond=0) - d.timedelta(hours=24) + d.timedelta(seconds=5)).strftime('%Y-%m-%d %H:%M:%S'))")
+  # One cutoff for the query and the parquet: a timestamp literal LIVE_MARGIN s past the
+  # query's start, 24 h back. Besides deleting at loads and retention checks, spiced hides,
+  # at scan time, rows older than 24 h before the scan, by its own clock. A row at or after
+  # the cutoff survives all of these if the scan starts before the cutoff's moment, so the
+  # dataset then holds exactly the parquet's rows from it. The scan runs before the query
+  # ends, so a query that ends after the cutoff's moment is reported as unchecked, never
+  # compared.
+  q_start=$(date -u +%s)
+  LIVE_FROM=$($PY -c "import datetime as d, sys; print((d.datetime.fromtimestamp(int(sys.argv[1]) + int(sys.argv[2]), d.timezone.utc) - d.timedelta(hours=24)).strftime('%Y-%m-%d %H:%M:%S'))" "$q_start" "$LIVE_MARGIN")
   out=$(q "select count(*) filter (where ts < TIMESTAMP '$EXPIRED_BEFORE'), count(*) filter (where ts >= TIMESTAMP '$LIVE_FROM'), count(*) filter (where ts is null) from $t") \
     || { fail "$t: query failed"; continue; }
+  q_end=$(date -u +%s)
+  # date rounds down, so the scan started before q_end + 1.
+  if (( q_end + 1 > q_start + LIVE_MARGIN )); then
+    fail "$t: the query ended $(( q_end - q_start )) s after it started, past the ${LIVE_MARGIN} s its live cutoff allows, so its live count cannot be checked; run it on a less loaded host"
+    continue
+  fi
   # Exactly one row of three counts; anything else is not an answer to this query.
   [[ "$out" =~ ^[0-9]+,[0-9]+,[0-9]+$ ]] || { fail "$t: expected one row of three counts, got [${out//$'\n'/ | }]"; continue; }
   IFS=, read -r expired live nulls <<<"$out"

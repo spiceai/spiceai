@@ -2,6 +2,9 @@
 # Drive a real spiced and poll /v1/ready vs /v1/ready?allow_unhealthy=true.
 # Subcommands: seed | launch | doctor | poll | cleanup | compare
 set -euo pipefail
+# A caller's CDPATH would make cd print the directory it enters, into the paths this
+# helper takes from $(cd ... && pwd).
+unset CDPATH
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -118,7 +121,7 @@ write_out() { # [--stderr] command...
   [[ "$1" != --stderr ]] || { to_err=1; shift; }
   hold_signals
   if [[ -n "$to_err" ]]; then
-    "$@" >&2 2>/dev/null &
+    "$@" >&"$ERR_FD" 2>/dev/null &
   else
     "$@" 2>/dev/null &
   fi
@@ -139,7 +142,7 @@ say_bounded() {
   # As in write_out, a signal waits from starting the writer until its pid is recorded, so
   # the EXIT trap can stop it; a hold the caller already took stays.
   hold_signals
-  printf '%s\n' "$1" >&2 &
+  printf '%s\n' "$1" >&"$ERR_FD" &
   SAY_PID=$!
   [[ -n "$held" ]] || release_signals
   for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -149,6 +152,39 @@ say_bounded() {
   ! own_unreaped_child "$SAY_PID" || kill -KILL "$SAY_PID" 2>/dev/null || true
   wait "$SAY_PID" 2>/dev/null || true
   SAY_PID=""
+}
+# compare and check write to the caller's stderr only from bounded children (say_bounded,
+# write_out, the relay), on fd ERR_FD. Their own shell's stderr goes to a file instead:
+# bash writes there itself, at once and in the foreground (a notice for a child a signal
+# killed, its own errors), and such a write to a caller's full pipe would hold the shell
+# past any signal. Children that outlive compare (the sides) get neither descriptor.
+divert_shell_stderr() {
+  local f
+  [[ -z "$SHELL_STDERR" ]] || return 0
+  f="$(mktemp "/tmp/spice-ready-allow-unhealthy-shell.XXXXXX" 2>/dev/null)" || return 0
+  # A closed stderr has nothing to keep: the writers then write to the file too.
+  if true >&2; then
+    exec 4>&2
+    ERR_FD=4
+  fi
+  exec 2>>"$f"
+  SHELL_STDERR="$f"
+}
+# At exit, an empty file is removed; anything the shell wrote is moved to the evidence
+# directory as shell-stderr.txt (or stays in /tmp when there is none), and named.
+settle_shell_stderr() {
+  local f="$SHELL_STDERR" kept
+  [[ -n "$f" ]] || return 0
+  SHELL_STDERR=""
+  if [[ ! -s "$f" ]]; then
+    rm -f "$f"
+    return 0
+  fi
+  kept="$f"
+  if [[ -n "${NOTES_FILE:-}" ]] && mv -f "$f" "${NOTES_FILE%/*}/shell-stderr.txt" 2>/dev/null; then
+    kept="${NOTES_FILE%/*}/shell-stderr.txt"
+  fi
+  say_bounded "this run's shell wrote diagnostics of its own to ${kept}"
 }
 # The size of file $1 in bytes, 0 when it cannot be read.
 file_size() {
@@ -163,7 +199,7 @@ file_size() {
 # only that cat, and a stream compare cannot write to fails only the copy.
 # Starts copying what the side added to SIDE_OUTPUT/$1 since the last copy to fd $2, unless
 # the last copy of that stream still runs; sets RELAY_BUSY while a copy runs.
-relay_stream() { # $1 = stdout or stderr, $2 = 1 or 2
+relay_stream() { # $1 = stdout or stderr, $2 = 1, or ERR_FD for stderr
   local f="${SIDE_OUTPUT}/$1" chunk="${SIDE_OUTPUT}/.$1.chunk" sent pid size copied failed rc
   if [[ "$1" == stdout ]]; then
     sent="$SIDE_OUT_SENT"; pid="$RELAY_OUT_PID"; copied="$SIDE_OUT_COPIED"; failed="$SIDE_OUT_FAILED"
@@ -205,7 +241,7 @@ relay_side_output() {
   RELAY_BUSY=""
   [[ -n "$SIDE_OUTPUT" ]] || return 0
   relay_stream stdout 1
-  relay_stream stderr 2
+  relay_stream stderr "$ERR_FD"
 }
 # Stops the running copies: this shell's unreaped children, so their pids are still theirs.
 stop_relays() {
@@ -299,10 +335,7 @@ wait_side() {
   return "$rc"
 }
 
-# Run records are regular files this helper writes. Anything else in their place (a FIFO,
-# a device, a symlink) is refused before one is read: a read from a FIFO blocks, so the
-# command would never reach the process the records name.
-# drive (poll) writes only into a new directory, which it claims by creating it, so its
+# poll writes only into a new directory, which it claims by creating it, so its
 # files never sit beside an earlier run's or another tool's, and it removes nothing. mkdir
 # is atomic and fails on any existing entry (a directory, a file, a FIFO, a symlink), so of
 # two runs given one label at once, one stops here, and nothing that was there is opened.
@@ -313,6 +346,9 @@ claim_label_dir() {
     die "${ev} already exists, from an earlier run, another tool, or a run given the same --label now, and this helper neither mixes its evidence with it nor removes it; move it aside or pick another --label"
   : >"${ev}/summary.txt"
 }
+# Run records are regular files this helper writes. Anything else in their place (a FIFO,
+# a device, a symlink) is refused before one is read: a read from a FIFO blocks, so the
+# command would never reach the process the records name.
 require_regular_records() {
   local r
   for r in "$@"; do
@@ -436,6 +472,10 @@ RELAY_BUSY=""
 SIDE_RUNNING_WORK=""
 # say_bounded's writer, stopped by the EXIT trap if compare exits while it runs.
 SAY_PID=""
+# The descriptor the bounded writers use for the caller's stderr, and the file compare's or
+# check's own shell writes its stderr to (divert_shell_stderr).
+ERR_FD=2
+SHELL_STDERR=""
 # compare's notes file in its evidence directory: what say_bounded writes is kept there too.
 NOTES_FILE=""
 # Set while compare copies the rest of the output of a side that has exited: a signal
@@ -470,6 +510,7 @@ on_exit() {
   unlock_work
   stop_running_side
   finish_side_works "$status"
+  settle_shell_stderr
 }
 
 # seed and launch write files in WORK, and cleanup deletes some, so the helper works only
@@ -545,8 +586,8 @@ parse_args() {
       --evidence) EVIDENCE="$2"; shift 2 ;;
       --label) LABEL="$2"; shift 2 ;;
       --seconds)
-        # A poll of no time took no samples and passed with 0 flips; a number past bash's
-        # integers wraps, to 0 or below.
+        # A poll takes at least one sample, and the bound keeps the value inside bash's
+        # integers.
         [[ "${2:-}" =~ ^[1-9][0-9]{0,5}$ ]] || die "--seconds must be a whole number of seconds from 1 to 999999, such as 330; not '${2:-}'"
         SECONDS_N="$2"; shift 2 ;;
       --baseline-spiced) BASELINE_SPICED="$2"; shift 2 ;;
@@ -1397,8 +1438,10 @@ run_one_side() {
   # bash 5 runs the trap after leaving this function, when its locals are gone. The trap
   # keeps the side's exit status.
   (
-    # This subshell runs no side of its own.
+    # This subshell runs no side of its own, and writes to its own files only.
     SIDE_STARTING=""
+    ERR_FD=2
+    SHELL_STDERR=""
     SIDE_WORK="$work"
     SIDE_DEST="$evidence/$label"
     side_done=0
@@ -1448,7 +1491,7 @@ run_one_side() {
     cmd_doctor --work "$work" --http "$http" --spiced "$spiced"
     cmd_poll --work "$work" --http "$http" --evidence "$evidence" --label "$label" --seconds "$seconds"
     side_done=1
-  ) 2>/dev/null >"${SIDE_OUTPUT}/stdout" 2>"${SIDE_OUTPUT}/stderr" &
+  ) 2>/dev/null >"${SIDE_OUTPUT}/stdout" 2>"${SIDE_OUTPUT}/stderr" 4>&- &
   SIDE_PID=$!
   wait_side
 }
@@ -1481,6 +1524,7 @@ run_side_on_free_ports() {
 }
 
 cmd_compare() {
+  divert_shell_stderr
   parse_args "$@"
   [[ -n "$BASELINE_SPICED" && -n "$CANDIDATE_SPICED" && -n "$EVIDENCE" ]] || \
     die "compare needs --baseline-spiced --candidate-spiced --evidence"
@@ -1491,10 +1535,13 @@ cmd_compare() {
   c="$(real_path "$CANDIDATE_SPICED")" && [[ -f "$c" && -x "$c" ]] || die "--candidate-spiced '$CANDIDATE_SPICED' is not an executable file"
   BASELINE_SPICED="$b"
   CANDIDATE_SPICED="$c"
+  # EVIDENCE keeps the path given until its new directory exists, so an error names it.
+  local ev_dir
   mkdir -p "$EVIDENCE" 2>/dev/null || die "cannot create --evidence $EVIDENCE"
-  EVIDENCE="$(cd "$EVIDENCE" 2>/dev/null && pwd -P)" || die "cannot enter --evidence $EVIDENCE"
+  ev_dir="$(cd "$EVIDENCE" 2>/dev/null && pwd -P)" || die "cannot enter --evidence $EVIDENCE"
   # Each compare writes into a new directory, so its sides never sit beside another run's.
-  EVIDENCE="$(mktemp -d "${EVIDENCE}/compare.XXXXXX" 2>/dev/null)" || die "cannot create a directory in --evidence $EVIDENCE"
+  ev_dir="$(mktemp -d "${ev_dir}/compare.XXXXXX" 2>/dev/null)" || die "cannot create a directory in --evidence $EVIDENCE"
+  EVIDENCE="$ev_dir"
   NOTES_FILE="$EVIDENCE/notes.txt"
   write_out printf '%s\n' "compare baseline=${BASELINE_SPICED} candidate=${CANDIDATE_SPICED} evidence=${EVIDENCE}"
   require_cmd python3
