@@ -64,10 +64,10 @@ use std::ops::ControlFlow;
 
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Decimal256Type};
 use datafusion::common::metadata::FieldMetadata;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::config::ConfigOptions;
-use datafusion::logical_expr::expr::{Alias, Cast, TryCast};
+use datafusion::logical_expr::expr::{AggregateFunction, Alias, Cast, TryCast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::optimizer::AnalyzerRule;
@@ -367,10 +367,44 @@ impl FloatLiteralSpellings {
                 })
             }
             plan => map_expressions_keeping_names(plan, |expr| {
-                expr.transform_up(|expr| Ok(self.mark(expr)))
+                expr.transform_down(|expr| self.mark_grouping_arguments_or_literal(expr))
             }),
         })
         .map(|transformed| transformed.data)
+    }
+
+    /// Marks `expr` when it is a float literal. A `GROUPING(...)` call instead
+    /// has each argument marked under its old name: its grouping-set key keeps
+    /// its name the same way ([`map_expressions_keeping_names`]), and
+    /// `GROUPING` finds its key by exact expression equality.
+    fn mark_grouping_arguments_or_literal(&self, expr: Expr) -> Result<Transformed<Expr>> {
+        let Expr::AggregateFunction(AggregateFunction { func, mut params }) = expr else {
+            return Ok(self.mark(expr));
+        };
+        if func.name() != "grouping" {
+            return Ok(Transformed::no(Expr::AggregateFunction(
+                AggregateFunction { func, params },
+            )));
+        }
+        let mut transformed = false;
+        let mut args = Vec::with_capacity(params.args.len());
+        for arg in params.args {
+            let name = arg.schema_name().to_string();
+            let marked = arg.transform_up(|expr| Ok(self.mark(expr)))?;
+            transformed |= marked.transformed;
+            args.push(if marked.transformed {
+                marked.data.alias(name)
+            } else {
+                marked.data
+            });
+        }
+        params.args = args;
+        // The arguments are done; do not visit them again.
+        Ok(Transformed::new(
+            Expr::AggregateFunction(AggregateFunction { func, params }),
+            transformed,
+            TreeNodeRecursion::Jump,
+        ))
     }
 
     fn mark(&self, expr: Expr) -> Transformed<Expr> {
@@ -1184,6 +1218,21 @@ mod tests {
                 rows(&[&["1", "1.50"], &["2", "3.00"]]),
             ),
             ("VALUES (CAST(1.5 AS DECIMAL(18, 2)))", rows(&[&["1.50"]])),
+            (
+                "SELECT GROUPING(CAST(1.5 AS DECIMAL(18, 2))), count(*) FROM t \
+                 GROUP BY ROLLUP (CAST(1.5 AS DECIMAL(18, 2))) ORDER BY 1",
+                rows(&[&["0", "2"], &["1", "2"]]),
+            ),
+            (
+                "SELECT GROUPING(CAST(4.0700000000000003 AS DECIMAL(38, 17))), count(*) FROM t \
+                 GROUP BY ROLLUP (CAST(4.0700000000000003 AS DECIMAL(38, 17))) ORDER BY 1",
+                rows(&[&["0", "2"], &["1", "2"]]),
+            ),
+            (
+                "SELECT CAST(4.0700000000000003 AS DECIMAL(38, 17)), count(*) FROM t \
+                 GROUP BY CAST(4.0700000000000003 AS DECIMAL(38, 17))",
+                rows(&[&["4.07000000000000030", "2"]]),
+            ),
             (
                 "SELECT count(*) FROM t GROUP BY ROLLUP (id, CAST(1.5 AS DECIMAL(18, 2))) ORDER BY 1",
                 rows(&[&["1"], &["1"], &["1"], &["1"], &["2"]]),

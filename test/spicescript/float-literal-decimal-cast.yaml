@@ -66,6 +66,13 @@ steps:
   - query: SELECT id, sum(CAST(1.5 AS DECIMAL(18, 2))) OVER (ORDER BY id) FROM t ORDER BY id
     expect: { rows: [['1', '1.50'], ['2', '3.00']] }
 
+  - query: SELECT * FROM (SELECT id, CAST(4.0700000000000003 AS DECIMAL(38, 17)) FROM t) s ORDER BY id
+    expect: { rows: [['1', '4.07000000000000030'], ['2', '4.07000000000000030']] }
+  - query: SELECT count(*) FROM t GROUP BY ROLLUP (id, CAST(1.5 AS DECIMAL(18, 2))) ORDER BY 1
+    expect: { rows: [['1'], ['1'], ['1'], ['1'], ['2']] }
+  - query: SELECT GROUPING(CAST(4.0700000000000003 AS DECIMAL(38, 17))), count(*) FROM t GROUP BY ROLLUP (CAST(4.0700000000000003 AS DECIMAL(38, 17))) ORDER BY 1
+    expect: { rows: [['0', '2'], ['1', '2']] }
+
   # The cast in a WHERE, and a decimal compared with a fractional literal, still match
   # the decimal the literal spells.
   - query: SELECT id FROM t WHERE CAST(id AS DECIMAL(5, 2)) > CAST(1.5 AS DECIMAL(5, 2))
