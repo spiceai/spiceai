@@ -357,10 +357,7 @@ fn decimal_avg(sum: &ScalarValue, non_null: usize, field: &FieldRef) -> Option<S
     };
     let (sum, sum_scale) = match sum {
         ScalarValue::Decimal128(Some(value), _, scale) => (*value, *scale),
-        ScalarValue::Decimal256(Some(value), _, scale) => match value.to_i128() {
-            Some(value) => (value, *scale),
-            None => return None,
-        },
+        ScalarValue::Decimal256(Some(value), _, scale) => (value.to_i128()?, *scale),
         _ => return None,
     };
     // `DecimalAverager`'s `10^scale` factors are only meaningful for scales >= 0.
