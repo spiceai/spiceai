@@ -45,7 +45,7 @@ mod mcp {
     const MEMORY_DATASET: &str = "memories";
 
     /// The `sql` tool's error for an INSERT by a read-only API key.
-    const READ_ONLY_SQL_REJECTION: &str = "Query execution failed: External error: Failed to execute query: Error during planning: Insert Into operations are not allowed in read-only SQL context.";
+    const READ_ONLY_SQL_REJECTION: &str = "Query execution failed: External error: Failed to execute query: Error during planning: Insert Into operations are not allowed in read-only SQL context: the request uses a read-only API key. Retry with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`). See https://spiceai.org/docs/api/auth";
 
     /// The refusal of the read-write `store_memory` tool for a read-only API key.
     const READ_ONLY_STORE_MEMORY_REJECTION: &str = "Failed to call tool 'store_memory': the tool can change data or act outside Spice, and the credentials on this request do not allow write access. Retry with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`). See https://spiceai.org/docs/api/auth";
