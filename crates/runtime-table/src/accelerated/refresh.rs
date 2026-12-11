@@ -773,19 +773,33 @@ fn time_format_mismatch_fix(data_type: &arrow::datatypes::DataType, format_key: 
     }
 }
 
+/// The format a time column is read with when its Spicepod sets none.
+const DEFAULT_TIME_FORMAT: TimeFormat = TimeFormat::Timestamp;
+
+/// The error for a time column whose data type does not match its format: `time_format` is the
+/// format the Spicepod sets, or `None` when it sets none and [`DEFAULT_TIME_FORMAT`] applies.
 fn time_format_mismatch_message(
     table_name: &str,
     column_name: &str,
-    time_format: TimeFormat,
+    time_format: Option<TimeFormat>,
     data_type: &arrow::datatypes::DataType,
     keys: TimeFormatConfigKeys,
 ) -> String {
+    let format_key = keys.format;
+    let configured = match time_format {
+        Some(format) => format!(
+            "`{format_key}` is configured as '{}'",
+            time_format_spicepod_name(format)
+        ),
+        None => format!(
+            "`{format_key}` is not set, so it defaults to '{}'",
+            time_format_spicepod_name(DEFAULT_TIME_FORMAT)
+        ),
+    };
     format!(
-        "`{column_key}` '{column_name}' in dataset '{table_name}' has data type '{data_type}', but `{format_key}` is configured as '{format}'. {fix} See: {TIME_FORMAT_DOCS}",
+        "`{column_key}` '{column_name}' in dataset '{table_name}' has data type '{data_type}', but {configured}. {fix} See: {TIME_FORMAT_DOCS}",
         column_key = keys.column,
-        format_key = keys.format,
-        format = time_format_spicepod_name(time_format),
-        fix = time_format_mismatch_fix(data_type, keys.format),
+        fix = time_format_mismatch_fix(data_type, format_key),
     )
 }
 
@@ -847,8 +861,7 @@ fn validate_time_format_for_column(
         return Ok(());
     }
 
-    let time_format = time_format.unwrap_or(TimeFormat::Timestamp);
-    if time_format_matches_data_type(data_type, time_format) {
+    if time_format_matches_data_type(data_type, time_format.unwrap_or(DEFAULT_TIME_FORMAT)) {
         return Ok(());
     }
 
@@ -3126,50 +3139,45 @@ mod tests {
     ///
     /// Both halves are asserted from one refresher, because the property is a
     /// pair: the in-flight refresh must not answer, and the next one must.
-    ///
-    /// A full refresher with no checkpoint starts with a refresh of its own, so
-    /// the test lets that one finish and closes the gate again before it
-    /// triggers the refresh under test. Otherwise the trigger can be numbered
-    /// after the waiters are taken, while the startup refresh holds the gate,
-    /// and its refresh then rightly answers them.
     #[tokio::test]
     async fn test_a_refresh_already_running_does_not_answer_a_later_waiter() {
-        use crate::accelerated::refresh_completion::RefreshCompletionOutcome;
-
         // Held, not used: dropping the refresher aborts the task running the
         // refreshes this test drives.
         let (_refresher, refresh_completion, trigger, open, entered, refresh_handle) =
             started_gated_refresher().await;
-        let mut entered_rx = entered.subscribe();
 
-        timeout(
-            Duration::from_secs(5),
-            entered_rx.wait_for(|scans| *scans >= 1),
-        )
-        .await
-        .expect("the startup refresh reaches the source")
-        .expect("the source outlives the scan");
+        // A full refresher with no checkpoint schedules a startup refresh, which
+        // races a trigger sent now. Let it finish with the gate open first, so
+        // the refresh the gate holds below is the one this test triggers, and
+        // its id is issued before the waiters are taken.
         open.send_replace(true);
-        let startup = timeout(Duration::from_secs(5), refresh_completion.any().wait())
-            .await
-            .expect("the startup refresh completes");
-        assert_eq!(startup, RefreshCompletionOutcome::Answered);
+        assert_eq!(
+            timeout(Duration::from_secs(5), refresh_completion.any().wait())
+                .await
+                .expect("the startup refresh completes"),
+            crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered,
+            "the startup refresh succeeds"
+        );
         open.send_replace(false);
+        let settled = refresh_completion.completed_requests();
+        assert_eq!(
+            refresh_completion.issued_requests(),
+            settled,
+            "no refresh may be pending once the startup refresh has completed"
+        );
 
-        // Taken before the trigger, so the triggered refresh answers it: how the
-        // test knows that refresh finished without polling for it.
+        // Taken before the trigger, so it is answered by the triggered refresh
+        // itself: how the test knows that refresh finished without polling.
         let first_done = refresh_completion.next();
 
-        // Trigger the refresh under test and wait until it is inside the source
-        // scan, where the gate holds it. It cannot complete from here.
+        // Trigger the first refresh and wait until it is inside the source scan,
+        // where the gate holds it. It cannot complete from here.
+        let mut entered_rx = entered.subscribe();
         trigger.send(None).await.expect("trigger is accepted");
-        timeout(
-            Duration::from_secs(5),
-            entered_rx.wait_for(|scans| *scans >= 2),
-        )
-        .await
-        .expect("the triggered refresh reaches the source")
-        .expect("the source outlives the scan");
+        timeout(Duration::from_secs(5), entered_rx.changed())
+            .await
+            .expect("the first refresh reaches the source")
+            .expect("the source outlives the scan");
 
         // Independent waiters, both taken with that refresh in flight: one to
         // prove it does not answer them, one left for the refresh triggered
@@ -3177,26 +3185,35 @@ mod tests {
         let in_flight_waiter = refresh_completion.next();
         let next_request_waiter = refresh_completion.next();
         assert_eq!(
-            refresh_completion.completed_requests(),
-            1,
-            "the gate must hold the triggered refresh open until its waiters are taken"
+            (
+                refresh_completion.issued_requests(),
+                refresh_completion.completed_requests()
+            ),
+            (settled + 1, settled),
+            "the held refresh must be the triggered one, numbered before its waiters were taken and not yet complete"
         );
 
         open.send_replace(true);
-        let first = timeout(Duration::from_secs(5), first_done.wait())
-            .await
-            .expect("the released refresh completes");
-        assert_eq!(first, RefreshCompletionOutcome::Answered);
+        assert_eq!(
+            timeout(Duration::from_secs(5), first_done.wait())
+                .await
+                .expect("the released refresh completes"),
+            crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered,
+            "the released refresh succeeds"
+        );
 
         let _ = timeout(Duration::from_millis(500), in_flight_waiter.wait())
             .await
             .expect_err("a refresh already running when the waiter was taken must not answer it");
 
         trigger.send(None).await.expect("trigger is accepted");
-        let next = timeout(Duration::from_secs(5), next_request_waiter.wait())
-            .await
-            .expect("the refresh requested after the waiter must answer it");
-        assert_eq!(next, RefreshCompletionOutcome::Answered);
+        assert_eq!(
+            timeout(Duration::from_secs(5), next_request_waiter.wait())
+                .await
+                .expect("the refresh requested after the waiter must answer it"),
+            crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered,
+            "the refresh requested after the waiter succeeds"
+        );
 
         drop(refresh_handle);
     }
@@ -4884,7 +4901,7 @@ mod tests {
             time_format_mismatch_message(
                 "events",
                 "ts",
-                TimeFormat::UnixSeconds,
+                Some(TimeFormat::UnixSeconds),
                 &DataType::Utf8,
                 TIME_COLUMN_FORMAT_KEYS,
             )
@@ -4916,7 +4933,7 @@ mod tests {
             time_format_mismatch_message(
                 "events",
                 "ts",
-                TimeFormat::UnixSeconds,
+                Some(TimeFormat::UnixSeconds),
                 &data_type,
                 TIME_COLUMN_FORMAT_KEYS,
             )
@@ -5026,7 +5043,7 @@ mod tests {
             time_format_mismatch_message(
                 "events",
                 "day",
-                TimeFormat::UnixSeconds,
+                Some(TimeFormat::UnixSeconds),
                 &DataType::Date32,
                 TIME_PARTITION_FORMAT_KEYS,
             )
@@ -5042,6 +5059,24 @@ mod tests {
         assert!(
             message.contains("`time_partition_column` 'day'"),
             "{message}"
+        );
+    }
+
+    /// A Spicepod that sets no `time_format` is not told it configured the default.
+    #[test]
+    fn test_validate_time_column_without_time_format_says_it_defaulted() {
+        let refresh = Refresh::new(RefreshMode::Append).time_column("ts".to_string());
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        )]));
+        let err = refresh
+            .validate_time_format("events", &schema)
+            .expect_err("the default `timestamp` format does not match a timestamptz column");
+        assert_eq!(
+            err.to_string(),
+            "`time_column` 'ts' in dataset 'events' has data type 'Timestamp(µs, \"UTC\")', but `time_format` is not set, so it defaults to 'timestamp'. Set `time_format` to `timestamptz`. See: https://spiceai.org/docs/reference/spicepod/datasets#time_format"
         );
     }
 

@@ -748,7 +748,7 @@ async fn handle_nsql_query(
                 // which mitigates model-mediated SQL injection on `/v1/nsql`.
                 let query_result = {
                     let mut builder = QueryBuilder::new(&cleaned_query, Arc::clone(&df))
-                        .read_only(true)
+                        .read_only_for_every_caller()
                         .cancellation_token(nsql_token.clone());
                     if let Some(ref allowlist) = table_allowlist_opt {
                         builder = builder.allow_tables(allowlist.clone());
@@ -758,13 +758,13 @@ async fn handle_nsql_query(
 
                 match query_result {
                     Ok(result) => {
-                        let cache_status = result.cache_status;
+                        let cache = result.cache_outcome();
                         let format = ResponseMimeType::from_accept_header(accept.as_ref());
                         match collect_buffered(result.data, format, &memory_pool).await {
                             Ok((data, _reservation)) => {
                                 return to_http_response(
                                     data,
-                                    cache_status,
+                                    cache,
                                     format,
                                     ResponseMetadata::empty().with_sql(&cleaned_query),
                                 )

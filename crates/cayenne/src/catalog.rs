@@ -67,6 +67,14 @@ pub enum CatalogError {
         table_name: String,
     },
 
+    /// An instance could not read or renew a writer lease in the state location. Displays
+    /// what the instance cannot do meanwhile, with the cause.
+    #[snafu(display("{message}"))]
+    WriterLeaseUnavailable {
+        message: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     /// Invalid operation
     #[snafu(display("Invalid operation: {message} {source}"))]
     InvalidOperation {

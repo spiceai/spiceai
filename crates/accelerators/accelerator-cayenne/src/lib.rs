@@ -138,6 +138,15 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    /// The Cayenne catalog in `runtime.state.location` could not be opened for a reason the
+    /// operator fixes in `runtime.state` (a missing bucket, refused credentials). Displays
+    /// the message that names the setting and the fix; `source` is the failure.
+    #[snafu(display("{message}"))]
+    StateLocationUnusable {
+        message: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     #[snafu(display("Acceleration not enabled for dataset: {dataset}"))]
     AccelerationNotEnabled { dataset: Arc<str> },
 

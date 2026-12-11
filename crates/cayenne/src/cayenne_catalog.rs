@@ -7475,11 +7475,15 @@ async fn ensure_snapshot_directory_exists(table: &TableMetadata) -> CatalogResul
 }
 
 /// Compare schema identity without source statistics, which do not describe the stored layout.
-/// Field metadata and all other schema metadata remain part of the comparison.
+/// The inferred sort columns count as statistics: a source derives them from its table
+/// statistics (`pg_stats.correlation` for `PostgreSQL`), so they change when the source is
+/// analyzed, and the sort key they tune is a setting reconciled on its own
+/// (`cayenne_sort_columns`), not part of the schema. Field metadata and all other schema
+/// metadata remain part of the comparison.
 fn configuration_schemas_match(left: &arrow_schema::Schema, right: &arrow_schema::Schema) -> bool {
     use arrow_tools::metadata_keys::{
         INFERRED_COLUMN_STATS_METADATA_KEY, INFERRED_ROW_COUNT_METADATA_KEY,
-        INFERRED_TABLE_BYTES_METADATA_KEY,
+        INFERRED_SORT_COLUMNS_METADATA_KEY, INFERRED_TABLE_BYTES_METADATA_KEY,
     };
 
     let is_statistic = |key: &str| {
@@ -7487,6 +7491,7 @@ fn configuration_schemas_match(left: &arrow_schema::Schema, right: &arrow_schema
             key,
             INFERRED_COLUMN_STATS_METADATA_KEY
                 | INFERRED_ROW_COUNT_METADATA_KEY
+                | INFERRED_SORT_COLUMNS_METADATA_KEY
                 | INFERRED_TABLE_BYTES_METADATA_KEY
         )
     };
@@ -13051,7 +13056,7 @@ mod tests {
         use arrow_schema::{DataType, Field, Schema};
         use arrow_tools::metadata_keys::{
             INFERRED_COLUMN_STATS_METADATA_KEY, INFERRED_ROW_COUNT_METADATA_KEY,
-            INFERRED_TABLE_BYTES_METADATA_KEY,
+            INFERRED_SORT_COLUMNS_METADATA_KEY, INFERRED_TABLE_BYTES_METADATA_KEY,
         };
 
         let field = Field::new("id", DataType::Int64, false);
@@ -13059,6 +13064,7 @@ mod tests {
             INFERRED_ROW_COUNT_METADATA_KEY,
             INFERRED_TABLE_BYTES_METADATA_KEY,
             INFERRED_COLUMN_STATS_METADATA_KEY,
+            INFERRED_SORT_COLUMNS_METADATA_KEY,
         ] {
             let schemas = [None, Some("1"), Some("2")].map(|value| {
                 let mut metadata = HashMap::from([("owner".to_string(), "test".to_string())]);
@@ -13081,7 +13087,6 @@ mod tests {
         use arrow_tools::metadata_keys::{
             INFERRED_INDEXES_METADATA_KEY, INFERRED_PRIMARY_KEY_METADATA_KEY,
             INFERRED_ROW_COUNT_METADATA_KEY, INFERRED_SHARD_KEY_METADATA_KEY,
-            INFERRED_SORT_COLUMNS_METADATA_KEY,
         };
 
         let field = Field::new("id", DataType::Int64, false);
@@ -13090,7 +13095,6 @@ mod tests {
             "owner",
             INFERRED_PRIMARY_KEY_METADATA_KEY,
             INFERRED_INDEXES_METADATA_KEY,
-            INFERRED_SORT_COLUMNS_METADATA_KEY,
             INFERRED_SHARD_KEY_METADATA_KEY,
         ] {
             let schema = |value: &str| {
