@@ -15,6 +15,37 @@ SPICED_TZ=${SPICED_TZ:-Asia/Tokyo}
 # Without /proc, lsof tells which process holds the HTTP port.
 [ -d /proc/self ] || command -v lsof >/dev/null 2>&1 || { echo "missing command: lsof (needed without /proc to check which process holds the HTTP port)"; exit 2; }
 W=$(mktemp -d /tmp/verify-retention-XXXX)
+# From here an exit runs cleanup, so one that comes early, such as a gen.py failure, leaves
+# no work dir behind. stop calls running, defined below, only once PID is set.
+PID=
+stop() {
+  [ -n "$PID" ] || return 0
+  running && kill -TERM "$PID" 2>/dev/null
+  for _ in $(seq 1 30); do running || break; sleep 1; done
+  running && kill -KILL "$PID" 2>/dev/null
+  wait "$PID" 2>/dev/null; PID=
+}
+# A run that started spiced and did not pass keeps the workdir its errors name, as KEEP=1
+# does; DONE, not only the status, because bash 3.2 runs this trap with status 0 when a
+# signal ends the run. A refusal before any spiced started keeps nothing.
+STARTED=0; DONE=0
+# A signal during cleanup must not end it before it stops spiced.
+cleanup() { local status=$?; trap : TERM INT; stop; if [ "${KEEP:-0}" = 1 ] || { [ "$STARTED" = 1 ] && { [ "$status" != 0 ] || [ "$DONE" != 1 ]; }; }; then echo "kept $W"; else rm -rf "$W"; fi; }
+trap cleanup EXIT
+# A signal exits through the EXIT trap with its own status (without a trap, bash 3.2 runs
+# that trap with status 0), first ignoring any further signal, which could end the trap
+# before it stops spiced. From starting spiced until PID is set (HOLD), it only records the
+# signal, which is then acted on.
+HOLD=; HELD=
+on_signal() {
+  [ -z "$HOLD" ] || { HELD=$1; return 0; }
+  local f
+  # A cleanup already running finishes.
+  for f in "${FUNCNAME[@]}"; do [ "$f" != cleanup ] || return 0; done
+  trap : TERM INT
+  exit "$1"
+}
+trap 'on_signal 143' TERM; trap 'on_signal 130' INT
 FAIL=0
 pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; FAIL=1; }
@@ -36,7 +67,6 @@ q() {
   serving || { echo "query failed: spiced (pid $PID) exited or released 127.0.0.1:$HP during: $1" >&2; return 1; }
   printf '%s\n' "$body" | grep -v '^$' | tail -n +2
 }
-PID=
 # Whether the spiced this script started is still running: PID is a child of this
 # shell (so a reused pid never counts) and has not exited (a zombie does not count).
 # Asks the OS, not the job table, so it holds inside $(...) too.
@@ -84,23 +114,6 @@ PY
 }
 # The spiced started here runs and holds the HTTP port, so what answers there is it.
 serving() { running && owns_listener "$PID" "127.0.0.1:$HP"; }
-stop() {
-  [ -n "$PID" ] || return 0
-  running && kill -TERM "$PID" 2>/dev/null
-  for _ in $(seq 1 30); do running || break; sleep 1; done
-  running && kill -KILL "$PID" 2>/dev/null
-  wait "$PID" 2>/dev/null; PID=
-}
-# A run that started spiced and did not pass keeps the workdir its errors name, as KEEP=1
-# does; DONE, not only the status, because bash 3.2 runs this trap with status 0 when a
-# signal ends the run. A refusal before any spiced started keeps nothing.
-STARTED=0; DONE=0
-# A signal during cleanup must not end it before it stops spiced.
-cleanup() { local status=$?; trap : TERM INT; stop; if [ "${KEEP:-0}" = 1 ] || { [ "$STARTED" = 1 ] && { [ "$status" != 0 ] || [ "$DONE" != 1 ]; }; }; then echo "kept $W"; else rm -rf "$W"; fi; }
-trap cleanup EXIT
-# A signal exits through the EXIT trap with its own status: without these, bash 3.2 runs
-# that trap with status 0.
-trap 'exit 143' TERM; trap 'exit 130' INT
 pod() { mkdir -p "$W/$1"; sed "s#__DATA__#$DATA#g" > "$W/$1/spicepod.yaml"; } # $1 = name; spicepod on stdin
 # Starts spiced on pod $1 and returns 0 once it is ready, within 60s. Only the spiced
 # started here counts: the HTTP port must be free beforehand, and spiced must still be
@@ -112,9 +125,11 @@ run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
   stop; local dir=$W/$1 rc code deadline=$((SECONDS + 60))
   curl -q --noproxy '*' -s -o /dev/null --max-time 2 "127.0.0.1:$HP/"; rc=$?
   [ $rc = 7 ] || { echo "(port $HP already answers (curl exit $rc); set HP to a free port)"; return 1; }
+  HOLD=1
   ( cd "$dir" && { [ -z "${SPICED_LOG+set}" ] || export SPICED_LOG="${SPICED_LOG:+$SPICED_LOG,}runtime::http=info"; } \
     && TZ=$SPICED_TZ exec "$SPICED" --http 127.0.0.1:$HP --flight 127.0.0.1:$FP --metrics 127.0.0.1:$((HP+1000)) > spiced.log 2>&1 ) &
   PID=$!; STARTED=1
+  HOLD=; [ -z "$HELD" ] || on_signal "$HELD"
   while [ $SECONDS -lt $deadline ]; do
     running || { echo "(spiced exited during startup: $dir/spiced.log)"; tail -5 "$dir/spiced.log"; stop; return 1; }
     if grep -qE "HTTP listening on 127\.0\.0\.1:$HP([^0-9]|\$)" "$dir/spiced.log"; then

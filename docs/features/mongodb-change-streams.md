@@ -71,7 +71,7 @@ The token is written once after the initial collection snapshot completes (piggy
 
 On restart with a persisted token, Spice resumes the Change Stream from that token and skips the collection snapshot. If MongoDB rejects the token (typical codes `ChangeStreamHistoryLost` 286 or `ChangeStreamFatalError` 280, e.g. when the oplog window has rolled past the token's position), the behavior is governed by `mongodb_resume_token_invalid_behavior` above. Re-snapshotting a large collection is opt-in by default.
 
-Datasets that are not file-accelerated (in-memory Arrow, etc.) do not get a sidecar row; restarts re-bootstrap from a fresh snapshot.
+Datasets that are not file-accelerated (Cayenne `mode: memory`) do not get a sidecar row; restarts re-bootstrap from a fresh snapshot.
 
 ## Event mapping
 

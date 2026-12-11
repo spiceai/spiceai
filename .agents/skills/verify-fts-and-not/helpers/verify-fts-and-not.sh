@@ -239,19 +239,33 @@ YAML
     fi
   }
   trap cleanup EXIT
-  # A signal exits through the EXIT trap with its own status: without these, bash 3.2 runs
-  # that trap with status 0.
-  trap 'exit 143' TERM; trap 'exit 130' INT
+  # A signal exits through the EXIT trap with its own status (without a trap, bash 3.2 runs
+  # that trap with status 0), first ignoring any further signal, which could end the trap
+  # before it stops spiced. From starting spiced until PID is set (HOLD), it only records
+  # the signal, which is then acted on.
+  HOLD="" HELD=""
+  on_signal() {
+    if [[ -n "$HOLD" ]]; then HELD="$1"; return 0; fi
+    local f
+    # A cleanup already running finishes.
+    for f in "${FUNCNAME[@]}"; do [[ "$f" != cleanup ]] || return 0; done
+    trap : TERM INT
+    exit "$1"
+  }
+  trap 'on_signal 143' TERM; trap 'on_signal 130' INT
   http_addr_ok "$HTTP_ADDR" || { echo "HTTP_ADDR must be one IPv4 address and port, such as 127.0.0.1:18493, not $HTTP_ADDR"; exit 2; }
   [[ -d /proc/self ]] || command -v lsof >/dev/null 2>&1 || { echo "missing command: lsof (needed without /proc to check which process holds HTTP_ADDR)"; exit 2; }
   if curl -q --noproxy '*' -s -o /dev/null --max-time 2 "http://$HTTP_ADDR/v1/ready"; then
     echo "something is already listening on $HTTP_ADDR; stop it or set HTTP_ADDR"; exit 2
   fi
+  HOLD=1
   (cd "$WORK_DIR" && exec "$SPICED" --telemetry-enabled=false \
     --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" . \
     > "$WORK_DIR/spiced.log" 2>&1) &
   PID=$!
   SPICED_STARTED=1
+  HOLD=""
+  [[ -z "$HELD" ]] || on_signal "$HELD"
   URL="http://$HTTP_ADDR"
   echo "binary: $("$SPICED" --version 2>/dev/null | head -1)"
   echo "binary_path: $SPICED"

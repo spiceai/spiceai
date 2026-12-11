@@ -39,6 +39,11 @@ RUN_PASSED=0
 SIDE_PID=""
 SIDE_STARTING=""
 SIGNAL_STATUS=""
+# Set from starting a child until its pid is recorded (hold_signals).
+HOLD_SIGNALS=""
+# How long compare waits, after a signal, for the running side to stop what it launched:
+# longer than the bounded stops that side runs.
+SIDE_STOP_SECONDS=120
 finish_side_works() {
   local status="$1" w
   [[ -n "$SIDE_WORKS" && "$BASH_SUBSHELL" == 0 ]] || return 0
@@ -349,11 +354,28 @@ refuse_if_already_running() {
 # Run records are regular files this helper writes. Anything else in their place (a FIFO,
 # a device, a symlink) is refused before one is read: a read from a FIFO blocks, so the
 # command would never reach the process the records name.
+# drive (poll) writes only into a new or empty directory it claims, so its files never sit
+# beside an earlier run's or another tool's, and it removes no file it did not write. The
+# claim is summary.txt, created only where none exists (noclobber opens it with O_EXCL), so
+# of two runs given one label at once, one stops here.
+claim_label_dir() {
+  local ev="$1"
+  if [[ -e "$ev" || -L "$ev" ]]; then
+    [[ -d "$ev" && ! -L "$ev" ]] || die "${ev} exists and is not a directory; pick another --label"
+  fi
+  mkdir -p "$ev"
+  ( set -C; : >"${ev}/summary.txt" ) 2>/dev/null || \
+    die "${ev} already holds a summary.txt, from an earlier run, another tool, or a run given the same --label now, and this helper neither mixes its evidence with it nor removes it; move that directory aside or pick another --label"
+  if [[ "$(ls -A "$ev")" != summary.txt ]]; then
+    rm -f "${ev}/summary.txt"
+    die "${ev} already holds files, from an earlier run or another tool, and this helper neither mixes its evidence with them nor removes them; move that directory aside or pick another --label"
+  fi
+}
 require_regular_records() {
   local r
   for r in "$@"; do
     [[ ! -L "$r" ]] && [[ ! -e "$r" || -f "$r" ]] || \
-      die "${r} is not a regular file, so this helper does not read it as a run record; remove it, then run the command again"
+      die "${r} is not a regular file, so this helper does not read it as a run record (a FIFO would block it). A spiced launched in ${WORK} holds $(logfile) open: if one may still run, find it with lsof $(logfile) and stop it; then remove ${r} and run the command again"
   done
 }
 
@@ -361,7 +383,7 @@ require_work() {
   [[ -n "$WORK" ]] || die "--work is required"
   mkdir -p "$WORK"
   WORK="$(cd "$WORK" && pwd)"
-  require_regular_records "$(pidfile)" "$(identityfile)" "$(binfile)" "${WORK}/spiced.version"
+  require_regular_records "$(pidfile)" "$(identityfile)" "$(binfile)"
 }
 
 resolve_spiced() {
@@ -405,14 +427,37 @@ cmd_seed() {
   echo "seeded ${WORK}/spicepod.yaml"
 }
 
-free_port() {
-  python3 - <<'PY'
-import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()
+# N free ports on 127.0.0.1, all different: each socket stays bound until all are picked.
+free_ports() {
+  python3 - "$1" <<'PY'
+import socket, sys
+socks = []
+for _ in range(int(sys.argv[1])):
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    socks.append(s)
+print("\n".join(str(s.getsockname()[1]) for s in socks))
+for s in socks:
+    s.close()
 PY
+}
+# Sets each of HTTP_ADDR, FLIGHT_ADDR and METRICS_ADDR not given to a free port on
+# 127.0.0.1, different from the others and from any given one.
+pick_free_addrs() {
+  local out p var
+  local -a picked
+  [[ -z "$HTTP_ADDR" || -z "$FLIGHT_ADDR" || -z "$METRICS_ADDR" ]] || return 0
+  out="$(free_ports 3)" || die "cannot pick free ports on 127.0.0.1; pass --http, --flight and --metrics"
+  picked=($out)
+  (( ${#picked[@]} == 3 )) || die "cannot pick free ports on 127.0.0.1; pass --http, --flight and --metrics"
+  for var in HTTP_ADDR FLIGHT_ADDR METRICS_ADDR; do
+    [[ -z "${!var}" ]] || continue
+    for p in "${picked[@]}"; do
+      [[ ":${HTTP_ADDR##*:}:${FLIGHT_ADDR##*:}:${METRICS_ADDR##*:}:" != *":${p}:"* ]] || continue
+      printf -v "$var" '127.0.0.1:%s' "$p"
+      break
+    done
+  done
 }
 
 # Whether PID holds the listening TCP socket on ADDR (IPv4:port). While it does, no
@@ -554,14 +599,15 @@ cmd_launch() {
     die "cannot read process start times (/proc/PID/stat, or ps -o lstart), so launch could not tell the spiced it starts from another process later; nothing was started"
   refuse_if_already_running
   [[ -f "${WORK}/spicepod.yaml" ]] || seed_spicepod
-  HTTP_ADDR="${HTTP_ADDR:-127.0.0.1:$(free_port)}"
-  FLIGHT_ADDR="${FLIGHT_ADDR:-127.0.0.1:$(free_port)}"
-  METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:$(free_port)}"
+  pick_free_addrs
   require_local_http_addr
   : >"$(logfile)"
   # spiced runs as this shell's child, so a launch that fails before recording it can
   # still stop it.
   local pid
+  # From starting spiced until its pid is recorded, a signal waits (hold_signals), so
+  # the EXIT trap knows the spiced to stop.
+  hold_signals
   (
     cd "$WORK" || exit 1
     export MIN_S3_KEY="$FAKE_KEY"
@@ -573,6 +619,7 @@ cmd_launch() {
   LAUNCH_PID="$pid"
   LAUNCHED_PID="$pid"
   LAUNCH_SUBSHELL="$BASH_SUBSHELL"
+  release_signals
   LAUNCH_START="$(process_stat_field "$pid" 19)" || LAUNCH_START=""
   echo "$pid" >"$(pidfile)"
   printf '%s\n' "$SPICED" >"$(binfile)"
@@ -645,17 +692,13 @@ drive_status() {
   [[ "$LABEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || \
     die "--label must be one name of letters, digits, '.', '_' and '-' that starts with a letter or digit, such as candidate; not ${LABEL}"
   local ev="${EVIDENCE}/${LABEL}"
-  mkdir -p "$ev"
   require_launched_listener "before reading the dataset status"
-  # Nothing from an earlier drive of this label may sit beside this one's files. Removed
-  # only once this drive has a launched spiced to read, so a refused drive keeps them.
-  rm -f "${EVIDENCE}/${LABEL}-datasets.json" "${EVIDENCE}/${LABEL}-summary.txt" \
-    "${EVIDENCE}/${LABEL}-log-grep.txt" "${EVIDENCE}/${LABEL}-spiced.log"
+  claim_label_dir "$ev"
   DRIVE_IDENTITY="$LAUNCHED_IDENTITY"
   curl -q --noproxy '*' -sS --max-time 10 "http://${HTTP_ADDR}/v1/datasets?status=true" \
-    >"${EVIDENCE}/${LABEL}-datasets.json"
+    >"${ev}/datasets.json"
   require_launched_listener "after reading the dataset status" "$DRIVE_IDENTITY"
-  python3 - "$FAKE_KEY" "${EVIDENCE}/${LABEL}-datasets.json" "${EVIDENCE}/${LABEL}-summary.txt" <<'PY'
+  python3 - "$FAKE_KEY" "${ev}/datasets.json" "${ev}/summary.txt" <<'PY'
 import json, sys
 key, path, summary = sys.argv[1], sys.argv[2], sys.argv[3]
 text = open(path, encoding="utf-8").read()
@@ -675,7 +718,7 @@ print("\n".join(lines))
 if row is None:
     raise SystemExit("nation missing from /v1/datasets?status=true")
 PY
-  echo "status captured ${EVIDENCE}/${LABEL}-datasets.json"
+  echo "status captured ${ev}/datasets.json"
 }
 
 # Set when cleanup had to KILL spiced, whose log may then end before what it was writing.
@@ -712,28 +755,54 @@ stop_own_children() {
   return 1
 }
 
-# A signal to this shell. With no side running, exit through the EXIT trap with the
-# signal's status: without this, bash 3.2 runs that trap with status 0. With one, send it
-# TERM, so it stops what it launched and keeps its work; wait_side then exits with this
-# status once the side has exited.
+# A signal to this shell, or to a compare side (compare sends it TERM). With no side
+# running, exit through the EXIT trap with the signal's status: without this, bash 3.2
+# runs that trap with status 0. With one, send it TERM, so it stops what it launched and
+# keeps its work; wait_side then exits with this status once the side has exited.
 on_signal() {
   SIGNAL_STATUS="$1"
+  local f
+  # While an EXIT trap runs, the signal is only recorded: that trap stops what was
+  # launched.
+  for f in "${FUNCNAME[@]}"; do
+    case "$f" in on_exit | cleanup_on_exit | side_exit | release_on_exit) return 0 ;; esac
+  done
   if [[ -n "$SIDE_PID" ]]; then
     kill -TERM "$SIDE_PID" 2>/dev/null || true
-  elif [[ -z "$SIDE_STARTING" ]]; then
+  elif [[ -z "$SIDE_STARTING$HOLD_SIGNALS" ]]; then
+    # A further signal is ignored, so it cannot end the EXIT trap this exit runs.
+    trap : TERM INT
     exit "$1"
   fi
 }
+# An EXIT trap a signal ran between starting a child and recording its pid would leave
+# that child running, so meanwhile a signal is only recorded (on_signal), and
+# release_signals acts on it once the pid is recorded.
+hold_signals() { HOLD_SIGNALS=1; }
+release_signals() {
+  HOLD_SIGNALS=""
+  [[ -z "$SIGNAL_STATUS" ]] || on_signal "$SIGNAL_STATUS"
+}
 
-# Waits for the side running in the background as SIDE_PID and returns its status. A
-# signal ends a wait early, so it waits again until the side has exited.
+# Waits for the side running in the background as SIDE_PID, with work directory $1, and
+# returns its status. A signal ends a wait early, so it waits again until the side has
+# exited; after a signal, for at most SIDE_STOP_SECONDS: a side still running then is
+# stopped or blocked, and is left, with its work directory, to the user.
 wait_side() {
-  local rc
+  local work="$1" rc deadline=""
   SIDE_STARTING=""
   [[ -z "$SIGNAL_STATUS" ]] || kill -TERM "$SIDE_PID" 2>/dev/null || true
-  while :; do
-    wait "$SIDE_PID" || true
-    own_unreaped_child "$SIDE_PID" || break
+  while own_unreaped_child "$SIDE_PID"; do
+    if [[ -z "$SIGNAL_STATUS" ]]; then
+      wait "$SIDE_PID" || true
+      continue
+    fi
+    deadline="${deadline:-$((SECONDS + SIDE_STOP_SECONDS))}"
+    if (( SECONDS >= deadline )); then
+      echo "error: the side in ${work} (pid ${SIDE_PID}) still runs ${SIDE_STOP_SECONDS} s after the signal, so compare exits without it, and what it launched may still run; check it with ps -p ${SIDE_PID}, and once it has exited, run cleanup --work ${work}" >&2
+      exit "$SIGNAL_STATUS"
+    fi
+    sleep 0.2
   done
   # Once the side has exited, wait returns the side's own status.
   rc=0
@@ -775,11 +844,11 @@ scan_log() {
   [[ "$CLEANUP_KILLED" != 1 ]] || \
     die "spiced did not exit within 30 s of TERM and was killed, so its log may be cut short and cannot show that no line leaks the canary"
   # The copy scanned is the evidence: it outlives the work directory.
-  snap="${EVIDENCE}/${LABEL}-spiced.log"
+  snap="${EVIDENCE}/${LABEL}/spiced.log"
   # A log that was not read must not count as a log without the canary.
   [[ -s "$log" ]] || die "spiced log ${log} is missing or empty, so it cannot be checked for the canary"
   cp "$log" "$snap" || die "could not copy ${log}"
-  local log_grep="${EVIDENCE}/${LABEL}-log-grep.txt"
+  local log_grep="${EVIDENCE}/${LABEL}/log-grep.txt"
   grep -nF -- "$FAKE_KEY" "$snap" >"${log_grep}.matches" || rc=$?
   (( rc <= 1 )) || die "grep failed (exit ${rc}) reading ${snap}"
   count="$(wc -l <"${log_grep}.matches" | tr -d ' ')"
@@ -794,7 +863,7 @@ scan_log() {
   } >"$log_grep"
   rm -f "${log_grep}.matches"
   cat "$log_grep"
-  echo "log_matches=${count}" >>"${EVIDENCE}/${LABEL}-summary.txt"
+  echo "log_matches=${count}" >>"${EVIDENCE}/${LABEL}/summary.txt"
 }
 
 # Standalone drive reads the log as it stands; a line spiced writes later is not
@@ -805,8 +874,8 @@ cmd_drive() {
   scan_log
   # The log scanned must be the one the spiced drive started with wrote.
   if ! ( require_launched_listener "after scanning the log" "$DRIVE_IDENTITY" ); then
-    echo "rejected=the spiced drive started with exited, was replaced, or released ${HTTP_ADDR} during drive" >>"${EVIDENCE}/${LABEL}-summary.txt"
-    die "the evidence in ${EVIDENCE} for ${LABEL} is not from the launched spiced"
+    echo "rejected=the spiced drive started with exited, was replaced, or released ${HTTP_ADDR} during drive" >>"${EVIDENCE}/${LABEL}/summary.txt"
+    die "the evidence in ${EVIDENCE}/${LABEL} is not from the launched spiced"
   fi
   echo "drive complete ${EVIDENCE} label=${LABEL}"
 }
@@ -826,11 +895,19 @@ cmd_cleanup() {
     unlock_work
     return 0
   fi
+  # The pid comes from the pid file or, once that is gone, from the identity record, which
+  # names the same spiced: launch writes the pid file first.
+  local pid=""
   if [[ -e "$pf" ]]; then
-    local pid
     pid="$(cat "$pf")" || die "cannot read ${pf}, so cleanup cannot tell which spiced to stop; its run files stay in ${WORK}"
     [[ "$pid" =~ ^[0-9]+$ ]] || \
       die "${pf} names no pid, so cleanup cannot tell whether a spiced from the launch still runs; its run files stay in ${WORK}. Such a spiced holds $(logfile) open: find it with lsof $(logfile), stop it, and remove ${pf}"
+  elif [[ -f "$identf" ]]; then
+    IFS=$'\t' read -r pid _ <"$identf" || true
+    [[ "$pid" =~ ^[0-9]+$ ]] || \
+      die "${identf} names no pid, so cleanup cannot tell whether a spiced from the launch still runs; its run files stay in ${WORK}. Such a spiced holds $(logfile) open: find it with lsof $(logfile), stop it, and remove ${identf}"
+  fi
+  if [[ -n "$pid" ]]; then
     if process_is_stopped "$pid"; then
       rm -f "$pf" "$identf"
       CLEANUP_PID="$pid"
@@ -894,15 +971,20 @@ run_one_side() {
   SIDE_WORKS="${SIDE_WORKS}${work}"$'\n'
   SIDE_STARTING=1
   (
-    HTTP_ADDR="127.0.0.1:$(free_port)"
-    FLIGHT_ADDR="127.0.0.1:$(free_port)"
-    METRICS_ADDR="127.0.0.1:$(free_port)"
+    # This subshell runs no side of its own.
+    SIDE_STARTING=""
+    HTTP_ADDR=""
+    FLIGHT_ADDR=""
+    METRICS_ADDR=""
+    pick_free_addrs
     WORK="$work"
     SPICED="$binary"
     EVIDENCE="$ev"
     LABEL="$label"
     verify_status=0
     side_done=0
+    # Reads LABEL, a variable of this subshell, not run_one_side's label: after a set -e
+    # exit, bash runs this trap once that function's locals are gone.
     cleanup_on_exit() {
       local trap_status=$?
       local status="$verify_status"
@@ -911,7 +993,7 @@ run_one_side() {
       fi
       if (( status == 0 )) && [[ "$side_done" != 1 ]]; then
         # A signal ends the side with status 0 in this trap on bash 3.2.
-        echo "error: the ${label} side ended before it finished, so its evidence is incomplete" >&2
+        echo "error: the ${LABEL} side ended before it finished, so its evidence is incomplete" >&2
         status=1
       fi
       # A signal now must not end cleanup before it stops what the side launched.
@@ -925,22 +1007,22 @@ run_one_side() {
       local stop_rc=0
       stop_own_children "$LAUNCHED_PID" || stop_rc=$?
       if (( stop_rc != 0 )); then
-        echo "error: spiced pid ${LAUNCHED_PID} still ran after cleanup, so the ${label} side stopped it from its own launch record$( (( stop_rc != 2 )) || echo ", but it still runs after TERM and KILL; check it with ps -p ${LAUNCHED_PID}")" >&2
+        echo "error: spiced pid ${LAUNCHED_PID} still ran after cleanup, so the ${LABEL} side stopped it from its own launch record$( (( stop_rc != 2 )) || echo ", but it still runs after TERM and KILL; check it with ps -p ${LAUNCHED_PID}")" >&2
         (( cleanup_status != 0 )) || cleanup_status=1
       fi
       if (( status != 0 )); then
         exit "$status"
       fi
       if (( cleanup_status != 0 )); then
-        echo "error: cleanup failed after successful ${label} verification (status ${cleanup_status})" >&2
+        echo "error: cleanup failed after successful ${LABEL} verification (status ${cleanup_status})" >&2
         exit "$cleanup_status"
       fi
     }
     trap cleanup_on_exit EXIT
-    # compare forwards a signal to the side as TERM (a background side ignores INT), which
-    # exits through the EXIT trap with its own status: without this, bash 3.2 runs that
-    # trap with status 0.
-    trap 'exit 143' TERM
+    # compare forwards a signal to the side as TERM (a background side ignores INT).
+    # on_signal exits through the EXIT trap with its status, and first ignores any further
+    # TERM, which could end that trap before it stops what the side launched.
+    trap 'on_signal 143' TERM
     cmd_seed
     cmd_launch
     cmd_doctor
@@ -954,7 +1036,7 @@ run_one_side() {
     side_done=1
   ) &
   SIDE_PID=$!
-  wait_side
+  wait_side "$work"
 }
 
 # Checks the evidence `drive` wrote. Every side must have reached the S3 error the
@@ -971,14 +1053,14 @@ ev, key, mode = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 def count(log, label, name):
     values = [l.split("=", 1)[1] for l in log.splitlines() if l.startswith(f"{name}=")]
     if len(values) != 1 or not values[0].isdigit():
-        raise SystemExit(f"{label}: {label}-log-grep.txt has no single {name}=N line")
+        raise SystemExit(f"{label}: {label}/log-grep.txt has no single {name}=N line")
     return int(values[0])
 
 def side(label, errors):
-    text = (ev / f"{label}-datasets.json").read_text(encoding="utf-8")
+    text = (ev / label / "datasets.json").read_text(encoding="utf-8")
     row = next((d for d in json.loads(text) if d.get("name") == "nation"), None)
     msg = (row or {}).get("error_message") or ""
-    log = (ev / f"{label}-log-grep.txt").read_text(encoding="utf-8")
+    log = (ev / label / "log-grep.txt").read_text(encoding="utf-8")
     if "InvalidAccessKeyId" not in msg:
         errors.append(f"{label} error_message does not name InvalidAccessKeyId, so the S3 error that carries the key was not reached")
     if count(log, label, "log_error_lines") == 0:

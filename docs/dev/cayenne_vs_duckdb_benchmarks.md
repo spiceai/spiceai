@@ -1,13 +1,13 @@
 # Cayenne vs DuckDB benchmarks
 
 This page documents the head-to-head **performance** comparison between the
-Cayenne and DuckDB accelerators. The goal is to make it easy to confirm
+Cayenne accelerator and DuckDB. The goal is to make it easy to confirm
 Cayenne wins on every dimension that matters — ingestion, query, mutation,
 retention, throughput — and to catch regressions early.
 
 **Result correctness is a separate gate.** Full-content SQL result equality
 compares **standalone engines outside Spice** (`duckdb` / `rusqlite` / `chdb-rust`
-crates) with **Spice accelerators** (Cayenne, SQLite accel) on
+crates) with **Spice's Cayenne accelerator** on
 TPC-H/TPC-DS/ClickBench/CH-benCHmark/SSB/SpiceBench/SQLLancer/micro. Entry points:
 
 - `crates/cayenne/tests/correctness/` — inventory, standalone DuckDB↔SQLite

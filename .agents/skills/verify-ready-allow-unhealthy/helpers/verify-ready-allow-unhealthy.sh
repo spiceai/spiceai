@@ -75,28 +75,54 @@ stop_own_children() {
   return 1
 }
 
-# A signal to this shell. With no side running, exit through the EXIT trap with the
-# signal's status: without this, bash 3.2 runs that trap with status 0. With one, send it
-# TERM, so it stops what it launched and keeps its work; wait_side then exits with this
-# status once the side has exited.
+# A signal to this shell, or to a compare side (compare sends it TERM). With no side
+# running, exit through the EXIT trap with the signal's status: without this, bash 3.2
+# runs that trap with status 0. With one, send it TERM, so it stops what it launched and
+# keeps its work; wait_side then exits with this status once the side has exited.
 on_signal() {
   SIGNAL_STATUS="$1"
+  local f
+  # While an EXIT trap runs, the signal is only recorded: that trap stops what was
+  # launched.
+  for f in "${FUNCNAME[@]}"; do
+    case "$f" in on_exit | cleanup_on_exit | side_exit | release_on_exit) return 0 ;; esac
+  done
   if [[ -n "$SIDE_PID" ]]; then
     kill -TERM "$SIDE_PID" 2>/dev/null || true
-  elif [[ -z "$SIDE_STARTING" ]]; then
+  elif [[ -z "$SIDE_STARTING$HOLD_SIGNALS" ]]; then
+    # A further signal is ignored, so it cannot end the EXIT trap this exit runs.
+    trap : TERM INT
     exit "$1"
   fi
 }
+# An EXIT trap a signal ran between starting a child and recording its pid would leave
+# that child running, so meanwhile a signal is only recorded (on_signal), and
+# release_signals acts on it once the pid is recorded.
+hold_signals() { HOLD_SIGNALS=1; }
+release_signals() {
+  HOLD_SIGNALS=""
+  [[ -z "$SIGNAL_STATUS" ]] || on_signal "$SIGNAL_STATUS"
+}
 
-# Waits for the side running in the background as SIDE_PID and returns its status. A
-# signal ends a wait early, so it waits again until the side has exited.
+# Waits for the side running in the background as SIDE_PID, with work directory $1, and
+# returns its status. A signal ends a wait early, so it waits again until the side has
+# exited; after a signal, for at most SIDE_STOP_SECONDS: a side still running then is
+# stopped or blocked, and is left, with its work directory, to the user.
 wait_side() {
-  local rc
+  local work="$1" rc deadline=""
   SIDE_STARTING=""
   [[ -z "$SIGNAL_STATUS" ]] || kill -TERM "$SIDE_PID" 2>/dev/null || true
-  while :; do
-    wait "$SIDE_PID" || true
-    own_unreaped_child "$SIDE_PID" || break
+  while own_unreaped_child "$SIDE_PID"; do
+    if [[ -z "$SIGNAL_STATUS" ]]; then
+      wait "$SIDE_PID" || true
+      continue
+    fi
+    deadline="${deadline:-$((SECONDS + SIDE_STOP_SECONDS))}"
+    if (( SECONDS >= deadline )); then
+      echo "error: the side in ${work} (pid ${SIDE_PID}) still runs ${SIDE_STOP_SECONDS} s after the signal, so compare exits without it, and what it launched may still run; check it with ps -p ${SIDE_PID}, and once it has exited, run cleanup --work ${work}" >&2
+      exit "$SIGNAL_STATUS"
+    fi
+    sleep 0.2
   done
   # Once the side has exited, wait returns the side's own status.
   rc=0
@@ -109,18 +135,38 @@ wait_side() {
 # Run records are regular files this helper writes. Anything else in their place (a FIFO,
 # a device, a symlink) is refused before one is read: a read from a FIFO blocks, so the
 # command would never reach the process the records name.
+# drive (poll) writes only into a new or empty directory it claims, so its files never sit
+# beside an earlier run's or another tool's, and it removes no file it did not write. The
+# claim is summary.txt, created only where none exists (noclobber opens it with O_EXCL), so
+# of two runs given one label at once, one stops here.
+claim_label_dir() {
+  local ev="$1"
+  if [[ -e "$ev" || -L "$ev" ]]; then
+    [[ -d "$ev" && ! -L "$ev" ]] || die "${ev} exists and is not a directory; pick another --label"
+  fi
+  mkdir -p "$ev"
+  ( set -C; : >"${ev}/summary.txt" ) 2>/dev/null || \
+    die "${ev} already holds a summary.txt, from an earlier run, another tool, or a run given the same --label now, and this helper neither mixes its evidence with it nor removes it; move that directory aside or pick another --label"
+  if [[ "$(ls -A "$ev")" != summary.txt ]]; then
+    rm -f "${ev}/summary.txt"
+    die "${ev} already holds files, from an earlier run or another tool, and this helper neither mixes its evidence with them nor removes them; move that directory aside or pick another --label"
+  fi
+}
 require_regular_records() {
   local r
   for r in "$@"; do
     [[ ! -L "$r" ]] && [[ ! -e "$r" || -f "$r" ]] || \
-      die "${r} is not a regular file, so this helper does not read it as a run record; remove it, then run the command again"
+      die "${r} is not a regular file, so this helper does not read it as a run record (a FIFO would block it). The spiced and the source launched in $WORK hold $(logfile) and $WORK/source.log open: if one may still run, find it with lsof on that log and stop it; then remove ${r} and run the command again"
   done
 }
 
 # 0 while PID runs with start time START; 1 once it has exited or the pid names another
-# process; 3 while it runs but its start time cannot be read.
+# process; 3 while it runs but its start time cannot be read. A child this shell has not
+# reaped is still the one launch started, start time unread: on macOS, ps lists no start
+# time for a process that is exiting.
 child_state() {
   local got
+  ! own_unreaped_child "$1" || return 0
   process_gone "$1" && return 1
   got="$(process_stat_field "$1" 19)"
   [[ -n "$got" ]] || return 3
@@ -210,6 +256,11 @@ RUN_PASSED=0
 SIDE_PID=""
 SIDE_STARTING=""
 SIGNAL_STATUS=""
+# Set from starting a child until its pid is recorded (hold_signals).
+HOLD_SIGNALS=""
+# How long compare waits, after a signal, for the running side to stop what it launched:
+# longer than the bounded stops that side runs.
+SIDE_STOP_SECONDS=120
 finish_side_works() {
   local status="$1" w
   [[ -n "$SIDE_WORKS" && "$BASH_SUBSHELL" == 0 ]] || return 0
@@ -466,6 +517,9 @@ start_failing_source() {
     (( rc == 1 )) || die "source already running in $WORK (pid $old_pid), or its identity cannot be read; run cleanup first"
   fi
   rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)" "$WORK"/source.handshake.*
+  # From starting the source until its pid is recorded, a signal waits (hold_signals), so
+  # the EXIT trap knows the source to stop.
+  hold_signals
   python3 - "$WORK/data/nation.csv" "$WORK/source.handshake" <<'PY' > "$WORK/source.log" 2>&1 &
 import os, pathlib, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -520,6 +574,7 @@ PY
   # before the identity, so a launch stopped between the two leaves a pid cleanup finds
   # (and refuses to signal without an identity).
   track_child "$py_pid"
+  release_signals
   echo "$py_pid" > "$(source_pidfile)"
   local handshake="$WORK/source.handshake.$py_pid"
   local deadline=$((SECONDS + 10))
@@ -763,6 +818,9 @@ cmd_launch() {
   log="$(logfile)"
   # spiced logs its version and runtime-http the bind at info; a caller's SPICED_LOG,
   # even an empty one, must not hide either.
+  # From starting spiced until its pid is recorded, a signal waits (hold_signals), so
+  # the EXIT trap knows the spiced to stop.
+  hold_signals
   (cd "$WORK" && { [[ -z "${SPICED_LOG+set}" ]] || export SPICED_LOG="${SPICED_LOG:+$SPICED_LOG,}spiced=info,runtime::http=info"; } \
     && exec "$SPICED" --telemetry-enabled=false \
     --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" . \
@@ -770,6 +828,7 @@ cmd_launch() {
   local pid=$!
   # As for the source: tracked first, then the pid file, then the identity.
   track_child "$pid"
+  release_signals
   echo "$pid" > "$(pidfile)"
   write_identity "$pid" "$SPICED"
   echo "$SPICED" > "$WORK/spiced.binary"
@@ -888,11 +947,9 @@ cmd_poll() {
   poll_pid="$(cat "$(pidfile)" 2>/dev/null || true)"
   identity_matches "$poll_pid" || die "identity does not match pid in $WORK"
   owns_listener "$poll_pid" "$HTTP_ADDR" || die "spiced pid $poll_pid does not hold the listening socket on $HTTP_ADDR"
-  mkdir -p "$EVIDENCE/$LABEL"
+  claim_label_dir "$EVIDENCE/$LABEL"
   local dest="$EVIDENCE/$LABEL"
   dest="$(cd "$dest" && pwd)"
-  # Nothing from an earlier poll of this label may sit beside this one's samples.
-  rm -f "$dest/summary.txt" "$dest/poll.csv" "$dest/poll.rejected.csv" "$dest/spiced.log" "$dest/spiced.log.start" "$dest/source.log"
   cp "$WORK/spicepod.yaml" "$dest/spicepod.yaml"
   mkdir -p "$dest/data"
   cp "$WORK/data/"* "$dest/data/"
@@ -997,11 +1054,49 @@ PY
   cat "$dest/summary.txt"
 }
 
+# Stops one process launch started, from its pid file or, once that is gone, from its
+# identity record, which names the same process (launch writes the pid file first).
+# Returns 0 when its run files can go: it was stopped, had exited, or the pid names
+# another process. Otherwise adds why to `left` (cmd_cleanup's) and returns 1.
+stop_from_records() { # $1 = spiced or source, $2 = pid file, $3 = identity file, $4 = identity check, $5 = its log
+  local what="$1" pf="$2" idf="$3" check="$4" log="$5" r pid="" rc=0
+  for r in "$pf" "$idf"; do
+    if [[ -L "$r" ]] || [[ -e "$r" && ! -f "$r" ]]; then
+      left="${left:+$left; }$r is not a regular file, so cleanup does not read it (a FIFO would block it) and cannot tell whether the $what a launch started still runs. Such a $what holds $log open: find it with lsof $log, stop it, and remove $r"
+      return 1
+    fi
+  done
+  if [[ -f "$pf" ]]; then
+    pid="$(cat "$pf")" || { left="${left:+$left; }cannot read $pf, so cleanup cannot tell which $what to stop"; return 1; }
+    r="$pf"
+  elif [[ -f "$idf" ]]; then
+    pid="$(sed -n 's/^pid=//p' "$idf" | head -n 1)"
+    r="$idf"
+  else
+    return 0
+  fi
+  if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
+    left="${left:+$left; }$r names no pid, so cleanup cannot tell whether the $what a launch started still runs. Such a $what holds $log open: find it with lsof $log, stop it, and remove $r"
+    return 1
+  fi
+  if process_gone "$pid"; then
+    echo "cleanup: $what pid $pid already exited"
+    return 0
+  fi
+  stop_pid_if_ours "$pid" "$check" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) echo "cleanup: pid $pid is not the $what launched here (identity mismatch); not signalling it" >&2; return 0 ;;
+    2) left="${left:+$left; }$what pid $pid still runs after TERM and KILL" ;;
+    4) left="${left:+$left; }$what pid $pid still runs 5 s after TERM, and its identity cannot be read now, so it was not sent KILL" ;;
+    *) left="${left:+$left; }the identity of $what pid $pid cannot be read, so it was not signalled" ;;
+  esac
+  return 1
+}
 cmd_cleanup() {
   parse_args "$@"
   [[ -n "$WORK" ]] || die "cleanup needs --work"
   WORK="$(cd "$WORK" && pwd)"
-  require_regular_records "$(pidfile)" "$(identityfile)" "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)" "$WORK/spiced.version" "$WORK/http.addr"
   lock_work
   if [[ ! -f "$WORK/$WORK_MARK" ]]; then
     # The other helpers write run files with these names, so only a directory this helper
@@ -1012,49 +1107,16 @@ cmd_cleanup() {
     unlock_work
     return 0
   fi
-  # A process cleanup could not stop, or cannot tell from another, keeps its run files,
-  # so cleanup can run again.
-  local left="" rc
-  if [[ -f "$(pidfile)" ]]; then
-    local pid
-    pid="$(cat "$(pidfile)")" || die "cannot read $(pidfile), so cleanup cannot tell which spiced to stop"
-    [[ "$pid" =~ ^[0-9]+$ ]] || \
-      die "$(pidfile) names no pid, so cleanup cannot tell whether the spiced a launch started still runs; its run files stay in $WORK. Such a spiced holds $(logfile) open: find it with lsof $(logfile), stop it, and remove $(pidfile)"
-    if process_gone "$pid"; then
-      echo "cleanup: spiced pid $pid already exited"
-    else
-      rc=0
-      stop_pid_if_ours "$pid" identity_matches || rc=$?
-      case "$rc" in
-        0) ;;
-        1) echo "cleanup: pid $pid is not the spiced launched here (identity mismatch); not signalling it" >&2 ;;
-        2) left="${left:+$left; }spiced pid $pid still runs after TERM and KILL" ;;
-        4) left="${left:+$left; }spiced pid $pid still runs 5 s after TERM, and its identity cannot be read now, so it was not sent KILL" ;;
-        *) left="${left:+$left; }the identity of spiced pid $pid cannot be read, so it was not signalled" ;;
-      esac
-    fi
+  # Each process is stopped from its own records, so one that cannot be used leaves the
+  # other to stop. A process cleanup could not stop, or cannot tell from another, keeps its
+  # run files, so cleanup can run again.
+  local left=""
+  if stop_from_records spiced "$(pidfile)" "$(identityfile)" identity_matches "$(logfile)"; then
+    rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary" "$WORK/spiced.version" "$WORK/http.addr"
   fi
-  [[ "$left" == *"spiced pid"* ]] || rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary" "$WORK/spiced.version" "$WORK/http.addr"
-  if [[ -f "$(source_pidfile)" ]]; then
-    local src_pid
-    src_pid="$(cat "$(source_pidfile)")" || die "cannot read $(source_pidfile), so cleanup cannot tell which source to stop"
-    [[ "$src_pid" =~ ^[0-9]+$ ]] || \
-      die "$(source_pidfile) names no pid, so cleanup cannot tell whether the source a launch started still runs; its run files stay in $WORK. Such a source holds $WORK/source.log open: find it with lsof $WORK/source.log, stop it, and remove $(source_pidfile)"
-    if process_gone "$src_pid"; then
-      echo "cleanup: source pid $src_pid already exited"
-    else
-      rc=0
-      stop_pid_if_ours "$src_pid" source_identity_matches || rc=$?
-      case "$rc" in
-        0) ;;
-        1) echo "cleanup: pid $src_pid is not the source launched here (identity mismatch); not signalling it" >&2 ;;
-        2) left="${left:+$left; }source pid $src_pid still runs after TERM and KILL" ;;
-        4) left="${left:+$left; }source pid $src_pid still runs 5 s after TERM, and its identity cannot be read now, so it was not sent KILL" ;;
-        *) left="${left:+$left; }the identity of source pid $src_pid cannot be read, so it was not signalled" ;;
-      esac
-    fi
+  if stop_from_records source "$(source_pidfile)" "$(source_identityfile)" source_identity_matches "$WORK/source.log"; then
+    rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)"
   fi
-  [[ "$left" == *"source pid"* ]] || rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)"
   [[ -z "$left" ]] || \
     die "cleanup did not finish: ${left}. Its run files stay in $WORK; check the process with ps -p, and run cleanup again once it has exited"
   # Cayenne's files from this run, only in a directory seed made: elsewhere .spice may hold
@@ -1082,6 +1144,8 @@ run_one_side() {
   # bash 5 runs the trap after leaving this function, when its locals are gone. The trap
   # keeps the side's exit status.
   (
+    # This subshell runs no side of its own.
+    SIDE_STARTING=""
     SIDE_WORK="$work"
     SIDE_DEST="$evidence/$label"
     side_done=0
@@ -1119,10 +1183,10 @@ run_one_side() {
       exit "$status"
     }
     trap side_exit EXIT
-    # compare forwards a signal to the side as TERM (a background side ignores INT), which
-    # exits through the EXIT trap with its own status: without this, bash 3.2 runs that
-    # trap with status 0.
-    trap 'exit 143' TERM
+    # compare forwards a signal to the side as TERM (a background side ignores INT).
+    # on_signal exits through the EXIT trap with its status, and first ignores any further
+    # TERM, which could end that trap before it stops what the side launched.
+    trap 'on_signal 143' TERM
     cmd_seed --work "$work"
     cmd_launch --spiced "$spiced" --work "$work" --http "$http" --flight "$flight" --metrics "$metrics"
     cmd_doctor --work "$work" --http "$http" --spiced "$spiced"
@@ -1130,7 +1194,7 @@ run_one_side() {
     side_done=1
   ) &
   SIDE_PID=$!
-  wait_side
+  wait_side "$work"
 }
 
 # COUNT distinct free TCP ports on 127.0.0.1, one per line: the OS assigns each to a socket
