@@ -1,0 +1,79 @@
+name: cayenne-retired-segment-cache
+duration: 5s
+description: >
+  The decoded Vortex segments the shared segment cache holds for a Cayenne
+  data file leave it when compaction retires the file, not when the file is
+  deleted: on the object-native metastore a retired file is kept for an hour,
+  so a table that retires files as fast as it takes small writes would fill
+  the cache with segments no committed snapshot names. Compaction reads four
+  small files, caching their segments, and merges them; the cache then
+  empties well inside the hour, while the merged file is still served from the
+  cache.
+  Every answer is computed from the rows written.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-retired-segment-cache
+  runtime:
+    params: { cayenne_vnext: enabled }
+    # No other Cayenne table reads into the shared cache while the steps count it.
+    task_history: { enabled: false }
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    # The source only gives the table its columns; every row is written here.
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        params:
+          cayenne_compaction_trigger_files: '4'
+          cayenne_compaction_max_files_per_pick: '4'
+
+# Each write is 3,000 rows, over the 1,024-row inline limit, so each is a file.
+steps:
+  - source-exec:
+      src: CREATE TABLE events (id bigint, v bigint);
+  - start: {}
+  - spice-exec: "INSERT INTO events SELECT CAST((${i} - 1) * 3000 + value AS BIGINT) AS id, CAST(value % 97 AS BIGINT) AS v FROM generate_series(1, 3000)"
+    times: 3
+  # The three files answer as written.
+  - query: SELECT count(*) AS n, sum(id * v) AS p FROM events WHERE v < 50
+    expect: { rows: [['4647', '511295400']] }
+
+  # The fourth file makes compaction read all four, which caches their
+  # segments, merge them and retire them.
+  - mark-metrics: before-compaction
+  - spice-exec: "INSERT INTO events SELECT CAST(9000 + value AS BIGINT) AS id, CAST(value % 97 AS BIGINT) AS v FROM generate_series(1, 3000)"
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: events, outcome: committed }
+      above: 0
+      timeout: 60s
+  - wait-metric: { name: cayenne_segment_cache_accesses, labels: { cache: shared }, increased-by: 8, since: before-compaction, timeout: 10s }
+
+  # Nothing has read the merged file, and the retired ones are released.
+  # With the release left to the deletion, the inputs' segments stay an hour.
+  - wait-metric: { name: cayenne_segment_cache_entries, labels: { cache: shared }, below: 1, timeout: 60s }
+
+  # The merged file answers as the four did, and the release left it alone:
+  # reading its rows again takes every segment from the cache. (Hits, not the
+  # entry count, which the cache updates only as it does housekeeping.)
+  - query: SELECT count(*) AS n, sum(id * v) AS p FROM events WHERE v < 50
+    expect: { rows: [['6196', '909577200']] }
+  - query: SELECT id, v FROM events WHERE v = 13 ORDER BY id LIMIT 3
+    expect: { rows: [['13', '13'], ['110', '13'], ['207', '13']] }
+  - mark-metrics: read-once
+  - query: SELECT id, v FROM events WHERE v = 13 ORDER BY id LIMIT 3
+    expect: { rows: [['13', '13'], ['110', '13'], ['207', '13']] }
+  - wait-metric: { name: cayenne_segment_cache_accesses, labels: { cache: shared }, increased-by: 3, since: read-once, timeout: 10s }
+  - wait-metric: { name: cayenne_segment_cache_hits, labels: { cache: shared }, increased-by: 3, since: read-once, timeout: 10s }
