@@ -557,11 +557,14 @@ async fn send_to(
     // the clear from an instance that has mTLS, and an instance without it
     // cannot reach a writer that accepts only mTLS.
     let endpoint = match (tls, url.starts_with("https://")) {
-        (Some(tls), true) => endpoint.tls_config(server_name_for(&endpoint, tls)).map_err(|e| {
+        (Some(tls), true) => {
+            let tls = server_name_for(&endpoint, tls);
+            endpoint.tls_config(tls).map_err(|e| {
             not_sent(format!(
                 "the cluster mTLS configuration for its writer '{id}' at '{url}' is invalid: {e}"
             ))
-        })?,
+        })?
+        }
         (None, false) => endpoint,
         (Some(_), false) => {
             return Err(not_sent(format!(
