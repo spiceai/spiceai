@@ -249,11 +249,22 @@ impl Plan {
 /// Like the Tantivy-backed `text_search`, a query that Tantivy's grammar or
 /// query parser rejects is searched as optional bare words. A clause that
 /// names another column is an error instead: filter other columns with SQL.
-pub(super) fn plan(query: &str, column: &str, analyzer: &mut TextAnalyzer) -> Result<Option<Plan>> {
+/// Unless `regexes_allowed`, Tantivy's query parser rejects regexes.
+pub(super) fn plan(
+    query: &str,
+    column: &str,
+    regexes_allowed: bool,
+    analyzer: &mut TextAnalyzer,
+) -> Result<Option<Plan>> {
     let ast = parse_query(query).unwrap_or_else(|_| bag_of_words(query));
-    let (expr, planner) = Planner::run(column, analyzer, ast)?;
+    let (expr, planner) = Planner::run(column, regexes_allowed, analyzer, ast)?;
     let (expr, planner) = if planner.tantivy_rejects {
-        Planner::run(column, planner.analyzer, bag_of_words(query))?
+        Planner::run(
+            column,
+            regexes_allowed,
+            planner.analyzer,
+            bag_of_words(query),
+        )?
     } else {
         (expr, planner)
     };
@@ -269,6 +280,7 @@ pub(super) fn plan(query: &str, column: &str, analyzer: &mut TextAnalyzer) -> Re
 
 struct Planner<'a> {
     column: &'a str,
+    regexes_allowed: bool,
     analyzer: &'a mut TextAnalyzer,
     term_ids: HashMap<String, usize>,
     plan_terms: Vec<String>,
@@ -282,11 +294,13 @@ struct Planner<'a> {
 impl<'a> Planner<'a> {
     fn run(
         column: &'a str,
+        regexes_allowed: bool,
         analyzer: &'a mut TextAnalyzer,
         ast: UserInputAst,
     ) -> Result<(Option<Expr>, Self)> {
         let mut planner = Self {
             column,
+            regexes_allowed,
             analyzer,
             term_ids: HashMap::new(),
             plan_terms: Vec::new(),
@@ -387,7 +401,7 @@ impl<'a> Planner<'a> {
                 Ok(Some(self.expansion(Pattern::Set(elements))))
             }
             UserInputLeaf::Regex { field, pattern } => {
-                if self.targets_column(field.as_deref())?.is_none() {
+                if self.targets_column(field.as_deref())?.is_none() || !self.regexes_allowed {
                     return self.reject();
                 }
                 match Regex::new(&pattern) {
