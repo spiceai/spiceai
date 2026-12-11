@@ -274,19 +274,24 @@ YAML
         rm -rf "$WORK_DIR"
       fi
     fi
+    # bash 3.2 runs this trap with status 0, and exits 0, when an unbound variable (set -u)
+    # ends the shell under set -e. So a status of 0 before the run reached its end
+    # (RUN_DONE) fails it, with the status of a signal this shell took, if any.
+    (( status != 0 || RUN_DONE == 1 )) || exit "${SIGNAL_STATUS:-1}"
   }
   trap cleanup EXIT
   # A signal exits through the EXIT trap with its own status (without a trap, bash 3.2 runs
   # that trap with status 0), first ignoring any further signal, which could end the trap
   # before it stops spiced. From starting spiced until PID is set (HOLD), it only records
   # the signal, which is then acted on.
-  HOLD="" HELD=""
+  HOLD="" HELD="" SIGNAL_STATUS=""
   on_signal() {
     if [[ -n "$HOLD" ]]; then HELD="$1"; return 0; fi
     local f
     # A cleanup already running finishes.
     for f in "${FUNCNAME[@]}"; do [[ "$f" != cleanup ]] || return 0; done
     trap '' TERM INT
+    SIGNAL_STATUS="$1"
     exit "$1"
   }
   trap 'on_signal 143' TERM; trap 'on_signal 130' INT

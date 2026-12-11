@@ -159,19 +159,24 @@ YAML
         rm -rf "$WORK_DIR"
       fi
     fi
+    # bash 3.2 runs this trap with status 0, and exits 0, when an unbound variable (set -u)
+    # ends the shell under set -e. So a status of 0 before the run reached its end
+    # (RUN_DONE) fails it, with the status of a signal this shell took, if any.
+    (( status != 0 || RUN_DONE == 1 )) || exit "${SIGNAL_STATUS:-1}"
   }
   trap cleanup EXIT
   # A signal exits through the EXIT trap with its own status (without a trap, bash 3.2 runs
   # that trap with status 0), first ignoring any further signal, which could end the trap
   # before it stops spiced. From starting spiced until PID is set (HOLD), it only records
   # the signal, which is then acted on.
-  HOLD="" HELD=""
+  HOLD="" HELD="" SIGNAL_STATUS=""
   on_signal() {
     if [[ -n "$HOLD" ]]; then HELD="$1"; return 0; fi
     local f
     # A cleanup already running finishes.
     for f in "${FUNCNAME[@]}"; do [[ "$f" != cleanup ]] || return 0; done
     trap '' TERM INT
+    SIGNAL_STATUS="$1"
     exit "$1"
   }
   trap 'on_signal 143' TERM; trap 'on_signal 130' INT
@@ -210,9 +215,11 @@ fi
 
 EP="$URL/v1/datasets/$DATASET/acceleration/refresh"
 NO_RESPONSE=0
-run() {
-  local label="$1"; shift
-  local out rc=0
+# The cases whose status differs from SKILL.md's table, one line each.
+MISMATCH=""
+run() { # $1 = label, $2 = the expected status (or statuses, as 422|400), then curl's arguments
+  local label="$1" want="$2"; shift 2
+  local out rc=0 code
   out="$(curl -q --noproxy '*' -sS --max-time 30 -X POST "$EP" "$@" -w $'\n%{http_code}')" || rc=$?
   if (( rc != 0 )); then
     # A transport failure has no status to report: name it, run the rest, and fail at
@@ -221,25 +228,31 @@ run() {
     printf '%-58s | no response | curl exit %s\n' "$label" "$rc"
     return 0
   fi
-  printf '%-58s | HTTP %s | %s\n' "$label" "${out##*$'\n'}" "${out%$'\n'*}"
+  code="${out##*$'\n'}"
+  printf '%-58s | HTTP %s | %s\n' "$label" "$code" "${out%$'\n'*}"
+  [[ "|$want|" == *"|$code|"* ]] || MISMATCH+="  ${label}: HTTP ${code}, expected ${want//|/ or }"$'\n'
 }
 
-run "no body, no Content-Type"
-run "empty body, Content-Type: application/json" -H 'Content-Type: application/json' --data-binary ''
-run "empty body, Content-Type: x-www-form-urlencoded" -H 'Content-Type: application/x-www-form-urlencoded' --data-binary ''
-run "whitespace body, Content-Type: application/json" -H 'Content-Type: application/json' --data-binary $' \n'
-run "{} with Content-Type: application/json" -H 'Content-Type: application/json' -d '{}'
-run "{\"refresh_mode\":\"full\"} with application/json" -H 'Content-Type: application/json' -d '{"refresh_mode":"full"}'
-run "{\"refresh_mode\":\"bogus\"} via curl -d (form Content-Type)" -d '{"refresh_mode":"bogus"}'
-run "{\"refresh_mode\":\"bogus\"} with no Content-Type" -H 'Content-Type:' --data-binary '{"refresh_mode":"bogus"}'
-run "malformed {not json, application/json" -H 'Content-Type: application/json' -d '{not json'
-run "{\"refresh_mode\":\"bogus\"} with application/json" -H 'Content-Type: application/json' -d '{"refresh_mode":"bogus"}'
+run "no body, no Content-Type" 201
+run "empty body, Content-Type: application/json" 201 -H 'Content-Type: application/json' --data-binary ''
+run "empty body, Content-Type: x-www-form-urlencoded" 201 -H 'Content-Type: application/x-www-form-urlencoded' --data-binary ''
+run "whitespace body, Content-Type: application/json" 201 -H 'Content-Type: application/json' --data-binary $' \n'
+run "{} with Content-Type: application/json" 201 -H 'Content-Type: application/json' -d '{}'
+run "{\"refresh_mode\":\"full\"} with application/json" 201 -H 'Content-Type: application/json' -d '{"refresh_mode":"full"}'
+run "{\"refresh_mode\":\"bogus\"} via curl -d (form Content-Type)" 415 -d '{"refresh_mode":"bogus"}'
+run "{\"refresh_mode\":\"bogus\"} with no Content-Type" 201 -H 'Content-Type:' --data-binary '{"refresh_mode":"bogus"}'
+run "malformed {not json, application/json" 400 -H 'Content-Type: application/json' -d '{not json'
+run "{\"refresh_mode\":\"bogus\"} with application/json" '422|400' -H 'Content-Type: application/json' -d '{"refresh_mode":"bogus"}'
 if [[ -n "$PID" ]] && ! { spiced_running && owns_listener "$PID" "$HTTP_ADDR"; }; then
   echo "error: spiced pid $PID exited or released $HTTP_ADDR during the run, so the rows above may not be its own"
   exit 1
 fi
 if (( NO_RESPONSE != 0 )); then
   echo "error: a request above got no response (curl failed), so its row has no status to check"
+  exit 1
+fi
+if [[ -n "$MISMATCH" ]]; then
+  printf 'error: these cases did not answer with the status SKILL.md expects after the OptionalJson fix:\n%s' "$MISMATCH"
   exit 1
 fi
 RUN_DONE=1

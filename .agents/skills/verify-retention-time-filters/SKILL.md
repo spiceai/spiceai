@@ -26,8 +26,9 @@ the host zone shows up):
    `ts_iso_naive` in the host zone deletes or keeps hours of rows. Rows between the two
    cutoffs are not checked: `spiced` also hides, at scan time, rows older than 24 h
    before the scan by its own clock, which cannot be read from outside, so the live
-   cutoff sits 30 s past the query's start, and a query that takes 30 s or more fails
-   as unchecked. A cutoff wrong by hours fails; one wrong by seconds does not.
+   cutoff sits 30 s past the query's start, and a query that may have run past that
+   moment (by a monotonic clock), or during which the clock is set, fails as unchecked.
+   A cutoff wrong by hours fails; one wrong by seconds does not.
 2. **NULL time with retention only.** `retention_period: 24h` without
    `refresh_data_window` keeps the 4 NULL-time rows.
 3. **DATE partition window.** `time_partition_column: ts_date`,

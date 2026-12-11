@@ -39,6 +39,9 @@ LOCK_SUBSHELL=""
 SIDE_WORKS=""
 # Set when a check or compare has passed every check: only then are its work dirs removed.
 RUN_PASSED=0
+# running from when the dispatch starts a command, done once it has returned or --help
+# has printed: see on_exit.
+COMMAND_STATE=""
 # The side compare is running in the background (SIDE_STARTING while it starts), and the
 # status of a signal this shell took meanwhile: on_signal forwards it to that side.
 SIDE_PID=""
@@ -97,11 +100,20 @@ on_exit() {
   # handled, so the commands the trap runs ignore it too: a signal to the whole process
   # group (Ctrl-C, timeout) cannot kill one of them and end the trap through set -e.
   trap '' TERM INT
+  # bash 3.2 runs this trap with status 0, and exits 0, when an unbound variable (set -u)
+  # ends the shell under set -e. So a status of 0 while the command the dispatch started is
+  # still running fails the run, with the status of a signal this shell took, if any.
+  local forced=""
+  if (( status == 0 )) && [[ "$COMMAND_STATE" == running ]]; then
+    status="${SIGNAL_STATUS:-1}"
+    forced=1
+  fi
   rollback_spawn
   unlock_work
   stop_running_side
   finish_side_works "$status"
   settle_shell_stderr
+  [[ -z "$forced" ]] || exit "$status"
 }
 
 # seed, launch and drive write files in WORK, and cleanup deletes some, so the helper
@@ -226,19 +238,24 @@ LABEL=""
 BASELINE_SPICED=""
 CANDIDATE_SPICED=""
 
+# Every flag but --help takes a value: one given last is refused here, not by set -u, whose
+# error bash itself would write to the caller's stderr.
+need_value() {
+  (( $# >= 2 )) || die "$1 needs a value"
+}
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --work) WORK="$2"; shift 2 ;;
-      --spiced) SPICED="$2"; shift 2 ;;
-      --http) HTTP_ADDR="$2"; shift 2 ;;
-      --flight) FLIGHT_ADDR="$2"; shift 2 ;;
-      --metrics) METRICS_ADDR="$2"; shift 2 ;;
-      --evidence) EVIDENCE="$2"; shift 2 ;;
-      --label) LABEL="$2"; shift 2 ;;
-      --baseline-spiced) BASELINE_SPICED="$2"; shift 2 ;;
-      --candidate-spiced) CANDIDATE_SPICED="$2"; shift 2 ;;
-      --help|-h) usage; exit 0 ;;
+      --work) need_value "$@"; WORK="$2"; shift 2 ;;
+      --spiced) need_value "$@"; SPICED="$2"; shift 2 ;;
+      --http) need_value "$@"; HTTP_ADDR="$2"; shift 2 ;;
+      --flight) need_value "$@"; FLIGHT_ADDR="$2"; shift 2 ;;
+      --metrics) need_value "$@"; METRICS_ADDR="$2"; shift 2 ;;
+      --evidence) need_value "$@"; EVIDENCE="$2"; shift 2 ;;
+      --label) need_value "$@"; LABEL="$2"; shift 2 ;;
+      --baseline-spiced) need_value "$@"; BASELINE_SPICED="$2"; shift 2 ;;
+      --candidate-spiced) need_value "$@"; CANDIDATE_SPICED="$2"; shift 2 ;;
+      --help|-h) usage; COMMAND_STATE=done; exit 0 ;;
       *) die "unknown flag: $1" ;;
     esac
   done
@@ -893,7 +910,9 @@ say_bounded() {
 divert_shell_stderr() {
   local f
   [[ -z "$SHELL_STDERR" ]] || return 0
-  f="$(mktemp "/tmp/spice-secret-error-redaction-shell.XXXXXX" 2>/dev/null)" || return 0
+  # Without the file, bash's own writes would still reach the caller's stderr, so the run
+  # stops here, before anything else writes there.
+  f="$(mktemp "/tmp/spice-secret-error-redaction-shell.XXXXXX" 2>/dev/null)" || die "cannot create a file in /tmp for this run's own diagnostics; check that /tmp is writable"
   # A closed stderr has nothing to keep: the writers then write to the file too.
   if true >&2; then
     exec 4>&2
@@ -1424,6 +1443,10 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   # A signal exits through the EXIT trap with its own status, once a running compare side
   # has stopped (see on_signal).
   trap 'on_signal 143' TERM; trap 'on_signal 130' INT
+  COMMAND_STATE=running
+  # compare and check send bash's own writes to a file from the start, argument errors
+  # included (see divert_shell_stderr).
+  case "$cmd" in compare | check) divert_shell_stderr ;; esac
   parse_args "$@"
   # Without procfs, the process identity checks read a pid's executable with lsof.
   case "$cmd" in
@@ -1441,4 +1464,5 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     ""|-h|--help) usage ;;
     *) usage; die "unknown command: $cmd" ;;
   esac
+  COMMAND_STATE=done
 fi

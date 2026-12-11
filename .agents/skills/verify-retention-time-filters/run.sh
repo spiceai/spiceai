@@ -7,11 +7,21 @@ set -u
 unset CDPATH
 HERE=$(cd "$(dirname "$0")" && pwd)
 SPICED=${SPICED:-spiced}
+# spiced starts from each dataset's own directory, so SPICED is made absolute here: a path
+# from the caller's directory, a bare name from PATH.
+spiced_given=$SPICED
+case "$SPICED" in
+  */*) d=$(cd "$(dirname -- "$SPICED")" 2>/dev/null && pwd -P) && SPICED="$d/$(basename -- "$SPICED")" || SPICED= ;;
+  *) SPICED=$(command -v -- "$SPICED" 2>/dev/null) || SPICED= ;;
+esac
+[ -n "$SPICED" ] && [ -f "$SPICED" ] && [ -x "$SPICED" ] || { echo "SPICED '$spiced_given' is not an executable file; set SPICED to the spiced binary"; exit 2; }
 PY=${PY:-python3}                      # needs pyarrow
 HP=${HP:-18190}; FP=${FP:-50161}
 MODES=${MODES:-"memory file"}          # Cayenne acceleration modes to cover
 # Seconds past a query's start at which its live cutoff falls; see check 1.
 LIVE_MARGIN=30
+# The wall clock and a monotonic one, read together: "WALL MONOTONIC", in seconds.
+clocks() { $PY -c 'import time; print("%.6f %.6f" % (time.time(), time.monotonic()))'; }
 # ENGINES selects accelerators, which this script does not run: refuse it, so a caller
 # expecting that matrix is not given the MODES matrix instead.
 [ -z "${ENGINES+set}" ] || { echo "ENGINES is not read: set MODES to the Cayenne modes to cover (memory, file; default \"memory file\")"; exit 2; }
@@ -163,7 +173,7 @@ run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
 # Runs pod $1, or ends the run as failed: checks against a pod that did not start
 # would read nothing or another process.
 start_pod() { run_pod "$1" && return 0; fail "spiced did not start for pod '$1'; its checks did not run"; echo "SOME CHECKS FAILED"; exit 1; }
-echo "spiced: $($SPICED --version 2>&1 | head -1)  TZ=$SPICED_TZ  modes: $MODES  workdir: $W"
+echo "spiced: $("$SPICED" --version 2>&1 | head -1)  TZ=$SPICED_TZ  modes: $MODES  workdir: $W"
 
 # 1+2: ISO 8601 string time columns (Z, offsets, space separator) with retention.
 { printf 'version: v1\nkind: Spicepod\nname: verify\ndatasets:\n'
@@ -190,16 +200,28 @@ for m in $MODES; do for c in ts_iso ts_iso_off ts_iso_naive; do
   # at scan time, rows older than 24 h before the scan, by its own clock. A row at or after
   # the cutoff survives all of these if the scan starts before the cutoff's moment, so the
   # dataset then holds exactly the parquet's rows from it. The scan runs before the query
-  # ends, so a query that ends after the cutoff's moment is reported as unchecked, never
-  # compared.
-  q_start=$(date -u +%s)
+  # ends, so a query that may have scanned after the cutoff's moment is reported as
+  # unchecked, never compared: one that may have run past that moment by a monotonic clock,
+  # or one during which the wall clock (spiced's too) was set.
+  read -r w0 m0 <<<"$(clocks)"
+  [ -n "${m0:-}" ] || { fail "$t: could not read the clocks"; continue; }
+  q_start=${w0%.*}
   LIVE_FROM=$($PY -c "import datetime as d, sys; print((d.datetime.fromtimestamp(int(sys.argv[1]) + int(sys.argv[2]), d.timezone.utc) - d.timedelta(hours=24)).strftime('%Y-%m-%d %H:%M:%S'))" "$q_start" "$LIVE_MARGIN")
   out=$(q "select count(*) filter (where ts < TIMESTAMP '$EXPIRED_BEFORE'), count(*) filter (where ts >= TIMESTAMP '$LIVE_FROM'), count(*) filter (where ts is null) from $t") \
     || { fail "$t: query failed"; continue; }
-  q_end=$(date -u +%s)
-  # date rounds down, so the scan started before q_end + 1.
-  if (( q_end + 1 > q_start + LIVE_MARGIN )); then
-    fail "$t: the query ended $(( q_end - q_start )) s after it started, past the ${LIVE_MARGIN} s its live cutoff allows, so its live count cannot be checked; run it on a less loaded host"
+  read -r w1 m1 <<<"$(clocks)"
+  # The cutoff's moment is q_start + LIVE_MARGIN, which is w0 + LIVE_MARGIN - (w0 - q_start).
+  why=$($PY -c 'import math, sys
+w0, m0, w1, m1, margin = map(float, sys.argv[1:6])
+ran, moved = m1 - m0, (w1 - w0) - (m1 - m0)
+if abs(moved) > 0.5:
+    print("the clock was set %+.0f s while the query ran; run it again" % moved)
+# A smaller step forward moves the cutoff spiced scans with forward too: it counts as time run.
+elif ran + max(moved, 0) + (w0 - math.floor(w0)) > margin:
+    print("the query may have run %.1f s past its live cutoff, %.0f s after its start; run it on a less loaded host" % (ran + max(moved, 0) + (w0 - math.floor(w0)) - margin, margin))' "$w0" "$m0" "$w1" "$m1" "$LIVE_MARGIN") \
+    || { fail "$t: could not read the clocks"; continue; }
+  if [ -n "$why" ]; then
+    fail "$t: its live count cannot be checked: $why"
     continue
   fi
   # Exactly one row of three counts; anything else is not an answer to this query.
