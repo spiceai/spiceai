@@ -1300,8 +1300,14 @@ impl UnitLease {
                 // instance took the lease meanwhile, so the writes resume
                 // under the same generation. One that finds another holder
                 // steps every member down.
+                let mut suspended = false;
                 for member in unit.members() {
-                    member.data_writes.suspend();
+                    suspended |= member.data_writes.suspend();
+                }
+                // Already suspended, or closed by a step-down: this lapse is
+                // logged and timed by the suspension that began it.
+                if !suspended {
+                    continue;
                 }
                 *unit.lapsed_at_boot_ns.lock() = Some(deadline);
                 let in_flight = (*unit.renewal_started_boot_ns.lock())
@@ -1509,7 +1515,7 @@ impl UnitLease {
                 // than let the lease lapse a second time.
                 let now = crate::boot_clock::now_ns();
                 let every_ns = u64::try_from(self.renew_every().as_nanos()).unwrap_or(u64::MAX);
-                let renew_again =
+                let mut renew_again =
                     now.is_some_and(|now| valid_until_boot_ns.saturating_sub(now) < every_ns);
                 *self.holder.lock() = Some(self.identity().to_string());
                 match self.take_member_leases().await {
@@ -1564,10 +1570,15 @@ impl UnitLease {
                             .members()
                             .iter()
                             .any(|member| member.data_writes.is_suspended());
-                        if suspended && now.is_none_or(|now| now >= valid_until_boot_ns) {
-                            // Landed past its own deadline: writes stay
-                            // suspended until the renewal made at once lands.
+                        // Read again: the store requests since the renewal
+                        // landed may have taken it past its deadline.
+                        let lapsed = crate::boot_clock::now_ns()
+                            .is_none_or(|now| now >= valid_until_boot_ns);
+                        if suspended && lapsed {
+                            // Writes stay suspended until the renewal made at
+                            // once lands.
                             *self.deadline.lock() = None;
+                            renew_again |= crate::boot_clock::now_ns().is_some();
                         } else {
                             self.open_writes(Some(valid_until_boot_ns));
                             if suspended {

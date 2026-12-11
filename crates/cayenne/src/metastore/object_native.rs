@@ -490,11 +490,11 @@ pub(crate) fn not_writer_message(dataset: &str) -> String {
     )
 }
 
-/// The refusal of a write while this instance writes the dataset but its
-/// writer-lease renewal has not landed before the lease could lapse.
+/// The refusal of a write while the renewal of this instance's writer lease
+/// has not landed before the lease could lapse.
 pub(crate) fn late_renewal_message(dataset: &str) -> String {
     format!(
-        "{} accepts no change for now: this instance writes it, but its writer-lease renewal is late (the state location answered slowly or not at all), so it stops writing until the renewal lands. Retry the change.",
+        "{} accepts no change for now: the renewal of this instance's writer lease is late (the state location answered slowly or not at all), so this instance stops writing until the renewal lands. Retry the change.",
         subject(dataset)
     )
 }

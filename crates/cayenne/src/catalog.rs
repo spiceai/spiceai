@@ -614,15 +614,19 @@ impl DataWriteGate {
 
     /// Whether writes stop only because the lease could have lapsed before a
     /// renewal landed: suspended, or past the deadline before the suspension.
+    /// A table opened before a takeover is not: it must reload whatever lands.
     fn lease_late(&self) -> bool {
         use std::sync::atomic::Ordering;
+        if self
+            .bound
+            .is_some_and(|bound| bound != self.state.generation.load(Ordering::Acquire))
+        {
+            return false;
+        }
         if self.state.suspended.load(Ordering::Acquire) {
             return true;
         }
         self.state.allowed.load(Ordering::Acquire)
-            && self
-                .bound
-                .is_none_or(|bound| bound == self.state.generation.load(Ordering::Acquire))
             && crate::boot_clock::now_ns()
                 .is_none_or(|now| now >= self.state.valid_until_ns.load(Ordering::Acquire))
     }
@@ -711,8 +715,11 @@ impl DataWriteGate {
     ///
     /// The watch keeps showing this instance as the writer: a renewal that
     /// lands soon is no change of writer. [`Self::publish_suspension`] shows it.
-    pub fn suspend(&self) {
+    /// Returns whether this call suspended an open gate.
+    #[must_use]
+    pub fn suspend(&self) -> bool {
         use std::sync::atomic::Ordering;
+        let mut suspended = false;
         self.state.changes.send_if_modified(|_| {
             if !self.state.allowed.load(Ordering::Acquire) {
                 return false;
@@ -721,8 +728,10 @@ impl DataWriteGate {
             gate_tests::run_suspend_hook();
             self.state.suspended.store(true, Ordering::Release);
             self.state.allowed.store(false, Ordering::Release);
+            suspended = true;
             false
         });
+        suspended
     }
 
     /// Show a suspension on the watch, if the gate is still suspended, for a
@@ -2700,7 +2709,7 @@ mod gate_tests {
                 let _ = closed_rx.recv_timeout(Duration::from_millis(500));
             }));
         });
-        gate.suspend();
+        let _ = gate.suspend();
         close.join().expect("the close finishes");
 
         gate.set(true);
@@ -2722,7 +2731,7 @@ mod gate_tests {
         let gate = DataWriteGate::open();
         let table = gate.for_table();
         let mut watch = gate.watch();
-        gate.suspend();
+        assert!(gate.suspend(), "an open gate is suspended");
         assert!(!table.allows(), "a suspended gate refuses writes");
         assert!(
             *watch.borrow_and_update(),
@@ -2742,7 +2751,7 @@ mod gate_tests {
     fn publish_suspension_is_seen_and_resumption_keeps_the_generation() {
         let gate = DataWriteGate::open();
         let table = gate.for_table();
-        gate.suspend();
+        assert!(gate.suspend(), "an open gate is suspended");
         gate.publish_suspension();
         assert!(!*gate.watch().borrow(), "the suspension is published");
         gate.set(true);
@@ -2757,7 +2766,7 @@ mod gate_tests {
         let gate = DataWriteGate::open();
         let table = gate.for_table();
         gate.set(false);
-        gate.suspend();
+        assert!(!gate.suspend(), "a closed gate is not suspended");
         gate.set(true);
         assert!(!table.allows(), "the close ended the generation");
     }

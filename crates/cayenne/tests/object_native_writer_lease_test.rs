@@ -704,7 +704,10 @@ async fn a_writer_whose_lease_requests_recover_writes_again() {
         .insert(101, 200)
         .await
         .expect_err("past its lease's deadline, A sends no write");
-    assert!(refused.to_string().contains("renewal is late"), "{refused}");
+    assert!(
+        refused.to_string().contains("writer lease is late"),
+        "{refused}"
+    );
 
     a.requests.clear_rules();
     let deadline = Instant::now() + LEASE * 10;
@@ -725,8 +728,12 @@ async fn a_writer_whose_lease_requests_recover_writes_again() {
 /// which would reload the dataset (#17390).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_renewal_at_the_same_generation_is_not_a_change_of_writer() {
+    // Longer than `LEASE`, so the stop is published well after the reads
+    // resume: a renewal held from its start has a deadline at most 2.75 s
+    // later, and the publication comes a lease duration after that.
+    let lease = Duration::from_secs(3);
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let a = Instance::start(&objects, "a", LEASE).await;
+    let a = Instance::start(&objects, "a", lease).await;
     a.create().await;
     a.insert(1, 100).await.expect("A writes");
 
@@ -748,21 +755,21 @@ async fn a_late_renewal_at_the_same_generation_is_not_a_change_of_writer() {
 
     // The renewal's read of the lease waits, so the renewal is late, not failed.
     a.requests
-        .gate_reads(|path| path.as_ref().contains("/leases/"));
-    tokio::time::timeout(LEASE * 10, a.requests.wait_gated(1))
+        .gate_reads(|path| path.as_ref().ends_with("/leases/writer.json"));
+    tokio::time::timeout(lease * 2, a.requests.wait_gated(1))
         .await
         .expect("a renewal reads the lease");
-    tokio::time::sleep(LEASE).await;
+    tokio::time::sleep(lease).await;
     let refused = a
         .insert(101, 200)
         .await
         .expect_err("past its lease's deadline, A sends no write")
         .to_string();
-    assert!(refused.contains("renewal is late"), "{refused}");
+    assert!(refused.contains("writer lease is late"), "{refused}");
     assert!(!refused.contains("another Spice instance"), "{refused}");
 
     a.requests.open_reads();
-    let deadline = Instant::now() + LEASE * 3;
+    let deadline = Instant::now() + lease;
     loop {
         match a.insert(101, 200).await {
             Ok(()) => break,
