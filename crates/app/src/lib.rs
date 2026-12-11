@@ -519,6 +519,63 @@ fn reads_snapshots(dataset: &Dataset) -> bool {
         .is_some_and(|format| format.as_string().trim().eq_ignore_ascii_case("snapshot"))
 }
 
+/// The names the app registers as SQL functions: its enabled `functions` and its
+/// `as_sql` tools, which the runtime registers only with `runtime.functions.enabled`.
+fn sql_function_names<'a>(
+    runtime: &Runtime,
+    functions: &'a [Function],
+    tools: &'a [Tool],
+) -> Vec<&'a str> {
+    if !runtime.functions.enabled {
+        return Vec::new();
+    }
+    functions
+        .iter()
+        .filter(|function| function.enabled)
+        .map(|function| function.name.as_str())
+        .chain(
+            tools
+                .iter()
+                .filter(|tool| tool.as_sql)
+                .map(|tool| tool.name.as_str()),
+        )
+        .collect()
+}
+
+/// Expands the calendar-field shorthands (`YEAR(x)`, `MONTH(x)`, `DAY(x)`) in each
+/// dataset's and view's acceleration `partition_by` to the `date_part` calls they
+/// stand for (see [`spicepod::partitioning::expand_date_part_shorthands`]), except
+/// a shorthand named in `sql_functions`, the app's own SQL functions. Each reader
+/// of an app's partition expressions (the accelerator, the partitioning Cayenne
+/// records, cluster partition assignment) then reads the one expression the
+/// engine plans.
+fn expand_partition_by_shorthands(
+    datasets: &mut [Dataset],
+    views: &mut [View],
+    sql_functions: &[&str],
+) {
+    let accelerations = datasets
+        .iter_mut()
+        .filter_map(|dataset| dataset.acceleration.as_mut())
+        .chain(
+            views
+                .iter_mut()
+                .filter_map(|view| view.acceleration.as_mut()),
+        );
+    for acceleration in accelerations {
+        for partition in &mut acceleration.partition_by {
+            if let std::borrow::Cow::Owned(expanded) =
+                spicepod::partitioning::expand_date_part_shorthands(
+                    &partition.expression,
+                    sql_functions,
+                )
+            {
+                partition.expression = expanded;
+            }
+        }
+    }
+}
+
 /// The file-mode Cayenne datasets of a Spicepod with the metastore directory each
 /// resolves to, when they resolve to more than one; `None` when they share one.
 ///
@@ -901,7 +958,12 @@ impl AppBuilder {
     }
 
     #[must_use]
-    pub fn build(self) -> App {
+    pub fn build(mut self) -> App {
+        expand_partition_by_shorthands(
+            &mut self.datasets,
+            &mut self.views,
+            &sql_function_names(&self.runtime, &self.functions, &self.tools),
+        );
         App {
             name: self.name,
             secrets: self.secrets,
@@ -1108,6 +1170,11 @@ impl AppBuilder {
         if let Some(datasets) = cayenne_metastore_dir_conflict(&datasets) {
             return InvalidCayenneConfigurationSnafu { datasets }.fail();
         }
+        expand_partition_by_shorthands(
+            &mut datasets,
+            &mut views,
+            &sql_function_names(&runtime, &functions, &tools),
+        );
 
         Ok(App {
             name: root_spicepod_name,
