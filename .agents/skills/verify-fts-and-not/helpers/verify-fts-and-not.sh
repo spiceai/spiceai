@@ -148,18 +148,35 @@ if [[ $indexed != 1 ]]; then
   exit 1
 fi
 
+# Each SQL case with expected ids must return exactly those ids. Counts alone are not
+# enough: a leading `NOT x` that falls back to bag-of-words returns x's hits, which on
+# this fixture are as many rows as the correct complement.
+FAILED=0
 LAST_N=""
+LAST_IDS=""
 sql_case() {
   local label="$1"
   local query="$2"
   local column="$3"
+  local want="${4:-}"
   local count_sql="SELECT COUNT(*) AS n FROM text_search(docs, '$query', $column)"
   local ids_sql="SELECT id FROM text_search(docs, '$query', $column) ORDER BY id"
-  local n ids
+  local n ids verdict=""
   n="$(sql "$count_sql" | json_n)"
   ids="$(sql "$ids_sql" | json_ids)"
-  printf 'sql | %s | count=%s | ids=%s\n' "$label" "$n" "$ids"
+  if [[ -n "$want" ]]; then
+    local want_n
+    want_n="$(printf '%s' "$want" | awk -F, '{print NF}')"
+    if [[ "$ids" == "$want" && "$n" == "$want_n" ]]; then
+      verdict=" | PASS"
+    else
+      verdict=" | FAIL expected count=$want_n ids=$want"
+      FAILED=1
+    fi
+  fi
+  printf 'sql | %s | count=%s | ids=%s%s\n' "$label" "$n" "$ids" "$verdict"
   LAST_N="$n"
+  LAST_IDS="$ids"
 }
 
 search_case() {
@@ -179,37 +196,39 @@ search_case() {
   LAST_N="$n"
 }
 
+# SQL pairs compare ids; /v1/search pairs compare result counts.
 compare() {
   local label="$1"
   local left="$2"
   local right="$3"
-  if [[ "$left" == "$right" && "$left" != "0" ]]; then
-    printf 'compare | %s | MATCH count=%s\n' "$label" "$left"
+  if [[ "$left" == "$right" && -n "$left" && "$left" != "0" ]]; then
+    printf 'compare | %s | MATCH %s\n' "$label" "$left"
   else
     printf 'compare | %s | MISMATCH and_not=%s minus=%s\n' "$label" "$left" "$right"
+    FAILED=1
   fi
 }
 
-sql_case 'dolphins AND NOT furiously' 'dolphins AND NOT furiously' comment
-and_not="$LAST_N"
-sql_case 'dolphins -furiously' 'dolphins -furiously' comment
-minus="$LAST_N"
+sql_case 'dolphins AND NOT furiously' 'dolphins AND NOT furiously' comment '1,3'
+and_not="$LAST_IDS"
+sql_case 'dolphins -furiously' 'dolphins -furiously' comment '1,3'
+minus="$LAST_IDS"
 sql_case 'dolphins NOT furiously' 'dolphins NOT furiously' comment
-sql_case 'dolphins AND -furiously' 'dolphins AND -furiously' comment
-sql_case 'dolphins AND (NOT furiously)' 'dolphins AND (NOT furiously)' comment
-paren="$LAST_N"
-sql_case 'comment:(dolphins OR pearls) AND NOT furiously' 'comment:(dolphins OR pearls) AND NOT furiously' comment
-grouped_and_not="$LAST_N"
-sql_case 'comment:(dolphins OR pearls) -furiously' 'comment:(dolphins OR pearls) -furiously' comment
-grouped_minus="$LAST_N"
-sql_case 'title:(spice OR runtime) AND NOT draft' 'title:(spice OR runtime) AND NOT draft' title
-doc_and_not="$LAST_N"
-sql_case 'title:(spice OR runtime) -draft' 'title:(spice OR runtime) -draft' title
-doc_minus="$LAST_N"
-sql_case 'NOT furiously' 'NOT furiously' comment
-leading_not="$LAST_N"
-sql_case '-furiously' '-furiously' comment
-leading_minus="$LAST_N"
+sql_case 'dolphins AND -furiously' 'dolphins AND -furiously' comment '1,3'
+sql_case 'dolphins AND (NOT furiously)' 'dolphins AND (NOT furiously)' comment '1,3'
+paren="$LAST_IDS"
+sql_case 'comment:(dolphins OR pearls) AND NOT furiously' 'comment:(dolphins OR pearls) AND NOT furiously' comment '1,3,5'
+grouped_and_not="$LAST_IDS"
+sql_case 'comment:(dolphins OR pearls) -furiously' 'comment:(dolphins OR pearls) -furiously' comment '1,3,5'
+grouped_minus="$LAST_IDS"
+sql_case 'title:(spice OR runtime) AND NOT draft' 'title:(spice OR runtime) AND NOT draft' title '1,3,6'
+doc_and_not="$LAST_IDS"
+sql_case 'title:(spice OR runtime) -draft' 'title:(spice OR runtime) -draft' title '1,3,6'
+doc_minus="$LAST_IDS"
+sql_case 'NOT furiously' 'NOT furiously' comment '1,3,5'
+leading_not="$LAST_IDS"
+sql_case '-furiously' '-furiously' comment '1,3,5'
+leading_minus="$LAST_IDS"
 
 search_case 'dolphins AND NOT furiously' 'dolphins AND NOT furiously'
 search_and_not="$LAST_N"
@@ -229,3 +248,9 @@ if [[ "$search_and_not" != "skipped" ]]; then
   compare 'search dolphins AND NOT vs -' "$search_and_not" "$search_minus"
   compare 'search documented title AND NOT vs -' "$search_doc_and_not" "$search_doc_minus"
 fi
+
+if [[ $FAILED != 0 ]]; then
+  echo "result | FAIL"
+  exit 1
+fi
+echo "result | PASS"

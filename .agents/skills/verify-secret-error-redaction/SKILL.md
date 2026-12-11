@@ -28,6 +28,7 @@ WORK_DIR="${WORK_DIR:-/tmp/spice-secret-error-redaction}"
 HTTP_ADDR="${HTTP_ADDR:-127.0.0.1:18190}"
 FLIGHT_ADDR="${FLIGHT_ADDR:-127.0.0.1:15151}"
 METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:19190}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-/tmp/spice-secret-error-redaction-evidence}"
 
 .agents/skills/verify-secret-error-redaction/helpers/verify-secret-error-redaction.sh seed --work "$WORK_DIR"
 
@@ -75,13 +76,13 @@ Doctor requires the pid/identity still match, `/health` reachable, and `GET /v1/
   --label "$LABEL"
 ```
 
-`$LABEL` is `trunk` or `branch`. Drive writes:
+`$LABEL` names the binary, such as `candidate` or `baseline`. Drive writes:
 
 - `$EVIDENCE_DIR/$LABEL-datasets.json` — `GET /v1/datasets?status=true`
 - `$EVIDENCE_DIR/$LABEL-log-grep.txt` — grep of `spiced.log` for `AKIAMINREPRO0000TEST` (count and matching lines)
 - `$EVIDENCE_DIR/$LABEL-summary.txt` — whether the canary appears in the status body and in the log
 
-On trunk the canary appears in `error_message` and in log lines. On the branch it must appear in neither.
+A build with the redaction keeps the canary out of both while `error_message` still names `InvalidAccessKeyId`. A build without it (from before #16961) shows the canary in `error_message` and in log lines.
 
 ### 4. Cleanup
 
@@ -91,17 +92,27 @@ On trunk the canary appears in `error_message` and in log lines. On the branch i
 
 Sends `TERM` to the recorded pid, waits, then `KILL` if needed. Does not `pkill -f`.
 
-## Before / after
-
-A claim of before/after needs the same helper on trunk and on the branch, with the commit SHA recorded next to the output. Bind HTTP/Flight/metrics to different localhost ports when two binaries run at once.
+## Check one binary
 
 ```bash
-.agents/skills/verify-secret-error-redaction/helpers/verify-secret-error-redaction.sh compare \
-  --trunk-spiced /tmp/spiced-trunk \
-  --branch-spiced target/debug/spiced \
+.agents/skills/verify-secret-error-redaction/helpers/verify-secret-error-redaction.sh check \
+  --spiced target/debug/spiced \
   --evidence "$EVIDENCE_DIR"
 ```
 
-`compare` launches each binary in its own work directory, drives, then checks: trunk's datasets JSON and log grep contain `AKIAMINREPRO0000TEST`; the branch's contain none.
+`check` launches the binary in its own work directory on free ports, drives, stops it, then requires that `error_message` names `InvalidAccessKeyId` (so the S3 error that carries the key was reached) and that neither the status JSON nor the log contains `AKIAMINREPRO0000TEST`. It exits non-zero with the reason otherwise. Record the binary's commit SHA next to the output.
+
+## Before / after
+
+The redaction is on trunk, so a before/after needs a baseline built without it, such as one from the commit before #16961:
+
+```bash
+.agents/skills/verify-secret-error-redaction/helpers/verify-secret-error-redaction.sh compare \
+  --baseline-spiced /path/to/spiced-without-redaction \
+  --candidate-spiced target/debug/spiced \
+  --evidence "$EVIDENCE_DIR"
+```
+
+`compare` runs both binaries the way `check` does and applies the same checks to the candidate. The baseline must reach `InvalidAccessKeyId` and leak the canary in both the status JSON and the log (`log_matches` above 0), or it is not a build without the redaction.
 
 The live harness is `InvalidAccessKeyId`. `SignatureDoesNotMatch` (including `<SignatureProvided>`), a GCS 401 that echoes `service_account_key`, HTTP 401, and a connection-string parse error are covered by unit tests in `redact`, `runtime-object-store` (`RedactedErrors` / `redact_error`), `runtime-parameters`, `data-connector-types`, and `connector-gcs`. The object-store wrap is `build_s3_object_store` and `build_gcs_object_store`.

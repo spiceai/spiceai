@@ -6,7 +6,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 SPICED=${SPICED:-spiced}
 PY=${PY:-python3}                      # needs pyarrow
 HP=${HP:-18190}; FP=${FP:-50161}
-ENGINES=${ENGINES:-"cayenne"}
+MODES=${MODES:-"memory file"}          # Cayenne acceleration modes to cover
 # A non-UTC zone, so a read of an offset-free string in the host zone shows up.
 SPICED_TZ=${SPICED_TZ:-Asia/Tokyo}
 W=$(mktemp -d /tmp/verify-retention-XXXX)
@@ -30,29 +30,28 @@ run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
   for _ in $(seq 1 60); do curl -sf 127.0.0.1:$HP/v1/ready >/dev/null && return 0; sleep 1; done
   echo "(spiced not ready after 60s: $dir/spiced.log)"; tail -5 "$dir/spiced.log"
 }
-mode() { echo file; }
-echo "spiced: $($SPICED --version 2>&1 | head -1)  TZ=$SPICED_TZ  workdir: $W"
+echo "spiced: $($SPICED --version 2>&1 | head -1)  TZ=$SPICED_TZ  modes: $MODES  workdir: $W"
 
 # 1+2: ISO 8601 string time columns (Z, offsets, space separator) with retention.
 { printf 'version: v1\nkind: Spicepod\nname: verify\ndatasets:\n'
-  for e in $ENGINES; do for c in ts_iso ts_iso_off ts_iso_naive; do cat <<Y
+  for m in $MODES; do for c in ts_iso ts_iso_off ts_iso_naive; do cat <<Y
   - from: file:__DATA__
-    name: ${c}_$e
+    name: ${c}_$m
     time_column: $c
     time_format: iso8601
-    acceleration: {enabled: true, engine: $e, mode: $(mode $e), retention_check_enabled: true, retention_period: 24h, retention_check_interval: 1h}
+    acceleration: {enabled: true, engine: cayenne, mode: $m, retention_check_enabled: true, retention_period: 24h, retention_check_interval: 1h}
 Y
   done; done; } | pod iso
 # Every load starts after this, so a row older than the window at this moment was
-# outside it at every load. A row that ages out after its load stays until the next
-# hourly check on engines that do not hide expired rows, so the expired count is
-# taken against this moment, not the time of the query.
+# outside it at every load. A row that ages out after its load can stay until the
+# next hourly retention check, so the expired count is taken against this moment,
+# not the time of the query.
 LOAD_START=$(date -u +%s)
-# A plain timestamp literal, so an engine the filter is pushed to needs no function for it.
+# A fixed timestamp literal taken from LOAD_START, not now().
 EXPIRED_BEFORE=$($PY -c "import datetime as d, sys; print((d.datetime.fromtimestamp(int(sys.argv[1]), d.timezone.utc) - d.timedelta(hours=24, seconds=5)).strftime('%Y-%m-%d %H:%M:%S'))" "$LOAD_START")
 run_pod iso
-for e in $ENGINES; do for c in ts_iso ts_iso_off ts_iso_naive; do
-  t=${c}_$e
+for m in $MODES; do for c in ts_iso ts_iso_off ts_iso_naive; do
+  t=${c}_$m
   out=$(q "select count(*) filter (where ts < TIMESTAMP '$EXPIRED_BEFORE'), count(*) filter (where ts >= now() - interval '24 hours' + interval '5 seconds'), count(*) filter (where ts is null) from $t")
   IFS=, read -r expired live nulls <<<"$out"
   want_live=$($PY - "$DATA" <<'P'
@@ -71,47 +70,55 @@ done; done
 
 # 3: NULL-time rows survive the load when retention drives the window.
 { printf 'version: v1\nkind: Spicepod\nname: verify\ndatasets:\n'
-  for e in $ENGINES; do cat <<Y
+  for m in $MODES; do cat <<Y
   - from: file:__DATA__
-    name: ret_$e
+    name: ret_$m
     time_column: ts
-    acceleration: {enabled: true, engine: $e, mode: $(mode $e), retention_check_enabled: true, retention_period: 24h, retention_check_interval: 1h}
+    acceleration: {enabled: true, engine: cayenne, mode: $m, retention_check_enabled: true, retention_period: 24h, retention_check_interval: 1h}
 Y
   done; } | pod nulls
 run_pod nulls
-for e in $ENGINES; do
-  n=$(q "select count(*) from ret_$e where ts is null")
-  [ "$n" = 4 ] && pass "ret_$e: 4 NULL-time rows kept" || fail "ret_$e: NULL-time rows=$n (expected 4)"
+for m in $MODES; do
+  n=$(q "select count(*) from ret_$m where ts is null")
+  [ "$n" = 4 ] && pass "ret_$m: 4 NULL-time rows kept" || fail "ret_$m: NULL-time rows=$n (expected 4)"
 done
 
 # 4: DATE time_partition_column with refresh_data_window 24h loads the whole window.
 { printf 'version: v1\nkind: Spicepod\nname: verify\ndatasets:\n'
-  for e in $ENGINES; do cat <<Y
+  for m in $MODES; do cat <<Y
   - from: file:__DATA__
-    name: w_$e
+    name: w_$m
     time_column: ts
     time_partition_column: ts_date
     time_partition_format: date
-    acceleration: {enabled: true, engine: $e, mode: $(mode $e), refresh_data_window: 24h}
+    acceleration: {enabled: true, engine: cayenne, mode: $m, refresh_data_window: 24h}
 Y
-  done; cat <<Y
-  - from: file:__DATA__
-    name: w_ctl
-    time_column: ts
-    acceleration: {enabled: true, engine: cayenne, mode: memory, refresh_data_window: 24h}
-Y
-} | pod window
+  done; } | pod window
+# Each load cuts its window at its own now() - 24h, some moment between WIN_START and
+# WIN_END (rounded up to the next second). A row before the earliest cut never loads;
+# a row at or after the latest cut always loads; a row between the two may go either
+# way. The expected count comes from the parquet file.
+WIN_START=$(date -u +%s)
 run_pod window
-ctl=$(q "select count(*) from w_ctl")
-for e in $ENGINES; do
-  n=$(q "select count(*) from w_$e")
-  # Loads start a few seconds apart and the boundary has 1 row/s, so allow a small skew.
-  # Both windows must be non-empty: an empty pair would "match" while hiding a broken filter.
-  if [ -n "$n" ] && [ -n "$ctl" ] && [ "$n" -gt 0 ] && [ "$ctl" -gt 0 ] \
-    && [ $((n - ctl)) -le 10 ] && [ $((ctl - n)) -le 10 ]; then
-    pass "w_$e: rows=$n ~ w_ctl=$ctl"
+WIN_END=$(( $(date -u +%s) + 1 ))
+read -r CUT_MIN CUT_MAX WANT_IN <<<"$($PY - "$DATA" "$WIN_START" "$WIN_END" <<'P'
+import sys, datetime as dt, pyarrow.parquet as pq
+def cut(s):
+    return dt.datetime.fromtimestamp(int(s), dt.timezone.utc).replace(tzinfo=None) - dt.timedelta(hours=24)
+lo, hi = cut(sys.argv[2]), cut(sys.argv[3])
+ts = pq.read_table(sys.argv[1]).column('ts').to_pylist()
+print(lo.strftime('%Y-%m-%dT%H:%M:%S'), hi.strftime('%Y-%m-%dT%H:%M:%S'),
+      sum(1 for v in ts if v is not None and v >= hi))
+P
+)"
+for m in $MODES; do
+  out=$(q "select count(*) filter (where ts < TIMESTAMP '$CUT_MIN'), count(*) filter (where ts >= TIMESTAMP '$CUT_MAX') from w_$m")
+  IFS=, read -r before after <<<"$out"
+  # WANT_IN > 0 keeps an empty window from passing.
+  if [ "${WANT_IN:-0}" -gt 0 ] && [ "$before" = 0 ] && [ "$after" = "$WANT_IN" ]; then
+    pass "w_$m: rows before $CUT_MIN=0, rows from $CUT_MAX=$after (expected $WANT_IN)"
   else
-    fail "w_$e: rows=$n, w_ctl=$ctl"
+    fail "w_$m: rows before $CUT_MIN=$before, rows from $CUT_MAX=$after (expected 0 and $WANT_IN) raw=[$out]"
   fi
 done
 

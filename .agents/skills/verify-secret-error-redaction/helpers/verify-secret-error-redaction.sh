@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Drive a real spiced S3 dataset with a fake access key and grep status + logs.
-# Subcommands: seed | launch | doctor | drive | cleanup | compare
+# Subcommands: seed | launch | doctor | drive | cleanup | check | compare
 set -euo pipefail
 
 FAKE_KEY="AKIAMINREPRO0000TEST"
@@ -8,14 +8,15 @@ FAKE_SECRET="minrepro-fake-secret-not-used-in-aws-xml"
 
 usage() {
   cat <<'EOF'
-verify-secret-error-redaction.sh <seed|launch|doctor|drive|cleanup|compare> [flags]
+verify-secret-error-redaction.sh <seed|launch|doctor|drive|cleanup|check|compare> [flags]
 
   seed     --work DIR
   launch   --spiced PATH --work DIR [--http ADDR] [--flight ADDR] [--metrics ADDR]
   doctor   --work DIR --http ADDR [--spiced PATH]
   drive    --work DIR --http ADDR --evidence DIR --label LABEL
   cleanup  --work DIR
-  compare  --trunk-spiced PATH --branch-spiced PATH --evidence DIR
+  check    --spiced PATH --evidence DIR
+  compare  --baseline-spiced PATH --candidate-spiced PATH --evidence DIR
 EOF
 }
 
@@ -32,8 +33,8 @@ FLIGHT_ADDR=""
 METRICS_ADDR=""
 EVIDENCE=""
 LABEL=""
-TRUNK_SPICED=""
-BRANCH_SPICED=""
+BASELINE_SPICED=""
+CANDIDATE_SPICED=""
 
 parse_args() {
   while [[ $# -gt 0 ]]; do
@@ -45,8 +46,8 @@ parse_args() {
       --metrics) METRICS_ADDR="$2"; shift 2 ;;
       --evidence) EVIDENCE="$2"; shift 2 ;;
       --label) LABEL="$2"; shift 2 ;;
-      --trunk-spiced) TRUNK_SPICED="$2"; shift 2 ;;
-      --branch-spiced) BRANCH_SPICED="$2"; shift 2 ;;
+      --baseline-spiced) BASELINE_SPICED="$2"; shift 2 ;;
+      --candidate-spiced) CANDIDATE_SPICED="$2"; shift 2 ;;
       --help|-h) usage; exit 0 ;;
       *) die "unknown flag: $1" ;;
     esac
@@ -58,9 +59,18 @@ logfile() { echo "${WORK}/spiced.log"; }
 binfile() { echo "${WORK}/spiced.binary"; }
 identityfile() { echo "${WORK}/spiced.identity"; }
 
+# Index 0 is state; 19 is starttime. Without procfs (macOS), ps(1) gives the state
+# and an opaque start-time token, which is compared only for equality.
 process_stat_field() {
   local pid="$1"
   local index="$2"
+  if [[ ! -d /proc/self ]]; then
+    case "$index" in
+      0) ps -o stat= -p "$pid" 2>/dev/null | awk 'NF {print substr($1, 1, 1)}' || true ;;
+      19) ps -o lstart= -p "$pid" 2>/dev/null | awk 'NF {$1 = $1; print}' || true ;;
+    esac
+    return 0
+  fi
   python3 - "$pid" "$index" <<'PY'
 import pathlib, sys
 pid = sys.argv[1]
@@ -77,6 +87,16 @@ if index < 0 or index >= len(fields):
     sys.exit(0)
 print(fields[index])
 PY
+}
+
+# Executable path of a live pid: /proc/<pid>/exe, or lsof's `txt` entry without procfs.
+process_exe() {
+  local pid="$1"
+  if [[ -d /proc/self ]]; then
+    readlink -f "/proc/${pid}/exe" 2>/dev/null || true
+  else
+    lsof -a -p "$pid" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true
+  fi
 }
 
 process_starttime() {
@@ -112,7 +132,7 @@ process_matches_identity() {
   local want_start="$3"
   kill -0 "$pid" 2>/dev/null || return 1
   local exe start
-  exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
+  exe="$(process_exe "$pid")"
   [[ -n "$exe" && "$exe" == "$want_exe" ]] || return 1
   start="$(process_starttime "$pid" 2>/dev/null || true)"
   [[ -n "$start" && "$start" == "$want_start" ]]
@@ -300,7 +320,7 @@ cmd_doctor() {
     die "pid ${pid} is not the launched spiced (exe/starttime mismatch); refusing to accept"
   fi
   local exe
-  exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
+  exe="$(process_exe "$pid")"
   if [[ -n "$SPICED" ]]; then
     local want
     want="$(readlink -f "$SPICED")"
@@ -460,38 +480,71 @@ run_one_side() {
   )
 }
 
-cmd_compare() {
-  [[ -n "$TRUNK_SPICED" && -n "$BRANCH_SPICED" && -n "$EVIDENCE" ]] || \
-    die "--trunk-spiced --branch-spiced --evidence are required"
-  TRUNK_SPICED="$(resolve_spiced "$TRUNK_SPICED")"
-  BRANCH_SPICED="$(resolve_spiced "$BRANCH_SPICED")"
-  mkdir -p "$EVIDENCE"
-  echo "compare trunk=${TRUNK_SPICED} branch=${BRANCH_SPICED}"
-  run_one_side trunk "$TRUNK_SPICED" "$EVIDENCE"
-  run_one_side branch "$BRANCH_SPICED" "$EVIDENCE"
-  python3 - "$EVIDENCE" "$FAKE_KEY" <<'PY'
-import pathlib, sys
-ev = pathlib.Path(sys.argv[1])
-key = sys.argv[2]
-trunk_json = (ev / "trunk-datasets.json").read_text(encoding="utf-8")
-branch_json = (ev / "branch-datasets.json").read_text(encoding="utf-8")
-trunk_log = (ev / "trunk-log-grep.txt").read_text(encoding="utf-8")
-branch_log = (ev / "branch-log-grep.txt").read_text(encoding="utf-8")
+# Checks the evidence `drive` wrote. Every side must have reached the S3 error the
+# fake key triggers (`InvalidAccessKeyId`), or an absent canary proves nothing. The
+# candidate must keep the canary out of the status JSON and the log. In `compare`,
+# the baseline must leak it in both, or it is not a build without the redaction.
+verify_evidence() {
+  local mode="$1"
+  python3 - "$EVIDENCE" "$FAKE_KEY" "$mode" <<'PY'
+import json, pathlib, sys
+ev, key, mode = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+
+def side(label):
+    text = (ev / f"{label}-datasets.json").read_text(encoding="utf-8")
+    row = next((d for d in json.loads(text) if d.get("name") == "nation"), None)
+    msg = (row or {}).get("error_message") or ""
+    log = (ev / f"{label}-log-grep.txt").read_text(encoding="utf-8")
+    counts = [l.split("=", 1)[1] for l in log.splitlines() if l.startswith("log_matches=")]
+    if len(counts) != 1 or not counts[0].isdigit():
+        raise SystemExit(f"{label}: {label}-log-grep.txt has no single log_matches=N line")
+    return text, msg, int(counts[0])
+
 errors = []
-if key not in trunk_json:
-    errors.append("trunk /v1/datasets?status=true did not echo the canary (the leak is gone on trunk?)")
-if key in branch_json:
-    errors.append("branch /v1/datasets?status=true still contains the canary")
-if "log_matches=0" in trunk_log.splitlines()[:5] and key not in trunk_log:
-    errors.append("trunk logs did not echo the canary (the leak is gone on trunk?)")
-if key in branch_log.splitlines() and not branch_log.splitlines()[0].startswith("canary="):
-    pass
-if any(line.startswith("log_matches=") and line != "log_matches=0" for line in branch_log.splitlines()):
-    errors.append("branch logs still contain the canary")
+text, msg, matches = side("candidate")
+if "InvalidAccessKeyId" not in msg:
+    errors.append("candidate error_message does not name InvalidAccessKeyId, so the S3 error that carries the key was not reached")
+if key in text:
+    errors.append("candidate /v1/datasets?status=true contains the canary")
+if matches != 0:
+    errors.append(f"candidate log has {matches} line(s) with the canary")
+if mode == "compare":
+    btext, bmsg, bmatches = side("baseline")
+    if "InvalidAccessKeyId" not in bmsg:
+        errors.append("baseline error_message does not name InvalidAccessKeyId, so the S3 error that carries the key was not reached")
+    if key not in btext:
+        errors.append("baseline /v1/datasets?status=true does not contain the canary, so it is not a build without the redaction")
+    if bmatches == 0:
+        errors.append("baseline log has no line with the canary, so it is not a build without the redaction")
 if errors:
-    raise SystemExit("compare failed:\n- " + "\n- ".join(errors))
-print("compare ok: trunk leaks the canary; branch does not")
+    raise SystemExit(f"{mode} failed:\n- " + "\n- ".join(errors))
+if mode == "compare":
+    print(f"compare ok: baseline leaks the canary (status JSON, {bmatches} log line(s)); candidate does not")
+else:
+    print("check ok: candidate reached InvalidAccessKeyId and kept the canary out of the status JSON and the log")
 PY
+}
+
+cmd_check() {
+  [[ -n "$SPICED" && -n "$EVIDENCE" ]] || die "--spiced --evidence are required"
+  local candidate
+  candidate="$(resolve_spiced "$SPICED")"
+  mkdir -p "$EVIDENCE"
+  echo "check candidate=${candidate}"
+  run_one_side candidate "$candidate" "$EVIDENCE"
+  verify_evidence check
+}
+
+cmd_compare() {
+  [[ -n "$BASELINE_SPICED" && -n "$CANDIDATE_SPICED" && -n "$EVIDENCE" ]] || \
+    die "--baseline-spiced --candidate-spiced --evidence are required"
+  BASELINE_SPICED="$(resolve_spiced "$BASELINE_SPICED")"
+  CANDIDATE_SPICED="$(resolve_spiced "$CANDIDATE_SPICED")"
+  mkdir -p "$EVIDENCE"
+  echo "compare baseline=${BASELINE_SPICED} candidate=${CANDIDATE_SPICED}"
+  run_one_side baseline "$BASELINE_SPICED" "$EVIDENCE"
+  run_one_side candidate "$CANDIDATE_SPICED" "$EVIDENCE"
+  verify_evidence compare
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
@@ -504,6 +557,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     doctor) cmd_doctor ;;
     drive) cmd_drive ;;
     cleanup) cmd_cleanup ;;
+    check) cmd_check ;;
     compare) cmd_compare ;;
     ""|-h|--help) usage ;;
     *) usage; die "unknown command: $cmd" ;;

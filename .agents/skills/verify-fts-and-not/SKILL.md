@@ -33,8 +33,10 @@ The helper:
 2. Refuses to run if anything already answers on `HTTP_ADDR`, then starts only this `spiced` on `HTTP_ADDR` (default `127.0.0.1:18493`) plus side ports, logging to `$WORK_DIR/spiced.log`, and records its pid.
 3. Waits for `GET /v1/ready` to be `ready` (90s), then polls `text_search(docs, 'dolphins', comment)` until it returns 3 rows (index built) or 60s.
 4. Prints `git_head`, binary identity, then one line per query: SQL `COUNT(*)` / ids from `text_search`. When `/v1/search` is linked (`models`), also prints its result length; a 404 is reported as `search skipped` rather than a failed run.
-5. Prints a `compare` line per pair (`AND NOT` vs `-`). A passing binary shows equal non-zero counts and `MATCH`. A regression shows `AND NOT` count 0 and `MISMATCH`, and a leading `NOT x` / `-x` that returns the term's hits instead of the complement (Tantivy's `AllButQueryForbidden` falling through to bag-of-words).
-6. Stops the pid it started (never `pkill`) and removes the work directory it created unless `KEEP=1`. A `WORK_DIR` you pass is never removed.
+5. Checks each SQL query in the table below against its exact ids and count, and marks the line `PASS` or `FAIL`. Ids, not counts: on this fixture a leading `NOT furiously` that returns the term's hits (`2,4,6`) has as many rows as the right answer (`1,3,5`).
+6. Prints a `compare` line per pair (`AND NOT` vs `-`): ids for SQL, result counts for `/v1/search`.
+7. Ends with `result | PASS` (exit 0), or `result | FAIL` (exit 1) when any id check or pair differs.
+8. Stops the pid it started (never `pkill`) and removes the work directory it created unless `KEEP=1`. A `WORK_DIR` you pass is never removed.
 
 To point it at an already-running instance, pass `--url http://host:port` instead of a binary; it then skips launch and teardown.
 
@@ -42,11 +44,13 @@ To point it at an already-running instance, pass `--url http://host:port` instea
 
 | query | expected rows (ids) |
 |---|---|
-| `dolphins AND NOT furiously` | 2 (`1,3`) — same as `dolphins -furiously` |
+| `dolphins AND NOT furiously` | 2 (`1,3`) — same as `dolphins -furiously` and `dolphins AND -furiously` |
 | `dolphins AND (NOT furiously)` | 2 (`1,3`) |
-| `comment:(dolphins OR pearls) AND NOT furiously` | 3 (`1,3,5`) |
-| `title:(spice OR runtime) AND NOT draft` | 3 (`1,3,6`) — the documented form |
-| `NOT furiously` | 3 (`1,3,5`) — every document except the term |
+| `comment:(dolphins OR pearls) AND NOT furiously` | 3 (`1,3,5`) — same as `comment:(dolphins OR pearls) -furiously` |
+| `title:(spice OR runtime) AND NOT draft` | 3 (`1,3,6`) — the documented form; same as `title:(spice OR runtime) -draft` |
+| `NOT furiously` | 3 (`1,3,5`) — every document except the term; same as `-furiously` |
+
+The ids follow from the fixture: `dolphins` is in rows 1-3, `furiously` in 2, 4 and 6, `pearls` in 3-5; titles 1, 2, 3 and 6 contain `spice` or `runtime`, and 2 and 4 contain `draft`. The helper prints `dolphins NOT furiously` without checking it.
 
 A binary without the rewrite returns `0` for every `AND NOT` / leading `NOT` SQL count. The `-` form returns the expected rows either way.
 

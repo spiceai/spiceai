@@ -26,6 +26,7 @@ WORK_DIR="${WORK_DIR:-/tmp/spice-ready-allow-unhealthy}"
 HTTP_ADDR="${HTTP_ADDR:-127.0.0.1:18490}"
 FLIGHT_ADDR="${FLIGHT_ADDR:-127.0.0.1:15451}"
 METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:19490}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-/tmp/spice-ready-allow-unhealthy-evidence}"
 
 .agents/skills/verify-ready-allow-unhealthy/helpers/verify-ready-allow-unhealthy.sh seed --work "$WORK_DIR"
 
@@ -78,7 +79,7 @@ Poll once a second:
 
 ### 4. Evidence
 
-Proof lives under `$EVIDENCE_DIR`, which `--evidence` sets (the helper has no default). Cleanup must not delete it.
+Proof lives under `$EVIDENCE_DIR`, which each command passes to the helper as `--evidence` (the helper has no default). Cleanup must not delete it.
 
 Each label writes:
 

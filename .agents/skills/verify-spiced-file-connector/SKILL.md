@@ -24,6 +24,7 @@ WORK_DIR="${WORK_DIR:-/tmp/spice-file-connector-verify}"
 HTTP_ADDR="${HTTP_ADDR:-127.0.0.1:18090}"
 FLIGHT_ADDR="${FLIGHT_ADDR:-127.0.0.1:15051}"
 METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:19090}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-/tmp/spice-file-connector-evidence}"
 ```
 
 Seed `spicepod.yaml` plus `data/events.csv` and `data/events.jsonl` with the helper (it writes the baseline files and the pod):
@@ -75,7 +76,7 @@ Read-only check that this instance is the one the run started and is worth drivi
 
 Doctor requires all of:
 
-- `$WORK_DIR/spiced.identity` still names the pid in `$WORK_DIR/spiced.pid` (pid, `/proc/<pid>/exe`, `/proc/<pid>/stat` starttime). A missing identity, a reused PID, or a starttime/exe mismatch is refused even when `--spiced` is omitted
+- `$WORK_DIR/spiced.identity` still names the pid in `$WORK_DIR/spiced.pid` (pid, executable, and start time: `/proc/<pid>` on Linux, `ps` and `lsof` without procfs). A missing identity, a reused PID, or a starttime/exe mismatch is refused even when `--spiced` is omitted
 - when `--spiced` is supplied, that path must be the same executable the identity recorded
 - `GET /v1/ready` is reachable (200 `ready` on a clean launch; after an expected Error the helper reports the 503 and still requires HTTP). A transport failure is refused.
 - `GET /v1/datasets?status=true` lists `csv_fed`, `csv_acc`, `json_fed`, `json_acc`, `json_array_fed`, `json_array_acc`, `json_ptr_fed`, `json_ptr_acc`
@@ -106,7 +107,7 @@ The mapped journeys are in `features/`. Drive them with:
 
 ## Evidence
 
-Proof lives under `$EVIDENCE_DIR`, which `--evidence` sets (the helper has no default). Cleanup must not delete it.
+Proof lives under `$EVIDENCE_DIR`, which each command passes to the helper as `--evidence` (the helper has no default). Cleanup must not delete it.
 
 Each label writes:
 
@@ -146,7 +147,7 @@ Each side runs in a subshell. An `EXIT` trap installed before launch always runs
 .agents/skills/verify-spiced-file-connector/helpers/verify-file-connector.sh cleanup --work "$WORK_DIR"
 ```
 
-Sends `TERM` (then `KILL` if needed) only to the pid in `$WORK_DIR/spiced.pid` when `$WORK_DIR/spiced.identity` still names that same process (pid, executable, `/proc/<pid>/stat` starttime). An unreaped zombie (state `Z`) is stopped: `kill -0` still succeeds, but `/proc/<pid>/exe` is gone, so cleanup treats `Z` as gone instead of an ownership change. An unreadable process state is not treated as terminated. Refuses to signal when ownership cannot be established. Removes the work dir's runtime scratch (pidfile, identity, `.spice/`). Leaves `$EVIDENCE_DIR` untouched.
+Sends `TERM` (then `KILL` if needed) only to the pid in `$WORK_DIR/spiced.pid` when `$WORK_DIR/spiced.identity` still names that same process (pid, executable, and start time, as above). An unreaped zombie (state `Z`) is stopped: `kill -0` still succeeds, but its executable is gone, so cleanup treats `Z` as gone instead of an ownership change. An unreadable process state is not treated as terminated. Refuses to signal when ownership cannot be established. Removes the work dir's runtime scratch (pidfile, identity, `.spice/`). Leaves `$EVIDENCE_DIR` untouched.
 
 ## Helpers
 

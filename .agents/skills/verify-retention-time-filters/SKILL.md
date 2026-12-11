@@ -12,8 +12,9 @@ description: Check retention_period and refresh_data_window time filters against
 rows. `ts_iso` (`...Z`), `ts_iso_off` (mixed UTC offsets) and `ts_iso_naive`
 (`YYYY-MM-DD HH:MM:SS`) hold the same instant as `ts`.
 
-On Cayenne, with `spiced` run under `TZ=$SPICED_TZ` (default `Asia/Tokyo`, so a
-read of an offset-free string in the host zone shows up):
+On Cayenne in each mode in `MODES` (default `memory file`), with `spiced` run
+under `TZ=$SPICED_TZ` (default `Asia/Tokyo`, so a read of an offset-free string in
+the host zone shows up):
 
 1. **ISO 8601 retention.** One dataset per string column, `time_format: iso8601`,
    `retention_period: 24h`. No row older than `24h` before the loads start stays
@@ -25,8 +26,11 @@ read of an offset-free string in the host zone shows up):
 2. **NULL time with retention only.** `retention_period: 24h` without
    `refresh_data_window` keeps the 4 NULL-time rows.
 3. **DATE partition window.** `time_partition_column: ts_date`,
-   `time_partition_format: date`, `refresh_data_window: 24h` loads the same rows
-   (within 10) as a control with no partition column, not only rows since UTC midnight.
+   `time_partition_format: date`, `refresh_data_window: 24h` loads the whole 24h
+   window, not only rows since UTC midnight. The expected rows come from the parquet
+   file: none before the earliest possible cut (`24h` before the load starts), and
+   exactly the parquet's count at or after the latest one (`24h` before `spiced` is
+   ready). A row between the two cuts may load or not.
 
 ## Run
 
@@ -42,7 +46,7 @@ SPICED=/path/to/spiced .agents/skills/verify-retention-time-filters/run.sh
 | `SPICED` | `spiced` | binary under test |
 | `PY` | `python3` | interpreter with `pyarrow` |
 | `HP` / `FP` | `18190` / `50161` | HTTP / Flight ports (metrics at `HP+1000`) |
-| `ENGINES` | `cayenne` | engines to cover |
+| `MODES` | `memory file` | Cayenne acceleration modes to cover |
 | `SPICED_TZ` | `Asia/Tokyo` | `TZ` for `spiced` |
 | `KEEP` | `0` | `1` keeps the workdir with each `spiced.log` |
 

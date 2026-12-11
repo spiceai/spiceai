@@ -187,9 +187,18 @@ PY
   echo "source http://127.0.0.1:$(cat "$(source_portfile)") pid=$src_pid"
 }
 
+# Index 0 is state; 19 is starttime. Without procfs (macOS), ps(1) gives the state
+# and an opaque start-time token, which is compared only for equality.
 process_stat_field() {
   local pid="$1"
   local index="$2"
+  if [[ ! -d /proc/self ]]; then
+    case "$index" in
+      0) ps -o stat= -p "$pid" 2>/dev/null | awk 'NF {print substr($1, 1, 1)}' || true ;;
+      19) ps -o lstart= -p "$pid" 2>/dev/null | awk 'NF {$1 = $1; print}' || true ;;
+    esac
+    return 0
+  fi
   python3 - "$pid" "$index" <<'PY'
 import pathlib, sys
 pid = sys.argv[1]
@@ -208,9 +217,14 @@ print(fields[index])
 PY
 }
 
+# Executable path of a live pid: /proc/<pid>/exe, or lsof's `txt` entry without procfs.
 process_exe() {
   local pid="$1"
-  readlink -f "/proc/${pid}/exe" 2>/dev/null || true
+  if [[ -d /proc/self ]]; then
+    readlink -f "/proc/${pid}/exe" 2>/dev/null || true
+  else
+    lsof -a -p "$pid" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true
+  fi
 }
 
 write_identity() {

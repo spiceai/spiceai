@@ -61,9 +61,18 @@ identityfile() { echo "${WORK}/spiced.identity"; }
 # /proc/<pid>/stat fields after comm. comm can contain spaces and parens,
 # so split on the last `)`. Index 0 is state; 19 is starttime (field 22).
 # Empty stdout when the file is unreadable — never treat empty as a value.
+# Without procfs (macOS), ps(1) gives the state and an opaque start-time token,
+# which is compared only for equality.
 process_stat_field() {
   local pid="$1"
   local index="$2"
+  if [[ ! -d /proc/self ]]; then
+    case "$index" in
+      0) ps -o stat= -p "$pid" 2>/dev/null | awk 'NF {print substr($1, 1, 1)}' || true ;;
+      19) ps -o lstart= -p "$pid" 2>/dev/null | awk 'NF {$1 = $1; print}' || true ;;
+    esac
+    return 0
+  fi
   python3 - "$pid" "$index" <<'PY'
 import pathlib, sys
 pid = sys.argv[1]
@@ -80,6 +89,16 @@ if index < 0 or index >= len(fields):
     sys.exit(0)
 print(fields[index])
 PY
+}
+
+# Executable path of a live pid: /proc/<pid>/exe, or lsof's `txt` entry without procfs.
+process_exe() {
+  local pid="$1"
+  if [[ -d /proc/self ]]; then
+    readlink -f "/proc/${pid}/exe" 2>/dev/null || true
+  else
+    lsof -a -p "$pid" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true
+  fi
 }
 
 process_starttime() {
@@ -119,7 +138,7 @@ process_matches_identity() {
   local want_start="$3"
   kill -0 "$pid" 2>/dev/null || return 1
   local exe start
-  exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
+  exe="$(process_exe "$pid")"
   [[ -n "$exe" && "$exe" == "$want_exe" ]] || return 1
   start="$(process_starttime "$pid" 2>/dev/null || true)"
   [[ -n "$start" && "$start" == "$want_start" ]]
@@ -426,7 +445,7 @@ cmd_doctor() {
     die "pid ${pid} is not the launched spiced (exe/starttime mismatch); refusing to accept"
   fi
   local exe
-  exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
+  exe="$(process_exe "$pid")"
   if [[ -n "$SPICED" ]]; then
     local want
     want="$(readlink -f "$SPICED")"
