@@ -124,10 +124,20 @@ process_state() {
 # recycled PID. An unreadable state is not proof of termination.
 process_is_stopped() {
   local pid="$1"
-  kill -0 "$pid" 2>/dev/null || return 0
+  kill -0 "$pid" 2>/dev/null || { process_listed "$pid" && return 1; return 0; }
   local state
   state="$(process_state "$pid")"
   [[ "$state" == "Z" ]]
+}
+
+# Whether a process with PID exists, whoever owns it. `kill -0` also fails for a process
+# this user may not signal, which is no proof that it exited.
+process_listed() {
+  if [[ -d /proc/self ]]; then
+    [[ -e "/proc/$1" ]]
+  else
+    [[ "$(ps -p "$1" -o pid= 2>/dev/null | tr -d ' ')" == "$1" ]]
+  fi
 }
 
 write_process_identity() {
@@ -139,16 +149,21 @@ write_process_identity() {
 }
 
 # Same pid, same executable, same starttime as launch recorded.
+# 0 on a match; 1 once PID has exited, or its executable or start time can be read and
+# differs, so the pid names another process; 3 while PID runs but its executable or start
+# time cannot be read.
 process_matches_identity() {
   local pid="$1"
   local want_exe="$2"
   local want_start="$3"
-  kill -0 "$pid" 2>/dev/null || return 1
+  process_is_stopped "$pid" && return 1
   local exe start
   exe="$(process_exe "$pid")"
-  same_exe "$exe" "$want_exe" || return 1
   start="$(process_starttime "$pid" 2>/dev/null || true)"
-  [[ -n "$start" && "$start" == "$want_start" ]]
+  if [[ -n "$start" && "$start" != "$want_start" ]]; then return 1; fi
+  if [[ -n "$exe" ]] && ! same_exe "$exe" "$want_exe"; then return 1; fi
+  [[ -n "$exe" && -n "$start" ]] || return 3
+  return 0
 }
 
 # True when `$WORK` still owns a live process: pidfile + identity match
@@ -168,10 +183,12 @@ work_tracks_live_spiced() {
 # Refuse a second launch before truncating the log or replacing ownership
 # records. Stale/dead/recycled PID files may relaunch.
 refuse_if_already_running() {
-  work_tracks_live_spiced || return 0
-  local pid
+  local rc=0 pid
+  work_tracks_live_spiced || rc=$?
+  (( rc != 1 )) || return 0
   pid="$(cat "$(pidfile)")"
-  die "work directory already tracks live pid ${pid}; refusing to launch a second instance"
+  (( rc != 0 )) || die "work directory already tracks live pid ${pid}; refusing to launch a second instance"
+  die "work directory records pid ${pid}, which still runs but whose identity cannot be read, so it may be the spiced launched here; check it with ps -p ${pid}, and run cleanup once it has exited"
 }
 
 # Resolve `--work` after creating it. `cmd_launch` then cds to `$WORK`; a
@@ -416,18 +433,26 @@ PY
 
 # Dies unless --http is one IPv4 address and port, and the spiced launch recorded in
 # WORK still runs and holds the listening socket there: then every answer from
-# HTTP_ADDR comes from it. WHEN names the step, for the message.
+# HTTP_ADDR comes from it. WHEN names the step, for the message. Sets
+# LAUNCHED_IDENTITY; given an earlier one as EXPECT, the record must still name that
+# same process, since a cleanup and a new launch in between would pass both checks.
 require_launched_listener() {
-  local when="$1" pid want_pid want_exe want_start
+  local when="$1" expect="${2:-}" pid want_pid want_exe want_start rc=0
   [[ "$HTTP_ADDR" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ && "${HTTP_ADDR%:*}" != "0.0.0.0" ]] || \
     die "--http must name one IPv4 address and port, such as 127.0.0.1:18090, not ${HTTP_ADDR}"
   pid="$(cat "$(pidfile)" 2>/dev/null || true)"
   [[ -n "$pid" && -f "$(identityfile)" ]] || die "no launched spiced is recorded in ${WORK} ${when}"
   IFS=$'\t' read -r want_pid want_exe want_start <"$(identityfile)"
-  [[ "$pid" == "$want_pid" ]] && process_matches_identity "$pid" "$want_exe" "$want_start" || \
-    die "spiced pid ${pid} is no longer the launched process ${when}"
+  [[ "$pid" == "$want_pid" ]] || die "spiced pid ${pid} is no longer the launched process ${when}"
+  if [[ -n "$expect" && "$expect" != "${want_pid}"$'\t'"${want_exe}"$'\t'"${want_start}" ]]; then
+    die "another launch replaced spiced pid ${expect%%$'\t'*} in ${WORK} ${when}, so the answers may come from two processes"
+  fi
+  process_matches_identity "$pid" "$want_exe" "$want_start" || rc=$?
+  (( rc != 3 )) || die "the identity of spiced pid ${pid} cannot be read ${when}, so its answers cannot be tied to the launched spiced"
+  (( rc == 0 )) || die "spiced pid ${pid} is no longer the launched process ${when}"
   owns_listener "$pid" "$HTTP_ADDR" || \
     die "spiced pid ${pid} does not hold the listening socket on ${HTTP_ADDR} ${when}, so another process answered there; stop that process, or launch on another --http"
+  LAUNCHED_IDENTITY="${want_pid}"$'\t'"${want_exe}"$'\t'"${want_start}"
 }
 
 wait_ready() {
@@ -500,9 +525,10 @@ cmd_doctor() {
   local want_pid want_exe want_start
   IFS=$'\t' read -r want_pid want_exe want_start <"$identf"
   [[ "$pid" == "$want_pid" ]] || die "pidfile ${pid} does not match identity ${want_pid}"
-  if ! process_matches_identity "$pid" "$want_exe" "$want_start"; then
-    die "pid ${pid} is not the launched spiced (exe/starttime mismatch); refusing to accept"
-  fi
+  local id_rc=0
+  process_matches_identity "$pid" "$want_exe" "$want_start" || id_rc=$?
+  (( id_rc != 3 )) || die "the identity of pid ${pid} cannot be read, so it cannot be told from the launched spiced; refusing to accept"
+  (( id_rc == 0 )) || die "pid ${pid} is not the launched spiced (exe/starttime mismatch); refusing to accept"
   require_launched_listener "at doctor"
   local exe
   exe="$(process_exe "$pid")"
@@ -909,6 +935,7 @@ cmd_drive() {
     die "--work --http --evidence --label are required"
   require_work
   require_launched_listener "before drive"
+  local started="$LAUNCHED_IDENTITY"
   local ev="${EVIDENCE}/${LABEL}"
   mkdir -p "$ev"
   : >"${ev}/summary.txt"
@@ -1023,8 +1050,8 @@ cmd_drive() {
   echo "empty datasets: $(summarize_datasets "${ev}/datasets-empty.json")" | tee -a "${ev}/summary.txt"
 
   cp "$(logfile)" "${ev}/spiced.log"
-  if ! ( require_launched_listener "after drive" ); then
-    echo "rejected=the launched spiced exited, changed, or released ${HTTP_ADDR} during drive" >>"${ev}/summary.txt"
+  if ! ( require_launched_listener "after drive" "$started" ); then
+    echo "rejected=the spiced drive started with exited, was replaced, or released ${HTTP_ADDR} during drive" >>"${ev}/summary.txt"
     die "the evidence in ${ev} is not from the launched spiced"
   fi
   echo "drive complete ${ev}"
@@ -1049,9 +1076,10 @@ cmd_cleanup() {
       local bin
       bin="$(cat "$(binfile)" 2>/dev/null || true)"
       same_exe "$bin" "$want_exe" || die "identity exe ${want_exe} does not match $(binfile); refusing to signal pid ${pid}"
-      if ! process_matches_identity "$pid" "$want_exe" "$want_start"; then
-        die "pid ${pid} is not the launched spiced (exe/starttime mismatch); refusing to signal"
-      fi
+      local id_rc=0
+      process_matches_identity "$pid" "$want_exe" "$want_start" || id_rc=$?
+      (( id_rc != 3 )) || die "the identity of pid ${pid} cannot be read, so it may be the launched spiced; refusing to signal it. Its run files stay in ${WORK}; check it with ps -p ${pid}"
+      (( id_rc == 0 )) || die "pid ${pid} is not the launched spiced (exe/starttime mismatch); refusing to signal"
       kill -TERM "$pid" 2>/dev/null || true
       local i
       for i in $(seq 1 40); do

@@ -64,7 +64,7 @@ run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
   stop; local dir=$W/$1 rc code deadline=$((SECONDS + 60))
   curl -q --noproxy '*' -s -o /dev/null --max-time 2 "127.0.0.1:$HP/"; rc=$?
   [ $rc = 7 ] || { echo "(port $HP already answers (curl exit $rc); set HP to a free port)"; return 1; }
-  ( cd "$dir" && { [ -z "${SPICED_LOG:-}" ] || export SPICED_LOG="$SPICED_LOG,runtime::http=info"; } \
+  ( cd "$dir" && { [ -z "${SPICED_LOG+set}" ] || export SPICED_LOG="${SPICED_LOG:+$SPICED_LOG,}runtime::http=info"; } \
     && TZ=$SPICED_TZ exec "$SPICED" --http 127.0.0.1:$HP --flight 127.0.0.1:$FP --metrics 127.0.0.1:$((HP+1000)) > spiced.log 2>&1 ) &
   PID=$!
   while [ $SECONDS -lt $deadline ]; do

@@ -31,41 +31,59 @@ track_child() {
   LAUNCH_SUBSHELL="$BASH_SUBSHELL"
   LAUNCH_CHILDREN="${LAUNCH_CHILDREN}$1|${start}"$'\n'
 }
-child_alive() {
-  [[ -n "$2" && "$(process_stat_field "$1" 0)" != "Z" && "$(process_stat_field "$1" 19)" == "$2" ]]
+# 0 while PID runs with start time START; 1 once it has exited or the pid names another
+# process; 3 while it runs but its start time cannot be read.
+child_state() {
+  local got
+  process_gone "$1" && return 1
+  got="$(process_stat_field "$1" 19)"
+  [[ -n "$got" ]] || return 3
+  [[ "$got" == "$2" ]] || return 1
+  return 0
 }
 # Stops what a failed launch started (TERM, then KILL) and removes its run files. A
 # child it cannot stop keeps its files, so cleanup can try again. Runs only in the
 # shell that launched: a die inside $(...) leaves it to that shell.
 rollback_launch() {
   [[ -n "$LAUNCH_CHILDREN" && "$BASH_SUBSHELL" == "$LAUNCH_SUBSHELL" ]] || return 0
-  local entry pid start i survived="" unverified=""
+  local entry pid start i state survived="" unverified=""
   while IFS= read -r entry; do
     [[ -n "$entry" ]] || continue
     pid="${entry%%|*}"
     start="${entry#*|}"
     if [[ -z "$start" ]]; then
       # Its start time could not be read, so it cannot be told from a reused pid.
-      if kill -0 "$pid" 2>/dev/null && [[ "$(process_stat_field "$pid" 0)" != "Z" ]]; then
-        unverified="$unverified $pid"
-      fi
+      process_gone "$pid" || unverified="$unverified $pid"
       continue
     fi
-    child_alive "$pid" "$start" || continue
-    kill "$pid" 2>/dev/null || true
-    for i in $(seq 1 20); do
-      child_alive "$pid" "$start" || break
-      sleep 0.25
-    done
-    if child_alive "$pid" "$start"; then
-      kill -KILL "$pid" 2>/dev/null || true
-      sleep 0.5
-      child_alive "$pid" "$start" && survived="$survived $pid"
+    state=0
+    child_state "$pid" "$start" || state=$?
+    if (( state == 0 )); then
+      kill "$pid" 2>/dev/null || true
+      for i in $(seq 1 20); do
+        state=0
+        child_state "$pid" "$start" || state=$?
+        (( state == 0 )) || break
+        sleep 0.25
+      done
     fi
+    if (( state == 0 )); then
+      kill -KILL "$pid" 2>/dev/null || true
+      for i in $(seq 1 20); do
+        state=0
+        child_state "$pid" "$start" || state=$?
+        (( state == 0 )) || break
+        sleep 0.25
+      done
+    fi
+    case "$state" in
+      0) survived="$survived $pid" ;;
+      3) unverified="$unverified $pid" ;;
+    esac
   done <<< "$LAUNCH_CHILDREN"
   LAUNCH_CHILDREN=""
   if [[ -n "$unverified" ]]; then
-    echo "error: launch could not read the start time of pid(s)$unverified, so it did not signal them; check them with ps -p" >&2
+    echo "error: launch cannot tell whether pid(s)$unverified, which it started, still run (their start time cannot be read); its run files stay in $WORK, so check them with ps -p and run cleanup --work $WORK" >&2
   fi
   if [[ -n "$survived" ]]; then
     echo "error: launch could not stop pid(s)$survived; run cleanup --work $WORK" >&2
@@ -182,9 +200,24 @@ identity_in_record() {
 
 # Stops PID if CHECK (identity_matches or source_identity_matches) accepts it, checking
 # again before SIGKILL, so only a process verified at that moment is signalled.
-# Gone, or an unreaped zombie (kill -0 still succeeds for state Z).
+# Whether a process with PID exists, whoever owns it. `kill -0` also fails for a process
+# this user may not signal, which is no proof that it exited.
+process_listed() {
+  if [[ -d /proc/self ]]; then
+    [[ -e "/proc/$1" ]]
+  else
+    [[ "$(ps -p "$1" -o pid= 2>/dev/null | tr -d ' ')" == "$1" ]]
+  fi
+}
+
+# Gone (no process has the pid), or an unreaped zombie (kill -0 still succeeds for state Z).
 process_gone() {
-  [[ -z "$1" ]] || ! kill -0 "$1" 2>/dev/null || [[ "$(process_stat_field "$1" 0)" == "Z" ]]
+  [[ -n "$1" ]] || return 0
+  if kill -0 "$1" 2>/dev/null; then
+    [[ "$(process_stat_field "$1" 0)" == "Z" ]]
+  else
+    ! process_listed "$1"
+  fi
 }
 
 # TERM, then KILL, each only while CHECK (identity_matches or source_identity_matches)
@@ -534,9 +567,9 @@ cmd_launch() {
 
   local log
   log="$(logfile)"
-  # spiced logs its version and runtime-http the bind at info; a caller's SPICED_LOG
-  # must not hide either.
-  (cd "$WORK" && { [[ -z "${SPICED_LOG:-}" ]] || export SPICED_LOG="$SPICED_LOG,spiced=info,runtime::http=info"; } \
+  # spiced logs its version and runtime-http the bind at info; a caller's SPICED_LOG,
+  # even an empty one, must not hide either.
+  (cd "$WORK" && { [[ -z "${SPICED_LOG+set}" ]] || export SPICED_LOG="${SPICED_LOG:+$SPICED_LOG,}spiced=info,runtime::http=info"; } \
     && exec "$SPICED" --telemetry-enabled=false \
     --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" . \
     > "$log" 2>&1) &

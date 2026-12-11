@@ -138,8 +138,28 @@ http_addr_ok() {
   [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ && "${1%:*}" != "0.0.0.0" ]]
 }
 
+# The start time of PID (/proc on Linux, ps otherwise); empty once it has exited.
+proc_start() {
+  local stat rest
+  if [[ -d /proc/self ]]; then
+    stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 0
+    rest="${stat##*) }"
+    set -- $rest
+    printf '%s\n' "${20:-}"
+  else
+    TZ=UTC LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | awk 'NF {$1 = $1; print}' || true
+  fi
+}
+
+# Whether the spiced this run started still runs: PID with the start time recorded at
+# launch. Once bash has reaped it, its pid can name an unrelated process.
+spiced_running() {
+  [[ -n "$PID" && -n "$PID_START" && "$(proc_start "$PID")" == "$PID_START" ]] && kill -0 "$PID" 2>/dev/null
+}
+
 URL=""
 PID=""
+PID_START=""
 if [[ "${1:-}" == "--url" ]]; then
   URL="${2:?--url needs a value}"
 else
@@ -190,8 +210,13 @@ datasets:
           row_id: [id]
 YAML
   cleanup() {
-    if [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null; then
-      kill "$PID"; wait "$PID" 2>/dev/null || true
+    if spiced_running; then
+      kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true
+    elif [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null && [[ -z "$(proc_start "$PID")" || -z "$PID_START" ]]; then
+      # Something runs as PID, and without its start time it cannot be told from the
+      # spiced started here: leave it, and its files, for the caller.
+      echo "warning: cannot tell whether pid $PID is the spiced this run started, so it was not stopped and $WORK_DIR stays; check it with ps -p $PID" >&2
+      return
     fi
     if [[ "$OWN_WORK_DIR" == 1 && "${KEEP:-0}" != 1 ]]; then rm -rf "$WORK_DIR"; fi
   }
@@ -205,6 +230,7 @@ YAML
     --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" . \
     > "$WORK_DIR/spiced.log" 2>&1) &
   PID=$!
+  PID_START="$(proc_start "$PID")"
   URL="http://$HTTP_ADDR"
   echo "binary: $("$SPICED" --version 2>/dev/null | head -1)"
   echo "binary_path: $SPICED"
@@ -213,8 +239,9 @@ YAML
   ready=0
   deadline=$((SECONDS + 90))
   while (( SECONDS < deadline )); do
-    kill -0 "$PID" 2>/dev/null || { echo "spiced exited"; tail -n 40 "$WORK_DIR/spiced.log"; exit 1; }
-    if [[ "$(curl -q --noproxy '*' -s --max-time 2 "$URL/v1/ready" || true)" == "ready" ]]; then ready=1; break; fi
+    spiced_running || { echo "spiced exited"; tail -n 40 "$WORK_DIR/spiced.log"; exit 1; }
+    # Ready only on a whole answer: curl exit 0, HTTP 200, body `ready`.
+    if out="$(curl -q --noproxy '*' -s --max-time 2 -w '\n%{http_code}' "$URL/v1/ready")" && [[ "$out" == $'ready\n200' ]]; then ready=1; break; fi
     sleep 1
   done
   [[ $ready == 1 ]] || { echo "not ready after 90s"; tail -n 40 "$WORK_DIR/spiced.log"; exit 1; }
@@ -314,7 +341,7 @@ compare() {
   local label="$1"
   local left="$2"
   local right="$3"
-  if [[ "$left" == "$right" && -n "$left" && "$left" != "0" ]]; then
+  if [[ "$left" == "$right" && -n "$left" && "$left" != error:* ]]; then
     printf 'compare | %s | MATCH %s\n' "$label" "$left"
   else
     printf 'compare | %s | MISMATCH %s vs %s\n' "$label" "${left:-<none>}" "${right:-<none>}"
@@ -357,7 +384,7 @@ else
   search_case 'title:(spice OR runtime) -title:draft' 'title:(spice OR runtime) -title:draft' '1,3,6'
 fi
 
-if [[ -n "$PID" ]] && ! { kill -0 "$PID" 2>/dev/null && owns_listener "$PID" "$HTTP_ADDR"; }; then
+if [[ -n "$PID" ]] && ! { spiced_running && owns_listener "$PID" "$HTTP_ADDR"; }; then
   echo "result | FAIL spiced pid $PID exited or released $HTTP_ADDR during the run, so the answers above may not be its own"
   exit 1
 fi

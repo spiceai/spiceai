@@ -46,7 +46,7 @@ Start only this instance, with logs and a pidfile under `$WORK_DIR`:
 
 `--spiced` and `--work` may be relative to the caller's directory. The helper canonicalizes both to absolute paths before changing to `$WORK_DIR` (so `logfile` / `pidfile` do not become `$WORK_DIR/$WORK_DIR/...`), and writes the binary path to `$WORK_DIR/spiced.binary`.
 
-A second `launch` on the same `--work` is refused when that directory still tracks a live process (`spiced.pid` plus `spiced.identity` still match pid, executable, and starttime). The existing log, pidfile, and identity stay in place so `cleanup` can still stop the first instance. A dead or recycled PID may relaunch.
+A second `launch` on the same `--work` is refused when that directory still tracks a live process (`spiced.pid` plus `spiced.identity` still match pid, executable, and starttime), or a running pid whose executable or start time cannot be read. The existing log, pidfile, and identity stay in place so `cleanup` can still stop the first instance. A dead or recycled PID may relaunch.
 
 Exact process command the helper runs (cwd is `$WORK_DIR`, so `file:` paths resolve; `$SPICED` is already absolute):
 
@@ -78,7 +78,7 @@ Doctor requires all of:
 
 - `$WORK_DIR/spiced.identity` still names the pid in `$WORK_DIR/spiced.pid` (pid, executable, and start time: `/proc/<pid>` on Linux, `ps` and `lsof` without procfs). A missing identity, a reused PID, or a starttime/exe mismatch is refused even when `--spiced` is omitted
 - when `--spiced` is supplied, that path must be the same executable the identity recorded
-- that pid holds the listening socket on `--http` (`/proc/net/tcp` on Linux, `lsof` on macOS), which must be one IPv4 address and port. `launch` checks this once `/v1/ready` answers, and `drive` before it starts and after it ends; a `drive` that fails the second check writes `rejected=` to `summary.txt` and exits 1
+- that pid holds the listening socket on `--http` (`/proc/net/tcp` on Linux, `lsof` on macOS), which must be one IPv4 address and port. `launch` checks this once `/v1/ready` answers, and `drive` before it starts and after it ends, when the record must still name the process `drive` started with; a `drive` that fails the second check writes `rejected=` to `summary.txt` and exits 1
 - `GET /v1/ready` is reachable (200 `ready` on a clean launch; after an expected Error the helper reports the 503 and still requires HTTP). A transport failure is refused.
 - `GET /v1/datasets?status=true` lists `csv_fed`, `csv_acc`, `json_fed`, `json_acc`, `json_array_fed`, `json_array_acc`, `json_ptr_fed`, `json_ptr_acc`
 
@@ -148,7 +148,7 @@ Each side runs in a subshell. An `EXIT` trap installed before launch always runs
 .agents/skills/verify-spiced-file-connector/helpers/verify-file-connector.sh cleanup --work "$WORK_DIR"
 ```
 
-Sends `TERM` (then `KILL` if needed) only to the pid in `$WORK_DIR/spiced.pid` when `$WORK_DIR/spiced.identity` still names that same process (pid, executable, and start time, as above). An unreaped zombie (state `Z`) is stopped: `kill -0` still succeeds, but its executable is gone, so cleanup treats `Z` as gone instead of an ownership change. An unreadable process state is not treated as terminated. Refuses to signal when ownership cannot be established. Removes the work dir's runtime scratch (pidfile, identity, `.spice/`). Leaves `$EVIDENCE_DIR` untouched. If the pid still runs after `KILL`, cleanup fails and keeps its run files, so it can be run again.
+Sends `TERM` (then `KILL` if needed) only to the pid in `$WORK_DIR/spiced.pid` when `$WORK_DIR/spiced.identity` still names that same process (pid, executable, and start time, as above). An unreaped zombie (state `Z`) is stopped: `kill -0` still succeeds, but its executable is gone, so cleanup treats `Z` as gone instead of an ownership change. An unreadable process state is not treated as terminated. A pid counts as exited only when no process has it (or it is a zombie): `kill -0` also fails for a process this user may not signal. Refuses to signal, and keeps the run files, when ownership cannot be established. Removes the work dir's runtime scratch (pidfile, identity, `.spice/`). Leaves `$EVIDENCE_DIR` untouched. If the pid still runs after `KILL`, cleanup fails and keeps its run files, so it can be run again.
 
 ## Helpers
 

@@ -64,7 +64,7 @@ Never `pkill -f`. Teardown is `cleanup`.
   --spiced target/debug/spiced
 ```
 
-Doctor requires the pid/identity still match, that pid to hold the listening socket on `--http` (`/proc/net/tcp` on Linux, `lsof` on macOS), `/health` reachable, and `GET /v1/datasets?status=true` listing `nation` with a non-empty `error_message`. `launch` checks the socket once `/health` answers and after the error appears, and `drive` before and after it reads the status; `--http` must be one IPv4 address and port.
+Doctor requires the pid/identity still match, that pid to hold the listening socket on `--http` (`/proc/net/tcp` on Linux, `lsof` on macOS), `/health` reachable, and `GET /v1/datasets?status=true` listing `nation` with a non-empty `error_message`. `launch` checks the socket once `/health` answers and after the error appears, and `drive` before and after it reads the status and after it scans the log, each time requiring the process `drive` started with; a `drive` that fails the last check writes `rejected=` to `$LABEL-summary.txt` and exits 1. `--http` must be one IPv4 address and port.
 
 ### 3. Drive
 
@@ -90,7 +90,7 @@ A build with the redaction keeps the canary out of both while `error_message` st
 .agents/skills/verify-secret-error-redaction/helpers/verify-secret-error-redaction.sh cleanup --work "$WORK_DIR"
 ```
 
-Sends `TERM` to the recorded pid, waits, then `KILL` if needed. Does not `pkill -f`.
+Sends `TERM` to the recorded pid, waits, then `KILL` if needed, each only while the pid's executable and start time match the launch record. A pid counts as exited only when no process has it (or it is a zombie): `kill -0` also fails for a process this user may not signal. A pid whose identity cannot be read is not signalled, and its run files stay. Does not `pkill -f`.
 
 ## Check one binary
 
