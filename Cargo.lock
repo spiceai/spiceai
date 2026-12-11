@@ -20739,6 +20739,7 @@ dependencies = [
  "futures",
  "http 1.4.1",
  "humantime",
+ "indexmap 2.14.0",
  "insta",
  "keyring",
  "libc",
