@@ -778,11 +778,25 @@ fn internal_endpoint_resolving(
 
 /// Logged when an instance serves `PublisherService` over cluster mTLS but
 /// names no address for it ([`internal_endpoint`]): its certificate names no
-/// host other instances could dial.
+/// host other instances could dial, of those [`internal_endpoint`] tries for
+/// `bind_address` and `advertise_address` (`--node-advertise-address`).
 #[must_use]
-pub fn unnamed_publisher_message(bind_address: std::net::SocketAddr) -> String {
+pub fn unnamed_publisher_message(
+    bind_address: std::net::SocketAddr,
+    advertise_address: Option<&str>,
+) -> String {
+    let unnamed = match advertise_address.filter(|host| !host.is_empty()) {
+        Some(host) => {
+            format!("its cluster certificate does not name `--node-advertise-address` '{host}'")
+        }
+        None if bind_address.ip().is_unspecified() => "its cluster certificate names neither this host's name nor an address that name resolves to, of the bind address's family and not a loopback address".to_string(),
+        None => format!(
+            "its cluster certificate names neither the bind address {} nor a name of this host that resolves to it",
+            bind_address.ip()
+        ),
+    };
     format!(
-        "Other instances cannot send staged batches to this instance's internal port {bind_address}, so the datasets it writes take no rows staged elsewhere: its cluster certificate names neither `--node-advertise-address`, nor the bind address, nor this host's name, nor an address that name resolves to. Set `--node-advertise-address` to a host the certificate names, or issue the certificate for this host with `spice cluster tls add`."
+        "Other instances cannot send staged batches to this instance's internal port {bind_address}, so the datasets it writes take no rows staged elsewhere: {unnamed}. Set `--node-advertise-address` to a host the certificate names, or issue the certificate for that host with `spice cluster tls add`."
     )
 }
 
@@ -1589,9 +1603,28 @@ pub(crate) mod tests {
 
     #[test]
     fn an_unnamed_publisher_message_says_what_to_set() {
+        let fix = "Set `--node-advertise-address` to a host the certificate names, or issue the certificate for that host with `spice cluster tls add`.";
         assert_eq!(
-            unnamed_publisher_message("0.0.0.0:50052".parse().expect("address")),
-            "Other instances cannot send staged batches to this instance's internal port 0.0.0.0:50052, so the datasets it writes take no rows staged elsewhere: its cluster certificate names neither `--node-advertise-address`, nor the bind address, nor this host's name, nor an address that name resolves to. Set `--node-advertise-address` to a host the certificate names, or issue the certificate for this host with `spice cluster tls add`."
+            unnamed_publisher_message("0.0.0.0:50052".parse().expect("address"), None),
+            format!(
+                "Other instances cannot send staged batches to this instance's internal port 0.0.0.0:50052, so the datasets it writes take no rows staged elsewhere: its cluster certificate names neither this host's name nor an address that name resolves to, of the bind address's family and not a loopback address. {fix}"
+            )
+        );
+        // An empty advertise address is no advertise address.
+        assert_eq!(
+            unnamed_publisher_message("10.0.0.7:50052".parse().expect("address"), Some("")),
+            format!(
+                "Other instances cannot send staged batches to this instance's internal port 10.0.0.7:50052, so the datasets it writes take no rows staged elsewhere: its cluster certificate names neither the bind address 10.0.0.7 nor a name of this host that resolves to it. {fix}"
+            )
+        );
+        assert_eq!(
+            unnamed_publisher_message(
+                "127.0.0.1:50052".parse().expect("address"),
+                Some("writer.example")
+            ),
+            format!(
+                "Other instances cannot send staged batches to this instance's internal port 127.0.0.1:50052, so the datasets it writes take no rows staged elsewhere: its cluster certificate does not name `--node-advertise-address` 'writer.example'. {fix}"
+            )
         );
     }
 
@@ -1680,6 +1713,16 @@ pub(crate) mod tests {
             }),
             None,
             "this host's name resolving elsewhere does not reach a listener on one address"
+        );
+
+        // A wildcard listener is not named by a loopback address, even one
+        // the certificate names and this host's name resolves to.
+        let loopback = config("by-loopback", &["127.0.0.1"], &wildcard);
+        assert_eq!(
+            internal_endpoint_resolving(&loopback, true, |_, port| {
+                vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)]
+            }),
+            None,
         );
 
         // The certificate names this host's second address, not its first.

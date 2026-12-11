@@ -259,7 +259,10 @@ pub async fn start_internal_publisher_server(
         if rt.publisher_endpoint().is_none() {
             tracing::warn!(
                 "{}",
-                crate::staged_ingest::unnamed_publisher_message(bind_address)
+                crate::staged_ingest::unnamed_publisher_message(
+                    bind_address,
+                    cluster.node_advertise_address()
+                )
             );
         }
     } else {
