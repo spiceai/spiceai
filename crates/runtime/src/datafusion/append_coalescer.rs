@@ -418,8 +418,9 @@ fn same_provider(a: &Arc<dyn TableProvider>, b: &Arc<dyn TableProvider>) -> bool
 /// writes it to `table` ([`as_written`]), so a column the table widens counts
 /// at its width and one the append lacks as the nulls written for it. An
 /// append written alone before it is sized, because it has more rows than a
-/// member may bring or a batch does not convert, is counted larger than any
-/// group, which it never joins.
+/// member may bring, its buffers alone pass a member's share, or a batch does
+/// not convert, is counted larger than any group, which it never joins: so
+/// measuring an append never converts or walks more than a member's share.
 pub(crate) fn measure_append(
     grouping: &AppendGrouping,
     table: &Schema,
@@ -430,7 +431,11 @@ pub(crate) fn measure_append(
         bytes: usize::MAX,
     };
     let rows: usize = data.iter().map(RecordBatch::num_rows).sum();
-    if rows > MEMBER_MAX_ROWS {
+    let buffers = data
+        .iter()
+        .map(RecordBatch::get_array_memory_size)
+        .fold(0, usize::saturating_add);
+    if rows > MEMBER_MAX_ROWS || buffers > MEMBER_MAX_BYTES {
         return alone();
     }
     let Some(written) = data
@@ -576,7 +581,7 @@ fn view_value_bytes(column: &ArrayRef) -> usize {
             let (start, len) = offset_range(map.value_offsets());
             columns_view_bytes(map.entries().slice(start, len).columns())
         }
-        DataType::Dictionary(_, _) => dictionary_view_bytes(column.as_any_dictionary()),
+        DataType::Dictionary(_, _) => dictionary_view_bytes(column),
         // Unions, list views and run-end encoded arrays: every value their
         // children hold, once.
         _ => column
@@ -597,23 +602,36 @@ fn columns_view_bytes(columns: &[ArrayRef]) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-/// [`view_value_bytes`] of a dictionary, counted once per row that holds its
-/// values: a string or binary value once for each key that points at it, and
-/// nested values once each.
-fn dictionary_view_bytes(dictionary: &dyn arrow::array::AnyDictionaryArray) -> u64 {
-    use arrow::array::AsArray;
+/// [`view_value_bytes`] of a dictionary `column`, counted once per row that
+/// holds its values: a string or binary value once for each key that points
+/// at it, read from the key and view buffers as they are, and nested values
+/// once each.
+fn dictionary_view_bytes(column: &ArrayRef) -> u64 {
+    use arrow::array::{AsArray, downcast_dictionary_array};
     use arrow::datatypes::DataType;
-    let values = dictionary.values();
-    let lengths: Vec<u32> = match values.data_type() {
-        DataType::Utf8View => values.as_string_view().lengths().collect(),
-        DataType::BinaryView => values.as_binary_view().lengths().collect(),
-        _ => return sized(view_value_bytes(values)),
-    };
-    dictionary
-        .normalized_keys()
-        .into_iter()
-        .map(|key| lengths.get(key).copied().map_or(0, u64::from))
-        .fold(0, u64::saturating_add)
+    downcast_dictionary_array!(
+        column => {
+            let values = column.values();
+            let views = match values.data_type() {
+                DataType::Utf8View => values.as_string_view().views(),
+                DataType::BinaryView => values.as_binary_view().views(),
+                _ => return sized(view_value_bytes(values)),
+            };
+            column
+                .keys()
+                .iter()
+                .map(|key| {
+                    key.and_then(arrow::datatypes::ArrowNativeType::to_usize)
+                        .and_then(|key| views.get(key))
+                        // A view's low 32 bits are its value's length.
+                        .map_or(0, |view| {
+                            u64::try_from(view & u128::from(u32::MAX)).unwrap_or(0)
+                        })
+                })
+                .fold(0, u64::saturating_add)
+        }
+        _ => 0
+    )
 }
 
 /// The start and length of the child values a list's or map's offsets cover.

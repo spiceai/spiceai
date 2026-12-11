@@ -3656,11 +3656,14 @@ impl DataFusion {
         // An append that does not find the turn idle is measured first, holding
         // no turn, and then looks for the turn again and queues with no wait in
         // between: so appends queue in the order they found the turn, and no
-        // write of the dataset waits on a measurement.
+        // write of the dataset waits on a measurement. Measured, it is written in
+        // a group even if it now finds the turn idle, which holds the turn
+        // until its update is published, so an append that met another is never
+        // published after a later one.
         let mut measured = None;
         let (mut turn, measured) = loop {
             let turn = match queue.try_take_turn() {
-                Some(append_coalescer::FreeTurn::Idle(turn)) => {
+                Some(append_coalescer::FreeTurn::Idle(turn)) if measured.is_none() => {
                     let result = self
                         .insert_alone(table_provider, schema, data, overwrite)
                         .await;
@@ -3670,7 +3673,10 @@ impl DataFusion {
                         .map(|()| Written::Alone)
                         .map_err(|failure| insert_error(table_reference, failure));
                 }
-                Some(append_coalescer::FreeTurn::Behind(turn)) => Some(turn),
+                Some(
+                    append_coalescer::FreeTurn::Idle(turn)
+                    | append_coalescer::FreeTurn::Behind(turn),
+                ) => Some(turn),
                 None => None,
             };
             if let Some(measured) = measured.take() {
