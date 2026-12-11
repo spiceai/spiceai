@@ -26,6 +26,28 @@ die() { echo "error: $*" >&2; exit 1; }
 # and released on exit (the dispatch and compare set the EXIT traps).
 LOCK_DIR=""
 LOCK_SUBSHELL=""
+
+# The side work directories compare (and check) created, one per line. They are removed
+# at exit only when the whole command passed, verdict included, unless KEEP=1; a failed
+# run keeps them, with the full log of each side.
+SIDE_WORKS=""
+finish_side_works() {
+  local status="$1" w
+  [[ -n "$SIDE_WORKS" && "$BASH_SUBSHELL" == 0 ]] || return 0
+  if (( status == 0 )) && [[ "${KEEP:-0}" != 1 ]]; then
+    while IFS= read -r w; do
+      [[ -n "$w" && -d "$w" ]] && rm -rf "$w"
+    done <<<"$SIDE_WORKS"
+  else
+    echo "kept the work directories:$(printf ' %s' $SIDE_WORKS)" >&2
+  fi
+  SIDE_WORKS=""
+}
+on_exit() {
+  local status=$?
+  unlock_work
+  finish_side_works "$status"
+}
 lock_work() {
   local lock="${WORK}/.helper.lock" holder
   if ! mkdir "$lock" 2>/dev/null; then
@@ -152,6 +174,7 @@ process_state() {
 # recycled PID. An unreadable state is not proof of termination.
 process_is_stopped() {
   local pid="$1"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
   kill -0 "$pid" 2>/dev/null || { process_listed "$pid" && return 1; return 0; }
   local state
   state="$(process_state "$pid")"
@@ -200,16 +223,19 @@ process_matches_identity() {
 
 # Whether `$WORK` still tracks a live spiced, as process_matches_identity answers for the
 # pid file's pid: 0 tracks it; 1 no pid file, or its pid has exited or names another
-# process; 3 its pid runs but cannot be told from the spiced launched here, including
-# when no identity names it (a launch stopped before it wrote one).
+# process; 3 the pid file cannot be read or names no pid, or its pid runs but cannot be
+# told from the spiced launched here, including when no identity names it (a launch
+# stopped before it wrote one).
 work_tracks_live_spiced() {
   local pf identf
   pf="$(pidfile)"
   identf="$(identityfile)"
-  [[ -f "$pf" ]] || return 1
+  [[ -e "$pf" ]] || return 1
   local pid want_pid want_exe want_start
-  pid="$(cat "$pf")"
-  [[ -n "$pid" ]] && ! process_is_stopped "$pid" || return 1
+  # Called in an `||` list, where errexit is off: a failed read must not pass as no pid.
+  pid="$(cat "$pf" 2>/dev/null)" || return 3
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 3
+  ! process_is_stopped "$pid" || return 1
   [[ -f "$identf" ]] || return 3
   IFS=$'\t' read -r want_pid want_exe want_start <"$identf"
   [[ "$pid" == "$want_pid" ]] || return 3
@@ -222,7 +248,8 @@ refuse_if_already_running() {
   local rc=0 pid
   work_tracks_live_spiced || rc=$?
   (( rc != 1 )) || return 0
-  pid="$(cat "$(pidfile)")"
+  pid="$(cat "$(pidfile)" 2>/dev/null || true)"
+  [[ "$pid" =~ ^[0-9]+$ ]] || die "$(pidfile) cannot be read or names no pid, so launch cannot tell whether a spiced from an earlier launch still runs; check it, and run cleanup"
   (( rc != 0 )) || die "work directory already tracks live pid ${pid}; refusing to launch a second instance"
   die "work directory records pid ${pid}, which still runs and cannot be told from the spiced launched here (its identity is missing or cannot be read); check it with ps -p ${pid}, and run cleanup once it has exited"
 }
@@ -540,10 +567,14 @@ cmd_launch() {
   METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:$(free_port)}"
   require_local_http_addr
   : >"$(logfile)"
-  # Resolve `file:` paths and the spicepod from the work directory.
+  rm -f "${WORK}/spiced.version"
+  # Resolve `file:` paths and the spicepod from the work directory. spiced logs its
+  # version at info, which a SPICED_LOG from the caller, even an empty one, must not hide.
+  # (No quote marks in comments inside the substitution: bash 3.2 reads them as quotes.)
   local pid
   pid="$(
     cd "$WORK" || exit 1
+    { [[ -z "${SPICED_LOG+set}" ]] || export SPICED_LOG="${SPICED_LOG:+$SPICED_LOG,}spiced=info"; }
     nohup "$SPICED" --telemetry-enabled=false \
       --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" \
       . >"$(logfile)" 2>&1 &
@@ -556,7 +587,26 @@ cmd_launch() {
   printf '%s\n' "$FLIGHT_ADDR" >"${WORK}/flight.addr"
   echo "started pid=${pid} http=${HTTP_ADDR} flight=${FLIGHT_ADDR} log=$(logfile)"
   wait_ready
+  # The version as the running spiced reported it, not a later --version of a path that
+  # may since name another build.
+  local banner
+  banner="$(sed -n 's/.*Starting runtime \(.*\)$/\1/p' "$(logfile)" | head -n 1)"
+  startup_version "$banner" >"${WORK}/spiced.version"
   unlock_work
+}
+
+# The version and allocator from what follows "Starting runtime " in spiced's first
+# line: "VERSION", or "VERSION (allocator: NAME)" for a build with an allocator other
+# than its default. Prints version= and allocator= lines.
+startup_version() {
+  local banner="$1"
+  if [[ -z "$banner" ]]; then
+    printf 'version=unknown: no startup line in spiced.log\nallocator=unknown\n'
+  elif [[ "$banner" =~ ^(.+)\ \(allocator:\ ([^()]+)\)$ ]]; then
+    printf 'version=%s\nallocator=%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  else
+    printf 'version=%s\nallocator=default\n' "$banner"
+  fi
 }
 
 cmd_doctor() {
@@ -989,12 +1039,11 @@ cmd_drive() {
   cp "${WORK}/spicepod.yaml" "${ev}/spicepod.yaml"
   echo "label=${LABEL}" >>"${ev}/summary.txt"
   echo "http=${HTTP_ADDR}" >>"${ev}/summary.txt"
-  if [[ -x "$SPICED" ]]; then
-    "$SPICED" --version >>"${ev}/summary.txt" 2>&1 || true
-  elif [[ -f "$(binfile)" ]]; then
-    local bin
-    bin="$(cat "$(binfile)")"
-    [[ -x "$bin" ]] && "$bin" --version >>"${ev}/summary.txt" 2>&1 || true
+  # Recorded by the launch that started this spiced (require_launched_listener checked it).
+  if [[ -f "${WORK}/spiced.version" ]]; then
+    sed 's/^/binary_/' "${WORK}/spiced.version" >>"${ev}/summary.txt"
+  else
+    echo "binary_version=unknown: no spiced.version in ${WORK}" >>"${ev}/summary.txt"
   fi
   date -u +'utc=%Y-%m-%dT%H:%M:%SZ' >>"${ev}/summary.txt"
 
@@ -1110,9 +1159,9 @@ cmd_cleanup() {
   local pf identf
   pf="$(pidfile)"
   identf="$(identityfile)"
-  if [[ -f "$pf" ]]; then
+  if [[ -e "$pf" ]]; then
     local pid
-    pid="$(cat "$pf")"
+    pid="$(cat "$pf")" || die "cannot read ${pf}, so cleanup cannot tell which spiced to stop; its run files stay in ${WORK}"
     if process_is_stopped "$pid"; then
       rm -f "$pf" "$identf"
       echo "pid ${pid} is already gone"
@@ -1335,6 +1384,7 @@ run_one_side() {
   local ev="$3"
   local work
   work="$(mktemp -d "/tmp/spice-file-connector-${label}.XXXXXX")"
+  SIDE_WORKS="${SIDE_WORKS}${work}"$'\n'
   (
     HTTP_ADDR="127.0.0.1:$(free_port)"
     FLIGHT_ADDR="127.0.0.1:$(free_port)"
@@ -1354,13 +1404,6 @@ run_one_side() {
       local cleanup_status=0
       # Nested subshell so `die` in cleanup cannot overwrite a verify failure.
       ( trap unlock_work EXIT; cmd_cleanup ) || cleanup_status=$?
-      # The side's evidence is in EVIDENCE: its work directory stays only after a
-      # failure, or with KEEP=1.
-      if (( status == 0 && cleanup_status == 0 )) && [[ "${KEEP:-0}" != 1 ]]; then
-        rm -rf "$WORK"
-      else
-        echo "kept the work directory ${WORK}" >&2
-      fi
       if (( status != 0 )); then
         exit "$status"
       fi
@@ -1393,7 +1436,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   cmd="${1:-}"
   shift || true
   parse_args "$@"
-  trap unlock_work EXIT
+  trap on_exit EXIT
   # Without procfs, the process identity checks read a pid's executable with lsof.
   case "$cmd" in
     seed | "" | -h | --help) ;;

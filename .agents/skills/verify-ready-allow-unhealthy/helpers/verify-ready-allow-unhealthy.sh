@@ -281,12 +281,26 @@ datasets:
 YAML
 }
 
+# Sets RECORDED_PID to the pid in FILE, which an earlier launch wrote, or to nothing when
+# there is no FILE. Dies when FILE exists but cannot be read or names no pid: launch
+# cannot then tell whether the WHAT it recorded still runs. Not for $(...), where die
+# would end only the subshell.
+RECORDED_PID=""
+recorded_pid() {
+  local file="$1" what="$2"
+  RECORDED_PID=""
+  [[ -e "$file" ]] || return 0
+  RECORDED_PID="$(cat "$file" 2>/dev/null)" || die "cannot read $file, so launch cannot tell whether the $what an earlier launch started still runs; check it, and run cleanup"
+  [[ "$RECORDED_PID" =~ ^[0-9]+$ ]] || die "$file names no pid, so launch cannot tell whether the $what an earlier launch started still runs; run cleanup to clear it"
+}
+
 start_failing_source() {
   require_cmd python3
   # Files an earlier run left behind name a process this launch did not start: refuse
   # if that source is still running, otherwise clear them before the handshake.
   local old_pid
-  old_pid="$(cat "$(source_pidfile)" 2>/dev/null || true)"
+  recorded_pid "$(source_pidfile)" source
+  old_pid="$RECORDED_PID"
   if [[ -n "$old_pid" ]] && ! process_gone "$old_pid"; then
     local rc=0
     source_identity_matches "$old_pid" || rc=$?
@@ -343,10 +357,11 @@ publish("%s.%d" % (handshake, os.getpid()), "%d %d\n" % (os.getpid(), httpd.serv
 httpd.serve_forever()
 PY
   local py_pid=$!
-  # The pid file first: if launch stops before the identity is written, cleanup still
-  # finds this process, and keeps its files rather than signal what it cannot verify.
-  echo "$py_pid" > "$(source_pidfile)"
+  # Tracked before any file is written, so a failed launch stops it; then the pid file
+  # before the identity, so a launch stopped between the two leaves a pid cleanup finds
+  # (and refuses to signal without an identity).
   track_child "$py_pid"
+  echo "$py_pid" > "$(source_pidfile)"
   local handshake="$WORK/source.handshake.$py_pid"
   local deadline=$((SECONDS + 10))
   while (( SECONDS < deadline )); do
@@ -559,9 +574,10 @@ cmd_launch() {
   [[ "${HTTP_ADDR%:*}" != "0.0.0.0" ]] || \
     die "--http must name one address, such as 127.0.0.1:${HTTP_ADDR##*:}, not 0.0.0.0"
 
-  if [[ -f "$(pidfile)" ]]; then
+  if [[ -e "$(pidfile)" ]]; then
     local old_spiced rc=0
-    old_spiced="$(cat "$(pidfile)" 2>/dev/null || true)"
+    recorded_pid "$(pidfile)" spiced
+    old_spiced="$RECORDED_PID"
     if ! process_gone "$old_spiced"; then
       identity_matches "$old_spiced" || rc=$?
       (( rc == 1 )) || die "already running in $WORK (pid $old_spiced), or its identity cannot be read; run cleanup first"
@@ -583,10 +599,9 @@ cmd_launch() {
     --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" . \
     > "$log" 2>&1) &
   local pid=$!
-  # The pid file first: if launch stops before the identity is written, cleanup still
-  # finds this process, and keeps its files rather than signal what it cannot verify.
-  echo "$pid" > "$(pidfile)"
+  # As for the source: tracked first, then the pid file, then the identity.
   track_child "$pid"
+  echo "$pid" > "$(pidfile)"
   write_identity "$pid" "$SPICED"
   echo "$SPICED" > "$WORK/spiced.binary"
   local bound="HTTP listening on ${HTTP_ADDR//./\\.}([^0-9]|\$)"

@@ -53,7 +53,7 @@ Launch exports `MIN_S3_KEY=AKIAMINREPRO0000TEST` and a fake `MIN_S3_SECRET` into
 
 Ready is not an open port. Launch succeeds when `GET /health` is `200`. `/v1/ready` stays `503` because the dataset never becomes Ready. Launch then polls `GET /v1/datasets?status=true` until `nation` has an `error_message` (timeout 90s).
 
-Launch refuses before starting `spiced` when `--http` is not one IPv4 address and port other than `0.0.0.0`, when process start times cannot be read (`/proc/PID/stat`, or `ps -o lstart`), or when the work dir's `spiced.pid` names a running pid it cannot tell from the launched one (no identity names it, or its start time or executable cannot be read). `launch` and `cleanup` take a lock on the work dir, and a second one on the same dir refuses instead of waiting; if a helper was killed while it held the lock, the refusal names `$WORK_DIR/.helper.lock`, to remove once no `launch` or `cleanup` runs there.
+Launch refuses before starting `spiced` when `--http` is not one IPv4 address and port other than `0.0.0.0`, when process start times cannot be read (`/proc/PID/stat`, or `ps -o lstart`), or when the work dir's `spiced.pid` cannot be read or names no pid, or names a running pid it cannot tell from the launched one (no identity names it, or its start time or executable cannot be read). `launch` and `cleanup` take a lock on the work dir, and a second one on the same dir refuses instead of waiting; if a helper was killed while it held the lock, the refusal names `$WORK_DIR/.helper.lock`, to remove once no `launch` or `cleanup` runs there.
 
 Never `pkill -f`. Teardown is `cleanup`.
 
@@ -81,7 +81,8 @@ Doctor requires the pid/identity still match, that pid to hold the listening soc
 `$LABEL` names the binary, such as `candidate` or `baseline`. Drive writes:
 
 - `$EVIDENCE_DIR/$LABEL-datasets.json` — `GET /v1/datasets?status=true`
-- `$EVIDENCE_DIR/$LABEL-log-grep.txt` — grep of one copy of `spiced.log`: `log_matches` (lines with `AKIAMINREPRO0000TEST`, then those lines) and `log_error_lines` (lines naming `InvalidAccessKeyId`). A missing, empty, or unreadable log stops `drive`. `drive` reads the log as it stands while `spiced` runs, so a line written later is not covered; `check` and `compare` stop `spiced` first and read its final log.
+- `$EVIDENCE_DIR/$LABEL-spiced.log` — the copy of `spiced.log` that was scanned
+- `$EVIDENCE_DIR/$LABEL-log-grep.txt` — grep of that copy: `log_matches` (lines with `AKIAMINREPRO0000TEST`, then those lines) and `log_error_lines` (lines naming `InvalidAccessKeyId`). A missing, empty, or unreadable log stops `drive`. `drive` reads the log as it stands while `spiced` runs, so a line written later is not covered; `check` and `compare` stop `spiced` first and read its final log.
 - `$EVIDENCE_DIR/$LABEL-summary.txt` — whether the canary appears in the status body and in the log
 
 A build with the redaction keeps the canary out of both while `error_message` still names `InvalidAccessKeyId`. A build without it (from before #16961) shows the canary in `error_message` and in log lines.
@@ -115,6 +116,6 @@ The redaction is on trunk, so a before/after needs a baseline built without it, 
   --evidence "$EVIDENCE_DIR"
 ```
 
-`compare` runs both binaries the way `check` does, into a new `$EVIDENCE_DIR/compare.XXXXXX/`, and applies the same checks to the candidate. The evidence keeps each side's log, so a side that passes, and whose cleanup succeeds, removes its work dir (`/tmp/spice-secret-error-redaction-<label>.*`); a side that fails, or any side with `KEEP=1`, keeps it and prints its path. The baseline must reach `InvalidAccessKeyId` and leak the canary in both the status JSON and the log (`log_matches` above 0), or it is not a build without the redaction.
+`compare` runs both binaries the way `check` does, into a new `$EVIDENCE_DIR/compare.XXXXXX/`, and applies the same checks to the candidate. The evidence keeps each side's scanned log. A `check` or `compare` that passes, verdict included, removes the work dirs it created (`/tmp/spice-secret-error-redaction-<label>.*`) as it exits; one that fails, or any run with `KEEP=1`, keeps them and prints their paths. The baseline must reach `InvalidAccessKeyId` and leak the canary in both the status JSON and the log (`log_matches` above 0), or it is not a build without the redaction.
 
 The live harness is `InvalidAccessKeyId`. `SignatureDoesNotMatch` (including `<SignatureProvided>`), a GCS 401 that echoes `service_account_key`, HTTP 401, and a connection-string parse error are covered by unit tests in `redact`, `runtime-object-store` (`RedactedErrors` / `redact_error`), `runtime-parameters`, `data-connector-types`, and `connector-gcs`. The object-store wrap is `build_s3_object_store` and `build_gcs_object_store`.

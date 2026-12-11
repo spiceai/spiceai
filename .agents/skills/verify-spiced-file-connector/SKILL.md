@@ -46,7 +46,7 @@ Start only this instance, with logs and a pidfile under `$WORK_DIR`:
 
 `--spiced` and `--work` may be relative to the caller's directory. The helper canonicalizes both to absolute paths before changing to `$WORK_DIR` (so `logfile` / `pidfile` do not become `$WORK_DIR/$WORK_DIR/...`), and writes the binary path to `$WORK_DIR/spiced.binary`.
 
-A second `launch` on the same `--work` is refused when that directory still tracks a live process (`spiced.pid` plus `spiced.identity` still match pid, executable, and starttime), or when `spiced.pid` names a running pid that cannot be told from the launched one: no identity names it (a launch stopped before writing one), or its start time or executable cannot be read. The start time decides: a pid with another start time is another process. One with the recorded start time but another executable cannot be told apart (a binary replaced on disk after launch, which Linux reports as `PATH (deleted)`, still matches). `launch` and `cleanup` take a lock on the work dir, and a second one on the same dir refuses instead of waiting; if a helper was killed while it held the lock, the refusal names `$WORK_DIR/.helper.lock`, to remove once no `launch` or `cleanup` runs there. Launch refuses before starting `spiced` when `--http` is not one IPv4 address and port other than `0.0.0.0`, or when process start times cannot be read (`/proc/PID/stat`, or `ps -o lstart`). The existing log, pidfile, and identity stay in place so `cleanup` can still stop the first instance. A dead or recycled PID may relaunch.
+A second `launch` on the same `--work` is refused when that directory still tracks a live process (`spiced.pid` plus `spiced.identity` still match pid, executable, and starttime), or when `spiced.pid` cannot be read or names no pid, or names a running pid that cannot be told from the launched one: no identity names it (a launch stopped before writing one), or its start time or executable cannot be read. The start time decides: a pid with another start time is another process. One with the recorded start time but another executable cannot be told apart (a binary replaced on disk after launch, which Linux reports as `PATH (deleted)`, still matches). `launch` and `cleanup` take a lock on the work dir, and a second one on the same dir refuses instead of waiting; if a helper was killed while it held the lock, the refusal names `$WORK_DIR/.helper.lock`, to remove once no `launch` or `cleanup` runs there. Launch refuses before starting `spiced` when `--http` is not one IPv4 address and port other than `0.0.0.0`, or when process start times cannot be read (`/proc/PID/stat`, or `ps -o lstart`). The existing log, pidfile, and identity stay in place so `cleanup` can still stop the first instance. A dead or recycled PID may relaunch.
 
 Exact process command the helper runs (cwd is `$WORK_DIR`, so `file:` paths resolve; `$SPICED` is already absolute):
 
@@ -118,7 +118,7 @@ Each label writes:
 - `refresh-<step>-<dataset>.{status,body}` — refresh HTTP status and body
 - `ready-<step>.txt` — `/v1/ready` status and body
 - `spiced.log` — stdout/stderr, including `WARN` / refresh-error lines that name `'amount_cents'`
-- `summary.txt` — one line per step with sums and dataset status
+- `summary.txt` — `binary_version` and `binary_allocator` from the running `spiced`'s own startup line, recorded at launch (the allocator is `default` when the line names none; a caller's `SPICED_LOG` cannot hide that line), then one line per step with sums and dataset status
 
 Standards:
 
@@ -140,7 +140,7 @@ Baseline vs candidate in one shot (builds are the caller's job; the baseline is 
   --evidence "$EVIDENCE_DIR"
 ```
 
-Each side runs in a subshell. An `EXIT` trap installed before launch always runs `cleanup` for that side, so a readiness, doctor, or refresh failure still stops the runtime. The original failure status is preserved. If verification succeeds and cleanup fails, the helper reports the cleanup failure and exits with that status. `drive` copies the side's log into the evidence, so a side that passes, and whose cleanup succeeds, removes its work dir (`/tmp/spice-file-connector-<label>.*`); a side that fails, or any side with `KEEP=1`, keeps it and prints its path.
+Each side runs in a subshell. An `EXIT` trap installed before launch always runs `cleanup` for that side, so a readiness, doctor, or refresh failure still stops the runtime. The original failure status is preserved. If verification succeeds and cleanup fails, the helper reports the cleanup failure and exits with that status. `drive` copies each side's log into the evidence. A `compare` that passes removes the work dirs it created (`/tmp/spice-file-connector-<label>.*`) as it exits; one that fails, or any run with `KEEP=1`, keeps them and prints their paths.
 
 ## Cleanup
 
