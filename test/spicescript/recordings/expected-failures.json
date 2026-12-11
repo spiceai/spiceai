@@ -1132,7 +1132,8 @@
       "key": "assert-log: {\"lacks\":\"shared replication member detached; its last applied LSN\"}",
       "kind": "other",
       "signature": "1 log problem in <path>",
-      "group": "cayenne"
+      "group": "cayenne",
+      "may-pass": true
     },
     {
       "run": "object-native-replicas",
