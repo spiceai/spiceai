@@ -151,7 +151,11 @@ async fn http_returns_the_trace_id_for_a_query_and_for_a_failure() -> Result<(),
                     .send()
                     .await
                     .expect("the request reaches the runtime");
-                assert!(response.status().is_success(), "{probe}: {}", response.status());
+                assert!(
+                    response.status().is_success(),
+                    "{probe}: {}",
+                    response.status()
+                );
                 assert_eq!(
                     response.headers().get(SPICE_INSTANCE_ID_HEADER),
                     None,
