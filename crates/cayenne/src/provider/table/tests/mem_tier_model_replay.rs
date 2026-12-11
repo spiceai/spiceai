@@ -555,6 +555,8 @@ struct Operation {
     task: tokio::task::JoinHandle<()>,
     arrived: mpsc::UnboundedReceiver<&'static str>,
     release: Arc<Semaphore>,
+    /// Whether a full rewrite committed, once it has ended.
+    rewrote: Arc<parking_lot::Mutex<Option<bool>>>,
 }
 impl Drop for Operation {
     fn drop(&mut self) {
@@ -575,6 +577,8 @@ impl Operation {
             })
         }));
         let action = action.to_string();
+        let rewrote = Arc::new(parking_lot::Mutex::new(None));
+        let ended = Arc::clone(&rewrote);
         let task = tokio::spawn(async move {
             match action.as_str() {
                 "SealCapture" => {
@@ -584,13 +588,11 @@ impl Operation {
                     table.checkpoint_mem_tier().await.expect("checkpoint");
                 }
                 "FullRewriteCapture" => {
-                    assert!(
-                        table
-                            .rewrite_current_snapshot_holding_bounded(None, true)
-                            .await
-                            .expect("full rewrite"),
-                        "model FullRewrite must commit"
-                    );
+                    let committed = table
+                        .rewrite_current_snapshot_holding_bounded(None, true)
+                        .await
+                        .expect("full rewrite");
+                    *ended.lock() = Some(committed);
                 }
                 _ => panic!("unknown operation {action}"),
             }
@@ -599,6 +601,7 @@ impl Operation {
             task,
             arrived,
             release,
+            rewrote,
         }
     }
     async fn at(&mut self, action: &str) {
@@ -713,7 +716,14 @@ async fn replay(
                 operation.take().expect("operation").finish().await;
             }
             "FullRewrite" => {
-                rewrite.take().expect("rewrite").finish().await;
+                let task = rewrite.take().expect("rewrite");
+                let rewrote = Arc::clone(&task.rewrote);
+                task.finish().await;
+                assert_eq!(
+                    *rewrote.lock(),
+                    Some(true),
+                    "{label}: model FullRewrite must commit"
+                );
             }
             "Flush" => {
                 let t = table.as_ref().expect("table");
@@ -779,6 +789,17 @@ async fn replay(
                     old.refuses_work_until_reload(),
                     "{label}: the cancelled operation left the table's outcome known, so it asks for no reload"
                 );
+                // A full rewrite in flight on the old table ends without
+                // committing: the cancel left the old table's outcome unknown.
+                if let Some(task) = rewrite.take() {
+                    let rewrote = Arc::clone(&task.rewrote);
+                    task.finish().await;
+                    assert_eq!(
+                        *rewrote.lock(),
+                        Some(false),
+                        "{label}: the old table's full rewrite committed after the cancel"
+                    );
+                }
                 old.quiesce().await;
                 drop(old);
                 ack.epochs.lock().clear();
@@ -1111,4 +1132,51 @@ async fn mem_tier_model_replay_bake_after_two_seals() {
             failures.len()
         );
     }
+}
+
+/// A checkpoint cancelled at its stage step while a full rewrite of the same
+/// table is between its capture and its commit: the table reloads, and the
+/// old table's rewrite ends without committing, so it cannot fold away what
+/// the reloaded table and the replayed source wrote. The engine and the
+/// model must agree on every read along the trace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mem_tier_model_replay_cancel_during_full_rewrite() {
+    let actions: Vec<String> = [
+        "FullRewriteCapture",
+        "Upsert(0, 10)",
+        "Upsert(1, 11)",
+        "CkCapture",
+        "CkPrecompute",
+        "CkStage",
+        "Cancel",
+        "Upsert(0, 10)",
+        "Upsert(1, 11)",
+        "Flush",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let model = cayenne_metastore_model::mem_tier_steps("mem-tier-seal-delete-only", &actions)
+        .expect("enabled model trace");
+    let last = model.last().expect("step");
+    assert_eq!(
+        last.live_rows,
+        vec![(0, 10), (1, 11)],
+        "the model reads the source's rows"
+    );
+    let mut counts = Counts::default();
+    let failures = replay(
+        Backend::Object,
+        "mem-tier-seal-delete-only",
+        &actions,
+        &mut counts,
+    )
+    .await;
+    eprintln!("cancel during a full rewrite {counts:?}");
+    assert_eq!(counts.live, actions.len(), "every step read the live table");
+    assert!(
+        failures.is_empty(),
+        "{} divergences (traces printed above)",
+        failures.len()
+    );
 }

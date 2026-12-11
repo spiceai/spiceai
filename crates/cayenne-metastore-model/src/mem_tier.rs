@@ -190,6 +190,8 @@ pub(crate) struct State {
     cancels: u8,
     /// A seal or checkpoint was cancelled after it staged changes.
     cancelled_staged: bool,
+    /// A seal or checkpoint was cancelled while a full rewrite was in flight.
+    cancelled_rewrite: bool,
     replay: Option<usize>,
     flushed_checkpoint: bool,
     crashed_stage: bool,
@@ -618,6 +620,7 @@ impl Model for Protocol {
             crashes: 0,
             cancels: 0,
             cancelled_staged: false,
+            cancelled_rewrite: false,
             replay: None,
             flushed_checkpoint: false,
             crashed_stage: false,
@@ -648,10 +651,7 @@ impl Model for Protocol {
         if state.crashes + state.cancels < self.repeats() {
             actions.push(Action::Crash);
         }
-        // A full rewrite in progress belongs to the table being replaced; this
-        // model does not draw two tables, so it cancels only without one.
         if state.capture.as_ref().is_some_and(cancel_reloads)
-            && state.rewrite.is_none()
             && state.crashes + state.cancels < self.repeats()
         {
             actions.push(Action::Cancel);
@@ -716,6 +716,7 @@ impl Model for Protocol {
         next.recovered_shadow = false;
         next.checkpointed_reinsert = false;
         next.cancelled_staged = false;
+        next.cancelled_rewrite = false;
         match action {
             Action::Upsert(key, value) => {
                 if state.replay.is_none() {
@@ -972,10 +973,16 @@ impl Model for Protocol {
                 next.recovered_shadow |= !next.inline.is_empty();
             }
             Action::Cancel => {
-                if next.rewrite.is_some() || !next.capture.as_ref().is_some_and(cancel_reloads) {
+                if !next.capture.as_ref().is_some_and(cancel_reloads) {
                     return None;
                 }
                 next.capture = None;
+                // A full rewrite in flight belongs to the table being replaced,
+                // which the cancel marked as not knowing its outcome: the
+                // rewrite checks that mark under the listing fence before it
+                // commits, so it ends without committing
+                // (table.rs::rewrite_current_snapshot_holding_bounded).
+                next.cancelled_rewrite = next.rewrite.take().is_some();
                 next.cancels += 1;
                 next.cancelled_staged |= !next.pending.is_empty();
                 // The cancelled operation leaves the table's outcome unknown
@@ -1294,6 +1301,9 @@ impl Model for Protocol {
                 |_, s: &State| s.crashed_stage,
             ),
             Property::sometimes("cancel after staging", |_, s: &State| s.cancelled_staged),
+            Property::sometimes("cancel during a full rewrite", |_, s: &State| {
+                s.cancelled_rewrite
+            }),
             Property::sometimes("bake prunes then reinsert checkpoints", |_, s: &State| {
                 s.checkpointed_reinsert
             }),

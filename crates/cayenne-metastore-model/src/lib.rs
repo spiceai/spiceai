@@ -4020,6 +4020,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                     | "full rewrite committed"
                     | "full rewrite interleaves apply"
                     | "full rewrite retains later protected snapshot"
+                    | "cancel during a full rewrite"
             ))
         || (run.family == "mem-tier"
             && run.failure.is_empty()

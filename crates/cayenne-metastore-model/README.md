@@ -1152,8 +1152,13 @@ it publishes, `table.rs::CommitOutcomeGuard`), because only there does the
 table reload. The table first commits everything it buffered
 (`registry.rs::reopen_table_once_readable`), then reloads from what committed,
 and the source replays from its last acknowledged position. A full rewrite in
-progress belongs to the table being replaced, and the model does not draw two
-tables, so `Cancel` is not enabled while one is in progress. `Cancel` and
+flight belongs to the table being replaced, whose outcome the cancel marked
+unknown; the rewrite checks that mark under the listing fence before it commits
+(`table.rs::rewrite_current_snapshot_holding_bounded`), so `Cancel` ends it
+without committing. Each run must reach `cancel during a full rewrite`, and the
+replay harness asserts the engine's rewrite then returns without committing
+(`mem_tier_model_replay_cancel_during_full_rewrite` goes red with that check
+removed). `Cancel` and
 `Crash` draw on one shared budget, because each ends with the same reload from
 committed state. That narrows the default runs, which allow one of the two per
 history: a cancel followed by a crash is explored only by the deep runs, whose
@@ -1192,8 +1197,8 @@ again after that delete writes no tombstone of its own. With one bake,
 `mem-tier-seal-delete-only-deep` and `mem-tier-seal-delete-only-sqlite-deep` run
 the same protocols with two crash/recoveries and two full-rewrite attempts. A
 second of each is reachable, and each alone multiplies the graph several times
-over: about 91 million states in 94 s and 27 million in 59 s on an M-series
-Mac, against 6.6 million in 5 s and 2.2 million in 2 s for the default runs. They are not in `quick`, so a pull request does not run them; `all` (the
+over: about 97 million states in 53 s and 29 million in 17 s on an M-series
+Mac, against 7.0 million in 4 s and 2.3 million in 1 s for the default runs. They are not in `quick`, so a pull request does not run them; `all` (the
 scheduled run) does. Each must reach `second crash` and `second full rewrite
 committed`.
 
