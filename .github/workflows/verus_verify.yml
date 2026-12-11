@@ -211,13 +211,14 @@ jobs:
             # the gate itself, and the composite actions this job runs: one
             # decides whether verification happens at all, the others install
             # the Rust and C toolchains the driver requires (setup-cc runs
-            # configure-apt).
+            # configure-apt and .github/scripts/apt_get_update.sh).
             for path in rust-toolchain.toml Cargo.toml Cargo.lock '.cargo/**' \
                         .github/workflows/verus_verify.yml \
                         '.github/actions/check-code-changes/**' \
                         '.github/actions/setup-rust/**' \
                         '.github/actions/setup-cc/**' \
-                        '.github/actions/configure-apt/**'; do
+                        '.github/actions/configure-apt/**' \
+                        .github/scripts/apt_get_update.sh; do
               echo "  - '$path'"
             done
             echo 'EOF'
