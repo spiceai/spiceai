@@ -2107,12 +2107,12 @@ pub fn runs() -> Vec<Run> {
             failure: "an expired batch is never committed",
         },
         Run {
-            name: "publisher-retirement-retire-by-age-3-exhaust",
+            name: "publisher-retirement-no-roll-3-exhaust",
             family: "publisher-retirement",
-            mode: "retire-by-age",
+            mode: "no-roll",
             bound: 3,
             seed: None,
-            failure: "an expired batch is never committed",
+            failure: "every batch has an answer by its resend deadline",
         },
         Run {
             name: "staged-files-design-2-exhaust",

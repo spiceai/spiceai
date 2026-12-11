@@ -72,6 +72,35 @@ limitations under the License.
 //! `cayenne-metastore-model` `publisher` family requires (its
 //! `no-dedup-read` and `position-apart` controls lose or duplicate rows).
 //!
+//! Slices are ephemeral (a stager names a new one per process, per failure,
+//! and after half an hour idle), so the writer retires them rather than keep
+//! a position per slice the dataset ever saw. With each batch with files it
+//! records, in the same commit as the batch's position, its slice's file
+//! time: when the store wrote the batch's newest file (the time on the read
+//! that checks its files' sizes). Every few minutes after a round it retires
+//! the slices it has not committed for an hour by its own monotonic clock:
+//! it drops their positions and file times and raises the dataset's mark
+//! past the newest of those file times, in one record
+//! ([`CayenneTableProvider::retire_idle_staged_slices`]). A batch with a file
+//! written before the mark is refused, before its position is trusted: its
+//! slice may be retired, so the position cannot tell whether it committed.
+//! Every committed batch of a retired slice was written before the mark, so a
+//! late copy never commits twice, as the `cayenne-metastore-model`
+//! `publisher-retirement` family requires (its `expire-without-mark` and
+//! `mark-apart` controls commit a batch twice; its `no-roll` control, a
+//! stager that keeps an idle slice, leaves a batch unanswered).
+//!
+//! Idleness is timed by one process, the writer, so neither another
+//! instance's clock nor a jump of the wall clock shortens it; a writer that
+//! takes over counts a slice's idleness from its own first look. Store times
+//! are compared only with store times. A slice whose file time is ahead of
+//! the store's time on the writer's own latest commit (the time on its log's
+//! head) is kept until the store's time passes it, so the mark never passes
+//! the present; a slice whose files carry times far ahead keeps its position
+//! that much longer. A batch is refused by the mark only if its files are
+//! older than the newest file of a slice idle for an hour, which a stager
+//! that stages and sends a batch within its deadlines does not send.
+//!
 //! Batches commit in groups. A batch queues for the write lock, and whichever
 //! commit takes the lock next records every batch queued by then in one record
 //! of the dataset's log, one conditional write of its head, so batches sent
@@ -117,6 +146,28 @@ use crate::metastore::object_native::ObjectNativeCatalog;
 /// each stager slice's position: the number of the slice's last committed
 /// batch, one counter per slice.
 const STAGED_BATCHES_KEY: &str = "spice_sys_staged_batches";
+
+/// The bookkeeping key, before `/<dataset>`, under which a dataset's log keeps
+/// each stager slice's file time: when the store wrote the newest file of its
+/// last batch with files (milliseconds since the epoch), one counter per
+/// slice, committed with that batch.
+const STAGED_SLICE_ACTIVITY_KEY: &str = "spice_sys_staged_slice_activity";
+
+/// The bookkeeping key, before `/<dataset>`, under which a dataset's log keeps
+/// its retirement mark ([`RETIRED_BEFORE`]).
+const STAGED_SLICES_RETIRED_KEY: &str = "spice_sys_staged_slices_retired";
+
+/// The counter, under [`STAGED_SLICES_RETIRED_KEY`], holding the mark: a
+/// store time (milliseconds since the epoch) past the newest file of every
+/// retired slice. A batch with a file the store wrote before it is refused.
+const RETIRED_BEFORE: &str = "before";
+
+/// How long, by the writer's own clock, a stager slice goes without a commit
+/// before its writer retires it, dropping its position. Longer than a stager
+/// keeps an idle slice before it opens a new one plus the longest it stages
+/// and sends a batch (45 minutes in all), so no batch of a slice is still
+/// sent once it is retired.
+const SLICE_RETIREMENT_DELAY: std::time::Duration = std::time::Duration::from_hours(1);
 
 /// For end-to-end tests that kill the publisher in the middle of a commit:
 /// `<point>:<number>:<secs>` holds the commit of every staged batch numbered
@@ -237,6 +288,9 @@ pub(crate) struct SlicePosition<'a> {
     number: i64,
     /// The rows of the batch, for its refusal.
     rows: u64,
+    /// When the store wrote the batch's newest file, recorded as its slice's
+    /// file time in the same commit; `None` for a batch of no files.
+    written_ms: Option<i64>,
 }
 
 /// One data file of a [`StagedBatch`].
@@ -343,12 +397,128 @@ type Reply = tokio::sync::oneshot::Sender<Result<StagedCommit>>;
 /// Staged batches waiting for their table's write lock: the commit that takes
 /// it next carries every batch queued by then in one record
 /// ([`CayenneTableProvider::commit_staged_files`]).
-#[derive(Default)]
 pub(crate) struct StagedCommitQueue {
     waiting: parking_lot::Mutex<Vec<QueuedBatch>>,
+    retirement: SliceRetirement,
+}
+
+impl Default for StagedCommitQueue {
+    fn default() -> Self {
+        Self {
+            waiting: parking_lot::Mutex::default(),
+            retirement: SliceRetirement::new(SLICE_RETIREMENT_DELAY),
+        }
+    }
+}
+
+/// What a dataset's writer keeps in its memory to retire idle stager slices
+/// ([`CayenneTableProvider::retire_idle_staged_slices`]).
+///
+/// Idleness is timed by this process's monotonic clock: one process times
+/// every slice, so no other instance's clock, and no jump of the wall clock,
+/// shortens it. A slice this writer has not committed since it began writing
+/// counts from the writer's first look, so a writer that takes over retires
+/// nothing until the delay has passed on its own clock. The store's time is
+/// used only to compare the store's times: the mark and the files' times.
+struct SliceRetirement {
+    /// How long a slice goes without a commit before it is retired.
+    delay: parking_lot::Mutex<std::time::Duration>,
+    /// When this writer last committed a batch of each slice, or first saw
+    /// its position, for the slices whose position the log holds.
+    touched: parking_lot::Mutex<std::collections::HashMap<String, Instant>>,
+    /// When idle slices were last looked for.
+    looked: parking_lot::Mutex<Option<Instant>>,
+    /// How far this writer's clock is ahead of the process's, in
+    /// milliseconds: moved only by tests, `0` otherwise.
+    ahead_ms: std::sync::atomic::AtomicU64,
+}
+
+impl SliceRetirement {
+    fn new(delay: std::time::Duration) -> Self {
+        Self {
+            delay: parking_lot::Mutex::new(delay),
+            touched: parking_lot::Mutex::default(),
+            looked: parking_lot::Mutex::default(),
+            ahead_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+            + std::time::Duration::from_millis(
+                self.ahead_ms.load(std::sync::atomic::Ordering::Relaxed),
+            )
+    }
+
+    fn delay(&self) -> std::time::Duration {
+        *self.delay.lock()
+    }
+
+    /// The batches of `slices` committed now.
+    fn committed<'a>(&self, slices: impl IntoIterator<Item = &'a str>) {
+        let now = self.now();
+        let mut touched = self.touched.lock();
+        for slice in slices {
+            touched.insert(slice.to_string(), now);
+        }
+    }
+
+    /// Whether it is time to look for idle slices again (a twelfth of the
+    /// delay since the last look), recording the look.
+    fn due(&self) -> bool {
+        let now = self.now();
+        let mut looked = self.looked.lock();
+        if looked.is_some_and(|last| now.duration_since(last) < self.delay() / 12) {
+            return false;
+        }
+        *looked = Some(now);
+        true
+    }
+
+    /// Of `slices`, every slice whose position the log holds, those this
+    /// writer has not committed for the delay. A slice it has not seen is
+    /// noted as seen now; one no longer in `slices` is forgotten.
+    fn idle(&self, slices: &[String]) -> Vec<String> {
+        let now = self.now();
+        let delay = self.delay();
+        let mut touched = self.touched.lock();
+        touched.retain(|slice, _| slices.contains(slice));
+        slices
+            .iter()
+            .filter(|slice| {
+                let last = *touched.entry((*slice).clone()).or_insert(now);
+                now.duration_since(last) >= delay
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// `slices` were retired.
+    fn forget(&self, slices: &[String]) {
+        let mut touched = self.touched.lock();
+        for slice in slices {
+            touched.remove(slice);
+        }
+    }
 }
 
 impl StagedCommitQueue {
+    /// For tests: retire a slice after `delay` without a commit, instead of
+    /// [`SLICE_RETIREMENT_DELAY`].
+    #[cfg(test)]
+    pub(crate) fn set_slice_retirement_delay(&self, delay: std::time::Duration) {
+        *self.retirement.delay.lock() = delay;
+    }
+
+    /// For tests: move this writer's clock `by` ahead.
+    #[cfg(test)]
+    pub(crate) fn advance_slice_retirement_clock(&self, by: std::time::Duration) {
+        self.retirement.ahead_ms.fetch_add(
+            u64::try_from(by.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     fn push(&self, batch: QueuedBatch) {
         self.waiting.lock().push(batch);
     }
@@ -406,7 +576,24 @@ const SIZE_READS_IN_FLIGHT: usize = 16;
 /// for its round as well.
 struct ArrivalSizes {
     generation: u64,
-    sizes: std::collections::HashMap<String, Option<u64>>,
+    sizes: std::collections::HashMap<String, Option<StoredFile>>,
+}
+
+/// A data file as the store holds it: its size, and when the store wrote it
+/// (`Last-Modified`, in milliseconds since the epoch), by the store's clock,
+/// which every instance shares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoredFile {
+    size: u64,
+    written_ms: i64,
+}
+
+/// When a batch's files were written, by the store's clock: the oldest and
+/// the newest, in milliseconds since the epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WrittenSpan {
+    oldest_ms: i64,
+    newest_ms: i64,
 }
 
 /// What checking one batch of a round found.
@@ -431,6 +618,8 @@ struct AcceptedBatch {
     files: Vec<(String, u64)>,
     rows: u64,
     stats: Arc<ColumnStatsAccumulator>,
+    /// When the store wrote its files; `None` for a batch of no files.
+    written: Option<WrittenSpan>,
     staged_here: bool,
     _commit_hold: CommitHold,
 }
@@ -716,10 +905,10 @@ impl CayenneTableProvider {
             }
             .fail();
         };
-        // From here every path ends the write: a failure or an empty batch
-        // discards it (`discard_staged_files`), and a staged batch's hold
-        // ends it once the batch is handed off.
-        write.disarm();
+        // The guard ends the write on every path until the batch's hold owns
+        // it, so a stage cancelled before then leaves no write behind (its
+        // files are the orphan sweep's). A failure or an empty batch also
+        // deletes its files (`discard_staged_files`).
         let written = self
             .write_to_snapshot(
                 data,
@@ -772,6 +961,8 @@ impl CayenneTableProvider {
             })
             .collect();
         let ndv_sketches = stats.to_ndv_sketches().serialize().map(bytes::Bytes::from);
+        // The batch's hold ends the write from here.
+        write.disarm();
         Ok(StagedBatch {
             hold: Some(StagedHold {
                 files: Some(self.uncommitted_files_shared()),
@@ -1027,6 +1218,8 @@ impl CayenneTableProvider {
         if let Some(started) = answer_started {
             record_cayenne_write_phase(self.table_name(), "staged_round_publish", started);
         }
+        // After the answers, still under the write lock.
+        self.retire_idle_staged_slices().await;
         record_cayenne_write_phase(self.table_name(), "staged_round", round_started);
         tracing::debug!(
             table = self.table_name(),
@@ -1108,21 +1301,25 @@ impl CayenneTableProvider {
         // Its tags are checked once it is known not to have committed, so a
         // resend of a committed batch is answered as one.
         let checked = match self.check_partition_tags(partition_spec, &files, rows) {
-            Ok(()) => {
-                self.hold_staged_batch(
-                    &write_key,
-                    &files,
-                    rows,
-                    ndv_sketches.as_deref(),
-                    staged_here,
-                    sizes,
-                )
-                .await
-            }
+            Ok(()) => match self.staged_slices_retired_before().await {
+                Ok(retired_before) => {
+                    self.hold_staged_batch(
+                        &write_key,
+                        &files,
+                        rows,
+                        ndv_sketches.as_deref(),
+                        staged_here,
+                        sizes,
+                        retired_before,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error),
         };
-        let stats = match checked {
-            Ok(stats) => stats,
+        let (stats, written) = match checked {
+            Ok(result) => result,
             Err(error) => {
                 if staged_here {
                     // Under the write lock, before the stager's hold ends:
@@ -1179,6 +1376,7 @@ impl CayenneTableProvider {
             files: declared,
             rows,
             stats,
+            written,
             committed_position: committed,
             staged_here,
             _commit_hold: commit_hold,
@@ -1266,6 +1464,7 @@ impl CayenneTableProvider {
                         slice: &batch.id.slice,
                         number: batch.position_number,
                         rows: batch.rows,
+                        written_ms: batch.written.map(|written| written.newest_ms),
                     };
                     let reserved_delta = self.reserve_live_rows_delta();
                     let batch_started = Instant::now();
@@ -1360,6 +1559,11 @@ impl CayenneTableProvider {
         let landed: Vec<&StagedBatchId> = published.iter().map(|(_, batch, _)| &batch.id).collect();
         let failed = recorded.failed.clone();
         self.answer_skipped(skipped, &landed, failed.as_deref(), &mut recorded);
+        self.staged_commits.retirement.committed(
+            published
+                .iter()
+                .map(|(_, batch, _)| batch.id.slice.as_str()),
+        );
         if published.iter().any(|(_, batch, _)| batch.rows > 0) {
             self.publish_current_snapshot_files_changed_under_held_fence();
             self.mark_maintained_aggregates_stale();
@@ -1486,15 +1690,32 @@ impl CayenneTableProvider {
         sequence: Option<i64>,
         position: &SlicePosition<'_>,
     ) -> Result<()> {
+        // The slice's file time commits with its files, so a retirement that
+        // drops the slice raises the mark past them.
+        let Some(written_ms) = position.written_ms else {
+            return StagedBatchRefusedSnafu {
+                table: self.table_name(),
+                rows: position.rows,
+                reason: "the store reported no time for its files",
+            }
+            .fail();
+        };
+        let activity_key = self.staged_slice_activity_key();
+        let written = [(position.slice.to_string(), written_ms)];
         let rows = self
             .snapshot_file_rows(snapshot_id, files, sequence)
             .await?;
         let named = self
             .native_catalog()?
-            .add_new_snapshot_files_and_advance_counters(
+            .add_new_snapshot_files_and_advance_counters_under(
                 &rows,
-                &position.key,
-                &[(position.slice.to_string(), position.number)],
+                &[
+                    (
+                        position.key.as_str(),
+                        &[(position.slice.to_string(), position.number)],
+                    ),
+                    (activity_key.as_str(), written.as_slice()),
+                ],
             )
             .await
             .map_err(|source| Error::Catalog { source })?;
@@ -1514,6 +1735,163 @@ impl CayenneTableProvider {
         format!("{STAGED_BATCHES_KEY}/{}", self.table_name())
     }
 
+    /// The key under which the dataset's log keeps when the store wrote the
+    /// newest file of each slice's last batch with files.
+    fn staged_slice_activity_key(&self) -> String {
+        format!("{STAGED_SLICE_ACTIVITY_KEY}/{}", self.table_name())
+    }
+
+    /// The key under which the dataset's log keeps its retirement mark.
+    fn staged_slices_retired_key(&self) -> String {
+        format!("{STAGED_SLICES_RETIRED_KEY}/{}", self.table_name())
+    }
+
+    /// The dataset's retirement mark, in milliseconds of store time: `0`
+    /// before any slice was retired.
+    async fn staged_slices_retired_before(&self) -> Result<i64> {
+        Ok(self
+            .native_catalog()?
+            .sidecar_counter(&self.staged_slices_retired_key(), RETIRED_BEFORE)
+            .await
+            .map_err(|source| Error::Catalog { source })?
+            .unwrap_or(0))
+    }
+
+    /// Refuse a batch, through `refused`, when the store wrote one of its
+    /// files (`written`) before `retired_before`, the dataset's retirement
+    /// mark: its slice may have been retired, its position dropped, so the
+    /// position cannot tell whether it committed. Its stager, if it still
+    /// waits, stages its rows again in a new slice. A batch of no files is not
+    /// refused: it adds no rows, so committing it again changes nothing read.
+    fn check_written_after_retirement(
+        written: Option<WrittenSpan>,
+        retired_before: i64,
+        refused: &impl Fn(String) -> Error,
+    ) -> Result<()> {
+        let Some(written) = written else {
+            return Ok(());
+        };
+        if written.oldest_ms < retired_before {
+            return Err(refused(
+                "its files are older than the newest file of a staged slice the dataset retired, so whether it committed is no longer known; stage its rows again in a new slice".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Retire the slices this writer has not committed for the retirement
+    /// delay, by its own clock, when it is time to look again: drop each
+    /// one's position and file time, and raise the dataset's mark past the
+    /// latest file time among them, in one record, so a late copy of any
+    /// batch they committed, whose files were all written before the mark, is
+    /// refused instead of committing again. A slice whose file time is ahead
+    /// of the store's time on this writer's latest commit is kept until the
+    /// store's time passes it, so the mark never passes the present.
+    /// Runs under the write lock, after a round; a failure is tried again at
+    /// the next look.
+    async fn retire_idle_staged_slices(&self) {
+        if !self.staged_commits.retirement.due() {
+            return;
+        }
+        if let Err(error) = self.retire_staged_slices().await {
+            tracing::debug!(
+                table = self.table_name(),
+                %error,
+                "Failed to retire idle staged slices; tried again later"
+            );
+        }
+    }
+
+    /// [`Self::retire_idle_staged_slices`], once it is time to look.
+    async fn retire_staged_slices(&self) -> Result<()> {
+        let retirement = &self.staged_commits.retirement;
+        let catalog = self.native_catalog()?;
+        let positions_key = self.staged_batches_key();
+        let activity_key = self.staged_slice_activity_key();
+        let retired_key = self.staged_slices_retired_key();
+        let catalog_error = |source| Error::Catalog { source };
+        let slices: Vec<String> = catalog
+            .sidecar_counters(&positions_key)
+            .await
+            .map_err(catalog_error)?
+            .into_iter()
+            .map(|(slice, _)| slice)
+            .collect();
+        let idle = retirement.idle(&slices);
+        if idle.is_empty() {
+            return Ok(());
+        }
+        let written: std::collections::HashMap<String, i64> = catalog
+            .sidecar_counters(&activity_key)
+            .await
+            .map_err(catalog_error)?
+            .into_iter()
+            .collect();
+        // The store's time on this writer's latest commit (its log's head):
+        // a time the store itself showed, which no stager's clock moves.
+        let store_now = catalog
+            .head_store_time(self.table_id())
+            .await
+            .map_err(catalog_error)?
+            .timestamp_millis();
+        let retired: Vec<String> = idle
+            .into_iter()
+            .filter(|slice| written.get(slice).is_none_or(|time| *time <= store_now))
+            .collect();
+        if retired.is_empty() {
+            return Ok(());
+        }
+        // Past the newest file any retired slice committed; a slice of only
+        // empty batches committed no file to refuse.
+        let mark = retired
+            .iter()
+            .filter_map(|slice| written.get(slice))
+            .max()
+            .map(|time| time.saturating_add(1));
+        let receipts = crate::catalog::CommitReceipts::default();
+        let recorded: Result<()> = receipts
+            .within(crate::catalog::with_deferred_commits(async {
+                // The mark first, so whatever prefix of these changes the
+                // record holds, no position is dropped without the mark
+                // passing its slice's files.
+                if let Some(mark) = mark {
+                    catalog
+                        .advance_sidecar_counters(
+                            &retired_key,
+                            &[(RETIRED_BEFORE.to_string(), mark)],
+                        )
+                        .await
+                        .map_err(catalog_error)?;
+                }
+                catalog
+                    .clear_sidecar_counters(&positions_key, &retired)
+                    .await
+                    .map_err(catalog_error)?;
+                catalog
+                    .clear_sidecar_counters(&activity_key, &retired)
+                    .await
+                    .map_err(catalog_error)?;
+                Ok(())
+            }))
+            .await;
+        // Committed whatever the scope buffered, even after an error in it:
+        // the mark comes first, so any prefix of it is safe to commit.
+        let flushed = receipts
+            .within(self.catalog().commit_pending_for(self.table_id()))
+            .await
+            .map_err(catalog_error);
+        recorded?;
+        flushed?;
+        retirement.forget(&retired);
+        tracing::debug!(
+            table = self.table_name(),
+            retired = retired.len(),
+            ?mark,
+            "Retired idle staged slices"
+        );
+        Ok(())
+    }
+
     /// The object-native catalog that keeps the dataset's log.
     fn native_catalog(&self) -> Result<&ObjectNativeCatalog> {
         self.catalog()
@@ -1529,15 +1907,14 @@ impl CayenneTableProvider {
     }
 
     /// The number of the last batch of `slice` the dataset committed, `0`
-    /// for none, as its log holds it.
+    /// for none, as its log holds it. Read by the slice's name alone, so its
+    /// cost does not grow with the slices the dataset has seen.
     async fn staged_slice_position(&self, slice: &str) -> Result<u64> {
         let stored = self
             .native_catalog()?
-            .sidecar_counters(&self.staged_batches_key())
+            .sidecar_counter(&self.staged_batches_key(), slice)
             .await
             .map_err(|source| Error::Catalog { source })?
-            .into_iter()
-            .find_map(|(name, position)| (name == slice).then_some(position))
             .unwrap_or(0);
         // A slice's position is a batch number, which is never negative.
         Ok(u64::try_from(stored).unwrap_or(0))
@@ -1690,11 +2067,18 @@ impl CayenneTableProvider {
     /// `rows`, are exactly the batch's files this process holds when it staged
     /// the batch (`staged_here`), and are exactly what the store holds under
     /// their names. Returns the batch's column statistics, rebuilt from its
-    /// files' and `ndv_sketches`.
+    /// files' and `ndv_sketches`, and when the store wrote its files (`None`
+    /// for a batch of no files). A batch with a file the store wrote before
+    /// `retired_before`, the dataset's retirement mark, is refused
+    /// ([`Self::retire_idle_staged_slices`]).
     ///
     /// A refusal deletes nothing. A batch staged elsewhere is held from the
     /// declaration only after every check that needs no read, and a refusal
     /// after that ends the hold, leaving the files as they are.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one batch's declaration, its ownership, its arrival sizes and the dataset's mark, passed through from its caller"
+    )]
     async fn hold_staged_batch(
         &self,
         write_key: &str,
@@ -1703,7 +2087,8 @@ impl CayenneTableProvider {
         ndv_sketches: Option<&[u8]>,
         staged_here: bool,
         sizes: Option<&ArrivalSizes>,
-    ) -> Result<Arc<ColumnStatsAccumulator>> {
+        retired_before: i64,
+    ) -> Result<(Arc<ColumnStatsAccumulator>, Option<WrittenSpan>)> {
         let table = self.table_name();
         let refused = |reason: String| {
             StagedBatchRefusedSnafu {
@@ -1783,9 +2168,11 @@ impl CayenneTableProvider {
                     "its declared files differ from the files written for it".to_string(),
                 ));
             }
-            self.check_staged_file_sizes(&declared, sizes, &refused)
+            let written = self
+                .check_staged_file_sizes(&declared, sizes, &refused)
                 .await?;
-            return Ok(Arc::new(stats));
+            Self::check_written_after_retirement(written, retired_before, &refused)?;
+            return Ok((Arc::new(stats), written));
         }
         // Staged elsewhere. A write of this process that holds the key holds
         // its own files under it: they are not this declaration's to take.
@@ -1810,10 +2197,12 @@ impl CayenneTableProvider {
                 },
             );
         }
-        self.check_staged_file_sizes(&declared, sizes, &refused)
+        let written = self
+            .check_staged_file_sizes(&declared, sizes, &refused)
             .await?;
+        Self::check_written_after_retirement(written, retired_before, &refused)?;
         hold.keep();
-        Ok(Arc::new(stats))
+        Ok((Arc::new(stats), written))
     }
 
     /// Read the sizes of `files`, a batch's declaration, as the store holds
@@ -1857,7 +2246,7 @@ impl CayenneTableProvider {
         declared: &BTreeMap<&str, u64>,
         arrival: Option<&ArrivalSizes>,
         refused: &impl Fn(String) -> Error,
-    ) -> Result<()> {
+    ) -> Result<Option<WrittenSpan>> {
         let started = Instant::now();
         let checked = self
             .check_staged_file_sizes_inner(declared, arrival, refused)
@@ -1872,7 +2261,7 @@ impl CayenneTableProvider {
         declared: &BTreeMap<&str, u64>,
         arrival: Option<&ArrivalSizes>,
         refused: &impl Fn(String) -> Error,
-    ) -> Result<()> {
+    ) -> Result<Option<WrittenSpan>> {
         // Read now, after the batch's hold began: from then on no sweep of
         // this process retires its files, and a removal since the arrival
         // read moved the generation.
@@ -1886,8 +2275,9 @@ impl CayenneTableProvider {
             .filter(|name| known(name).is_none())
             .map(|name| (*name).to_string())
             .collect();
-        let mut read: BTreeMap<String, Result<Option<u64>>> =
+        let mut read: BTreeMap<String, Result<Option<StoredFile>>> =
             self.staged_file_sizes(unknown).await.into_iter().collect();
+        let mut span: Option<WrittenSpan> = None;
         for (name, size) in declared {
             let stored = match known(name) {
                 Some(stored) => stored,
@@ -1897,10 +2287,22 @@ impl CayenneTableProvider {
                 },
             };
             match stored {
-                Some(stored) if stored == *size => {}
+                Some(stored) if stored.size == *size => {
+                    span = Some(span.map_or(
+                        WrittenSpan {
+                            oldest_ms: stored.written_ms,
+                            newest_ms: stored.written_ms,
+                        },
+                        |span| WrittenSpan {
+                            oldest_ms: span.oldest_ms.min(stored.written_ms),
+                            newest_ms: span.newest_ms.max(stored.written_ms),
+                        },
+                    ));
+                }
                 Some(stored) => {
                     return Err(refused(format!(
-                        "its file '{name}' is {stored} bytes in storage, not the {size} declared"
+                        "its file '{name}' is {} bytes in storage, not the {size} declared",
+                        stored.size
                     )));
                 }
                 None => {
@@ -1908,13 +2310,16 @@ impl CayenneTableProvider {
                 }
             }
         }
-        Ok(())
+        Ok(span)
     }
 
     /// The size of each data file of `names` in storage, as
     /// [`Self::staged_file_size`] reads it, [`SIZE_READS_IN_FLIGHT`] at a
     /// time, in the order of `names`.
-    async fn staged_file_sizes(&self, names: Vec<String>) -> Vec<(String, Result<Option<u64>>)> {
+    async fn staged_file_sizes(
+        &self,
+        names: Vec<String>,
+    ) -> Vec<(String, Result<Option<StoredFile>>)> {
         futures::stream::iter(names)
             .map(|name| self.named_staged_file_size(name))
             .buffered(SIZE_READS_IN_FLIGHT)
@@ -1923,15 +2328,15 @@ impl CayenneTableProvider {
     }
 
     /// [`Self::staged_file_size`] of `name`, with `name`.
-    async fn named_staged_file_size(&self, name: String) -> (String, Result<Option<u64>>) {
+    async fn named_staged_file_size(&self, name: String) -> (String, Result<Option<StoredFile>>) {
         let size = self.staged_file_size(&name).await;
         (name, size)
     }
 
-    /// The size of the data file `name` in storage, or `None` when there is
-    /// no such file. Only a table whose data is in a store stages files
-    /// ([`Self::ensure_stages_files`]).
-    async fn staged_file_size(&self, name: &str) -> Result<Option<u64>> {
+    /// The size of the data file `name` in storage and when the store wrote
+    /// it, or `None` when there is no such file. Only a table whose data is
+    /// in a store stages files ([`Self::ensure_stages_files`]).
+    async fn staged_file_size(&self, name: &str) -> Result<Option<StoredFile>> {
         let directory = self.get_current_snapshot_id();
         let Some(prefix) = self.data_files_prefix(&directory)? else {
             return StagedAppendUnsupportedSnafu {
@@ -1942,7 +2347,10 @@ impl CayenneTableProvider {
         };
         let config = self.require_object_store()?;
         match config.store.head(&crate::object_child(&prefix, name)).await {
-            Ok(meta) => Ok(Some(meta.size)),
+            Ok(meta) => Ok(Some(StoredFile {
+                size: meta.size,
+                written_ms: meta.last_modified.timestamp_millis(),
+            })),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(source) => Err(Error::ObjectStore {
                 operation: "read the size of a staged data file",

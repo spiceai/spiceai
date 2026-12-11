@@ -1484,19 +1484,47 @@ async fn a_batch_without_usable_statistics_is_refused() {
 /// `(slice, number of the slice's last committed batch)`, by slice. They are
 /// kept as `AdvanceSourcePosition` counters under
 /// `spice_sys_staged_batches/<dataset>`.
+///
+/// Each is also read by its slice's name alone, as a commit reads it, and
+/// must agree; a slice the log holds no position for reads as none.
 async fn slice_positions(provider: &CayenneTableProvider) -> Vec<(String, i64)> {
-    let mut positions = provider
+    let catalog = provider
         .catalog()
         .as_any()
         .downcast_ref::<ObjectNativeCatalog>()
-        .expect("an object-native catalog")
-        .sidecar_counters(&format!(
-            "spice_sys_staged_batches/{}",
-            provider.table_name()
-        ))
+        .expect("an object-native catalog");
+    let key = format!("spice_sys_staged_batches/{}", provider.table_name());
+    let mut positions = catalog
+        .sidecar_counters(&key)
         .await
         .expect("read the slices' positions");
     positions.sort();
+    for (slice, position) in &positions {
+        assert_eq!(
+            catalog
+                .sidecar_counter(&key, slice)
+                .await
+                .expect("read a slice's position"),
+            Some(*position),
+            "slice '{slice}' read by its name"
+        );
+        assert_eq!(
+            catalog
+                .sidecar_counter(&key, &format!("{slice}0"))
+                .await
+                .expect("read an unknown slice's position"),
+            None,
+            "a slice named after '{slice}' with no position"
+        );
+    }
+    assert_eq!(
+        catalog
+            .sidecar_counter(&key, "")
+            .await
+            .expect("read the empty name"),
+        None,
+        "the empty name is not a counter"
+    );
     positions
 }
 
@@ -4131,4 +4159,489 @@ async fn a_staged_batch_commits_its_tags_only_under_the_datasets_partition_key()
         })
         .collect();
     assert_eq!(ids, vec![3, 5], "a filter on the key skips no untagged row");
+}
+
+/// A store whose data files' times are a clock the test sets: a file reads as
+/// written when its put or upload began.
+#[derive(Debug)]
+struct ClockedStore {
+    inner: Arc<dyn ObjectStore>,
+    now_ms: std::sync::atomic::AtomicI64,
+    written: parking_lot::Mutex<std::collections::HashMap<String, i64>>,
+}
+
+impl ClockedStore {
+    fn new(inner: Arc<dyn ObjectStore>, now_ms: i64) -> Self {
+        Self {
+            inner,
+            now_ms: std::sync::atomic::AtomicI64::new(now_ms),
+            written: parking_lot::Mutex::default(),
+        }
+    }
+
+    fn set(&self, now_ms: i64) {
+        self.now_ms
+            .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn note(&self, location: &ObjectStorePath) {
+        let now = self.now_ms.load(std::sync::atomic::Ordering::Relaxed);
+        self.written.lock().insert(location.to_string(), now);
+    }
+}
+
+impl std::fmt::Display for ClockedStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClockedStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for ClockedStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectStorePath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.note(location);
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectStorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.note(location);
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectStorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let mut result = self.inner.get_opts(location, options).await?;
+        if let Some(written) = self.written.lock().get(location.as_ref()).copied() {
+            result.meta.last_modified =
+                chrono::DateTime::from_timestamp_millis(written).expect("a valid store time");
+        }
+        Ok(result)
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectStorePath,
+        to: &ObjectStorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// The counters the dataset's log keeps under `<prefix>/<dataset>`, sorted.
+async fn dataset_counters(provider: &CayenneTableProvider, prefix: &str) -> Vec<(String, i64)> {
+    let catalog = provider
+        .catalog()
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("an object-native catalog");
+    let mut counters = catalog
+        .sidecar_counters(&format!("{prefix}/{}", provider.table_name()))
+        .await
+        .expect("read the dataset's counters");
+    counters.sort();
+    counters
+}
+
+/// Once the commit round that answered the last batch is done: a round
+/// retires idle slices after it answers, still holding the write lock.
+async fn after_the_round(provider: &CayenneTableProvider) {
+    drop(provider.write_lock_arc().lock_owned().await);
+}
+
+/// The writer retires the slices it has not committed for the retirement
+/// delay, by its own clock, empty batches included: their positions and file
+/// times go, and the dataset's mark rises past the newest file among them, in
+/// one record. A slice that committed within the delay is kept, though its
+/// first batch is older. A late copy of a retired slice's batch is refused,
+/// so it does not commit again, and the files it names, committed, stay. A
+/// slice whose file time is ahead of the store's time on the writer's
+/// latest commit is kept, so fresh batches are not refused. The mark survives a restart, and a writer
+/// that takes over retires nothing until the delay has passed on its clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_slice_is_retired_and_its_late_batches_refused() {
+    const MINUTE: i64 = 60_000;
+    // An instant of store time: 2001-09-09.
+    const T0: i64 = 1_000_000_000_000;
+    let minutes = |n: u64| std::time::Duration::from_secs(60 * n);
+    let ctx = SessionContext::new();
+    let store = Arc::new(ClockedStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>,
+        T0,
+    ));
+    let fixture = Fixture::in_bucket(
+        "staged_retirement",
+        &ctx,
+        VortexConfig::default(),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    let writer = &provider.staged_commits;
+    writer.set_slice_retirement_delay(minutes(60));
+    let file_times = || dataset_counters(provider, "spice_sys_staged_slice_activity");
+    let mark = |provider| dataset_counters(provider, "spice_sys_staged_slices_retired");
+    let refused_by_mark = |error: &Error| {
+        matches!(error, Error::StagedBatchRefused { reason, .. }
+            if reason.contains("older than the newest file of a staged slice the dataset retired"))
+    };
+
+    let a1 = stage_as(provider, &[10], "a", 1).await.encode();
+    let b1 = stage_as(provider, &[20], "b", 1).await.encode();
+    for batch in [&a1, &b1] {
+        commit_encoded(provider, batch).await.expect("commit at T0");
+    }
+    writer.advance_slice_retirement_clock(minutes(40));
+    store.set(T0 + 40 * MINUTE);
+    let a2 = stage_as(provider, &[11], "a", 2).await.encode();
+    commit_encoded(provider, &a2).await.expect("commit a2");
+    after_the_round(provider).await;
+    assert_eq!(
+        file_times().await,
+        vec![("a".to_string(), T0 + 40 * MINUTE), ("b".to_string(), T0)],
+        "each slice's file time is its last batch's"
+    );
+
+    // 70 minutes in, by the writer's clock: slice b has not committed for
+    // 70, slice a, though its first batch is older, for 30.
+    writer.advance_slice_retirement_clock(minutes(30));
+    store.set(T0 + 70 * MINUTE);
+    let c1 = stage_as(provider, &[30], "c", 1).await.encode();
+    commit_encoded(provider, &c1).await.expect("commit c1");
+    after_the_round(provider).await;
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("a", 2), slice_position("c", 1)],
+        "slice b's position is dropped; slices a and c keep theirs"
+    );
+    assert_eq!(
+        file_times().await,
+        vec![
+            ("a".to_string(), T0 + 40 * MINUTE),
+            ("c".to_string(), T0 + 70 * MINUTE)
+        ],
+        "slice b's file time is dropped with its position"
+    );
+    assert_eq!(
+        mark(provider).await,
+        vec![("before".to_string(), T0 + 1)],
+        "the mark is just past slice b's newest file"
+    );
+    let b1_sizes = fixture
+        .stored_sizes(&StagedBatch::decode(&b1).expect("decode b1"))
+        .await;
+    let error = commit_encoded(provider, &b1)
+        .await
+        .expect_err("a late copy of a retired slice's batch is refused");
+    assert!(
+        refused_by_mark(&error),
+        "refused for the mark, got: {error}"
+    );
+    assert_eq!(
+        commit_encoded(provider, &a1).await.expect("resend a1"),
+        StagedCommit::AlreadyCommitted { position: 2 },
+        "a kept slice's resent batch is answered from its position"
+    );
+    assert_eq!(
+        fixture
+            .stored_sizes(&StagedBatch::decode(&b1).expect("decode b1"))
+            .await,
+        b1_sizes,
+        "the refused copy deletes none of the committed files it names"
+    );
+
+    // Slice f's file is stamped 2 hours ahead of the store's other times, as
+    // a host's clock running ahead stamps a local file; slice e commits a
+    // batch with files, then only empty ones, every 40 minutes.
+    store.set(T0 + 190 * MINUTE);
+    let f1 = stage_as(provider, &[50], "f", 1).await.encode();
+    commit_encoded(provider, &f1).await.expect("commit f1");
+    store.set(T0 + 71 * MINUTE);
+    let e1 = stage_as(provider, &[60], "e", 1).await.encode();
+    commit_encoded(provider, &e1).await.expect("commit e1");
+    for number in [2, 3] {
+        writer.advance_slice_retirement_clock(minutes(40));
+        let mut empty = StagedBatch::decode(&stage_as(provider, &[], "e", number).await.encode())
+            .expect("decode an empty batch");
+        empty.files.clear();
+        assert_eq!(
+            provider
+                .commit_staged_files(empty)
+                .await
+                .expect("commit an empty batch"),
+            StagedCommit::Committed { rows: 0 }
+        );
+        after_the_round(provider).await;
+    }
+    // 150 minutes in: slices a and c have not committed for 110 and 80,
+    // slice f for 80, slice e for 0.
+    store.set(T0 + 150 * MINUTE);
+    let g1 = stage_as(provider, &[70], "g", 1).await.encode();
+    commit_encoded(provider, &g1).await.expect("commit g1");
+    after_the_round(provider).await;
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![
+            slice_position("e", 3),
+            slice_position("f", 1),
+            slice_position("g", 1)
+        ],
+        "slices a and c are retired; slice e is kept by its empty batches, and \
+         slice f by its file time ahead of the store's"
+    );
+    assert_eq!(
+        mark(provider).await,
+        vec![("before".to_string(), T0 + 70 * MINUTE + 1)],
+        "the mark passes slice c's newest file, not slice f's"
+    );
+    let e4 = stage_as(provider, &[61], "e", 4).await.encode();
+    assert_eq!(
+        commit_encoded(provider, &e4).await.expect("commit e4"),
+        StagedCommit::Committed { rows: 1 },
+        "the slice kept by its empty batches takes its next batch"
+    );
+    let fresh = stage_as(provider, &[80], "h", 1).await.encode();
+    assert_eq!(
+        commit_encoded(provider, &fresh)
+            .await
+            .expect("commit a fresh slice"),
+        StagedCommit::Committed { rows: 1 },
+        "a fresh batch is not refused for slice f's time ahead"
+    );
+    let committed = rows_of([10, 11, 20, 30, 50, 60, 61, 70, 80]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        committed,
+        "every batch committed once; the refused copy added nothing"
+    );
+
+    // A restart keeps the mark, and its writer counts idleness afresh.
+    let positions = slice_positions(provider).await;
+    let reopened = fixture.reopen(&ctx).await;
+    reopened
+        .staged_commits
+        .set_slice_retirement_delay(minutes(60));
+    let i1 = stage_as(&reopened, &[90], "i", 1).await.encode();
+    commit_encoded(&reopened, &i1).await.expect("commit i1");
+    after_the_round(&reopened).await;
+    let error = commit_encoded(&reopened, &b1)
+        .await
+        .expect_err("the mark holds after a restart");
+    assert!(
+        refused_by_mark(&error),
+        "refused for the mark, got: {error}"
+    );
+    let mut expected = positions.clone();
+    expected.push(slice_position("i", 1));
+    expected.sort();
+    assert_eq!(
+        slice_positions(&reopened).await,
+        expected,
+        "a new writer retires nothing before the delay has passed on its clock"
+    );
+    // Once the delay has passed on its clock, it retires what it has not
+    // committed: all but slice i, committed again, and slice f, whose file
+    // time is still ahead of the store's.
+    reopened
+        .staged_commits
+        .advance_slice_retirement_clock(minutes(60));
+    store.set(T0 + 160 * MINUTE);
+    let i2 = stage_as(&reopened, &[91], "i", 2).await.encode();
+    commit_encoded(&reopened, &i2).await.expect("commit i2");
+    after_the_round(&reopened).await;
+    assert_eq!(
+        slice_positions(&reopened).await,
+        vec![slice_position("f", 1), slice_position("i", 2)],
+        "the new writer retires the slices idle for the delay on its clock"
+    );
+    assert_eq!(
+        mark(&reopened).await,
+        vec![("before".to_string(), T0 + 150 * MINUTE + 1)],
+        "the mark passes the newest file of the slices it retired"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, fixture.name).await,
+        rows_of([10, 11, 20, 30, 50, 60, 61, 70, 80, 90, 91])
+    );
+}
+
+/// A slice whose files carry times ahead of the store's, as a host's clock
+/// running ahead stamps a local file, is not retired while the store's time
+/// on the writer's latest commit is behind them, even when no batch with
+/// files from another host shows the store's time: retiring it would raise
+/// the mark past the present and refuse every fresh batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slice_with_files_ahead_of_the_store_is_kept_and_fresh_batches_commit() {
+    const MINUTE: i64 = 60_000;
+    // An instant of store time: 2001-09-09.
+    const T0: i64 = 1_000_000_000_000;
+    let minutes = |n: u64| std::time::Duration::from_secs(60 * n);
+    let ctx = SessionContext::new();
+    let store = Arc::new(ClockedStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>,
+        T0,
+    ));
+    let fixture = Fixture::in_bucket(
+        "staged_retirement_ahead",
+        &ctx,
+        VortexConfig::default(),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    let writer = &provider.staged_commits;
+    writer.set_slice_retirement_delay(minutes(60));
+
+    // Slice x's files are stamped 3 hours ahead; its commit is at T0.
+    store.set(T0 + 180 * MINUTE);
+    let x1 = stage_as(provider, &[10], "x", 1).await.encode();
+    store.set(T0);
+    commit_encoded(provider, &x1).await.expect("commit x1");
+    after_the_round(provider).await;
+
+    // 70 minutes in, by the writer's clock and the store's, slice y commits
+    // only an empty batch: slice x has been idle for 70 minutes.
+    writer.advance_slice_retirement_clock(minutes(70));
+    store.set(T0 + 70 * MINUTE);
+    let mut empty = StagedBatch::decode(&stage_as(provider, &[], "y", 1).await.encode())
+        .expect("decode an empty batch");
+    empty.files.clear();
+    assert_eq!(
+        provider
+            .commit_staged_files(empty)
+            .await
+            .expect("commit an empty batch"),
+        StagedCommit::Committed { rows: 0 }
+    );
+    after_the_round(provider).await;
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("x", 1), slice_position("y", 1)],
+        "slice x is kept while its file time is ahead of the store's"
+    );
+    assert_eq!(
+        dataset_counters(provider, "spice_sys_staged_slices_retired").await,
+        Vec::<(String, i64)>::new(),
+        "no mark is set"
+    );
+
+    store.set(T0 + 71 * MINUTE);
+    let z1 = stage_as(provider, &[20], "z", 1).await.encode();
+    assert_eq!(
+        commit_encoded(provider, &z1)
+            .await
+            .expect("commit a fresh slice"),
+        StagedCommit::Committed { rows: 1 },
+        "a fresh batch is not refused for slice x's time ahead"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([10, 20])
+    );
+}
+
+/// A stage cancelled while it writes its files (its caller's deadline
+/// passed) leaves no write begun behind: the write ends with the stage, and
+/// a batch staged and committed after it commits as usual. A failed stage and
+/// an empty batch end theirs too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_stage_leaves_no_write_behind() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_cancelled", &ctx).await;
+    let provider = &fixture.provider;
+    let open = || provider.uncommitted_files().final_key_writes_open();
+
+    // A stream that yields one batch, then never ends.
+    let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        schema(),
+        futures::StreamExt::chain(
+            futures::stream::iter(vec![Ok(id_value_batch(schema(), &[1], &[10]))]),
+            futures::stream::pending(),
+        ),
+    ));
+    let stage = provider.stage_append_files(
+        stream,
+        1,
+        StagedBatchId {
+            slice: "s".to_string(),
+            number: 1,
+        },
+    );
+    let ended = tokio::time::timeout(std::time::Duration::from_millis(200), stage).await;
+    assert!(
+        ended.is_err(),
+        "the stage waits on its stream until cancelled"
+    );
+    assert_eq!(open(), 0, "the cancelled stage's write ended with it");
+
+    // A stream that fails mid-write.
+    let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        schema(),
+        futures::stream::iter(vec![
+            Ok(id_value_batch(schema(), &[2], &[20])),
+            Err(datafusion::error::DataFusionError::Execution(
+                "the source failed".to_string(),
+            )),
+        ]),
+    ));
+    provider
+        .stage_append_files(
+            stream,
+            1,
+            StagedBatchId {
+                slice: "s".to_string(),
+                number: 1,
+            },
+        )
+        .await
+        .expect_err("a failed stream fails its stage");
+    assert_eq!(open(), 0, "the failed stage's write ended");
+
+    let empty = stage_as(provider, &[], "s", 1).await;
+    assert_eq!(empty.rows, 0);
+    assert_eq!(open(), 0, "the empty batch's write ended");
+
+    let staged = stage_as(provider, &[3], "s", 1).await;
+    assert_eq!(open(), 1, "a staged batch holds its write until it commits");
+    fixture.commit(staged).await;
+    assert_eq!(open(), 0, "the commit ended the staged batch's write");
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([3])
+    );
 }

@@ -1,28 +1,34 @@
 // Copyright 2024-2026 The Spice.ai OSS Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The one publisher retires idle, ephemeral slices.
+//! The one publisher retires idle, ephemeral slices: idle by its own clock,
+//! marked in the store's.
 //!
 //! A stager stages its units of rows in order, each as batch `n` of its
-//! current slice. A slice's id is the time the stager opened it, so slice ids
-//! rise with time. The stager sends each batch to the publisher and, once per
-//! tick, sends again every batch it has no answer for, until the batch's resend
-//! deadline (`DEADLINE` ticks after its first send). Messages to and from the
-//! publisher arrive in order within a tick, or are lost, or are held back and
-//! arrive at any later time; a takeover loses what was in flight to the
-//! publisher and its memory. Losses, held messages and takeovers together are
-//! bounded by `FAULTS`.
+//! current slice, and the batch carries the time its files were written, as
+//! the store stamps them. Every clock here runs at one rate (`now`); the
+//! store's time is compared only with the store's. The stager sends each
+//! batch to the publisher and, once per tick, sends again every batch it has
+//! no answer for, until the batch's resend deadline (`DEADLINE` ticks after
+//! its first send). Messages to and from the publisher arrive in order within
+//! a tick, or are lost, or are held back and arrive at any later time; a
+//! takeover loses what was in flight to the publisher and its memory. Losses,
+//! held messages and takeovers together are bounded by `FAULTS`.
 //!
 //! The publisher keeps, in the log, a counter per slice (how many of its
-//! batches are committed, and the time of the last) and a per-table closed
-//! mark. For a batch `n` of slice `s` it answers `expired` when `s` is below
-//! the mark; otherwise it acknowledges a batch the counter already covers,
-//! commits the next one as a record and acknowledges it once the record is
-//! accepted, and drops one whose predecessor is not committed. It retires idle
-//! slices: it raises the mark to `T` (no later than `delay` ticks ago) once
-//! every slice below `T` it holds a counter for has been idle `delay` ticks
-//! since its last commit, and drops those counters in the same record. A stager
-//! whose batch is answered `expired` stages its rows again in a new slice.
+//! batches are committed, and when the store wrote the last one's files) and
+//! a per-table mark; in its memory, when it last committed a batch of each
+//! slice, by its own clock (a slice it has not committed since it took over
+//! counts from the takeover). For a batch `n` of slice `s` it answers
+//! `expired` when the batch's files were written before the mark; otherwise
+//! it acknowledges a batch the counter already covers, commits the next one
+//! as a record and acknowledges it once the record is accepted, and drops one
+//! whose predecessor is not committed. It retires the slices it has not
+//! committed for `delay` ticks: it drops their counters and raises the mark
+//! past the latest file time they hold, in the same record. A stager whose
+//! batch is answered `expired` stages its rows again in a new slice, and so
+//! does one whose slice has had nothing staged for `ROLL` ticks, so it never
+//! sends a batch of a slice the publisher may have retired.
 //!
 //! The stager answers each unit by the first answer to its current batch. A tick
 //! waits for the messages of this tick that are neither lost nor held, and for
@@ -30,19 +36,18 @@
 //! tick; `DEADLINE` exceeds `FAULTS`, so one of a batch's sends is spared.
 //!
 //! The properties are stated over what happened, not over the mark: a batch is
-//! committed at most once; an acknowledged batch is committed; no batch commits
-//! below the mark in force when it commits; at each batch's resend deadline its
-//! stager holds an answer; and an `expired` batch is never committed (so the
-//! stager may stage its rows again).
+//! committed at most once; an acknowledged batch is committed; no batch whose
+//! files were written before the mark in force commits; at each batch's resend
+//! deadline its stager holds an answer; and an `expired` batch is never
+//! committed (so the stager may stage its rows again).
 //!
 //! Modes: `design` (retirement delay `DEADLINE + 1`), `delay-equals-deadline`
-//! (retirement delay `DEADLINE`: idleness counts from the last commit, which is
-//! no earlier than any send of a committed batch, so equal suffices). Controls:
-//! `expire-without-mark` (counters dropped, no mark raised), `mark-apart`
-//! (counters dropped in one record, the mark raised in the next),
-//! `deadline-after-retirement` (retirement delay `DEADLINE - 1`),
-//! `retire-by-age` (the mark passes a slice by its age alone, not by its
-//! idleness since its last commit).
+//! (retirement delay `DEADLINE`). Controls: `expire-without-mark` (counters
+//! dropped, no mark raised), `mark-apart` (counters dropped in one record, the
+//! mark raised in the next), `deadline-after-retirement` (retirement delay
+//! `DEADLINE - 2`, short enough that a slice is retired while a batch of it is
+//! still being sent), `no-roll` (the stager keeps a slice however long it has
+//! been idle).
 
 use stateright::{Model, Property};
 
@@ -60,10 +65,15 @@ pub struct Protocol {
     units: usize,
     /// Ticks a slice must be idle before the mark can pass it.
     delay: u8,
+    /// Ticks a stager's slice may go without a batch staged before the
+    /// stager opens a new one: short enough that a batch it stages commits,
+    /// or is answered, before the publisher may retire the slice.
+    roll: u8,
 }
 
-/// A batch: (slice id, batch number in the slice from 1).
-type Batch = (u8, u8);
+/// A batch: (slice, batch number in the slice from 1, when its files were
+/// written).
+type Batch = (u8, u8, u8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Answer {
@@ -84,7 +94,8 @@ pub struct Committed {
     mark: u8,
 }
 
-/// A slice's counter: (slice, committed batches, time of the last commit).
+/// A slice's counter: (slice, committed batches, when the last committed
+/// batch's files were written).
 type Counter = (u8, u8, u8);
 
 /// What the stager knows of one unit of rows.
@@ -102,24 +113,37 @@ pub struct Unit {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the witnesses of the model's sometimes-properties, one flag each"
+)]
 pub struct State {
     now: u8,
     log: Vec<Committed>,
     counters: Vec<Counter>,
     mark: u8,
+    /// When the publisher last committed a batch of each slice, by its own
+    /// clock; its memory.
+    touched: Vec<(u8, u8)>,
+    /// When the publisher took over; its memory.
+    since: u8,
     /// `mark-apart`: the mark the next record raises; the publisher's memory.
     pending_mark: Option<u8>,
     to_publisher: Vec<Batch>,
     to_stager: Vec<(Batch, Answer)>,
     held: Vec<Message>,
     units: Vec<Unit>,
-    /// The stager's current slice and the number of its last batch.
-    slice: Option<(u8, u8)>,
+    /// The stager's current slice, the number of its last batch, and when
+    /// that batch was staged.
+    slice: Option<(u8, u8, u8)>,
+    /// The id the stager's next slice takes.
+    next_slice: u8,
     faults: u8,
     /// Witnesses.
-    expired_answered: bool,
+    refused: bool,
     duplicate_acked: bool,
     taken_over: bool,
+    retired: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,8 +162,9 @@ pub enum Action {
     Hold(bool),
     /// A held message arrives.
     DeliverHeld(usize),
-    /// The publisher raises the mark to `T` and drops the counters below it.
-    Retire(u8),
+    /// The publisher drops the counters of the slices it has not committed
+    /// for `delay` ticks and raises the mark past their files.
+    Retire,
     /// `mark-apart`: the record that raises the mark.
     PublishMark,
     /// Another instance takes the lease over.
@@ -150,21 +175,23 @@ pub enum Action {
 
 const AT_MOST_ONCE: &str = "a batch is committed at most once";
 const ACKED_DURABLE: &str = "an acknowledged batch is committed";
-const NOT_BELOW_MARK: &str = "no batch commits from a slice below the mark";
+const NOT_BELOW_MARK: &str = "no batch written before the mark commits";
 const ANSWERED: &str = "every batch has an answer by its resend deadline";
 const EXPIRED_TRUE: &str = "an expired batch is never committed";
 
 impl Protocol {
     #[must_use]
     pub fn new(mode: &str, units: usize) -> Self {
+        let delay = match mode {
+            "deadline-after-retirement" => DEADLINE - 2,
+            "delay-equals-deadline" => DEADLINE,
+            _ => DEADLINE + 1,
+        };
         Self {
             mode: mode.into(),
             units,
-            delay: match mode {
-                "deadline-after-retirement" => DEADLINE - 1,
-                "delay-equals-deadline" => DEADLINE,
-                _ => DEADLINE + 1,
-            },
+            delay,
+            roll: (delay + 1).saturating_sub(DEADLINE).max(1),
         }
     }
 
@@ -189,28 +216,29 @@ impl Protocol {
         u.batch.is_some() && u.answer.is_none() && state.now < u.sent_at + DEADLINE
     }
 
-    /// The highest mark the publisher may raise now.
-    fn retirable(&self, state: &State) -> Option<u8> {
-        let limit = state.now.checked_sub(self.delay)?;
-        let mut highest = None;
-        for t in (state.mark + 1)..=limit {
-            let idle = self.mode("retire-by-age")
-                || state
-                    .counters
+    /// The slices the publisher has not committed for `delay` ticks, by its
+    /// own clock.
+    fn idle(&self, state: &State) -> Vec<u8> {
+        state
+            .counters
+            .iter()
+            .map(|c| c.0)
+            .filter(|slice| {
+                let last = state
+                    .touched
                     .iter()
-                    .all(|&(s, _, last)| s >= t || last + self.delay <= state.now);
-            if !idle {
-                break;
-            }
-            highest = Some(t);
-        }
-        highest
+                    .find(|t| t.0 == *slice)
+                    .map_or(state.since, |t| t.1.max(state.since));
+                state.now >= last + self.delay
+            })
+            .collect()
     }
 
     /// The publisher receives `batch`.
     fn receive(state: &mut State, batch: Batch) {
-        let (slice, n) = batch;
-        if slice < state.mark {
+        let (slice, n, written) = batch;
+        if written < state.mark {
+            state.refused = true;
             state.to_stager.push((batch, Answer::Expired));
             return;
         }
@@ -227,12 +255,18 @@ impl Protocol {
                 batch,
                 mark: state.mark,
             });
-            let now = state.now;
             if let Some(c) = state.counters.iter_mut().find(|c| c.0 == slice) {
-                *c = (slice, n, now);
+                *c = (slice, n, written);
             } else {
-                state.counters.push((slice, n, now));
+                state.counters.push((slice, n, written));
                 state.counters.sort_unstable();
+            }
+            let now = state.now;
+            if let Some(t) = state.touched.iter_mut().find(|t| t.0 == slice) {
+                t.1 = now;
+            } else {
+                state.touched.push((slice, now));
+                state.touched.sort_unstable();
             }
             state.to_stager.push((batch, Answer::Acked));
         }
@@ -248,11 +282,8 @@ impl Protocol {
             return;
         };
         unit.answer = Some(answer);
-        if answer == Answer::Expired {
-            state.expired_answered = true;
-            if state.slice.is_some_and(|(s, _)| s == batch.0) {
-                state.slice = None;
-            }
+        if answer == Answer::Expired && state.slice.is_some_and(|(s, _, _)| s == batch.0) {
+            state.slice = None;
         }
     }
 }
@@ -272,7 +303,7 @@ fn acked_durable(state: &State) -> bool {
 }
 
 fn not_below_mark(state: &State) -> bool {
-    state.log.iter().all(|c| c.batch.0 >= c.mark)
+    state.log.iter().all(|c| c.batch.2 >= c.mark)
 }
 
 fn answered(state: &State) -> bool {
@@ -299,16 +330,20 @@ impl Model for Protocol {
             log: vec![],
             counters: vec![],
             mark: 0,
+            touched: vec![],
+            since: 0,
             pending_mark: None,
             to_publisher: vec![],
             to_stager: vec![],
             held: vec![],
             units: vec![Unit::default(); self.units],
             slice: None,
+            next_slice: 0,
             faults: 0,
-            expired_answered: false,
+            refused: false,
             duplicate_acked: false,
             taken_over: false,
+            retired: false,
         }]
     }
 
@@ -352,12 +387,8 @@ impl Model for Protocol {
         for i in 0..state.held.len() {
             actions.push(Action::DeliverHeld(i));
         }
-        if state.pending_mark.is_none()
-            && let Some(highest) = self.retirable(state)
-        {
-            for t in (state.mark + 1)..=highest {
-                actions.push(Action::Retire(t));
-            }
+        if state.pending_mark.is_none() && !self.idle(state).is_empty() {
+            actions.push(Action::Retire);
         }
         if state.pending_mark.is_some() {
             actions.push(Action::PublishMark);
@@ -379,12 +410,22 @@ impl Model for Protocol {
         let mut state = last.clone();
         match action {
             Action::Stage(u) => {
-                let (slice, n) = state.slice.map_or((state.now, 1), |(s, n)| (s, n + 1));
-                state.slice = Some((slice, n));
+                let now = state.now;
+                let current = state
+                    .slice
+                    .filter(|&(_, _, staged)| self.mode("no-roll") || now < staged + self.roll);
+                let (slice, n) = if let Some((s, n, _)) = current {
+                    (s, n + 1)
+                } else {
+                    let s = state.next_slice;
+                    state.next_slice += 1;
+                    (s, 1)
+                };
+                state.slice = Some((slice, n, now));
                 let unit = &mut state.units[u];
                 unit.restaged |= unit.batch.is_some();
-                unit.batch = Some((slice, n));
-                unit.sent_at = state.now;
+                unit.batch = Some((slice, n, now));
+                unit.sent_at = now;
                 unit.answer = None;
                 Self::send(&mut state, u);
             }
@@ -432,18 +473,26 @@ impl Model for Protocol {
                 Message::Submit(batch) => Self::receive(&mut state, batch),
                 Message::Reply(batch, answer) => Self::answer(&mut state, batch, answer),
             },
-            Action::Retire(t) => {
+            Action::Retire => {
+                state.retired = true;
+                let idle = self.idle(&state);
+                let past = state
+                    .counters
+                    .iter()
+                    .filter(|c| idle.contains(&c.0))
+                    .map(|c| c.2 + 1)
+                    .fold(state.mark, u8::max);
                 if self.mode("mark-apart") {
-                    state.pending_mark = Some(t);
+                    state.pending_mark = Some(past);
                 } else if !self.mode("expire-without-mark") {
-                    state.mark = t;
+                    state.mark = past;
                 }
-                state.counters.retain(|c| c.0 >= t);
+                state.counters.retain(|c| !idle.contains(&c.0));
+                state.touched.retain(|t| !idle.contains(&t.0));
             }
             Action::PublishMark => {
                 if let Some(t) = state.pending_mark.take() {
                     state.mark = t;
-                    state.counters.retain(|c| c.0 >= t);
                 }
             }
             Action::TakeOver => {
@@ -451,6 +500,8 @@ impl Model for Protocol {
                 state.taken_over = true;
                 state.to_publisher.clear();
                 state.pending_mark = None;
+                state.touched.clear();
+                state.since = state.now;
             }
             Action::Tick => {
                 state.now += 1;
@@ -470,20 +521,21 @@ impl Model for Protocol {
             Property::always(ANSWERED, |_, s: &State| answered(s)),
             Property::always(EXPIRED_TRUE, |_, s: &State| expired_true(s)),
             Property::sometimes(
-                "a batch from a closed slice is answered expired",
-                |_, s: &State| s.expired_answered,
-            ),
-            Property::sometimes(
-                "an expired unit is acknowledged from a new slice",
-                |_, s: &State| {
-                    s.units
-                        .iter()
-                        .any(|u| u.restaged && u.answer == Some(Answer::Acked))
-                },
+                "a batch written before the mark is refused",
+                |_, s: &State| s.refused,
             ),
             Property::sometimes(
                 "a resent batch is acknowledged from its slice's counter",
                 |_, s: &State| s.duplicate_acked,
+            ),
+            Property::sometimes(
+                "a slice's counter is dropped by a retirement",
+                |_, s: &State| {
+                    s.retired
+                        && s.log
+                            .iter()
+                            .any(|c| !s.counters.iter().any(|k| k.0 == c.batch.0))
+                },
             ),
             Property::sometimes(
                 "every unit acknowledged after a retirement and a takeover",

@@ -947,6 +947,18 @@ impl ObjectNativeCatalog {
             .await
     }
 
+    /// The counter `name` kept under `key` by [`Self::advance_sidecar_counters`],
+    /// read by its name alone, whatever else `key` keeps; `None` when none was
+    /// kept, or for the empty name.
+    /// # Errors
+    /// Returns an error when the catalog must be reopened.
+    pub async fn sidecar_counter(&self, key: &str, name: &str) -> CatalogResult<Option<i64>> {
+        self.for_key_followed(key)
+            .await?
+            .sidecar_counter(key, name)
+            .await
+    }
+
     /// Move each named counter under `key` up to its given value, keeping the
     /// larger of the stored and given values, in one commit (or in the enclosing
     /// deferred record). Names must not be empty: the empty name is the value of
@@ -961,6 +973,15 @@ impl ObjectNativeCatalog {
         self.for_key(key)
             .set_sidecar_value_and_counters(key, ValueChange::Keep, counters)
             .await
+    }
+
+    /// Remove the counters `names` kept under `key` by
+    /// [`Self::advance_sidecar_counters`], in one commit (or in the enclosing
+    /// deferred record); a name with no counter is skipped.
+    /// # Errors
+    /// Returns an error when the commit is not accepted.
+    pub async fn clear_sidecar_counters(&self, key: &str, names: &[String]) -> CatalogResult<()> {
+        self.for_key(key).clear_sidecar_counters(key, names).await
     }
 
     /// Record `files`, all of one table and none of them named by it yet, in
@@ -981,25 +1002,43 @@ impl ObjectNativeCatalog {
         key: &str,
         counters: &[(String, i64)],
     ) -> CatalogResult<Option<String>> {
+        self.add_new_snapshot_files_and_advance_counters_under(files, &[(key, counters)])
+            .await
+    }
+
+    /// [`Self::add_new_snapshot_files_and_advance_counters`] with counters
+    /// under several keys, `(key, counters)`, each of which must name the
+    /// files' dataset: the files and every counter commit together, or none.
+    /// # Errors
+    /// As [`Self::add_new_snapshot_files_and_advance_counters`], for any key.
+    pub async fn add_new_snapshot_files_and_advance_counters_under(
+        &self,
+        files: &[crate::metadata::SnapshotFile],
+        groups: &[(&str, &[(String, i64)])],
+    ) -> CatalogResult<Option<String>> {
         let Some(first) = files.first() else {
             return Err(invalid(format!(
-                "the counters under '{key}' must commit with a table's files, and none were given"
+                "the counters under '{}' must commit with a table's files, and none were given",
+                groups.first().map_or("", |(key, _)| key)
             )));
         };
         if files.iter().any(|file| file.table_id != first.table_id) {
             return Err(invalid(format!(
-                "the counters under '{key}' commit with the files of one table, and these are of several"
+                "the counters under '{}' commit with the files of one table, and these are of several",
+                groups.first().map_or("", |(key, _)| key)
             )));
         }
         let domain = self.for_table(&first.table_id);
-        if !Arc::ptr_eq(&domain, &self.for_key(key)) {
-            return Err(invalid(format!(
-                "the counters under '{key}' are not kept in the log of table '{}', so they cannot commit with its files",
-                first.table_id
-            )));
+        for (key, _) in groups {
+            if !Arc::ptr_eq(&domain, &self.for_key(key)) {
+                return Err(invalid(format!(
+                    "the counters under '{key}' are not kept in the log of table '{}', so they cannot commit with its files",
+                    first.table_id
+                )));
+            }
         }
         domain
-            .add_new_snapshot_files_and_advance_counters(&first.table_id, files, key, counters)
+            .add_new_snapshot_files_and_advance_counters(&first.table_id, files, groups)
             .await
     }
 

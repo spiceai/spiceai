@@ -51,6 +51,13 @@ limitations under the License.
 //! nothing, and its send waits until the lane learns that predecessor
 //! committed (or [`RESEND_PAUSE`] passes), then sends it again.
 //!
+//! A lane whose slice has gone [`SLICE_IDLE_ROLL`] without a batch staged
+//! and sent (a failed staging sends nothing) starts a new slice for its next batch, and a batch not staged within
+//! [`STAGE_DEADLINE`] fails its exports as retryable: the writer drops the
+//! position of a slice it has not committed for an hour, so a dataset keeps
+//! one per slice active lately, however long the instance runs, and a lane
+//! never sends a batch of a slice that may be dropped.
+//!
 //! An export is acknowledged only once the batch carrying it is committed
 //! (committed now, or already committed by an earlier send of the same
 //! batch), and the lane answers its batches in number order: a batch's
@@ -137,6 +144,28 @@ const RESEND_PAUSE: Duration = Duration::from_millis(500);
 
 /// How long a lane keeps sending a batch whose outcome is not definite.
 const RESEND_DEADLINE: Duration = Duration::from_secs(300);
+
+/// How long a lane's slice may go without a batch staged before the lane
+/// starts a new slice for its next batch. The writer retires a slice it has
+/// not committed for an hour, by its own clock, after which the slice's
+/// batches are not committed, so a lane never stages into a slice that may
+/// be retired.
+const SLICE_IDLE_ROLL: Duration = Duration::from_mins(30);
+
+/// How long a lane stages a batch (writes its files) before it gives up on
+/// it: its exports fail as retryable, and the lane's next batch takes its
+/// number. Bounds, with [`SLICE_IDLE_ROLL`] and [`RESEND_DEADLINE`], how late
+/// a slice's batch reaches its writer.
+const STAGE_DEADLINE: Duration = Duration::from_mins(10);
+
+// A slice's batch is staged at most SLICE_IDLE_ROLL after the slice's
+// previous batch sent was, which was before that batch committed (a failed
+// staging attempt sends nothing and does not count), and is answered
+// or given up within STAGE_DEADLINE + RESEND_DEADLINE: 45 minutes in all,
+// well within the writer's hour.
+const _: () = assert!(
+    SLICE_IDLE_ROLL.as_secs() + STAGE_DEADLINE.as_secs() + RESEND_DEADLINE.as_secs() <= 45 * 60
+);
 
 /// The exports a logs dataset's stager keeps, waiting or in a batch; past
 /// it an export waits to be queued.
@@ -333,12 +362,6 @@ impl Waiting {
         self.bytes -= export.bytes;
         Some(export)
     }
-
-    fn push_front(&mut self, export: Export) {
-        self.rows += export.rows;
-        self.bytes += export.bytes;
-        self.exports.push_front(export);
-    }
 }
 
 impl Stager {
@@ -414,6 +437,9 @@ struct Staging {
     /// The slice's generation it is staged for.
     generation: u64,
     number: u64,
+    /// When its staging started: the slice's last batch staged once it is
+    /// sent.
+    started: tokio::time::Instant,
     exports: Vec<Export>,
     task: JoinHandle<Result<Vec<u8>, String>>,
     turn: Turn,
@@ -443,6 +469,10 @@ struct Lane {
     logged_overlap: bool,
     /// Whether a send of the lane logged that its batch was out of order.
     logged_out_of_order: Arc<AtomicBool>,
+    /// When the slice's last batch sent was staged; `None` before its
+    /// first. An attempt whose staging failed sends nothing, so it does not
+    /// count: the writer sees no commit from it.
+    last_staged: Option<tokio::time::Instant>,
 }
 
 async fn run_lane(df: Arc<DataFusion>, dataset: String, lane: usize, stager: Arc<Stager>) {
@@ -459,6 +489,7 @@ async fn run_lane(df: Arc<DataFusion>, dataset: String, lane: usize, stager: Arc
         in_flight: VecDeque::new(),
         logged_overlap: false,
         logged_out_of_order: Arc::new(AtomicBool::new(false)),
+        last_staged: None,
     };
     loop {
         // Listening before looking, so a change after the look still wakes
@@ -536,6 +567,18 @@ fn take(
     Some((exports, turn))
 }
 
+/// Whether a lane whose slice's last batch sent was staged at `last_staged`
+/// (`None` before its first) starts a new slice for a batch staged at `now`:
+/// when the slice has gone [`SLICE_IDLE_ROLL`] without a batch staged and
+/// `answered`, none of its batches waits for an answer.
+fn rolls_idle_slice(
+    last_staged: Option<tokio::time::Instant>,
+    answered: bool,
+    now: tokio::time::Instant,
+) -> bool {
+    answered && last_staged.is_some_and(|staged| now.duration_since(staged) >= SLICE_IDLE_ROLL)
+}
+
 /// The outcome of the first batch of `in_flight`; never, while none is sent.
 async fn front_outcome(in_flight: &mut VecDeque<InFlight>) -> Outcome {
     match in_flight.front_mut() {
@@ -571,8 +614,27 @@ impl Lane {
         slice_name(self.index, self.generation)
     }
 
+    /// Start a new slice when the current one has gone [`SLICE_IDLE_ROLL`]
+    /// without a batch staged and none of its batches waits for an answer,
+    /// so the writer may retire it.
+    fn roll_idle_slice(&mut self, now: tokio::time::Instant) {
+        if rolls_idle_slice(self.last_staged, self.in_flight.is_empty(), now) {
+            self.new_slice();
+        }
+    }
+
+    /// Start a new slice: the lane's next batch is its first.
+    fn new_slice(&mut self) {
+        self.generation += 1;
+        self.next = 1;
+        self.committed = watch::Sender::new(0);
+        self.last_staged = None;
+    }
+
     /// Stage `exports` as the slice's next batch, in a task of its own.
     fn start_staging(&mut self, exports: Vec<Export>, turn: Turn) {
+        let now = tokio::time::Instant::now();
+        self.roll_idle_slice(now);
         let slice = self.slice();
         let number = self.next;
         if number == 1 {
@@ -597,11 +659,22 @@ impl Lane {
                             .map(Ok::<_, datafusion::error::DataFusionError>),
                     ),
                 ));
-            staged_ingest::stage(&df, &dataset, data, &slice, number).await
+            tokio::time::timeout(
+                STAGE_DEADLINE,
+                staged_ingest::stage(&df, &dataset, data, &slice, number),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "staging took longer than {}s",
+                    STAGE_DEADLINE.as_secs()
+                ))
+            })
         });
         self.staging = Some(Staging {
             generation: self.generation,
             number,
+            started: now,
             exports,
             task,
             turn,
@@ -614,6 +687,7 @@ impl Lane {
         let Some(Staging {
             generation,
             number,
+            started,
             exports,
             turn,
             ..
@@ -639,6 +713,7 @@ impl Lane {
             }
         };
         self.next = number + 1;
+        self.last_staged = Some(started);
         let slice = self.slice();
         if !self.in_flight.is_empty() && !self.logged_overlap {
             self.logged_overlap = true;
@@ -720,9 +795,7 @@ impl Lane {
                 )),
             );
         }
-        self.generation += 1;
-        self.next = 1;
-        self.committed = watch::Sender::new(0);
+        self.new_slice();
     }
 }
 
@@ -889,6 +962,78 @@ mod tests {
     /// The rows of each export a take answered.
     fn taken(exports: &[Export]) -> Vec<usize> {
         exports.iter().map(|export| export.rows).collect()
+    }
+
+    /// A lane keeps its slice until it has gone `SLICE_IDLE_ROLL` without a
+    /// batch staged, and never leaves one with a batch waiting for an answer,
+    /// whose later batches must follow it in the same slice.
+    #[test]
+    fn a_lane_starts_a_new_slice_only_after_its_slice_is_idle_for_the_roll() {
+        let staged = tokio::time::Instant::now();
+        let just_before = staged + SLICE_IDLE_ROLL - Duration::from_millis(1);
+        let at = staged + SLICE_IDLE_ROLL;
+        assert!(!rolls_idle_slice(None, true, at), "no batch staged yet");
+        assert!(!rolls_idle_slice(Some(staged), true, just_before));
+        assert!(rolls_idle_slice(Some(staged), true, at));
+        assert!(
+            !rolls_idle_slice(Some(staged), false, at + SLICE_IDLE_ROLL),
+            "a batch of the slice still waits for its answer"
+        );
+    }
+
+    /// A staging attempt that fails sends nothing, so it does not count as
+    /// the slice's last batch staged: a lane whose attempts keep failing
+    /// still rolls its slice [`SLICE_IDLE_ROLL`] after its last batch sent,
+    /// before the writer retires that slice.
+    #[tokio::test]
+    async fn a_failed_staging_does_not_keep_an_idle_slice() {
+        let df = Arc::new(
+            instance(
+                &["--allow-insecure-connections"],
+                util::instance_id::instance_id(),
+                "http://unused",
+            )
+            .await,
+        );
+        let stager = empty_stager();
+        let mut lane = Lane {
+            df,
+            dataset: "no_such_dataset".to_string(),
+            index: 0,
+            stager: Arc::clone(&stager),
+            generation: 0,
+            next: 2,
+            committed: watch::Sender::new(1),
+            waiting: VecDeque::new(),
+            staging: None,
+            in_flight: VecDeque::new(),
+            logged_overlap: false,
+            logged_out_of_order: Arc::new(AtomicBool::new(false)),
+            last_staged: None,
+        };
+        // The slice's batch 1 was staged and sent at `sent`, and answered.
+        let sent = tokio::time::Instant::now();
+        lane.last_staged = Some(sent);
+        stager.queue(export(&stager, 1));
+        let (exports, turn) = lane.take_batch().expect("a batch");
+        lane.start_staging(exports, turn);
+        let attempt = staged_batch(&mut lane.staging).await;
+        assert!(
+            attempt.is_err(),
+            "staging into a dataset that does not exist fails"
+        );
+        lane.sent_staged(attempt);
+        assert_eq!(
+            (lane.generation, lane.next, lane.last_staged),
+            (0, 2, Some(sent)),
+            "the failed attempt takes no number and does not count as staged"
+        );
+        lane.roll_idle_slice(sent + SLICE_IDLE_ROLL);
+        assert_eq!(
+            (lane.generation, lane.next, lane.last_staged),
+            (1, 1, None),
+            "the slice rolls once its last batch sent is SLICE_IDLE_ROLL old"
+        );
     }
 
     /// Every export waiting is taken at once, together and in order, and

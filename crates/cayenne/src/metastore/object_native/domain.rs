@@ -1202,6 +1202,59 @@ impl Domain {
             .collect()
     }
 
+    /// The counter `name` kept under `key` by
+    /// [`Self::advance_sidecar_counters`], read by its name alone; `None` when
+    /// none was kept, or for the empty name, which is the value of
+    /// [`Self::set_sidecar_value`], not a counter.
+    /// # Errors
+    /// Returns an error when the catalog must be reopened.
+    pub async fn sidecar_counter(&self, key: &str, name: &str) -> CatalogResult<Option<i64>> {
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let reader = self.read().await?;
+        reader
+            .state
+            .positions
+            .get(&(key.to_string(), name.to_string()))
+            .map(|value| {
+                let bytes: [u8; 8] = value.as_slice().try_into().map_err(|_| {
+                    invalid(format!("counter '{name}' under '{key}' is not 8 bytes"))
+                })?;
+                Ok(i64::from_be_bytes(bytes))
+            })
+            .transpose()
+    }
+
+    /// Remove the counters `names` kept under `key`, in one commit (or in the
+    /// enclosing deferred record); a name with no counter is skipped, and so
+    /// is the empty name, which is the value of [`Self::set_sidecar_value`].
+    /// # Errors
+    /// Returns an error when the commit is not accepted.
+    pub(super) async fn clear_sidecar_counters(
+        &self,
+        key: &str,
+        names: &[String],
+    ) -> CatalogResult<()> {
+        let mut inner = self.inner.take().await;
+        let actions: Vec<Action> = names
+            .iter()
+            .filter(|name| {
+                !name.is_empty()
+                    && inner
+                        .reader
+                        .state
+                        .positions
+                        .contains_key(&(key.to_string(), (*name).clone()))
+            })
+            .map(|name| super::position(key, name, None))
+            .collect();
+        if actions.is_empty() && inner.stop.is_none() {
+            return Ok(());
+        }
+        inner.commit(actions).await
+    }
+
     /// Change the value under `key` and advance its counters in the same commit.
     /// # Errors
     /// Returns an error when a counter name is empty or the commit is not accepted.
@@ -1243,7 +1296,7 @@ impl Domain {
     }
 
     /// Record `files`, all of `table_id`, in their snapshots' manifests and
-    /// advance the counters under `key` as
+    /// advance the counters of each `(key, counters)` of `groups` as
     /// [`Self::set_sidecar_value_and_counters`] does, in one commit (or in the
     /// enclosing deferred record): the counters never commit without the
     /// files, nor the files without the counters, whatever other change of
@@ -1262,15 +1315,16 @@ impl Domain {
         &self,
         table_id: &str,
         files: &[SnapshotFile],
-        key: &str,
-        counters: &[(String, i64)],
+        groups: &[(&str, &[(String, i64)])],
     ) -> CatalogResult<Option<String>> {
         let mut inner = self.inner.take().await;
         if let Some(named) = first_named_file(inner.table(table_id)?, files) {
             return Ok(Some(named));
         }
         let mut actions = snapshot_file_actions_with(files, false);
-        actions.extend(counter_actions(&inner.reader.state, key, counters)?);
+        for (key, counters) in groups {
+            actions.extend(counter_actions(&inner.reader.state, key, counters)?);
+        }
         if actions.is_empty() {
             return Ok(None);
         }
