@@ -1550,9 +1550,7 @@ fn high_entropy_rows(
 }
 
 /// Settled files (`size >= mid_max_bytes`) left unpicked by a subset compaction
-/// do not credit `new_files_since_last_compaction`, while newly written outputs
-/// that remain compaction-eligible (`Small` or `Mid`) are counted so a remaining
-/// tier backlog still triggers.
+/// and newly written compaction outputs do not credit `new_files_since_last_compaction`.
 #[tokio::test]
 async fn subset_compaction_excludes_settled_unpicked_files_from_trigger_credit() {
     const NAME: &str = "subset_excludes_settled_credit";
@@ -1630,17 +1628,17 @@ async fn subset_compaction_excludes_settled_unpicked_files_from_trigger_credit()
         provider
             .new_files_since_last_compaction
             .load(Ordering::Relaxed),
-        1,
-        "only the 1 merged compaction-eligible output is credited, not the 5 settled files"
+        0,
+        "neither settled unpicked files nor the newly written merged output are credited"
     );
 }
 
-/// When a subset pass merges Small files into a Mid output alongside existing
-/// Mid files, the new Mid output is counted in `new_files_since_last_compaction`
-/// so the newly-qualifying Mid tier still meets the trigger threshold.
+/// Unpicked compaction-eligible (`Small` or `Mid`) files stay credited on
+/// `new_files_since_last_compaction`, while settled unpicked files and newly
+/// written compaction outputs are excluded.
 #[tokio::test]
-async fn subset_compaction_counts_newly_written_compaction_eligible_output() {
-    const NAME: &str = "subset_counts_new_mid_output";
+async fn subset_compaction_retains_unpicked_compaction_eligible_files() {
+    const NAME: &str = "subset_retains_unpicked_mid";
     let schema = id_value_schema();
     let ctx = SessionContext::new();
     let config = VortexConfig {
@@ -1733,7 +1731,7 @@ async fn subset_compaction_counts_newly_written_compaction_eligible_output() {
         provider
             .new_files_since_last_compaction
             .load(Ordering::Relaxed),
-        4,
-        "3 unpicked Mid files + 1 newly written Mid output = 4 credits (excluding the 2 settled files)"
+        3,
+        "only the 3 unpicked Mid files stay credited (excluding the 2 settled files and the newly written output)"
     );
 }

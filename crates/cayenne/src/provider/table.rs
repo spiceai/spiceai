@@ -28395,7 +28395,6 @@ impl CayenneTableProvider {
             .unwrap_or((0, self.table_metadata.current_sequence_number));
         // The number of files the new snapshot holds, when the manifest listed them.
         let mut new_snapshot_files = None;
-        let mut new_snapshot_compaction_eligible = None;
         let manifest_authored = match self
             .upsert_snapshot_manifest_carrying(
                 &new_snapshot_id,
@@ -28408,15 +28407,6 @@ impl CayenneTableProvider {
             .await
         {
             Ok(listed) => {
-                let tiers = self.context.compaction_picker_config().tiers;
-                new_snapshot_compaction_eligible = Some(
-                    listed
-                        .iter()
-                        .filter(|(_, size)| {
-                            super::compaction::Tier::classify(*size, &tiers).is_some()
-                        })
-                        .count(),
-                );
                 new_snapshot_files = Some(listed.len());
                 true
             }
@@ -28613,22 +28603,21 @@ impl CayenneTableProvider {
             // the reclaim that takes them out counts the rows they hid here.
             self.reclaim_yield_inputs
                 .record_rows_removed_before_reclaim(rows_deleted_by(&with_deletes_for_metrics));
-            // An append-only table keeps the compaction-eligible files remaining in the
-            // new snapshot (excluding settled files at or above `mid_max_bytes`) on the
-            // trigger counter so remaining Small/Mid backlogs still trigger without
-            // settled files re-triggering empty passes; every other table counts afresh.
+            // An append-only table keeps the compaction-eligible files this pass left
+            // unmerged (excluding settled files at or above `mid_max_bytes` and newly
+            // written outputs) on the trigger counter so remaining Small/Mid backlogs
+            // still trigger without settled files re-triggering empty passes; every
+            // other table counts afresh.
             let unmerged = if append_only {
-                new_snapshot_compaction_eligible.unwrap_or_else(|| {
-                    let tiers = self.context.compaction_picker_config().tiers;
-                    let unpicked_compaction_eligible = files
-                        .iter()
-                        .filter(|(path, size)| {
-                            !picked.contains(path.as_str())
-                                && super::compaction::Tier::classify(*size, &tiers).is_some()
-                        })
-                        .count();
-                    unpicked_compaction_eligible + carried_compaction_eligible
-                })
+                let tiers = self.context.compaction_picker_config().tiers;
+                let unpicked_compaction_eligible = files
+                    .iter()
+                    .filter(|(path, size)| {
+                        !picked.contains(path.as_str())
+                            && super::compaction::Tier::classify(*size, &tiers).is_some()
+                    })
+                    .count();
+                unpicked_compaction_eligible + carried_compaction_eligible
             } else {
                 0
             };
