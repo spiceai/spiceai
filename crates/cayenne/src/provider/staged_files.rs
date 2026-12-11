@@ -1543,6 +1543,12 @@ impl CayenneTableProvider {
     /// own key, so a scan never skips a file by a tag computed another way.
     /// Untagged files need no key: every scan reads them.
     ///
+    /// A tag's values are the stager's, as are the footer statistics it
+    /// declares: the writer checks their shape against the key, not that the
+    /// file's rows hold them, which would read every file at commit. Stagers
+    /// are instances of the same cluster (over cluster mTLS, its members only)
+    /// that tag each file from the rows they wrote.
+    ///
     /// # Errors
     ///
     /// [`Error::StagedBatchConflict`] when `spec` is not the table's key (the

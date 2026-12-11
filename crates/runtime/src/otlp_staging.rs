@@ -26,7 +26,7 @@ limitations under the License.
 //! [`MODE_ENV`] overrides that: `always` stages the writer's own exports too,
 //! and `off` stages none.
 //!
-//! Each dataset has [`LANES`] lane(s), and its exports wait in one queue for
+//! Each dataset has [`LANES`] lanes, and its exports wait in one queue for
 //! whichever lane has room. A lane is a slice of its own (named for this
 //! process, so a restarted instance never reuses one) whose batches it
 //! numbers from 1. It takes every export waiting, up to [`FLUSH_ROWS`] rows
@@ -86,11 +86,12 @@ use crate::staged_ingest::{self, Sent};
 /// decides. Not a setting.
 const MODE_ENV: &str = "SPICE_TEST_OTLP_STAGING";
 
-/// The lanes per logs dataset. One lane that keeps [`DEPTH`] batches in
-/// flight took the most rows per second at the lowest tail latency of the
-/// shapes measured (more lanes made each batch smaller and added commit
-/// rounds).
-const LANES: usize = 1;
+/// The lanes per logs dataset. Measured with 128 OTLP writers, two lanes
+/// took more rows per second than one at a lower export P99, both on one
+/// instance and with three instances staging to one writer; eight lanes on
+/// each of three instances made batches so small that the writer's commit
+/// rounds took half the rows per second.
+const LANES: usize = 2;
 
 /// For tests: `<number>:<millis>` holds the first send of batch `<number>`
 /// of every slice until a later batch of the lane has been answered out of
@@ -105,7 +106,7 @@ const HOLD_SEND_ENV: &str = "SPICE_TEST_OTLP_STAGING_HOLD_SEND";
 /// its predecessor and is sent again behind it. Kept small, as each lane's
 /// batches count against the commits a writer keeps waiting
 /// ([`staged_ingest::PUBLISHER_MAX_WAITING_COMMITS`], past which it answers
-/// busy): a lane of each of three instances keeps 12 of its 32.
+/// busy): the [`LANES`] lanes of each of three instances keep 24 of its 32.
 const DEPTH: usize = 4;
 
 /// A lane's batch holds at most this many rows, unless one export alone has
