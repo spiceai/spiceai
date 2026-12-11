@@ -70,28 +70,34 @@ write_source_identity() {
   printf 'pid=%s\nexe=%s\nstarttime=%s\n' "$pid" "$exe" "$starttime" > "$(source_identityfile)"
 }
 
+# Whether PID is the source process recorded at launch: the record must name PID, and
+# PID's executable and start time must match it.
 source_identity_matches() {
-  local pid exe starttime got_exe got_start
-  pid="$(cat "$(source_pidfile)" 2>/dev/null || true)"
+  local pid="$1" record rec_pid exe starttime got_exe got_start
   [[ -n "$pid" ]] || return 1
-  exe="$(awk -F= '/^exe=/{print substr($0,5)}' "$(source_identityfile)" 2>/dev/null || true)"
-  starttime="$(awk -F= '/^starttime=/{print $2}' "$(source_identityfile)" 2>/dev/null || true)"
-  [[ -n "$exe" && -n "$starttime" ]] || return 1
+  record="$(cat "$(source_identityfile)" 2>/dev/null || true)"
+  rec_pid="$(printf '%s\n' "$record" | awk -F= '/^pid=/{print $2}')"
+  exe="$(printf '%s\n' "$record" | awk -F= '/^exe=/{print substr($0,5)}')"
+  starttime="$(printf '%s\n' "$record" | awk -F= '/^starttime=/{print $2}')"
+  [[ "$rec_pid" == "$pid" && -n "$exe" && -n "$starttime" ]] || return 1
   got_exe="$(process_exe "$pid")"
   got_start="$(process_stat_field "$pid" 19)"
   same_exe "$got_exe" "$exe" && [[ "$got_start" == "$starttime" ]]
 }
 
+# Stops PID if CHECK (identity_matches or source_identity_matches) accepts it, checking
+# again before SIGKILL, so only a process verified at that moment is signalled.
 stop_pid_if_ours() {
-  local pid="$1"
+  local pid="$1" check="$2"
   [[ -n "$pid" ]] || return 0
+  "$check" "$pid" || return 1
   kill "$pid" 2>/dev/null || true
   local i
   for i in $(seq 1 20); do
     kill -0 "$pid" 2>/dev/null || break
     sleep 0.25
   done
-  if kill -0 "$pid" 2>/dev/null; then
+  if kill -0 "$pid" 2>/dev/null && "$check" "$pid"; then
     kill -KILL "$pid" 2>/dev/null || true
   fi
   wait "$pid" 2>/dev/null || true
@@ -243,13 +249,16 @@ write_identity() {
   printf 'pid=%s\nexe=%s\nstarttime=%s\n' "$pid" "$exe" "$starttime" > "$(identityfile)"
 }
 
+# Whether PID is the spiced recorded at launch: the record must name PID, and PID's
+# executable and start time must match it.
 identity_matches() {
-  local pid exe starttime got_exe got_start
-  pid="$(cat "$(pidfile)" 2>/dev/null || true)"
+  local pid="$1" record rec_pid exe starttime got_exe got_start
   [[ -n "$pid" ]] || return 1
-  exe="$(awk -F= '/^exe=/{print substr($0,5)}' "$(identityfile)" 2>/dev/null || true)"
-  starttime="$(awk -F= '/^starttime=/{print $2}' "$(identityfile)" 2>/dev/null || true)"
-  [[ -n "$exe" && -n "$starttime" ]] || return 1
+  record="$(cat "$(identityfile)" 2>/dev/null || true)"
+  rec_pid="$(printf '%s\n' "$record" | awk -F= '/^pid=/{print $2}')"
+  exe="$(printf '%s\n' "$record" | awk -F= '/^exe=/{print substr($0,5)}')"
+  starttime="$(printf '%s\n' "$record" | awk -F= '/^starttime=/{print $2}')"
+  [[ "$rec_pid" == "$pid" && -n "$exe" && -n "$starttime" ]] || return 1
   got_exe="$(process_exe "$pid")"
   got_start="$(process_stat_field "$pid" 19)"
   same_exe "$got_exe" "$exe" && [[ "$got_start" == "$starttime" ]]
@@ -317,7 +326,7 @@ cmd_launch() {
   FLIGHT_ADDR="${FLIGHT_ADDR:-127.0.0.1:15451}"
   METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:19490}"
 
-  if [[ -f "$(pidfile)" ]] && identity_matches; then
+  if [[ -f "$(pidfile)" ]] && identity_matches "$(cat "$(pidfile)" 2>/dev/null || true)"; then
     die "already running in $WORK (pid $(cat "$(pidfile)"))"
   fi
   if curl -s -o /dev/null --max-time 2 "http://${HTTP_ADDR}/health"; then
@@ -358,14 +367,14 @@ cmd_doctor() {
   require_cmd curl
   [[ -n "$WORK" && -n "$HTTP_ADDR" ]] || die "doctor needs --work and --http"
   WORK="$(cd "$WORK" && pwd)"
-  identity_matches || die "identity does not match pid in $WORK"
+  identity_matches "$(cat "$(pidfile)" 2>/dev/null || true)" || die "identity does not match pid in $WORK"
   if [[ -n "$SPICED" ]]; then
     SPICED="$(cd "$(dirname "$SPICED")" && pwd)/$(basename "$SPICED")"
     local recorded
     recorded="$(awk -F= '/^exe=/{print substr($0,5)}' "$(identityfile)")"
     local want
     want="$(readlink -f "$SPICED")"
-    [[ "$recorded" == "$want" ]] || die "identity exe $recorded != $want"
+    same_exe "$recorded" "$want" || die "identity exe $recorded != $want"
   fi
   local health ready
   health="$(http_code "http://${HTTP_ADDR}/health")"
@@ -488,30 +497,15 @@ cmd_cleanup() {
   if [[ -f "$(pidfile)" ]]; then
     local pid
     pid="$(cat "$(pidfile)")"
-    if identity_matches; then
-      kill "$pid" 2>/dev/null || true
-      local i
-      for i in $(seq 1 20); do
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 0.25
-      done
-      if kill -0 "$pid" 2>/dev/null; then
-        kill -KILL "$pid" 2>/dev/null || true
-      fi
-      wait "$pid" 2>/dev/null || true
-    else
+    stop_pid_if_ours "$pid" identity_matches || \
       echo "cleanup: identity mismatch; not signalling pid $pid" >&2
-    fi
   fi
   rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary"
   if [[ -f "$(source_pidfile)" ]]; then
     local src_pid
     src_pid="$(cat "$(source_pidfile)")"
-    if source_identity_matches; then
-      stop_pid_if_ours "$src_pid"
-    else
+    stop_pid_if_ours "$src_pid" source_identity_matches || \
       echo "cleanup: source identity mismatch; not signalling pid $src_pid" >&2
-    fi
   fi
   rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)"
   rm -rf "$WORK/.spice"

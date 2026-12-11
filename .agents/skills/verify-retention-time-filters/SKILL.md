@@ -28,16 +28,16 @@ the host zone shows up):
 3. **DATE partition window.** `time_partition_column: ts_date`,
    `time_partition_format: date`, `refresh_data_window: 24h` loads the whole 24h
    window, not only rows since UTC midnight. The expected rows come from the parquet
-   file: none before the earliest possible cut (`24h` before the load starts), and
-   exactly the parquet's rows at or after the latest one (`24h` before `spiced` is
-   ready). A load cuts once, so the rows it keeps are every source row from one time
-   between the two cuts onward, ties included. Every loaded row is matched to the
-   parquet file by `id` and time to the microsecond, so a duplicate, a changed time,
-   a gap, or a row from outside the window fails, and no NULL-time row may load: an
-   explicit `refresh_data_window` excludes them (#17062). At least one required row
-   must be dated before the load's UTC day, or a filter that loads only rows since
-   that midnight would pass; within a minute of UTC midnight there is none, and the
-   check fails as inconclusive (run it again).
+   file: none at or before the earliest possible cut (`24h` before the load starts;
+   the load keeps `ts > cut`), and exactly the parquet's rows at or after the latest
+   one (`24h` before `spiced` is ready). A load cuts once, so the rows it keeps are
+   every source row from one time between the two cuts onward, ties included. Every
+   loaded row is matched to the parquet file by `id` and time to the microsecond, so
+   a duplicate, a changed time, a gap, or a row from outside the window fails, and no
+   NULL-time row may load: an explicit `refresh_data_window` excludes them (#17062).
+   At least one required row must be dated before the load's UTC day, or a filter
+   that loads only rows since that midnight would pass; within a minute of UTC
+   midnight there is none, and the check fails as inconclusive (run it again).
 
 ## Run
 

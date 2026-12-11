@@ -103,9 +103,10 @@ done
 Y
   done; } | pod window
 # Each load cuts its window once, at its own now() - 24h: some moment between
-# WIN_START and WIN_END (rounded up to the next second), so the rows it keeps are every
-# source row from one timestamp on. A row before the earliest cut never loads, and every
-# row at or after the latest cut does. Loaded rows are compared with the parquet file as
+# WIN_START and WIN_END (rounded up to the next second), and keeps rows newer than the
+# cut (`ts > cut`, window_filter in refresh_task.rs), so the rows it keeps are every
+# source row from one timestamp on. A row at or before the earliest cut never loads,
+# and every row at or after the latest cut does. Loaded rows are compared with the parquet file as
 # (id, microseconds) pairs: the loaded set must be exactly the source rows at or after
 # its oldest loaded time (ties included), which starts between the two cuts, with no
 # duplicates. An explicit refresh_data_window excludes NULL-time rows (#17062). A
@@ -130,7 +131,7 @@ lo, hi = at(sys.argv[2]) - dt.timedelta(hours=24), at(sys.argv[3]) - dt.timedelt
 load_day = at(sys.argv[2]).date()
 rows = [(r['id'], us(r['ts']), r['ts']) for r in pq.read_table(sys.argv[1]).select(['id', 'ts']).to_pylist()
         if r['ts'] is not None]
-allowed = {f"{i},{u}": u for i, u, _ in rows if u >= us(lo)}
+allowed = {f"{i},{u}": u for i, u, _ in rows if u > us(lo)}
 required = [t for _, u, t in rows if u >= us(hi)]
 got = collections.Counter(l.strip() for l in open(sys.argv[4]) if l.strip())
 # The oldest loaded row fixes the cut; everything at or after it, and everything at or
@@ -152,7 +153,7 @@ P
   if [ "${WANT:-0}" -gt 0 ] && [ "$nulls" = 0 ] && [ "$MISSING" = 0 ] && [ "$EXTRA" = 0 ] && [ "$DUP" = 0 ]; then
     pass "w_$m: every source row from one cut between $CUT_MIN and $CUT_MAX loaded ($WANT from $CUT_MAX), matched by id and time to the microsecond; no duplicates or NULL-time rows ($WITNESS dated before the load's UTC day)"
   else
-    fail "w_$m: rows a single cut between $CUT_MIN and $CUT_MAX must load but are missing $MISSING; rows before $CUT_MIN or not in the source $EXTRA; duplicates $DUP; NULL-time rows $nulls (expected 0)"
+    fail "w_$m: rows a single cut between $CUT_MIN and $CUT_MAX must load but are missing $MISSING; rows at or before $CUT_MIN or not in the source $EXTRA; duplicates $DUP; NULL-time rows $nulls (expected 0)"
   fi
 done
 
