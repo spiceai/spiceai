@@ -6188,6 +6188,7 @@ mod tests {
                 },
                 memory_pool: pool,
                 write_observer: observer.as_ref(),
+                encode_lease: None,
             },
         )
         .await
@@ -7750,6 +7751,7 @@ mod tests {
                 },
                 memory_pool: &pool,
                 write_observer: None,
+                encode_lease: None,
             },
         )
         .await;
