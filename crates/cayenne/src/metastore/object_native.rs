@@ -126,7 +126,9 @@ pub struct LeaseSettings {
     pub identity: Option<&'static str>,
     /// The process the lease names; `None` for this process's
     /// [`util::instance_id::process_id`]. Tests that simulate two OS processes
-    /// of one identity give each its own.
+    /// of one identity give each its own, unique in the test binary: whether a
+    /// process has seen a lease before is recorded per process name for the
+    /// whole binary.
     pub process: Option<&'static str>,
 }
 
