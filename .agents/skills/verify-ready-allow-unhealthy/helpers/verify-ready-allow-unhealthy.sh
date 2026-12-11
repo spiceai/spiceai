@@ -131,8 +131,16 @@ YAML
 
 start_failing_source() {
   require_cmd python3
+  # Files an earlier run left behind name a process this launch did not start: refuse
+  # if that source is still running, otherwise clear them before the handshake.
+  local old_pid
+  old_pid="$(cat "$(source_pidfile)" 2>/dev/null || true)"
+  if [[ -n "$old_pid" ]] && source_identity_matches "$old_pid"; then
+    die "source already running in $WORK (pid $old_pid); run cleanup first"
+  fi
+  rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)"
   python3 - "$WORK/data/nation.csv" "$(source_portfile)" "$(source_pidfile)" <<'PY' &
-import pathlib, sys, threading, time
+import os, pathlib, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 csv_path, port_path, pid_path = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -170,9 +178,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(msg)
 
+def publish(path, text):
+    # Readers see the whole value or no file.
+    pathlib.Path(path + ".tmp").write_text(text, encoding="utf-8")
+    os.replace(path + ".tmp", path)
+
 httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-pathlib.Path(port_path).write_text(str(httpd.server_address[1]), encoding="utf-8")
-pathlib.Path(pid_path).write_text(str(__import__("os").getpid()), encoding="utf-8")
+publish(port_path, str(httpd.server_address[1]))
+publish(pid_path, str(os.getpid()))  # last: its presence ends the handshake
 httpd.serve_forever()
 PY
   local py_pid=$!
@@ -186,11 +199,18 @@ PY
     fi
     sleep 0.05
   done
-  [[ -s "$(source_portfile)" ]] || die "source HTTP server did not write its port"
+  if [[ ! -s "$(source_portfile)" || ! -s "$(source_pidfile)" ]]; then
+    kill "$py_pid" 2>/dev/null || true
+    die "source HTTP server did not write its port and pid within 10s"
+  fi
   local src_pid
   src_pid="$(cat "$(source_pidfile)")"
-  write_source_identity "$src_pid"
-  echo "source http://127.0.0.1:$(cat "$(source_portfile)") pid=$src_pid"
+  if [[ "$src_pid" != "$py_pid" ]]; then
+    kill "$py_pid" 2>/dev/null || true
+    die "source pid file names $src_pid, but the source started here is $py_pid"
+  fi
+  write_source_identity "$py_pid"
+  echo "source http://127.0.0.1:$(cat "$(source_portfile)") pid=$py_pid"
 }
 
 # Index 0 is state; 19 is starttime. Without procfs (macOS), ps(1) gives the state
@@ -250,7 +270,7 @@ write_identity() {
 }
 
 # Whether PID is the spiced recorded at launch: the record must name PID, and PID's
-# executable and start time must match it.
+# executable and start time must match it. On a match, MATCHED_EXE is PID's executable.
 identity_matches() {
   local pid="$1" record rec_pid exe starttime got_exe got_start
   [[ -n "$pid" ]] || return 1
@@ -261,7 +281,8 @@ identity_matches() {
   [[ "$rec_pid" == "$pid" && -n "$exe" && -n "$starttime" ]] || return 1
   got_exe="$(process_exe "$pid")"
   got_start="$(process_stat_field "$pid" 19)"
-  same_exe "$got_exe" "$exe" && [[ "$got_start" == "$starttime" ]]
+  same_exe "$got_exe" "$exe" && [[ "$got_start" == "$starttime" ]] || return 1
+  MATCHED_EXE="$got_exe"
 }
 
 http_code() {
@@ -367,14 +388,16 @@ cmd_doctor() {
   require_cmd curl
   [[ -n "$WORK" && -n "$HTTP_ADDR" ]] || die "doctor needs --work and --http"
   WORK="$(cd "$WORK" && pwd)"
-  identity_matches "$(cat "$(pidfile)" 2>/dev/null || true)" || die "identity does not match pid in $WORK"
+  local pid
+  pid="$(cat "$(pidfile)" 2>/dev/null || true)"
+  identity_matches "$pid" || die "identity does not match pid in $WORK"
   if [[ -n "$SPICED" ]]; then
+    # Compare with the executable of the process just verified, not a second read of
+    # the identity file.
     SPICED="$(cd "$(dirname "$SPICED")" && pwd)/$(basename "$SPICED")"
-    local recorded
-    recorded="$(awk -F= '/^exe=/{print substr($0,5)}' "$(identityfile)")"
     local want
     want="$(readlink -f "$SPICED")"
-    same_exe "$recorded" "$want" || die "identity exe $recorded != $want"
+    same_exe "$MATCHED_EXE" "$want" || die "pid $pid runs $MATCHED_EXE, not $want"
   fi
   local health ready
   health="$(http_code "http://${HTTP_ADDR}/health")"

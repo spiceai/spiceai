@@ -21,22 +21,46 @@ DATA=$W/data/events.parquet
 # request fails or the response is not a complete 2xx transfer.
 q() {
   local body
+  running || { echo "query failed: spiced (pid ${PID:-none}) is not running" >&2; return 1; }
   body=$(curl -sS --fail-with-body -XPOST 127.0.0.1:$HP/v1/sql -H 'Content-Type: text/plain' -H 'Accept: text/csv' --data "$1" 2>&1) \
     || { echo "query failed: $1: ${body:0:300}" >&2; return 1; }
   printf '%s\n' "$body" | grep -v '^$' | tail -n +2
 }
 PID=
-stop() { [ -n "$PID" ] || return 0; kill -TERM $PID 2>/dev/null; for _ in $(seq 1 30); do kill -0 $PID 2>/dev/null || break; sleep 1; done; kill -KILL $PID 2>/dev/null; PID=; }
+# Whether the spiced this script started is still running. The job table only lists
+# this shell's own children, so a reused pid never counts.
+running() { [ -n "$PID" ] && jobs -pr | grep -qx "$PID"; }
+stop() {
+  [ -n "$PID" ] || return 0
+  running && kill -TERM "$PID" 2>/dev/null
+  for _ in $(seq 1 30); do running || break; sleep 1; done
+  running && kill -KILL "$PID" 2>/dev/null
+  wait "$PID" 2>/dev/null; PID=
+}
 cleanup() { stop; [ "${KEEP:-0}" = 1 ] && echo "kept $W" || rm -rf "$W"; }
 trap cleanup EXIT
 pod() { mkdir -p "$W/$1"; sed "s#__DATA__#$DATA#g" > "$W/$1/spicepod.yaml"; } # $1 = name; spicepod on stdin
+# Starts spiced on pod $1 and returns 0 once it is ready. Only the spiced started here
+# counts: the HTTP port must be free beforehand, and spiced must still be running and
+# have logged that it bound the port (runtime-http logs it after the bind succeeds).
+# Otherwise it stops spiced and returns 1, so no check reads another process.
 run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
-  stop; local dir=$W/$1
+  stop; local dir=$W/$1 rc
+  curl -s -o /dev/null --max-time 2 "127.0.0.1:$HP/"; rc=$?
+  [ $rc = 7 ] || { echo "(port $HP already answers (curl exit $rc); set HP to a free port)"; return 1; }
   ( cd "$dir" && TZ=$SPICED_TZ exec "$SPICED" --http 127.0.0.1:$HP --flight 127.0.0.1:$FP --metrics 127.0.0.1:$((HP+1000)) > spiced.log 2>&1 ) &
   PID=$!
-  for _ in $(seq 1 60); do curl -sf 127.0.0.1:$HP/v1/ready >/dev/null && return 0; sleep 1; done
-  echo "(spiced not ready after 60s: $dir/spiced.log)"; tail -5 "$dir/spiced.log"
+  for _ in $(seq 1 60); do
+    running || { echo "(spiced exited during startup: $dir/spiced.log)"; tail -5 "$dir/spiced.log"; stop; return 1; }
+    grep -qE "HTTP listening on 127\.0\.0\.1:$HP([^0-9]|\$)" "$dir/spiced.log" \
+      && curl -sf 127.0.0.1:$HP/v1/ready >/dev/null && return 0
+    sleep 1
+  done
+  echo "(spiced not ready after 60s: $dir/spiced.log)"; tail -5 "$dir/spiced.log"; stop; return 1
 }
+# Runs pod $1, or ends the run as failed: checks against a pod that did not start
+# would read nothing or another process.
+start_pod() { run_pod "$1" && return 0; fail "spiced did not start for pod '$1'; its checks did not run"; echo "SOME CHECKS FAILED"; exit 1; }
 echo "spiced: $($SPICED --version 2>&1 | head -1)  TZ=$SPICED_TZ  modes: $MODES  workdir: $W"
 
 # 1+2: ISO 8601 string time columns (Z, offsets, space separator) with retention.
@@ -56,7 +80,7 @@ Y
 LOAD_START=$(date -u +%s)
 # A fixed timestamp literal taken from LOAD_START, not now().
 EXPIRED_BEFORE=$($PY -c "import datetime as d, sys; print((d.datetime.fromtimestamp(int(sys.argv[1]), d.timezone.utc) - d.timedelta(hours=24, seconds=5)).strftime('%Y-%m-%d %H:%M:%S'))" "$LOAD_START")
-run_pod iso
+start_pod iso
 for m in $MODES; do for c in ts_iso ts_iso_off ts_iso_naive; do
   t=${c}_$m
   out=$(q "select count(*) filter (where ts < TIMESTAMP '$EXPIRED_BEFORE'), count(*) filter (where ts >= now() - interval '24 hours' + interval '5 seconds'), count(*) filter (where ts is null) from $t") \
@@ -85,7 +109,7 @@ done; done
     acceleration: {enabled: true, engine: cayenne, mode: $m, retention_check_enabled: true, retention_period: 24h, retention_check_interval: 1h}
 Y
   done; } | pod nulls
-run_pod nulls
+start_pod nulls
 for m in $MODES; do
   n=$(q "select count(*) from ret_$m where ts is null") || { fail "ret_$m: query failed"; continue; }
   [ "$n" = 4 ] && pass "ret_$m: 4 NULL-time rows kept" || fail "ret_$m: NULL-time rows=$n (expected 4)"
@@ -114,7 +138,7 @@ Y
 # required row dated before that day, so at least one such row (WITNESS) must exist, or
 # the run proves nothing about the partition filter and is reported as inconclusive.
 WIN_START=$(date -u +%s)
-run_pod window
+start_pod window
 WIN_END=$(( $(date -u +%s) + 1 ))
 for m in $MODES; do
   nulls=$(q "select count(*) from w_$m where ts is null") || { fail "w_$m: query failed"; continue; }

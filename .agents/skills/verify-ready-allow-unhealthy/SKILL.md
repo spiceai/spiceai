@@ -116,7 +116,7 @@ Each side runs in a subshell with its own work dir and ports. An `EXIT` trap ins
 .agents/skills/verify-ready-allow-unhealthy/helpers/verify-ready-allow-unhealthy.sh cleanup --work "$WORK_DIR"
 ```
 
-Sends `TERM` (then `KILL` if needed) only to the pid in `$WORK_DIR/spiced.pid`. Leaves `$EVIDENCE_DIR` untouched.
+Stops the two processes `launch` started, `spiced` and the failing source server. Each gets `TERM`, then `KILL` if it is still running, and only while its pid, executable and start time match what `launch` recorded; the match is checked again before `KILL`. Leaves `$EVIDENCE_DIR` untouched.
 
 ## Helpers
 
