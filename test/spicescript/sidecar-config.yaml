@@ -1,0 +1,216 @@
+# The guards and defaults a running sidecar (`spiced --role sidecar`) applies.
+# A sidecar's catalog is its application's view of data the upstream owns, so
+# it runs no DDL (even on a catalog that allows it), registers no HTTP or
+# WebAssembly functions, refuses datasets that keep data on object storage,
+# and writes only where a dataset says `access: read_write`. It shares its
+# host with the application, so it runs on at most 4 cores and in 1 local
+# target partition by default. (Startup refusals, `all` cores and an explicit
+# target partition count: sidecar-config-startup.yaml.)
+name: sidecar-config
+duration: 4s
+description: >
+  A sidecar logs its startup line once; refuses CREATE TABLE, CREATE VIEW,
+  CREATE SCHEMA, DROP TABLE and DROP VIEW over Flight and /v1/sql with the
+  sidecar DDL message, also on a PostgreSQL catalog with `access:
+  read_write_create`, and the upstream's table is unchanged; does not register
+  an HTTP or a WebAssembly function and logs why, while a SQL function
+  answers; reports each dataset that sets `cayenne_datalake_location`, an
+  object-store `cayenne_file_path`, `cayenne_s3_zone_ids` or `vectors.engine:
+  s3_vectors` in Error with the sidecar cold-tier message, while a local-disk
+  sibling serves; caps `--cpu-cores 8` at 4 cores with a warning that quotes
+  the setting and runs local queries in 1 partition; refuses an INSERT into a
+  read-only Spice dataset; and sends an INSERT into an `access: read_write`
+  Spice dataset to the upstream, which writes it to PostgreSQL.
+
+sources:
+  src: { kind: postgres }
+
+# The upstream federates two PostgreSQL tables, one writable.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-config-upstream
+  datasets:
+    - { from: 'postgres:public.orders', name: orders, params: '${sources.src.params}' }
+    - { from: 'postgres:public.notes', name: notes, params: '${sources.src.params}', access: read_write }
+
+sidecar:
+  args: [--cpu-cores, '8']
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-config-app
+    runtime:
+      functions: { enabled: true }
+    functions:
+      - name: add_one
+        from: sql
+        signature: { args: [{ name: x, type: int64 }], returns: int64 }
+        body: x + 1
+      # Never called: a sidecar must not register either.
+      - name: remote_score
+        from: https://udf.example.invalid/score
+        signature: { args: [{ name: x, type: int64 }], returns: int64 }
+      - name: wasm_score
+        from: wasm
+        signature: { args: [{ name: x, type: int64 }], returns: int64 }
+    catalogs:
+      - from: pg:postgres
+        name: pg
+        access: read_write_create
+        include: ['public.*']
+        params: '${sources.src.params}'
+    datasets:
+      - from: spice.ai:orders
+        name: orders
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+      - from: spice.ai:notes
+        name: notes
+        access: read_write
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+      # Kept on the sidecar's own disk: served.
+      - from: spice.ai:orders
+        name: orders_local
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+        acceleration: { enabled: true, engine: cayenne, mode: file }
+      # Each keeps data on object storage: refused. None is ever reached.
+      - from: spice.ai:orders
+        name: cold_datalake
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+        acceleration: { enabled: true, engine: cayenne, mode: file, params: { cayenne_datalake_location: 's3://sidecar-config-unused/lake/' } }
+      - from: spice.ai:orders
+        name: cold_file_path
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+        acceleration: { enabled: true, engine: cayenne, mode: file, params: { cayenne_file_path: 's3://sidecar-config-unused/data/' } }
+      - from: spice.ai:orders
+        name: cold_zone
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+        acceleration: { enabled: true, engine: cayenne, mode: file, params: { cayenne_s3_zone_ids: use1-az4 } }
+      - from: spice.ai:orders
+        name: cold_vectors
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+        vectors: { enabled: true, engine: s3_vectors }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - generate:
+      src:
+        table: orders
+        rows: 2000
+        seed: 15707
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: customer_id, int: [1, 200], nulls: 0.05 }
+          - { name: status, choice: [open, shipped, returned] }
+  - source-exec: { src: 'CREATE TABLE notes (id int PRIMARY KEY, body text); INSERT INTO notes VALUES (1, $$first$$)' }
+  # The refused datasets never load, so the sidecar is not ready.
+  - start: { ready: false }
+  - query: SELECT count(*) AS n FROM orders
+    eventually: 60s
+
+  # One startup line, on the sidecar only.
+  - assert-log:
+      count: { 'INFO runtime::builder: Starting as a sidecar\. Remote Spice reads use Substrait plans created locally\.': 1 }
+  - assert-log: { lacks: ['Starting as a sidecar'] }
+    on: upstream
+
+  # At most 4 cores, with a warning that quotes the setting, and 1 local
+  # target partition.
+  - assert-log:
+      count:
+        'WARN cpu_budget: `--cpu-cores 8` asks for 8 cores, more than the 4 cores a sidecar may use, so this sidecar runs on 4 cores\. A sidecar shares its host with the application it serves; to use more cores, start Spice without `--role sidecar`\.': 1
+        'CPU budget: 4 cores \(source: the sidecar maximum of 4 cores;': 1
+  - query: SHOW datafusion.execution.target_partitions
+    expect: { rows: [[datafusion.execution.target_partitions, '1']] }
+  - query: SELECT status, count(*) AS n FROM orders_local GROUP BY status
+    oracle-sql: SELECT status, count(*) AS n FROM orders GROUP BY status
+    eventually: 60s
+  - explain: SELECT status, count(*) AS n FROM orders_local GROUP BY status
+    contains: [CayenneAccelerationExec]
+    omits: [RepartitionExec]
+
+  # No DDL, over either protocol, on the default catalog or on a catalog that
+  # allows it.
+  - query: CREATE TABLE made_here (id INT)
+    expect-error: 'DDL is not allowed on a sidecar. Run CREATE and DROP statements on the Spice runtime the sidecar reads from, or start Spice without `--role sidecar`.'
+  - query: CREATE VIEW made_here AS SELECT 1 AS one
+    expect-error: 'DDL is not allowed on a sidecar. Run CREATE and DROP statements on the Spice runtime the sidecar reads from, or start Spice without `--role sidecar`.'
+  - query: DROP TABLE orders
+    expect-error: 'DDL is not allowed on a sidecar. Run CREATE and DROP statements on the Spice runtime the sidecar reads from, or start Spice without `--role sidecar`.'
+  - query: DROP VIEW orders
+    expect-error: 'DDL is not allowed on a sidecar. Run CREATE and DROP statements on the Spice runtime the sidecar reads from, or start Spice without `--role sidecar`.'
+  - query: CREATE TABLE pg.public.made_here (id INT)
+    expect-error: 'DDL is not allowed on a sidecar. Run CREATE and DROP statements on the Spice runtime the sidecar reads from, or start Spice without `--role sidecar`.'
+  - query: CREATE SCHEMA pg.made_here
+    expect-error: 'DDL is not allowed on a sidecar. Run CREATE and DROP statements on the Spice runtime the sidecar reads from, or start Spice without `--role sidecar`.'
+  - query: DROP TABLE pg.public.orders
+    expect-error: 'DDL is not allowed on a sidecar. Run CREATE and DROP statements on the Spice runtime the sidecar reads from, or start Spice without `--role sidecar`.'
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: 'CREATE TABLE made_here (id INT)' }
+    expect: { status: 400, body-contains: 'DDL is not allowed on a sidecar. Run CREATE and DROP statements on the Spice runtime the sidecar reads from, or start Spice without `--role sidecar`.' }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: 'CREATE VIEW made_here AS SELECT 1 AS one' }
+    expect: { status: 400, body-contains: 'DDL is not allowed on a sidecar. Run CREATE and DROP statements on the Spice runtime the sidecar reads from, or start Spice without `--role sidecar`.' }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: 'DROP TABLE pg.public.orders' }
+    expect: { status: 400, body-contains: 'DDL is not allowed on a sidecar. Run CREATE and DROP statements on the Spice runtime the sidecar reads from, or start Spice without `--role sidecar`.' }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: 'CREATE TABLE pg.public.made_here (id INT)' }
+    expect: { status: 400, body-contains: 'DDL is not allowed on a sidecar. Run CREATE and DROP statements on the Spice runtime the sidecar reads from, or start Spice without `--role sidecar`.' }
+  # Nothing was created or dropped: the catalog and the dataset still read
+  # PostgreSQL's table, and PostgreSQL has no new table or schema.
+  - query: SELECT count(*) AS n FROM pg.public.orders
+    oracle-sql: SELECT count(*) AS n FROM orders
+    eventually: 30s
+  - query: SELECT count(*) AS n FROM orders
+  - source-query:
+      src: >
+        SELECT count(*) AS n FROM information_schema.tables
+        WHERE table_name = 'made_here' OR table_schema = 'made_here'
+    expect: { rows: [['0']] }
+
+  # HTTP and WebAssembly functions are not registered, each with one error;
+  # a SQL function is.
+  - assert-log:
+      count:
+        "ERROR runtime::datafusion::udf: Function 'remote_score' was not registered, so queries that call it fail: a sidecar does not run HTTP or WebAssembly functions\\. Remove it from the sidecar's Spicepod, or start Spice without `--role sidecar`\\.": 1
+        "ERROR runtime::datafusion::udf: Function 'wasm_score' was not registered, so queries that call it fail: a sidecar does not run HTTP or WebAssembly functions\\. Remove it from the sidecar's Spicepod, or start Spice without `--role sidecar`\\.": 1
+        "Registered user function name=add_one from=sql": 1
+  - query: SELECT add_one(41) AS n
+    expect: { rows: [['42']] }
+  - query: SELECT remote_score(1) AS n
+    expect-error: "Invalid function 'remote_score'"
+  - query: SELECT wasm_score(1) AS n
+    expect-error: "Invalid function 'wasm_score'"
+
+  # Object-storage tiers are refused per dataset; the sibling on local disk
+  # serves (above), and so does the plain one.
+  - assert-status: { dataset: cold_datalake, status: Error, message-contains: "Dataset 'cold_datalake' sets `cayenne_datalake_location`, which keeps its data on object storage, but a sidecar serves data only from memory and local disk; the cluster it reads from serves object-storage tiers. Remove `cayenne_datalake_location` from the sidecar's Spicepod, or start Spice without `--role sidecar`." }
+    eventually: 30s
+  - assert-status: { dataset: cold_file_path, status: Error, message-contains: "Dataset 'cold_file_path' sets `cayenne_file_path`, which keeps its data on object storage, but a sidecar serves data only from memory and local disk; the cluster it reads from serves object-storage tiers. Remove `cayenne_file_path` from the sidecar's Spicepod, or start Spice without `--role sidecar`." }
+    eventually: 30s
+  - assert-status: { dataset: cold_zone, status: Error, message-contains: "Dataset 'cold_zone' sets `cayenne_s3_zone_ids`, which keeps its data on object storage, but a sidecar serves data only from memory and local disk; the cluster it reads from serves object-storage tiers. Remove `cayenne_s3_zone_ids` from the sidecar's Spicepod, or start Spice without `--role sidecar`." }
+    eventually: 30s
+  - assert-status: { dataset: cold_vectors, status: Error, message-contains: "Dataset 'cold_vectors' sets `vectors.engine: s3_vectors`, which keeps its data on object storage, but a sidecar serves data only from memory and local disk; the cluster it reads from serves object-storage tiers. Remove `vectors.engine: s3_vectors` from the sidecar's Spicepod, or start Spice without `--role sidecar`." }
+    eventually: 30s
+  - assert-status: { dataset: orders_local, status: Ready }
+  - query: SELECT id, customer_id, status FROM orders_local WHERE id <= 50
+    oracle-sql: SELECT id, customer_id, status FROM orders WHERE id <= 50
+
+  # Read-only by default: an INSERT into a Spice dataset without `access:
+  # read_write` is refused and reaches nothing.
+  - spice-exec: "INSERT INTO orders VALUES (900001, 1, 'open')"
+    expect-error: "read-only dataset 'orders'"
+  - source-query: { src: 'SELECT count(*) AS n FROM orders WHERE id = 900001' }
+    expect: { rows: [['0']] }
+  # A writable one sends the rows to the upstream, which writes them to
+  # PostgreSQL. (A cluster scheduler refuses the sidecar's write:
+  # known-failing/sidecar/sidecar-write-to-cluster.yaml.)
+  - spice-exec: "INSERT INTO notes VALUES (2, 'from the sidecar'), (3, NULL)"
+    cluster: false
+  - source-query: { src: 'SELECT id, body FROM notes ORDER BY id' }
+    expect: { rows: [['1', first], ['2', from the sidecar], ['3', null]] }
+    cluster: false
+  - query: SELECT id, body FROM notes
+    on: upstream
+  - query: SELECT id, body FROM notes
+    eventually: 30s

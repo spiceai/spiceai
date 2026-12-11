@@ -1,0 +1,175 @@
+# How a sidecar (`spiced --role sidecar`) fails when its upstream refuses,
+# stalls or dies, and that no failure leaves an answer in its results cache.
+# The upstream requires API keys and federates PostgreSQL; the sidecar caches
+# results for 10 minutes, so a failure kept as a result would be served on
+# the next try. `slow_big` is a PostgreSQL view that sleeps briefly per row,
+# so its answer streams from PostgreSQL through the upstream to the sidecar
+# for a few seconds, long enough to kill the upstream while it streams. (A
+# restart of the upstream under load: sidecar-cluster.yaml. An async
+# `/v1/queries` job is not cancelled here: a sidecar refuses that API, as it
+# runs only on a scheduler.)
+name: sidecar-failures
+duration: 84s
+tags: [long]
+description: >
+  Through a sidecar: a dataset whose key the upstream refuses is in Error
+  with the authentication failure, and loads once the upstream accepts the
+  key; a revoked key fails queries with the authentication failure, every
+  time, and once the key is accepted again the same SQL is a cache MISS that
+  answers as PostgreSQL does. With PostgreSQL paused under the upstream, a
+  query fails at the sidecar's `runtime.query.timeout`, the upstream ends its
+  part of the query while PostgreSQL is still paused, and once PostgreSQL
+  answers the same SQL is a cache MISS with PostgreSQL's answer. When the
+  upstream is killed while large answers stream, the queries fail, no client
+  is given a short answer, and after the restart every answer is
+  PostgreSQL's, also from the cache.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-failures-upstream
+  runtime:
+    auth:
+      api-key: { enabled: true, keys: [runner-key, app-key:ro] }
+  datasets:
+    - { from: 'postgres:public.orders', name: orders, params: '${sources.src.params}' }
+    - { from: 'postgres:public.slow_big', name: slow_big, params: '${sources.src.params}' }
+
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-failures-app
+    runtime:
+      query: { timeout: 10s }
+      caching:
+        sql_results: { enabled: true, item_ttl: 10m, max_size: 256MiB }
+    datasets:
+      - from: spice.ai:orders
+        name: orders
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: app-key }
+      - from: spice.ai:orders
+        name: orders_late_key
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: late-key }
+      - from: spice.ai:slow_big
+        name: slow_big
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: app-key }
+
+defaults:
+  api-key: runner-key
+  expect: { oracle: src }
+
+steps:
+  - generate:
+      src:
+        table: orders
+        rows: 2000
+        seed: 15707
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: customer_id, int: [1, 200], nulls: 0.05 }
+          - { name: status, choice: [open, shipped, returned] }
+          - { name: amount, decimal: { range: [0, 1000], scale: 2 } }
+  - generate:
+      src:
+        table: big
+        rows: 10000
+        seed: 15708
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: note, text: [40, 120] }
+  - source-exec:
+      src: |
+        CREATE FUNCTION slow_id(i bigint) RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ BEGIN IF i % 10 = 0 THEN PERFORM pg_sleep(0.002); END IF; RETURN i; END $$;
+        CREATE VIEW slow_big AS SELECT slow_id(id) AS id, note FROM big;
+  # `orders_late_key` cannot load until its key is accepted.
+  - start: { ready: false }
+  - query: SELECT count(*) AS n FROM orders
+    eventually: 60s
+
+  # Permission denial at load: the dataset is in Error with the reason.
+  - assert-status: { dataset: orders_late_key, status: Error, message-contains: 'The request does not have valid authentication credentials' }
+    eventually: 60s
+
+  # Permission denial at query time: the upstream stops accepting the key.
+  - restart: { ready: false, patch: { spicepod: { runtime: { auth: { api-key: { keys: [runner-key] } } } } } }
+  - query: SELECT id, amount FROM orders WHERE customer_id = 17
+    expect-error: 'authentication credentials'
+  - query: SELECT id, amount FROM orders WHERE customer_id = 17
+    expect-error: 'authentication credentials'
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT id, amount FROM orders WHERE customer_id = 17' }
+    expect: { status: 400, body-contains: 'authentication credentials', lacks-headers: [results-cache-status] }
+  # Both keys accepted: the refused SQL reaches the upstream again (no
+  # cached failure), and the late dataset loads.
+  - restart: { ready: false, patch: { spicepod: { runtime: { auth: { api-key: { keys: [runner-key, app-key:ro, late-key:ro] } } } } } }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT id, amount FROM orders WHERE customer_id = 17' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    eventually: 30s
+  - query: SELECT id, amount FROM orders WHERE customer_id = 17
+  - query: SELECT id, status FROM orders_late_key WHERE id <= 20
+    oracle-sql: SELECT id, status FROM orders WHERE id <= 20
+    eventually: 120s
+
+  # Deadline: PostgreSQL stops answering under the upstream. The sidecar
+  # fails the query at its own timeout, and the upstream, which has no
+  # timeout of its own, ends its part while PostgreSQL is still paused.
+  - mark-metrics: before-deadline
+    on: upstream
+  - pause-source: src
+  - query: SELECT status, count(*) AS n, sum(amount) AS total FROM orders GROUP BY status
+    expect-error: 'exceeded the configured timeout of 10s and was cancelled'
+  - wait-metric:
+      name: flight_requests
+      labels: { method: do_get }
+      increased-by: 1
+      since: before-deadline
+      timeout: 10s
+    on: upstream
+  - wait-metric: { name: query_active_count, labels: { protocol: flightsql }, below: 1, timeout: 20s }
+    on: upstream
+  # The same while it is watched: the upstream counts the fragment as active
+  # while it waits on PostgreSQL, and stops at the sidecar's deadline. The
+  # second query, after PostgreSQL answers again, succeeds.
+  - background: { id: stalled, query: 'SELECT status, max(amount) AS largest FROM orders GROUP BY status', every: 12s }
+  - wait-metric: { name: query_active_count, labels: { protocol: flightsql }, above: 0, timeout: 8s }
+    on: upstream
+  - wait-metric: { name: query_active_count, labels: { protocol: flightsql }, below: 1, timeout: 20s }
+    on: upstream
+  - unpause-source: src
+  - wait-metric:
+      name: flight_requests
+      labels: { method: do_get }
+      increased-by: 3
+      since: before-deadline
+      timeout: 30s
+    on: upstream
+  - stop-background: { id: stalled, allow: ['exceeded the configured timeout of 10s and was cancelled'] }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n, sum(amount) AS total FROM orders GROUP BY status' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    eventually: 30s
+  - query: SELECT status, count(*) AS n, sum(amount) AS total FROM orders GROUP BY status
+
+  # Mid-stream loss: the upstream is killed while both clients' answers
+  # stream, and started again. Each answer is PostgreSQL's whole answer or an
+  # error, never a short one; once one answer is complete the rest come from
+  # the cache, so a short answer kept there would show as wrong too.
+  - load:
+      queries: ['SELECT id, note FROM slow_big']
+      clients: 2
+      duration: 40s
+      query-timeout: 30s
+      recover-within: 20s
+      faults:
+        - { at: 1500ms, restart: { kill: KILL } }
+  # The kill did land while an answer streamed.
+  - query: >
+      SELECT count(*) > 0 AS lost FROM runtime.task_history
+      WHERE task = 'sql_query' AND input = 'SELECT id, note FROM slow_big'
+        AND error_message LIKE '%error reading a body from connection%'
+    expect: { rows: [['true']] }
+    eventually: 30s

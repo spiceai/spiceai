@@ -35,6 +35,24 @@
       "group": "sql-protocols"
     }
   ],
+  "sidecar-types-dictionary-group-by": [
+    {
+      "run": "sidecar-types-dictionary-group-by",
+      "who": "default",
+      "key": "query: SELECT dct, count(*) AS n FROM nested GROUP BY dct",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"Invalid argument error: Dictionary replacement detected when writing IPC file format. Arrow IPC files only support a single dictionary for a given field across all batches.\": code: 'Internal error', message: \"Invalid argument e",
+      "group": "sql-protocols"
+    },
+    {
+      "run": "sidecar-types-dictionary-group-by",
+      "who": "default",
+      "key": "query: SELECT dct, count(*) AS n FROM nested GROUP BY dct #2",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Query execution failed. Tonic error: code: 'Internal error', message: \\\"Invalid argument error: Dictionary replacement detected when writing IPC file format. Arrow IPC files only support a single dictionar",
+      "group": "sql-protocols"
+    }
+  ],
   "sql-surface": [
     {
       "run": "sql-surface-known",

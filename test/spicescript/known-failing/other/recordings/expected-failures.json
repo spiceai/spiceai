@@ -201,6 +201,32 @@
       "group": "other"
     }
   ],
+  "search-exists-subquery": [
+    {
+      "run": "search-exists-subquery",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM text_search(docs, 'fox') WHERE EXISTS (SELECT 1 FROM other_t)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\": code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\"",
+      "group": "other"
+    },
+    {
+      "run": "search-exists-subquery",
+      "who": "default",
+      "key": "query: SELECT id FROM text_search(docs, 'fox') WHERE EXISTS (SELECT 1 FROM other_t)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\": code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\"",
+      "group": "other"
+    },
+    {
+      "run": "search-exists-subquery",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM vector_search(docs, 'fox') WHERE EXISTS (SELECT 1 FROM other_t)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\": code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\"",
+      "group": "other"
+    }
+  ],
   "view-over-quoted-name": [
     {
       "run": "view-over-quoted-name",

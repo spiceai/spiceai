@@ -1,0 +1,144 @@
+# A sidecar accelerates a working set of an upstream dataset into its own
+# Cayenne table. The acceleration's refresh reads the upstream like any other
+# sidecar read: a Substrait plan in a Flight `DoGet`, never SQL text. Once
+# loaded, queries read the local Cayenne table only, so they keep answering
+# with the upstream down; in file mode the working set is on the sidecar's
+# disk and survives a sidecar restart while the upstream is still down.
+name: sidecar-local-acceleration
+duration: 11s
+description: >
+  A sidecar accelerating `spice.ai:` datasets into Cayenne (memory and file),
+  one in full and one scoped by refresh_sql, loads the rows PostgreSQL has,
+  reading the upstream with Substrait plans and no SQL; with the results cache
+  off and the upstream killed, its queries still return exact rows from a
+  plan that reads Cayenne only; and in file mode a sidecar restart while the
+  upstream is down still serves the persisted working set.
+
+sources:
+  src: { kind: postgres }
+
+# The Cayenne mode of the sidecar's accelerations.
+matrix:
+  mode: [memory, file]
+
+# The upstream: PostgreSQL accelerated into Cayenne, which --cluster
+# partitions across the executors. It requires no API key.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-local-acceleration-upstream
+  datasets:
+    - from: 'postgres:public.orders'
+      name: orders
+      params: '${sources.src.params}'
+      acceleration: { enabled: true, engine: cayenne, mode: file, primary_key: id }
+
+# Two working sets of one upstream dataset: all of it, and only the open
+# orders. The results cache is off, so every answer comes from the plan.
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-local-acceleration-app
+    runtime:
+      caching:
+        sql_results: { enabled: false }
+    datasets:
+      - from: spice.ai:orders
+        name: orders
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+        acceleration: { enabled: true, engine: cayenne, mode: '${matrix.mode}', refresh_mode: full }
+      - from: spice.ai:orders
+        name: open_orders
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+        acceleration:
+          enabled: true
+          engine: cayenne
+          mode: '${matrix.mode}'
+          refresh_mode: full
+          refresh_sql: SELECT * FROM open_orders WHERE status = 'open'
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - generate:
+      src:
+        table: orders
+        rows: 4000
+        seed: 15707
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: customer_id, int: [1, 300], nulls: 0.05 }
+          - { name: amount, decimal: { range: [0, 1000], scale: 2 } }
+          - { name: status, choice: [open, shipped, returned] }
+  - start: {}
+
+  # The working sets hold the rows PostgreSQL has.
+  - query: SELECT * FROM orders
+  - query: SELECT * FROM open_orders
+    oracle-sql: SELECT * FROM orders WHERE status = 'open'
+  - query: SELECT status, count(*) AS n, sum(amount) AS total FROM orders GROUP BY status
+
+  # A refresh reads the upstream with a Substrait plan, never with SQL text.
+  - mark-metrics: refresh
+    on: upstream
+  - refresh: orders
+  - refresh: open_orders
+  - wait-metric: { name: flight_requests, labels: { method: do_get }, increased-by: 2, since: refresh, timeout: 30s }
+    on: upstream
+  - wait-metric: { name: flight_requests, labels: { command: statement_query }, increased-at-most: 0, since: refresh }
+    on: upstream
+
+  # Queries read Cayenne only, and send nothing to the upstream.
+  - explain: SELECT customer_id, sum(amount) AS total FROM orders WHERE amount > 500 GROUP BY customer_id
+    contains: CayenneAccelerationExec
+    omits: SubstraitExec
+  - explain: SELECT id, amount FROM open_orders WHERE customer_id = 7
+    contains: CayenneAccelerationExec
+    omits: SubstraitExec
+  - mark-metrics: local
+    on: upstream
+  - query: SELECT customer_id, sum(amount) AS total FROM orders WHERE amount > 500 GROUP BY customer_id
+  - query: SELECT id, amount FROM open_orders WHERE customer_id = 7
+    oracle-sql: SELECT id, amount FROM orders WHERE status = 'open' AND customer_id = 7
+  - wait-metric: { name: flight_requests, labels: { method: do_get }, increased-at-most: 0, since: local }
+    on: upstream
+
+  # With the upstream down, the working sets still answer exactly.
+  - kill-spiced: {}
+  - query: SELECT * FROM orders
+  - query: SELECT * FROM open_orders
+    oracle-sql: SELECT * FROM orders WHERE status = 'open'
+  - query: SELECT o.id, o.amount, a.amount AS same FROM open_orders o JOIN orders a ON a.id = o.id WHERE o.amount < 50
+    oracle-sql: SELECT id, amount, amount AS same FROM orders WHERE status = 'open' AND amount < 50
+  - query: SELECT customer_id, count(*) AS n FROM orders WHERE customer_id IS NULL OR customer_id < 10 GROUP BY customer_id
+
+  # In file mode the working set is on the sidecar's disk: restarted while the
+  # upstream is still down, the sidecar serves it.
+  - restart: { ready: false }
+    on: sidecar
+    when: { mode: file }
+  - query: SELECT * FROM orders
+    when: { mode: file }
+    eventually: 60s
+  - query: SELECT * FROM open_orders
+    oracle-sql: SELECT * FROM orders WHERE status = 'open'
+    when: { mode: file }
+    eventually: 60s
+  - explain: SELECT customer_id, sum(amount) AS total FROM orders WHERE amount > 500 GROUP BY customer_id
+    contains: CayenneAccelerationExec
+    omits: SubstraitExec
+    when: { mode: file }
+
+  # The upstream comes back and the working sets refresh from it again.
+  - start: {}
+  - source-exec: { src: "UPDATE orders SET status = 'open' WHERE id <= 20" }
+  - refresh: orders
+    on: upstream
+  - refresh: orders
+  - refresh: open_orders
+  - query: SELECT * FROM open_orders
+    oracle-sql: SELECT * FROM orders WHERE status = 'open'
+    eventually: 60s

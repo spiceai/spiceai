@@ -1,0 +1,53 @@
+# Known failing: a sidecar sends a write to an `access: read_write` Spice
+# dataset as a Flight DoPut, and a cluster scheduler refuses a DoPut to a
+# table without a partition expression ("Cannot write data to table
+# `spice.public.notes` on the scheduler"), although the same INSERT sent to
+# the scheduler as SQL writes the row. A standalone upstream takes the
+# sidecar's write (sidecar-config.yaml).
+name: sidecar-write-to-cluster
+duration: 10s
+description: >
+  An INSERT into an `access: read_write` Spice dataset of a sidecar whose
+  upstream is a cluster scheduler (with one executor) reaches the upstream,
+  which writes the rows to PostgreSQL, as an INSERT sent to the scheduler
+  itself does.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-write-to-cluster-upstream
+  datasets:
+    - { from: 'postgres:public.notes', name: notes, params: '${sources.src.params}', access: read_write }
+
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-write-to-cluster-app
+    datasets:
+      - from: spice.ai:notes
+        name: notes
+        access: read_write
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+
+defaults:
+  cluster: { executors: 1 }
+  expect: { oracle: src }
+
+steps:
+  - source-exec: { src: 'CREATE TABLE notes (id int PRIMARY KEY, body text); INSERT INTO notes VALUES (1, $$first$$)' }
+  - start: {}
+  # The scheduler takes the write as SQL.
+  - spice-exec: "INSERT INTO notes VALUES (2, 'to the scheduler')"
+    on: upstream
+  - source-query: { src: 'SELECT id, body FROM notes ORDER BY id' }
+    expect: { rows: [['1', first], ['2', to the scheduler]] }
+  # The sidecar's write must reach it too.
+  - spice-exec: "INSERT INTO notes VALUES (3, 'from the sidecar'), (4, NULL)"
+  - source-query: { src: 'SELECT id, body FROM notes ORDER BY id' }
+    expect: { rows: [['1', first], ['2', to the scheduler], ['3', from the sidecar], ['4', null]] }
+  - query: SELECT id, body FROM notes
+    eventually: 30s

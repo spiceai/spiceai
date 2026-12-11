@@ -1,0 +1,53 @@
+# Known failing: a sidecar keeps the schema it read from the upstream at
+# startup. After a column is added at the source and the upstream restarts
+# with it, `SELECT *` through the running sidecar answers with the old
+# columns only, with no error: the new column is dropped in silence. A schema
+# that changed upstream must be served, or refused as a schema mismatch.
+# Move this script to test/spicescript/ once it passes.
+name: sidecar-schema-drift
+duration: 4s
+description: >
+  After a column is added upstream, `SELECT *` through a sidecar that is
+  still running answers with every column the upstream now has, as the
+  upstream answers it directly, rather than silently leaving the new column
+  out.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-schema-drift-upstream
+  datasets:
+    - { from: 'postgres:public.drift', name: drift, params: '${sources.src.params}' }
+
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-schema-drift-app
+    datasets:
+      - { from: 'spice.ai:drift', name: drift, params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' } }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec: { src: "CREATE TABLE drift (id int PRIMARY KEY, a text); INSERT INTO drift VALUES (1, 'x'), (2, 'y');" }
+  - start: {}
+  - query: SELECT * FROM drift ORDER BY id
+  - source-exec:
+      src: |
+        ALTER TABLE drift ADD COLUMN c bigint;
+        UPDATE drift SET c = id * 10;
+        INSERT INTO drift VALUES (3, 'z', 30);
+  # The upstream restarts with the new column; the sidecar keeps running.
+  - restart: {}
+  - query: SELECT * FROM drift ORDER BY id
+    on: upstream
+  # Fails: the sidecar answers with `id` and `a` only. (A `same-as` check
+  # does not see a missing column, so the oracle and literal rows check it.)
+  - query: SELECT * FROM drift ORDER BY id
+  - query: SELECT * FROM drift ORDER BY id
+    expect: { rows: [['1', x, '10'], ['2', y, '20'], ['3', z, '30']] }
