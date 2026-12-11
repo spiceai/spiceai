@@ -14,21 +14,30 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Bound;
 
 use snafu::{OptionExt, ensure};
 use tantivy::query_grammar::{
-    Delimiter, Occur, UserInputAst, UserInputLeaf, UserInputLiteral, parse_query,
+    Delimiter, Occur, UserInputAst, UserInputBound, UserInputLeaf, UserInputLiteral, parse_query,
 };
 use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer, TokenStream};
+use tantivy_fst::{Automaton, Regex};
 
 use super::{InvalidAnalyzerSnafu, Result, UnsupportedSnafu};
+
+/// Tantivy's default limit on the dictionary terms a phrase prefix expands to.
+const MAX_PREFIX_EXPANSIONS: usize = 50;
 
 #[derive(Clone, Copy)]
 pub(super) enum Leaf {
     All,
     Term(usize),
     Phrase(usize),
+    /// Any term of a dictionary expansion. Like Tantivy's range, set and regex
+    /// queries, a match scores a constant 1.
+    Expansion(usize),
+    PrefixPhrase(usize),
 }
 
 /// Whether a row matches before or after phrase positions are loaded.
@@ -113,10 +122,104 @@ pub(super) struct Phrase {
     pub(super) slop: u32,
 }
 
+/// Selects dictionary terms. Bounds and elements are already analyzed.
+pub(super) enum Pattern {
+    Range {
+        lower: Bound<String>,
+        upper: Bound<String>,
+    },
+    Set(Vec<String>),
+    Regex(Regex),
+    /// The first `MAX_PREFIX_EXPANSIONS` terms that start with the prefix.
+    Prefix(String),
+}
+
+impl Pattern {
+    /// The entries of one sorted dictionary that this pattern selects.
+    pub(super) fn select<'d, T>(&self, entries: &'d [T], term: impl Fn(&T) -> &str) -> Vec<&'d T> {
+        let lower_index = |bound: Bound<&str>| match bound {
+            Bound::Included(value) => entries.partition_point(|entry| term(entry) < value),
+            Bound::Excluded(value) => entries.partition_point(|entry| term(entry) <= value),
+            Bound::Unbounded => 0,
+        };
+        let upper_index = |bound: Bound<&str>| match bound {
+            Bound::Included(value) => entries.partition_point(|entry| term(entry) <= value),
+            Bound::Excluded(value) => entries.partition_point(|entry| term(entry) < value),
+            Bound::Unbounded => entries.len(),
+        };
+        match self {
+            Self::Range { lower, upper } => {
+                let from = lower_index(lower.as_ref().map(String::as_str));
+                let to = upper_index(upper.as_ref().map(String::as_str));
+                entries.get(from..to).unwrap_or_default().iter().collect()
+            }
+            Self::Set(elements) => elements
+                .iter()
+                .filter_map(|element| {
+                    let index = lower_index(Bound::Included(element.as_str()));
+                    entries
+                        .get(index)
+                        .filter(|entry| term(entry) == element.as_str())
+                })
+                .collect(),
+            Self::Regex(regex) => entries
+                .iter()
+                .filter(|entry| regex_matches(regex, term(entry)))
+                .collect(),
+            Self::Prefix(prefix) => {
+                let from = lower_index(Bound::Included(prefix.as_str()));
+                let to = from
+                    + entries[from..]
+                        .partition_point(|entry| term(entry).starts_with(prefix.as_str()));
+                entries[from..to].iter().collect()
+            }
+        }
+    }
+
+    /// The most terms this pattern may expand to across all dictionaries.
+    pub(super) fn limit(&self) -> usize {
+        match self {
+            Self::Prefix(_) => MAX_PREFIX_EXPANSIONS,
+            _ => usize::MAX,
+        }
+    }
+}
+
+// Tantivy runs the regex automaton over the whole term, so it is anchored.
+fn regex_matches(regex: &Regex, term: &str) -> bool {
+    let mut state = regex.start();
+    for &byte in term.as_bytes() {
+        state = regex.accept(&state, byte);
+        if !regex.can_match(&state) {
+            return false;
+        }
+    }
+    regex.is_match(&state)
+}
+
+pub(super) struct Expansion {
+    pub(super) pattern: Pattern,
+    /// Term ids that the pattern selects, set by [`Plan::expand`].
+    pub(super) terms: Vec<usize>,
+}
+
+/// A phrase whose last token is a prefix (`"big bad wo"*`).
+pub(super) struct PrefixPhrase {
+    /// The exact phrase before the prefix, offsets relative to its first token.
+    pub(super) terms: Vec<(usize, u64)>,
+    /// Offset of the prefix token from the first phrase token.
+    pub(super) suffix_offset: u64,
+    /// The [`Pattern::Prefix`] expansion of the last token.
+    pub(super) suffixes: usize,
+}
+
 pub(super) struct Plan {
     pub(super) expr: Expr,
     pub(super) terms: Vec<String>,
     pub(super) phrases: Vec<Phrase>,
+    pub(super) expansions: Vec<Expansion>,
+    pub(super) prefix_phrases: Vec<PrefixPhrase>,
+    term_ids: HashMap<String, usize>,
 }
 
 impl Plan {
@@ -126,26 +229,41 @@ impl Plan {
             _ => Match::No,
         }) == Match::Yes
     }
+
+    /// Resolve each expansion to term ids, given the terms it selected from
+    /// every dictionary. `selected` holds one set per expansion.
+    pub(super) fn expand(&mut self, selected: Vec<BTreeSet<String>>) {
+        for (expansion, terms) in self.expansions.iter_mut().zip(selected) {
+            let limit = expansion.pattern.limit();
+            expansion.terms = terms
+                .iter()
+                .take(limit)
+                .map(|term| intern(&mut self.term_ids, &mut self.terms, term))
+                .collect();
+        }
+    }
 }
 
+/// Plan a query in Tantivy syntax.
+///
+/// Like the Tantivy-backed `text_search`, a query that Tantivy's grammar or
+/// query parser rejects is searched as optional bare words. A clause that
+/// names another column is an error instead: filter other columns with SQL.
 pub(super) fn plan(query: &str, column: &str, analyzer: &mut TextAnalyzer) -> Result<Option<Plan>> {
-    // Match the Tantivy-backed `text_search`: input that the grammar rejects,
-    // such as an unbalanced quote, is searched as optional bare words.
     let ast = parse_query(query).unwrap_or_else(|_| bag_of_words(query));
-    let mut builder = Planner {
-        column,
-        analyzer,
-        term_ids: HashMap::new(),
-        terms: Vec::new(),
-        phrases: Vec::new(),
+    let (expr, planner) = Planner::run(column, analyzer, ast)?;
+    let (expr, planner) = if planner.tantivy_rejects {
+        Planner::run(column, planner.analyzer, bag_of_words(query))?
+    } else {
+        (expr, planner)
     };
-    let Some(expr) = builder.expr(ast)? else {
-        return Ok(None);
-    };
-    Ok(Some(Plan {
+    Ok(expr.map(|expr| Plan {
         expr,
-        terms: builder.terms,
-        phrases: builder.phrases,
+        terms: planner.plan_terms,
+        phrases: planner.phrases,
+        expansions: planner.expansions,
+        prefix_phrases: planner.prefix_phrases,
+        term_ids: planner.term_ids,
     }))
 }
 
@@ -153,11 +271,34 @@ struct Planner<'a> {
     column: &'a str,
     analyzer: &'a mut TextAnalyzer,
     term_ids: HashMap<String, usize>,
-    terms: Vec<String>,
+    plan_terms: Vec<String>,
     phrases: Vec<Phrase>,
+    expansions: Vec<Expansion>,
+    prefix_phrases: Vec<PrefixPhrase>,
+    /// Tantivy's query parser returns an error for this query.
+    tantivy_rejects: bool,
 }
 
-impl Planner<'_> {
+impl<'a> Planner<'a> {
+    fn run(
+        column: &'a str,
+        analyzer: &'a mut TextAnalyzer,
+        ast: UserInputAst,
+    ) -> Result<(Option<Expr>, Self)> {
+        let mut planner = Self {
+            column,
+            analyzer,
+            term_ids: HashMap::new(),
+            plan_terms: Vec::new(),
+            phrases: Vec::new(),
+            expansions: Vec::new(),
+            prefix_phrases: Vec::new(),
+            tantivy_rejects: false,
+        };
+        let expr = planner.expr(ast)?;
+        Ok((expr, planner))
+    }
+
     fn expr(&mut self, ast: UserInputAst) -> Result<Option<Expr>> {
         match ast {
             UserInputAst::Clause(children) => {
@@ -183,44 +324,133 @@ impl Planner<'_> {
         }
     }
 
-    fn leaf(&mut self, leaf: UserInputLeaf) -> Result<Option<Expr>> {
-        let literal = match leaf {
-            UserInputLeaf::Literal(literal) => literal,
-            UserInputLeaf::All => return Ok(Some(Expr::Leaf(Leaf::All))),
-            _ => {
-                return UnsupportedSnafu {
-                    syntax: "non-text field predicates",
-                }
-                .fail();
-            }
-        };
-        ensure!(
-            literal
-                .field_name
-                .as_deref()
-                .is_none_or(|name| name == self.column),
-            UnsupportedSnafu {
-                syntax: "references to other columns"
-            }
-        );
-        ensure!(
-            !literal.prefix,
-            UnsupportedSnafu {
-                syntax: "prefix searches"
-            }
-        );
+    /// Record that Tantivy rejects the query, and drop this leaf.
+    fn reject(&mut self) -> Result<Option<Expr>> {
+        self.tantivy_rejects = true;
+        Ok(None)
+    }
 
-        let mut stream = self.analyzer.token_stream(&literal.phrase);
+    /// Check a leaf's field. `None` means Tantivy rejects a leaf with no field.
+    fn targets_column(&self, field: Option<&str>) -> Result<Option<()>> {
+        match field {
+            Some(name) => {
+                ensure!(
+                    name == self.column,
+                    UnsupportedSnafu {
+                        syntax: "references to other columns"
+                    }
+                );
+                Ok(Some(()))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn leaf(&mut self, leaf: UserInputLeaf) -> Result<Option<Expr>> {
+        match leaf {
+            UserInputLeaf::Literal(literal) => self.literal(literal),
+            UserInputLeaf::All => Ok(Some(Expr::Leaf(Leaf::All))),
+            // Tantivy supports existence only for fast fields.
+            UserInputLeaf::Exists { field } => {
+                self.targets_column(Some(&field))?;
+                self.reject()
+            }
+            UserInputLeaf::Range {
+                field,
+                lower,
+                upper,
+            } => {
+                if self.targets_column(field.as_deref())?.is_none() {
+                    return self.reject();
+                }
+                let (Some(lower), Some(upper)) = (self.bound(&lower), self.bound(&upper)) else {
+                    return self.reject();
+                };
+                if lower == Bound::Unbounded && upper == Bound::Unbounded {
+                    return Ok(None);
+                }
+                Ok(Some(self.expansion(Pattern::Range { lower, upper })))
+            }
+            UserInputLeaf::Set { field, elements } => {
+                if self.targets_column(field.as_deref())?.is_none() {
+                    return self.reject();
+                }
+                let Some(mut elements) = elements
+                    .iter()
+                    .map(|element| self.single_token(element))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return self.reject();
+                };
+                elements.sort_unstable();
+                elements.dedup();
+                Ok(Some(self.expansion(Pattern::Set(elements))))
+            }
+            UserInputLeaf::Regex { field, pattern } => {
+                if self.targets_column(field.as_deref())?.is_none() {
+                    return self.reject();
+                }
+                match Regex::new(&pattern) {
+                    Ok(regex) => Ok(Some(self.expansion(Pattern::Regex(regex)))),
+                    Err(_) => self.reject(),
+                }
+            }
+        }
+    }
+
+    fn expansion(&mut self, pattern: Pattern) -> Expr {
+        let id = self.expansions.len();
+        self.expansions.push(Expansion {
+            pattern,
+            terms: Vec::new(),
+        });
+        Expr::Leaf(Leaf::Expansion(id))
+    }
+
+    /// A range bound as one analyzed term, or `None` if Tantivy rejects it.
+    fn bound(&mut self, bound: &UserInputBound) -> Option<Bound<String>> {
+        if bound.term_str() == "*" {
+            return Some(Bound::Unbounded);
+        }
+        let term = self.single_token(bound.term_str())?;
+        Some(match bound {
+            UserInputBound::Inclusive(_) => Bound::Included(term),
+            UserInputBound::Exclusive(_) => Bound::Excluded(term),
+            UserInputBound::Unbounded => Bound::Unbounded,
+        })
+    }
+
+    /// Tantivy requires range bounds and set elements to analyze to one token.
+    fn single_token(&mut self, text: &str) -> Option<String> {
+        let mut stream = self.analyzer.token_stream(text);
         let mut tokens = Vec::new();
-        let mut first = None;
         while stream.advance() {
-            let token = stream.token();
-            let term = self.term_ids.entry(token.text.clone()).or_insert_with(|| {
-                let id = self.terms.len();
-                self.terms.push(token.text.clone());
-                id
-            });
-            let position = token.position as u64;
+            tokens.push(stream.token().text.clone());
+        }
+        let [token] = <[String; 1]>::try_from(tokens).ok()?;
+        Some(token)
+    }
+
+    fn intern(&mut self, term: &str) -> usize {
+        intern(&mut self.term_ids, &mut self.plan_terms, term)
+    }
+
+    fn literal(&mut self, literal: UserInputLiteral) -> Result<Option<Expr>> {
+        let field = literal.field_name.as_deref().or(Some(self.column));
+        self.targets_column(field)?;
+
+        let analyzed = {
+            let mut stream = self.analyzer.token_stream(&literal.phrase);
+            let mut analyzed = Vec::new();
+            while stream.advance() {
+                let token = stream.token();
+                analyzed.push((token.text.clone(), token.position as u64));
+            }
+            analyzed
+        };
+        let mut tokens = Vec::with_capacity(analyzed.len());
+        let mut first = None;
+        for (text, position) in analyzed {
             let offset = position
                 .checked_sub(*first.get_or_insert(position))
                 .context(InvalidAnalyzerSnafu)?;
@@ -228,8 +458,37 @@ impl Planner<'_> {
                 tokens.last().is_none_or(|&(_, last)| last < offset),
                 InvalidAnalyzerSnafu
             );
-            tokens.push((*term, offset));
+            tokens.push((text, offset));
         }
+        if literal.prefix {
+            // Tantivy needs at least one exact token before the prefix.
+            let Some(((prefix, suffix_offset), phrase)) = tokens.split_last() else {
+                return self.reject();
+            };
+            if phrase.is_empty() {
+                return self.reject();
+            }
+            let terms = phrase
+                .iter()
+                .map(|(text, offset)| (self.intern(text), *offset))
+                .collect();
+            let suffixes = self.expansions.len();
+            self.expansions.push(Expansion {
+                pattern: Pattern::Prefix(prefix.clone()),
+                terms: Vec::new(),
+            });
+            let id = self.prefix_phrases.len();
+            self.prefix_phrases.push(PrefixPhrase {
+                terms,
+                suffix_offset: *suffix_offset,
+                suffixes,
+            });
+            return Ok(Some(Expr::Leaf(Leaf::PrefixPhrase(id))));
+        }
+        let tokens = tokens
+            .iter()
+            .map(|(text, offset)| (self.intern(text), *offset))
+            .collect::<Vec<_>>();
         match tokens.as_slice() {
             [] => Ok(None),
             [(term, _)] => Ok(Some(Expr::Leaf(Leaf::Term(*term)))),
@@ -243,6 +502,13 @@ impl Planner<'_> {
             }
         }
     }
+}
+
+fn intern(ids: &mut HashMap<String, usize>, terms: &mut Vec<String>, term: &str) -> usize {
+    *ids.entry(term.to_owned()).or_insert_with(|| {
+        terms.push(term.to_owned());
+        terms.len() - 1
+    })
 }
 
 /// Split the raw query into lowercase words, each an optional clause.

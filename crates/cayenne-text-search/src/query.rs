@@ -32,7 +32,7 @@ mod plan;
 
 use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -144,19 +144,24 @@ pub enum Error {
 /// Result of executing a full-text search.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Execute terms, exact and sloppy phrases, Boolean clauses, boosts, and
-/// match-all queries.
+/// Execute Tantivy query syntax over one column: terms, exact, sloppy and
+/// prefix phrases, ranges, comparisons, `IN` sets, regexes, Boolean clauses,
+/// boosts, and match-all.
 ///
-/// Bare terms are optional unless required with `AND` or `+`. Input that the
-/// grammar rejects is searched as optional bare words. Results are
-/// ordered by descending score, then by ascending file path and physical row.
-/// Supply runs for one column and analyzer in preference order. The first run
+/// Bare terms are optional unless required with `AND` or `+`. As in the
+/// Tantivy-backed `text_search`, a query that Tantivy rejects is searched as
+/// optional bare words. A clause that names another column is an error.
+/// Ranges, sets and regexes select terms from the run dictionaries and read
+/// the postings of every selected term; a phrase prefix selects at most 50.
+///
+/// Results are ordered by descending score, then by ascending file path and
+/// physical row. Supply runs for one column and analyzer in preference order. The first run
 /// covering a file owns that whole file for this search, including when a merged
 /// run overlaps one of its inputs.
 ///
 /// # Errors
-/// Returns an error for unsupported query syntax, invalid or
-/// incomplete snapshot coverage, malformed payloads, and object-store failures.
+/// Returns an error for a clause on another column, invalid or incomplete
+/// snapshot coverage, malformed payloads, and object-store failures.
 pub async fn search(
     store: &dyn ObjectStore,
     runs: &[RunObject],
@@ -164,14 +169,14 @@ pub async fn search(
     analyzer: &mut TextAnalyzer,
     request: &SearchRequest<'_>,
 ) -> Result<Vec<Hit>> {
-    let Some(plan) = plan::plan(request.query, request.column, analyzer)? else {
+    let Some(mut plan) = plan::plan(request.query, request.column, analyzer)? else {
         return Ok(Vec::new());
     };
     if request.limit == 0 {
         return Ok(Vec::new());
     }
     let total_docs = count_live_rows(snapshot)?;
-    let files = read_postings(store, runs, snapshot, &plan).await?;
+    let files = read_postings(store, runs, snapshot, &mut plan).await?;
     if total_docs == 0 {
         return Ok(Vec::new());
     }
@@ -290,22 +295,89 @@ impl FilePostings<'_> {
     }
 }
 
+// Read the headers of the runs that own live files, resolve the plan's
+// dictionary expansions against them, then read the postings of every term.
 async fn read_postings<'a>(
     store: &dyn ObjectStore,
     runs: &[RunObject],
     snapshot: &'a Snapshot<'_>,
-    plan: &Plan,
+    plan: &mut Plan,
 ) -> Result<BTreeMap<String, FilePostings<'a>>> {
-    let mut files = BTreeMap::new();
+    // The first run that covers a file owns the whole file for this search.
+    let mut owned = HashSet::new();
+    let mut owners = Vec::new();
     for (run_id, run) in runs.iter().enumerate() {
-        if files.len() == snapshot.files.len() {
+        if owned.len() == snapshot.files.len() {
             break;
         }
-        let path = &run.path;
-        let prefix = read_range(store, path, 0..PREFIX_BYTES).await?;
+        let prefix = read_range(store, &run.path, 0..PREFIX_BYTES).await?;
         let size = Header::byte_len(&prefix, run.size_bytes).context(FormatSnafu)?;
-        let bytes = read_range(store, path, 0..size).await?;
+        let bytes = read_range(store, &run.path, 0..size).await?;
         let header = Header::decode(&bytes, run.size_bytes).context(FormatSnafu)?;
+        let mut file_ids = Vec::new();
+        for (id, file) in header.files.iter().enumerate() {
+            let Some(visible) = snapshot.files.get(file.name) else {
+                continue;
+            };
+            if !owned.insert(file.name.to_owned()) {
+                continue;
+            }
+            ensure!(
+                file.row_count == visible.row_count,
+                InvalidSnapshotSnafu {
+                    reason: "physical row count disagrees with the index"
+                }
+            );
+            file_ids.push(id as u64);
+        }
+        if !file_ids.is_empty() {
+            owners.push((run_id, bytes, file_ids));
+        }
+    }
+    ensure!(
+        owned.len() == snapshot.files.len(),
+        InvalidSnapshotSnafu {
+            reason: "at least one live file has no index run"
+        }
+    );
+    let headers = owners
+        .iter()
+        .map(|(run_id, bytes, file_ids)| {
+            let header = Header::decode(bytes, runs[*run_id].size_bytes).context(FormatSnafu)?;
+            Ok((*run_id, header, file_ids))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    if !plan.expansions.is_empty() {
+        let mut selected = vec![BTreeSet::new(); plan.expansions.len()];
+        for (_, header, file_ids) in &headers {
+            // Count only terms that occur in a file this run owns.
+            let owned_term = |entry: &&crate::TermEntry<'_>| {
+                entry
+                    .listings
+                    .iter()
+                    .any(|list| file_ids.binary_search(&list.file_id).is_ok())
+            };
+            for (expansion, terms) in plan.expansions.iter().zip(&mut selected) {
+                tokio::task::consume_budget().await;
+                let limit = expansion.pattern.limit();
+                terms.extend(
+                    expansion
+                        .pattern
+                        .select(&header.terms, |entry| entry.term)
+                        .into_iter()
+                        .filter(owned_term)
+                        .take(limit)
+                        .map(|entry| entry.term.to_owned()),
+                );
+            }
+        }
+        plan.expand(selected);
+    }
+
+    let mut files = BTreeMap::new();
+    for (run_id, header, file_ids) in &headers {
+        let path = &runs[*run_id].path;
         let terms = plan
             .terms
             .iter()
@@ -317,27 +389,20 @@ async fn read_postings<'a>(
                     .map(|index| &header.terms[index])
             })
             .collect::<Vec<_>>();
-        for (id, file) in header.files.iter().enumerate() {
+        for &id in *file_ids {
+            let file = usize::try_from(id)
+                .ok()
+                .and_then(|index| header.files.get(index))
+                .context(OverflowSnafu)?;
             let Some(visible) = snapshot.files.get(file.name) else {
                 continue;
             };
-            if files.contains_key(file.name) {
-                continue;
-            }
-            ensure!(
-                file.row_count == visible.row_count,
-                InvalidSnapshotSnafu {
-                    reason: "physical row count disagrees with the index"
-                }
-            );
             let requested = terms
                 .iter()
                 .enumerate()
                 .filter_map(|(term, entry)| {
                     let lists = &entry.as_ref()?.listings;
-                    let list = lists
-                        .binary_search_by_key(&(id as u64), |list| list.file_id)
-                        .ok()?;
+                    let list = lists.binary_search_by_key(&id, |list| list.file_id).ok()?;
                     Some((term, lists[list].bytes.clone()))
                 })
                 .collect::<Vec<_>>();
@@ -355,7 +420,7 @@ async fn read_postings<'a>(
             files.insert(
                 file.name.to_owned(),
                 FilePostings {
-                    run_id,
+                    run_id: *run_id,
                     row_count: file.row_count,
                     deleted: visible.deleted_rows,
                     lengths: file.row_lengths.clone(),
@@ -364,12 +429,6 @@ async fn read_postings<'a>(
             );
         }
     }
-    ensure!(
-        files.len() == snapshot.files.len(),
-        InvalidSnapshotSnafu {
-            reason: "at least one live file has no index run"
-        }
-    );
     Ok(files)
 }
 
@@ -416,13 +475,54 @@ async fn decode_postings(
 struct Candidate {
     row: u64,
     phrases: Vec<u64>,
+    prefix_phrases: Vec<PrefixCount>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PrefixCount {
+    /// Phrase occurrences followed by an expanded prefix term.
+    matched: u64,
+    /// Occurrences of the exact phrase before the prefix. Tantivy scores a
+    /// prefix phrase with this count, not with `matched`.
+    phrase: u64,
 }
 
 fn possible_phrase(file: &FilePostings<'_>, row: u64, phrase: &Phrase) -> bool {
-    phrase
-        .terms
+    has_all(file, row, &phrase.terms)
+}
+
+fn has_all(file: &FilePostings<'_>, row: u64, terms: &[(usize, u64)]) -> bool {
+    terms
         .iter()
         .all(|&(term, _)| file.posting(row, term).is_some())
+}
+
+fn has_any(file: &FilePostings<'_>, row: u64, terms: &[usize]) -> bool {
+    terms.iter().any(|&term| file.posting(row, term).is_some())
+}
+
+fn possible_prefix_phrase(file: &FilePostings<'_>, row: u64, plan: &Plan, id: usize) -> bool {
+    let prefix = &plan.prefix_phrases[id];
+    has_all(file, row, &prefix.terms) && has_any(file, row, &plan.expansions[prefix.suffixes].terms)
+}
+
+// Note the positions range of one term's posting for this row.
+fn need_positions(
+    needed: &mut BTreeMap<u64, Range<u64>>,
+    file: &FilePostings<'_>,
+    row: u64,
+    term: usize,
+) -> Result<()> {
+    let posting = file.posting(row, term).context(InvalidSnapshotSnafu {
+        reason: "missing candidate posting",
+    })?;
+    if needed
+        .insert(posting.positions.start, posting.positions.clone())
+        .is_some_and(|previous| previous != posting.positions)
+    {
+        return Err(invalid_payload("inconsistent positions ranges"));
+    }
+    Ok(())
 }
 
 // Bound the number of candidate rows held while reading positions and lengths.
@@ -493,7 +593,9 @@ async fn find_candidates(
         let matched = plan.expr.matches(&|leaf| match leaf {
             Leaf::All => Match::Yes,
             Leaf::Term(term) if file.posting(row, term).is_some() => Match::Yes,
+            Leaf::Expansion(id) if has_any(file, row, &plan.expansions[id].terms) => Match::Yes,
             Leaf::Phrase(id) if possible_phrase(file, row, &plan.phrases[id]) => Match::Maybe,
+            Leaf::PrefixPhrase(id) if possible_prefix_phrase(file, row, plan, id) => Match::Maybe,
             _ => Match::No,
         });
         if matched == Match::No {
@@ -502,14 +604,18 @@ async fn find_candidates(
         for phrase in &plan.phrases {
             if possible_phrase(file, row, phrase) {
                 for &(term, _) in &phrase.terms {
-                    let posting = file.posting(row, term).context(InvalidSnapshotSnafu {
-                        reason: "missing candidate posting",
-                    })?;
-                    if needed
-                        .insert(posting.positions.start, posting.positions.clone())
-                        .is_some_and(|previous| previous != posting.positions)
-                    {
-                        return Err(invalid_payload("inconsistent positions ranges"));
+                    need_positions(&mut needed, file, row, term)?;
+                }
+            }
+        }
+        for (id, prefix) in plan.prefix_phrases.iter().enumerate() {
+            if possible_prefix_phrase(file, row, plan, id) {
+                for &(term, _) in &prefix.terms {
+                    need_positions(&mut needed, file, row, term)?;
+                }
+                for &term in &plan.expansions[prefix.suffixes].terms {
+                    if file.posting(row, term).is_some() {
+                        need_positions(&mut needed, file, row, term)?;
                     }
                 }
             }
@@ -517,6 +623,7 @@ async fn find_candidates(
         hits.push(Candidate {
             row,
             phrases: Vec::new(),
+            prefix_phrases: Vec::new(),
         });
     }
     let ranges = needed.into_values().collect::<Vec<_>>();
@@ -542,7 +649,15 @@ async fn find_candidates(
             hit.phrases
                 .push(phrase_count(file, hit.row, phrase, &positions).await?);
         }
-        if plan.expr.matches(&|leaf| match_leaf(file, &hit, leaf)) == Match::Yes {
+        for id in 0..plan.prefix_phrases.len() {
+            hit.prefix_phrases
+                .push(prefix_phrase_count(file, hit.row, plan, id, &positions)?);
+        }
+        if plan
+            .expr
+            .matches(&|leaf| match_leaf(plan, file, &hit, leaf))
+            == Match::Yes
+        {
             matched.push(hit);
         }
     }
@@ -745,11 +860,73 @@ fn carrying_slop_count(
     count
 }
 
-fn match_leaf(file: &FilePostings<'_>, hit: &Candidate, leaf: Leaf) -> Match {
+// Count a prefix phrase the way Tantivy's `PhrasePrefixScorer` does: each
+// expanded suffix term adds the phrase starts that it directly follows.
+fn prefix_phrase_count(
+    file: &FilePostings<'_>,
+    row: u64,
+    plan: &Plan,
+    id: usize,
+    positions: &BTreeMap<u64, Vec<u64>>,
+) -> Result<PrefixCount> {
+    if !possible_prefix_phrase(file, row, plan, id) {
+        return Ok(PrefixCount::default());
+    }
+    let prefix = &plan.prefix_phrases[id];
+    let tokens = |term: usize| {
+        file.posting(row, term)
+            .and_then(|posting| positions.get(&posting.positions.start))
+            .context(InvalidSnapshotSnafu {
+                reason: "missing phrase positions",
+            })
+    };
+    let Some(((first, _), rest)) = prefix.terms.split_first() else {
+        return Ok(PrefixCount::default());
+    };
+    let first = tokens(*first)?;
+    let rest = rest
+        .iter()
+        .map(|&(term, offset)| Ok((tokens(term)?, offset)))
+        .collect::<Result<Vec<_>>>()?;
+    let starts = first
+        .iter()
+        .copied()
+        .filter(|start| {
+            rest.iter().all(|(positions, offset)| {
+                start
+                    .checked_add(*offset)
+                    .is_some_and(|position| positions.binary_search(&position).is_ok())
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut count = PrefixCount {
+        matched: 0,
+        phrase: starts.len() as u64,
+    };
+    for &term in &plan.expansions[prefix.suffixes].terms {
+        if file.posting(row, term).is_none() {
+            continue;
+        }
+        let suffix = tokens(term)?;
+        count.matched += starts
+            .iter()
+            .filter(|&&start| {
+                start
+                    .checked_add(prefix.suffix_offset)
+                    .is_some_and(|position| suffix.binary_search(&position).is_ok())
+            })
+            .count() as u64;
+    }
+    Ok(count)
+}
+
+fn match_leaf(plan: &Plan, file: &FilePostings<'_>, hit: &Candidate, leaf: Leaf) -> Match {
     match leaf {
         Leaf::All => Match::Yes,
         Leaf::Term(term) if file.posting(hit.row, term).is_some() => Match::Yes,
         Leaf::Phrase(id) if hit.phrases[id] > 0 => Match::Yes,
+        Leaf::Expansion(id) if has_any(file, hit.row, &plan.expansions[id].terms) => Match::Yes,
+        Leaf::PrefixPhrase(id) if hit.prefix_phrases[id].matched > 0 => Match::Yes,
         _ => Match::No,
     }
 }
@@ -780,6 +957,9 @@ impl Bm25StatisticsProvider for Statistics {
 struct Weights {
     terms: Vec<Bm25Weight>,
     phrases: Vec<Bm25Weight>,
+    /// BM25 over the exact terms of each prefix phrase. `None` for a single
+    /// exact term, which Tantivy scores as a constant 1.
+    prefix_phrases: Vec<Option<Bm25Weight>>,
 }
 
 impl Weights {
@@ -835,9 +1015,25 @@ impl Weights {
                 weight(&phrase_terms)
             })
             .collect::<Result<Vec<_>>>()?;
+        let prefix_weights = plan
+            .prefix_phrases
+            .iter()
+            .map(|prefix| {
+                if prefix.terms.len() < 2 {
+                    return Ok(None);
+                }
+                let phrase_terms = prefix
+                    .terms
+                    .iter()
+                    .map(|&(id, _)| terms[id].clone())
+                    .collect::<Vec<_>>();
+                weight(&phrase_terms).map(Some)
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             terms: term_weights,
             phrases: phrase_weights,
+            prefix_phrases: prefix_weights,
         })
     }
 
@@ -853,9 +1049,14 @@ impl Weights {
         let norm = FieldNormReader::fieldnorm_to_id(u32::try_from(length).unwrap_or(u32::MAX));
         let score = plan
             .expr
-            .score(&|leaf| match_leaf(file, hit, leaf), &|leaf| {
+            .score(&|leaf| match_leaf(plan, file, hit, leaf), &|leaf| {
                 let (weight, frequency) = match leaf {
-                    Leaf::All => return Ok(1.0),
+                    // Tantivy's range, set, regex and match-all queries score 1.
+                    Leaf::All | Leaf::Expansion(_) => return Ok(1.0),
+                    Leaf::PrefixPhrase(id) => match &self.prefix_phrases[id] {
+                        Some(weight) => (weight, hit.prefix_phrases[id].phrase),
+                        None => return Ok(1.0),
+                    },
                     Leaf::Term(term) => match file.posting(hit.row, term) {
                         Some(posting) => (&self.terms[term], posting.frequency()),
                         None => return Ok(0.0),
