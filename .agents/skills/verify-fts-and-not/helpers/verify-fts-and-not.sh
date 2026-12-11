@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Drive text_search and POST /v1/search AND NOT queries on a real spiced.
-# usage: verify-fts-and-not.sh <spiced-binary> | --url http://host:port
+# usage: [SEARCH=require|skip] verify-fts-and-not.sh <spiced-binary> | --url http://host:port
 set -euo pipefail
+
+SEARCH="${SEARCH:-require}"
+case "$SEARCH" in
+  require | skip) ;;
+  *) echo "SEARCH must be require or skip, not '${SEARCH}'"; exit 2 ;;
+esac
 
 json_count() {
   python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d) if isinstance(d, list) else d)'
@@ -15,9 +21,10 @@ json_n() {
   python3 -c 'import json,sys; rows=json.load(sys.stdin); print(rows[0]["n"] if rows else "missing")'
 }
 
-# Sorted ids from a /v1/search body. Each result carries `id` in `primary_key` (the
-# FTS `row_id`) or in `data` (`additional_columns`). Exits non-zero, printing the
-# reason, when the body is not a results list or a result has no id.
+# Sorted ids from a /v1/search body, one per result, duplicates kept. Each result
+# carries `id` in `primary_key` (the FTS `row_id`) or in `data` (`additional_columns`).
+# Exits non-zero, printing the reason, when the body is not a results list or a result
+# has no integer id.
 json_search_ids() {
   python3 -c '
 import json,sys
@@ -27,15 +34,17 @@ except json.JSONDecodeError:
     print("body is not JSON"); raise SystemExit(1)
 if not isinstance(d, dict) or not isinstance(d.get("results"), list):
     print("body has no results list"); raise SystemExit(1)
-ids=set()
+ids=[]
 for r in d["results"]:
-    v=None
+    found=False
     for k in ("primary_key", "data"):
         if isinstance(r, dict) and isinstance(r.get(k), dict) and "id" in r[k]:
-            v=r[k]["id"]; break
-    if v is None:
+            v=r[k]["id"]; found=True; break
+    if not found:
         print("a result has no id"); raise SystemExit(1)
-    ids.add(int(v))
+    if type(v) is not int:
+        print(f"a result id is not an integer: {v!r}"); raise SystemExit(1)
+    ids.append(v)
 print(",".join(str(i) for i in sorted(ids)))
 '
 }
@@ -183,36 +192,40 @@ sql_case() {
   LAST_IDS="$ids"
 }
 
-# /v1/search exists only in a `models` build. Every probe returning 404 means it is not
-# registered and the search checks are skipped; any other status, a body without ids,
-# or a mix of 404 and 200 fails the run.
-SEARCH_404=0
-SEARCH_BAD=0
+# POST /v1/search is registered only in a `models` build. With SEARCH=require (the
+# default) each probe must return exactly the expected ids, and a 404 fails the run;
+# SEARCH=skip checks text_search only and says so. `dolphins` and `furiously` occur only
+# in `comment` and `draft` only in `title`, so a search over both columns returns the
+# rows text_search returns for the same query.
 search_case() {
   local label="$1"
   local query="$2"
+  local want="$3"
   local out http body ids
   out="$(search "$query")"
   http="${out##*$'\n'}"
   body="${out%$'\n'*}"
-  LAST_IDS=""
   if [[ "$http" == "404" ]]; then
-    printf 'search | %s | HTTP 404\n' "$label"
-    SEARCH_404=$((SEARCH_404 + 1))
+    printf 'search | %s | FAIL HTTP 404: POST /v1/search is not registered; build spiced with the models feature, or set SEARCH=skip to check text_search only\n' "$label"
+    FAILED=1
     return
   fi
   if [[ "$http" != "200" ]]; then
     printf 'search | %s | FAIL HTTP %s: %s\n' "$label" "$http" "${body:0:200}"
-    SEARCH_BAD=$((SEARCH_BAD + 1))
+    FAILED=1
     return
   fi
   if ! ids="$(printf '%s' "$body" | json_search_ids)"; then
     printf 'search | %s | FAIL %s: %s\n' "$label" "$ids" "${body:0:200}"
-    SEARCH_BAD=$((SEARCH_BAD + 1))
+    FAILED=1
     return
   fi
-  printf 'search | %s | ids=%s\n' "$label" "$ids"
-  LAST_IDS="$ids"
+  if [[ "$ids" == "$want" ]]; then
+    printf 'search | %s | ids=%s | PASS\n' "$label" "$ids"
+  else
+    printf 'search | %s | ids=%s | FAIL expected ids=%s\n' "$label" "${ids:-<none>}" "$want"
+    FAILED=1
+  fi
 }
 
 # Each pair (`AND NOT` vs `-`) must return the same non-empty ids.
@@ -249,34 +262,18 @@ leading_not="$LAST_IDS"
 sql_case '-furiously' '-furiously' comment '1,3,5'
 leading_minus="$LAST_IDS"
 
-search_case 'dolphins AND NOT furiously' 'dolphins AND NOT furiously'
-search_and_not="$LAST_IDS"
-search_case 'dolphins -furiously' 'dolphins -furiously'
-search_minus="$LAST_IDS"
-search_case 'title:(spice OR runtime) AND NOT draft' 'title:(spice OR runtime) AND NOT draft'
-search_doc_and_not="$LAST_IDS"
-search_case 'title:(spice OR runtime) -draft' 'title:(spice OR runtime) -draft'
-search_doc_minus="$LAST_IDS"
-
 compare 'sql dolphins AND NOT vs -' "$and_not" "$minus"
 compare 'sql dolphins AND (NOT) vs -' "$paren" "$minus"
 compare 'sql grouped OR AND NOT vs -' "$grouped_and_not" "$grouped_minus"
 compare 'sql documented title AND NOT vs -' "$doc_and_not" "$doc_minus"
 compare 'sql leading NOT vs -' "$leading_not" "$leading_minus"
-if (( SEARCH_BAD > 0 )); then
-  echo "search | FAIL: ${SEARCH_BAD} /v1/search probe(s) returned an error or a body without ids"
-  FAILED=1
-elif (( SEARCH_404 == 4 )); then
-  echo "search | skipped: POST /v1/search is not registered (it needs the models feature)"
-elif (( SEARCH_404 > 0 )); then
-  echo "search | FAIL: ${SEARCH_404} of 4 /v1/search probes returned 404 and the rest did not"
-  FAILED=1
+if [[ "$SEARCH" == "skip" ]]; then
+  echo "search | not run (SEARCH=skip): text_search only"
 else
-  # `dolphins` and `furiously` occur only in `comment`, so /v1/search must return the rows
-  # text_search returned for the same query, which were checked against the fixture.
-  compare 'search dolphins AND NOT vs -' "$search_and_not" "$search_minus"
-  compare 'search dolphins AND NOT vs text_search' "$search_and_not" "$and_not"
-  compare 'search documented title AND NOT vs -' "$search_doc_and_not" "$search_doc_minus"
+  search_case 'dolphins AND NOT furiously' 'dolphins AND NOT furiously' '1,3'
+  search_case 'dolphins -furiously' 'dolphins -furiously' '1,3'
+  search_case 'title:(spice OR runtime) AND NOT draft' 'title:(spice OR runtime) AND NOT draft' '1,3,6'
+  search_case 'title:(spice OR runtime) -draft' 'title:(spice OR runtime) -draft' '1,3,6'
 fi
 
 if [[ $FAILED != 0 ]]; then

@@ -350,7 +350,7 @@ print(f"doctor nation status={row.get('status')} error={row.get('error')} error_
 PY
 }
 
-cmd_drive() {
+drive_status() {
   [[ -n "$HTTP_ADDR" && -n "$EVIDENCE" && -n "$LABEL" ]] || \
     die "--http --evidence --label are required"
   require_work
@@ -379,29 +379,41 @@ print("\n".join(lines))
 if row is None:
     raise SystemExit("nation missing from /v1/datasets?status=true")
 PY
-  local log_grep="${EVIDENCE}/${LABEL}-log-grep.txt"
-  local log rc=0 count error_lines
+  echo "status captured ${EVIDENCE}/${LABEL}-datasets.json"
+}
+
+# Counts lines with the canary and lines naming the S3 error in one copy of the log, so
+# a line written while the log is read lands in both counts or in neither.
+scan_log() {
+  local log snap rc=0 count error_lines
   log="$(logfile)"
+  snap="${WORK}/spiced.log.scanned"
   # A log that was not read must not count as a log without the canary.
   [[ -s "$log" ]] || die "spiced log ${log} is missing or empty, so it cannot be checked for the canary"
-  grep -nF -- "$FAKE_KEY" "$log" >"${log_grep}.matches" || rc=$?
-  (( rc <= 1 )) || die "grep failed (exit ${rc}) reading ${log}"
+  cp "$log" "$snap" || die "could not copy ${log}"
+  local log_grep="${EVIDENCE}/${LABEL}-log-grep.txt"
+  grep -nF -- "$FAKE_KEY" "$snap" >"${log_grep}.matches" || rc=$?
+  (( rc <= 1 )) || die "grep failed (exit ${rc}) reading ${snap}"
   count="$(wc -l <"${log_grep}.matches" | tr -d ' ')"
   rc=0
-  error_lines="$(grep -cF -- InvalidAccessKeyId "$log")" || rc=$?
-  (( rc <= 1 )) || die "grep failed (exit ${rc}) reading ${log}"
+  error_lines="$(grep -cF -- InvalidAccessKeyId "$snap")" || rc=$?
+  (( rc <= 1 )) || die "grep failed (exit ${rc}) reading ${snap}"
   {
     echo "canary=${FAKE_KEY}"
     echo "log_matches=${count}"
     echo "log_error_lines=${error_lines}"
     cat "${log_grep}.matches"
   } >"$log_grep"
+  rm -f "${log_grep}.matches"
   cat "$log_grep"
-  local in_log
-  in_log="$(awk -F= '/^log_matches=/{print $2}' "$log_grep")"
-  {
-    echo "log_matches=${in_log}"
-  } >>"${EVIDENCE}/${LABEL}-summary.txt"
+  echo "log_matches=${count}" >>"${EVIDENCE}/${LABEL}-summary.txt"
+}
+
+# Standalone drive reads the log as it stands; a line spiced writes later is not
+# covered. check and compare stop spiced first and read its final log.
+cmd_drive() {
+  drive_status
+  scan_log
   echo "drive complete ${EVIDENCE} label=${LABEL}"
 }
 
@@ -437,6 +449,11 @@ cmd_cleanup() {
         if process_matches_identity "$pid" "$want_exe" "$want_start"; then
           kill -KILL "$pid" 2>/dev/null || true
         fi
+        for i in $(seq 1 40); do
+          process_is_stopped "$pid" && break
+          sleep 0.1
+        done
+        process_is_stopped "$pid" || die "pid ${pid} did not exit after SIGKILL"
       fi
       rm -f "$pf" "$identf"
       echo "stopped pid ${pid}"
@@ -481,7 +498,12 @@ run_one_side() {
     cmd_seed
     cmd_launch
     cmd_doctor
-    cmd_drive
+    drive_status
+    # Stop spiced before reading its log, so a line it writes after the status was
+    # captured, up to its exit, is read too.
+    cmd_cleanup
+    scan_log
+    echo "drive complete ${EVIDENCE} label=${LABEL}"
   )
 }
 

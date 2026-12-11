@@ -13,7 +13,13 @@ A compile, `cargo test`, or an in-process runtime test is not this proof.
 
 ## Build
 
-File connector, Cayenne, and `text_search` are always linked. `POST /v1/search` is only registered when `spiced` is built with the `models` feature (`if cfg!(feature = "models")` in `crates/runtime-http/src/routes.rs`); a `--no-default-features` binary still proves the bug through `text_search`, which shares `parse_user_query` with `/v1/search`.
+File connector, Cayenne, and `text_search` are always linked. `POST /v1/search` is only registered when `spiced` is built with the `models` feature (`if cfg!(feature = "models")` in `crates/runtime-http/src/routes.rs`). To check both paths:
+
+```bash
+CC=cc CXX=g++ cargo build -p spiced --no-default-features --features models
+```
+
+A `--no-default-features` binary still proves the bug through `text_search`, which shares `parse_user_query` with `/v1/search`; run the helper on it with `SEARCH=skip`, and its output says `/v1/search` was not checked.
 
 ```bash
 CC=cc CXX=g++ cargo build -p spiced --no-default-features
@@ -25,6 +31,8 @@ The binary is `target/debug/spiced`. For a before/after, build trunk in a separa
 
 ```bash
 .agents/skills/verify-fts-and-not/helpers/verify-fts-and-not.sh target/debug/spiced
+# a binary without the models feature:
+SEARCH=skip .agents/skills/verify-fts-and-not/helpers/verify-fts-and-not.sh target/debug/spiced
 ```
 
 The helper:
@@ -32,11 +40,12 @@ The helper:
 1. Writes a six-row CSV (the same comments/titles as the `search` crate rewrite tests) and a Spicepod with Cayenne `mode: memory` plus `en_stem` FTS on `title` and `comment` under a fresh `mktemp -d` (override with `WORK_DIR`, which must be empty or new).
 2. Refuses to run if anything already answers on `HTTP_ADDR`, then starts only this `spiced` on `HTTP_ADDR` (default `127.0.0.1:18493`) plus side ports, logging to `$WORK_DIR/spiced.log`, and records its pid.
 3. Waits for `GET /v1/ready` to be `ready` (90s), then polls `text_search(docs, 'dolphins', comment)` until it returns 3 rows (index built) or 60s.
-4. Prints `git_head`, binary identity, then one line per query: SQL `COUNT(*)` / ids from `text_search`, and the ids `POST /v1/search` returns. When all four `/v1/search` probes return 404 (no `models` feature), the search checks are skipped. Any other status, a body without result ids, or a mix of 404 and 200 fails the run.
+4. Prints `git_head`, binary identity, then one line per query: SQL `COUNT(*)` / ids from `text_search`.
 5. Checks each SQL query in the table below against its exact ids and count, and marks the line `PASS` or `FAIL`. Ids, not counts: on this fixture a leading `NOT furiously` that returns the term's hits (`2,4,6`) has as many rows as the right answer (`1,3,5`).
-6. Prints a `compare` line per pair (`AND NOT` vs `-`); each pair must return the same non-empty ids. `/v1/search` for `dolphins AND NOT furiously` must also return the ids `text_search` returned, since both terms occur only in `comment`.
-7. Ends with `result | PASS` (exit 0), or `result | FAIL` (exit 1) when any id check or pair differs.
-8. Stops the pid it started (never `pkill`) and removes the work directory it created unless `KEEP=1`. A `WORK_DIR` you pass is never removed.
+6. Prints a `compare` line per SQL pair (`AND NOT` vs `-`); each pair must return the same non-empty ids.
+7. Sends `dolphins AND NOT furiously`, `dolphins -furiously`, and the documented `title:` pair to `POST /v1/search`, and checks each against its exact ids (`1,3` and `1,3,6`), one id per result, duplicates counted. A 404 (no `models` feature), any other non-200 status, or a result without an integer `id` fails the run. With `SEARCH=skip` it sends none and prints `search | not run (SEARCH=skip)`.
+8. Ends with `result | PASS` (exit 0), or `result | FAIL` (exit 1) when any id check or pair differs.
+9. Stops the pid it started (never `pkill`) and removes the work directory it created unless `KEEP=1`. A `WORK_DIR` you pass is never removed.
 
 To point it at an already-running instance, pass `--url http://host:port` instead of a binary; it then skips launch and teardown.
 
@@ -50,10 +59,10 @@ To point it at an already-running instance, pass `--url http://host:port` instea
 | `title:(spice OR runtime) AND NOT draft` | 3 (`1,3,6`) — the documented form; same as `title:(spice OR runtime) -draft` |
 | `NOT furiously` | 3 (`1,3,5`) — every document except the term; same as `-furiously` |
 
-The ids follow from the fixture: `dolphins` is in rows 1-3, `furiously` in 2, 4 and 6, `pearls` in 3-5; titles 1, 2, 3 and 6 contain `spice` or `runtime`, and 2 and 4 contain `draft`. The helper prints `dolphins NOT furiously` without checking it.
+The ids follow from the fixture: `dolphins` is in rows 1-3, `furiously` in 2, 4 and 6, `pearls` in 3-5; titles 1, 2, 3 and 6 contain `spice` or `runtime`, and 2 and 4 contain `draft`. `/v1/search` searches both columns, and since `dolphins` and `furiously` occur only in comments and `draft` only in titles, it returns the same rows. The helper prints `dolphins NOT furiously` without checking it.
 
 A binary without the rewrite returns no rows for every `AND NOT` query, and the term's own hits (`2,4,6`) for a leading `NOT furiously` or `-furiously`. The `a -b` forms return the expected rows either way.
 
 ## Proof
 
-Run the helper against the binary built from trunk and the candidate binary, and keep both outputs. Paste the `sql` / `search` / `compare` lines into the PR. A compile or the unit tests alone are not proof.
+Run the helper against the binary built from trunk and the candidate binary, and keep both outputs. Paste the `sql` / `search` / `compare` lines into the PR, and say when the run used `SEARCH=skip`. A compile or the unit tests alone are not proof.

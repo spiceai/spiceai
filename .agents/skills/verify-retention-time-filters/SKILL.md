@@ -29,8 +29,9 @@ the host zone shows up):
    `time_partition_format: date`, `refresh_data_window: 24h` loads the whole 24h
    window, not only rows since UTC midnight. The expected rows come from the parquet
    file: none before the earliest possible cut (`24h` before the load starts), and
-   exactly the parquet's count at or after the latest one (`24h` before `spiced` is
-   ready). A row between the two cuts may load or not. At least one required row
+   exactly the parquet's rows at or after the latest one (`24h` before `spiced` is
+   ready), matched by `id` and time, so a duplicate cannot stand in for a missing row.
+   A row between the two cuts may load or not. At least one required row
    must be dated before the load's UTC day, or a filter that loads only rows since
    that midnight would pass; within a minute of UTC midnight there is none, and the
    check fails as inconclusive (run it again).

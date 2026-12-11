@@ -97,36 +97,43 @@ Y
 # Each load cuts its window at its own now() - 24h, some moment between WIN_START and
 # WIN_END (rounded up to the next second). A row before the earliest cut never loads;
 # a row at or after the latest cut always loads; a row between the two may go either
-# way. The expected count comes from the parquet file. A partition filter that loads
-# only rows since the load's own UTC midnight drops every required row dated before
-# that day, so at least one such row (WITNESS) must exist, or the run proves nothing
-# about the partition filter and is reported as inconclusive.
+# way. The required rows come from the parquet file and are compared as (id, epoch
+# seconds) pairs, so a duplicate or a changed time cannot stand in for a missing row.
+# A partition filter that loads only rows since the load's own UTC midnight drops every
+# required row dated before that day, so at least one such row (WITNESS) must exist,
+# or the run proves nothing about the partition filter and is reported as inconclusive.
 WIN_START=$(date -u +%s)
 run_pod window
 WIN_END=$(( $(date -u +%s) + 1 ))
-read -r CUT_MIN CUT_MAX WANT_IN WITNESS <<<"$($PY - "$DATA" "$WIN_START" "$WIN_END" <<'P'
+read -r CUT_MIN CUT_MAX WANT_IN WITNESS <<<"$($PY - "$DATA" "$WIN_START" "$WIN_END" "$W/required_ids" <<'P'
 import sys, datetime as dt, pyarrow.parquet as pq
 def at(s):
     return dt.datetime.fromtimestamp(int(s), dt.timezone.utc).replace(tzinfo=None)
 lo, hi = at(sys.argv[2]) - dt.timedelta(hours=24), at(sys.argv[3]) - dt.timedelta(hours=24)
 load_day = at(sys.argv[2]).date()
-required = [v for v in pq.read_table(sys.argv[1]).column('ts').to_pylist() if v is not None and v >= hi]
+t = pq.read_table(sys.argv[1]).select(['id', 'ts']).to_pylist()
+required = [r for r in t if r['ts'] is not None and r['ts'] >= hi]
+with open(sys.argv[4], 'w') as f:
+    f.write(''.join(f"{r['id']},{int(r['ts'].replace(tzinfo=dt.timezone.utc).timestamp())}\n"
+                    for r in sorted(required, key=lambda r: r['id'])))
 print(lo.strftime('%Y-%m-%dT%H:%M:%S'), hi.strftime('%Y-%m-%dT%H:%M:%S'),
-      len(required), sum(1 for v in required if v.date() < load_day))
+      len(required), sum(1 for r in required if r['ts'].date() < load_day))
 P
 )"
 for m in $MODES; do
-  out=$(q "select count(*) filter (where ts < TIMESTAMP '$CUT_MIN'), count(*) filter (where ts >= TIMESTAMP '$CUT_MAX') from w_$m")
-  IFS=, read -r before after <<<"$out"
+  before=$(q "select count(*) from w_$m where ts < TIMESTAMP '$CUT_MIN'")
+  q "select id, to_unixtime(ts) from w_$m where ts >= TIMESTAMP '$CUT_MAX' order by id" > "$W/got_ids_$m"
+  missing=$(sort "$W/required_ids" | comm -23 - <(sort "$W/got_ids_$m") | wc -l | tr -d ' ')
+  extra=$(sort "$W/required_ids" | comm -13 - <(sort "$W/got_ids_$m") | wc -l | tr -d ' ')
   if [ "${WITNESS:-0}" -eq 0 ]; then
     fail "w_$m: inconclusive, no required row is dated before the load's UTC day (the run is within a minute of UTC midnight); run again"
     continue
   fi
   # WANT_IN > 0 keeps an empty window from passing.
-  if [ "${WANT_IN:-0}" -gt 0 ] && [ "$before" = 0 ] && [ "$after" = "$WANT_IN" ]; then
-    pass "w_$m: rows before $CUT_MIN=0, rows from $CUT_MAX=$after (expected $WANT_IN, $WITNESS dated before the load's UTC day)"
+  if [ "${WANT_IN:-0}" -gt 0 ] && [ "$before" = 0 ] && cmp -s "$W/required_ids" "$W/got_ids_$m"; then
+    pass "w_$m: rows before $CUT_MIN=0, the $WANT_IN required rows from $CUT_MAX loaded, matched by id and time ($WITNESS dated before the load's UTC day)"
   else
-    fail "w_$m: rows before $CUT_MIN=$before, rows from $CUT_MAX=$after (expected 0 and $WANT_IN) raw=[$out]"
+    fail "w_$m: rows before $CUT_MIN=$before, required rows from $CUT_MAX: $WANT_IN, missing $missing, unexpected or duplicate $extra"
   fi
 done
 
