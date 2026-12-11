@@ -193,6 +193,15 @@ impl DataSink for CayenneDataSink {
     }
 }
 
+/// Whether the insert running in `context` must be written as one write, all of
+/// its rows committed or none ([`datafusion_dml::InsertAsOneWrite`]).
+fn inserts_as_one_write(context: &TaskContext) -> bool {
+    context
+        .session_config()
+        .get_extension::<datafusion_dml::InsertAsOneWrite>()
+        .is_some()
+}
+
 /// What [`CayenneDataSink::write_all_admitted`] did with the input.
 enum AdmittedWrite {
     /// Wrote it, as one write: the rows it wrote.
@@ -411,13 +420,15 @@ impl CayenneDataSink {
             Err(versioned_append_refused(self.table.table_name()))
         } else if let Some(interval) = self.context.stream_publish_interval()
             && self.table.key_resolver()?.is_none()
+            && !inserts_as_one_write(context)
             && !self.is_unkeyed_load_into_empty_table().await
         {
             // A keyed conflict-policy write is one statement: validation must
             // finish before any part is visible. An unkeyed load into an empty
             // table is written as one append too (see
-            // `is_unkeyed_load_into_empty_table`). Other streams may publish in
-            // segments to bound latency.
+            // `is_unkeyed_load_into_empty_table`), as are rows their caller
+            // holds and acknowledges together (`InsertAsOneWrite`). Other
+            // streams may publish in segments to bound latency.
             // Append path with bounded publish latency: cut the input stream
             // into age/size-bounded segments and run a complete
             // prepare→stage→publish write per segment, so rows on a long-lived
@@ -1132,6 +1143,146 @@ mod tests {
             visible_rows(&ctx, &provider).await,
             3,
             "the published segment stays visible"
+        );
+    }
+
+    /// An insert of rows its caller holds and acknowledges together is never
+    /// published in parts: rows that waited past the publish interval are not
+    /// visible while it runs, and an error at its end leaves none stored, so a
+    /// caller that sends them again stores each once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_insert_as_one_write_publishes_no_part_when_it_fails() {
+        const INTERVAL_MS: u64 = 100;
+        let ctx = SessionContext::new();
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = format!("{}/metadata", temp_dir.path().to_str().expect("path"));
+        let data_dir = format!("{}/data", temp_dir.path().to_str().expect("path"));
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir");
+        let connection_string = format!("sqlite://{metadata_dir}/cayenne.db");
+        let catalog = Arc::new(CayenneCatalog::new(connection_string).expect("catalog"))
+            as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog init");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let vortex_config = VortexConfig {
+            stream_publish_interval_ms: INTERVAL_MS,
+            ..VortexConfig::default()
+        };
+        // Two tables written the same way, but for the marker: the unmarked
+        // one shows when a part of a write past its publish interval is
+        // published, and the marked one must have published none by then.
+        let mut tables = Vec::with_capacity(2);
+        for name in ["one_write", "in_parts"] {
+            let context = CayenneContext::new(&vortex_config, ctx.runtime_env(), name);
+            let provider =
+                CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+                    .with_context(Arc::clone(&context))
+                    .create(CreateTableOptions {
+                        table_name: name.to_string(),
+                        schema: Arc::clone(&schema),
+                        primary_key: vec![],
+                        on_conflict: None,
+                        base_path: format!("{data_dir}/{name}"),
+                        partition_column: None,
+                        vortex_config: vortex_config.clone(),
+                    })
+                    .await
+                    .expect("table created");
+            // A stored row, so an unmarked append takes the segmented path.
+            append_rows(
+                &provider,
+                &context,
+                &schema,
+                &ctx,
+                vec![int64_batch(&schema, vec![100])],
+            )
+            .await
+            .expect("seed");
+            tables.push((provider, context));
+        }
+
+        // Each input sends its rows, then waits until the test lets it fail.
+        // The unmarked one sends its rows only once the marked sink has taken
+        // its own, so the marked sink has held its rows at least as long when
+        // the unmarked one publishes.
+        let fail = Arc::new(tokio::sync::Semaphore::new(0));
+        let marked_took_its_rows = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut writes = Vec::with_capacity(2);
+        for ((provider, context), marked) in tables.iter().zip([true, false]) {
+            let stream_schema = Arc::clone(&schema);
+            let release = Arc::clone(&fail);
+            let marked_took = Arc::clone(&marked_took_its_rows);
+            let batches = futures::stream::unfold(0_i64, move |i| {
+                let schema = Arc::clone(&stream_schema);
+                let release = Arc::clone(&release);
+                let marked_took = Arc::clone(&marked_took);
+                async move {
+                    match i {
+                        0 => {
+                            if !marked {
+                                marked_took.acquire().await.expect("open").forget();
+                            }
+                            Some((Ok(int64_batch(&schema, vec![1, 2])), 1))
+                        }
+                        1 => {
+                            // Asked for more: the sink has taken the rows.
+                            if marked {
+                                marked_took.add_permits(1);
+                            }
+                            release.acquire().await.expect("open").forget();
+                            Some((
+                                Err(DataFusionError::Execution("connection closed".to_string())),
+                                2,
+                            ))
+                        }
+                        _ => None,
+                    }
+                }
+            });
+            let stream = Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), batches));
+            let sink = CayenneDataSink::new(
+                provider.clone_for_write(),
+                InsertOp::Append,
+                Arc::clone(&schema),
+                Arc::clone(context),
+            );
+            let mut config = ctx.copied_config();
+            if marked {
+                config = config.with_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
+            }
+            let task_ctx = Arc::new(
+                datafusion_execution::TaskContext::from(&ctx.state()).with_session_config(config),
+            );
+            writes.push(tokio::spawn(async move {
+                sink.write_all(stream, &task_ctx).await
+            }));
+        }
+        let (one_write, in_parts) = (&tables[0].0, &tables[1].0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while visible_rows(&ctx, in_parts).await < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "premise: the unmarked insert published its rows past its publish interval"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            visible_rows(&ctx, one_write).await,
+            1,
+            "no part of the marked insert is visible while it runs, past its publish interval"
+        );
+        fail.add_permits(writes.len());
+        for write in writes {
+            write.await.expect("join").expect_err("the input failed");
+        }
+        assert_eq!(
+            visible_rows(&ctx, one_write).await,
+            1,
+            "the failed insert stored none of its rows"
+        );
+        assert_eq!(
+            visible_rows(&ctx, in_parts).await,
+            3,
+            "premise: the unmarked insert's published part stays"
         );
     }
 

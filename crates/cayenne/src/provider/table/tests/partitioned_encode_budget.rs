@@ -15,11 +15,12 @@ limitations under the License.
 */
 
 //! A write of a partitioned table encodes each open file with an encoder of its
-//! own, so the files it keeps open at once are its encode fan-out. That
-//! fan-out is sized like an unpartitioned write's, from the table's write
-//! concurrency, and narrowed to the encode permits the process-wide budget
-//! grants it, so writes of many partitioned tables cannot oversubscribe the
-//! encoders between them.
+//! own, so the files it keeps open at once are its encode fan-out. It starts
+//! with the fan-out an unpartitioned write of its size gets, narrowed to the
+//! encode permits the process-wide budget grants it, and takes one more permit
+//! for each key it meets past those while one is free, so writes of many
+//! partitioned tables cannot oversubscribe the encoders between them, and a
+//! small write of many keys still encodes them side by side.
 
 use std::collections::{HashMap, HashSet};
 
@@ -39,6 +40,12 @@ const BATCHES: i64 = 24;
 const ROWS: i64 = 2048;
 const WRITE_CONCURRENCY: usize = 4;
 const GRANTED: usize = 2;
+/// A size whose write fills one encode shard.
+const SMALL_WRITE_BYTES: u64 = 64 * 1024;
+/// A budget whose reserve, two permits, leaves a write room for one permit
+/// past the one it starts with.
+const WIDER_BUDGET: usize = 4;
+const WIDER_BUDGET_GROWS_TO: usize = 2;
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -204,6 +211,16 @@ async fn peak_open_files(
     snapshot_id: &str,
     policy: WritePolicy,
 ) -> usize {
+    peak_open_files_sized(provider, snapshot_id, policy, None).await
+}
+
+/// [`peak_open_files`] for a write its caller sized at `estimated_bytes`.
+async fn peak_open_files_sized(
+    provider: &CayenneTableProvider,
+    snapshot_id: &str,
+    policy: WritePolicy,
+    estimated_bytes: Option<u64>,
+) -> usize {
     let observer = Arc::new(OpenFiles::default());
     let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
         schema(),
@@ -215,7 +232,7 @@ async fn peak_open_files(
             provider.target_file_size_bytes(),
             snapshot_id,
             8,
-            None,
+            estimated_bytes,
             policy,
             None,
             Some(Arc::clone(&observer) as Arc<dyn VortexWriteObserver>),
@@ -232,6 +249,18 @@ async fn peak_open_files(
         "every key got a file of its own: {files} files, {peak} open at most"
     );
     peak
+}
+
+/// The installed budget's free and total permits, both main and maintenance:
+/// once a write returns, it holds none, those it was granted included.
+fn budget_permits() -> (u64, u64, u64) {
+    let snapshot =
+        crate::provider::write_budget::encode_budget_snapshot().expect("a budget is installed");
+    (
+        snapshot.available,
+        snapshot.total,
+        snapshot.maintenance_gate_available,
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -290,6 +319,36 @@ async fn a_partitioned_write_keeps_open_only_the_files_its_encode_permits_pay_fo
         "an ungated delta write encodes {sized} keys at once"
     );
 
+    // A write sized as small starts with the one file its bytes fill, as an
+    // unpartitioned write of its size would, and takes an encoder for each key
+    // it meets past that, up to the table's write concurrency.
+    let small = provider
+        .write_shard_config(
+            8,
+            provider.target_file_size_bytes(),
+            Some(SMALL_WRITE_BYTES),
+            EncodeFanOut::Sized,
+            crate::provider::delta_encoding::ShardRouting::Key,
+            None,
+        )
+        .expect("a partitioned table always splits its writes by key");
+    assert_eq!(
+        (small.max_open_partition_files, small.max_partition_encoders),
+        (1, sized),
+        "a small write starts with one file and may take encoders up to {sized}"
+    );
+    let peak = peak_open_files_sized(
+        &provider,
+        "ungated_small_delta",
+        WritePolicy::DELTA,
+        Some(SMALL_WRITE_BYTES),
+    )
+    .await;
+    assert_eq!(
+        peak, sized,
+        "a small ungated delta write of {KEYS} keys encodes {sized} keys at once"
+    );
+
     // A write that needs one ordered sequence of files gets one per key
     // anyway, so it is sized the same rather than run on one encoder.
     let peak = peak_open_files(&provider, "ungated_serial", WritePolicy::MAINTENANCE_SERIAL).await;
@@ -308,6 +367,51 @@ async fn a_partitioned_write_keeps_open_only_the_files_its_encode_permits_pay_fo
         peak, GRANTED,
         "a delta write granted {GRANTED} encode permits encodes {GRANTED} keys at once"
     );
+    let free_after_write = budget_permits();
+    assert_eq!(
+        free_after_write.0, free_after_write.1,
+        "the write gave back every permit it was granted: {free_after_write:?}"
+    );
+
+    // A small write starts with one permit. It takes more for its keys only
+    // from what is free beyond the budget's reserve, which a budget this small
+    // is all reserve.
+    let peak = peak_open_files_sized(
+        &provider,
+        "budgeted_small_delta",
+        WritePolicy::DELTA,
+        Some(SMALL_WRITE_BYTES),
+    )
+    .await;
+    assert_eq!(
+        peak, 1,
+        "a small delta write takes no permit of a {GRANTED}-permit budget's reserve"
+    );
+
+    // With a wider budget it takes permits for its keys until only the reserve
+    // is free, short of the table's write concurrency.
+    crate::provider::write_budget::set_global_encode_concurrency(WIDER_BUDGET);
+    let peak = peak_open_files_sized(
+        &provider,
+        "wider_budget_small_delta",
+        WritePolicy::DELTA,
+        Some(SMALL_WRITE_BYTES),
+    )
+    .await;
+    assert_eq!(
+        peak, WIDER_BUDGET_GROWS_TO,
+        "a small delta write takes the permits a {WIDER_BUDGET}-permit budget has beyond its reserve"
+    );
+    let free_after_write = budget_permits();
+    assert_eq!(
+        free_after_write.0, free_after_write.1,
+        "the write gave back every permit it was granted or took: {free_after_write:?}"
+    );
+    assert!(
+        WIDER_BUDGET_GROWS_TO < sized,
+        "premise: the reserve, not the write concurrency, stops it"
+    );
+    crate::provider::write_budget::set_global_encode_concurrency(GRANTED);
 
     // A maintenance write is granted at most the maintenance class's share of
     // the budget, and encodes no more keys at once than that either.
@@ -325,5 +429,15 @@ async fn a_partitioned_write_keeps_open_only_the_files_its_encode_permits_pay_fo
     assert_eq!(
         peak, maintenance,
         "a maintenance write granted {maintenance} encode permits encodes {maintenance} keys at once"
+    );
+    assert_eq!(
+        budget_permits(),
+        (
+            u64::try_from(GRANTED).expect("permits"),
+            u64::try_from(GRANTED).expect("permits"),
+            u64::try_from(crate::provider::write_budget::maintenance_gate_cap(GRANTED))
+                .expect("permits"),
+        ),
+        "the maintenance write gave back every permit it was granted, of both semaphores"
     );
 }
