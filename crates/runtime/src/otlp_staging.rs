@@ -93,8 +93,10 @@ const MODE_ENV: &str = "SPICE_TEST_OTLP_STAGING";
 const LANES: usize = 1;
 
 /// For tests: `<number>:<millis>` holds the first send of batch `<number>`
-/// of every slice for `<millis>` milliseconds, so the slice's later batches,
-/// sent meanwhile, reach the writer ahead of it. Not a setting.
+/// of every slice until a later batch of the lane has been answered out of
+/// order, or for at most `<millis>` milliseconds, so a later batch reaches
+/// the writer ahead of it. Once the lane has seen a batch out of order, the
+/// batch is not held. Not a setting.
 const HOLD_SEND_ENV: &str = "SPICE_TEST_OTLP_STAGING_HOLD_SEND";
 
 /// Enough for a lane to stage its next batch while its earlier ones wait for
@@ -598,10 +600,17 @@ impl Lane {
         let sending = tokio::spawn(async move {
             if let Some((_, hold)) = held {
                 tracing::warn!(
-                    "Holding the first send of batch {number} of staged slice '{slice}' of dataset '{dataset}' for {}ms, for a test ({HOLD_SEND_ENV})",
+                    "Holding the first send of batch {number} of staged slice '{slice}' of dataset '{dataset}' until a later batch of it reaches its writer, for at most {}ms, for a test ({HOLD_SEND_ENV})",
                     hold.as_millis()
                 );
-                tokio::time::sleep(hold).await;
+                // Until a later batch was answered out of order, so the test
+                // sees one overtake this batch however long staging it takes.
+                let deadline = tokio::time::Instant::now() + hold;
+                while !out_of_order.load(Ordering::Relaxed)
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
             }
             send_until_definite(
                 df,
