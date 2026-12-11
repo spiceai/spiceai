@@ -1,5 +1,5 @@
 name: object-native-replicas
-duration: 371s
+duration: 365s
 tags: [long]
 description: >
   Three instances run the same Spicepod against one state location and one
