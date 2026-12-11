@@ -1862,45 +1862,46 @@ fn sidecar_spicepod(
     Ok(yaml::to_string(&spicepod)?)
 }
 
-/// Whether `args` turn TLS on as `spiced` reads them: `--tls-enabled true`
-/// or `--tls-enabled=true`, the last one given winning.
-fn tls_flag(args: &[String]) -> bool {
-    let mut on = false;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let value = match arg.strip_prefix("--tls-enabled") {
-            Some("") => iter.next().map(String::as_str),
-            Some(rest) => rest.strip_prefix('='),
-            None => None,
-        };
-        if let Some(value) = value {
-            on = value.eq_ignore_ascii_case("true");
-        }
-    }
-    on
-}
-
-/// The first `--set-runtime` in `args` that overrides the runtime's TLS or
-/// authentication, which the upstream's spicepod then no longer shows.
-fn runtime_override(args: &[String]) -> Option<&str> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let set = match arg.strip_prefix("--set-runtime") {
-            Some("") => iter.next().map(String::as_str),
-            Some(rest) => rest.strip_prefix('='),
-            None => None,
-        };
-        if let Some(set) = set {
-            let key = set.split('=').next().unwrap_or_default().trim();
-            if ["tls", "auth"]
-                .iter()
-                .any(|k| key == *k || key.starts_with(&format!("{k}.")))
-            {
-                return Some(set);
+/// The values `args` give option `name` (`--name value` or `--name=value`),
+/// as `spiced` parses them: options end at `--`.
+fn option_values<'a>(args: &'a [String], name: &'a str) -> impl Iterator<Item = &'a str> {
+    let mut iter = args.iter().take_while(|arg| *arg != "--");
+    std::iter::from_fn(move || {
+        for arg in iter.by_ref() {
+            match arg.strip_prefix(name) {
+                Some("") => return iter.next().map(String::as_str),
+                Some(rest) => {
+                    if let Some(value) = rest.strip_prefix('=') {
+                        return Some(value);
+                    }
+                }
+                None => {}
             }
         }
-    }
-    None
+        None
+    })
+}
+
+/// Whether `args` turn TLS on: `--tls-enabled true`, which `spiced` takes
+/// once, spelled exactly `true` or `false`.
+fn tls_flag(args: &[String]) -> bool {
+    option_values(args, "--tls-enabled").any(|value| value == "true")
+}
+
+/// The key of the first `--set-runtime` in `args` that overrides the
+/// runtime's TLS or authentication, which the upstream's spicepod then no
+/// longer shows. Only the key: the value may be a credential.
+fn runtime_override(args: &[String]) -> Option<&str> {
+    option_values(args, "--set-runtime")
+        .map(|set| set.split('=').next().unwrap_or_default().trim())
+        .find(|key| {
+            ["tls", "auth"].iter().any(|k| {
+                *key == *k
+                    || key
+                        .strip_prefix(k)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
+        })
 }
 
 /// A spicepod that reads every dataset of `upstream` by the same name, as a
@@ -2873,20 +2874,26 @@ steps: [{ start: {} }]
             (args(&["--tls-enabled=true"]), "serves TLS"),
             (
                 args(&["--set-runtime", "tls.enabled=true"]),
-                "override `tls.enabled=true`",
+                "override `tls.enabled`,",
             ),
             (
                 args(&["--set-runtime=auth.api-key.enabled=true"]),
-                "override `auth.api-key.enabled=true`",
+                "override `auth.api-key.enabled`,",
+            ),
+            (
+                args(&["--set-runtime", "auth.api-key.keys=[dummy-secret]"]),
+                "override `auth.api-key.keys`,",
             ),
         ] {
             let err = sidecar_spicepod(&spec, &context, &plain, None, false, &given)
                 .expect_err("refused");
             assert!(format!("{err:#}").contains(refusal), "{given:?}: {err:#}");
+            assert!(!format!("{err:#}").contains("dummy-secret"), "{err:#}");
         }
         for given in [
             args(&["--tls-enabled", "false"]),
-            args(&["--tls-enabled", "true", "--tls-enabled", "false"]),
+            // After `--`, a path, not an option.
+            args(&["--", "--tls-enabled=true"]),
             args(&["--set-runtime", "results_cache.enabled=false"]),
             args(&["--set-runtime", "tlsx=1"]),
         ] {
