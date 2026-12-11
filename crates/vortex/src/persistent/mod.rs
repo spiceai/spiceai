@@ -1711,7 +1711,10 @@ mod tests {
             "service=api level=error msg=timeout",
             "service=ingest level=info msg=batch_flushed",
         ];
-        let ids = PrimitiveArray::from_iter(0u64..row_count as u64).into_array();
+        let ids = PrimitiveArray::from_iter(
+            (0..row_count as u64).map(|i| i.wrapping_mul(2_654_435_761) ^ 0x55aa),
+        )
+        .into_array();
         let bodies = VarBinArray::from_iter(
             (0..row_count).map(|i| Some(templates[i % templates.len()])),
             DType::Utf8(Nullability::NonNullable),
@@ -1733,6 +1736,14 @@ mod tests {
         let requests = Arc::new(AtomicUsize::new(0));
         let live = Arc::new(AtomicUsize::new(0));
         let base_file = session.open_options().open_buffer(bytes.freeze())?;
+        assert!(
+            base_file
+                .footer()
+                .layout()
+                .depth_first_traversal()
+                .any(|node| node.is_ok_and(|l| l.encoding_id().as_ref() == "vortex.dict")),
+            "expected writer to produce a DictLayout for repetitive body strings"
+        );
         let tracked_source: Arc<dyn SegmentSource> = Arc::new(TrackedSegmentSource {
             inner: base_file.segment_source(),
             requests: Arc::clone(&requests),
@@ -1762,6 +1773,10 @@ mod tests {
             .projection_evaluation(&(0..row_count as u64), &proj, MaskFuture::ready(mask))?
             .await?;
         assert_eq!(projected.len(), row_count / templates.len());
+        assert!(
+            live.load(Ordering::SeqCst) > 0,
+            "active projected arrays must hold tracked segment buffers before drop"
+        );
         drop(projected);
 
         assert!(
@@ -1783,7 +1798,8 @@ mod tests {
     #[test]
     fn sparse_dict_over_shared_values_avoids_full_dictionary_materialization() -> anyhow::Result<()>
     {
-        use datafusion::arrow::array::{Array as _, StringViewArray};
+        use datafusion::arrow::array::{Array as _, StringArray, StringViewArray};
+        use datafusion::arrow::datatypes::{DataType, Field};
         use vortex::array::arrays::{DictArray, PrimitiveArray};
         use vortex::array::{AnyCanonical, ArrayRef, Canonical, VortexSessionExecute};
         use vortex::arrow::ArrowSessionExt;
@@ -1824,8 +1840,10 @@ mod tests {
             "sparse Dict::execute materialized Shared dictionary values"
         );
 
-        // Arrow conversion (via `Dict::append_to_builder`) must also leave `Shared` unmaterialized.
-        let arrow = session.arrow().execute_arrow(sparse_dict, None, &mut ctx)?;
+        // Arrow conversion to `Utf8View` must leave `Shared` unmaterialized.
+        let arrow = session
+            .arrow()
+            .execute_arrow(sparse_dict.clone(), None, &mut ctx)?;
         let arrow_strings = arrow
             .as_any()
             .downcast_ref::<StringViewArray>()
@@ -1846,7 +1864,36 @@ mod tests {
         );
         assert!(
             ArrayRef::ptr_eq(shared.current_array_ref(), shared.source()),
-            "sparse Arrow execution materialized Shared dictionary values"
+            "sparse Arrow Utf8View execution materialized Shared dictionary values"
+        );
+
+        // Arrow conversion to `Utf8` (via `Dict::append_to_builder`, matching `VortexOpener`)
+        // must also leave `Shared` unmaterialized.
+        let utf8_field = Field::new("body", DataType::Utf8, true);
+        let arrow_utf8 = session
+            .arrow()
+            .execute_arrow(sparse_dict, Some(&utf8_field), &mut ctx)?;
+        let utf8_strings = arrow_utf8
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| anyhow::anyhow!("Utf8 field executes to StringArray"))?;
+        assert_eq!(utf8_strings.len(), 4);
+        assert_eq!(
+            utf8_strings.value(0),
+            "service=api level=info request_id=req-000003 msg=ok"
+        );
+        assert!(utf8_strings.is_null(1));
+        assert_eq!(
+            utf8_strings.value(2),
+            "service=api level=info request_id=req-001024 msg=ok"
+        );
+        assert_eq!(
+            utf8_strings.value(3),
+            "service=api level=info request_id=req-002047 msg=ok"
+        );
+        assert!(
+            ArrayRef::ptr_eq(shared.current_array_ref(), shared.source()),
+            "sparse Arrow Utf8 execution (Dict::append_to_builder) materialized Shared dictionary values"
         );
 
         // A dense selection must materialize `Shared` once, confirming the check above detects it.
