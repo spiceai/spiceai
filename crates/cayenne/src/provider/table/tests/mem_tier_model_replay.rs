@@ -785,10 +785,10 @@ async fn replay_with(
                     replacement = Some(opened);
                 }
                 resume.send(()).expect("rewrite alive");
-                let rewrote = Arc::clone(&task.rewrote);
+                let committed = Arc::clone(&task.rewrote);
                 task.join().await;
                 assert_eq!(
-                    *rewrote.lock(),
+                    *committed.lock(),
                     Some(true),
                     "{label}: a rewrite past its outcome check commits"
                 );
@@ -803,10 +803,10 @@ async fn replay_with(
             }
             "FullRewrite" => {
                 let task = rewrite.take().expect("rewrite");
-                let rewrote = Arc::clone(&task.rewrote);
+                let committed = Arc::clone(&task.rewrote);
                 task.finish().await;
                 assert_eq!(
-                    *rewrote.lock(),
+                    *committed.lock(),
                     Some(true),
                     "{label}: model FullRewrite must commit"
                 );
@@ -882,10 +882,10 @@ async fn replay_with(
                 // A full rewrite in flight on the old table ends without
                 // committing: the cancel left the old table's outcome unknown.
                 if let Some(task) = rewrite.take() {
-                    let rewrote = Arc::clone(&task.rewrote);
+                    let committed = Arc::clone(&task.rewrote);
                     task.finish().await;
                     assert_eq!(
-                        *rewrote.lock(),
+                        *committed.lock(),
                         Some(false),
                         "{label}: the old table's full rewrite committed after the cancel"
                     );
