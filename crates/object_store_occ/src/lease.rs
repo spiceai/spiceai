@@ -425,7 +425,7 @@ pub trait LeaseIo: Send + Sync {
 #[async_trait]
 impl LeaseIo for dyn ObjectStore {
     async fn read(&self, path: &Path) -> Result<Option<(Bytes, UpdateVersion)>, ObjectStoreError> {
-        let result = match self.get(path).await {
+        let result = match crate::immutable::get_durable(self, path).await {
             Ok(result) => result,
             Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
             Err(err) => return Err(err),

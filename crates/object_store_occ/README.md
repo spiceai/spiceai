@@ -153,6 +153,40 @@ This crate uses **optimistic concurrency control** via conditional writes:
 
 This provides **linearizable writes** without external coordination services.
 
+Local conditional writes reserve unique timestamps briefly, sync staged bytes
+outside publication locks, and recheck the object's version under its own lock
+before renaming. Lock contention is rescheduled and bounded to five seconds;
+caller cancellation is still an unknown outcome, not an abort. A frozen final
+lock holder can prevent same-object progress. Older directory-lock writers
+remain excluded through shared compatibility locks.
+
+Local locks are stable sibling files named `<object>#0`, plus the directory's
+`.spice-occ-lock` timestamp floor and `.spice-occ-lock#0` reservation lock. They
+are hidden from object listings and must never be unlinked while writers exist.
+Roots and live directory ancestry must not be moved, removed, or replaced.
+Stop all store users and reopen stores after external directory changes so
+cached ancestry cannot outlive the namespace it certifies.
+The filename preserves the filesystem's own case and normalization rules.
+Literal `#` names and existing directories at a lock-sibling name use the
+directory barrier instead, preserving valid existing objects. Their staged
+uploads remain in the native numeric staging namespace. Reserved internal names
+are rejected through case-equivalent spellings as well.
+
+`put_immutable` is an explicit, idempotent create for exclusively immutable
+namespaces. It returns no mutation version, accepts identical existing bytes,
+and rejects different bytes. Locally it syncs staging before an atomic hard
+link, and syncs matching existing objects and directory ancestry on retry.
+Never mix this path with mutable updates, overwrites, renames or copies on the
+same keys. Generic `PutMode::Create` still uses conditional publication.
+Wrappers must forward both put and get option extensions. Immutable error
+resolution requests a durability-confirming readback on local stores, including
+when a wrapper failed before delivering the create. Matching bytes alone do
+not establish durability. Headlog, lease, and state reads used as commit
+evidence use the same local durability check, syncing the returned inode before
+accepting it. Remote requests retain their existing semantics. Successfully synced ancestry is cached within the
+store; every new object entry and every mutable timestamp floor still requires
+its own sync.
+
 ### Supported Object Stores
 
 | Store                | OCC Support | Notes                                                                     |

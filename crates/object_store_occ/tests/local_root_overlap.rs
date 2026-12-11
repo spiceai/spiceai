@@ -15,8 +15,9 @@ limitations under the License.
 */
 
 use bytes::Bytes;
+use futures::TryStreamExt;
 use object_store::path::Path;
-use object_store::{ObjectStoreExt, UpdateVersion};
+use object_store::{ObjectStore, ObjectStoreExt, UpdateVersion};
 use object_store_occ::{ConditionalWriteError, Expected, LocalConditionalPut, conditional_put};
 
 #[tokio::test]
@@ -97,8 +98,31 @@ async fn conditional_writes_to_the_same_file_have_one_winner() {
             .collect();
         assert_eq!(
             locks.len(),
-            1,
-            "one directory lock must cover every object: {locks:?}"
+            2,
+            "one compatibility/floor lock and one timestamp-reservation lock per directory: {locks:?}"
+        );
+        for round in 0..8 {
+            assert!(
+                directory
+                    .path()
+                    .join(format!("cluster/state-{round}.json#0"))
+                    .is_file(),
+                "each mutable object keeps its stable lock"
+            );
+        }
+        let mut listed = first
+            .list(Some(&Path::from("cluster")))
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("list objects");
+        listed.sort();
+        assert_eq!(
+            listed,
+            (0..8)
+                .map(|round| format!("cluster/state-{round}.json"))
+                .collect::<Vec<_>>(),
+            "publication locks must not appear as objects"
         );
     }
 }
