@@ -7,16 +7,25 @@ license-file.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = []
+# Enables direct read-only harvesting from object-native Cayenne vNext state locations (`--sources cayenne-vnext`).
+cayenne = ["dep:arrow", "dep:cayenne", "dep:datafusion", "dep:object_store", "dep:url"]
+
 [dependencies]
 anyhow = { workspace = true }
+arrow = { workspace = true, optional = true }
 axum = { workspace = true }
 bytes = { workspace = true }
+cayenne = { path = "../../crates/cayenne", optional = true }
 chrono = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 cpu-budget = { path = "../../crates/cpu-budget" }
+datafusion = { workspace = true, optional = true }
 futures = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
+object_store = { workspace = true, optional = true }
 opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic", "logs"] }
 prost = { workspace = true }
 rand = { workspace = true }
@@ -28,6 +37,7 @@ sha2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tonic = { workspace = true }
+url = { workspace = true, optional = true }
 zip = { version = "9.1", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 

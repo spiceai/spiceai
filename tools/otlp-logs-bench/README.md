@@ -44,7 +44,7 @@ cargo run -p otlp-logs-bench -- compare results-20261208-e97c439b.json results-2
 
 `otlp-logs-bench` can harvest real logs into sanitized, zstd-compressed OTLP protobuf chunks (`.otlp.zst`) with incremental watermarks, and replay them with timestamp restamping instead of synthetic log generation.
 
-- **Sources**: `github-actions` (GitHub Actions workflow logs across configured repositories, defaulting to public `spiceai/*` repos), `github-artifacts` (log files extracted from artifacts in `--artifacts-repo <owner/name>`), `spice-sql` (live rows from a Spice `/v1/sql` endpoint, excluding `cloud_replay`), and `local-files` (local `.log`/`.txt`/`.jsonl`/`.ndjson`/`.zst` files).
+- **Sources**: `github-actions` (GitHub Actions workflow logs across configured repositories, defaulting to public `spiceai/*` repos), `github-artifacts` (log files extracted from artifacts in `--artifacts-repo <owner/name>`), `spice-sql` (live rows from a Spice `/v1/sql` endpoint, excluding `cloud_replay`), `local-files` (local `.log`/`.txt`/`.jsonl`/`.ndjson`/`.zst` files), and `cayenne-vnext` (direct read-only replica scan of an object-native Cayenne `runtime.state.location` in S3/RustFS or local storage; requires `--features cayenne`).
 - **Sanitization**: tokens, AWS/Slack/Google/Azure/API keys, JWTs, URL userinfo credentials, `Authorization` / `X-API-Key` headers, single- and multi-line PEM private keys, signed URL parameters, inline/JSON secret assignments, and ANSI escapes are scrubbed before writing chunks. A corpus built from private repositories or internal environments can still contain internal metadata or PII and must never be committed or uploaded to public issues or PRs.
 - **Queries**: replaying `--corpus` runs four SQL queries modeled on the Hippodrome log search categories (recent log fetch, multi-term count, exact trace lookup, and minute/service group-by histogram) using services and error tokens extracted from the corpus. Synthetic mode keeps the original Q1–Q4 definitions unchanged.
 
@@ -54,6 +54,14 @@ cargo run --release -p otlp-logs-bench -- corpus harvest \
   --out ./log-corpus \
   --sources github-actions \
   --target-raw-mib 1024
+
+# Harvest directly from an object-native Cayenne state location (read-only replica, requires --features cayenne)
+cargo run --release -p otlp-logs-bench --features cayenne -- corpus harvest \
+  --out ./log-corpus \
+  --sources cayenne-vnext \
+  --cayenne-state-location s3://log-ingest-query/state \
+  --cayenne-s3-endpoint http://rustfs-svc.dataplatform.svc.cluster.local:9000 \
+  --target-raw-mib 0
 
 # Inspect corpus chunks, compression ratio, and extracted query targets
 cargo run --release -p otlp-logs-bench -- corpus inspect ./log-corpus
