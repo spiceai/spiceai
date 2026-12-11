@@ -3840,18 +3840,21 @@ pub struct CayenneTableProvider {
     /// Shared across writer clones (like `pending_inline_tombstones`).
     inlined_locally_published: Arc<ParkingMutex<HashSet<String>>>,
     /// Active inline tombstones whose replacement rows are not yet published in
-    /// memory: a keyed write into a new protected snapshot at final keys
-    /// commits its tombstone active in the record that names the replacement's
-    /// files ([`CayenneCdcWrite::finish`]). The catalog serves that record to
-    /// readers from when it is buffered, before its head write, and the write's
-    /// publish adds the replacement to the scanned snapshots only after the
-    /// commit. `load_inlined_deletion_maps` skips these, so an inline-view
+    /// memory: a write into a new protected snapshot (a keyed CDC write at
+    /// final keys, [`CayenneCdcWrite::finish`]; a resolved append; a
+    /// transaction) commits its tombstone active in the record that names the
+    /// replacement's files, and its publish adds the replacement to the
+    /// scanned snapshots only after the commit. The catalog may serve that
+    /// record to readers before then (a buffered CDC record before its head
+    /// write). `load_inlined_deletion_maps` skips these, so an inline-view
     /// rebuild in that gap does not hide the old inline row before its
-    /// replacement is scanned. An id is added before the record is buffered and
-    /// removed by the publish, under the listing fence, with the tombstone's
-    /// removal delta and the generation bump. An id whose publish never runs
-    /// stays: if its record committed, the table refuses writes until it is
-    /// reloaded, and until then readers see the rows from before the write.
+    /// replacement is scanned. An id is added before the record is buffered or
+    /// committed ([`Self::hold_tombstone_until_publish`]) and removed by the
+    /// publish, under the listing fence, with the tombstone's removal delta and
+    /// the generation bump, or when the write did not commit
+    /// ([`Self::release_uncommitted_tombstone`]). An id whose publish never
+    /// runs stays: if its record committed, the table refuses writes until it
+    /// is reloaded, and until then readers see the rows from before the write.
     ///
     /// Shared across writer clones.
     inlined_tombstones_awaiting_publish: Arc<ParkingMutex<HashSet<String>>>,
@@ -24917,6 +24920,25 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Keep the inline tombstone `inlined_id` out of readers' inline views
+    /// until the publish of the write that commits it active: from its commit
+    /// until that publish, or for good when the commit's outcome is unknown,
+    /// the replacement is not in the scanned snapshots, so applying it would
+    /// drop the key. The publish removes it ([`TombstoneActivation::Committed`]).
+    pub(crate) fn hold_tombstone_until_publish(&self, inlined_id: &str) {
+        self.inlined_tombstones_awaiting_publish
+            .lock()
+            .insert(inlined_id.to_string());
+    }
+
+    /// Drop the hold of [`Self::hold_tombstone_until_publish`] for a write that
+    /// did not commit, whose tombstone the catalog therefore never held.
+    pub(crate) fn release_uncommitted_tombstone(&self, inlined_id: &str) {
+        self.inlined_tombstones_awaiting_publish
+            .lock()
+            .remove(inlined_id);
+    }
+
     pub(crate) fn publish_prepared_on_conflict_deletions(
         &self,
         mut prepared: PreparedOnConflictDeletionPublish,
@@ -25013,7 +25035,7 @@ impl CayenneTableProvider {
                     .lock()
                     .remove(&inlined_id);
             } else {
-                // The shared catalog transaction inserted THIS tombstone as
+                // The catalog commit inserted THIS tombstone as
                 // `published = 0`; committing its row does not activate it.
                 // Publish it locally now, atomically with the replacement
                 // snapshot, and queue the durable flip exactly like the
@@ -104928,6 +104950,7 @@ mod tests {
     mod object_native_append_during_compaction;
     mod object_native_index_run_reload;
     mod object_native_scan_consistency;
+    mod object_native_transaction_publish_window;
     mod object_native_unknown_outcome_reopen;
     mod partitioned_compaction_path;
     mod partitioned_compaction_trigger;
