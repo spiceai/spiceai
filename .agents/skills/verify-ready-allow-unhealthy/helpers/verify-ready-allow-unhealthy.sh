@@ -79,7 +79,7 @@ source_identity_matches() {
   [[ -n "$exe" && -n "$starttime" ]] || return 1
   got_exe="$(process_exe "$pid")"
   got_start="$(process_stat_field "$pid" 19)"
-  [[ "$got_exe" == "$exe" && "$got_start" == "$starttime" ]]
+  same_exe "$got_exe" "$exe" && [[ "$got_start" == "$starttime" ]]
 }
 
 stop_pid_if_ours() {
@@ -227,6 +227,13 @@ process_exe() {
   fi
 }
 
+# Whether two executable paths name the same file. lsof reports a running binary by
+# whichever of its hard-link names was looked up last, so a path that differs from the
+# recorded one can still be the same binary. The start time still has to match.
+same_exe() {
+  [[ -n "$1" && -n "$2" ]] && { [[ "$1" == "$2" ]] || [[ "$1" -ef "$2" ]]; }
+}
+
 write_identity() {
   local pid="$1"
   local exe starttime
@@ -245,7 +252,7 @@ identity_matches() {
   [[ -n "$exe" && -n "$starttime" ]] || return 1
   got_exe="$(process_exe "$pid")"
   got_start="$(process_stat_field "$pid" 19)"
-  [[ "$got_exe" == "$exe" && "$got_start" == "$starttime" ]]
+  same_exe "$got_exe" "$exe" && [[ "$got_start" == "$starttime" ]]
 }
 
 http_code() {

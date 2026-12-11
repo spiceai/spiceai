@@ -7,7 +7,7 @@ description: Drive a real `spiced` over HTTP to prove `text_search` and `POST /v
 
 Tantivy parses `a AND NOT b` as `+a +(-b)`. A `BooleanQuery` of only `MustNot` clauses matches nothing ([quickwit-oss/tantivy#1980](https://github.com/quickwit-oss/tantivy/issues/1980)). Without the rewrite in `crates/search/src/generation/text_search/negative_query.rs`, documented query syntax returns zero rows. `a -b` and `a AND -b` already parse as `+a -b` and are correct.
 
-This skill is the pstack-style proof: the same `spiced` HTTP surface a user calls, not a unit test. Run it against a binary built from trunk and against the candidate binary, and keep both outputs.
+This skill is the pstack-style proof: the same `spiced` HTTP surface a user calls, not a unit test. Run it against the candidate binary and against a baseline built without the rewrite, and keep both outputs.
 
 A compile, `cargo test`, or an in-process runtime test is not this proof.
 
@@ -25,7 +25,7 @@ A `--no-default-features` binary still proves the bug through `text_search`, whi
 CC=cc CXX=g++ cargo build -p spiced --no-default-features
 ```
 
-The binary is `target/debug/spiced`. For a before/after, build trunk in a separate worktree (or a separate `CARGO_TARGET_DIR`) — do not switch this checkout off the candidate branch.
+The binary is `target/debug/spiced`. For a before/after, build the baseline in a separate worktree (or a separate `CARGO_TARGET_DIR`) — do not switch this checkout off the candidate branch.
 
 ## Run
 
@@ -65,4 +65,4 @@ A binary without the rewrite returns no rows for every `AND NOT` query, and the 
 
 ## Proof
 
-Run the helper against the binary built from trunk and the candidate binary, and keep both outputs. Paste the `sql` / `search` / `compare` lines into the PR, and say when the run used `SEARCH=skip`. A compile or the unit tests alone are not proof.
+Trunk already has the rewrite (#16900), so a trunk run cannot show that the helper catches its loss. Run the helper on the candidate, which must end `result | PASS`, and on a baseline without the rewrite: `crates/search` from before #16900, or with `git show 083fa43f12 -- crates/search | git apply -R`. The baseline must fail the way the section above describes; on a `models` build its `AND NOT` search probes return no rows. Keep both outputs. Paste the `sql` / `search` / `compare` lines into the PR, and say when the run used `SEARCH=skip`. A compile or the unit tests alone are not proof.

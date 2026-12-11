@@ -102,37 +102,44 @@ done
     acceleration: {enabled: true, engine: cayenne, mode: $m, refresh_data_window: 24h}
 Y
   done; } | pod window
-# Each load cuts its window at its own now() - 24h, some moment between WIN_START and
-# WIN_END (rounded up to the next second). A row before the earliest cut never loads;
-# a row at or after the latest cut always loads; a row between the two may load or
-# not, once. Every loaded row is compared with the parquet file as an (id, epoch
-# seconds) pair, so a duplicate, a changed time, or a row from outside the window
-# fails. An explicit refresh_data_window excludes NULL-time rows (#17062). A partition
-# filter that loads only rows since the load's own UTC midnight drops every required
-# row dated before that day, so at least one such row (WITNESS) must exist, or the run
-# proves nothing about the partition filter and is reported as inconclusive.
+# Each load cuts its window once, at its own now() - 24h: some moment between
+# WIN_START and WIN_END (rounded up to the next second), so the rows it keeps are every
+# source row from one timestamp on. A row before the earliest cut never loads, and every
+# row at or after the latest cut does. Loaded rows are compared with the parquet file as
+# (id, microseconds) pairs: the loaded set must be exactly the source rows at or after
+# its oldest loaded time (ties included), which starts between the two cuts, with no
+# duplicates. An explicit refresh_data_window excludes NULL-time rows (#17062). A
+# partition filter that loads only rows since the load's own UTC midnight drops every
+# required row dated before that day, so at least one such row (WITNESS) must exist, or
+# the run proves nothing about the partition filter and is reported as inconclusive.
 WIN_START=$(date -u +%s)
 run_pod window
 WIN_END=$(( $(date -u +%s) + 1 ))
 for m in $MODES; do
   nulls=$(q "select count(*) from w_$m where ts is null") || { fail "w_$m: query failed"; continue; }
-  q "select id, to_unixtime(ts) from w_$m where ts is not null order by id" > "$W/got_$m" \
+  q "select id, cast(arrow_cast(ts, 'Timestamp(Microsecond, None)') as bigint) from w_$m where ts is not null order by id" > "$W/got_$m" \
     || { fail "w_$m: query failed"; continue; }
   read -r CUT_MIN CUT_MAX WANT WITNESS MISSING EXTRA DUP <<<"$($PY - "$DATA" "$WIN_START" "$WIN_END" "$W/got_$m" <<'P'
 import collections, sys, datetime as dt, pyarrow.parquet as pq
+EPOCH = dt.datetime(1970, 1, 1)
+def us(t):
+    return (t - EPOCH) // dt.timedelta(microseconds=1)
 def at(s):
     return dt.datetime.fromtimestamp(int(s), dt.timezone.utc).replace(tzinfo=None)
 lo, hi = at(sys.argv[2]) - dt.timedelta(hours=24), at(sys.argv[3]) - dt.timedelta(hours=24)
 load_day = at(sys.argv[2]).date()
-def key(r):
-    return f"{r['id']},{int(r['ts'].replace(tzinfo=dt.timezone.utc).timestamp())}"
-rows = [r for r in pq.read_table(sys.argv[1]).select(['id', 'ts']).to_pylist() if r['ts'] is not None]
-allowed = {key(r) for r in rows if r['ts'] >= lo}
-required = [r for r in rows if r['ts'] >= hi]
+rows = [(r['id'], us(r['ts']), r['ts']) for r in pq.read_table(sys.argv[1]).select(['id', 'ts']).to_pylist()
+        if r['ts'] is not None]
+allowed = {f"{i},{u}": u for i, u, _ in rows if u >= us(lo)}
+required = [t for _, u, t in rows if u >= us(hi)]
 got = collections.Counter(l.strip() for l in open(sys.argv[4]) if l.strip())
+# The oldest loaded row fixes the cut; everything at or after it, and everything at or
+# after the latest cut, must be there.
+floor = min([allowed[k] for k in got if k in allowed] + [us(hi)])
+expected = {k for k, u in allowed.items() if u >= floor}
 print(lo.strftime('%Y-%m-%dT%H:%M:%S'), hi.strftime('%Y-%m-%dT%H:%M:%S'), len(required),
-      sum(1 for r in required if r['ts'].date() < load_day),
-      sum(1 for r in required if key(r) not in got),
+      sum(1 for t in required if t.date() < load_day),
+      len(expected - set(got)),
       sum(n for k, n in got.items() if k not in allowed),
       sum(n - 1 for n in got.values() if n > 1))
 P
@@ -143,9 +150,9 @@ P
   fi
   # WANT > 0 keeps an empty window from passing.
   if [ "${WANT:-0}" -gt 0 ] && [ "$nulls" = 0 ] && [ "$MISSING" = 0 ] && [ "$EXTRA" = 0 ] && [ "$DUP" = 0 ]; then
-    pass "w_$m: the $WANT rows from $CUT_MAX loaded and nothing before $CUT_MIN, matched by id and time; no duplicates or NULL-time rows ($WITNESS dated before the load's UTC day)"
+    pass "w_$m: every source row from one cut between $CUT_MIN and $CUT_MAX loaded ($WANT from $CUT_MAX), matched by id and time to the microsecond; no duplicates or NULL-time rows ($WITNESS dated before the load's UTC day)"
   else
-    fail "w_$m: required rows from $CUT_MAX: $WANT, missing $MISSING; rows outside the window or not in the source $EXTRA; duplicates $DUP; NULL-time rows $nulls (expected 0)"
+    fail "w_$m: rows a single cut between $CUT_MIN and $CUT_MAX must load but are missing $MISSING; rows before $CUT_MIN or not in the source $EXTRA; duplicates $DUP; NULL-time rows $nulls (expected 0)"
   fi
 done
 

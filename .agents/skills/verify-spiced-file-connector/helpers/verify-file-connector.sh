@@ -101,6 +101,13 @@ process_exe() {
   fi
 }
 
+# Whether two executable paths name the same file. lsof reports a running binary by
+# whichever of its hard-link names was looked up last, so a path that differs from the
+# recorded one can still be the same binary. The start time still has to match.
+same_exe() {
+  [[ -n "$1" && -n "$2" ]] && { [[ "$1" == "$2" ]] || [[ "$1" -ef "$2" ]]; }
+}
+
 process_starttime() {
   local start
   start="$(process_stat_field "$1" 19)"
@@ -139,7 +146,7 @@ process_matches_identity() {
   kill -0 "$pid" 2>/dev/null || return 1
   local exe start
   exe="$(process_exe "$pid")"
-  [[ -n "$exe" && "$exe" == "$want_exe" ]] || return 1
+  same_exe "$exe" "$want_exe" || return 1
   start="$(process_starttime "$pid" 2>/dev/null || true)"
   [[ -n "$start" && "$start" == "$want_start" ]]
 }
@@ -449,7 +456,7 @@ cmd_doctor() {
   if [[ -n "$SPICED" ]]; then
     local want
     want="$(readlink -f "$SPICED")"
-    [[ "$want" == "$want_exe" && "$exe" == "$want" ]] || \
+    same_exe "$want" "$want_exe" && same_exe "$exe" "$want" || \
       die "pid $pid exe is ${exe}, expected ${want} (launch identity ${want_exe})"
   fi
   local code body
@@ -982,7 +989,7 @@ cmd_cleanup() {
       [[ "$pid" == "$want_pid" ]] || die "pidfile ${pid} does not match identity ${want_pid}; refusing to signal"
       local bin
       bin="$(cat "$(binfile)" 2>/dev/null || true)"
-      [[ -n "$bin" && "$bin" == "$want_exe" ]] || die "identity exe ${want_exe} does not match $(binfile); refusing to signal pid ${pid}"
+      same_exe "$bin" "$want_exe" || die "identity exe ${want_exe} does not match $(binfile); refusing to signal pid ${pid}"
       if ! process_matches_identity "$pid" "$want_exe" "$want_start"; then
         die "pid ${pid} is not the launched spiced (exe/starttime mismatch); refusing to signal"
       fi
