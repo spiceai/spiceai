@@ -595,6 +595,11 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   cmd="${1:-}"
   shift || true
   parse_args "$@"
+  # Without procfs, the process identity checks read a pid's executable with lsof.
+  case "$cmd" in
+    seed | "" | -h | --help) ;;
+    *) [[ -d /proc/self ]] || require_cmd lsof ;;
+  esac
   case "$cmd" in
     seed) cmd_seed ;;
     launch) cmd_launch ;;

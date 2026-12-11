@@ -34,7 +34,7 @@ the host zone shows up):
    every source row from one time between the two cuts onward, ties included. Every
    loaded row is matched to the parquet file by `id` and time to the microsecond, so
    a duplicate, a changed time, a gap, or a row from outside the window fails, and no
-   NULL-time row may load: an explicit `refresh_data_window` excludes them (#17062).
+   NULL-time row may load: an explicit `refresh_data_window` excludes them (#15646).
    At least one required row must be dated before the load's UTC day, or a filter
    that loads only rows since that midnight would pass; within a minute of UTC
    midnight there is none, and the check fails as inconclusive (run it again).

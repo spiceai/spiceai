@@ -568,8 +568,9 @@ ready_capture() {
   : >"${WORK}/ready.body"
   code="$(curl -q --noproxy '*' -sS -o "${WORK}/ready.body" -w '%{http_code}' --max-time 5 "http://${HTTP_ADDR}/v1/ready")" || curl_rc=$?
   body="$(tr -d '\r' <"${WORK}/ready.body" 2>/dev/null || true)"
+  # A status whose body did not arrive whole within 5 s is not an answer.
   if (( curl_rc != 0 )); then
-    code="${code:-000}"
+    code="curl_exit_${curl_rc}"
   fi
   printf '%s %s\n' "${code:-000}" "$body" >"$out"
 }
@@ -1243,6 +1244,11 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   cmd="${1:-}"
   shift || true
   parse_args "$@"
+  # Without procfs, the process identity checks read a pid's executable with lsof.
+  case "$cmd" in
+    seed | "" | -h | --help) ;;
+    *) [[ -d /proc/self ]] || require_cmd lsof ;;
+  esac
   case "$cmd" in
     seed) cmd_seed ;;
     launch) cmd_launch ;;

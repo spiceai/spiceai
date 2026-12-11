@@ -155,7 +155,7 @@ Y
 # and every row at or after the latest cut does. Loaded rows are compared with the parquet file as
 # (id, microseconds) pairs: the loaded set must be exactly the source rows at or after
 # its oldest loaded time (ties included), which starts between the two cuts, with no
-# duplicates. An explicit refresh_data_window excludes NULL-time rows (#17062). A
+# duplicates. An explicit refresh_data_window excludes NULL-time rows (#15646). A
 # partition filter that loads only rows since the load's own UTC midnight drops every
 # required row dated before that day, so at least one such row (WITNESS) must exist, or
 # the run proves nothing about the partition filter and is reported as inconclusive.

@@ -171,6 +171,9 @@ process_gone() {
   [[ -z "$1" ]] || ! kill -0 "$1" 2>/dev/null || [[ "$(process_stat_field "$1" 0)" == "Z" ]]
 }
 
+# TERM, then KILL, each only while CHECK still matches PID. Returns 1, signalling
+# nothing, when CHECK does not match at the start, and 2 when PID is still running,
+# and still matches, 5 s after KILL.
 stop_pid_if_ours() {
   local pid="$1" check="$2"
   [[ -n "$pid" ]] || return 0
@@ -178,13 +181,20 @@ stop_pid_if_ours() {
   kill "$pid" 2>/dev/null || true
   local i
   for i in $(seq 1 20); do
-    kill -0 "$pid" 2>/dev/null || break
+    process_gone "$pid" && break
     sleep 0.25
   done
-  if kill -0 "$pid" 2>/dev/null && "$check" "$pid"; then
+  if ! process_gone "$pid" && "$check" "$pid"; then
     kill -KILL "$pid" 2>/dev/null || true
+    for i in $(seq 1 20); do
+      process_gone "$pid" && break
+      sleep 0.25
+    done
   fi
   wait "$pid" 2>/dev/null || true
+  if ! process_gone "$pid" && "$check" "$pid"; then
+    return 2
+  fi
 }
 
 write_spicepod() {
@@ -371,15 +381,24 @@ identity_matches() {
 
 # Probes go straight to the address: -q skips ~/.curlrc and --noproxy '*' any proxy
 # in the environment, either of which could answer in place of spiced.
+# The status of an answer that arrived whole within 2 s, or `curl_exit_N` when none did:
+# a request that times out after the headers still reports their status.
 http_code() {
-  local url="$1" code
-  code="$(curl -q --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 2 "$url")" || true
-  echo "${code:-000}"
+  local url="$1" code rc=0
+  code="$(curl -q --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 2 "$url")" || rc=$?
+  if (( rc != 0 )); then
+    echo "curl_exit_$rc"
+  else
+    echo "$code"
+  fi
 }
 
+# The body of a 200 that arrived whole within 2 s; nothing otherwise.
 http_body() {
-  local url="$1"
-  curl -q --noproxy '*' -sS --max-time 2 "$url" || true
+  local url="$1" out
+  out="$(curl -q --noproxy '*' -sS --max-time 2 -w '\n%{http_code}' "$url")" || return 0
+  [[ "${out##*$'\n'}" == "200" ]] || return 0
+  printf '%s' "${out%$'\n'*}"
 }
 
 # Whether PID holds the listening TCP socket on ADDR (IPv4:port). While it does, no
@@ -574,6 +593,7 @@ cmd_doctor() {
   health="$(http_code "http://${HTTP_ADDR}/health")"
   [[ "$health" == "200" ]] || die "GET /health -> $health"
   ready="$(http_code "http://${HTTP_ADDR}/v1/ready")"
+  [[ "$ready" == "200" || "$ready" == "503" ]] || die "GET /v1/ready -> $ready"
   local datasets
   datasets="$(http_body "http://${HTTP_ADDR}/v1/datasets?status=true")"
   local nation missing
@@ -625,6 +645,8 @@ cmd_poll() {
   local allow_503=0
   local plain_200=0
   local plain_503=0
+  local plain_failed=0
+  local allow_failed=0
   local deadline=$((SECONDS + SECONDS_N))
   while (( SECONDS < deadline )); do
     local ts plain allow datasets nation missing
@@ -639,15 +661,20 @@ cmd_poll() {
     case "$plain" in
       200) plain_200=$((plain_200 + 1)) ;;
       503) plain_503=$((plain_503 + 1)) ;;
+      curl_exit_*) plain_failed=$((plain_failed + 1)) ;;
     esac
     case "$allow" in
       200) allow_200=$((allow_200 + 1)) ;;
       503) allow_503=$((allow_503 + 1)) ;;
+      curl_exit_*) allow_failed=$((allow_failed + 1)) ;;
     esac
-    if [[ -n "$prev_allow" && "$prev_allow" != "$allow" ]]; then
-      flips=$((flips + 1))
+    # Flips are counted between answers that arrived whole.
+    if [[ "$allow" != curl_exit_* ]]; then
+      if [[ -n "$prev_allow" && "$prev_allow" != "$allow" ]]; then
+        flips=$((flips + 1))
+      fi
+      prev_allow="$allow"
     fi
-    prev_allow="$allow"
     sleep 1
   done
   if ! { identity_matches "$poll_pid" && owns_listener "$poll_pid" "$HTTP_ADDR"; }; then
@@ -668,8 +695,10 @@ cmd_poll() {
     echo "samples=$samples"
     echo "plain_200=$plain_200"
     echo "plain_503=$plain_503"
+    echo "plain_failed=$plain_failed"
     echo "allow_unhealthy_200=$allow_200"
     echo "allow_unhealthy_503=$allow_503"
+    echo "allow_unhealthy_failed=$allow_failed"
     echo "allow_unhealthy_flips=$flips"
     echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   } > "$dest/summary.txt"
@@ -700,28 +729,42 @@ cmd_cleanup() {
   [[ -n "$WORK" ]] || die "cleanup needs --work"
   WORK="$(cd "$WORK" && pwd)"
   lock_work
+  # A process still running after KILL keeps its run files, so cleanup can run again.
+  local left="" rc
   if [[ -f "$(pidfile)" ]]; then
     local pid
-    pid="$(cat "$(pidfile)")"
+    pid="$(cat "$(pidfile)")" || die "cannot read $(pidfile), so cleanup cannot tell which spiced to stop"
     if process_gone "$pid"; then
       echo "cleanup: spiced pid $pid already exited"
     else
-      stop_pid_if_ours "$pid" identity_matches || \
-        echo "cleanup: pid $pid is not the spiced launched here (identity mismatch); not signalling it" >&2
+      rc=0
+      stop_pid_if_ours "$pid" identity_matches || rc=$?
+      case "$rc" in
+        0) ;;
+        1) echo "cleanup: pid $pid is not the spiced launched here (identity mismatch); not signalling it" >&2 ;;
+        *) left="${left:+$left and }spiced pid $pid" ;;
+      esac
     fi
   fi
-  rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary" "$WORK/spiced.version" "$WORK/http.addr"
+  [[ -n "$left" ]] || rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary" "$WORK/spiced.version" "$WORK/http.addr"
   if [[ -f "$(source_pidfile)" ]]; then
     local src_pid
-    src_pid="$(cat "$(source_pidfile)")"
+    src_pid="$(cat "$(source_pidfile)")" || die "cannot read $(source_pidfile), so cleanup cannot tell which source to stop"
     if process_gone "$src_pid"; then
       echo "cleanup: source pid $src_pid already exited"
     else
-      stop_pid_if_ours "$src_pid" source_identity_matches || \
-        echo "cleanup: pid $src_pid is not the source launched here (identity mismatch); not signalling it" >&2
+      rc=0
+      stop_pid_if_ours "$src_pid" source_identity_matches || rc=$?
+      case "$rc" in
+        0) ;;
+        1) echo "cleanup: pid $src_pid is not the source launched here (identity mismatch); not signalling it" >&2 ;;
+        *) left="${left:+$left and }source pid $src_pid" ;;
+      esac
     fi
   fi
-  rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)"
+  [[ "$left" == *"source pid"* ]] || rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)"
+  [[ -z "$left" ]] || \
+    die "cleanup could not stop ${left} with TERM and KILL, so its port may stay in use; its run files stay in $WORK, so run cleanup again once it has exited"
   rm -rf "$WORK/.spice"
   unlock_work
 }
@@ -745,7 +788,9 @@ run_one_side() {
       local status=$?
       rollback_launch
       unlock_work
-      ( cmd_cleanup --work "$SIDE_WORK" ) || true
+      # The nested subshell does not inherit this trap, so it sets its own to release the
+      # lock. A side whose processes cleanup could not stop fails.
+      ( trap release_on_exit EXIT; cmd_cleanup --work "$SIDE_WORK" ) || { (( status != 0 )) || status=1; }
       exit "$status"
     }
     trap side_exit EXIT

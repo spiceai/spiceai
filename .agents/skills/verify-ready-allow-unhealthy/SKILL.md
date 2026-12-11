@@ -56,7 +56,7 @@ Never `pkill -f`. Ready is not an open port: launch succeeds when `spiced` has l
   --spiced target/debug/spiced
 ```
 
-Doctor requires `--http` to be the address a completed `launch` recorded, and the pid/identity to match and that pid to hold the listening socket before and after its requests (then every answer in between came from it), `/health` reachable, and `GET /v1/datasets?status=true` listing `nation` and `missing`. `/v1/ready` may be 503.
+Doctor requires `--http` to be the address a completed `launch` recorded, and the pid/identity to match and that pid to hold the listening socket before and after its requests (then every answer in between came from it), `/health` answering 200, `/v1/ready` answering 200 or 503, and `GET /v1/datasets?status=true` listing `nation` and `missing`. Every answer must arrive whole within 2 s: a status whose body did not is not an answer.
 
 ### 3. Drive
 
@@ -84,7 +84,7 @@ Proof lives under `$EVIDENCE_DIR`, which each command passes to the helper as `-
 Each label writes:
 
 - `spicepod.yaml` and `data/nation.csv`
-- `poll.csv` — one row per second: unix time, plain code, allow_unhealthy code, nation status, missing status
+- `poll.csv` — one row per second: unix time, plain code, allow_unhealthy code, nation status, missing status. A request whose answer did not arrive whole within 2 s is recorded as `curl_exit_N` (its dataset statuses as `unreadable`), counted in `plain_failed` or `allow_unhealthy_failed`, and skipped when counting flips.
 - `summary.txt` — `helper_git_head` (the helper checkout, not the binary), `binary_version` (from the running `spiced`'s own startup line, recorded at launch), duration, flip counts, status timeline. A new poll of a label first removes the files an earlier poll of it left.
 - `spiced.log`
 
@@ -116,7 +116,7 @@ Each side runs in a subshell with its own work dir and ports. An `EXIT` trap ins
 .agents/skills/verify-ready-allow-unhealthy/helpers/verify-ready-allow-unhealthy.sh cleanup --work "$WORK_DIR"
 ```
 
-Stops the two processes `launch` started, `spiced` and the failing source server. Each gets `TERM`, then `KILL` if it is still running, and only while its pid, executable and start time match what `launch` recorded; the match is checked again before `KILL`. A process that already exited is reported as such and not signalled. Leaves `$EVIDENCE_DIR` untouched.
+Stops the two processes `launch` started, `spiced` and the failing source server. Each gets `TERM`, then `KILL` if it is still running, and only while its pid, executable and start time match what `launch` recorded; the match is checked again before `KILL`. A process that already exited is reported as such and not signalled. If one is still running 5 s after `KILL`, cleanup fails and keeps its run files, so it can be run again; `compare` then fails too. Leaves `$EVIDENCE_DIR` untouched.
 
 `launch` and `cleanup` take a lock on the work dir, and a second one on the same dir refuses instead of waiting. If a helper was killed while it held the lock, the refusal names `$WORK_DIR/.helper.lock`; remove it once no `launch` or `cleanup` is running there.
 

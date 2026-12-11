@@ -25,7 +25,7 @@ A `--no-default-features` binary still proves the bug through `text_search`, whi
 CC=cc CXX=g++ cargo build -p spiced --no-default-features
 ```
 
-The binary is `target/debug/spiced`. For a before/after, build the baseline in a separate worktree (or a separate `CARGO_TARGET_DIR`) — do not switch this checkout off the candidate branch.
+Both builds write `target/debug/spiced`, so run the helper on each build before making the next, or give each its own `CARGO_TARGET_DIR`. For a before/after, build the baseline in a separate worktree (or a separate `CARGO_TARGET_DIR`) — do not switch this checkout off the candidate branch.
 
 ## Run
 
@@ -44,7 +44,7 @@ The helper:
 5. Checks each SQL query in the table below against its exact ids and count, and marks the line `PASS` or `FAIL`. Ids, not counts: on this fixture a leading `NOT furiously` that returns the term's hits (`2,4,6`) has as many rows as the right answer (`1,3,5`).
 6. Prints a `compare` line per SQL pair (`AND NOT` vs `-`); each pair must return the same non-empty ids.
 7. Sends `dolphins AND NOT furiously`, `dolphins -furiously`, `title:(spice OR runtime) AND NOT title:draft`, and `title:(spice OR runtime) -title:draft` to `POST /v1/search`, and checks each against its exact ids (`1,3` and `1,3,6`), one id per result, duplicates counted. A 404 (no `models` feature), any other non-200 status, or a result without an integer `id` fails the run. With `SEARCH=skip` it sends none and prints `search | not run (SEARCH=skip)`.
-8. Ends with `result | PASS` (exit 0), or `result | FAIL` (exit 1) when any id check or pair differs. A query that fails or returns an error body prints `error: ...` in place of its count or ids, fails, and the run continues to the result line.
+8. Ends with `result | PASS` (exit 0), or `result | FAIL` (exit 1) when any id check or pair differs. A SQL query that fails, returns an error body, or returns anything but one integer count and integer ids prints `error: ...` in place of its count or ids, and a `/v1/search` request that fails prints `FAIL the request failed`; either fails the run, which continues to the result line.
 9. Stops the pid it started (never `pkill`) and removes the work directory it created unless `KEEP=1`. A `WORK_DIR` you pass is never removed.
 
 To point it at an already-running instance, pass `--url http://host:port` instead of a binary; it then skips launch and teardown.

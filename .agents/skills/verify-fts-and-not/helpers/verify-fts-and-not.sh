@@ -9,12 +9,10 @@ case "$SEARCH" in
   *) echo "SEARCH must be require or skip, not '${SEARCH}'"; exit 2 ;;
 esac
 
-json_count() {
-  python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d) if isinstance(d, list) else d)'
-}
-
-# Rows of a /v1/sql answer, or `error: ...` when the body is not a list of row objects
-# with the column (an error object from spiced, or not JSON).
+# The integer COLUMN of a /v1/sql answer: of its one row (mode `one`) or of every row,
+# joined by commas (mode `all`). Prints `error: ...` instead when the body is not a
+# list of row objects each with an integer COLUMN (an error object from spiced, a
+# string id, not JSON), or, for `one`, not exactly one row.
 json_rows() {
   python3 -c '
 import json, sys
@@ -24,18 +22,33 @@ try:
     rows = json.loads(raw)
 except ValueError:
     print("error: not JSON: " + " ".join(raw.split())[:160]); sys.exit(0)
-if not isinstance(rows, list) or not all(isinstance(r, dict) and column in r for r in rows):
+def is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+if (not isinstance(rows, list)
+        or not all(isinstance(r, dict) and is_int(r.get(column)) for r in rows)
+        or (mode == "one" and len(rows) != 1)):
     print("error: " + " ".join(json.dumps(rows).split())[:160]); sys.exit(0)
-if mode == "first":
-    print(rows[0][column] if rows else "missing")
-else:
-    print(",".join(str(r[column]) for r in rows))
+print(",".join(str(r[column]) for r in rows))
 ' "$1" "$2"
 }
 
-json_ids() { json_rows id all; }
-
-json_n() { json_rows n first; }
+# Runs SQL and prints the integer COLUMN of its answer (json_rows MODE), or
+# `error: ...` when the request fails, the answer is not a whole HTTP 200, or its rows
+# are not as json_rows requires.
+sql_rows() {
+  local q="$1" column="$2" mode="$3" out rc=0
+  out="$(sql "$q")" || rc=$?
+  if (( rc != 0 )); then
+    echo "error: the request failed (curl exit $rc)"
+    return 0
+  fi
+  local code="${out##*$'\n'}" body="${out%$'\n'*}"
+  if [[ "$code" != "200" ]]; then
+    echo "error: HTTP $code: $(printf '%s' "$body" | tr -s '[:space:]' ' ' | cut -c1-160)"
+    return 0
+  fi
+  printf '%s' "$body" | json_rows "$column" "$mode"
+}
 
 # Sorted ids from a /v1/search body, one per result, duplicates kept. Each result
 # carries `id` in `primary_key` (the FTS `row_id`) or in `data` (`additional_columns`).
@@ -65,10 +78,12 @@ print(",".join(str(i) for i in sorted(ids)))
 '
 }
 
+# The body of a /v1/sql answer, then a line with its HTTP status.
 sql() {
   local q="$1"
   curl -q --noproxy '*' -sS --max-time 30 -X POST "$URL/v1/sql" \
     -H 'Content-Type: application/json' -H 'Accept: application/json' \
+    -w '\n%{http_code}' \
     --data-binary "$(python3 -c 'import json,sys; print(json.dumps({"sql": sys.argv[1]}))' "$q")"
 }
 
@@ -166,16 +181,15 @@ fi
 indexed=0
 deadline=$((SECONDS + 60))
 while (( SECONDS < deadline )); do
-  body="$(sql "SELECT COUNT(*) AS n FROM text_search(docs, 'dolphins', comment)" || true)"
-  if n="$(printf '%s' "$body" | json_n 2>/dev/null)" && [[ "$n" == "3" ]]; then
+  n="$(sql_rows "SELECT COUNT(*) AS n FROM text_search(docs, 'dolphins', comment)" n one)"
+  if [[ "$n" == "3" ]]; then
     indexed=1
     break
   fi
   sleep 1
 done
 if [[ $indexed != 1 ]]; then
-  echo "text_search(docs, 'dolphins', comment) did not return 3 rows"
-  echo "$body"
+  echo "text_search(docs, 'dolphins', comment) did not return 3 rows: $n"
   exit 1
 fi
 
@@ -192,8 +206,8 @@ sql_case() {
   local count_sql="SELECT COUNT(*) AS n FROM text_search(docs, '$query', $column)"
   local ids_sql="SELECT id FROM text_search(docs, '$query', $column) ORDER BY id"
   local n ids verdict=""
-  n="$(sql "$count_sql" | json_n)" || n="error: the request failed"
-  ids="$(sql "$ids_sql" | json_ids)" || ids="error: the request failed"
+  n="$(sql_rows "$count_sql" n one)"
+  ids="$(sql_rows "$ids_sql" id all)"
   if [[ -n "$want" ]]; then
     local want_n
     want_n="$(printf '%s' "$want" | awk -F, '{print NF}')"
@@ -217,8 +231,13 @@ search_case() {
   local label="$1"
   local query="$2"
   local want="$3"
-  local out http body ids
-  out="$(search "$query")"
+  local out http body ids rc=0
+  out="$(search "$query")" || rc=$?
+  if (( rc != 0 )); then
+    printf 'search | %s | FAIL the request failed (curl exit %s)\n' "$label" "$rc"
+    FAILED=1
+    return
+  fi
   http="${out##*$'\n'}"
   body="${out%$'\n'*}"
   if [[ "$http" == "404" ]]; then
