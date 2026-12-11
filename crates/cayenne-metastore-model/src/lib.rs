@@ -9,6 +9,7 @@ mod commits;
 mod concurrent;
 mod core;
 mod data_files;
+mod dataset_create;
 mod dataset_lifecycle;
 mod definitions;
 mod explorer;
@@ -25,6 +26,7 @@ mod replicas;
 mod retention;
 mod schema;
 mod seq_order;
+mod snapshot_deltas;
 mod source_positions;
 mod standby;
 mod state_rules;
@@ -88,7 +90,13 @@ impl Kind {
 }
 
 /// Runs that remove a safeguard or an assumption and still hold.
-const RULE_NOT_REQUIRED: [&str; 14] = [
+const RULE_NOT_REQUIRED: [&str; 16] = [
+    // The sweep observes every replaced snapshot in one pass, and a snapshot
+    // that resolves through S was replaced before S, so it is due no later
+    // than S: the cascade never fires. The state keeps it so that a forget
+    // record cannot leave a delta naming a forgotten snapshot.
+    "snapshot-deltas-no-cascade",
+    "snapshot-deltas-no-cascade-revival",
     "transactions-txn-no-owner-resolve-1-exhaust",
     "dataset-byte-window-metadata-prefix-no-sealed-floor-without-readers",
     "dataset-query-expiry-no-delete-selection",
@@ -377,6 +385,30 @@ pub fn runs() -> Vec<Run> {
             bound: 4,
             seed: Some(20_261_024),
             failure: "",
+        },
+        Run {
+            name: "dataset-create",
+            family: "dataset-create",
+            mode: "dataset-create",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "dataset-create-folder-in-definition",
+            family: "dataset-create",
+            mode: "dataset-create-folder-in-definition",
+            bound: 0,
+            seed: None,
+            failure: "an instance fails only for a different definition",
+        },
+        Run {
+            name: "dataset-create-keeps-own-folder",
+            family: "dataset-create",
+            mode: "dataset-create-keeps-own-folder",
+            bound: 0,
+            seed: None,
+            failure: "every serving instance reads the registered folder",
         },
         Run {
             name: "definitions",
@@ -1953,6 +1985,95 @@ pub fn runs() -> Vec<Run> {
             seed: None,
             failure: "unknown commit never lands after the log resumes",
         },
+        // A replaced snapshot kept as a delta from its successor (#17333).
+        Run {
+            name: "snapshot-deltas",
+            family: "snapshot-deltas",
+            mode: "snapshot-deltas",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-revival",
+            family: "snapshot-deltas",
+            mode: "revival",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-forget-at-departure",
+            family: "snapshot-deltas",
+            mode: "forget-at-departure",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-forget-ignores-retention",
+            family: "snapshot-deltas",
+            mode: "forget-ignores-retention",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-no-cascade",
+            family: "snapshot-deltas",
+            mode: "no-cascade",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-no-cascade-revival",
+            family: "snapshot-deltas",
+            mode: "no-cascade-revival",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-drops-ranges",
+            family: "snapshot-deltas",
+            mode: "drops-ranges",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-drops-changed",
+            family: "snapshot-deltas",
+            mode: "drops-changed",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-no-rebase",
+            family: "snapshot-deltas",
+            mode: "no-rebase",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-carry-no-version-check",
+            family: "snapshot-deltas",
+            mode: "carry-no-version-check",
+            bound: 0,
+            seed: None,
+            failure: "a live file's range covers its commit sequences",
+        },
+        Run {
+            name: "snapshot-deltas-timer-by-id",
+            family: "snapshot-deltas",
+            mode: "timer-by-id",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
         Run {
             name: "concurrent-floor-aligned-6-exhaust",
             family: "floors",
@@ -2962,7 +3083,7 @@ fn additional_runs() -> Vec<Run> {
             "eventual atomicity at quiescence",
         ),
         // The same fast path run by one exclusive writer per source partition:
-        // an optional capability that no milestone requires.
+        // an optional capability that is not planned.
         (
             "intent-roll-forward-partitioned-1-exhaust",
             "intent-partitioned",
@@ -3804,6 +3925,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
         || run.seed.is_none()
             && match run.name {
                 "dataset-lifecycle"
+                | "dataset-create"
                 | "definitions"
                 | "schema"
                 | "source-positions"
@@ -4041,6 +4163,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         ),
         "dataset-lifecycle" => v.visit(dataset_lifecycle::Protocol::new(r.mode, r.bound), r, None),
         "source-positions" => v.visit(source_positions::Protocol::new(r.mode, r.bound), r, None),
+        "dataset-create" => v.visit(dataset_create::Protocol::new(r.mode), r, None),
         "definitions" => v.visit(definitions::Protocol::new(r.mode), r, None),
         "standby" if r.mode.contains("reads") => {
             v.visit(standby::reads::Protocol::new(r.mode), r, None)
@@ -4075,6 +4198,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         }
         "window" => v.visit(window::Protocol::new(r.mode, r.bound), r, None),
         "floors" => v.visit(floors::Protocol::new(r.mode, r.bound), r, None),
+        "snapshot-deltas" => v.visit(snapshot_deltas::Protocol::new(r.mode), r, None),
         "unknown-outcome" => v.visit(unknown_outcome::Protocol::new(r.mode, r.bound), r, None),
         "concurrent" => v.visit(concurrent::Protocol::new(r.mode, r.bound), r, None),
         "state-rules" => v.visit(state_rules::Protocol::new(r.mode, r.bound), r, None),
@@ -4518,7 +4642,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 31, "{:?}", render.families);
+        assert_eq!(render.families.len(), 33, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

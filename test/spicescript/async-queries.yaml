@@ -1,12 +1,14 @@
 name: async-queries
-duration: 12s
+duration: 16s
 description: >
   On a cluster, an async query (`POST /v1/queries`) is held to
   `runtime.query.timeout` like every other query the runtime's APIs run: a
   query that sets no `timeout_seconds` fails once the runtime's timeout has
   passed, one that sets the runtime's timeout fails at it too, and one that
   asks for a longer timeout is refused with `400` before it runs. A query that
-  finishes within the timeout succeeds.
+  finishes within the timeout succeeds. The `spice` CLI lists and traces a
+  query whose SQL has multi-byte characters where it cuts the text, keeping
+  whole characters, and `spice trace --truncate` takes no number.
 
 sources:
   lake: { kind: files }
@@ -105,3 +107,34 @@ steps:
       status: 200
       json:
         - { pointer: /queries/*/sql_preview, equals: 'SELECT count(*) AS n FROM nums a, nums b, nums c WHERE a.id + b.id + c.id > 2', count: 0 }
+
+  # SQL with a two-byte character across every place the CLI cuts text (bytes 37, 47 and
+  # 80, and character 30). The CLI keeps whole characters and does not crash.
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: "{\"sql\": \"SELECT 'ééééééééééééééééééééééééééééééééééééééééé' AS x\"}" }
+    expect: { status: 202 }
+  - http: { method: GET, path: /v1/queries, query: { status: succeeded } }
+    expect:
+      status: 200
+      json:
+        - { pointer: /queries/*/sql_preview, matches: "^SELECT 'é+", count: 1 }
+    eventually: 60s
+  - spice: [query, list]
+    output-contains: "SELECT 'é"
+  # The query prompt lists the queries it submitted.
+  - spice: [query]
+    input: |
+      SELECT 'ééééééééééééééééééééééééééééééééééééééééé' AS x;
+      .list
+      .exit
+    output-contains: "SELECT 'é"
+  # Pin the trace id, so `spice trace` shows this query.
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain, traceparent: 00-6bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 }, body: "SELECT 'ééééééééééééééééééééééééééééééééééééééééé' AS x" }
+    expect: { status: 200 }
+  - query: SELECT count(*) AS n FROM runtime.task_history WHERE trace_id = '6bf92f3577b34da6a3ce929d0e0e4736' AND task = 'sql_query'
+    expect: { rows: [['1']] }
+    eventually: 60s
+  # A bare `--truncate` keeps 80 characters, as its help says.
+  - spice: [trace, sql_query, --trace-id, 6bf92f3577b34da6a3ce929d0e0e4736, --include-input, --truncate]
+    output-contains: "SELECT 'é"
+  - spice: [trace, sql_query, --trace-id, 6bf92f3577b34da6a3ce929d0e0e4736, --include-input, --truncate, '30']
+    output-contains: characters omitted

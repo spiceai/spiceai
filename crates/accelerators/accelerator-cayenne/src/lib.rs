@@ -21,6 +21,7 @@ pub(crate) mod autotune;
 mod catalog;
 pub mod cayenne_ddl;
 mod change_sink;
+mod disk_cache;
 mod hooks;
 mod imds;
 mod metastore;
@@ -55,7 +56,7 @@ use datafusion::common::TableReference;
 use runtime_datafusion::join_accumulator::clamp_maximum_shared_inlist_memory_bytes;
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -135,6 +136,15 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    /// The Cayenne catalog in `runtime.state.location` could not be opened for a reason the
+    /// operator fixes in `runtime.state` (a missing bucket, refused credentials). Displays
+    /// the message that names the setting and the fix; `source` is the failure.
+    #[snafu(display("{message}"))]
+    StateLocationUnusable {
+        message: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     #[snafu(display("Acceleration not enabled for dataset: {dataset}"))]
     AccelerationNotEnabled { dataset: Arc<str> },
 
@@ -209,6 +219,27 @@ pub enum Error {
     PartitionByChangeRequiresRebuild {
         dataset: Arc<str>,
         stored: StoredPartitioning,
+        configured: Vec<String>,
+    },
+
+    /// The dataset's acceleration, in the state location under
+    /// `runtime.params.cayenne_vnext`, tags every data file with its key under a
+    /// partitioning its `partition_by` no longer has, and its settings neither rebuild
+    /// it nor hold it.
+    #[snafu(display(
+        "Failed to load dataset {dataset} (cayenne): its acceleration data was written {}, but the dataset now sets {}. \
+        Cayenne does not re-partition existing acceleration data. \
+        To keep using the existing data, {}. \
+        To apply the new 'partition_by' instead, start Spice once with `acceleration.mode: file_create` to reload the dataset from the source. \
+        See: https://spiceai.org/docs/features/data-acceleration/partitioning",
+        stored_partitioning(stored),
+        configured_partition_by(configured),
+        restore_partition_by(stored)
+    ))]
+    PartitionByChangedInStateLocation {
+        dataset: Arc<str>,
+        stored: StoredPartitioning,
+        /// The dataset's `partition_by` entries, as it writes them.
         configured: Vec<String>,
     },
 
@@ -557,6 +588,12 @@ pub struct CayenneAccelerator {
     /// live here, in `.spice/data/.instance/`, rather than in the shared location
     /// (see [`metastore::object_native_location`]).
     instance_catalog: Arc<OnceCell<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>>,
+    /// Datasets the runtime will not open in this process
+    /// ([`DataAccelerator::dataset_will_not_open`]), applied to each
+    /// object-native catalog once it is open. Held while a catalog is checked
+    /// for and while one just opened applies them, so a refusal racing a
+    /// catalog's opening reaches it either way.
+    refused_datasets: parking_lot::Mutex<BTreeSet<String>>,
     /// Datasets already told that they stay on SQLite under `cayenne_vnext`, so
     /// the line is logged once per dataset, not on every metastore lookup.
     vnext_notices: parking_lot::Mutex<HashSet<String>>,
@@ -630,6 +667,320 @@ fn compaction_budget_snapshot() -> (u64, u64) {
     )
 }
 
+/// The node disk cache's counters and contents
+/// ([`cayenne::disk_cache::process_disk_cache`]), read at scrape time. A
+/// process without the cache reports none of them.
+fn register_disk_cache_metrics(meter: &opentelemetry::metrics::Meter) {
+    register_disk_cache_instruments(meter, || {
+        cayenne::disk_cache::process_disk_cache().map(|cache| cache.stats())
+    });
+}
+
+/// Whether a disk-cache instrument is an observable counter or gauge.
+#[derive(Clone, Copy)]
+enum DiskCacheInstrumentKind {
+    Counter,
+    Gauge,
+}
+
+/// One series of a disk-cache instrument: its value in the cache's stats, and
+/// its one label, if any.
+type DiskCacheSeries = (
+    fn(&object_store_cache::NodeCacheStats) -> u64,
+    Option<(&'static str, &'static str)>,
+);
+
+/// One disk-cache instrument and the series it reports.
+struct DiskCacheInstrument {
+    name: &'static str,
+    kind: DiskCacheInstrumentKind,
+    description: &'static str,
+    unit: Option<&'static str>,
+    series: &'static [DiskCacheSeries],
+}
+
+const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
+    DiskCacheInstrument {
+        name: "cayenne_disk_cache_accesses",
+        kind: DiskCacheInstrumentKind::Counter,
+        description: "Cumulative cache blocks (1 MiB) looked up by reads through the Cayenne disk cache.",
+        unit: Some("{block}"),
+        series: &[(|stats| stats.accesses, None)],
+    },
+    DiskCacheInstrument {
+        name: "cayenne_disk_cache_hits",
+        kind: DiskCacheInstrumentKind::Counter,
+        description: "Cumulative cache blocks (1 MiB) served without an object-store read, including blocks served from another read's in-flight fetch.",
+        unit: Some("{block}"),
+        series: &[(|stats| stats.hits, None)],
+    },
+    DiskCacheInstrument {
+        name: "cayenne_disk_cache_inserted_bytes",
+        kind: DiskCacheInstrumentKind::Counter,
+        description: "Cumulative bytes added to the Cayenne disk cache, by cause: a read that fetched them from the object store, or a write of the file through Spice.",
+        unit: Some("By"),
+        series: &[
+            (|stats| stats.read_fill_bytes, Some(("cause", "read"))),
+            (
+                |stats| stats.written_through_bytes,
+                Some(("cause", "write")),
+            ),
+        ],
+    },
+    DiskCacheInstrument {
+        name: "cayenne_disk_cache_evicted_bytes",
+        kind: DiskCacheInstrumentKind::Counter,
+        description: "Cumulative block payload bytes the Cayenne disk cache evicted, by reason: to stay within its capacity, because no table references the file any more, or because an entry did not verify.",
+        unit: Some("By"),
+        series: &[
+            (|stats| stats.evicted_bytes_size, Some(("reason", "size"))),
+            (
+                |stats| stats.evicted_bytes_unreferenced,
+                Some(("reason", "unreferenced")),
+            ),
+            (
+                |stats| stats.evicted_bytes_corrupt,
+                Some(("reason", "corrupt")),
+            ),
+        ],
+    },
+    DiskCacheInstrument {
+        name: "cayenne_disk_cache_dropped_bytes",
+        kind: DiskCacheInstrumentKind::Counter,
+        description: "Cumulative bytes a read fetched or an upload wrote that the Cayenne disk cache did not keep, by reason: the disk-write queue or write-through backlog was full, admission found no room, or the file changed while a block was fetched or uploaded. The read or upload is unaffected. A queue-full block is fetched from the object store again on its next read.",
+        unit: Some("By"),
+        series: &[
+            (
+                |stats| stats.dropped_bytes(object_store_cache::DroppedReason::QueueFull),
+                Some((
+                    "reason",
+                    object_store_cache::DroppedReason::QueueFull.label(),
+                )),
+            ),
+            (
+                |stats| stats.dropped_bytes(object_store_cache::DroppedReason::NoRoom),
+                Some(("reason", object_store_cache::DroppedReason::NoRoom.label())),
+            ),
+            (
+                |stats| stats.dropped_bytes(object_store_cache::DroppedReason::Changed),
+                Some(("reason", object_store_cache::DroppedReason::Changed.label())),
+            ),
+        ],
+    },
+    DiskCacheInstrument {
+        name: "cayenne_disk_cache_errors",
+        kind: DiskCacheInstrumentKind::Counter,
+        description: "Cumulative Cayenne disk cache errors, by operation: reading cached byte ranges, filling the cache, or evicting from it. A read that hits one is served from the object store.",
+        unit: Some("{error}"),
+        series: &[
+            (|stats| stats.read_errors, Some(("operation", "read"))),
+            (|stats| stats.fill_errors, Some(("operation", "fill"))),
+            (|stats| stats.evict_errors, Some(("operation", "evict"))),
+        ],
+    },
+    DiskCacheInstrument {
+        name: "cayenne_disk_cache_timeouts",
+        kind: DiskCacheInstrumentKind::Counter,
+        description: "Cumulative cache blocks the Cayenne disk cache held but did not read from its own disk within 1 s, so the read went to the object store instead and still succeeded. A rise means the cache disk is slow or stuck: each such read waited up to 1 s first.",
+        unit: Some("{block}"),
+        series: &[(|stats| stats.lookup_timeouts, None)],
+    },
+    DiskCacheInstrument {
+        name: "cayenne_disk_cache_used_bytes",
+        kind: DiskCacheInstrumentKind::Gauge,
+        description: "Bytes on disk the Cayenne disk cache's files take.",
+        unit: Some("By"),
+        series: &[(|stats| stats.used_bytes, None)],
+    },
+    DiskCacheInstrument {
+        name: "cayenne_disk_cache_capacity_bytes",
+        kind: DiskCacheInstrumentKind::Gauge,
+        description: "Bytes the Cayenne disk cache may hold now: its budget, or less while its volume is short of free space.",
+        unit: Some("By"),
+        series: &[(|stats| stats.capacity_bytes, None)],
+    },
+    DiskCacheInstrument {
+        name: "cayenne_disk_cache_entries",
+        kind: DiskCacheInstrumentKind::Gauge,
+        description: "Entries resident in the Cayenne disk cache.",
+        unit: Some("{entry}"),
+        series: &[(|stats| stats.entries, None)],
+    },
+];
+
+/// Register [`DISK_CACHE_INSTRUMENTS`] on `meter`, each observing the stats
+/// `stats` reads at scrape time; none when it reads none.
+fn register_disk_cache_instruments(
+    meter: &opentelemetry::metrics::Meter,
+    stats: fn() -> Option<object_store_cache::NodeCacheStats>,
+) {
+    fn configure<'a, I>(
+        builder: opentelemetry::metrics::AsyncInstrumentBuilder<'a, I, u64>,
+        instrument: &'static DiskCacheInstrument,
+        stats: fn() -> Option<object_store_cache::NodeCacheStats>,
+    ) -> opentelemetry::metrics::AsyncInstrumentBuilder<'a, I, u64> {
+        let builder = builder.with_description(instrument.description);
+        let builder = match instrument.unit {
+            Some(unit) => builder.with_unit(unit),
+            None => builder,
+        };
+        builder.with_callback(move |obs| {
+            let Some(stats) = stats() else {
+                return;
+            };
+            for (value, label) in instrument.series {
+                if let Some((key, label)) = label {
+                    obs.observe(value(&stats), &[opentelemetry::KeyValue::new(*key, *label)]);
+                } else {
+                    obs.observe(value(&stats), &[]);
+                }
+            }
+        })
+    }
+    for instrument in DISK_CACHE_INSTRUMENTS {
+        match instrument.kind {
+            DiskCacheInstrumentKind::Counter => {
+                let _ = configure(
+                    meter.u64_observable_counter(instrument.name),
+                    instrument,
+                    stats,
+                )
+                .build();
+            }
+            DiskCacheInstrumentKind::Gauge => {
+                let _ = configure(
+                    meter.u64_observable_gauge(instrument.name),
+                    instrument,
+                    stats,
+                )
+                .build();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod disk_cache_metrics_tests {
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry_sdk::Resource;
+    use opentelemetry_sdk::metrics::SdkMeterProvider;
+
+    use super::register_disk_cache_instruments;
+
+    /// Each `name{label}` series a scrape reports, with its value.
+    fn scrape(stats: fn() -> Option<object_store_cache::NodeCacheStats>) -> Vec<String> {
+        let registry = prometheus::Registry::new();
+        let exporter = opentelemetry_prometheus::exporter()
+            .with_registry(registry.clone())
+            .without_scope_info()
+            .without_units()
+            .without_counter_suffixes()
+            .without_target_info()
+            .build()
+            .expect("build the Prometheus exporter");
+        let provider = SdkMeterProvider::builder()
+            .with_resource(Resource::builder_empty().build())
+            .with_reader(exporter)
+            .build();
+        register_disk_cache_instruments(&provider.meter("cayenne"), stats);
+        let mut series = Vec::new();
+        for family in registry.gather() {
+            for metric in family.get_metric() {
+                let labels: Vec<String> = metric
+                    .get_label()
+                    .iter()
+                    .map(|l| format!("{}={}", l.name(), l.value()))
+                    .collect();
+                let value = match family.get_field_type() {
+                    prometheus::proto::MetricType::COUNTER => metric.get_counter().value(),
+                    _ => metric.get_gauge().value(),
+                };
+                series.push(format!("{}{{{}}} {value}", family.name(), labels.join(",")));
+            }
+        }
+        series.sort();
+        series
+    }
+
+    /// Without an open cache a scrape reports no disk-cache series; with one,
+    /// every series and label value is reported from the start, at 0.
+    #[test]
+    fn series_are_absent_without_a_cache_and_all_published_with_one() {
+        assert_eq!(scrape(|| None), Vec::<String>::new());
+        assert_eq!(
+            scrape(|| Some(object_store_cache::NodeCacheStats::default())),
+            [
+                "cayenne_disk_cache_accesses{} 0",
+                "cayenne_disk_cache_capacity_bytes{} 0",
+                "cayenne_disk_cache_dropped_bytes{reason=changed} 0",
+                "cayenne_disk_cache_dropped_bytes{reason=no_room} 0",
+                "cayenne_disk_cache_dropped_bytes{reason=queue_full} 0",
+                "cayenne_disk_cache_entries{} 0",
+                "cayenne_disk_cache_errors{operation=evict} 0",
+                "cayenne_disk_cache_errors{operation=fill} 0",
+                "cayenne_disk_cache_errors{operation=read} 0",
+                "cayenne_disk_cache_evicted_bytes{reason=corrupt} 0",
+                "cayenne_disk_cache_evicted_bytes{reason=size} 0",
+                "cayenne_disk_cache_evicted_bytes{reason=unreferenced} 0",
+                "cayenne_disk_cache_hits{} 0",
+                "cayenne_disk_cache_inserted_bytes{cause=read} 0",
+                "cayenne_disk_cache_inserted_bytes{cause=write} 0",
+                "cayenne_disk_cache_timeouts{} 0",
+                "cayenne_disk_cache_used_bytes{} 0",
+            ]
+        );
+    }
+
+    /// `timeouts` publishes the cache's lookup timeouts, not its shared-fetch
+    /// wait timeouts.
+    #[test]
+    fn timeouts_are_the_lookup_timeouts() {
+        let series = scrape(|| {
+            Some(object_store_cache::NodeCacheStats {
+                lookup_timeouts: 3,
+                shared_wait_timeouts: 5,
+                ..object_store_cache::NodeCacheStats::default()
+            })
+        });
+        let timeouts: Vec<&String> = series
+            .iter()
+            .filter(|s| s.starts_with("cayenne_disk_cache_timeouts"))
+            .collect();
+        assert_eq!(timeouts, ["cayenne_disk_cache_timeouts{} 3"]);
+    }
+
+    /// `inserted_bytes{cause="read"}` is the bytes reads added to the cache:
+    /// fetched blocks that were dropped instead of written are not in it.
+    #[test]
+    fn read_inserted_bytes_exclude_dropped_bytes() {
+        const MIB: u64 = 1 << 20;
+        let series = scrape(|| {
+            Some(object_store_cache::NodeCacheStats {
+                fetched_bytes_query: 8 * MIB,
+                fill_bytes: 3 * MIB,
+                written_through_bytes: MIB,
+                read_fill_bytes: 2 * MIB,
+                dropped_bytes_queue_full: 6 * MIB,
+                ..object_store_cache::NodeCacheStats::default()
+            })
+        });
+        let inserted: Vec<&String> = series
+            .iter()
+            .filter(|s| s.starts_with("cayenne_disk_cache_inserted_bytes"))
+            .collect();
+        assert_eq!(
+            inserted,
+            [
+                &format!(
+                    "cayenne_disk_cache_inserted_bytes{{cause=read}} {}",
+                    2 * MIB
+                ),
+                &format!("cayenne_disk_cache_inserted_bytes{{cause=write}} {MIB}"),
+            ]
+        );
+    }
+}
+
 /// Register the Cayenne write-path backpressure gauges (pull-based observable
 /// gauges on the global `cayenne` meter) so `/metrics` localizes *where* the CDC
 /// apply path is stalling: the process-global encode budget, the in-memory CDC
@@ -649,6 +1000,9 @@ pub fn register_cayenne_telemetry() {
     // installed, because the cache must exist before any table is registered —
     // well before the real meter provider replaces the startup noop one.
     vortex_datafusion::register_segment_cache_metrics();
+
+    // The node disk cache, when the runtime opened one: with no cache, no series.
+    register_disk_cache_metrics(&meter);
 
     // --- Replicas: how far each dataset served from another instance's
     // writes is behind them. Only a replica reports a dataset, so the series
@@ -1824,6 +2178,7 @@ impl CayenneAccelerator {
             catalogs: parking_lot::Mutex::new(HashMap::new()),
             native_catalog: Arc::new(OnceCell::new()),
             instance_catalog: Arc::new(OnceCell::new()),
+            refused_datasets: parking_lot::Mutex::new(BTreeSet::new()),
             vnext_notices: parking_lot::Mutex::new(HashSet::new()),
             memory_catalog: Arc::new(OnceCell::new()),
             instance_id: CAYENNE_ACCELERATOR_INSTANCE_COUNTER
@@ -2650,16 +3005,6 @@ impl CayenneAccelerator {
                 config.cdc_mem_tier_seal_age_ms,
             );
 
-            // Widening schema evolution at table open is gated on the source's
-            // `on_schema_change` policy. The policy is a source-level fact rather
-            // than part of `Acceleration`, so it comes from the accelerator
-            // contract (`AccelerationSource::on_schema_change`); a source that
-            // states none (a view, DDL) and `block`/`fail` keep the default
-            // Disabled = pin the stored schema.
-            // `refresh_mode: caching` is excluded from in-place evolution in
-            // v1: its hidden `__spice_cache_namespace` column is appended LAST
-            // and evolution also appends at the end — the positional
-            // disagreement is unfixable via column adds.
             // A partitioned table is excluded here, where the config is built,
             // rather than only where the partition wrapper is: this same config
             // opens the PARENT catalog entry, which is created first. Leaving
@@ -2667,26 +3012,14 @@ impl CayenneAccelerator {
             // stored schema while every partition keeps its own — the accelerated
             // table then advertises a schema its data does not have, which is the
             // silent narrowing cast of #12999 reached through the open path
-            // instead of `evolve_table_schema`.
-            let is_caching_mode = acceleration.refresh_mode == Some(RefreshMode::Caching);
-            let is_partitioned = !acceleration.partition_by.is_empty();
-            config.schema_evolution = source
-                .on_schema_change()
-                .filter(|_| !is_caching_mode && !is_partitioned)
-                .map_or(
-                    cayenne::metadata::SchemaEvolutionMode::Disabled,
-                    |on_schema_change| match on_schema_change {
-                        OnSchemaChange::AppendNewColumns => {
-                            cayenne::metadata::SchemaEvolutionMode::AddColumnsOnly
-                        }
-                        OnSchemaChange::SyncAllColumns | OnSchemaChange::DropAndRecreate => {
-                            cayenne::metadata::SchemaEvolutionMode::Widen
-                        }
-                        OnSchemaChange::Block | OnSchemaChange::Fail => {
-                            cayenne::metadata::SchemaEvolutionMode::Disabled
-                        }
-                    },
-                );
+            // instead of `evolve_table_schema`. A partitioned table that keeps its
+            // partitions in one table, tagging each file with its key, evolves as
+            // an unpartitioned one does: `create_cayenne_table_provider` sets it.
+            config.schema_evolution = if acceleration.partition_by.is_empty() {
+                schema_evolution_mode(source, acceleration)
+            } else {
+                cayenne::metadata::SchemaEvolutionMode::Disabled
+            };
 
             // Parse sort columns
             if let Some(sort_cols_str) = acceleration
@@ -3328,8 +3661,9 @@ impl CayenneAccelerator {
         time_retention_filter_builder: Option<cayenne::TimeRetentionFilterBuilder>,
         primary_keys: Vec<String>,
         on_conflict: Option<datafusion_table_providers::util::on_conflict::OnConflict>,
+        partition_by: &[PartitionedBy],
         runtime_env: Arc<RuntimeEnv>,
-    ) -> Result<Arc<cayenne::CayenneTableProvider>> {
+    ) -> Result<CreatedCayenneTable> {
         use cayenne::{CayenneTableProviderBuilder, metadata::CreateTableOptions};
 
         tracing::debug!("create_cayenne_table_provider: starting for table {table_name}");
@@ -3341,9 +3675,9 @@ impl CayenneAccelerator {
         // metastore (nothing on disk) and no metadata directory. File mode creates
         // the metadata dir and uses the shared on-disk catalog as before.
         let memory_mode = !source.is_file_accelerated();
-        let catalog = if memory_mode {
+        let (catalog, metastore_type) = if memory_mode {
             self.ensure_supported_metastore(source).await?;
-            self.get_or_create_memory_catalog().await?
+            (self.get_or_create_memory_catalog().await?, None)
         } else {
             // Refuse a Turso metastore before the directory is created, so a dataset
             // that fails here leaves nothing behind.
@@ -3373,8 +3707,12 @@ impl CayenneAccelerator {
                 self.clear_load_state_of_new_table(source, &metadata_dir, metastore_type)
                     .await?;
             }
-            catalog
+            (catalog, Some(metastore_type))
         };
+        // The object-native metastore keeps a partitioned table's partitions in the
+        // table itself, each data file tagged with the key of the rows it holds. The
+        // SQLite one keeps them in a child table per key, behind this parent table.
+        let layout = partition_layout(!partition_by.is_empty(), metastore_type);
 
         // Maintained aggregates hold for the primary key the table has once it opens: a
         // stored table keeps its own unless this open rebuilds it, which a key it keeps
@@ -3424,6 +3762,11 @@ impl CayenneAccelerator {
             &workload,
         )
         .await?;
+        if layout == PartitionLayout::FileTags
+            && let Some(acceleration) = acceleration
+        {
+            vortex_config.schema_evolution = schema_evolution_mode(source, acceleration);
+        }
 
         // Memory mode: make the mem-tier the permanent in-RAM store — never
         // checkpoint/seal to Vortex, no compaction/cold tier, single shard (so a
@@ -3449,9 +3792,12 @@ impl CayenneAccelerator {
         // its rows were not written with. Set on this table only, as above.
         // Recorded as written, so a refusal names them as the dataset wrote them; the
         // comparison reads both sides as SQL tokens (`cayenne::metadata::same_partition_expression`).
+        // A table that tags its files records its key itself (`with_partition_key`),
+        // so only a table in child tables records the expressions here.
         let configured_expressions = partition_expressions(acceleration);
-        vortex_config.partition_by =
-            (!configured_expressions.is_empty()).then_some(configured_expressions);
+        vortex_config.partition_by = (layout == PartitionLayout::ChildTables
+            && !configured_expressions.is_empty())
+        .then_some(configured_expressions);
 
         // A copy in the state location records the definition it was built from,
         // and opens only for the same one (see `cayenne::DatasetDefinition`).
@@ -3484,8 +3830,11 @@ impl CayenneAccelerator {
         // goes through the durable local object store, so local and S3 run one code
         // path. With the flag off, local tables keep today's file I/O.
         let local_through_store = !memory_mode && Self::vnext_enabled(source)?;
+        let new_in_location = placement.as_ref().is_some_and(|placement| placement.new);
+        let mut disk_cache = None;
         let configured_data_dir = dir_path;
         let (dir_path, object_store) = if let Some(placement) = placement {
+            disk_cache = placement.disk_cache;
             (placement.base_path, Some(placement.store))
         } else if local_through_store && object_store.is_none() && !dir_path.starts_with("s3://") {
             // A dataset that left the state location (a rebuild that now needs
@@ -3571,6 +3920,9 @@ impl CayenneAccelerator {
             .with_scan_view_reuse(scan_view_reuse)
             .with_secondary_indexes(secondary_index_columns(source))
             .with_schema_indexes(&schema);
+        if layout == PartitionLayout::FileTags {
+            builder = builder.with_partition_key(partition_key_fields(source, partition_by)?);
+        }
         if let Some(retention_builder) = time_retention_filter_builder {
             builder = builder.with_time_retention_filter_builder(retention_builder);
         }
@@ -3659,6 +4011,9 @@ impl CayenneAccelerator {
                 );
             }
             builder = builder.with_object_store(object_store);
+            if let Some(binding) = disk_cache {
+                builder = builder.with_disk_cache(binding);
+            }
         } else if is_s3_express {
             return Err(Error::AccelerationCreationFailed {
                 source: Box::new(std::io::Error::other(
@@ -3684,10 +4039,10 @@ impl CayenneAccelerator {
             // Passed through as it is: a cause clause the runtime's rebuild message
             // embeds, not a failure to create the table.
             Err(
-                source @ (cayenne::CatalogError::SettingsChangeRequiresRebuild { .. }
+                error @ (cayenne::CatalogError::SettingsChangeRequiresRebuild { .. }
                 | cayenne::CatalogError::StoredDataFilesRequireRebuild { .. }),
             ) => {
-                return Err(Error::SettingsChangeRequiresRebuild { source });
+                return Err(Error::SettingsChangeRequiresRebuild { source: error });
             }
             // Named as `ensure_stored_partitioning_matches` names them: the dataset's
             // `partition_by` as written, its configured data directory and metastore.
@@ -3716,14 +4071,28 @@ impl CayenneAccelerator {
                     metadata_dir: Self::resolve_metadata_dir(acceleration),
                 });
             }
-            Err(source) => {
+            Err(error) => {
+                if let Some((stored, configured)) = partition_key_change(&error) {
+                    return Err(partition_by_change_in_state_location(
+                        source, stored, configured,
+                    ));
+                }
                 return Err(Error::AccelerationCreationFailed {
-                    source: Box::new(source),
+                    source: Box::new(error),
                 });
             }
         };
 
         tracing::debug!("create_cayenne_table_provider: table {table_name} created successfully");
+        if new_in_location {
+            // Named after the create: the folder the table opened in, which is
+            // another instance's when it registered the dataset first.
+            tracing::info!(
+                target: "spiced::acceleration::cayenne",
+                "Dataset '{table_name}' (cayenne) keeps its data files in '{}', beside its metadata in the state location.",
+                cayenne_table.table_path_str()
+            );
+        }
         let provider = Arc::new(cayenne_table);
         // Initialize the demand scan-view cache (weak self-reference for its
         // `spawn_blocking` builds + the periodic eviction sweep that releases idle
@@ -3758,7 +4127,7 @@ impl CayenneAccelerator {
                 );
             }
         }
-        Ok(provider)
+        Ok(CreatedCayenneTable { provider, layout })
     }
 }
 
@@ -4209,6 +4578,12 @@ impl CayenneAccelerator {
 
 #[async_trait]
 impl DataAccelerator for CayenneAccelerator {
+    fn supports_scan_replanning(&self, provider: &dyn datafusion::catalog::TableProvider) -> bool {
+        provider
+            .downcast_ref::<cayenne::CayenneTableProvider>()
+            .is_some()
+    }
+
     fn ddl_handler(&self) -> Arc<dyn datafusion_ddl::CatalogDdlHandler> {
         Arc::new(cayenne::CayenneDdlHandler {})
     }
@@ -4534,7 +4909,9 @@ impl DataAccelerator for CayenneAccelerator {
 
     // Connections opened after configuration pick up these process-global SQLite
     // pragmas; unset parameters retain SqliteMetastoreConfig's defaults.
-    fn configure(&self, runtime_params: &HashMap<String, String>) {
+    fn configure(&self, config: &data_accelerator_api::EngineConfig<'_>) {
+        let runtime_params = config.runtime_params;
+        disk_cache::install(runtime_params, config.state, config.cluster_role);
         let mut metastore_cfg = cayenne::SqliteMetastoreConfig::default();
         if let Some(v) = parse_usize_runtime_param(runtime_params, CAYENNE_METASTORE_CACHE_MB_PARAM)
         {
@@ -4700,6 +5077,18 @@ impl DataAccelerator for CayenneAccelerator {
         if let Some(catalog) = self.native_catalog.get() {
             catalog.release_writer_leases().await;
         }
+    }
+
+    fn dataset_will_not_open(&self, dataset: &TableReference) {
+        let dataset = dataset.to_string();
+        let mut refused = self.refused_datasets.lock();
+        refused.insert(dataset.clone());
+        for cell in [&self.native_catalog, &self.instance_catalog] {
+            if let Some(catalog) = cell.get() {
+                catalog.refuse_dataset(&dataset);
+            }
+        }
+        drop(refused);
     }
 
     async fn shared_location_id(
@@ -4897,7 +5286,6 @@ impl DataAccelerator for CayenneAccelerator {
         }
 
         Self::ensure_data_path_supported(source)?;
-        self.ensure_partition_by_supported(source)?;
         // Under `runtime.params.cayenne_vnext` (outside a cluster, which stays on
         // SQLite), a setting the object-native metastore does not support refuses the
         // dataset here, before `init` acts on it (an S3 Express bucket, a snapshot).
@@ -5370,7 +5758,10 @@ impl DataAccelerator for CayenneAccelerator {
             })?;
 
         // Always create the base Cayenne table provider
-        let cayenne_table = self
+        let CreatedCayenneTable {
+            provider: cayenne_table,
+            layout,
+        } = self
             .create_cayenne_table_provider(
                 &table_name,
                 &dir_path,
@@ -5380,13 +5771,18 @@ impl DataAccelerator for CayenneAccelerator {
                 time_retention_filter_builder.clone(),
                 primary_keys.clone(),
                 on_conflict.clone(),
+                &partition_by,
                 Arc::clone(&runtime_env),
             )
             .await
             .boxed()?;
 
-        ensure_stored_partitioning_matches(&cayenne_table, source, &partition_by, &dir_path)
-            .await?;
+        // A table that tags its files checked its stored key against `partition_by`
+        // when it opened.
+        if layout != PartitionLayout::FileTags {
+            ensure_stored_partitioning_matches(&cayenne_table, source, &partition_by, &dir_path)
+                .await?;
+        }
         // Safety net for the secondary index: files no loaded index run covers
         // (a snapshot taken behind its index, runs that could not be loaded, a
         // key encoding an upgrade changed) are indexed before the table is
@@ -5401,50 +5797,9 @@ impl DataAccelerator for CayenneAccelerator {
         // its partitions and vector search all key rows the same way.
         let stored_primary_keys = cayenne_table.metadata().primary_key.clone();
 
-        // If partitioning is requested, wrap with PartitionTableProvider
-        if partition_by.is_empty() {
-            // The table opened with no partitions (`ensure_stored_partitioning_matches`), so
-            // expressions it recorded describe none of its rows: clear them.
-            if cayenne_table
-                .metadata()
-                .vortex_config
-                .partition_by
-                .is_some()
-                && let Some(catalog) = cayenne_table
-                    .catalog()
-                    .as_any()
-                    .downcast_ref::<cayenne::CayenneCatalog>()
-            {
-                catalog
-                    .record_partition_expressions(&table_name, None)
-                    .await
-                    .boxed()
-                    .context(AccelerationCreationFailedSnafu)?;
-            }
-            // Non-partitioned table - wrap in PolyTableProvider for proper deletion/retention support.
-            // Cayenne resolves the keys every write repeats per `on_conflict` itself.
-            let write_provider: Arc<dyn TableProvider> = cayenne_table;
-
-            let mut schema_metadata = HashMap::new();
-            schema_metadata.insert(
-                SPICE_ACCELERATOR_METADATA_KEY.to_string(),
-                "cayenne".to_string(),
-            );
-
-            let table_provider = Arc::new(PolyTableProvider::new_with_schema_metadata(
-                Arc::clone(&write_provider),
-                write_provider,
-                schema_metadata,
-            ))
-            .into_table() as Arc<dyn TableProvider>;
-
-            Ok(wrap_with_native_vector_indexes(
-                table_provider,
-                &arrow_schema,
-                &table_name,
-                &stored_primary_keys,
-            ))
-        } else {
+        // A table in child tables is wrapped with PartitionTableProvider; one that holds
+        // its rows itself, partitioned by file tags or not, is served directly.
+        if layout == PartitionLayout::ChildTables {
             // Get metadata catalog for partition tracking
             let metadata_dir = self.metadata_dir_for(source.acceleration());
 
@@ -5638,6 +5993,49 @@ impl DataAccelerator for CayenneAccelerator {
                 &table_name,
                 &stored_primary_keys,
             ))
+        } else {
+            // A table that opened with no partitions (`ensure_stored_partitioning_matches`)
+            // holds none of the rows the expressions it recorded describe: clear them.
+            if layout == PartitionLayout::Unpartitioned
+                && cayenne_table
+                    .metadata()
+                    .vortex_config
+                    .partition_by
+                    .is_some()
+                && let Some(catalog) = cayenne_table
+                    .catalog()
+                    .as_any()
+                    .downcast_ref::<cayenne::CayenneCatalog>()
+            {
+                catalog
+                    .record_partition_expressions(&table_name, None)
+                    .await
+                    .boxed()
+                    .context(AccelerationCreationFailedSnafu)?;
+            }
+            // Wrap in PolyTableProvider for proper deletion/retention support.
+            // Cayenne resolves the keys every write repeats per `on_conflict` itself.
+            let write_provider: Arc<dyn TableProvider> = cayenne_table;
+
+            let mut schema_metadata = HashMap::new();
+            schema_metadata.insert(
+                SPICE_ACCELERATOR_METADATA_KEY.to_string(),
+                "cayenne".to_string(),
+            );
+
+            let table_provider = Arc::new(PolyTableProvider::new_with_schema_metadata(
+                Arc::clone(&write_provider),
+                write_provider,
+                schema_metadata,
+            ))
+            .into_table() as Arc<dyn TableProvider>;
+
+            Ok(wrap_with_native_vector_indexes(
+                table_provider,
+                &arrow_schema,
+                &table_name,
+                &stored_primary_keys,
+            ))
         }
     }
 
@@ -5652,6 +6050,7 @@ impl DataAccelerator for CayenneAccelerator {
                     | Error::InvalidScanConcurrency { .. }
                     | Error::UnsupportedDataTypes { .. }
                     | Error::PartitionByChanged { .. }
+                    | Error::PartitionByChangedInStateLocation { .. }
                     | Error::PartitionByChangeHeld { .. }
                     | Error::TursoMetastoreOnDisk { .. }
             )
@@ -5919,7 +6318,8 @@ impl DataAccelerator for CayenneAccelerator {
     /// is a no-op, so a crash between this engine update and the checkpoint
     /// update self-heals via restart re-classification.
     ///
-    /// Refused for a partitioned table: see [`PartitionedEvolutionUnsupported`].
+    /// Refused for a partitioned table kept in a child table per key: see
+    /// [`PartitionedEvolutionUnsupported`].
     ///
     /// [`PartitionedEvolutionUnsupported`]: Error::PartitionedEvolutionUnsupported
     async fn evolve_table_schema(
@@ -5952,14 +6352,37 @@ impl DataAccelerator for CayenneAccelerator {
         // `engine_supports_in_place_evolution`, which `engine_supports_recreate`
         // delegates to — excluding partitioned Cayenne there would also
         // disqualify it from the recreate that makes this path work.
-        if !acceleration.partition_by.is_empty() {
-            return Err(Box::new(Error::PartitionedEvolutionUnsupported {
+        //
+        // A table that keeps its partitions itself, tagging each data file with
+        // its key, records its partition spec and has one schema: it evolves as an
+        // unpartitioned table does, with the columns its key reads kept at their
+        // type. Which layout a dataset has follows from its settings, so a dataset
+        // in child tables is refused before its metastore is opened.
+        self.ensure_supported_metastore(source).await?;
+        let metadata_dir = self.metadata_dir_for(Some(acceleration));
+        let metastore_type = self.metastore_type_for(source, &metadata_dir).await?;
+        let layout = partition_layout(
+            !acceleration.partition_by.is_empty(),
+            source.is_file_accelerated().then_some(metastore_type),
+        );
+        let refusal = || {
+            Box::new(Error::PartitionedEvolutionUnsupported {
                 dataset: Arc::from(source.name().to_string()),
-            }));
+            })
+        };
+        if layout == PartitionLayout::ChildTables {
+            return Err(refusal());
         }
-
-        let catalog = self.catalog_for_source(source).await?;
+        let catalog = self
+            .get_or_create_catalog(&metadata_dir, metastore_type, source)
+            .await?
+            .catalog;
         let table = catalog.get_table(table_name).await.boxed()?;
+        // A file-tag table records its key in the spec it was created with; without
+        // one, its files were never split by key.
+        if layout == PartitionLayout::FileTags && table.vortex_config.partition_spec.is_none() {
+            return Err(refusal());
+        }
 
         // The metastore stores the Vortex-transformed schema (unsupported
         // types may have been converted), so the evolved schema must go
@@ -5975,10 +6398,15 @@ impl DataAccelerator for CayenneAccelerator {
         }
 
         // Re-classify against the STORED schema: re-applies the constraint
-        // guard (Cayenne persists typed PK row-encodings that cannot be
-        // widened in place) and rejects stale/foreign plans.
+        // guard (Cayenne persists typed PK row-encodings, and file tags computed
+        // at the partition columns' types, that cannot be widened in place) and
+        // rejects stale/foreign plans.
+        let constraint_columns = cayenne::metadata::constraint_columns(
+            &table.primary_key,
+            table.vortex_config.partition_spec.as_deref(),
+        );
         let ctx = EvolutionContext {
-            constraint_columns: &table.primary_key,
+            constraint_columns: &constraint_columns,
         };
         match classify(&table.schema, &evolved, &ctx) {
             SchemaEvolution::Widening(_) => {}
@@ -6020,11 +6448,49 @@ impl DataAccelerator for CayenneAccelerator {
         // cleanly, so a failed close does not leave the directories claimed by an
         // engine that is going away.
         self.release_local_dirs();
+        // Closed after the compaction drain and the writer handover, which read
+        // through the cache; a clean close seals the slab being written, so the
+        // next start reads only indexes.
+        cayenne::disk_cache::close_process_disk_cache(cayenne::disk_cache::CLOSE_AT_SHUTDOWN).await;
         if result.is_ok() {
             tracing::debug!("Cayenne accelerator shutdown: complete");
         }
         result
     }
+}
+
+/// The in-place schema evolution a table that holds the dataset's rows itself
+/// applies at open.
+///
+/// Widening is gated on the source's `on_schema_change` policy. The policy is a
+/// source-level fact rather than part of `Acceleration`, so it comes from the
+/// accelerator contract (`AccelerationSource::on_schema_change`); a source that
+/// states none (a view, DDL) and `block`/`fail` keep the default Disabled = pin the
+/// stored schema. `refresh_mode: caching` is excluded from in-place evolution in
+/// v1: its hidden `__spice_cache_namespace` column is appended LAST and evolution
+/// also appends at the end — the positional disagreement is unfixable via column
+/// adds.
+fn schema_evolution_mode(
+    source: &dyn AccelerationSource,
+    acceleration: &Acceleration,
+) -> cayenne::metadata::SchemaEvolutionMode {
+    if acceleration.refresh_mode == Some(RefreshMode::Caching) {
+        return cayenne::metadata::SchemaEvolutionMode::Disabled;
+    }
+    source.on_schema_change().map_or(
+        cayenne::metadata::SchemaEvolutionMode::Disabled,
+        |on_schema_change| match on_schema_change {
+            OnSchemaChange::AppendNewColumns => {
+                cayenne::metadata::SchemaEvolutionMode::AddColumnsOnly
+            }
+            OnSchemaChange::SyncAllColumns | OnSchemaChange::DropAndRecreate => {
+                cayenne::metadata::SchemaEvolutionMode::Widen
+            }
+            OnSchemaChange::Block | OnSchemaChange::Fail => {
+                cayenne::metadata::SchemaEvolutionMode::Disabled
+            }
+        },
+    )
 }
 
 /// Whether the source's `on_schema_change` asks for in-place schema evolution.
@@ -6119,6 +6585,131 @@ fn restore_partition_by(stored: &StoredPartitioning) -> String {
         StoredPartitioning::Labels(_) => {
             "restore the 'partition_by' it was written with".to_string()
         }
+    }
+}
+
+/// How a dataset's `partition_by` keeps its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PartitionLayout {
+    /// No `partition_by`: the table holds every row.
+    Unpartitioned,
+    /// The SQLite metastore: a child table per key, behind the dataset's table.
+    ChildTables,
+    /// The object-native metastore: the dataset's one table holds every row, and
+    /// each of its data files holds the rows of one key and records that key.
+    FileTags,
+}
+
+/// How a dataset keeps its rows, from whether it sets `partition_by` and the
+/// metastore holding its file-mode acceleration (`None` for `mode: memory`, which
+/// keeps child tables).
+fn partition_layout(
+    partitioned: bool,
+    metastore: Option<crate::metastore::Metastore>,
+) -> PartitionLayout {
+    if !partitioned {
+        PartitionLayout::Unpartitioned
+    } else if metastore == Some(crate::metastore::Metastore::ObjectNative) {
+        PartitionLayout::FileTags
+    } else {
+        PartitionLayout::ChildTables
+    }
+}
+
+/// The dataset's Cayenne table, and how it keeps the partitions of a partitioned
+/// dataset.
+struct CreatedCayenneTable {
+    provider: Arc<cayenne::CayenneTableProvider>,
+    layout: PartitionLayout,
+}
+
+/// The partition key of a dataset whose table tags its files with it: each parsed
+/// `partition_by` entry with the expression text the Spicepod gives it, which the
+/// table records as its key.
+fn partition_key_fields(
+    source: &dyn AccelerationSource,
+    partition_by: &[PartitionedBy],
+) -> Result<Vec<cayenne::provider::partition_key::PartitionKeyField>> {
+    let written = source
+        .acceleration()
+        .map(|acceleration| acceleration.partition_by.as_slice())
+        .unwrap_or_default();
+    ensure!(
+        written.len() == partition_by.len(),
+        InvalidConfigurationSnafu {
+            detail: Arc::from(format!(
+                "Dataset '{}' is partitioned by {} expressions, but its acceleration's `partition_by` lists {}. Set `partition_by` in the dataset's acceleration.",
+                source.name(),
+                partition_by.len(),
+                written.len()
+            )),
+        }
+    );
+    Ok(partition_by
+        .iter()
+        .zip(written)
+        .map(|(parsed, written)| {
+            cayenne::provider::partition_key::PartitionKeyField::new(
+                parsed.clone(),
+                written.expression.clone(),
+            )
+        })
+        .collect())
+}
+
+/// The stored and requested keys, as `partition_by` entries, when `error` is a
+/// table's refusal to open with a partition key other than the one its files are
+/// tagged with.
+fn partition_key_change(error: &cayenne::CatalogError) -> Option<(Vec<String>, Vec<String>)> {
+    std::iter::successors(Some(error as &(dyn std::error::Error + 'static)), |error| {
+        error.source()
+    })
+    .find_map(
+        |error| match error.downcast_ref::<cayenne::provider::Error>() {
+            Some(cayenne::provider::Error::PartitionKeyChanged {
+                stored, configured, ..
+            }) => Some((stored.clone(), configured.clone())),
+            _ => None,
+        },
+    )
+}
+
+/// The error for a dataset in the state location whose `partition_by` changed from
+/// the key its files are tagged with: rebuilt when its settings rebuild it, held when
+/// the runtime holds its rebuild until its source can be read, and refused otherwise.
+///
+/// `stored` and `configured` are the table's key and the dataset's, as `partition_by`
+/// entries ([`cayenne::metadata::partition_by_entry`]); `stored` is empty when the
+/// files carry no key.
+fn partition_by_change_in_state_location(
+    source: &dyn AccelerationSource,
+    stored: Vec<String>,
+    configured: Vec<String>,
+) -> Error {
+    let dataset = Arc::from(source.name().to_string());
+    let stored = if stored.is_empty() {
+        StoredPartitioning::Unpartitioned
+    } else {
+        StoredPartitioning::PartitionBy(stored)
+    };
+    if rebuilds_on_settings_change(source) {
+        return Error::PartitionByChangeRequiresRebuild {
+            dataset,
+            stored,
+            configured,
+        };
+    }
+    if rebuild_held(source.acceleration()) {
+        return Error::PartitionByChangeHeld {
+            dataset,
+            stored,
+            configured,
+        };
+    }
+    Error::PartitionByChangedInStateLocation {
+        dataset,
+        stored,
+        configured,
     }
 }
 
@@ -6330,8 +6921,6 @@ pub enum UnsupportedSetting {
     RefreshMode(&'static str),
     /// An `acceleration.params` key the dataset sets.
     Param(&'static str),
-    /// `acceleration.partition_by`.
-    PartitionBy,
 }
 
 /// Fails with [`Error::SettingUnderVnextRefused`] for `dataset` when `unsupported`
@@ -6362,10 +6951,6 @@ fn setting_under_vnext_refusal(dataset: &str, setting: UnsupportedSetting) -> St
         UnsupportedSetting::Param(param) => (
             format!("`acceleration.params.{param}`"),
             format!("Remove `{param}` from the dataset"),
-        ),
-        UnsupportedSetting::PartitionBy => (
-            "`acceleration.partition_by`".to_string(),
-            "Remove `partition_by` from the dataset".to_string(),
         ),
     };
     format!(
@@ -6426,24 +7011,6 @@ impl CayenneAccelerator {
         }
     }
 
-    /// Refuses a file-mode dataset that sets `partition_by` while
-    /// `runtime.params.cayenne_vnext` is enabled outside a cluster. The object-native
-    /// metastore does not hold partitioned tables, and such a table, kept on SQLite
-    /// with its data files read and written through the local object store, misses
-    /// rows its change stream applied (#16308). A cluster scheduler or executor keeps
-    /// every dataset on SQLite under the flag and is not refused.
-    fn ensure_partition_by_supported(&self, source: &dyn AccelerationSource) -> Result<()> {
-        let partitioned = source
-            .acceleration()
-            .is_some_and(|acceleration| !acceleration.partition_by.is_empty());
-        if !partitioned || !source.is_file_accelerated() || self.cluster_role.is_some() {
-            return Ok(());
-        }
-        ensure_setting_supported(
-            &source.name().to_string(),
-            Self::vnext_enabled(source)?.then_some(UnsupportedSetting::PartitionBy),
-        )
-    }
     /// Deletes every object under the object-store data path `data_dir` through
     /// the dataset's store, for `mode: file_create`, and returns how many it deleted.
     async fn remove_object_store_data(
@@ -6519,6 +7086,8 @@ impl CayenneAccelerator {
                 return Ok(Some(ObjectNativeDataPlacement {
                     base_path: stored.path,
                     store,
+                    new: false,
+                    disk_cache: native.disk_cache().cloned(),
                 }));
             }
             Err(cayenne::CatalogError::TableNotFound { .. }) => {}
@@ -6526,11 +7095,12 @@ impl CayenneAccelerator {
         }
         let folder = cayenne::metastore::object_native::new_dataset_folder(table_name);
         let base_path = format!("{datasets_url}/{folder}/data");
-        tracing::info!(
-            target: "spiced::acceleration::cayenne",
-            "Dataset '{table_name}' (cayenne) keeps its data files in '{base_path}', beside its metadata in the state location."
-        );
-        Ok(Some(ObjectNativeDataPlacement { base_path, store }))
+        Ok(Some(ObjectNativeDataPlacement {
+            base_path,
+            store,
+            new: true,
+            disk_cache: native.disk_cache().cloned(),
+        }))
     }
     /// Where `source`'s data files are: in the state location (stored there, or a
     /// new dataset that goes there) or at its data path. Decided as
@@ -6588,6 +7158,12 @@ struct ObjectNativeDataPlacement {
     base_path: String,
     /// The location's store, routed for every dataset folder.
     store: cayenne::metadata::ObjectStoreConfig,
+    /// The dataset was not stored, and `base_path` names a folder minted for it:
+    /// a proposal, since another instance may register the dataset first, and the
+    /// table then opens in that instance's folder.
+    new: bool,
+    /// The node disk cache `store` reads through, if any.
+    disk_cache: Option<cayenne::disk_cache::DiskCacheBinding>,
 }
 
 #[cfg(test)]
@@ -8196,39 +8772,25 @@ mod tests {
     }
 
     /// With `runtime.params.cayenne_vnext` enabled outside a cluster, a file-mode
-    /// dataset that sets `partition_by` fails to load before anything is opened, with
-    /// a message naming the dataset and the fix. A cluster executor keeps it on
-    /// SQLite, and with the flag off, in memory mode, or without `partition_by` the
-    /// check lets it through.
+    /// dataset that sets `partition_by` passes the checks `init` runs first: its
+    /// table tags each data file with its key in the object-native metastore. A
+    /// cluster executor keeps it on SQLite, in a child table per key.
     #[tokio::test]
-    async fn partition_by_is_refused_under_the_flag() {
-        let partitioned = |flag: &str, mode: Mode| {
-            let mut source = data_path_source(flag, &[]);
-            source.set_acceleration(Acceleration {
-                engine: Engine::Cayenne,
-                mode,
-                partition_by: vec![spicepod::partitioning::PartitionedBy {
-                    name: "bucket".to_string(),
-                    expression: "bucket(4, id)".to_string(),
-                }],
-                ..Default::default()
-            });
-            source
-        };
-        let expected = "Failed to load dataset 'orders' (cayenne): `acceleration.partition_by` is not supported yet with `runtime.params.cayenne_vnext` enabled. Remove `partition_by` from the dataset, or set `runtime.params.cayenne_vnext: disabled`. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
-
-        let source = partitioned("enabled", Mode::File);
-        let accelerator = CayenneAccelerator::new();
-        let error = accelerator
+    async fn partition_by_loads_under_the_flag() {
+        let mut source = data_path_source("enabled", &[]);
+        source.set_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            partition_by: vec![spicepod::partitioning::PartitionedBy {
+                name: "bucket".to_string(),
+                expression: "bucket(4, id)".to_string(),
+            }],
+            ..Default::default()
+        });
+        CayenneAccelerator::new()
             .validate_init(&source)
             .await
-            .expect_err("partition_by is refused under the flag");
-        assert_eq!(error.to_string(), expected);
-        let error = accelerator
-            .metastore_type_for(&source, "/nonexistent/metadata")
-            .await
-            .expect_err("the metastore choice refuses it too");
-        assert_eq!(error.to_string(), expected);
+            .expect("partition_by loads under the flag");
 
         let executor =
             CayenneAccelerator::from_runtime_config(&data_accelerator_api::CayenneRuntimeConfig {
@@ -8236,8 +8798,9 @@ mod tests {
                 cluster_role: Some(runtime_component::ClusterRole::Executor),
             });
         executor
-            .ensure_partition_by_supported(&source)
-            .expect("a cluster executor is not refused");
+            .validate_init(&source)
+            .await
+            .expect("a cluster executor loads it");
         assert_eq!(
             executor
                 .metastore_type_for(&source, "/nonexistent/metadata")
@@ -8245,25 +8808,6 @@ mod tests {
                 .expect("a cluster executor keeps a partitioned dataset"),
             crate::metastore::Metastore::Sqlite
         );
-
-        for (source, why) in [
-            (
-                partitioned("disabled", Mode::File),
-                "a partitioned dataset loads with the flag off",
-            ),
-            (
-                partitioned("enabled", Mode::Memory),
-                "memory mode keeps no data files, so the flag does not apply",
-            ),
-            (
-                data_path_source("enabled", &[]),
-                "an unpartitioned dataset loads under the flag",
-            ),
-        ] {
-            accelerator
-                .ensure_partition_by_supported(&source)
-                .expect(why);
-        }
     }
 
     /// Under `runtime.params.cayenne_vnext`, a standard S3 data path is accepted so

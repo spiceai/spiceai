@@ -15,8 +15,7 @@ limitations under the License.
 //!
 //! Every partition of a partitioned table is itself a catalog table, named from
 //! the parent's name and the partition's key. Two callers need the same
-//! derivation: the partition creator mints the names (behind the
-//! `partition-table-provider` feature), and the catalog derives them to drop a
+//! derivation: the partition creator mints the names, and the catalog derives them to drop a
 //! partitioned table's children along with it. The convention therefore lives
 //! here, in a module both can reach, rather than in either caller.
 

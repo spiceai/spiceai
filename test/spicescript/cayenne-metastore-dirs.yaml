@@ -1,0 +1,92 @@
+name: cayenne-metastore-dirs
+duration: 23s
+description: >
+  One `spiced` process keeps one Cayenne catalog, so every file-mode Cayenne
+  dataset must resolve to the same metastore directory. Datasets that resolve
+  to different directories (one on the default beside one with
+  `cayenne_metadata_dir`, or two different `cayenne_metadata_dir` values) are
+  refused with a message naming both datasets. Two spellings of one directory
+  (`meta` and `./meta`, `meta` and `file:meta`, the default and
+  `.spice/data/metadata`) are the same directory: both datasets serve the
+  source's rows.
+
+sources:
+  src: { kind: postgres }
+
+# Each combination sets the two datasets' `cayenne_metadata_dir` one way.
+matrix:
+  dirs: [default-and-explicit, two-explicit, dot-relative, file-scheme, default-spelled]
+
+variants:
+  default-and-explicit:
+    when: { dirs: default-and-explicit }
+    datasets: { b: { acceleration: { params: { cayenne_metadata_dir: '${instance.dir}/meta' } } } }
+  two-explicit:
+    when: { dirs: two-explicit }
+    datasets:
+      a: { acceleration: { params: { cayenne_metadata_dir: '${instance.dir}/meta-a' } } }
+      b: { acceleration: { params: { cayenne_metadata_dir: '${instance.dir}/meta-b' } } }
+  # Relative directories are placed against the working directory.
+  dot-relative:
+    when: { dirs: dot-relative }
+    datasets:
+      a: { acceleration: { params: { cayenne_metadata_dir: meta } } }
+      b: { acceleration: { params: { cayenne_metadata_dir: ./meta } } }
+  file-scheme:
+    when: { dirs: file-scheme }
+    datasets:
+      a: { acceleration: { params: { cayenne_metadata_dir: meta } } }
+      b: { acceleration: { params: { cayenne_metadata_dir: 'file:meta' } } }
+  # The default metastore directory is `.spice/data/metadata`.
+  default-spelled:
+    when: { dirs: default-spelled }
+    datasets: { b: { acceleration: { params: { cayenne_metadata_dir: .spice/data/metadata } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-metastore-dirs
+  datasets:
+    - from: postgres:public.t
+      name: a
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+    - from: postgres:public.t
+      name: b
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id int PRIMARY KEY, v text);
+        INSERT INTO t SELECT i, 'v' || i FROM generate_series(1, 100) AS i;
+
+  # Different directories: refused, naming both datasets.
+  - start: { wait: false }
+    when: { dirs: [default-and-explicit, two-explicit] }
+  - assert-log:
+      contains:
+        - "datasets resolve to different Cayenne metastore directories, but one `spiced` process keeps a single Cayenne catalog: .*'a' \\(.*'b' \\("
+        - Set the same `cayenne_metadata_dir` on every Cayenne dataset
+    eventually: 60s
+    when: { dirs: [default-and-explicit, two-explicit] }
+
+  # The same directory spelled two ways: both datasets serve.
+  - start: {}
+    when: { dirs: [dot-relative, file-scheme, default-spelled] }
+  - query: SELECT * FROM a
+    oracle-sql: SELECT * FROM t
+    eventually: 60s
+    when: { dirs: [dot-relative, file-scheme, default-spelled] }
+  - query: SELECT * FROM b
+    oracle-sql: SELECT * FROM t
+    eventually: 60s
+    when: { dirs: [dot-relative, file-scheme, default-spelled] }
+  - assert-log:
+      lacks: [different Cayenne metastore directories]
+    when: { dirs: [dot-relative, file-scheme, default-spelled] }

@@ -146,5 +146,31 @@
       "signature": "Spice rejected the query: Query execution failed. Cannot infer common argument type for comparison operation Int8 = Boolean: Cannot infer common argument type for comparison operation Int8 = Boolean",
       "group": "federation-mysql"
     }
+  ],
+  "mysql-function-semantics": [
+    {
+      "run": "mysql-function-semantics",
+      "who": "federated",
+      "key": "query: SELECT id, substr(p, 0, 2), substr(p, -1, 3), substr(p, 2) FROM w",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"substr(w.p,Int64(0),Int64(2))\", row_number: 1, expected: \"\\\"a\\\"\", actual: \"\\\"\\\"\" }",
+      "group": "federation-mysql"
+    },
+    {
+      "run": "mysql-function-semantics",
+      "who": "federated",
+      "key": "query: SELECT id FROM w WHERE substr(p, -1, 3) = 'a'",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 109, actual: 41 }",
+      "group": "federation-mysql"
+    },
+    {
+      "run": "mysql-function-semantics",
+      "who": "federated",
+      "key": "query: SELECT id, to_char(ts, '%Y-%m-%d') FROM w",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Failed to execute query.\\nQuery execution failed.\\nServer error: `ERROR 1305 (42000): FUNCTION <namespace>.to_char does not exist'\\nFor details, refer to the MySQL manual: https://dev.mysql.com/doc/mysql-e",
+      "group": "federation-mysql"
+    }
   ]
 }

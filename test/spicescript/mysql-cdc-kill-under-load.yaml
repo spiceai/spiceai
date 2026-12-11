@@ -1,0 +1,149 @@
+name: mysql-cdc-kill-under-load
+duration: 120s
+tags: [long]
+description: >
+  Repeated SIGKILLs of spiced during MySQL binlog CDC load leave a file-mode
+  Cayenne acceleration (refresh_mode: changes) with exactly the source's rows,
+  one per key. With the SQLite metastore each kill comes right after an
+  in-memory tier checkpoint, so a crash lands between a seal or checkpoint and
+  the next one. No key is served twice at any time, a deleted key does not come
+  back, and `count(*)` (which the planner may answer from statistics) equals
+  the source's.
+
+sources:
+  src: { kind: mysql }
+  # The state location of object-native-s3.
+  lake: { kind: rustfs }
+
+# The spicepod as written, the same with the prototype object-native Cayenne
+# metastore (`runtime.params.cayenne_vnext`) in place of SQLite, and with the
+# state location in an S3-compatible store.
+variants:
+  as-written: federated
+  object-native: object-native
+  object-native-s3: object-native-s3
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-cdc-kill-under-load
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: mysql:cdc_t
+      name: cdc_t
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+        params:
+          # Seal and checkpoint the in-memory tier often, so kills land among them.
+          cayenne_cdc_mem_tier_max_age_ms: '500'
+
+defaults:
+  expect: { oracle: src }
+  # Each variant runs its own source and its own timed writer, so their row
+  # counts differ by design; each is checked against its own source instead.
+  compare-variants: false
+
+steps:
+  - generate:
+      src:
+        table: cdc_t
+        rows: 200000
+        seed: 31
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: k, int: [0, 999] }
+          - { name: v, bigint: [0, 1000000] }
+          - { name: seq, int: [0, 0] }
+  # 0..99, for the writer's key arithmetic.
+  - source-exec:
+      src: >
+        CREATE TABLE nums (g int PRIMARY KEY);
+        INSERT INTO nums WITH RECURSIVE r(g) AS (SELECT 0 UNION ALL SELECT g + 1 FROM r WHERE g < 99) SELECT g FROM r;
+  - start: {}
+  - query: SELECT count(*), sum(v), sum(seq) FROM cdc_t
+    eventually: 180s
+
+  # Each round: one transaction of 60 inserts, 25 updates, 15 deletes and up to
+  # 5 re-inserts of keys an earlier round deleted. Overlapping rounds may
+  # deadlock; MySQL rolls the loser back.
+  - background:
+      id: writes
+      concurrency: 4
+      source-exec:
+        src: >
+          START TRANSACTION;
+          INSERT INTO cdc_t SELECT 1000000 + ${round} * 100 + g, g % 1000, g, ${round} FROM nums WHERE g < 60;
+          UPDATE cdc_t SET v = v + 1, seq = ${round} WHERE id IN (SELECT ((${round} * 25 + g) * 7919) % 200000 + 1 FROM nums WHERE g < 15);
+          UPDATE cdc_t SET v = v + 1, seq = ${round} WHERE id IN (SELECT 1000000 + (${round} - 1 - g % 20) * 100 + (g * 7 + ${round}) % 60 FROM nums WHERE g < 10);
+          DELETE FROM cdc_t WHERE id IN (SELECT ((${round} * 15 + g) * 104729 + 31) % 200000 + 1 FROM nums WHERE g < 10);
+          DELETE FROM cdc_t WHERE id IN (SELECT 1000000 + (${round} - 2 - g * 3) * 100 + (g * 11 + ${round} * 3) % 60 FROM nums WHERE g < 5);
+          INSERT INTO cdc_t SELECT ((GREATEST(${round} - 3, 0) * 15 + g) * 104729 + 31) % 200000 + 1, 7, ${round}, ${round} FROM nums WHERE g < 5
+            ON DUPLICATE KEY UPDATE v = VALUES(v), seq = VALUES(seq);
+          COMMIT;
+  # No reader ever sees a key twice, kills included.
+  - background:
+      id: no-duplicates
+      every: 50ms
+      query: SELECT count(*) - count(DISTINCT id) AS duplicates FROM cdc_t
+      expect: { duplicates: '0' }
+
+  # Five kills. With SQLite, each right after an in-memory tier checkpoint
+  # tick; the object-native metastore has no in-memory tier, so its kills
+  # come at the same pace without one.
+  - &kill-round-wait
+    wait-metric: { name: cayenne_mem_tier_checkpoint_tick_total, labels: { table: cdc_t }, increases: true, timeout: 90s }
+    only: as-written
+  - &kill-round-pace
+    sleep: 4s
+    except: as-written
+  - kill-spiced: {}
+  - start: {}
+  - &no-dup
+    query: SELECT id, count(*) AS n FROM cdc_t GROUP BY id HAVING count(*) > 1
+    expect-empty: true
+  - *kill-round-wait
+  - *kill-round-pace
+  - kill-spiced: {}
+  - start: {}
+  - *no-dup
+  - *kill-round-wait
+  - *kill-round-pace
+  - kill-spiced: {}
+  - start: {}
+  - *no-dup
+  - *kill-round-wait
+  - *kill-round-pace
+  - kill-spiced: {}
+  - start: {}
+  - *no-dup
+  - *kill-round-wait
+  - *kill-round-pace
+  - kill-spiced: {}
+  - start: {}
+  - *no-dup
+  - sleep: 5s
+  - stop-background: { id: writes, allow: Deadlock found }
+  - stop-background: { id: no-duplicates, allow: ['^[45][0-9][0-9] ', 'error sending request', 'connection', 'transport error', 'Unavailable'] }
+
+  # Every row matches the source, once per key; deleted keys stay deleted.
+  - query: SELECT id, k, v, seq FROM cdc_t
+    eventually: 180s
+  - query: SELECT count(*) AS n FROM cdc_t
+    eventually: 10s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS sv, sum(seq) AS ss FROM cdc_t
+    eventually: 10s
+  - *no-dup
+
+  # The same after a clean restart.
+  - restart: {}
+  - query: SELECT id, k, v, seq FROM cdc_t
+    eventually: 60s
+  - query: SELECT count(*) AS n FROM cdc_t

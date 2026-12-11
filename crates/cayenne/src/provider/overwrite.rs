@@ -125,6 +125,9 @@ pub struct PreparedOverwrite {
     /// [`Self::finish`] to publish. Unset when the caller committed through
     /// [`Self::apply_in_txn`], which records no statistics.
     committed_statistics: OnceLock<Option<TableStatistics>>,
+    /// The overwrite's admission as a write of its table, held until it is
+    /// published or rolled back (see [`super::hand_over`]).
+    _permit: super::hand_over::WritePermit,
 }
 
 impl std::fmt::Debug for PreparedOverwrite {
@@ -252,6 +255,26 @@ impl PreparedOverwrite {
                 table_statistics.as_ref(),
             )
             .await;
+        // A failed publication can still have replaced the snapshot. Read its
+        // durable outcome before discarding the prepared view; if it remains
+        // unreadable, the old view must refuse work until the dataset reloads.
+        let committed = match committed {
+            Err(error) if self.table.data_in_object_native_location() => {
+                match super::append_commit::once_readable(|| {
+                    self.table.catalog().get_table(self.table.table_name())
+                })
+                .await
+                {
+                    Ok(metadata) if metadata.current_snapshot_id == self.new_snapshot_id => Ok(()),
+                    Ok(_) => Err(error),
+                    Err(_) => {
+                        self.table.mark_publication_outcome_unknown();
+                        Err(error)
+                    }
+                }
+            }
+            outcome => outcome,
+        };
         if committed.is_ok() {
             self.table.drop_replaced_table_stats_locked();
             let _ = self.committed_statistics.set(table_statistics);
@@ -677,6 +700,7 @@ impl CayenneTableProvider {
         let write_guard = self
             .lock_write_after_staged_appends("the full refresh or INSERT OVERWRITE")
             .await?;
+        let permit = self.admit_write()?;
         // Also hold `mem_checkpoint_lock` until the overwrite is published or
         // rolled back. A checkpoint or seal of the in-memory CDC tier takes only
         // this lock at one shard, and the rows it would make durable are rows this
@@ -722,6 +746,7 @@ impl CayenneTableProvider {
                     position_deletions: HashMap::new(),
                     manifest: None,
                     committed_statistics: OnceLock::new(),
+                    _permit: permit,
                 });
             }
             OverwriteAdmission::Fallback(stream) => stream,
@@ -990,6 +1015,7 @@ impl CayenneTableProvider {
             position_deletions,
             manifest,
             committed_statistics: OnceLock::new(),
+            _permit: permit,
         })
     }
 
@@ -1155,6 +1181,11 @@ impl CayenneTableProvider {
             encode_budget: write.write_policy.encode_budget,
             routing: ShardRouting::Key,
             max_shards: write.write_policy.max_shards,
+            // The survivors arrive out of order (see above), whatever order
+            // the replace was written in. A maintenance fold therefore writes
+            // no sorted run; a delta fold sorts its survivors as every delta
+            // write does.
+            sorted_input: false,
         };
         let in_flight = if self.context().is_coupled_writer() {
             1
@@ -1311,9 +1342,10 @@ impl vortex_datafusion::VortexWriteObserver for FileStatsObserver {
         file_path: &object_store::path::Path,
         size: u64,
         footer: &vortex::file::Footer,
+        partition: Option<&[datafusion::scalar::ScalarValue]>,
     ) {
         if let Some(inner) = &self.inner {
-            inner.file_written(file_path, size, footer);
+            inner.file_written(file_path, size, footer, partition);
         }
     }
 

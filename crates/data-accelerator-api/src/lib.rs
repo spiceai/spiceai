@@ -601,17 +601,32 @@ pub struct DrainOutcome {
     pub remaining: usize,
 }
 
+/// The runtime settings an engine reads while the runtime is built.
+#[derive(Clone, Copy)]
+pub struct EngineConfig<'a> {
+    pub runtime_params: &'a HashMap<String, String>,
+    pub state: Option<&'a spicepod::component::runtime::RuntimeState>,
+    pub cluster_role: Option<&'a runtime_component::ClusterRole>,
+}
+
 /// A `DataAccelerator` knows how to read, write and create new tables.
 #[async_trait]
 pub trait DataAccelerator: Send + Sync {
+    /// Whether this exact provider is native storage whose read-only physical
+    /// scan preparation can be repeated before execution. The caller must also
+    /// establish that the whole plan consists of one such scan and pure operations.
+    fn supports_scan_replanning(&self, provider: &dyn TableProvider) -> bool;
+
     // Lifecycle. The engine's maintenance, budgets and metastore settings are
     // process-global: each call below applies to every engine table in the
     // process, whichever runtime makes it.
 
-    /// Applies the engine's `runtime.params` settings (for Cayenne, the
-    /// metastore tunables). Called while the runtime is built; a parameter
-    /// left unset keeps the engine's default.
-    fn configure(&self, runtime_params: &HashMap<String, String>);
+    /// Applies the engine's runtime settings (for Cayenne, the metastore
+    /// tunables and the process-wide node disk cache decision). Called while
+    /// the runtime is built, before a catalog can be created; a parameter left
+    /// unset keeps the engine's default, and a process keeps the first
+    /// runtime's disk cache decision.
+    fn configure(&self, config: &EngineConfig<'_>);
 
     /// Installs the process-wide write and memory budgets. They apply to every
     /// engine table, including ones created later through DDL.
@@ -1110,6 +1125,15 @@ pub trait DataAccelerator: Send + Sync {
     /// for an engine whose accelerations no other instance writes. No default,
     /// so every engine states which it is.
     async fn release_writer_leases(&self);
+
+    /// Dataset `dataset` will not open in this process: the runtime refused
+    /// its configuration, or stopped retrying its load. Datasets the engine
+    /// writes together with it, such as those sharing its change source
+    /// consumer ([`Self::declare_change_consumer`]), stop waiting for it and
+    /// are written without it. A no-op for an engine that never makes one
+    /// dataset wait for another. No default, so every engine states which it
+    /// is.
+    fn dataset_will_not_open(&self, dataset: &TableReference);
 
     /// Declare that the datasets reading from one change source consumer named
     /// `consumer` (a `PostgreSQL` replication slot's, named as for a dataset

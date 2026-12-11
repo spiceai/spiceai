@@ -1,0 +1,35 @@
+[package]
+name = "otlp-logs-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+cpu-budget = { path = "../../crates/cpu-budget" }
+futures = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic", "logs"] }
+prost = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tonic = { workspace = true }
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
+zstd = "0.13"
+
+[lints]
+workspace = true

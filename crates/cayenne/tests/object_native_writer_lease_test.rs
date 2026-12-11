@@ -41,6 +41,11 @@ const TABLE: &str = "orders";
 /// Short, so a lapse takes well under a second.
 const LEASE: Duration = Duration::from_millis(600);
 
+/// One OS process: a fresh process id, even when two instances share an identity.
+fn unique_process() -> &'static str {
+    Box::leak(uuid::Uuid::now_v7().to_string().into_boxed_str())
+}
+
 fn schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -87,6 +92,7 @@ impl Instance {
                 access: Access::Leased(LeaseSettings {
                     duration: lease,
                     identity: Some(identity),
+                    process: Some(unique_process()),
                 }),
                 ..NativeCatalogConfig::default()
             },
@@ -338,6 +344,57 @@ async fn two_instances_starting_together_both_serve_the_dataset() {
     assert_eq!(b.count_and_sum().await, expected(1..=100));
 }
 
+/// regression test: two instances starting together on a location no instance
+/// has written both find no metastore. B creates it, but A creates it first;
+/// B's create of the registry head is refused, and B opens the metastore A
+/// created instead of failing, so B serves the dataset A created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_whose_metastore_create_loses_the_race_opens_it() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let head = Path::from(crate::common::LOCATION_CATALOG).join("head");
+    let b_requests = Arc::new(FaultStore::new(Arc::clone(&objects)));
+    b_requests.arm(Op::Create, move |path| path == &head, Fault::Hold);
+    let b = tokio::spawn({
+        let store = Arc::clone(&b_requests) as Arc<dyn ObjectStore>;
+        async move {
+            ObjectNativeCatalog::open_or_create_at_with_config(
+                store,
+                Path::from(crate::common::LOCATION_CATALOG),
+                LOCATION,
+                NativeCatalogConfig {
+                    access: Access::Leased(LeaseSettings {
+                        duration: LEASE,
+                        identity: Some("b"),
+                        process: Some(unique_process()),
+                    }),
+                    ..NativeCatalogConfig::default()
+                },
+            )
+            .await
+        }
+    });
+    let create = tokio::time::timeout(Duration::from_secs(30), b_requests.wait_held(None))
+        .await
+        .expect("B creates the metastore's head");
+    let a = Instance::start(&objects, "a", LEASE).await;
+    a.create().await;
+    b_requests.clear_rules();
+    let refused = b_requests.deliver(create).await;
+    assert!(
+        matches!(refused, Err(object_store::Error::AlreadyExists { .. })),
+        "B's create is refused: {refused:?}"
+    );
+    b_requests.respond(create).expect("answer B's create");
+    let b = tokio::time::timeout(Duration::from_secs(30), b)
+        .await
+        .expect("B's open finishes")
+        .expect("B's task")
+        .expect("B opens the metastore A created");
+    b.get_table(TABLE)
+        .await
+        .expect("B serves the dataset A created");
+}
+
 /// The first instance writes; a second follows its commits as a replica,
 /// writes nothing to the location, the lease object included, and refuses a
 /// write.
@@ -362,31 +419,83 @@ async fn the_first_instance_writes_and_a_second_follows() {
     assert_eq!(b.writes(), Vec::<String>::new(), "a replica writes nothing");
 }
 
-/// A restarted instance, with the same identity, takes over at once rather
-/// than wait out its previous run's lease; the previous run's next write is
-/// refused, and it then follows the new one.
+/// Two live processes of one identity: the first keeps writing, the second
+/// serves as a replica and never takes the lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restarted_instance_takes_over_at_once() {
+async fn two_live_processes_of_one_identity_do_not_both_write() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    // A long lease: waiting it out would fail the test.
+    let first = Instance::start(&objects, "a", LEASE).await;
+    let data_url = first.create().await;
+    first
+        .insert(1, 100)
+        .await
+        .expect("the first process writes");
+
+    let second = Instance::start(&objects, "a", LEASE).await;
+    second.open_table(&data_url).await;
+    assert_eq!(second.count_and_sum().await, expected(1..=100));
+    let refused = second
+        .insert(1_000, 1_000)
+        .await
+        .expect_err("the second process is a replica");
+    assert!(
+        refused
+            .to_string()
+            .contains("accepts no change from this table"),
+        "{refused}"
+    );
+    // Several renewals (every third of the short lease) and lapse windows.
+    tokio::time::sleep(LEASE * 5).await;
+    first
+        .insert(101, 200)
+        .await
+        .expect("the first process still writes");
+    assert_eq!(second.count_and_sum().await, expected(1..=200));
+    assert_eq!(
+        second.writes(),
+        Vec::<String>::new(),
+        "the second process of the same identity writes nothing"
+    );
+}
+
+/// A restarted instance, with the same identity, waits out its previous run's
+/// lease, then takes over; the previous run's next write is refused, and it
+/// then follows the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_instance_takes_over_after_the_previous_run_lapses() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let old = Instance::start(&objects, "a", LEASE).await;
+    let data_url = old.create().await;
+    old.insert(1, 100).await.expect("the first run writes");
+
+    drop(old);
+    let new = Instance::start(&objects, "a", LEASE).await;
+    let waited = new.insert_once_writer(&data_url, 101, 200).await;
+    assert!(
+        waited >= LEASE / 2,
+        "took over {waited:?} after the previous run stopped, before its lease could lapse"
+    );
+    assert_eq!(new.count_and_sum().await, expected(1..=200));
+}
+
+/// A restarted instance takes over at once when the previous run released the
+/// lease; waiting it out would fail this test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_instance_takes_over_at_once_after_a_clean_release() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let lease = Duration::from_secs(60);
     let old = Instance::start(&objects, "a", lease).await;
     let data_url = old.create().await;
     old.insert(1, 100).await.expect("the first run writes");
+    old.catalog
+        .shutdown()
+        .await
+        .expect("release the writer lease");
 
     let new = Instance::start(&objects, "a", lease).await;
     let waited = new.insert_once_writer(&data_url, 101, 200).await;
     assert!(waited < Duration::from_secs(5), "took {waited:?}");
     assert_eq!(new.count_and_sum().await, expected(1..=200));
-
-    old.insert(1_000, 1_000)
-        .await
-        .expect_err("the previous run was fenced");
-    assert_eq!(
-        old.count_and_sum().await,
-        expected(1..=200),
-        "the previous run follows the new one"
-    );
 }
 
 /// A writer that stops renewing (a crash) is replaced once its lease lapses:
@@ -1814,6 +1923,7 @@ async fn a_run_over_a_file_of_a_snapshot_not_yet_live_is_not_retired() {
                 max_sequence: 1,
                 digest: None,
                 recorded_statistics: None,
+                partition_values: None,
             }],
         )
         .await
@@ -2059,6 +2169,7 @@ impl Node {
                 access: Access::Leased(LeaseSettings {
                     duration: LEASE,
                     identity: Some(identity),
+                    process: None,
                 }),
                 ..NativeCatalogConfig::default()
             },
@@ -2216,7 +2327,10 @@ async fn lease_and_head_generation(
 
 /// Two datasets that share a change source's consumer are one write unit:
 /// one instance writes both, and when it stops, another takes both over, at
-/// the generation its lease grants, never one of them alone.
+/// the generation its lease grants, never one of them alone. Loaded together,
+/// as the runtime loads a Spicepod's datasets, each opens its table as the
+/// writer: the one created first waits for the other, rather than open a
+/// table the unit's opening leaves unable to write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn datasets_on_one_consumer_are_written_by_one_instance() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -2225,8 +2339,7 @@ async fn datasets_on_one_consumer_are_written_by_one_instance() {
             .with_consumer("postgres slot shared", &["orders", "audit"])
     };
     let a = Node::start(&objects, "a", units()).await;
-    a.load("orders").await;
-    a.load("audit").await;
+    tokio::join!(a.load("orders"), a.load("audit"));
     let b = Node::start(&objects, "b", units()).await;
     b.load("orders").await;
     b.load("audit").await;
@@ -2238,10 +2351,6 @@ async fn datasets_on_one_consumer_are_written_by_one_instance() {
         !b.writes("orders") && !b.writes("audit"),
         "B writes neither"
     );
-    // `orders` opened before its unit was complete, so it reopens before
-    // writing, as the runtime reloads a dataset when writing starts.
-    a.load("orders").await;
-    a.load("audit").await;
     a.insert("orders", 1, 10).await.expect("A writes orders");
     a.insert("audit", 1, 20).await.expect("A writes audit");
 
@@ -2804,4 +2913,108 @@ async fn kept_run_files_are_retired_together_in_one_commit() {
         ),
         "the two runs over a gone file are retired, the registered one unregistered, in one commit"
     );
+}
+
+/// A log writer that keeps what the subscriber formats.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("log buffer")).into_owned()
+    }
+}
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log buffer").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Two live processes of one identity on a `file://` state location: the one
+/// that watches the other renew logs exactly one error, and it names the
+/// configured `runtime.state.location`, not the catalog's object key.
+#[tokio::test]
+async fn two_live_processes_of_one_identity_log_one_error_naming_the_state_location() {
+    const STATE_LOCATION: &str = "file:///var/lib/spice/state";
+    let logs = Captured::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    // tracing-core's single-dispatcher callsite cache consults the registering
+    // thread's default subscriber. Another test can register the
+    // duplicate-identity event without this subscriber; a second dispatcher
+    // makes its interest depend on all registered subscribers instead.
+    let _callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let open = |process: &'static str| {
+        let objects = Arc::clone(&objects);
+        async move {
+            ObjectNativeCatalog::open_or_create_at_with_units(
+                objects,
+                Path::from(crate::common::LOCATION_CATALOG),
+                &format!("{STATE_LOCATION}/cayenne/v1"),
+                NativeCatalogConfig {
+                    access: Access::Leased(LeaseSettings {
+                        duration: LEASE,
+                        identity: Some("a"),
+                        process: Some(process),
+                    }),
+                    ..NativeCatalogConfig::default()
+                },
+                cayenne::metastore::object_native::WriteUnits::default(),
+            )
+            .await
+            .expect("open the object-native catalog")
+        }
+    };
+    let duplicates = || {
+        logs.text()
+            .lines()
+            .filter(|line| line.contains("Another running instance uses SPICE_INSTANCE_ID"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let first = open(unique_process()).await;
+    let second = open(unique_process()).await;
+    let deadline = Instant::now() + LEASE * 20;
+    while duplicates().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the second process never logged a duplicate identity: {}",
+            logs.text()
+        );
+        tokio::time::sleep(LEASE / 6).await;
+    }
+    // More renewals by both: still the one error.
+    tokio::time::sleep(LEASE * 5).await;
+    let errors = duplicates();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains(&format!("state location '{STATE_LOCATION}'")),
+        "{}",
+        errors[0]
+    );
+    assert!(
+        !errors[0].contains(crate::common::LOCATION_CATALOG),
+        "{}",
+        errors[0]
+    );
+    drop((first, second));
 }

@@ -1,0 +1,80 @@
+name: azure-openai-health-check
+duration: 1s
+description: >
+  The health check an Azure OpenAI model sends at load limits its reply with
+  the parameter its `api-version` accepts: `max_completion_tokens` from
+  2024-09-01, and `max_tokens` before it. A reasoning model (o4-mini) refuses
+  `max_tokens` at every version, so its check sends `max_completion_tokens`
+  even on an older `api-version`. Each model loads. A mock server stands in for
+  the Azure deployments and records each check.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: azure-openai-health-check
+  models:
+    - from: azure:gpt-4o-mini
+      name: gpt_new
+      params:
+        endpoint: ${sources.api.url}/azure
+        azure_api_key: test
+        azure_deployment_name: gpt-new
+        azure_api_version: '2024-10-21'
+    - from: azure:gpt-4o-mini
+      name: gpt_old
+      params:
+        endpoint: ${sources.api.url}/azure
+        azure_api_key: test
+        azure_deployment_name: gpt-old
+        azure_api_version: '2024-06-01'
+    - from: azure:o4-mini
+      name: o4_old
+      params:
+        endpoint: ${sources.api.url}/azure
+        azure_api_key: test
+        azure_deployment_name: o4-old
+        azure_api_version: '2024-06-01'
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /azure/openai/deployments/gpt-new/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /azure/openai/deployments/gpt-old/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /azure/openai/deployments/o4-old/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"o4-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - start: {}
+
+  # Every model loads.
+  - http: { method: GET, path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/*/id, matches: '^(gpt_new|gpt_old|o4_old)$', count: 3 }
+        - { pointer: /data/*/status, equals: Ready }
+
+  # The health checks, one per deployment. A JSON query answers, per request, the values the
+  # pointer reaches: `[]` when the field is absent.
+  - source-query: { api: json /azure/openai/deployments/gpt-new/chat/completions /max_completion_tokens }
+    expect: { rows: [['[300]']] }
+  - source-query: { api: json /azure/openai/deployments/gpt-new/chat/completions /max_tokens }
+    expect: { rows: [['[]']] }
+  - source-query: { api: json /azure/openai/deployments/o4-old/chat/completions /max_completion_tokens }
+    expect: { rows: [['[300]']] }
+  - source-query: { api: json /azure/openai/deployments/o4-old/chat/completions /max_tokens }
+    expect: { rows: [['[]']] }
+  # Before 2024-09-01, a model that does not reason keeps `max_tokens`.
+  - source-query: { api: json /azure/openai/deployments/gpt-old/chat/completions /max_tokens }
+    expect: { rows: [['[300]']] }
+  - source-query: { api: json /azure/openai/deployments/gpt-old/chat/completions /max_completion_tokens }
+    expect: { rows: [['[]']] }

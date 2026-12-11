@@ -175,7 +175,7 @@ fn names_a_spice_mcp_server(body: &Map<String, Value>) -> bool {
 /// order, a call whose result was not sent back by a result saying so. Results at the end of an assistant message go at
 /// the start of the next user message, beside the results of the client's own calls. Other
 /// blocks, a hosted MCP server's included, are unchanged.
-pub(crate) fn replay_spice_tool_calls(body: &mut Map<String, Value>) {
+pub fn replay_spice_tool_calls(body: &mut Map<String, Value>) {
     if names_a_spice_mcp_server(body) {
         return;
     }
