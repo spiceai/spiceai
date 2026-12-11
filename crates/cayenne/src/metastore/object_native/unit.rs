@@ -280,6 +280,8 @@ impl Units {
             last_handoff: Mutex::new(None),
             keeper: AtomicBool::new(false),
             deadline: Mutex::new(None),
+            renewal_started_boot_ns: Mutex::new(None),
+            lapsed_at_boot_ns: Mutex::new(None),
         });
         by_key.retain(|_, unit| unit.strong_count() > 0);
         by_key.insert(key, Arc::downgrade(&unit));
@@ -683,6 +685,11 @@ pub(super) struct UnitLease {
     /// holds is renewed, on the boot clock, read without waiting for a
     /// renewal in flight.
     deadline: Mutex<Option<u64>>,
+    /// When the renewal in flight started, on the boot clock.
+    renewal_started_boot_ns: Mutex<Option<u64>>,
+    /// The deadline at which the members' writes were last suspended, on the
+    /// boot clock, so a resumption can say how late its renewal was.
+    lapsed_at_boot_ns: Mutex<Option<u64>>,
 }
 
 /// What to check when the writer lease cannot be reached.
@@ -714,6 +721,26 @@ fn writer_lease_unavailable_message(
             "{subject} could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops. {CHECK_THE_STATE_LOCATION} Cause: {cause}"
         )
     }
+}
+
+/// Why `subject` stops writing at its lease's deadline: the renewal in flight
+/// for `in_flight`, if any, has not landed.
+fn late_renewal_message(subject: &str, in_flight: Option<std::time::Duration>) -> String {
+    let waited = in_flight.map_or_else(String::new, |in_flight| {
+        format!(" after the renewal waited {in_flight:.1?} on the state location")
+    });
+    format!(
+        "{subject} could not renew its writer lease before it could lapse{waited}, so this instance stops writing until a renewal lands. {CHECK_THE_STATE_LOCATION}"
+    )
+}
+
+/// Why `subject` writes again: its lease renewed `late` past the deadline
+/// still naming this instance.
+fn resumed_after_late_renewal_message(subject: &str, late: Option<std::time::Duration>) -> String {
+    let late = late.map_or_else(String::new, |late| format!(" {late:.1?}"));
+    format!(
+        "{subject} writes again: its writer lease renewed{late} after it could have lapsed, and no other instance took the lease meanwhile."
+    )
 }
 
 /// What reading the lease found.
@@ -1222,19 +1249,21 @@ impl UnitLease {
         }
     }
 
-    /// Close every member's data writes the moment the lease could lapse
+    /// Suspend every member's data writes the moment the lease could lapse
     /// unless it was renewed before, however long a renewal in flight takes
     /// (the location may not answer at all). Each member's writes already
-    /// refuse past that deadline by themselves; closing them also tells the
-    /// runtime, which stops the members' change streams so the instance taking
-    /// over finds the source's consumer free.
+    /// refuse past that deadline by themselves. Only a suspension that lasts
+    /// another lease duration tells the runtime, which stops the members'
+    /// change streams so the instance taking over finds the source's consumer
+    /// free: a renewal that lands before then proves no other instance wrote.
     fn close_writes_at_deadline(self: &Arc<Self>) {
-        let unit = Arc::downgrade(self);
+        let weak = Arc::downgrade(self);
         let every = self.renew_every();
+        let grace_ns = u64::try_from(self.lease.duration().as_nanos()).unwrap_or(u64::MAX);
         tokio::spawn(async move {
             loop {
                 let deadline = {
-                    let Some(unit) = unit.upgrade() else {
+                    let Some(unit) = weak.upgrade() else {
                         break;
                     };
                     if unit.members().is_empty() {
@@ -1256,7 +1285,7 @@ impl UnitLease {
                     tokio::time::sleep(remaining.min(every)).await;
                     continue;
                 }
-                let Some(unit) = unit.upgrade() else {
+                let Some(unit) = weak.upgrade() else {
                     break;
                 };
                 // Renewed meanwhile: the deadline moved on.
@@ -1274,11 +1303,41 @@ impl UnitLease {
                 for member in unit.members() {
                     member.data_writes.suspend();
                 }
-                // The failed renewals are already logged, each with its cause.
-                tracing::debug!(
-                    "{} could not renew its writer lease before it could lapse; it stops writing until it renews",
-                    unit.subject()
-                );
+                *unit.lapsed_at_boot_ns.lock() = Some(deadline);
+                let in_flight = (*unit.renewal_started_boot_ns.lock())
+                    .zip(crate::boot_clock::now_ns())
+                    .map(|(started, now)| {
+                        std::time::Duration::from_nanos(now.saturating_sub(started))
+                    });
+                tracing::warn!("{}", late_renewal_message(&unit.subject(), in_flight));
+                drop(unit);
+                let publish_at = deadline.saturating_add(grace_ns);
+                loop {
+                    let Some(unit) = weak.upgrade() else {
+                        return;
+                    };
+                    let members = unit.members();
+                    // Resumed by a renewal, or closed by a step-down, which
+                    // tells the runtime by itself.
+                    if !members
+                        .iter()
+                        .any(|member| member.data_writes.is_suspended())
+                    {
+                        break;
+                    }
+                    // A clock that cannot be read counts as past it.
+                    let remaining =
+                        crate::boot_clock::now_ns().map_or(0, |now| publish_at.saturating_sub(now));
+                    if remaining == 0 {
+                        for member in &members {
+                            member.data_writes.publish_suspension();
+                        }
+                        break;
+                    }
+                    drop(members);
+                    drop(unit);
+                    tokio::time::sleep(std::time::Duration::from_nanos(remaining).min(every)).await;
+                }
             }
         });
     }
@@ -1358,8 +1417,9 @@ impl UnitLease {
         let unit = Arc::downgrade(self);
         let every = self.renew_every();
         tokio::spawn(async move {
+            let mut wait = every;
             loop {
-                tokio::time::sleep(every).await;
+                tokio::time::sleep(wait).await;
                 let Some(unit) = unit.upgrade() else {
                     break;
                 };
@@ -1369,19 +1429,27 @@ impl UnitLease {
                 if unit.members().is_empty() {
                     break;
                 }
-                unit.keep().await;
+                wait = if unit.keep().await {
+                    std::time::Duration::ZERO
+                } else {
+                    every
+                };
             }
         });
     }
 
-    /// One renewal: see [`Self::keep_while_open`].
-    pub(super) async fn keep(self: &Arc<Self>) {
+    /// One renewal: see [`Self::keep_while_open`]. Returns whether to renew
+    /// again at once, because the lease it holds lapses within a period.
+    pub(super) async fn keep(self: &Arc<Self>) -> bool {
         let mut held = self.held.lock().await;
         if self.units.upgrade().is_none_or(|units| units.closing()) || self.declined() {
-            return;
+            return false;
         }
         let holds = held.generation != 0;
-        let found = match self.find(&mut held, None).await {
+        *self.renewal_started_boot_ns.lock() = crate::boot_clock::now_ns();
+        let found = self.find(&mut held, None).await;
+        *self.renewal_started_boot_ns.lock() = None;
+        let found = match found {
             Ok(found) => found,
             Err(error) => {
                 // Each member's writes close at the lease's deadline by
@@ -1402,7 +1470,7 @@ impl UnitLease {
                 } else {
                     tracing::warn!("{message}");
                 }
-                return;
+                return false;
             }
         };
         // Declined while the request was in flight: hand back what it acquired
@@ -1411,7 +1479,7 @@ impl UnitLease {
             if matches!(found, Found::Holder { .. }) {
                 self.decline_held(&mut held).await;
             }
-            return;
+            return false;
         }
         match found {
             Found::Standby { holder } => {
@@ -1429,12 +1497,20 @@ impl UnitLease {
                         tracing::debug!("{error}");
                     }
                 }
+                false
             }
             Found::Holder {
                 generation,
                 fresh,
                 valid_until_boot_ns,
             } => {
+                // A renewal that landed late leaves less than a period, or
+                // nothing, before its own deadline: renew again at once rather
+                // than let the lease lapse a second time.
+                let now = crate::boot_clock::now_ns();
+                let every_ns = u64::try_from(self.renew_every().as_nanos()).unwrap_or(u64::MAX);
+                let renew_again =
+                    now.is_some_and(|now| valid_until_boot_ns.saturating_sub(now) < every_ns);
                 *self.holder.lock() = Some(self.identity().to_string());
                 match self.take_member_leases().await {
                     Ok(None) => {
@@ -1467,11 +1543,11 @@ impl UnitLease {
                             );
                         }
                         self.answer_handoff_request().await;
-                        return;
+                        return false;
                     }
                     Err(error) => {
                         tracing::warn!("{error}");
-                        return;
+                        return false;
                     }
                 }
                 if !fresh && self.written_at(generation).await {
@@ -1484,11 +1560,32 @@ impl UnitLease {
                     // A unit that still lacks members keeps its writes closed,
                     // and still answers handoff requests.
                     if self.complete(generation).await {
-                        self.open_writes(Some(valid_until_boot_ns));
+                        let suspended = self
+                            .members()
+                            .iter()
+                            .any(|member| member.data_writes.is_suspended());
+                        if suspended && now.is_none_or(|now| now >= valid_until_boot_ns) {
+                            // Landed past its own deadline: writes stay
+                            // suspended until the renewal made at once lands.
+                            *self.deadline.lock() = None;
+                        } else {
+                            self.open_writes(Some(valid_until_boot_ns));
+                            if suspended {
+                                let late = (*self.lapsed_at_boot_ns.lock())
+                                    .zip(crate::boot_clock::now_ns())
+                                    .map(|(lapsed, now)| {
+                                        std::time::Duration::from_nanos(now.saturating_sub(lapsed))
+                                    });
+                                tracing::info!(
+                                    "{}",
+                                    resumed_after_late_renewal_message(&self.subject(), late)
+                                );
+                            }
+                        }
                     }
                     drop(held);
                     self.answer_handoff_request().await;
-                    return;
+                    return renew_again;
                 }
                 // Some member is not written at this generation (a failed
                 // takeover, a member that opened as a replica, a commit whose
@@ -1499,10 +1596,10 @@ impl UnitLease {
                 } else {
                     match self.advance(&mut held, None).await {
                         Ok(Some(generation)) => generation,
-                        Ok(None) => return,
+                        Ok(None) => return false,
                         Err(error) => {
                             tracing::warn!("{error}");
-                            return;
+                            return false;
                         }
                     }
                 };
@@ -1527,6 +1624,7 @@ impl UnitLease {
                 if self.complete(generation).await {
                     self.open_writes(Some(valid_until_boot_ns));
                 }
+                renew_again
             }
         }
     }

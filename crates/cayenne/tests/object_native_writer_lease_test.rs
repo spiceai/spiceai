@@ -704,12 +704,7 @@ async fn a_writer_whose_lease_requests_recover_writes_again() {
         .insert(101, 200)
         .await
         .expect_err("past its lease's deadline, A sends no write");
-    assert!(
-        refused
-            .to_string()
-            .contains("accepts no change from this table"),
-        "{refused}"
-    );
+    assert!(refused.to_string().contains("renewal is late"), "{refused}");
 
     a.requests.clear_rules();
     let deadline = Instant::now() + LEASE * 10;
@@ -723,6 +718,66 @@ async fn a_writer_whose_lease_requests_recover_writes_again() {
         }
     }
     assert_eq!(a.count_and_sum().await, expected(1..=200));
+}
+
+/// A renewal that lands late, at the generation A already holds, refuses
+/// writes only until it lands and never tells the runtime A stopped writing,
+/// which would reload the dataset (#17390).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_renewal_at_the_same_generation_is_not_a_change_of_writer() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    a.create().await;
+    a.insert(1, 100).await.expect("A writes");
+
+    let mut writes = a
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .and_then(|catalog| catalog.writer_watch(TABLE))
+        .expect("the dataset has a writer watch");
+    assert!(*writes.borrow_and_update(), "A writes the dataset");
+    let stopped = tokio::spawn(async move {
+        while writes.changed().await.is_ok() {
+            if !*writes.borrow_and_update() {
+                return true;
+            }
+        }
+        false
+    });
+
+    // The renewal's read of the lease waits, so the renewal is late, not failed.
+    a.requests
+        .gate_reads(|path| path.as_ref().contains("/leases/"));
+    tokio::time::timeout(LEASE * 10, a.requests.wait_gated(1))
+        .await
+        .expect("a renewal reads the lease");
+    tokio::time::sleep(LEASE).await;
+    let refused = a
+        .insert(101, 200)
+        .await
+        .expect_err("past its lease's deadline, A sends no write")
+        .to_string();
+    assert!(refused.contains("renewal is late"), "{refused}");
+    assert!(!refused.contains("another Spice instance"), "{refused}");
+
+    a.requests.open_reads();
+    let deadline = Instant::now() + LEASE * 3;
+    loop {
+        match a.insert(101, 200).await {
+            Ok(()) => break,
+            Err(error) => {
+                assert!(Instant::now() < deadline, "A never wrote again: {error}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    assert_eq!(a.count_and_sum().await, expected(1..=200));
+    stopped.abort();
+    assert!(
+        !stopped.await.unwrap_or(false),
+        "a late renewal at the same generation is not a change of writer"
+    );
 }
 
 /// Batches sent to a streaming insert, one at a time, as a long-lived client
