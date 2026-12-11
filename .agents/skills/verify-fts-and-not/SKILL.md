@@ -52,7 +52,7 @@ To point it at an already-running instance, pass `--url http://host:port` instea
 
 The ids follow from the fixture: `dolphins` is in rows 1-3, `furiously` in 2, 4 and 6, `pearls` in 3-5; titles 1, 2, 3 and 6 contain `spice` or `runtime`, and 2 and 4 contain `draft`. The helper prints `dolphins NOT furiously` without checking it.
 
-A binary without the rewrite returns `0` for every `AND NOT` / leading `NOT` SQL count. The `-` form returns the expected rows either way.
+A binary without the rewrite returns no rows for every `AND NOT` query, and the term's own hits (`2,4,6`) for a leading `NOT furiously` or `-furiously`. The `a -b` forms return the expected rows either way.
 
 ## Proof
 
