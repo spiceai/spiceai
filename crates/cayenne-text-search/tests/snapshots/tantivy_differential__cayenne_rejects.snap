@@ -1,0 +1,258 @@
+---
+source: crates/cayenne-text-search/tests/tantivy_differential.rs
+expression: rejected
+---
+"target:submit-button" => Unsupported full-text query syntax: references to other columns
+"target:submit" => Unsupported full-text query syntax: references to other columns
+"cart.product_id:103" => Unsupported full-text query syntax: references to other columns
+"click AND cart.product_id:133" => Unsupported full-text query syntax: references to other columns
+"event_type:holiday-sale" => Unsupported full-text query syntax: references to other columns
+"event_type:click" => Unsupported full-text query syntax: references to other columns
+"attributes.event_type:holiday-sale" => Unsupported full-text query syntax: references to other columns
+"title:sea^20 body:whale^70" => Unsupported full-text query syntax: references to other columns
+"ip:[192.168.0.80 TO 192.168.0.100]" => Unsupported full-text query syntax: non-text field predicates
+"ip:{192.168.0.80 TO 192.168.1.100]" => Unsupported full-text query syntax: non-text field predicates
+"ip:[* TO 192.168.1.100]" => Unsupported full-text query syntax: non-text field predicates
+"ip:[* TO 192.168.1.100}" => Unsupported full-text query syntax: non-text field predicates
+"ip:192.168.0.80" => Unsupported full-text query syntax: references to other columns
+"ip:\"2001:0db8:85a3:0000:0000:8a2e:0370:7334\"" => Unsupported full-text query syntax: references to other columns
+"title:\"the Frankenstein\"" => Unsupported full-text query syntax: references to other columns
+"\"in the su\"*" => Unsupported full-text query syntax: prefix searches
+"occurred_at:\"2022-06-22T12:53:50.53Z\"" => Unsupported full-text query syntax: references to other columns
+"occurred_at:[2022-06-22T12:58:00Z TO 2022-06-23T00:00:00Z}" => Unsupported full-text query syntax: non-text field predicates
+"number.key:1" => Unsupported full-text query syntax: references to other columns
+"number.key:1.0" => Unsupported full-text query syntax: references to other columns
+"facet:/A/B" => Unsupported full-text query syntax: references to other columns
+"facet:/A" => Unsupported full-text query syntax: references to other columns
+"field: IN [val1 val2]" => Unsupported full-text query syntax: non-text field predicates
+"+text:hello +text:\"happy tax\"" => Unsupported full-text query syntax: references to other columns
+"my_field:a" => Unsupported full-text query syntax: references to other columns
+"my_field:b" => Unsupported full-text query syntax: references to other columns
+"json.k8s\\.container\\.name:prometheus" => Unsupported full-text query syntax: references to other columns
+"json.k8s.container.name:prometheus" => Unsupported full-text query syntax: references to other columns
+"json.somekey:1" => Unsupported full-text query syntax: references to other columns
+"facet:/root/branch/leaf" => Unsupported full-text query syntax: references to other columns
+"text:hello" => Unsupported full-text query syntax: references to other columns
+"title:[A TO B]" => Unsupported full-text query syntax: non-text field predicates
+"text:hello^2" => Unsupported full-text query syntax: references to other columns
+"nottokenized:\"wordone wordtwo\"" => Unsupported full-text query syntax: references to other columns
+"signed:2324" => Unsupported full-text query syntax: references to other columns
+"signed:\"22\"" => Unsupported full-text query syntax: references to other columns
+"signed:\"-2234\"" => Unsupported full-text query syntax: references to other columns
+"signed:\"-9999999999999\"" => Unsupported full-text query syntax: references to other columns
+"signed:\"a\"" => Unsupported full-text query syntax: references to other columns
+"signed:\"2a\"" => Unsupported full-text query syntax: references to other columns
+"signed:\"18446744073709551615\"" => Unsupported full-text query syntax: references to other columns
+"unsigned:\"2\"" => Unsupported full-text query syntax: references to other columns
+"unsigned:\"-2\"" => Unsupported full-text query syntax: references to other columns
+"unsigned:\"18446744073709551615\"" => Unsupported full-text query syntax: references to other columns
+"float:\"3.1\"" => Unsupported full-text query syntax: references to other columns
+"float:\"-2.4\"" => Unsupported full-text query syntax: references to other columns
+"float:\"2.1.2\"" => Unsupported full-text query syntax: references to other columns
+"float:\"2.1a\"" => Unsupported full-text query syntax: references to other columns
+"float:\"18446744073709551615.0\"" => Unsupported full-text query syntax: references to other columns
+"unsigned:2324" => Unsupported full-text query syntax: references to other columns
+"signed:-2324" => Unsupported full-text query syntax: references to other columns
+"float:2.5" => Unsupported full-text query syntax: references to other columns
+"bytes:YnVidQ==" => Unsupported full-text query syntax: references to other columns
+"bool:true" => Unsupported full-text query syntax: references to other columns
+"bytes_not_indexed:aaa" => Unsupported full-text query syntax: references to other columns
+"json.titi:hello" => Unsupported full-text query syntax: references to other columns
+"json.titi:5" => Unsupported full-text query syntax: references to other columns
+"json.titi:-5" => Unsupported full-text query syntax: references to other columns
+"json.titi:10000000000000000000" => Unsupported full-text query syntax: references to other columns
+"json.titi:-5.2" => Unsupported full-text query syntax: references to other columns
+"json.date:\"2019-10-12T07:20:50.52Z\"" => Unsupported full-text query syntax: references to other columns
+"json.titi:true" => Unsupported full-text query syntax: references to other columns
+"json_not_indexed.titi:hello" => Unsupported full-text query syntax: references to other columns
+"bytes:\"YnVidQ==\"" => Unsupported full-text query syntax: references to other columns
+"bytes:aa" => Unsupported full-text query syntax: references to other columns
+"(+title:a +title:b) title:c" => Unsupported full-text query syntax: references to other columns
+"title:toto" => Unsupported full-text query syntax: references to other columns
+"+title:toto" => Unsupported full-text query syntax: references to other columns
+"+title:toto -titi" => Unsupported full-text query syntax: references to other columns
+"-title:toto" => Unsupported full-text query syntax: references to other columns
+"title:a b" => Unsupported full-text query syntax: references to other columns
+"title:\"a b\"" => Unsupported full-text query syntax: references to other columns
+"[A TO B]" => Unsupported full-text query syntax: non-text field predicates
+"title:[a TO b]" => Unsupported full-text query syntax: non-text field predicates
+"title:{titi TO toto}" => Unsupported full-text query syntax: non-text field predicates
+"title:{* TO toto}" => Unsupported full-text query syntax: non-text field predicates
+"title:{titi TO *}" => Unsupported full-text query syntax: non-text field predicates
+"signed:{-5 TO 3}" => Unsupported full-text query syntax: non-text field predicates
+"float:{-1.5 TO 1.5}" => Unsupported full-text query syntax: non-text field predicates
+"u64_ff:[7 TO 77]" => Unsupported full-text query syntax: non-text field predicates
+"boujou:\"18446744073709551615\"" => Unsupported full-text query syntax: references to other columns
+"notindexed_text:\"18446744073709551615\"" => Unsupported full-text query syntax: references to other columns
+"title:\"happy tax payer\"" => Unsupported full-text query syntax: references to other columns
+"title:\"happy tax\"" => Unsupported full-text query syntax: references to other columns
+"unsigned:18a" => Unsupported full-text query syntax: references to other columns
+"unsigned:\"18\"" => Unsupported full-text query syntax: references to other columns
+"signed:18b" => Unsupported full-text query syntax: references to other columns
+"float:\"1.8\"" => Unsupported full-text query syntax: references to other columns
+"float:1.8a" => Unsupported full-text query syntax: references to other columns
+"bool:brie" => Unsupported full-text query syntax: references to other columns
+"bool:\"true\"" => Unsupported full-text query syntax: references to other columns
+"bool:\"false\"" => Unsupported full-text query syntax: references to other columns
+"date:18a" => Unsupported full-text query syntax: references to other columns
+"date:\"2010-11-21T09:55:06.000000000+02:00\"" => Unsupported full-text query syntax: references to other columns
+"date:\"1985-04-12T23:20:50.52Z\"" => Unsupported full-text query syntax: references to other columns
+"facet:INVALID" => Unsupported full-text query syntax: references to other columns
+"facet:\"/foo/bar\"" => Unsupported full-text query syntax: references to other columns
+"with_stop_words:the" => Unsupported full-text query syntax: references to other columns
+"title:b -title:a" => Unsupported full-text query syntax: references to other columns
+"title:b -(-title:a -title:c)" => Unsupported full-text query syntax: references to other columns
+"title:www-form-encoded" => Unsupported full-text query syntax: references to other columns
+"title:a AND title:b" => Unsupported full-text query syntax: references to other columns
+"title:a OR title:b" => Unsupported full-text query syntax: references to other columns
+"title: a" => Unsupported full-text query syntax: references to other columns
+"a\\.b:hello" => Unsupported full-text query syntax: references to other columns
+"title:\"a b~4\"~2" => Unsupported full-text query syntax: references to other columns
+"\"big bad wo\"*" => Unsupported full-text query syntax: prefix searches
+"\"wo\"*" => Unsupported full-text query syntax: prefix searches
+"\"\"*" => Unsupported full-text query syntax: prefix searches
+"title: IN [a b cd]" => Unsupported full-text query syntax: non-text field predicates
+"bytes: IN [AA== ABA= ABCD]" => Unsupported full-text query syntax: non-text field predicates
+"signed: IN [1 2 -3]" => Unsupported full-text query syntax: non-text field predicates
+"float: IN [1.1 2.2 -3.3]" => Unsupported full-text query syntax: non-text field predicates
+"title:/.*b/" => Unsupported full-text query syntax: non-text field predicates
+"title:(/.*b/ OR /.*a/)" => Unsupported full-text query syntax: non-text field predicates
+"float:/.*b/" => Unsupported full-text query syntax: non-text field predicates
+"/.*b/" => Unsupported full-text query syntax: non-text field predicates
+"title.subpath:/.*b/" => Unsupported full-text query syntax: non-text field predicates
+"title:/[A-Z*b/" => Unsupported full-text query syntax: non-text field predicates
+"left:left2 left:left1" => Unsupported full-text query syntax: references to other columns
+"hemoglobin AND year:[1970 TO 1990]" => Unsupported full-text query syntax: non-text field predicates
+"title:hello OR title:x" => Unsupported full-text query syntax: references to other columns
+"title: >a" => Unsupported full-text query syntax: non-text field predicates
+"title:>=a" => Unsupported full-text query syntax: non-text field predicates
+"title: <a" => Unsupported full-text query syntax: non-text field predicates
+"title:<=a" => Unsupported full-text query syntax: non-text field predicates
+"title:<=bsd" => Unsupported full-text query syntax: non-text field predicates
+"weight: >70" => Unsupported full-text query syntax: non-text field predicates
+"weight:>=70" => Unsupported full-text query syntax: non-text field predicates
+"weight: <70" => Unsupported full-text query syntax: non-text field predicates
+"weight:<=70" => Unsupported full-text query syntax: non-text field predicates
+"weight: >60.7" => Unsupported full-text query syntax: non-text field predicates
+"weight: <= 70" => Unsupported full-text query syntax: non-text field predicates
+"weight: <= 70.5" => Unsupported full-text query syntax: non-text field predicates
+">a" => Unsupported full-text query syntax: non-text field predicates
+">=a" => Unsupported full-text query syntax: non-text field predicates
+"<a" => Unsupported full-text query syntax: non-text field predicates
+"<=a" => Unsupported full-text query syntax: non-text field predicates
+"<=bsd" => Unsupported full-text query syntax: non-text field predicates
+"(<=42)" => Unsupported full-text query syntax: non-text field predicates
+"(<=42 )" => Unsupported full-text query syntax: non-text field predicates
+"(age:>5)" => Unsupported full-text query syntax: non-text field predicates
+"(title:bar AND age:>12)" => Unsupported full-text query syntax: references to other columns
+"field:(abc)" => Unsupported full-text query syntax: references to other columns
+"field:(+a -\"b c\")" => Unsupported full-text query syntax: references to other columns
+"field:(a AND \"b c\")" => Unsupported full-text query syntax: references to other columns
+"field:(a OR \"b c\")" => Unsupported full-text query syntax: references to other columns
+"field:(a OR (b AND c))" => Unsupported full-text query syntax: references to other columns
+"field:(a [b TO c])" => Unsupported full-text query syntax: references to other columns
+"field:(abc AND b:cde)" => Unsupported full-text query syntax: references to other columns
+"abc:toto" => Unsupported full-text query syntax: references to other columns
+"abc:\"happy tax payer\"" => Unsupported full-text query syntax: references to other columns
+"abc:'happy tax payer'" => Unsupported full-text query syntax: references to other columns
+"abc:1.1" => Unsupported full-text query syntax: references to other columns
+"a.b.c:1.1" => Unsupported full-text query syntax: references to other columns
+"a\\ b\\ c:1.1" => Unsupported full-text query syntax: references to other columns
+"abc: IN [a b c]" => Unsupported full-text query syntax: non-text field predicates
+"abc: IN [1]" => Unsupported full-text query syntax: non-text field predicates
+"abc: IN []" => Unsupported full-text query syntax: non-text field predicates
+"IN [1 2]" => Unsupported full-text query syntax: non-text field predicates
+"+abc:toto" => Unsupported full-text query syntax: references to other columns
+"+a\\+b\\+c:toto" => Unsupported full-text query syntax: references to other columns
+"(+abc:toto -titi)" => Unsupported full-text query syntax: references to other columns
+"-abc:toto" => Unsupported full-text query syntax: references to other columns
+"abc:a b" => Unsupported full-text query syntax: references to other columns
+"abc:\"a b\"" => Unsupported full-text query syntax: references to other columns
+"foo:[1 TO 5]" => Unsupported full-text query syntax: non-text field predicates
+"foo:(*A)" => Unsupported full-text query syntax: references to other columns
+"foo:(A OR B)" => Unsupported full-text query syntax: references to other columns
+"foo:(A* OR B*)" => Unsupported full-text query syntax: references to other columns
+"foo:(*A OR *B)" => Unsupported full-text query syntax: references to other columns
+"foo:(/A.*/)" => Unsupported full-text query syntax: non-text field predicates
+"foo:(/A.*/ OR /B.*/)" => Unsupported full-text query syntax: non-text field predicates
+"[1 TO 5]" => Unsupported full-text query syntax: non-text field predicates
+"foo:{a TO z}" => Unsupported full-text query syntax: non-text field predicates
+"foo:[1 TO toto}" => Unsupported full-text query syntax: non-text field predicates
+"foo:[* TO toto}" => Unsupported full-text query syntax: non-text field predicates
+"foo:[1 TO *}" => Unsupported full-text query syntax: non-text field predicates
+"1.2.foo.bar:[1.1 TO *}" => Unsupported full-text query syntax: non-text field predicates
+"foo:\"a b\"~300" => Unsupported full-text query syntax: references to other columns
+"\"a b\"*" => Unsupported full-text query syntax: prefix searches
+"\"a\"*" => Unsupported full-text query syntax: prefix searches
+"foo:\"a b\"*" => Unsupported full-text query syntax: references to other columns
+"foo:\"a\"*" => Unsupported full-text query syntax: references to other columns
+"foo:\"\"*" => Unsupported full-text query syntax: references to other columns
+"a:*" => Unsupported full-text query syntax: non-text field predicates
+"a: *" => Unsupported full-text query syntax: non-text field predicates
+"(hello AND toto:*) OR happy" => Unsupported full-text query syntax: non-text field predicates
+"(a:*)" => Unsupported full-text query syntax: non-text field predicates
+"a:b*" => Unsupported full-text query syntax: references to other columns
+"a:*b" => Unsupported full-text query syntax: references to other columns
+"a:*def*" => Unsupported full-text query syntax: references to other columns
+"myfield:\"hello\\\"happy\\'tax\"" => Unsupported full-text query syntax: references to other columns
+"myfield:'hello\\\"happy\\'tax'" => Unsupported full-text query syntax: references to other columns
+"field : a" => Unsupported full-text query syntax: references to other columns
+"field:    a" => Unsupported full-text query syntax: references to other columns
+"field         :a" => Unsupported full-text query syntax: references to other columns
+"field : 'happy tax payer' AND other_field  : 1" => Unsupported full-text query syntax: references to other columns
+"body:[192.168.0.80 TO 192.168.0.100]" => Unsupported full-text query syntax: non-text field predicates
+"body:{192.168.0.80 TO 192.168.1.100]" => Unsupported full-text query syntax: non-text field predicates
+"body:[* TO 192.168.1.100]" => Unsupported full-text query syntax: non-text field predicates
+"body:[* TO 192.168.1.100}" => Unsupported full-text query syntax: non-text field predicates
+"body:[2022-06-22T12:58:00Z TO 2022-06-23T00:00:00Z}" => Unsupported full-text query syntax: non-text field predicates
+"body: IN [val1 val2]" => Unsupported full-text query syntax: non-text field predicates
+"body:[A TO B]" => Unsupported full-text query syntax: non-text field predicates
+"body:[a TO b]" => Unsupported full-text query syntax: non-text field predicates
+"body:{titi TO toto}" => Unsupported full-text query syntax: non-text field predicates
+"body:{* TO toto}" => Unsupported full-text query syntax: non-text field predicates
+"body:{titi TO *}" => Unsupported full-text query syntax: non-text field predicates
+"body:{-5 TO 3}" => Unsupported full-text query syntax: non-text field predicates
+"body:{-1.5 TO 1.5}" => Unsupported full-text query syntax: non-text field predicates
+"body:[7 TO 77]" => Unsupported full-text query syntax: non-text field predicates
+"body: IN [a b cd]" => Unsupported full-text query syntax: non-text field predicates
+"body: IN [AA== ABA= ABCD]" => Unsupported full-text query syntax: non-text field predicates
+"body: IN [1 2 -3]" => Unsupported full-text query syntax: non-text field predicates
+"body: IN [1.1 2.2 -3.3]" => Unsupported full-text query syntax: non-text field predicates
+"body:/.*b/" => Unsupported full-text query syntax: non-text field predicates
+"body:(/.*b/ OR /.*a/)" => Unsupported full-text query syntax: non-text field predicates
+"body:/[A-Z*b/" => Unsupported full-text query syntax: non-text field predicates
+"hemoglobin AND body:[1970 TO 1990]" => Unsupported full-text query syntax: non-text field predicates
+"body: >a" => Unsupported full-text query syntax: non-text field predicates
+"body:>=a" => Unsupported full-text query syntax: non-text field predicates
+"body: <a" => Unsupported full-text query syntax: non-text field predicates
+"body:<=a" => Unsupported full-text query syntax: non-text field predicates
+"body:<=bsd" => Unsupported full-text query syntax: non-text field predicates
+"body: >70" => Unsupported full-text query syntax: non-text field predicates
+"body:>=70" => Unsupported full-text query syntax: non-text field predicates
+"body: <70" => Unsupported full-text query syntax: non-text field predicates
+"body:<=70" => Unsupported full-text query syntax: non-text field predicates
+"body: >60.7" => Unsupported full-text query syntax: non-text field predicates
+"body: <= 70" => Unsupported full-text query syntax: non-text field predicates
+"body: <= 70.5" => Unsupported full-text query syntax: non-text field predicates
+"(body:>5)" => Unsupported full-text query syntax: non-text field predicates
+"(body:bar AND body:>12)" => Unsupported full-text query syntax: non-text field predicates
+"body:(a [b TO c])" => Unsupported full-text query syntax: non-text field predicates
+"a\\ b\\ body:1.1" => Unsupported full-text query syntax: references to other columns
+"body: IN [a b c]" => Unsupported full-text query syntax: non-text field predicates
+"body: IN [1]" => Unsupported full-text query syntax: non-text field predicates
+"body: IN []" => Unsupported full-text query syntax: non-text field predicates
+"+a\\+b\\+body:toto" => Unsupported full-text query syntax: references to other columns
+"body:[1 TO 5]" => Unsupported full-text query syntax: non-text field predicates
+"body:(/A.*/)" => Unsupported full-text query syntax: non-text field predicates
+"body:(/A.*/ OR /B.*/)" => Unsupported full-text query syntax: non-text field predicates
+"body:{a TO z}" => Unsupported full-text query syntax: non-text field predicates
+"body:[1 TO toto}" => Unsupported full-text query syntax: non-text field predicates
+"body:[* TO toto}" => Unsupported full-text query syntax: non-text field predicates
+"body:[1 TO *}" => Unsupported full-text query syntax: non-text field predicates
+"body:\"a b\"*" => Unsupported full-text query syntax: prefix searches
+"body:\"a\"*" => Unsupported full-text query syntax: prefix searches
+"body:\"\"*" => Unsupported full-text query syntax: prefix searches
+"body:*" => Unsupported full-text query syntax: non-text field predicates
+"body: *" => Unsupported full-text query syntax: non-text field predicates
+"(hello AND body:*) OR happy" => Unsupported full-text query syntax: non-text field predicates
+"(body:*)" => Unsupported full-text query syntax: non-text field predicates
