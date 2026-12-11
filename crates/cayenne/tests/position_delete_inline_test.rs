@@ -45,6 +45,7 @@ test_on_data_store!(no_pk_delete_spans_inline_and_file_rows);
 test_on_data_store!(no_pk_position_delete_replaces_the_earlier_vector_of_its_file);
 test_on_data_store!(no_pk_full_rewrite_removes_the_vector_files_it_clears);
 test_on_data_store!(no_pk_mutations_match_a_row_model);
+test_on_data_store!(one_segment_limit_checkpoints_the_second_inline_write);
 
 /// One stored row: `(id, grp, val)`.
 type Row = (i64, Option<String>, Option<i64>);
@@ -651,5 +652,51 @@ async fn no_pk_mutations_match_a_row_model(fixture: common::TestFixture) -> Test
         deletes_meeting_inline_rows > 0 && deletes_meeting_file_rows > 0,
         "the deletes must meet both inline and file rows: {deletes_meeting_inline_rows} met inline rows, {deletes_meeting_file_rows} met files"
     );
+    Ok(())
+}
+
+/// With `inline_flush_max_segments = 1` and a byte limit far above the writes, the
+/// second small inline append makes two entries, which is pressure: the write path
+/// must checkpoint them to a data file then, not after the byte-derived row count.
+async fn one_segment_limit_checkpoints_the_second_inline_write(
+    fixture: common::TestFixture,
+) -> TestResult {
+    let (table, ctx, table_id) = create_table(
+        &fixture,
+        "one_segment",
+        VortexConfig {
+            compaction_background_interval_ms: 0,
+            inline_flush_max_segments: 1,
+            inline_flush_max_bytes: 1 << 40,
+            ..VortexConfig::default()
+        },
+    )
+    .await?;
+    let first = [row(1, Some("a"), Some(10)), row(2, Some("b"), Some(20))];
+    let second = [row(3, Some("c"), Some(30)), row(4, None, None)];
+    common::insert_batch(&table, batch(&first)).await?;
+    assert_eq!(
+        fixture.catalog.get_inlined_data_count(&table_id).await?,
+        2,
+        "one entry is within the segment limit and stays inline"
+    );
+    assert_eq!(stored_files(&fixture, &table).await?.0, []);
+
+    common::insert_batch(&table, batch(&second)).await?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while fixture.catalog.get_inlined_data_count(&table_id).await? != 0 {
+        if std::time::Instant::now() >= deadline {
+            return Err("two inline entries over a one-segment limit were not checkpointed".into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        stored_files(&fixture, &table).await?.0.len(),
+        1,
+        "the checkpoint wrote one data file"
+    );
+    let mut expected = first.to_vec();
+    expected.extend(second);
+    assert_eq!(rows(&ctx, "one_segment").await?, expected);
     Ok(())
 }

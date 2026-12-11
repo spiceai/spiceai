@@ -1360,6 +1360,22 @@ fn inline_memtable_pressure_with_thresholds(
     None
 }
 
+/// Cached inline row count below which no memtable-pressure limit can be
+/// reached, so the checkpoint check may skip the catalog read. Every commit adds
+/// at least one row, at most one entry and at most `inline_max_bytes` of IPC, so
+/// the bound is the smallest of the row limit, the segment limit plus one, and
+/// the byte limit in commits. A bound of 0 never skips.
+#[must_use]
+fn inline_checkpoint_safe_skip_rows(
+    max_bytes: i64,
+    inline_max_bytes: i64,
+    max_rows: i64,
+    max_segments: i64,
+) -> i64 {
+    let by_bytes = (max_bytes / inline_max_bytes.max(1)).max(1);
+    by_bytes.min(max_rows).min(max_segments.saturating_add(1))
+}
+
 /// Most bytes of rows a write of a partitioned table holds, reserved from the
 /// session's memory pool, for keys that arrive while each of its open files
 /// belongs to another key. A partitioned write keeps one file open per encode
@@ -50521,20 +50537,10 @@ impl CayenneTableProvider {
         // `clear_staging_dir`, `ensure_no_incomplete_write`, and the
         // compaction trigger.
         //
-        // Why the threshold is `inline_flush_max_bytes / inline_max_bytes`
-        // (runtime values derived from `DEFAULT_INLINE_FLUSH_MAX_BYTES`,
-        // `DEFAULT_INLINE_FLUSH_MAX_SEGMENTS`, `DEFAULT_INLINE_FLUSH_MAX_ROWS`,
-        // and `DEFAULT_INLINE_MAX_BYTES`): every inline-write commit adds at
-        // most 1 inline entry, with
-        // at most `inline_max_bytes` of IPC payload and at most
-        // `inline_max_rows` rows.
-        // Cached `inlined_row_count` ≥ number of commits (each commit
-        // contributes ≥ 1 row). So:
-        //   - commits ≤ cached_rows
-        //   - entries  ≤ commits          ≤ cached_rows < INLINE_FLUSH_MAX_SEGMENTS
-        //   - bytes    ≤ commits·max_ipc  ≤ cached_rows·max_ipc < INLINE_FLUSH_MAX_BYTES
-        // when `cached_rows < INLINE_FLUSH_MAX_BYTES / INLINE_MAX_BYTES`.
-        // The bytes bound usually dominates the safe-skip region.
+        // The skip bound is `inline_checkpoint_safe_skip_rows`: below it, no
+        // configured limit (rows, segments, bytes) can have been reached, because
+        // each inline commit adds at least one row and at most one entry of at
+        // most `inline_max_bytes`.
         //
         // For workloads with many small rows per commit (typical CDC: a
         // single row per envelope) this skips the catalog for the entire
@@ -50553,8 +50559,12 @@ impl CayenneTableProvider {
         let inline_max_bytes_i64 = i64::try_from(self.context.inline_max_bytes())
             .unwrap_or(i64::MAX)
             .max(1);
-        let safe_skip_threshold: i64 =
-            (self.context.inline_flush_max_bytes() / inline_max_bytes_i64).max(1);
+        let safe_skip_threshold = inline_checkpoint_safe_skip_rows(
+            self.context.inline_flush_max_bytes(),
+            inline_max_bytes_i64,
+            self.context.inline_flush_max_rows(),
+            self.context.inline_flush_max_segments(),
+        );
         if cached_rows < safe_skip_threshold && !reclaim_tombstones {
             return Ok(());
         }
@@ -64615,6 +64625,37 @@ mod tests {
         };
 
         assert_eq!(inline_memtable_pressure(stats), None);
+    }
+
+    #[test]
+    fn inline_checkpoint_safe_skip_rows_is_the_smallest_limit() {
+        // Bytes dominate: 1 GiB / 1 MiB = 1024 rows, under the row and segment limits.
+        assert_eq!(
+            inline_checkpoint_safe_skip_rows(1 << 30, 1 << 20, 1_000_000, 1_000_000),
+            1024
+        );
+        // One allowed segment: a second entry is pressure, so only 1 row may skip.
+        assert_eq!(
+            inline_checkpoint_safe_skip_rows(1 << 30, 1 << 20, 1_000_000, 1),
+            2
+        );
+        // A row limit under the others.
+        assert_eq!(
+            inline_checkpoint_safe_skip_rows(1 << 30, 1 << 20, 100, 1_000_000),
+            100
+        );
+        // Zero row limit: every cached count is pressure, so nothing skips.
+        assert_eq!(inline_checkpoint_safe_skip_rows(1 << 30, 1 << 20, 0, 5), 0);
+        // Zero segment limit: any entry is pressure; only an empty corpus skips.
+        assert_eq!(
+            inline_checkpoint_safe_skip_rows(1 << 30, 1 << 20, 1_000_000, 0),
+            1
+        );
+        // A byte limit under one commit still skips an empty corpus, and no overflow.
+        assert_eq!(
+            inline_checkpoint_safe_skip_rows(10, 1 << 20, i64::MAX, i64::MAX),
+            1
+        );
     }
 
     #[test]
