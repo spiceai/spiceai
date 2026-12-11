@@ -2357,11 +2357,13 @@ impl SharedSource {
     }
 }
 
-/// Logged when a dataset stops consuming its replication slot because another
-/// Spice instance writes it now ([`crate::cdc::release_dataset`]).
+/// Logged when a dataset stops consuming its replication slot because this instance
+/// no longer writes it ([`crate::cdc::release_dataset`]): another instance took it
+/// over, or this instance's writer lease lapsed before it could renew it. The two
+/// look the same here, so the message names both.
 fn released_member_message(dataset: &str, slot: &str) -> String {
     format!(
-        "Dataset '{dataset}' stopped consuming PostgreSQL replication slot '{slot}', because another Spice instance writes it now; that instance resumes the slot from the last saved change."
+        "Dataset '{dataset}' stopped consuming PostgreSQL replication slot '{slot}', because this instance no longer writes it: another Spice instance took it over, or this instance could not renew its writer lease in the state location in time. The instance that writes it next resumes the slot from the last saved change."
     )
 }
 
@@ -3435,6 +3437,31 @@ fn finish_pump(source: &Arc<SharedSource>) {
     }
 }
 
+/// The longest [`close_replication`] waits. Longer than the client's own wait
+/// for the server to answer the end of the stream, so it cuts short only a
+/// client stuck before that wait, such as on a write the source does not accept.
+const CLOSE_REPLICATION_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// End `client`'s replication stream and wait until the server has released the
+/// slot, so that the next `START_REPLICATION`, the drop of a disposable slot, or
+/// an operator's `pg_drop_replication_slot` after Spice stops does not find the
+/// slot still held by this connection's walsender. Bounded, so a source that
+/// does not answer cannot stall a reconnect or shutdown: the connection is then
+/// cut, and its walsender releases the slot when it notices.
+async fn close_replication(mut client: ReplicationClient, slot_name: &str) {
+    if tokio::time::timeout(CLOSE_REPLICATION_BUDGET, client.shutdown())
+        .await
+        .is_err()
+    {
+        client.abort();
+        tracing::debug!(
+            slot = %slot_name,
+            "timed out after {}s waiting for the replication connection to close; closed it",
+            CLOSE_REPLICATION_BUDGET.as_secs(),
+        );
+    }
+}
+
 /// State what removes the shared slot, and drop it when the pump stops for runtime
 /// shutdown and no member needs it to survive.
 ///
@@ -3615,7 +3642,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
         // `ReplicationClient::connect` only spawns a worker — `START_REPLICATION`
         // runs inside it, so the refusal always arrives through `recv`, with that
         // connection still live. `PostgreSQL` refuses to drop a slot an active
-        // walsender holds, and the client is dropped when the recv loop exits, so
+        // walsender holds, and the client is closed when the recv loop exits, so
         // this is the first point at which the drop can succeed.
         if let Some(refused_generation) = unusable_slot_generation.take() {
             disconnect_at.get_or_insert_with(std::time::Instant::now);
@@ -3773,19 +3800,19 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
 
         'recv: loop {
             if crate::cdc::shutdown_epoch() != shutdown_epoch {
-                // Drop the client now (releasing the walsender + slot) rather
-                // than at process exit — the graceful-shutdown drain phase
-                // can hold the process alive for tens of seconds.
                 tracing::info!(
                     slot = %slot_name,
                     "runtime shutdown; releasing shared replication connection and slot"
                 );
-                drop(client);
+                // End the stream now rather than at process exit — the
+                // graceful-shutdown drain phase can hold the process alive for
+                // tens of seconds — and wait for the server only after the
+                // position write, which must not wait on the source.
+                client.stop();
                 publish_idle_positions(&source);
                 finish_pump(&source);
                 write_published_positions(&source).await;
-                // After `drop(client)`: Postgres refuses to drop a slot its
-                // walsender still holds.
+                close_replication(client, &slot_name).await;
                 drop_slot_if_ephemeral(&source).await;
                 return;
             }
@@ -3802,10 +3829,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                     slot = %slot_name,
                     "all members detached; shutting down shared replication stream"
                 );
-                // Drop the connection first: `PostgreSQL` refuses to drop a slot an
-                // active walsender still holds, and this exit is the one that still
-                // has one open.
-                drop(client);
+                close_replication(client, &slot_name).await;
                 drop_slot_if_ephemeral(&source).await;
                 return;
             }
@@ -3896,7 +3920,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                     // the reconnect loop, which replaces it *before* connecting
                     // again — the replacement cannot happen here, because this
                     // connection's walsender must be gone first and `client` is
-                    // dropped when this loop exits. Reconnecting without replacing
+                    // closed when this loop exits. Reconnecting without replacing
                     // would ask the same dead slot for changes forever.
                     if resilience::is_slot_unusable(&e) {
                         unusable_slot_generation = Some(connection_generation);
@@ -4224,8 +4248,10 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
         // change). On membership change the backoff was just reset by the
         // successful connect, so the wait is the minimal initial delay.
         // Mark the drop so the next successful connect can attribute the
-        // disconnected duration (this wait + reconnect handshake).
+        // disconnected duration (closing the connection, this wait, and the
+        // reconnect handshake).
         disconnect_at = Some(std::time::Instant::now());
+        close_replication(client, &slot_name).await;
         crate::cdc::until_shutdown(shutdown_epoch, backoff.wait()).await;
     } // end 'reconnect
 
@@ -4851,7 +4877,7 @@ mod tests {
     fn a_released_member_departs_without_a_stall() {
         assert_eq!(
             super::released_member_message("orders", "spice_orders_ab12"),
-            "Dataset 'orders' stopped consuming PostgreSQL replication slot 'spice_orders_ab12', because another Spice instance writes it now; that instance resumes the slot from the last saved change."
+            "Dataset 'orders' stopped consuming PostgreSQL replication slot 'spice_orders_ab12', because this instance no longer writes it: another Spice instance took it over, or this instance could not renew its writer lease in the state location in time. The instance that writes it next resumes the slot from the last saved change."
         );
         let dataset = "released_member_departs_without_a_stall";
         assert!(

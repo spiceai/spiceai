@@ -15,19 +15,25 @@ limitations under the License.
 #![allow(clippy::missing_panics_doc)]
 #![allow(clippy::doc_markdown)]
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::{array::RecordBatch, datatypes::SchemaRef};
+use arrow::{
+    array::RecordBatch,
+    datatypes::{Schema, SchemaRef},
+};
 use async_trait::async_trait;
 use datafusion::{
     common::Column,
     execution::{SendableRecordBatchStream, runtime_env::RuntimeEnv},
 };
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use snafu::{ResultExt, Snafu};
 
-use crate::{SEARCH_SCORE_COLUMN_NAME, SEARCH_VALUE_COLUMN_NAME, VectorSearchGenerationResult};
+use crate::{
+    SEARCH_SCORE_COLUMN_NAME, SEARCH_VALUE_COLUMN_NAME, VectorSearchGenerationResult,
+    ordered_object::OrderedJsonObject,
+};
 
 pub mod reciprocal_rank;
 
@@ -103,6 +109,15 @@ pub trait CandidateAggregation: Sync + Send {
     ) -> Result<AggregationResult>;
 }
 
+/// Whether a row's JSON names a column whose value is NULL.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Nulls {
+    /// The column is written as `null`.
+    Written,
+    /// The column is left out of the row.
+    Omitted,
+}
+
 pub struct AggregationResult {
     pub data: SendableRecordBatchStream,
 
@@ -113,17 +128,18 @@ pub struct AggregationResult {
     /// Note: This does not include the [`SEARCH_SCORE_COLUMN_NAME`] column.
     pub data_columns: Vec<String>,
 
-    /// Map of underlying table column (which may not be in `data_columns`, but the underlying table)
-    /// to all the columns in `data` that derived from it.
+    /// Each underlying table column searched (which may not be in `data_columns`, but the
+    /// underlying table), with all the columns in `data` that derived from it, in the order a
+    /// result lists them: the derived columns in the order their candidates were generated.
     ///
     /// Example
     /// ```json
-    /// {
-    ///   "body": ["body_fts", "body_similarity"]
-    /// }
+    /// [
+    ///   ["body", ["body_similarity", "body_fts"]]
+    /// ]
     /// ```
     /// Note: `"body"` need not be in `data_columns`.
-    pub matches: HashMap<String, Vec<String>>,
+    pub matches: Vec<(String, Vec<String>)>,
 }
 
 impl std::fmt::Debug for AggregationResult {
@@ -150,8 +166,7 @@ fn from_single_input(
 
     // Results from [`super::generation::CandidateGeneration::search`] outputs the matches as the
     // `SEARCH_VALUE_COLUMN_NAME` column, so we directly know the mapping.
-    let mut matches = HashMap::new();
-    matches.insert(derived_column, vec![SEARCH_VALUE_COLUMN_NAME.to_string()]);
+    let matches = vec![(derived_column, vec![SEARCH_VALUE_COLUMN_NAME.to_string()])];
 
     // All remaining columns in the data are considered additional columns.
     let data_columns: Vec<_> = data
@@ -179,13 +194,24 @@ fn from_single_input(
 }
 
 impl AggregationResult {
-    /// Returns a row-based JSON representation of the primary key column(s) in a [`RecordBatch`].
-    pub fn primary_key_json(&self, rb: &RecordBatch) -> Result<Vec<HashMap<String, Value>>> {
-        self.columns_as_json(rb, &self.primary_key)
+    /// Orders [`Self::matches`] by the position of each searched column in `schema`, the
+    /// searched table's schema, so every result lists its matches in the table's column order.
+    /// A column `schema` does not name goes last, keeping the order it had.
+    pub fn order_matches_by_columns_of(&mut self, schema: &Schema) {
+        self.matches
+            .sort_by_key(|(column, _)| schema.index_of(column).unwrap_or(usize::MAX));
     }
 
-    /// Returns a row-based JSON representation of the data columns in a [`RecordBatch`].
-    pub fn data_json(&self, rb: &RecordBatch) -> Result<Vec<HashMap<String, Value>>> {
+    /// Returns a row-based JSON representation of the primary key column(s) in a [`RecordBatch`],
+    /// with each row's keys in primary-key column order. A NULL key component is written as
+    /// `null`, so every row names every key column.
+    pub fn primary_key_json(&self, rb: &RecordBatch) -> Result<Vec<OrderedJsonObject>> {
+        Self::columns_as_rows(rb, &self.primary_key, Nulls::Written)
+    }
+
+    /// Returns a row-based JSON representation of the data columns in a [`RecordBatch`], with
+    /// each row's keys in `data_columns` order.
+    pub fn data_json(&self, rb: &RecordBatch) -> Result<Vec<OrderedJsonObject>> {
         self.columns_as_json(rb, &self.data_columns)
     }
 
@@ -213,12 +239,23 @@ impl AggregationResult {
         }
     }
 
-    /// Converts a subset of columns from a [`RecordBatch`] into a row-based JSON representation.
+    /// Converts a subset of columns from a [`RecordBatch`] into a row-based JSON representation,
+    /// with each row's keys in the order of `cols`. A NULL value is left out of its row.
     pub fn columns_as_json(
         &self,
         rb: &RecordBatch,
         cols: &[String],
-    ) -> Result<Vec<HashMap<String, Value>>> {
+    ) -> Result<Vec<OrderedJsonObject>> {
+        Self::columns_as_rows(rb, cols, Nulls::Omitted)
+    }
+
+    /// Converts a subset of columns from a [`RecordBatch`] into one `M` per row. The JSON writer
+    /// emits each row's keys in the order of `cols`, which an order-preserving `M` keeps.
+    fn columns_as_rows<M: DeserializeOwned>(
+        rb: &RecordBatch,
+        cols: &[String],
+        nulls: Nulls,
+    ) -> Result<Vec<M>> {
         let idx = cols
             .iter()
             .filter_map(|c| {
@@ -232,9 +269,19 @@ impl AggregationResult {
             .boxed()
             .context(InconsistentAggregationResultSnafu)?;
 
-        let str = write_to_json_string(&[rb]).context(InconsistentAggregationResultSnafu)?;
+        let mut writer = arrow_json::WriterBuilder::new()
+            .with_explicit_nulls(nulls == Nulls::Written)
+            .build::<_, arrow_json::writer::JsonArray>(Vec::new());
+        writer
+            .write(&rb)
+            .boxed()
+            .context(InconsistentAggregationResultSnafu)?;
+        writer
+            .finish()
+            .boxed()
+            .context(InconsistentAggregationResultSnafu)?;
 
-        serde_json::from_str(&str)
+        serde_json::from_slice(&writer.into_inner())
             .boxed()
             .context(InconsistentAggregationResultSnafu)
     }
@@ -245,7 +292,7 @@ impl AggregationResult {
         json!({
             "primary_key_columns": self.primary_key,
             "additional_columns": self.data_columns,
-            "queried_columns": self.matches.keys().collect::<Vec<_>>()
+            "queried_columns": self.matches.iter().map(|(column, _)| column).collect::<Vec<_>>()
         })
     }
 }

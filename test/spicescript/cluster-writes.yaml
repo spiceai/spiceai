@@ -1,0 +1,80 @@
+name: cluster-writes
+duration: 95s
+description: >
+  Writes through a scheduler with two executors. A scheduler refuses SQL and
+  Flight writes to a dataset whose writes go only to its acceleration, since
+  no query would return them. A Flight `DoPut` to a partitioned write-through
+  acceleration reaches PostgreSQL and the next refresh brings the rows back,
+  also after a scheduler restart, which still reads every row and accepts
+  INSERT. A partitioned acceleration that falls back to its source on zero
+  results returns a row once, not once per executor. (Iceberg DDL tables in
+  a cluster: known-failing/cluster-sql/cluster-ice-ddl.yaml.)
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-writes
+  datasets:
+    - from: postgres:public.acc
+      name: acc_only
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration, partition_by: ['bucket(4, id)'] }
+    - from: postgres:public.wt
+      name: wt
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 2s, write_mode: write_through, partition_by: ['bucket(4, id)'] }
+    # Loaded with half the source's rows, so a lookup of the other half falls back to the source.
+    - from: postgres:public.fb
+      name: fb
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_sql: 'SELECT * FROM fb WHERE id <= 500', on_zero_results: use_source, partition_by: ['bucket(4, id)'] }
+defaults:
+  cluster: { executors: 2 }
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE acc (id bigint PRIMARY KEY, v text NOT NULL);
+        INSERT INTO acc SELECT i, 'acc ' || i FROM generate_series(1, 100) i;
+        CREATE TABLE wt (id bigint PRIMARY KEY, v text NOT NULL);
+        INSERT INTO wt SELECT i, 'wt ' || i FROM generate_series(1, 100) i;
+        CREATE TABLE fb (id bigint PRIMARY KEY, v text NOT NULL);
+        INSERT INTO fb SELECT i, 'fb ' || i FROM generate_series(1, 1000) i;
+  - start: {}
+  - query: SELECT * FROM acc_only
+    oracle-sql: SELECT * FROM acc
+
+  # Writes that would go only to the scheduler's acceleration are refused, and change nothing.
+  - spice-exec: INSERT INTO acc_only VALUES (101, 'acc 101')
+    expect-error: true
+  - flight-put: { dataset: acc_only, rows: [[102, 'acc 102']] }
+    expect-error: true
+  - query: SELECT * FROM acc_only
+    oracle-sql: SELECT * FROM acc
+
+  # A DoPut to a write-through acceleration writes to PostgreSQL; the refresh brings it back.
+  - flight-put: { dataset: wt, rows: [[201, 'put 201'], [202, 'put 202'], [203, 'put 203']] }
+  - source-query: { src: "SELECT id, v FROM wt WHERE id > 200" }
+    expect: { rows: [['201', 'put 201'], ['202', 'put 202'], ['203', 'put 203']] }
+  - query: SELECT * FROM wt
+    eventually: 30s
+
+  # After a scheduler restart it still reads every row and accepts INSERT.
+  - restart: {}
+  - query: SELECT * FROM wt
+    eventually: 60s
+  - spice-exec: INSERT INTO wt VALUES (301, 'insert 301')
+  - source-query: { src: "SELECT id, v FROM wt WHERE id > 300" }
+    expect: { rows: [['301', 'insert 301']] }
+  - query: SELECT * FROM wt
+    eventually: 30s
+
+  # The fallback to the source reads each row once.
+  - query: SELECT * FROM fb WHERE id = 900
+  - query: SELECT count(*) AS n FROM fb WHERE id = 900

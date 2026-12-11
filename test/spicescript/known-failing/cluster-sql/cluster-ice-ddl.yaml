@@ -1,0 +1,50 @@
+name: cluster-ice-ddl
+duration: 79s
+description: >
+  On a scheduler with two executors, a table created over an Iceberg catalog
+  with a partitioned Cayenne acceleration returns each row once after an
+  `INSERT … UNION ALL`, as DuckDB reads the same table. After
+  `CREATE TABLE IF NOT EXISTS` on that existing table, the scheduler returns
+  the rows of some partitions twice (9 rows instead of 6).
+
+sources:
+  lake: { kind: iceberg }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-ice-ddl
+  catalogs:
+    - from: 'iceberg:${sources.lake.catalog}/v1/namespaces'
+      name: ice
+      access: read_write_create
+      include: ['${sources.lake.namespace}.*']
+      params: ${sources.lake.params}
+
+defaults:
+  cluster: { executors: 2 }
+  expect: { oracle: lake }
+
+steps:
+  - start: {}
+  - spice-exec: >-
+      CREATE TABLE ice.${sources.lake.namespace}.p (id BIGINT, k VARCHAR, v BIGINT)
+      WITH ("acceleration.engine" = 'cayenne', "acceleration.mode" = 'file') PARTITION BY (k)
+  - spice-exec: >-
+      INSERT INTO ice.${sources.lake.namespace}.p
+      SELECT * FROM (VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)) AS x(id, k, v)
+      UNION ALL
+      SELECT * FROM (VALUES (4, 'a', 40), (5, 'b', 50), (6, 'd', 60)) AS y(id, k, v)
+  - query: SELECT id, k, v FROM ice.${sources.lake.namespace}.p
+    oracle-sql: SELECT id, k, v FROM p
+    eventually: 30s
+
+  # The same CREATE on the existing table must leave each row read once.
+  - spice-exec: >-
+      CREATE TABLE IF NOT EXISTS ice.${sources.lake.namespace}.p (id BIGINT, k VARCHAR, v BIGINT)
+      WITH ("acceleration.engine" = 'cayenne', "acceleration.mode" = 'file') PARTITION BY (k)
+  - query: SELECT id, k, v FROM ice.${sources.lake.namespace}.p
+    oracle-sql: SELECT id, k, v FROM p
+    eventually: 30s
+  - query: SELECT count(*) AS n FROM ice.${sources.lake.namespace}.p
+    expect: { rows: [['6']] }

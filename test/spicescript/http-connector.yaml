@@ -29,6 +29,8 @@ description: >
   loopback endpoint reached by name loads through a redirect within its
   origin. A Databricks service principal's and a Google service account's
   token request stay on their token endpoint's origin too.
+  An origin request carries the W3C `traceparent` of the query that caused
+  it, unless the dataset sets its own `traceparent`, which is sent as written.
 
 sources:
   api: { kind: mock-http }
@@ -179,6 +181,16 @@ spicepod:
         json_pointer: /data/items
         graphql_auth_header: X-Api-Key
         graphql_auth_token: k3y
+    - from: ${sources.api.url}/traced
+      name: traced
+      params: { file_format: json, allowed_request_paths: /x, response_cache_max_size_bytes: '0' }
+    - from: ${sources.api.url}/pinned
+      name: pinned
+      params:
+        file_format: json
+        allowed_request_paths: /x
+        http_headers: 'traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01'
+        response_cache_max_size_bytes: '0'
     - from: ${sources.api.url}/files/items.csv
       name: items_deferred
       params: { file_format: csv }
@@ -691,3 +703,25 @@ steps:
     expect: { status: 400, headers: { server-timing: 'total;dur=' } }
   - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain, spice-trace-id: 4bf92f3577b34da6a3ce929d0e0e4736 }, body: SELECT 1 }
     expect: { status: 200, headers: { spice-trace-id: 4bf92f3577b34da6a3ce929d0e0e4736 } }
+
+  # The origin request joins the caller's trace: it carries the caller's
+  # `traceparent`. A `traceparent` the dataset sets is sent as written, and
+  # the caller's is not added beside it.
+  - source-exec:
+      api:
+        - |
+          path: /traced/x
+          headers: { content-type: application/json }
+          body: '[{"t": 1}]'
+        - |
+          path: /pinned/x
+          headers: { content-type: application/json }
+          body: '[{"p": 1}]'
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain, traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 }, body: "SELECT content FROM traced WHERE request_path = '/x'" }
+    expect: { status: 200, body-contains: '\"t\":1' }
+  - source-query: { api: header /traced/x traceparent }
+    expect: { rows: [[00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01]] }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain, traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 }, body: "SELECT content FROM pinned WHERE request_path = '/x'" }
+    expect: { status: 200, body-contains: '\"p\":1' }
+  - source-query: { api: header /pinned/x traceparent }
+    expect: { rows: [[00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01]] }

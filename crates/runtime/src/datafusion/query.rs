@@ -301,6 +301,9 @@ pub struct Query {
     /// regardless of per-catalog writability. Set via [`QueryBuilder::read_only`];
     /// used by `/v1/tools/sql` and `/v1/nsql` to contain LLM-generated SQL.
     read_only: bool,
+    /// When true, the query is read-only whoever asks, so a refusal names no credentials
+    /// that could write. Set via [`QueryBuilder::read_only_for_every_caller`].
+    read_only_for_every_caller: bool,
     /// Controls results-cache lookup and storage. Set via
     /// [`QueryBuilder::results_cache_mode`].
     results_cache_mode: ResultsCacheMode,
@@ -440,6 +443,19 @@ impl Drop for QueryTimeoutTimerGuard {
 }
 
 impl Query {
+    /// Whom a refusal of a write in this read-only query is explained to: a read-only key is
+    /// told to use one that may write only when its key is why the query is read-only.
+    /// `for_every_caller` is the query's `read_only_for_every_caller`.
+    fn read_only_caller(
+        for_every_caller: bool,
+        request_context: &runtime_request_context::RequestContext,
+    ) -> ReadOnlyCaller {
+        match ReadOnlyCaller::of(request_context) {
+            ReadOnlyCaller::ReadOnlyKey if for_every_caller => ReadOnlyCaller::Principal,
+            caller => caller,
+        }
+    }
+
     fn ensure_not_cancelled(
         token: &tokio_util::sync::CancellationToken,
         query_id: &str,
@@ -1178,8 +1194,10 @@ impl Query {
             return Err(Error::UnableToExecuteQuery { source: e });
         }
         if self.read_only
-            && let Err(e) =
-                validate_sql_query_read_only(&plan, ReadOnlyCaller::of(&request_context))
+            && let Err(e) = validate_sql_query_read_only(
+                &plan,
+                Self::read_only_caller(self.read_only_for_every_caller, &request_context),
+            )
         {
             let e = find_datafusion_root(e);
             return Err(Error::UnableToExecuteQuery { source: e });
@@ -1353,10 +1371,10 @@ impl Query {
                     .map(|query_result| {
                         // Hop the assembled serve stream onto this runtime.
                         // Cancellation and the tracker wrap that same stream.
-                        let cache_status = query_result.cache_status;
+                        let cache_outcome = query_result.cache_outcome();
                         let physical_plan = query_result.physical_plan();
                         (
-                            (cache_status, physical_plan),
+                            (cache_outcome, physical_plan),
                             query_result.into_record_batch_stream(),
                         )
                     })
@@ -1372,9 +1390,10 @@ impl Query {
             },
         })?;
 
-        let ((cache_status, physical_plan), stream) = managed_stream.into_parts();
+        let ((cache_outcome, physical_plan), stream) = managed_stream.into_parts();
 
-        let query_result = QueryResult::new(stream, cache_status);
+        let query_result =
+            QueryResult::new(stream, cache_outcome.status).with_cache_age(cache_outcome.age);
         Ok(match physical_plan {
             Some(physical_plan) => query_result.with_physical_plan(physical_plan),
             None => query_result,
@@ -1681,7 +1700,7 @@ impl Query {
                 }
 
                 if ctx.read_only
-                    && let Err(e) = validate_sql_query_read_only(&plan, ReadOnlyCaller::of(&request_context))
+                    && let Err(e) = validate_sql_query_read_only(&plan, Self::read_only_caller(ctx.read_only_for_every_caller, &request_context))
                 {
                     let e = find_datafusion_root(e);
                     handle_error!(
@@ -1910,7 +1929,7 @@ impl Query {
                                     return Err(error);
                                 }
                                 if let Err(error) = validate_sql_query_operations(&fresh, &ctx.df)
-                                    .and_then(|()| validate_sql_query_read_only(&fresh, ReadOnlyCaller::of(&request_context)))
+                                    .and_then(|()| validate_sql_query_read_only(&fresh, Self::read_only_caller(ctx.read_only_for_every_caller, &request_context)))
                                 {
                                     handle_error!(tracker, &request_context, ErrorCode::QueryPlanningError, error, UnableToExecuteQuery)
                                 }
@@ -2186,6 +2205,7 @@ impl Query {
             query_id: builder::new_query_id(),
             cancellation_token: None,
             read_only: false,
+            read_only_for_every_caller: false,
             results_cache_mode: ResultsCacheMode::default(),
             runtime_binding: QueryRuntimeBinding::QueryRuntime,
             fetch: None,
@@ -2304,8 +2324,10 @@ impl Query {
             return Err(e);
         }
         if self.read_only
-            && let Err(e) =
-                validate_sql_query_read_only(&plan, ReadOnlyCaller::of(&request_context))
+            && let Err(e) = validate_sql_query_read_only(
+                &plan,
+                Self::read_only_caller(self.read_only_for_every_caller, &request_context),
+            )
         {
             let e = find_datafusion_root(e);
             self.handle_schema_error(&request_context, &e);

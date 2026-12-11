@@ -1,0 +1,84 @@
+name: object-store-compressed-members
+duration: 2s
+description: >
+  A CSV or JSONL file compressed with gzip, bzip2, xz or zstd and made of two
+  concatenated compressed members (rows 1-5, then rows 6-10, as `cat a.zst
+  b.zst` makes) returns all 10 rows when it is read from an object store (an
+  HTTP server), federated and accelerated on Cayenne, not only the first
+  member's 5 rows. The server writes the files with Python's own codecs.
+
+sources:
+  files:
+    kind: docker
+    image: docker.io/library/python:3.14-slim
+    ports: [8000]
+    command:
+      - python
+      - -c
+      - |
+        import bz2, gzip, lzma, os
+        from compression import zstd
+        from functools import partial
+        from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+        os.makedirs("/srv", exist_ok=True)
+        csv = ["id,name\n" + "".join(f"{i},row {i}\n" for i in range(1, 6)),
+               "".join(f"{i},row {i}\n" for i in range(6, 11))]
+        jsonl = ["".join(f'{{"id": {i}, "name": "row {i}"}}\n' for i in range(1, 6)),
+                 "".join(f'{{"id": {i}, "name": "row {i}"}}\n' for i in range(6, 11))]
+        codecs = {"gz": gzip.compress, "bz2": bz2.compress, "xz": lzma.compress, "zst": zstd.compress}
+        for ext, compress in codecs.items():
+            # Each part is a complete compressed member of its own.
+            for kind, parts in (("csv", csv), ("jsonl", jsonl)):
+                with open(f"/srv/a.{kind}.{ext}", "wb") as out:
+                    for part in parts:
+                        out.write(compress(part.encode()))
+        handler = partial(SimpleHTTPRequestHandler, directory="/srv")
+        ThreadingHTTPServer(("0.0.0.0", 8000), handler).serve_forever()
+    ready: python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/a.csv.zst')"
+
+variants:
+  federated: federated
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-store-compressed-members
+  datasets:
+    - { from: 'http://127.0.0.1:${sources.files.port.8000}/a.csv.gz', name: csv_gz, params: { file_format: csv, file_compression_type: GZIP } }
+    - { from: 'http://127.0.0.1:${sources.files.port.8000}/a.csv.bz2', name: csv_bz2, params: { file_format: csv, file_compression_type: BZIP2 } }
+    - { from: 'http://127.0.0.1:${sources.files.port.8000}/a.csv.xz', name: csv_xz, params: { file_format: csv, file_compression_type: XZ } }
+    - { from: 'http://127.0.0.1:${sources.files.port.8000}/a.csv.zst', name: csv_zst, params: { file_format: csv, file_compression_type: ZSTD } }
+    - { from: 'http://127.0.0.1:${sources.files.port.8000}/a.jsonl.bz2', name: json_bz2, params: { file_format: jsonl, file_compression_type: BZIP2 } }
+    - { from: 'http://127.0.0.1:${sources.files.port.8000}/a.jsonl.xz', name: json_xz, params: { file_format: jsonl, file_compression_type: XZ } }
+    - { from: 'http://127.0.0.1:${sources.files.port.8000}/a.jsonl.zst', name: json_zst, params: { file_format: jsonl, file_compression_type: ZSTD } }
+
+steps:
+  - start: {}
+  - query: SELECT count(*) AS n, min(id) AS lo, max(id) AS hi FROM csv_gz
+    expect: &ten { rows: [['10', '1', '10']] }
+  - { query: 'SELECT count(*) AS n, min(id) AS lo, max(id) AS hi FROM csv_bz2', expect: *ten }
+  - { query: 'SELECT count(*) AS n, min(id) AS lo, max(id) AS hi FROM csv_xz', expect: *ten }
+  - { query: 'SELECT count(*) AS n, min(id) AS lo, max(id) AS hi FROM csv_zst', expect: *ten }
+  - { query: 'SELECT count(*) AS n, min(id) AS lo, max(id) AS hi FROM json_bz2', expect: *ten }
+  - { query: 'SELECT count(*) AS n, min(id) AS lo, max(id) AS hi FROM json_xz', expect: *ten }
+  - { query: 'SELECT count(*) AS n, min(id) AS lo, max(id) AS hi FROM json_zst', expect: *ten }
+  - query: SELECT id, name FROM csv_zst
+    expect: &rows
+      rows:
+        - ['1', row 1]
+        - ['2', row 2]
+        - ['3', row 3]
+        - ['4', row 4]
+        - ['5', row 5]
+        - ['6', row 6]
+        - ['7', row 7]
+        - ['8', row 8]
+        - ['9', row 9]
+        - ['10', row 10]
+  - { query: 'SELECT id, name FROM csv_bz2', expect: *rows }
+  - { query: 'SELECT id, name FROM csv_xz', expect: *rows }
+  - { query: 'SELECT id, name FROM json_bz2', expect: *rows }
+  - { query: 'SELECT id, name FROM json_xz', expect: *rows }
+  - { query: 'SELECT id, name FROM json_zst', expect: *rows }
