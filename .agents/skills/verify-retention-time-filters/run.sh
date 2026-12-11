@@ -18,18 +18,30 @@ DATA=$W/data/events.parquet
 # gen.py: 2880 rows 1/min over 48h back from now, 151 rows at 1/s around now-24h,
 # 3 future rows, 4 NULL-time rows; every string column encodes the same instant as `ts`.
 # Rows of a query as CSV without the header. Returns non-zero, without rows, when the
-# request fails or the response is not a complete 2xx transfer.
+# request fails, takes over 60s, or is not a complete 2xx transfer, or when the spiced
+# started here was not running before and after it: while that spiced runs it holds
+# the port, so the answer came from it.
 q() {
   local body
   running || { echo "query failed: spiced (pid ${PID:-none}) is not running" >&2; return 1; }
-  body=$(curl -sS --fail-with-body -XPOST 127.0.0.1:$HP/v1/sql -H 'Content-Type: text/plain' -H 'Accept: text/csv' --data "$1" 2>&1) \
+  body=$(curl -sS --max-time 60 --fail-with-body -XPOST 127.0.0.1:$HP/v1/sql -H 'Content-Type: text/plain' -H 'Accept: text/csv' --data "$1" 2>&1) \
     || { echo "query failed: $1: ${body:0:300}" >&2; return 1; }
+  running || { echo "query failed: spiced (pid $PID) exited during: $1" >&2; return 1; }
   printf '%s\n' "$body" | grep -v '^$' | tail -n +2
 }
 PID=
-# Whether the spiced this script started is still running. The job table only lists
-# this shell's own children, so a reused pid never counts.
-running() { [ -n "$PID" ] && jobs -pr | grep -qx "$PID"; }
+# Whether the spiced this script started is still running: PID is a child of this
+# shell (so a reused pid never counts) and has not exited (a zombie does not count).
+# Asks the OS, not the job table, so it holds inside $(...) too.
+running() {
+  [ -n "$PID" ] || return 1
+  if [ -r "/proc/$PID/stat" ]; then
+    set -- $(sed 's/^.*) //' "/proc/$PID/stat" 2>/dev/null)   # state ppid ...
+  else
+    set -- $(ps -o stat= -o ppid= -p "$PID" 2>/dev/null)
+  fi
+  [ -n "${1:-}" ] && [ "${1#Z}" = "$1" ] && [ "${2:-}" = "$$" ]
+}
 stop() {
   [ -n "$PID" ] || return 0
   running && kill -TERM "$PID" 2>/dev/null
@@ -40,20 +52,25 @@ stop() {
 cleanup() { stop; [ "${KEEP:-0}" = 1 ] && echo "kept $W" || rm -rf "$W"; }
 trap cleanup EXIT
 pod() { mkdir -p "$W/$1"; sed "s#__DATA__#$DATA#g" > "$W/$1/spicepod.yaml"; } # $1 = name; spicepod on stdin
-# Starts spiced on pod $1 and returns 0 once it is ready. Only the spiced started here
-# counts: the HTTP port must be free beforehand, and spiced must still be running and
-# have logged that it bound the port (runtime-http logs it after the bind succeeds).
-# Otherwise it stops spiced and returns 1, so no check reads another process.
+# Starts spiced on pod $1 and returns 0 once it is ready, within 60s. Only the spiced
+# started here counts: the HTTP port must be free beforehand, and spiced must still be
+# running, have logged that it bound the port (runtime-http logs it at info after the
+# bind succeeds; a SPICED_LOG from the caller gets `runtime::http=info` appended), and
+# answer /v1/ready with 200. Otherwise it stops spiced and returns 1, so no check
+# reads another process.
 run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
-  stop; local dir=$W/$1 rc
+  stop; local dir=$W/$1 rc code deadline=$((SECONDS + 60))
   curl -s -o /dev/null --max-time 2 "127.0.0.1:$HP/"; rc=$?
   [ $rc = 7 ] || { echo "(port $HP already answers (curl exit $rc); set HP to a free port)"; return 1; }
-  ( cd "$dir" && TZ=$SPICED_TZ exec "$SPICED" --http 127.0.0.1:$HP --flight 127.0.0.1:$FP --metrics 127.0.0.1:$((HP+1000)) > spiced.log 2>&1 ) &
+  ( cd "$dir" && { [ -z "${SPICED_LOG:-}" ] || export SPICED_LOG="$SPICED_LOG,runtime::http=info"; } \
+    && TZ=$SPICED_TZ exec "$SPICED" --http 127.0.0.1:$HP --flight 127.0.0.1:$FP --metrics 127.0.0.1:$((HP+1000)) > spiced.log 2>&1 ) &
   PID=$!
-  for _ in $(seq 1 60); do
+  while [ $SECONDS -lt $deadline ]; do
     running || { echo "(spiced exited during startup: $dir/spiced.log)"; tail -5 "$dir/spiced.log"; stop; return 1; }
-    grep -qE "HTTP listening on 127\.0\.0\.1:$HP([^0-9]|\$)" "$dir/spiced.log" \
-      && curl -sf 127.0.0.1:$HP/v1/ready >/dev/null && return 0
+    if grep -qE "HTTP listening on 127\.0\.0\.1:$HP([^0-9]|\$)" "$dir/spiced.log"; then
+      code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 127.0.0.1:$HP/v1/ready)
+      [ "$code" = 200 ] && running && return 0
+    fi
     sleep 1
   done
   echo "(spiced not ready after 60s: $dir/spiced.log)"; tail -5 "$dir/spiced.log"; stop; return 1

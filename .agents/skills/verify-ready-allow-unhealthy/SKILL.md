@@ -118,6 +118,8 @@ Each side runs in a subshell with its own work dir and ports. An `EXIT` trap ins
 
 Stops the two processes `launch` started, `spiced` and the failing source server. Each gets `TERM`, then `KILL` if it is still running, and only while its pid, executable and start time match what `launch` recorded; the match is checked again before `KILL`. Leaves `$EVIDENCE_DIR` untouched.
 
+`launch` and `cleanup` take a lock on the work dir, and a second one on the same dir refuses instead of waiting. If a helper was killed while it held the lock, the refusal names `$WORK_DIR/.helper.lock`; remove it once no `launch` or `cleanup` is running there.
+
 ## Helpers
 
 `helpers/verify-ready-allow-unhealthy.sh` is executable. Subcommands: `seed`, `launch`, `doctor`, `poll`, `cleanup`, `compare`. Pass `--help` for flags.

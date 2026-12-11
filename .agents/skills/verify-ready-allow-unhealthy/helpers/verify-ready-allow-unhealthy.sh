@@ -18,7 +18,29 @@ verify-ready-allow-unhealthy.sh <seed|launch|doctor|poll|cleanup|compare> [flags
 EOF
 }
 
-die() { echo "error: $*" >&2; exit 1; }
+die() { echo "error: $*" >&2; unlock_work; exit 1; }
+
+# launch and cleanup rewrite the run files in WORK, so one at a time per work dir. A
+# second one refuses instead of waiting. The lock is a directory, created atomically.
+LOCK_DIR=""
+LOCK_SUBSHELL=""
+lock_work() {
+  local lock="$WORK/.helper.lock" holder
+  if ! mkdir "$lock" 2>/dev/null; then
+    holder="$(cat "$lock/pid" 2>/dev/null || true)"
+    die "another launch or cleanup is using $WORK (pid ${holder:-unknown}); if none is running, remove $lock"
+  fi
+  LOCK_DIR="$lock"
+  LOCK_SUBSHELL="$BASH_SUBSHELL"
+  echo "$$" > "$lock/pid"
+}
+# Releases the lock, only from the shell that took it: a die inside $(...) must not
+# free a lock its parent still relies on.
+unlock_work() {
+  [[ -n "$LOCK_DIR" && "$BASH_SUBSHELL" == "$LOCK_SUBSHELL" ]] || return 0
+  rm -rf "$LOCK_DIR"
+  LOCK_DIR=""
+}
 
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "missing command: $1"
@@ -138,12 +160,12 @@ start_failing_source() {
   if [[ -n "$old_pid" ]] && source_identity_matches "$old_pid"; then
     die "source already running in $WORK (pid $old_pid); run cleanup first"
   fi
-  rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)"
-  python3 - "$WORK/data/nation.csv" "$(source_portfile)" "$(source_pidfile)" <<'PY' &
+  rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)" "$WORK"/source.handshake.*
+  python3 - "$WORK/data/nation.csv" "$WORK/source.handshake" <<'PY' &
 import os, pathlib, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-csv_path, port_path, pid_path = sys.argv[1], sys.argv[2], sys.argv[3]
+csv_path, handshake = sys.argv[1], sys.argv[2]
 body = pathlib.Path(csv_path).read_bytes()
 lock = threading.Lock()
 gets = {"n": 0}
@@ -184,33 +206,32 @@ def publish(path, text):
     os.replace(path + ".tmp", path)
 
 httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-publish(port_path, str(httpd.server_address[1]))
-publish(pid_path, str(os.getpid()))  # last: its presence ends the handshake
+# One record, named by this process's pid: "<pid> <port>".
+publish("%s.%d" % (handshake, os.getpid()), "%d %d\n" % (os.getpid(), httpd.server_address[1]))
 httpd.serve_forever()
 PY
   local py_pid=$!
+  local handshake="$WORK/source.handshake.$py_pid"
   local deadline=$((SECONDS + 10))
   while (( SECONDS < deadline )); do
-    if [[ -s "$(source_portfile)" && -s "$(source_pidfile)" ]]; then
-      break
-    fi
+    [[ -s "$handshake" ]] && break
     if ! kill -0 "$py_pid" 2>/dev/null; then
       die "source HTTP server exited during start"
     fi
     sleep 0.05
   done
-  if [[ ! -s "$(source_portfile)" || ! -s "$(source_pidfile)" ]]; then
+  local src_pid="" src_port=""
+  { [[ -s "$handshake" ]] && read -r src_pid src_port < "$handshake"; } || true
+  rm -f "$handshake"
+  if [[ "$src_pid" != "$py_pid" || ! "$src_port" =~ ^[0-9]+$ ]]; then
     kill "$py_pid" 2>/dev/null || true
-    die "source HTTP server did not write its port and pid within 10s"
-  fi
-  local src_pid
-  src_pid="$(cat "$(source_pidfile)")"
-  if [[ "$src_pid" != "$py_pid" ]]; then
-    kill "$py_pid" 2>/dev/null || true
-    die "source pid file names $src_pid, but the source started here is $py_pid"
+    die "source HTTP server (pid $py_pid) did not report its pid and port within 10s (got '${src_pid} ${src_port}')"
   fi
   write_source_identity "$py_pid"
-  echo "source http://127.0.0.1:$(cat "$(source_portfile)") pid=$py_pid"
+  echo "$py_pid" > "$(source_pidfile)"
+  echo "$src_port" > "$(source_portfile)"
+  SOURCE_PORT="$src_port"
+  echo "source http://127.0.0.1:${src_port} pid=$py_pid"
 }
 
 # Index 0 is state; 19 is starttime. Without procfs (macOS), ps(1) gives the state
@@ -343,6 +364,7 @@ cmd_launch() {
   SPICED="$(cd "$(dirname "$SPICED")" && pwd)/$(basename "$SPICED")"
   [[ -x "$SPICED" ]] || die "not executable: $SPICED"
   WORK="$(cd "$WORK" && pwd)"
+  lock_work
   HTTP_ADDR="${HTTP_ADDR:-127.0.0.1:18490}"
   FLIGHT_ADDR="${FLIGHT_ADDR:-127.0.0.1:15451}"
   METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:19490}"
@@ -355,7 +377,7 @@ cmd_launch() {
   fi
 
   start_failing_source
-  write_spicepod "http://127.0.0.1:$(cat "$(source_portfile)")/nation.csv"
+  write_spicepod "http://127.0.0.1:${SOURCE_PORT}/nation.csv"
 
   (cd "$WORK" && exec "$SPICED" --telemetry-enabled=false \
     --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" . \
@@ -375,6 +397,7 @@ cmd_launch() {
     health="$(http_code "http://${HTTP_ADDR}/health")"
     if [[ "$health" == "200" ]]; then
       echo "launched pid=$pid health=200 http=$HTTP_ADDR"
+      unlock_work
       return 0
     fi
     sleep 0.5
@@ -517,6 +540,7 @@ cmd_cleanup() {
   parse_args "$@"
   [[ -n "$WORK" ]] || die "cleanup needs --work"
   WORK="$(cd "$WORK" && pwd)"
+  lock_work
   if [[ -f "$(pidfile)" ]]; then
     local pid
     pid="$(cat "$(pidfile)")"
@@ -532,6 +556,7 @@ cmd_cleanup() {
   fi
   rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)"
   rm -rf "$WORK/.spice"
+  unlock_work
 }
 
 run_one_side() {
@@ -544,7 +569,8 @@ run_one_side() {
   local metrics="$7"
   local work
   work="$(mktemp -d "/tmp/spice-ready-allow-unhealthy-${label}-XXXX")"
-  cleanup_side() { cmd_cleanup --work "$work" || true; }
+  # Replaces main's EXIT trap, so it releases a lock a failed launch still holds.
+  cleanup_side() { unlock_work; cmd_cleanup --work "$work" || true; }
   trap cleanup_side EXIT
   cmd_seed --work "$work"
   cmd_launch --spiced "$spiced" --work "$work" --http "$http" --flight "$flight" --metrics "$metrics"
@@ -572,6 +598,8 @@ cmd_compare() {
 main() {
   local cmd="${1:-}"
   shift || true
+  # A set -e exit skips die, so the lock is released on every exit.
+  trap unlock_work EXIT
   case "$cmd" in
     seed) cmd_seed "$@" ;;
     launch) cmd_launch "$@" ;;
