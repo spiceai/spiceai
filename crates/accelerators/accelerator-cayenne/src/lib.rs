@@ -596,6 +596,11 @@ pub struct CayenneAccelerator {
     /// for and while one just opened applies them, so a refusal racing a
     /// catalog's opening reaches it either way.
     refused_datasets: parking_lot::Mutex<BTreeSet<String>>,
+    /// Datasets started with `mode: file_create` while this instance waited to
+    /// write them under its own instance ID: the drop is a write, so it waits
+    /// until this instance writes the dataset
+    /// ([`DataAccelerator::recreate_awaits_writer`]).
+    deferred_recreates: parking_lot::Mutex<BTreeSet<String>>,
     /// Datasets already told that they stay on SQLite under `cayenne_vnext`, so
     /// the line is logged once per dataset, not on every metastore lookup.
     vnext_notices: parking_lot::Mutex<HashSet<String>>,
@@ -2181,6 +2186,7 @@ impl CayenneAccelerator {
             native_catalog: Arc::new(OnceCell::new()),
             instance_catalog: Arc::new(OnceCell::new()),
             refused_datasets: parking_lot::Mutex::new(BTreeSet::new()),
+            deferred_recreates: parking_lot::Mutex::new(BTreeSet::new()),
             vnext_notices: parking_lot::Mutex::new(HashSet::new()),
             memory_catalog: Arc::new(OnceCell::new()),
             instance_id: CAYENNE_ACCELERATOR_INSTANCE_COUNTER
@@ -4578,6 +4584,27 @@ impl CayenneAccelerator {
     }
 }
 
+impl CayenneAccelerator {
+    /// Whether this instance waits to write `source`'s acceleration in the
+    /// object-native location under its own instance ID: the lease names this
+    /// ID, but another process holds it (a previous run's, until it lapses).
+    fn waits_to_write(&self, source: &dyn AccelerationSource) -> bool {
+        if metastore::caches_locally(source) {
+            return false;
+        }
+        let Some(catalog) = self.native_catalog.get() else {
+            return false;
+        };
+        let name = source.name().to_string();
+        let (Some(writing), Some(holder)) =
+            (catalog.writer_watch(&name), catalog.writer_identity(&name))
+        else {
+            return false;
+        };
+        !*writing.borrow() && holder.borrow().as_deref() == Some(util::instance_id::instance_id())
+    }
+}
+
 #[async_trait]
 impl DataAccelerator for CayenneAccelerator {
     fn supports_scan_replanning(&self, provider: &dyn datafusion::catalog::TableProvider) -> bool {
@@ -5075,6 +5102,12 @@ impl DataAccelerator for CayenneAccelerator {
         })
     }
 
+    fn recreate_awaits_writer(&self, source: &dyn AccelerationSource) -> bool {
+        self.deferred_recreates
+            .lock()
+            .contains(&source.name().to_string())
+    }
+
     async fn release_writer_leases(&self) {
         if let Some(catalog) = self.native_catalog.get() {
             catalog.release_writer_leases().await;
@@ -5342,8 +5375,23 @@ impl DataAccelerator for CayenneAccelerator {
         &self,
         source: &dyn AccelerationSource,
     ) -> Result<BootstrapStatus, Box<dyn std::error::Error + Send + Sync>> {
+        // A recreate deferred by an earlier start of this dataset is owed only
+        // while the configuration still asks for one. Decided from the
+        // configuration alone, before anything here can fail, so a failed
+        // start never forgets a recreate that is still owed.
+        if !source
+            .acceleration()
+            .is_some_and(|acceleration| acceleration.mode == Mode::FileCreate)
+        {
+            self.deferred_recreates
+                .lock()
+                .remove(&source.name().to_string());
+        }
         self.validate_init(source).await?;
         if !source.is_file_accelerated() {
+            self.deferred_recreates
+                .lock()
+                .remove(&source.name().to_string());
             return Ok(BootstrapStatus::none());
         }
         let dir_path = self.file_path(source)?;
@@ -5453,6 +5501,11 @@ impl DataAccelerator for CayenneAccelerator {
                 "S3 Express One Zone is optimized for low-latency access within the same AWS Availability Zone. Access from outside AWS may experience higher latency."
             );
 
+            // An S3 Express data path is never shared through the state
+            // location, so no drop waits for a writer.
+            self.deferred_recreates
+                .lock()
+                .remove(&source.name().to_string());
             return Ok(BootstrapStatus::none());
         }
 
@@ -5460,9 +5513,29 @@ impl DataAccelerator for CayenneAccelerator {
         // directory: nothing is created or deleted under `dir_path` for it.
         let placement = self.location_placement(source).await?;
 
+        // `mode: file_create` drops the acceleration, a write. While this
+        // instance waits to write the dataset under its own instance ID (a
+        // writer lease a previous run left has not lapsed), it serves the
+        // committed state as a replica and drops once it writes the dataset:
+        // the change of writer reloads it, and that load starts here again.
+        let recreate = source
+            .acceleration()
+            .is_some_and(|acceleration| acceleration.mode == Mode::FileCreate);
+        let defer = recreate && self.waits_to_write(source);
+        if defer {
+            tracing::debug!(
+                "Dataset '{}' (cayenne): `mode: file_create` waits until this instance writes the dataset",
+                source.name()
+            );
+            self.deferred_recreates
+                .lock()
+                .insert(source.name().to_string());
+        }
+
         // If mode is FileCreate, snapshot existing data (if enabled) then delete the directory and metadata to start fresh
         if let Some(acceleration) = source.acceleration()
             && acceleration.mode == Mode::FileCreate
+            && !defer
         {
             let path_buf = PathBuf::from(&dir_path);
             // Only a dataset whose data is in `dir_path` snapshots it. Under
@@ -5571,6 +5644,13 @@ impl DataAccelerator for CayenneAccelerator {
                     );
                 }
             }
+        }
+
+        // The recreate ran (every failure above returned first), so none is owed.
+        if recreate && !defer {
+            self.deferred_recreates
+                .lock()
+                .remove(&source.name().to_string());
         }
 
         // Create the vortex data directory if it doesn't exist. An object-store
