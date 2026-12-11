@@ -145,9 +145,10 @@ impl Default for LeaseSettings {
 pub const WRITER_LEASE_DURATION: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Replaces [`WRITER_LEASE_DURATION`], in seconds, for end-to-end tests that
-/// wait for writing to move between instances. Every timing of the lease
-/// derives from it: renewal, the writer's gate, the lapse, balancing and the
-/// wait for another instance's registration. Not a setting: the lease is fixed.
+/// wait for writing to move between instances; it only shortens the lease.
+/// Every timing of the lease derives from it: renewal, the writer's gate, the
+/// lapse, balancing and the wait for another instance's registration. Not a
+/// setting: the lease is fixed.
 const TEST_WRITER_LEASE_ENV: &str = "SPICE_TEST_CAYENNE_WRITER_LEASE_SECS";
 
 /// The writer lease duration: [`WRITER_LEASE_DURATION`], unless an end-to-end
@@ -160,7 +161,7 @@ pub fn writer_lease_duration() -> std::time::Duration {
         std::env::var(TEST_WRITER_LEASE_ENV)
             .ok()
             .and_then(|secs| secs.parse::<u64>().ok())
-            .filter(|secs| *secs > 0)
+            .filter(|secs| *secs > 0 && *secs < WRITER_LEASE_DURATION.as_secs())
             .map_or(WRITER_LEASE_DURATION, std::time::Duration::from_secs)
     });
     *DURATION

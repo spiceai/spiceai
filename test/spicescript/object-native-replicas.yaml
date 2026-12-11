@@ -252,10 +252,12 @@ steps:
 
   # B writes fewer units than its share, so it asks A for them one at a time,
   # through the location, until the nine units are split five and four. No
-  # instance is killed.
+  # instance is killed. Four units move at most one per lease, so this takes
+  # about 45 s with the 10 s lease and over 120 s with the 30 s one: the limit
+  # fails if the shorter lease did not take effect.
   - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1 postgres-slot-onr-shared=s1,s2" }
     expect: { rows: [['5'], ['4']] }
-    eventually: 240s
+    eventually: 90s
     only: a
   # A never loaded `unloaded`, so B answers it from the source rather than from
   # its empty acceleration.
@@ -333,7 +335,7 @@ steps:
     only: c
   - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1 postgres-slot-onr-shared=s1,s2" }
     expect: { rows: [['3'], ['3'], ['3']] }
-    eventually: 300s
+    eventually: 120s
     only: a
   - query: SELECT o_status, count(*) AS n, sum(o_total) AS total FROM orders GROUP BY o_status ORDER BY o_status
     eventually: 60s
@@ -404,7 +406,7 @@ steps:
     only: c
   - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1 postgres-slot-onr-shared=s1,s2" }
     expect: { rows: [['3'], ['3'], ['3']] }
-    eventually: 300s
+    eventually: 120s
     only: a
 
   # A loses the state location but keeps its source. Its writer leases lapse,
@@ -431,7 +433,7 @@ steps:
     only: a
   - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1 postgres-slot-onr-shared=s1,s2" }
     expect: { rows: [['3'], ['3'], ['3']] }
-    eventually: 300s
+    eventually: 120s
     only: a
   - query: "SELECT t, n, last FROM (SELECT 'd1' AS t, count(*) AS n, max(id) AS last FROM d1 UNION ALL SELECT 'd2' AS t, count(*) AS n, max(id) AS last FROM d2 UNION ALL SELECT 'd3' AS t, count(*) AS n, max(id) AS last FROM d3 UNION ALL SELECT 'd4' AS t, count(*) AS n, max(id) AS last FROM d4 UNION ALL SELECT 'd5' AS t, count(*) AS n, max(id) AS last FROM d5 UNION ALL SELECT 'd6' AS t, count(*) AS n, max(id) AS last FROM d6 UNION ALL SELECT 's1' AS t, count(*) AS n, sum(v) AS last FROM s1 UNION ALL SELECT 's2' AS t, count(*) AS n, sum(v) AS last FROM s2) AS x ORDER BY t"
     eventually: 60s

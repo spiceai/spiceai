@@ -171,8 +171,9 @@ steps:
   - source-exec:
       shop_db: "UPDATE orders SET o_total = o_total + 1000 WHERE o_id % 3 = 0"
     only: shop
-  # Past the 10 s writer lease, so store would have taken 'orders' over by now.
-  - sleep: 15s
+  # Two leases: past the lapse and store's next read of the lease, so store
+  # would have taken 'orders' over by now.
+  - sleep: 20s
     only: shop
   - assert-log:
       lacks: ["Dataset 'orders' \\(cayenne\\) is now written by this instance"]
