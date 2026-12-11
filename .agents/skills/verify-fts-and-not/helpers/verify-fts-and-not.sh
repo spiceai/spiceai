@@ -15,22 +15,28 @@ json_n() {
   python3 -c 'import json,sys; rows=json.load(sys.stdin); print(rows[0]["n"] if rows else "missing")'
 }
 
-json_search_len() {
+# Sorted ids from a /v1/search body. Each result carries `id` in `primary_key` (the
+# FTS `row_id`) or in `data` (`additional_columns`). Exits non-zero, printing the
+# reason, when the body is not a results list or a result has no id.
+json_search_ids() {
   python3 -c '
 import json,sys
-raw=sys.stdin.read().strip()
-if not raw:
-    print("empty")
-    raise SystemExit(0)
 try:
-    d=json.loads(raw)
+    d=json.loads(sys.stdin.read())
 except json.JSONDecodeError:
-    print("non-json")
-    raise SystemExit(0)
-if isinstance(d, dict) and "results" in d:
-    print(len(d["results"]))
-else:
-    print("non-json")
+    print("body is not JSON"); raise SystemExit(1)
+if not isinstance(d, dict) or not isinstance(d.get("results"), list):
+    print("body has no results list"); raise SystemExit(1)
+ids=set()
+for r in d["results"]:
+    v=None
+    for k in ("primary_key", "data"):
+        if isinstance(r, dict) and isinstance(r.get(k), dict) and "id" in r[k]:
+            v=r[k]["id"]; break
+    if v is None:
+        print("a result has no id"); raise SystemExit(1)
+    ids.add(int(v))
+print(",".join(str(i) for i in sorted(ids)))
 '
 }
 
@@ -152,7 +158,6 @@ fi
 # enough: a leading `NOT x` that falls back to bag-of-words returns x's hits, which on
 # this fixture are as many rows as the correct complement.
 FAILED=0
-LAST_N=""
 LAST_IDS=""
 sql_case() {
   local label="$1"
@@ -175,28 +180,42 @@ sql_case() {
     fi
   fi
   printf 'sql | %s | count=%s | ids=%s%s\n' "$label" "$n" "$ids" "$verdict"
-  LAST_N="$n"
   LAST_IDS="$ids"
 }
 
+# /v1/search exists only in a `models` build. Every probe returning 404 means it is not
+# registered and the search checks are skipped; any other status, a body without ids,
+# or a mix of 404 and 200 fails the run.
+SEARCH_404=0
+SEARCH_BAD=0
 search_case() {
   local label="$1"
   local query="$2"
-  local out http body n
+  local out http body ids
   out="$(search "$query")"
   http="${out##*$'\n'}"
   body="${out%$'\n'*}"
-  if [[ "$http" != "200" ]]; then
-    printf 'search | %s | skipped HTTP %s (POST /v1/search is registered only with the models feature)\n' "$label" "$http"
-    LAST_N="skipped"
+  LAST_IDS=""
+  if [[ "$http" == "404" ]]; then
+    printf 'search | %s | HTTP 404\n' "$label"
+    SEARCH_404=$((SEARCH_404 + 1))
     return
   fi
-  n="$(printf '%s' "$body" | json_search_len)"
-  printf 'search | %s | count=%s\n' "$label" "$n"
-  LAST_N="$n"
+  if [[ "$http" != "200" ]]; then
+    printf 'search | %s | FAIL HTTP %s: %s\n' "$label" "$http" "${body:0:200}"
+    SEARCH_BAD=$((SEARCH_BAD + 1))
+    return
+  fi
+  if ! ids="$(printf '%s' "$body" | json_search_ids)"; then
+    printf 'search | %s | FAIL %s: %s\n' "$label" "$ids" "${body:0:200}"
+    SEARCH_BAD=$((SEARCH_BAD + 1))
+    return
+  fi
+  printf 'search | %s | ids=%s\n' "$label" "$ids"
+  LAST_IDS="$ids"
 }
 
-# SQL pairs compare ids; /v1/search pairs compare result counts.
+# Each pair (`AND NOT` vs `-`) must return the same non-empty ids.
 compare() {
   local label="$1"
   local left="$2"
@@ -204,7 +223,7 @@ compare() {
   if [[ "$left" == "$right" && -n "$left" && "$left" != "0" ]]; then
     printf 'compare | %s | MATCH %s\n' "$label" "$left"
   else
-    printf 'compare | %s | MISMATCH and_not=%s minus=%s\n' "$label" "$left" "$right"
+    printf 'compare | %s | MISMATCH %s vs %s\n' "$label" "${left:-<none>}" "${right:-<none>}"
     FAILED=1
   fi
 }
@@ -231,21 +250,32 @@ sql_case '-furiously' '-furiously' comment '1,3,5'
 leading_minus="$LAST_IDS"
 
 search_case 'dolphins AND NOT furiously' 'dolphins AND NOT furiously'
-search_and_not="$LAST_N"
+search_and_not="$LAST_IDS"
 search_case 'dolphins -furiously' 'dolphins -furiously'
-search_minus="$LAST_N"
+search_minus="$LAST_IDS"
 search_case 'title:(spice OR runtime) AND NOT draft' 'title:(spice OR runtime) AND NOT draft'
-search_doc_and_not="$LAST_N"
+search_doc_and_not="$LAST_IDS"
 search_case 'title:(spice OR runtime) -draft' 'title:(spice OR runtime) -draft'
-search_doc_minus="$LAST_N"
+search_doc_minus="$LAST_IDS"
 
 compare 'sql dolphins AND NOT vs -' "$and_not" "$minus"
 compare 'sql dolphins AND (NOT) vs -' "$paren" "$minus"
 compare 'sql grouped OR AND NOT vs -' "$grouped_and_not" "$grouped_minus"
 compare 'sql documented title AND NOT vs -' "$doc_and_not" "$doc_minus"
 compare 'sql leading NOT vs -' "$leading_not" "$leading_minus"
-if [[ "$search_and_not" != "skipped" ]]; then
+if (( SEARCH_BAD > 0 )); then
+  echo "search | FAIL: ${SEARCH_BAD} /v1/search probe(s) returned an error or a body without ids"
+  FAILED=1
+elif (( SEARCH_404 == 4 )); then
+  echo "search | skipped: POST /v1/search is not registered (it needs the models feature)"
+elif (( SEARCH_404 > 0 )); then
+  echo "search | FAIL: ${SEARCH_404} of 4 /v1/search probes returned 404 and the rest did not"
+  FAILED=1
+else
+  # `dolphins` and `furiously` occur only in `comment`, so /v1/search must return the rows
+  # text_search returned for the same query, which were checked against the fixture.
   compare 'search dolphins AND NOT vs -' "$search_and_not" "$search_minus"
+  compare 'search dolphins AND NOT vs text_search' "$search_and_not" "$and_not"
   compare 'search documented title AND NOT vs -' "$search_doc_and_not" "$search_doc_minus"
 fi
 

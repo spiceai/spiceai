@@ -60,14 +60,14 @@ binfile() { echo "${WORK}/spiced.binary"; }
 identityfile() { echo "${WORK}/spiced.identity"; }
 
 # Index 0 is state; 19 is starttime. Without procfs (macOS), ps(1) gives the state
-# and an opaque start-time token, which is compared only for equality.
+# and an opaque start-time token in UTC, which is compared only for equality.
 process_stat_field() {
   local pid="$1"
   local index="$2"
   if [[ ! -d /proc/self ]]; then
     case "$index" in
-      0) ps -o stat= -p "$pid" 2>/dev/null | awk 'NF {print substr($1, 1, 1)}' || true ;;
-      19) ps -o lstart= -p "$pid" 2>/dev/null | awk 'NF {$1 = $1; print}' || true ;;
+      0) LC_ALL=C ps -o stat= -p "$pid" 2>/dev/null | awk 'NF {print substr($1, 1, 1)}' || true ;;
+      19) TZ=UTC LC_ALL=C ps -o lstart= -p "$pid" 2>/dev/null | awk 'NF {$1 = $1; print}' || true ;;
     esac
     return 0
   fi
@@ -380,16 +380,21 @@ if row is None:
     raise SystemExit("nation missing from /v1/datasets?status=true")
 PY
   local log_grep="${EVIDENCE}/${LABEL}-log-grep.txt"
+  local log rc=0 count error_lines
+  log="$(logfile)"
+  # A log that was not read must not count as a log without the canary.
+  [[ -s "$log" ]] || die "spiced log ${log} is missing or empty, so it cannot be checked for the canary"
+  grep -nF -- "$FAKE_KEY" "$log" >"${log_grep}.matches" || rc=$?
+  (( rc <= 1 )) || die "grep failed (exit ${rc}) reading ${log}"
+  count="$(wc -l <"${log_grep}.matches" | tr -d ' ')"
+  rc=0
+  error_lines="$(grep -cF -- InvalidAccessKeyId "$log")" || rc=$?
+  (( rc <= 1 )) || die "grep failed (exit ${rc}) reading ${log}"
   {
     echo "canary=${FAKE_KEY}"
-    if grep -nF -- "$FAKE_KEY" "$(logfile)" >"${log_grep}.matches" 2>/dev/null; then
-      local count
-      count="$(wc -l <"${log_grep}.matches" | tr -d ' ')"
-      echo "log_matches=${count}"
-      cat "${log_grep}.matches"
-    else
-      echo "log_matches=0"
-    fi
+    echo "log_matches=${count}"
+    echo "log_error_lines=${error_lines}"
+    cat "${log_grep}.matches"
   } >"$log_grep"
   cat "$log_grep"
   local in_log
@@ -481,37 +486,41 @@ run_one_side() {
 }
 
 # Checks the evidence `drive` wrote. Every side must have reached the S3 error the
-# fake key triggers (`InvalidAccessKeyId`), or an absent canary proves nothing. The
-# candidate must keep the canary out of the status JSON and the log. In `compare`,
-# the baseline must leak it in both, or it is not a build without the redaction.
+# fake key triggers (`InvalidAccessKeyId`) in both the status and the log, or an
+# absent canary proves nothing. The candidate must keep the canary out of the status
+# JSON and the log. In `compare`, the baseline must leak it in both, or it is not a
+# build without the redaction.
 verify_evidence() {
   local mode="$1"
   python3 - "$EVIDENCE" "$FAKE_KEY" "$mode" <<'PY'
 import json, pathlib, sys
 ev, key, mode = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 
-def side(label):
+def count(log, label, name):
+    values = [l.split("=", 1)[1] for l in log.splitlines() if l.startswith(f"{name}=")]
+    if len(values) != 1 or not values[0].isdigit():
+        raise SystemExit(f"{label}: {label}-log-grep.txt has no single {name}=N line")
+    return int(values[0])
+
+def side(label, errors):
     text = (ev / f"{label}-datasets.json").read_text(encoding="utf-8")
     row = next((d for d in json.loads(text) if d.get("name") == "nation"), None)
     msg = (row or {}).get("error_message") or ""
     log = (ev / f"{label}-log-grep.txt").read_text(encoding="utf-8")
-    counts = [l.split("=", 1)[1] for l in log.splitlines() if l.startswith("log_matches=")]
-    if len(counts) != 1 or not counts[0].isdigit():
-        raise SystemExit(f"{label}: {label}-log-grep.txt has no single log_matches=N line")
-    return text, msg, int(counts[0])
+    if "InvalidAccessKeyId" not in msg:
+        errors.append(f"{label} error_message does not name InvalidAccessKeyId, so the S3 error that carries the key was not reached")
+    if count(log, label, "log_error_lines") == 0:
+        errors.append(f"{label} log has no line naming InvalidAccessKeyId, so the log did not record the error that carries the key")
+    return text, count(log, label, "log_matches")
 
 errors = []
-text, msg, matches = side("candidate")
-if "InvalidAccessKeyId" not in msg:
-    errors.append("candidate error_message does not name InvalidAccessKeyId, so the S3 error that carries the key was not reached")
+text, matches = side("candidate", errors)
 if key in text:
     errors.append("candidate /v1/datasets?status=true contains the canary")
 if matches != 0:
     errors.append(f"candidate log has {matches} line(s) with the canary")
 if mode == "compare":
-    btext, bmsg, bmatches = side("baseline")
-    if "InvalidAccessKeyId" not in bmsg:
-        errors.append("baseline error_message does not name InvalidAccessKeyId, so the S3 error that carries the key was not reached")
+    btext, bmatches = side("baseline", errors)
     if key not in btext:
         errors.append("baseline /v1/datasets?status=true does not contain the canary, so it is not a build without the redaction")
     if bmatches == 0:
@@ -521,7 +530,7 @@ if errors:
 if mode == "compare":
     print(f"compare ok: baseline leaks the canary (status JSON, {bmatches} log line(s)); candidate does not")
 else:
-    print("check ok: candidate reached InvalidAccessKeyId and kept the canary out of the status JSON and the log")
+    print("check ok: candidate reached InvalidAccessKeyId in the status and the log, and kept the canary out of both")
 PY
 }
 

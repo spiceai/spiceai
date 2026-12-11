@@ -32,9 +32,9 @@ The helper:
 1. Writes a six-row CSV (the same comments/titles as the `search` crate rewrite tests) and a Spicepod with Cayenne `mode: memory` plus `en_stem` FTS on `title` and `comment` under a fresh `mktemp -d` (override with `WORK_DIR`, which must be empty or new).
 2. Refuses to run if anything already answers on `HTTP_ADDR`, then starts only this `spiced` on `HTTP_ADDR` (default `127.0.0.1:18493`) plus side ports, logging to `$WORK_DIR/spiced.log`, and records its pid.
 3. Waits for `GET /v1/ready` to be `ready` (90s), then polls `text_search(docs, 'dolphins', comment)` until it returns 3 rows (index built) or 60s.
-4. Prints `git_head`, binary identity, then one line per query: SQL `COUNT(*)` / ids from `text_search`. When `/v1/search` is linked (`models`), also prints its result length; a 404 is reported as `search skipped` rather than a failed run.
+4. Prints `git_head`, binary identity, then one line per query: SQL `COUNT(*)` / ids from `text_search`, and the ids `POST /v1/search` returns. When all four `/v1/search` probes return 404 (no `models` feature), the search checks are skipped. Any other status, a body without result ids, or a mix of 404 and 200 fails the run.
 5. Checks each SQL query in the table below against its exact ids and count, and marks the line `PASS` or `FAIL`. Ids, not counts: on this fixture a leading `NOT furiously` that returns the term's hits (`2,4,6`) has as many rows as the right answer (`1,3,5`).
-6. Prints a `compare` line per pair (`AND NOT` vs `-`): ids for SQL, result counts for `/v1/search`.
+6. Prints a `compare` line per pair (`AND NOT` vs `-`); each pair must return the same non-empty ids. `/v1/search` for `dolphins AND NOT furiously` must also return the ids `text_search` returned, since both terms occur only in `comment`.
 7. Ends with `result | PASS` (exit 0), or `result | FAIL` (exit 1) when any id check or pair differs.
 8. Stops the pid it started (never `pkill`) and removes the work directory it created unless `KEEP=1`. A `WORK_DIR` you pass is never removed.
 

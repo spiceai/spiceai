@@ -97,26 +97,34 @@ Y
 # Each load cuts its window at its own now() - 24h, some moment between WIN_START and
 # WIN_END (rounded up to the next second). A row before the earliest cut never loads;
 # a row at or after the latest cut always loads; a row between the two may go either
-# way. The expected count comes from the parquet file.
+# way. The expected count comes from the parquet file. A partition filter that loads
+# only rows since the load's own UTC midnight drops every required row dated before
+# that day, so at least one such row (WITNESS) must exist, or the run proves nothing
+# about the partition filter and is reported as inconclusive.
 WIN_START=$(date -u +%s)
 run_pod window
 WIN_END=$(( $(date -u +%s) + 1 ))
-read -r CUT_MIN CUT_MAX WANT_IN <<<"$($PY - "$DATA" "$WIN_START" "$WIN_END" <<'P'
+read -r CUT_MIN CUT_MAX WANT_IN WITNESS <<<"$($PY - "$DATA" "$WIN_START" "$WIN_END" <<'P'
 import sys, datetime as dt, pyarrow.parquet as pq
-def cut(s):
-    return dt.datetime.fromtimestamp(int(s), dt.timezone.utc).replace(tzinfo=None) - dt.timedelta(hours=24)
-lo, hi = cut(sys.argv[2]), cut(sys.argv[3])
-ts = pq.read_table(sys.argv[1]).column('ts').to_pylist()
+def at(s):
+    return dt.datetime.fromtimestamp(int(s), dt.timezone.utc).replace(tzinfo=None)
+lo, hi = at(sys.argv[2]) - dt.timedelta(hours=24), at(sys.argv[3]) - dt.timedelta(hours=24)
+load_day = at(sys.argv[2]).date()
+required = [v for v in pq.read_table(sys.argv[1]).column('ts').to_pylist() if v is not None and v >= hi]
 print(lo.strftime('%Y-%m-%dT%H:%M:%S'), hi.strftime('%Y-%m-%dT%H:%M:%S'),
-      sum(1 for v in ts if v is not None and v >= hi))
+      len(required), sum(1 for v in required if v.date() < load_day))
 P
 )"
 for m in $MODES; do
   out=$(q "select count(*) filter (where ts < TIMESTAMP '$CUT_MIN'), count(*) filter (where ts >= TIMESTAMP '$CUT_MAX') from w_$m")
   IFS=, read -r before after <<<"$out"
+  if [ "${WITNESS:-0}" -eq 0 ]; then
+    fail "w_$m: inconclusive, no required row is dated before the load's UTC day (the run is within a minute of UTC midnight); run again"
+    continue
+  fi
   # WANT_IN > 0 keeps an empty window from passing.
   if [ "${WANT_IN:-0}" -gt 0 ] && [ "$before" = 0 ] && [ "$after" = "$WANT_IN" ]; then
-    pass "w_$m: rows before $CUT_MIN=0, rows from $CUT_MAX=$after (expected $WANT_IN)"
+    pass "w_$m: rows before $CUT_MIN=0, rows from $CUT_MAX=$after (expected $WANT_IN, $WITNESS dated before the load's UTC day)"
   else
     fail "w_$m: rows before $CUT_MIN=$before, rows from $CUT_MAX=$after (expected 0 and $WANT_IN) raw=[$out]"
   fi

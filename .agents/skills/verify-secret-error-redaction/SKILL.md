@@ -79,7 +79,7 @@ Doctor requires the pid/identity still match, `/health` reachable, and `GET /v1/
 `$LABEL` names the binary, such as `candidate` or `baseline`. Drive writes:
 
 - `$EVIDENCE_DIR/$LABEL-datasets.json` — `GET /v1/datasets?status=true`
-- `$EVIDENCE_DIR/$LABEL-log-grep.txt` — grep of `spiced.log` for `AKIAMINREPRO0000TEST` (count and matching lines)
+- `$EVIDENCE_DIR/$LABEL-log-grep.txt` — grep of `spiced.log`: `log_matches` (lines with `AKIAMINREPRO0000TEST`, then those lines) and `log_error_lines` (lines naming `InvalidAccessKeyId`). A missing, empty, or unreadable log stops `drive`.
 - `$EVIDENCE_DIR/$LABEL-summary.txt` — whether the canary appears in the status body and in the log
 
 A build with the redaction keeps the canary out of both while `error_message` still names `InvalidAccessKeyId`. A build without it (from before #16961) shows the canary in `error_message` and in log lines.
@@ -100,7 +100,7 @@ Sends `TERM` to the recorded pid, waits, then `KILL` if needed. Does not `pkill 
   --evidence "$EVIDENCE_DIR"
 ```
 
-`check` launches the binary in its own work directory on free ports, drives, stops it, then requires that `error_message` names `InvalidAccessKeyId` (so the S3 error that carries the key was reached) and that neither the status JSON nor the log contains `AKIAMINREPRO0000TEST`. It exits non-zero with the reason otherwise. Record the binary's commit SHA next to the output.
+`check` launches the binary in its own work directory on free ports, drives, stops it, then requires that `error_message` and the log both name `InvalidAccessKeyId` (so the S3 error that carries the key was reached and logged) and that neither the status JSON nor the log contains `AKIAMINREPRO0000TEST`. It exits non-zero with the reason otherwise. Record the binary's commit SHA next to the output.
 
 ## Before / after
 

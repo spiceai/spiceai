@@ -188,14 +188,14 @@ PY
 }
 
 # Index 0 is state; 19 is starttime. Without procfs (macOS), ps(1) gives the state
-# and an opaque start-time token, which is compared only for equality.
+# and an opaque start-time token in UTC, which is compared only for equality.
 process_stat_field() {
   local pid="$1"
   local index="$2"
   if [[ ! -d /proc/self ]]; then
     case "$index" in
-      0) ps -o stat= -p "$pid" 2>/dev/null | awk 'NF {print substr($1, 1, 1)}' || true ;;
-      19) ps -o lstart= -p "$pid" 2>/dev/null | awk 'NF {$1 = $1; print}' || true ;;
+      0) LC_ALL=C ps -o stat= -p "$pid" 2>/dev/null | awk 'NF {print substr($1, 1, 1)}' || true ;;
+      19) TZ=UTC LC_ALL=C ps -o lstart= -p "$pid" 2>/dev/null | awk 'NF {$1 = $1; print}' || true ;;
     esac
     return 0
   fi
