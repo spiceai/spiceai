@@ -26,17 +26,25 @@ limitations under the License.
 //! [`MODE_ENV`] overrides that: `always` stages the writer's own exports too,
 //! and `off` stages none.
 //!
-//! Each dataset has [`LANES`] lanes, and its exports wait in one queue for
-//! whichever lane has room. A lane is a slice of its own (named for this
-//! process, so a restarted instance never reuses one) whose batches it
-//! numbers from 1. It takes every export waiting, up to [`FLUSH_ROWS`] rows
-//! and [`FLUSH_BYTES`] bytes, and stages them as one batch, then sends that
-//! batch to the dataset's writer from a task of its own. While earlier
-//! batches are sent and committed, a lane stages its next one: it keeps up
-//! to [`DEPTH`] batches staging or sent and not yet answered, and stages one
-//! at a time, in number order. Exports that arrive while no lane has room
-//! wait for a later batch, so under load a batch holds what arrived while
-//! the earlier ones were staged and committed.
+//! Each dataset has up to [`MAX_LANES`] lanes, and its exports wait in one
+//! queue. A lane is a slice of its own (named for this process, so a
+//! restarted instance never reuses one) whose batches it numbers from 1. It
+//! takes every export waiting, up to [`FLUSH_ROWS`] rows and [`FLUSH_BYTES`]
+//! bytes, and stages them as one batch, then sends that batch to the
+//! dataset's writer from a task of its own. While earlier batches are sent
+//! and committed, a lane stages its next one: it keeps up to [`DEPTH`]
+//! batches staging or sent and not yet answered, and stages one at a time,
+//! in number order.
+//!
+//! The first lane takes whatever is waiting whenever it has room. The others
+//! open with the load: one takes a batch only when what is waiting fills at
+//! least half a batch (the lanes before it fall behind), so they never stage
+//! a small batch, and a light load is staged by one lane, in batches as large
+//! as it allows.
+//! Across its lanes a dataset keeps at most [`IN_FLIGHT`] batches staging or
+//! sent and not yet answered. Exports that arrive while no lane may take
+//! them wait for a later batch, so under load a batch holds what arrived
+//! while the earlier ones were staged and committed.
 //!
 //! The writer commits a slice's batches in number order: a batch whose
 //! predecessor has not committed is answered as out of order and commits
@@ -86,12 +94,21 @@ use crate::staged_ingest::{self, Sent};
 /// decides. Not a setting.
 const MODE_ENV: &str = "SPICE_TEST_OTLP_STAGING";
 
-/// The lanes per logs dataset. Measured with 128 OTLP writers, two lanes
-/// took more rows per second than one at a lower export P99, both on one
-/// instance and with three instances staging to one writer; eight lanes on
-/// each of three instances made batches so small that the writer's commit
-/// rounds took half the rows per second.
-const LANES: usize = 2;
+/// The most lanes a logs dataset opens. Lanes past the first stage only
+/// batches at least half full, so more of them stage more rows at once
+/// without making batches small: with eight lanes that each took whatever was waiting,
+/// three instances staging to one writer made batches so small that its
+/// commit rounds took half the rows per second.
+const MAX_LANES: usize = 4;
+
+/// The batches a logs dataset keeps staging or sent and not yet answered,
+/// across its lanes. Each counts against the commits its writer keeps
+/// waiting ([`staged_ingest::PUBLISHER_MAX_WAITING_COMMITS`], past which it
+/// answers busy): three instances staging one dataset keep 24 of its 32.
+const IN_FLIGHT: usize = 8;
+
+const _: () = assert!(DEPTH <= IN_FLIGHT);
+const _: () = assert!(3 * IN_FLIGHT <= staged_ingest::PUBLISHER_MAX_WAITING_COMMITS);
 
 /// For tests: `<number>:<millis>` holds the first send of batch `<number>`
 /// of every slice until a later batch of the lane has been answered out of
@@ -103,10 +120,8 @@ const HOLD_SEND_ENV: &str = "SPICE_TEST_OTLP_STAGING_HOLD_SEND";
 /// Enough for a lane to stage its next batch while its earlier ones wait for
 /// a writer whose commits are grouped: one in the group being recorded, one
 /// queued for the next group, and one more that arrives at the writer before
-/// its predecessor and is sent again behind it. Kept small, as each lane's
-/// batches count against the commits a writer keeps waiting
-/// ([`staged_ingest::PUBLISHER_MAX_WAITING_COMMITS`], past which it answers
-/// busy): the [`LANES`] lanes of each of three instances keep 24 of its 32.
+/// its predecessor and is sent again behind it. The dataset's lanes together
+/// keep at most [`IN_FLIGHT`].
 const DEPTH: usize = 4;
 
 /// A lane's batch holds at most this many rows, unless one export alone has
@@ -123,9 +138,9 @@ const RESEND_PAUSE: Duration = Duration::from_millis(500);
 /// How long a lane keeps sending a batch whose outcome is not definite.
 const RESEND_DEADLINE: Duration = Duration::from_secs(300);
 
-/// Exports waiting for a lane, per lane; past it an export waits to be
-/// queued.
-const LANE_QUEUE: usize = 1024;
+/// The exports a logs dataset's stager keeps, waiting or in a batch; past
+/// it an export waits to be queued.
+const KEPT_EXPORTS: usize = 2048;
 
 /// Where exports go: see the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,16 +237,34 @@ struct Export {
     _place: OwnedSemaphorePermit,
 }
 
-/// A dataset's lanes, and the exports waiting for them: whichever lane has
-/// room takes every export waiting, so a batch holds what arrived while the
-/// dataset's earlier batches were staged and committed.
+/// A dataset's lanes, and the exports waiting for them: see the module
+/// documentation.
 struct Stager {
     /// Exports waiting for a lane.
     waiting: parking_lot::Mutex<Waiting>,
-    /// Woken when an export is queued.
-    queued: Notify,
+    /// Wakes every lane waiting, when an export is queued or a batch's
+    /// [`Turn`] ends.
+    changed: Notify,
     /// One permit per export the stager keeps, waiting or in a batch.
     places: Arc<Semaphore>,
+    /// One permit per batch staging or sent and not yet answered
+    /// ([`IN_FLIGHT`]).
+    turns: Arc<Semaphore>,
+}
+
+/// One of a dataset's [`IN_FLIGHT`] batches, held from staging until the
+/// batch is answered or given up. Its end wakes the lanes waiting for one.
+struct Turn {
+    permit: Option<OwnedSemaphorePermit>,
+    stager: Arc<Stager>,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // Returned before the lanes wake, so a lane woken finds it.
+        drop(self.permit.take());
+        self.stager.changed.notify_waiters();
+    }
 }
 
 /// Stores `batches`, one export's rows, in `table` through a staged batch,
@@ -316,7 +349,7 @@ impl Stager {
             waiting.bytes += export.bytes;
             waiting.exports.push_back(export);
         }
-        self.queued.notify_one();
+        self.changed.notify_waiters();
     }
 }
 
@@ -330,10 +363,11 @@ fn stager(df: &Arc<DataFusion>, dataset: &str) -> Arc<Stager> {
     let runtime = df.cpu_runtime().unwrap_or(&df.io_runtime);
     let stager = Arc::new(Stager {
         waiting: parking_lot::Mutex::new(Waiting::default()),
-        queued: Notify::new(),
-        places: Arc::new(Semaphore::new(LANE_QUEUE * LANES)),
+        changed: Notify::new(),
+        places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
+        turns: Arc::new(Semaphore::new(IN_FLIGHT)),
     });
-    for lane in 0..LANES {
+    for lane in 0..MAX_LANES {
         runtime.spawn(run_lane(
             Arc::clone(df),
             dataset.to_string(),
@@ -372,6 +406,7 @@ struct InFlight {
     exports: Vec<Export>,
     /// Sends the batch until its outcome is definite or the deadline passes.
     sending: JoinHandle<Outcome>,
+    _turn: Turn,
 }
 
 /// The batch a lane is staging.
@@ -381,6 +416,7 @@ struct Staging {
     number: u64,
     exports: Vec<Export>,
     task: JoinHandle<Result<Vec<u8>, String>>,
+    turn: Turn,
 }
 
 /// One lane's state: see the module documentation.
@@ -425,62 +461,79 @@ async fn run_lane(df: Arc<DataFusion>, dataset: String, lane: usize, stager: Arc
         logged_out_of_order: Arc::new(AtomicBool::new(false)),
     };
     loop {
-        if state.has_room() {
-            let exports = state.take_batch();
-            if !exports.is_empty() {
-                // Exports past this batch's bounds still wait: another lane
-                // with room takes them rather than waiting for this one (the
-                // wakeups of exports queued together count once).
-                if !state.stager.waiting.lock().exports.is_empty() {
-                    state.stager.queued.notify_one();
-                }
-                state.start_staging(exports);
-                continue;
-            }
-        }
+        // Listening before looking, so a change after the look still wakes
+        // the lane.
+        let stager = Arc::clone(&state.stager);
+        let changed = stager.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
         let room = state.has_room();
-        let queue = Arc::clone(&state.stager);
+        if room && let Some((exports, turn)) = state.take_batch() {
+            state.start_staging(exports, turn);
+            continue;
+        }
         tokio::select! {
             biased;
             outcome = front_outcome(&mut state.in_flight) => state.answer_front(outcome),
             batch = staged_batch(&mut state.staging) => state.sent_staged(batch),
-            () = queue.queued.notified(), if room => {}
+            () = changed.as_mut(), if room => {}
         }
     }
 }
 
-/// A lane's next batch: its `own` exports (of a slice given up) first, then
-/// every export waiting in `stager`, in order, up to the bounds (an export is
-/// never split, and one alone past them is taken whole). Empty when no export
-/// waits.
-fn take(stager: &Stager, own: &mut VecDeque<Export>) -> Vec<Export> {
-    let mut waiting = stager.waiting.lock();
-    let mut exports: Vec<Export> = Vec::new();
-    let (mut rows, mut bytes) = (0, 0);
-    loop {
-        let (export, is_own) = if let Some(export) = own.pop_front() {
-            (export, true)
-        } else if let Some(export) = waiting.pop_front() {
-            (export, false)
-        } else {
-            break;
-        };
-        if !exports.is_empty()
-            && (rows + export.rows > FLUSH_ROWS || bytes + export.bytes > FLUSH_BYTES)
-        {
-            // Back where it came from, first.
-            if is_own {
-                own.push_front(export);
-            } else {
-                waiting.push_front(export);
-            }
+/// The exports a batch takes from `exports` (a lane's own, then those
+/// waiting), in order, up to [`FLUSH_ROWS`] rows and [`FLUSH_BYTES`] bytes:
+/// how many, and their rows and bytes. An export is never split, and one
+/// alone past the bounds is taken whole.
+fn batch_of<'a>(exports: impl Iterator<Item = &'a Export>) -> (usize, usize, usize) {
+    let (mut count, mut rows, mut bytes) = (0, 0, 0);
+    for export in exports {
+        if count > 0 && (rows + export.rows > FLUSH_ROWS || bytes + export.bytes > FLUSH_BYTES) {
             break;
         }
+        count += 1;
         rows += export.rows;
         bytes += export.bytes;
-        exports.push(export);
     }
-    exports
+    (count, rows, bytes)
+}
+
+/// Whether lane `lane` takes a batch of `rows` rows and `bytes` bytes now:
+/// one with its `own` exports (of a slice given up) always; otherwise the
+/// first lane any, and the others only one at least half full, by rows or by
+/// bytes. While exports are at most half a batch each, a batch that stops at
+/// a bound is more than half full.
+fn may_take(lane: usize, own: bool, rows: usize, bytes: usize) -> bool {
+    own || lane == 0 || 2 * rows >= FLUSH_ROWS || 2 * bytes >= FLUSH_BYTES
+}
+
+/// Lane `lane`'s next batch, with its [`Turn`]: its `own` exports (of a slice
+/// given up) first, then those waiting in `stager`, in order, as
+/// [`batch_of`] takes them. `None` when no export waits, the lane does not
+/// take the batch ([`may_take`]), or every turn is held.
+fn take(
+    stager: &Arc<Stager>,
+    lane: usize,
+    own: &mut VecDeque<Export>,
+) -> Option<(Vec<Export>, Turn)> {
+    let mut waiting = stager.waiting.lock();
+    let (count, rows, bytes) = batch_of(own.iter().chain(waiting.exports.iter()));
+    if count == 0 || !may_take(lane, !own.is_empty(), rows, bytes) {
+        return None;
+    }
+    // Under the lock, so the batch it is taken for is not taken by another
+    // lane.
+    let permit = Arc::clone(&stager.turns).try_acquire_owned().ok()?;
+    let turn = Turn {
+        permit: Some(permit),
+        stager: Arc::clone(stager),
+    };
+    let exports: Vec<Export> = (0..count)
+        .filter_map(|_| own.pop_front().or_else(|| waiting.pop_front()))
+        .collect();
+    // The waiting queue's lock is released before the turn could end.
+    drop(waiting);
+    Some((exports, turn))
 }
 
 /// The outcome of the first batch of `in_flight`; never, while none is sent.
@@ -510,8 +563,8 @@ impl Lane {
         self.staging.is_none() && self.in_flight.len() < DEPTH
     }
 
-    fn take_batch(&mut self) -> Vec<Export> {
-        take(&self.stager, &mut self.waiting)
+    fn take_batch(&mut self) -> Option<(Vec<Export>, Turn)> {
+        take(&self.stager, self.index, &mut self.waiting)
     }
 
     fn slice(&self) -> String {
@@ -519,7 +572,7 @@ impl Lane {
     }
 
     /// Stage `exports` as the slice's next batch, in a task of its own.
-    fn start_staging(&mut self, exports: Vec<Export>) {
+    fn start_staging(&mut self, exports: Vec<Export>, turn: Turn) {
         let slice = self.slice();
         let number = self.next;
         if number == 1 {
@@ -551,6 +604,7 @@ impl Lane {
             number,
             exports,
             task,
+            turn,
         });
     }
 
@@ -561,6 +615,7 @@ impl Lane {
             generation,
             number,
             exports,
+            turn,
             ..
         }) = self.staging.take()
         else {
@@ -631,6 +686,7 @@ impl Lane {
             number,
             exports,
             sending,
+            _turn: turn,
         });
     }
 
@@ -800,14 +856,21 @@ mod tests {
     use super::*;
     use crate::staged_ingest::PUBLISHER_MAX_WAITING_COMMITS;
     use crate::staged_ingest::tests::{instance, quiet_listener};
+    use futures::FutureExt;
 
     /// A stager for [`take`] alone: no lanes.
-    fn empty_stager() -> Stager {
-        Stager {
+    fn empty_stager() -> Arc<Stager> {
+        Arc::new(Stager {
             waiting: parking_lot::Mutex::new(Waiting::default()),
-            queued: Notify::new(),
-            places: Arc::new(Semaphore::new(LANE_QUEUE)),
-        }
+            changed: Notify::new(),
+            places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
+            turns: Arc::new(Semaphore::new(IN_FLIGHT)),
+        })
+    }
+
+    /// What the first lane takes: the rows of each export, or none.
+    fn take_first(stager: &Arc<Stager>, own: &mut VecDeque<Export>) -> Option<Vec<usize>> {
+        take(stager, 0, own).map(|(exports, _turn)| taken(&exports))
     }
 
     /// An export of `rows` rows (and as many bytes), whose answer is dropped.
@@ -834,11 +897,11 @@ mod tests {
     fn exports_waiting_go_together_at_once() {
         let stager = empty_stager();
         let mut own = VecDeque::new();
-        assert!(take(&stager, &mut own).is_empty());
+        assert_eq!(take_first(&stager, &mut own), None);
         stager.queue(export(&stager, 10));
         stager.queue(export(&stager, 20));
-        assert_eq!(taken(&take(&stager, &mut own)), vec![10, 20]);
-        assert!(take(&stager, &mut own).is_empty());
+        assert_eq!(take_first(&stager, &mut own), Some(vec![10, 20]));
+        assert_eq!(take_first(&stager, &mut own), None);
         let left = {
             let waiting = stager.waiting.lock();
             (waiting.rows, waiting.bytes)
@@ -856,15 +919,15 @@ mod tests {
         stager.queue(export(&stager, FLUSH_ROWS - 1));
         stager.queue(export(&stager, 2));
         stager.queue(export(&stager, 3));
-        assert_eq!(taken(&take(&stager, &mut own)), vec![FLUSH_ROWS - 1]);
+        assert_eq!(take_first(&stager, &mut own), Some(vec![FLUSH_ROWS - 1]));
         let left = stager.waiting.lock().rows;
         assert_eq!(left, 5);
-        assert_eq!(taken(&take(&stager, &mut own)), vec![2, 3]);
+        assert_eq!(take_first(&stager, &mut own), Some(vec![2, 3]));
         let alone = empty_stager();
         alone.queue(export(&alone, FLUSH_ROWS + 1));
         assert_eq!(
-            taken(&take(&alone, &mut VecDeque::new())),
-            vec![FLUSH_ROWS + 1]
+            take_first(&alone, &mut VecDeque::new()),
+            Some(vec![FLUSH_ROWS + 1])
         );
     }
 
@@ -877,14 +940,92 @@ mod tests {
         stager.queue(export(&stager, 5));
         stager.queue(export(&stager, FLUSH_ROWS));
         let mut own = VecDeque::from([export(&stager, 1), export(&stager, 2)]);
-        assert_eq!(taken(&take(&stager, &mut own)), vec![1, 2, 5]);
+        assert_eq!(take_first(&stager, &mut own), Some(vec![1, 2, 5]));
         let left = stager.waiting.lock().rows;
         assert_eq!((own.len(), left), (0, FLUSH_ROWS));
         let mut own = VecDeque::from([export(&stager, FLUSH_ROWS), export(&stager, 7)]);
-        assert_eq!(taken(&take(&stager, &mut own)), vec![FLUSH_ROWS]);
+        assert_eq!(take_first(&stager, &mut own), Some(vec![FLUSH_ROWS]));
         assert_eq!(
             own.iter().map(|export| export.rows).collect::<Vec<_>>(),
             vec![7]
+        );
+    }
+
+    /// A lane past the first takes only a batch at least half full, by rows
+    /// or by bytes, judged by the exports the batch would take, not by all
+    /// that wait: a small export ahead of one too large to join it is left
+    /// to the first lane. Its own exports (of a slice given up) it always
+    /// takes.
+    #[test]
+    fn a_lane_past_the_first_takes_only_a_batch_at_least_half_full() {
+        let stager = empty_stager();
+        let mut own = VecDeque::new();
+        let take_second = |own: &mut VecDeque<Export>| {
+            take(&stager, 1, own).map(|(exports, _turn)| taken(&exports))
+        };
+        let half = FLUSH_ROWS / 2;
+        stager.queue(export(&stager, half - 1));
+        assert_eq!(take_second(&mut own), None);
+        assert_eq!(take_first(&stager, &mut own), Some(vec![half - 1]));
+        stager.queue(export(&stager, half));
+        assert_eq!(take_second(&mut own), Some(vec![half]));
+
+        // More than a batch waits, but the batch would hold one row.
+        stager.queue(export(&stager, 1));
+        stager.queue(export(&stager, FLUSH_ROWS));
+        assert_eq!(take_second(&mut own), None);
+        assert_eq!(take_first(&stager, &mut own), Some(vec![1]));
+        assert_eq!(take_second(&mut own), Some(vec![FLUSH_ROWS]));
+
+        // Half full by bytes, short of the rows; and the byte analogue of a
+        // small export ahead of one too large to join it.
+        let sized = |rows, bytes| Export {
+            bytes,
+            ..export(&stager, rows)
+        };
+        stager.queue(sized(1, FLUSH_BYTES / 2));
+        assert_eq!(take_second(&mut own), Some(vec![1]));
+        stager.queue(sized(2, 1));
+        stager.queue(sized(3, FLUSH_BYTES));
+        assert_eq!(take_second(&mut own), None);
+        assert_eq!(take_first(&stager, &mut own), Some(vec![2]));
+        assert_eq!(take_second(&mut own), Some(vec![3]));
+
+        let mut own = VecDeque::from([export(&stager, 3)]);
+        assert_eq!(take_second(&mut own), Some(vec![3]));
+        assert!(own.is_empty());
+    }
+
+    /// A dataset's lanes keep at most [`IN_FLIGHT`] batches: past it no lane
+    /// takes one, even with exports waiting, until a batch's turn ends, which
+    /// wakes the lanes waiting and lets one take it.
+    #[test]
+    fn no_batch_is_taken_past_the_datasets_in_flight_bound() {
+        let stager = empty_stager();
+        let mut own = VecDeque::new();
+        let mut turns = Vec::new();
+        for _ in 0..IN_FLIGHT {
+            stager.queue(export(&stager, 1));
+            let (exports, turn) = take(&stager, 0, &mut own).expect("a turn is free");
+            assert_eq!(taken(&exports), vec![1]);
+            turns.push(turn);
+        }
+        stager.queue(export(&stager, FLUSH_ROWS));
+        assert_eq!(take_first(&stager, &mut own), None);
+        assert!(take(&stager, 1, &mut own).is_none());
+
+        let changed = stager.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        assert!(changed.as_mut().now_or_never().is_none());
+        drop(turns.pop());
+        assert!(
+            changed.as_mut().now_or_never().is_some(),
+            "the end of a turn wakes the lanes waiting"
+        );
+        assert_eq!(
+            take(&stager, 1, &mut own).map(|(exports, _turn)| taken(&exports)),
+            Some(vec![FLUSH_ROWS])
         );
     }
 
