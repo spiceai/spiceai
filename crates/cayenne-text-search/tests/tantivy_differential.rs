@@ -19,9 +19,10 @@ limitations under the License.
 //!
 //! The Tantivy side parses as the Tantivy-backed `text_search` does: strict
 //! grammar, lenient parse for pure-negative queries, bag of words for other
-//! rejected input, then the `AND NOT` rewrite. Unlike `text_search`, regexes
-//! are enabled. Scores are not compared because
-//! Cayenne normalizes BM25 by UTF-8 bytes, not tokens.
+//! rejected input, then the `AND NOT` rewrite. Each query runs twice: with
+//! regexes disabled on both sides, as in `text_search`, and with them allowed.
+//! Scores are not compared because Cayenne normalizes BM25 by UTF-8 bytes, not
+//! tokens.
 //!
 //! Every query that both accept must match the same rows. Cayenne rejects
 //! only clauses that name another column; the snapshot lists those queries.
@@ -66,7 +67,7 @@ struct Reference {
 }
 
 impl Reference {
-    fn new(rows: &[&str]) -> Self {
+    fn new(rows: &[&str], regexes_allowed: bool) -> Self {
         let mut schema = Schema::builder();
         let indexing = TextFieldIndexing::default()
             .set_tokenizer("cayenne")
@@ -87,9 +88,9 @@ impl Reference {
         }
         writer.commit().expect("commit Tantivy index");
         let mut parser = QueryParser::new(index.schema(), vec![body], index.tokenizers().clone());
-        // `text_search` leaves regexes disabled, so it searches `/.*b/` as the
-        // word `b`. Cayenne evaluates regexes, so compare with Tantivy's.
-        parser.allow_regexes();
+        if regexes_allowed {
+            parser.allow_regexes();
+        }
         Self { index, parser }
     }
 
@@ -262,10 +263,10 @@ fn encode(rows: &[&str]) -> Vec<u8> {
     .bytes
 }
 
-#[tokio::test]
-async fn tantivy_test_queries_match_tantivy() {
+// Compare every query and return the queries that Cayenne rejects.
+async fn compare(regexes_allowed: bool) -> String {
     let rows = data::CORPUS;
-    let reference = Reference::new(rows);
+    let reference = Reference::new(rows, regexes_allowed);
     let store = InMemory::new();
     let bytes = encode(rows);
     let run = RunObject {
@@ -299,11 +300,10 @@ async fn tantivy_test_queries_match_tantivy() {
         })) else {
             continue;
         };
-        let request = SearchRequest {
-            query,
-            column: "body",
-            limit: rows.len(),
-        };
+        let mut request = SearchRequest::new(query, "body", rows.len());
+        if regexes_allowed {
+            request.allow_regexes();
+        }
         let actual: Outcome = search(&store, &runs, &snapshot, &mut analyzer(), &request)
             .await
             .map(|hits| hits.into_iter().map(|hit| hit.row).collect())
@@ -341,7 +341,15 @@ async fn tantivy_test_queries_match_tantivy() {
     }
     assert!(
         mismatches.is_empty(),
-        "Cayenne disagrees with Tantivy:\n{mismatches}"
+        "Cayenne disagrees with Tantivy (regexes allowed: {regexes_allowed}):\n{mismatches}"
     );
+    rejected
+}
+
+#[tokio::test]
+async fn tantivy_test_queries_match_tantivy() {
+    let rejected = compare(false).await;
+    // Whether regexes are allowed does not change which columns a query names.
+    assert_eq!(compare(true).await, rejected);
     insta::assert_snapshot!("cayenne_rejects", rejected);
 }

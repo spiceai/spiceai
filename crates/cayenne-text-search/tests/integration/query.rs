@@ -103,11 +103,21 @@ async fn execute(
     query: &str,
     limit: usize,
 ) -> Vec<Hit> {
-    let request = SearchRequest {
-        query,
-        column: "body",
-        limit,
-    };
+    let request = SearchRequest::new(query, "body", limit);
+    search(store, runs, snapshot, &mut analyzer(), &request)
+        .await
+        .expect("execute query")
+}
+
+async fn execute_with_regexes(
+    store: &dyn ObjectStore,
+    runs: &[RunObject],
+    snapshot: &Snapshot<'_>,
+    query: &str,
+    limit: usize,
+) -> Vec<Hit> {
+    let mut request = SearchRequest::new(query, "body", limit);
+    request.allow_regexes();
     search(store, runs, snapshot, &mut analyzer(), &request)
         .await
         .expect("execute query")
@@ -304,11 +314,7 @@ async fn skips_phrase_positions_for_rows_eliminated_by_required_terms() {
         addresses(&execute(&store, &runs, &snapshot, "\"red red\" AND blue", 5).await),
         [("a", 0)],
     );
-    let request = SearchRequest {
-        query: "\"red red\"",
-        column: "body",
-        limit: 5,
-    };
+    let request = SearchRequest::new("\"red red\"", "body", 5);
     assert!(matches!(
         search(&store, &runs, &snapshot, &mut analyzer(), &request).await,
         Err(Error::Format {
@@ -333,11 +339,7 @@ async fn missing_coverage_returns_an_error() {
         files: &files,
         total_field_bytes: 3,
     };
-    let request = SearchRequest {
-        query: "red",
-        column: "body",
-        limit: 1,
-    };
+    let request = SearchRequest::new("red", "body", 1);
     assert!(matches!(
         search(&store, &[], &snapshot, &mut analyzer(), &request).await,
         Err(Error::InvalidSnapshot {
@@ -366,11 +368,7 @@ async fn truncated_file_run_returns_a_read_error() {
         files: &files,
         total_field_bytes: 3,
     };
-    let request = SearchRequest {
-        query: "red",
-        column: "body",
-        limit: 1,
-    };
+    let request = SearchRequest::new("red", "body", 1);
     assert!(matches!(
         search(&store, &[run], &snapshot, &mut analyzer(), &request).await,
         Err(Error::Read { path, .. }) if path == Path::from("truncated")
@@ -560,7 +558,7 @@ async fn term_predicates_and_prefix_phrases_score_like_tantivy() {
         ("body:{* TO fox}", &[2], 1.0),
         ("body:>red", &[], 1.0),
     ] {
-        let hits = execute(&store, &runs, &snapshot, query, 10).await;
+        let hits = execute_with_regexes(&store, &runs, &snapshot, query, 10).await;
         let expected = expected.iter().map(|&row| ("a", row)).collect::<Vec<_>>();
         assert_eq!(addresses(&hits), expected, "{query}");
         for hit in &hits {
@@ -620,11 +618,7 @@ async fn predicates_on_other_columns_are_rejected() {
         "red OR title:/r.*/",
         "title:*",
     ] {
-        let request = SearchRequest {
-            query,
-            column: "body",
-            limit: 1,
-        };
+        let request = SearchRequest::new(query, "body", 1);
         assert!(
             matches!(
                 search(
@@ -642,4 +636,30 @@ async fn predicates_on_other_columns_are_rejected() {
             "{query}"
         );
     }
+}
+
+#[tokio::test]
+async fn regexes_are_bare_words_unless_allowed() {
+    let store = InMemory::new();
+    let rows = ["red fox jumps", "blue fox", "j"];
+    let (run, files) = single_file(&store, &rows).await;
+    let runs = [run];
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: rows.iter().map(|text| text.len() as u64).sum(),
+    };
+    // By default Tantivy's query parser rejects a regex, so the whole query is
+    // searched as the words `body`, `j` and `red`.
+    let query = "body:/j.*/ OR red";
+    let words = execute(&store, &runs, &snapshot, query, 10).await;
+    assert_eq!(addresses(&words), [("a", 0), ("a", 2)]);
+    let regex = execute_with_regexes(&store, &runs, &snapshot, query, 10).await;
+    assert_eq!(addresses(&regex), [("a", 0), ("a", 2)]);
+    let only_regex = execute_with_regexes(&store, &runs, &snapshot, "body:/ju.*/", 10).await;
+    assert_eq!(addresses(&only_regex), [("a", 0)]);
+    assert!(
+        execute(&store, &runs, &snapshot, "body:/ju.*/", 10)
+            .await
+            .is_empty()
+    );
 }
