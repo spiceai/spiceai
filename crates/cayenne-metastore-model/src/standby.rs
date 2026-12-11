@@ -31,6 +31,14 @@
 //! control serves that buffer from the writer's table too, the visibility
 //! #16238 removed; `keeps-buffer` also keeps it after demotion.
 //!
+//! In the `restart` runs an instance that restarts takes over, at once, a live
+//! lease that names its own identity, the first time it sees it, rather than
+//! wait for the lease to lapse (#17298). Each instance has its own identity, so
+//! only a restarted holder does; in the `dup` runs every instance shares one,
+//! as two live processes misconfigured with one instance ID would, so a
+//! restarted instance takes a live holder's lease over too. The
+//! `dup-no-generation` control fences by the lease object only.
+//!
 //! The `partition` modes cut one instance off from the location but not from
 //! the source: it cannot renew or commit, and it keeps the source's single
 //! exclusive consumer (a replication slot is active for one connection), which
@@ -83,6 +91,10 @@ enum Status {
     Crashed,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent finite-state facts about one instance"
+)]
 struct Instance {
     status: Status,
     /// Lease epoch this instance believes it holds; 0 means none.
@@ -105,6 +117,9 @@ struct Instance {
     partitioned: bool,
     /// Generation at partition time, only if it held the source consumer.
     partitioned_consumer_generation: Option<usize>,
+    /// Restarted and not yet taken a lease: its first sight of a lease under
+    /// its own identity, in the `restart` runs.
+    restarted: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Lease {
@@ -189,6 +204,8 @@ pub(crate) struct State {
     self_fenced: bool,
     /// A new writer committed while the old one was partitioned.
     partition_commit: bool,
+    /// A restarted instance took a live lease under its identity over.
+    restart_takeover: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -232,7 +249,16 @@ impl Protocol {
     /// Lease exclusivity, churn and availability depend on lease timing; the
     /// early-acquisition safety run checks that safety does not.
     fn timed(&self) -> bool {
-        !self.has("early-safety")
+        !self.has("early-safety") && !self.has("dup")
+    }
+    /// Whether instance `i` takes the live lease over at its first sight of
+    /// it after a restart: the lease names `i`'s identity (every instance's,
+    /// in the `dup` runs) and was not handed to another instance.
+    fn restart_takeover(&self, s: &State, i: usize) -> bool {
+        self.has("restart")
+            && s.instances[i].restarted
+            && (s.lease.holder == i || self.has("dup"))
+            && s.lease.handoff.is_none_or(|to| to == i)
     }
     fn ingester(s: &State, i: usize) -> bool {
         let n = &s.instances[i];
@@ -447,6 +473,7 @@ impl Model for Protocol {
             partitions: 0,
             self_fenced: false,
             partition_commit: false,
+            restart_takeover: false,
         }]
     }
     fn actions(&self, s: &State, a: &mut Vec<Action>) {
@@ -523,10 +550,14 @@ impl Model for Protocol {
                     || n.partitioned
                     || n.epoch == s.lease.epoch
                     || s.lease.epoch >= EPOCHS
-                    || s.lease.left > 0 && !self.has("early") && !handed
+                    || s.lease.left > 0
+                        && !self.has("early")
+                        && !handed
+                        && !self.restart_takeover(s, i)
                 {
                     return None;
                 }
+                next.restart_takeover |= s.lease.left > 0 && self.restart_takeover(s, i);
                 // A lease handed over, or let go on purpose, is not churn.
                 next.churn |= s.lease.lost == 0 && !handed;
                 next.handed_over |= handed;
@@ -544,6 +575,7 @@ impl Model for Protocol {
                 m.epoch = s.lease.epoch + 1;
                 m.left = DURATION;
                 m.resumed = false;
+                m.restarted = false;
             }
             Action::Renew(i) => {
                 let n = &s.instances[i];
@@ -792,6 +824,7 @@ impl Model for Protocol {
                     return None;
                 }
                 next.instances[i].status = Status::Running;
+                next.instances[i].restarted = true;
             }
             Action::Pause(i) => {
                 // A paused process cannot release the consumer; the partition
@@ -1190,6 +1223,12 @@ impl Model for Protocol {
                     },
                 ),
             ]);
+        }
+        if self.has("restart") {
+            p.push(Property::sometimes(
+                "a restarted instance takes its live lease over and commits",
+                |_, s: &State| s.restart_takeover && s.committers.iter().any(|&(g, _)| g >= 2),
+            ));
         }
         if self.has("retake") {
             p.push(Property::sometimes(
