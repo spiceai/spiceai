@@ -222,6 +222,8 @@ YAML
   }
   cleanup() {
     local status=$?
+    # A signal now must not end cleanup before it stops spiced.
+    trap : TERM INT
     if spiced_running; then
       stop_spiced || return 0
     fi

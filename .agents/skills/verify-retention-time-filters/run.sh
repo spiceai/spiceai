@@ -95,7 +95,8 @@ stop() {
 # does; DONE, not only the status, because bash 3.2 runs this trap with status 0 when a
 # signal ends the run. A refusal before any spiced started keeps nothing.
 STARTED=0; DONE=0
-cleanup() { local status=$?; stop; if [ "${KEEP:-0}" = 1 ] || { [ "$STARTED" = 1 ] && { [ "$status" != 0 ] || [ "$DONE" != 1 ]; }; }; then echo "kept $W"; else rm -rf "$W"; fi; }
+# A signal during cleanup must not end it before it stops spiced.
+cleanup() { local status=$?; trap : TERM INT; stop; if [ "${KEEP:-0}" = 1 ] || { [ "$STARTED" = 1 ] && { [ "$status" != 0 ] || [ "$DONE" != 1 ]; }; }; then echo "kept $W"; else rm -rf "$W"; fi; }
 trap cleanup EXIT
 # A signal exits through the EXIT trap with its own status: without these, bash 3.2 runs
 # that trap with status 0.

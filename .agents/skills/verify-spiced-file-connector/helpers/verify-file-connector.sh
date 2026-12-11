@@ -33,6 +33,11 @@ LOCK_SUBSHELL=""
 SIDE_WORKS=""
 # Set when a check or compare has passed every check: only then are its work dirs removed.
 RUN_PASSED=0
+# The side compare is running in the background (SIDE_STARTING while it starts), and the
+# status of a signal this shell took meanwhile: on_signal forwards it to that side.
+SIDE_PID=""
+SIDE_STARTING=""
+SIGNAL_STATUS=""
 finish_side_works() {
   local status="$1" w
   [[ -n "$SIDE_WORKS" && "$BASH_SUBSHELL" == 0 ]] || return 0
@@ -49,6 +54,8 @@ finish_side_works() {
 }
 on_exit() {
   local status=$?
+  # A signal now must not end this trap before it finishes.
+  trap : TERM INT
   rollback_spawn
   unlock_work
   finish_side_works "$status"
@@ -116,6 +123,37 @@ stop_own_children() {
   while (( SECONDS < deadline )) && any_own_child $running; do sleep 0.1; done
   ! any_own_child $running || return 2
   return 1
+}
+
+# A signal to this shell. With no side running, exit through the EXIT trap with the
+# signal's status: without this, bash 3.2 runs that trap with status 0. With one, send it
+# TERM, so it stops what it launched and keeps its work; wait_side then exits with this
+# status once the side has exited.
+on_signal() {
+  SIGNAL_STATUS="$1"
+  if [[ -n "$SIDE_PID" ]]; then
+    kill -TERM "$SIDE_PID" 2>/dev/null || true
+  elif [[ -z "$SIDE_STARTING" ]]; then
+    exit "$1"
+  fi
+}
+
+# Waits for the side running in the background as SIDE_PID and returns its status. A
+# signal ends a wait early, so it waits again until the side has exited.
+wait_side() {
+  local rc
+  SIDE_STARTING=""
+  [[ -z "$SIGNAL_STATUS" ]] || kill -TERM "$SIDE_PID" 2>/dev/null || true
+  while :; do
+    wait "$SIDE_PID" || true
+    own_unreaped_child "$SIDE_PID" || break
+  done
+  # Once the side has exited, wait returns the side's own status.
+  rc=0
+  wait "$SIDE_PID" || rc=$?
+  SIDE_PID=""
+  [[ -z "$SIGNAL_STATUS" ]] || exit "$SIGNAL_STATUS"
+  return "$rc"
 }
 # 0 while PID is the spiced launch started (this shell's unreaped child, or its start
 # time still LAUNCH_START); 1 once it has exited or the pid names another process; 3 while
@@ -379,10 +417,22 @@ refuse_if_already_running() {
 # Resolve `--work` after creating it. `cmd_launch` then cds to `$WORK`; a
 # relative path such as `work` would make `logfile` expand to `work/spiced.log`
 # inside that directory (`work/work/spiced.log`).
+# Run records are regular files this helper writes. Anything else in their place (a FIFO,
+# a device, a symlink) is refused before one is read: a read from a FIFO blocks, so the
+# command would never reach the process the records name.
+require_regular_records() {
+  local r
+  for r in "$@"; do
+    [[ ! -L "$r" ]] && [[ ! -e "$r" || -f "$r" ]] || \
+      die "${r} is not a regular file, so this helper does not read it as a run record; remove it, then run the command again"
+  done
+}
+
 require_work() {
   [[ -n "$WORK" ]] || die "--work is required"
   mkdir -p "$WORK"
   WORK="$(cd "$WORK" && pwd)"
+  require_regular_records "$(pidfile)" "$(identityfile)" "$(binfile)" "${WORK}/spiced.version"
 }
 
 # Resolve `--spiced` in the caller's directory. `cmd_launch` then cds to
@@ -1167,13 +1217,17 @@ cmd_drive() {
   # A label names one entry inside the evidence directory, so it is one plain name.
   [[ "$LABEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || \
     die "--label must be one name of letters, digits, '.', '_' and '-' that starts with a letter or digit, such as candidate; not ${LABEL}"
+  local ev="${EVIDENCE}/${LABEL}"
+  # A drive writes only into a new or empty directory, so its files never sit beside an
+  # earlier run's or another tool's, and it removes nothing.
+  if [[ -e "$ev" || -L "$ev" ]]; then
+    [[ -d "$ev" && ! -L "$ev" ]] || die "${ev} exists and is not a directory; pick another --label"
+    [[ -z "$(ls -A "$ev")" ]] || \
+      die "${ev} already holds files, from an earlier drive or another tool, and drive neither mixes its evidence with them nor removes them; move that directory aside or pick another --label"
+  fi
   require_launched_listener "before drive"
   local started="$LAUNCHED_IDENTITY"
-  local ev="${EVIDENCE}/${LABEL}"
   mkdir -p "$ev"
-  # Nothing from an earlier drive of this label may sit beside this one's files. Removed
-  # only once this drive has a launched spiced to read, so a refused drive keeps them.
-  find "$ev" -mindepth 1 -maxdepth 1 -type f -exec rm -f {} +
   : >"${ev}/summary.txt"
   cp "${WORK}/spicepod.yaml" "${ev}/spicepod.yaml"
   echo "label=${LABEL}" >>"${ev}/summary.txt"
@@ -1543,6 +1597,7 @@ run_one_side() {
   local work
   work="$(mktemp -d "/tmp/spice-file-connector-${label}.XXXXXX")"
   SIDE_WORKS="${SIDE_WORKS}${work}"$'\n'
+  SIDE_STARTING=1
   (
     HTTP_ADDR="127.0.0.1:$(free_port)"
     FLIGHT_ADDR="127.0.0.1:$(free_port)"
@@ -1564,11 +1619,13 @@ run_one_side() {
         echo "error: the ${label} side ended before it finished, so its evidence is incomplete" >&2
         status=1
       fi
+      # A signal now must not end cleanup before it stops what the side launched.
+      trap : TERM INT
       rollback_spawn
       unlock_work
       local cleanup_status=0
       # Nested subshell so `die` in cleanup cannot overwrite a verify failure.
-      ( trap unlock_work EXIT; cmd_cleanup ) || cleanup_status=$?
+      ( trap unlock_work EXIT; trap : TERM INT; cmd_cleanup ) || cleanup_status=$?
       # A spiced cleanup could not stop from the run files (a pid file it could not use, or
       # one naming another process) is stopped from this side's own launch record.
       local stop_rc=0
@@ -1586,15 +1643,18 @@ run_one_side() {
       fi
     }
     trap cleanup_on_exit EXIT
-    # A signal exits through the EXIT trap with its own status: without these, bash 3.2 runs
-    # that trap with status 0.
-    trap 'exit 143' TERM; trap 'exit 130' INT
+    # compare forwards a signal to the side as TERM (a background side ignores INT), which
+    # exits through the EXIT trap with its own status: without this, bash 3.2 runs that
+    # trap with status 0.
+    trap 'exit 143' TERM
     cmd_seed
     cmd_launch
     cmd_doctor
     cmd_drive
     side_done=1
-  )
+  ) &
+  SIDE_PID=$!
+  wait_side
 }
 
 cmd_compare() {
@@ -1603,11 +1663,14 @@ cmd_compare() {
   BASELINE_SPICED="$(resolve_spiced "$BASELINE_SPICED")"
   CANDIDATE_SPICED="$(resolve_spiced "$CANDIDATE_SPICED")"
   mkdir -p "$EVIDENCE"
-  echo "compare baseline=${BASELINE_SPICED} candidate=${CANDIDATE_SPICED}"
+  # Each compare writes into a new directory, so its sides never sit beside another run's.
+  EVIDENCE="$(mktemp -d "${EVIDENCE}/compare.XXXXXX")"
+  echo "compare baseline=${BASELINE_SPICED} candidate=${CANDIDATE_SPICED} evidence=${EVIDENCE}"
   run_one_side baseline "$BASELINE_SPICED" "$EVIDENCE"
   run_one_side candidate "$CANDIDATE_SPICED" "$EVIDENCE"
   write_compare_report "$EVIDENCE"
   RUN_PASSED=1
+  echo "evidence ${EVIDENCE}"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
@@ -1615,9 +1678,9 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   shift || true
   parse_args "$@"
   trap on_exit EXIT
-  # A signal exits through the EXIT trap with its own status: without these, bash 3.2 runs
-  # that trap with status 0.
-  trap 'exit 143' TERM; trap 'exit 130' INT
+  # A signal exits through the EXIT trap with its own status, once a running compare side
+  # has stopped (see on_signal).
+  trap 'on_signal 143' TERM; trap 'on_signal 130' INT
   # Without procfs, the process identity checks read a pid's executable with lsof.
   case "$cmd" in
     seed | "" | -h | --help) ;;

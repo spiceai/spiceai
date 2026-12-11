@@ -74,6 +74,49 @@ stop_own_children() {
   ! any_own_child $running || return 2
   return 1
 }
+
+# A signal to this shell. With no side running, exit through the EXIT trap with the
+# signal's status: without this, bash 3.2 runs that trap with status 0. With one, send it
+# TERM, so it stops what it launched and keeps its work; wait_side then exits with this
+# status once the side has exited.
+on_signal() {
+  SIGNAL_STATUS="$1"
+  if [[ -n "$SIDE_PID" ]]; then
+    kill -TERM "$SIDE_PID" 2>/dev/null || true
+  elif [[ -z "$SIDE_STARTING" ]]; then
+    exit "$1"
+  fi
+}
+
+# Waits for the side running in the background as SIDE_PID and returns its status. A
+# signal ends a wait early, so it waits again until the side has exited.
+wait_side() {
+  local rc
+  SIDE_STARTING=""
+  [[ -z "$SIGNAL_STATUS" ]] || kill -TERM "$SIDE_PID" 2>/dev/null || true
+  while :; do
+    wait "$SIDE_PID" || true
+    own_unreaped_child "$SIDE_PID" || break
+  done
+  # Once the side has exited, wait returns the side's own status.
+  rc=0
+  wait "$SIDE_PID" || rc=$?
+  SIDE_PID=""
+  [[ -z "$SIGNAL_STATUS" ]] || exit "$SIGNAL_STATUS"
+  return "$rc"
+}
+
+# Run records are regular files this helper writes. Anything else in their place (a FIFO,
+# a device, a symlink) is refused before one is read: a read from a FIFO blocks, so the
+# command would never reach the process the records name.
+require_regular_records() {
+  local r
+  for r in "$@"; do
+    [[ ! -L "$r" ]] && [[ ! -e "$r" || -f "$r" ]] || \
+      die "${r} is not a regular file, so this helper does not read it as a run record; remove it, then run the command again"
+  done
+}
+
 # 0 while PID runs with start time START; 1 once it has exited or the pid names another
 # process; 3 while it runs but its start time cannot be read.
 child_state() {
@@ -162,6 +205,11 @@ release_on_exit() { rollback_launch; unlock_work; }
 SIDE_WORKS=""
 # Set when a check or compare has passed every check: only then are its work dirs removed.
 RUN_PASSED=0
+# The side compare is running in the background (SIDE_STARTING while it starts), and the
+# status of a signal this shell took meanwhile: on_signal forwards it to that side.
+SIDE_PID=""
+SIDE_STARTING=""
+SIGNAL_STATUS=""
 finish_side_works() {
   local status="$1" w
   [[ -n "$SIDE_WORKS" && "$BASH_SUBSHELL" == 0 ]] || return 0
@@ -178,6 +226,8 @@ finish_side_works() {
 }
 on_exit() {
   local status=$?
+  # A signal now must not end this trap before it finishes.
+  trap : TERM INT
   rollback_launch
   unlock_work
   finish_side_works "$status"
@@ -651,6 +701,7 @@ cmd_seed() {
   [[ -n "$WORK" ]] || die "seed needs --work"
   mkdir -p "$WORK"
   WORK="$(cd "$WORK" && pwd)"
+  require_regular_records "$(pidfile)" "$(identityfile)" "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)" "$WORK/spiced.version" "$WORK/http.addr"
   claim_work
   mkdir -p "$WORK/data"
   cat > "$WORK/data/nation.csv" <<'CSV'
@@ -675,6 +726,7 @@ cmd_launch() {
   SPICED="$(readlink -f "$given" 2>/dev/null)" || SPICED=""
   [[ -n "$SPICED" && -x "$SPICED" ]] || die "not executable: $given"
   WORK="$(cd "$WORK" && pwd)"
+  require_regular_records "$(pidfile)" "$(identityfile)" "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)" "$WORK/spiced.version" "$WORK/http.addr"
   require_claimed_work
   lock_work
   # Every later check tells a process launch started from a reused pid by its start time.
@@ -790,6 +842,7 @@ cmd_doctor() {
   require_cmd curl
   [[ -n "$WORK" && -n "$HTTP_ADDR" ]] || die "doctor needs --work and --http"
   WORK="$(cd "$WORK" && pwd)"
+  require_regular_records "$(pidfile)" "$(identityfile)" "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)" "$WORK/spiced.version" "$WORK/http.addr"
   require_launched_endpoint
   local pid
   pid="$(cat "$(pidfile)" 2>/dev/null || true)"
@@ -829,6 +882,7 @@ cmd_poll() {
   [[ "$LABEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || \
     die "--label must be one name of letters, digits, '.', '_' and '-' that starts with a letter or digit, such as candidate; not ${LABEL}"
   WORK="$(cd "$WORK" && pwd)"
+  require_regular_records "$(pidfile)" "$(identityfile)" "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)" "$WORK/spiced.version" "$WORK/http.addr"
   require_launched_endpoint
   local poll_pid
   poll_pid="$(cat "$(pidfile)" 2>/dev/null || true)"
@@ -947,6 +1001,7 @@ cmd_cleanup() {
   parse_args "$@"
   [[ -n "$WORK" ]] || die "cleanup needs --work"
   WORK="$(cd "$WORK" && pwd)"
+  require_regular_records "$(pidfile)" "$(identityfile)" "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)" "$WORK/spiced.version" "$WORK/http.addr"
   lock_work
   if [[ ! -f "$WORK/$WORK_MARK" ]]; then
     # The other helpers write run files with these names, so only a directory this helper
@@ -1021,9 +1076,11 @@ run_one_side() {
   local work
   work="$(mktemp -d "/tmp/spice-ready-allow-unhealthy-${label}-XXXXXX")"
   SIDE_WORKS="${SIDE_WORKS}${work}"$'\n'
-  # One subshell per side. Its EXIT trap reads only SIDE_WORK, a variable of the
-  # subshell: on a set -e exit, bash 5 runs the trap after leaving this function, when
-  # its locals are gone. The trap keeps the side's exit status.
+  SIDE_STARTING=1
+  # One subshell per side, in the background so a signal to compare's shell reaches it.
+  # Its EXIT trap reads only SIDE_WORK, a variable of the subshell: on a set -e exit,
+  # bash 5 runs the trap after leaving this function, when its locals are gone. The trap
+  # keeps the side's exit status.
   (
     SIDE_WORK="$work"
     SIDE_DEST="$evidence/$label"
@@ -1035,11 +1092,13 @@ run_one_side() {
         echo "error: the side in $SIDE_WORK ended before it finished, so its evidence is incomplete" >&2
         status=1
       fi
+      # A signal now must not end cleanup before it stops what the side launched.
+      trap : TERM INT
       rollback_launch
       unlock_work
       # The nested subshell does not inherit this trap, so it sets its own to release the
       # lock. A side whose processes cleanup could not stop fails.
-      ( trap release_on_exit EXIT; cmd_cleanup --work "$SIDE_WORK" ) || { (( status != 0 )) || status=1; }
+      ( trap release_on_exit EXIT; trap : TERM INT; cmd_cleanup --work "$SIDE_WORK" ) || { (( status != 0 )) || status=1; }
       # A process cleanup could not stop from the run files is stopped from this side's own
       # launch record.
       local stop_rc=0
@@ -1060,15 +1119,45 @@ run_one_side() {
       exit "$status"
     }
     trap side_exit EXIT
-    # A signal exits through the EXIT trap with its own status: without these, bash 3.2 runs
-    # that trap with status 0.
-    trap 'exit 143' TERM; trap 'exit 130' INT
+    # compare forwards a signal to the side as TERM (a background side ignores INT), which
+    # exits through the EXIT trap with its own status: without this, bash 3.2 runs that
+    # trap with status 0.
+    trap 'exit 143' TERM
     cmd_seed --work "$work"
     cmd_launch --spiced "$spiced" --work "$work" --http "$http" --flight "$flight" --metrics "$metrics"
     cmd_doctor --work "$work" --http "$http" --spiced "$spiced"
     cmd_poll --work "$work" --http "$http" --evidence "$evidence" --label "$label" --seconds "$seconds"
     side_done=1
-  )
+  ) &
+  SIDE_PID=$!
+  wait_side
+}
+
+# COUNT distinct free TCP ports on 127.0.0.1, one per line: the OS assigns each to a socket
+# bound to port 0, and all stay bound until every one is chosen, so none repeats.
+free_ports() {
+  python3 - "$1" <<'PY'
+import socket, sys
+socks = []
+for _ in range(int(sys.argv[1])):
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    socks.append(s)
+print("\n".join(str(s.getsockname()[1]) for s in socks))
+for s in socks:
+    s.close()
+PY
+}
+
+# Runs one compare side (SPICED LABEL EVIDENCE SECONDS) on three free ports for HTTP, Flight
+# and metrics, picked just before it starts, so a launch holding the defaults cannot fail it.
+run_side_on_free_ports() {
+  local out
+  local -a p
+  out="$(free_ports 3)" || die "cannot pick free ports on 127.0.0.1 for the $2 side"
+  p=($out)
+  (( ${#p[@]} == 3 )) || die "cannot pick free ports on 127.0.0.1 for the $2 side"
+  run_one_side "$1" "$2" "$3" "$4" "127.0.0.1:${p[0]}" "127.0.0.1:${p[1]}" "127.0.0.1:${p[2]}"
 }
 
 cmd_compare() {
@@ -1079,10 +1168,12 @@ cmd_compare() {
   CANDIDATE_SPICED="$(cd "$(dirname "$CANDIDATE_SPICED")" && pwd)/$(basename "$CANDIDATE_SPICED")"
   mkdir -p "$EVIDENCE"
   EVIDENCE="$(cd "$EVIDENCE" && pwd)"
-  run_one_side "$BASELINE_SPICED" baseline "$EVIDENCE" "$SECONDS_N" \
-    127.0.0.1:18490 127.0.0.1:15451 127.0.0.1:19490
-  run_one_side "$CANDIDATE_SPICED" candidate "$EVIDENCE" "$SECONDS_N" \
-    127.0.0.1:18491 127.0.0.1:15452 127.0.0.1:19491
+  # Each compare writes into a new directory, so its sides never sit beside another run's.
+  EVIDENCE="$(mktemp -d "${EVIDENCE}/compare.XXXXXX")"
+  echo "compare baseline=${BASELINE_SPICED} candidate=${CANDIDATE_SPICED} evidence=${EVIDENCE}"
+  require_cmd python3
+  run_side_on_free_ports "$BASELINE_SPICED" baseline "$EVIDENCE" "$SECONDS_N"
+  run_side_on_free_ports "$CANDIDATE_SPICED" candidate "$EVIDENCE" "$SECONDS_N"
   RUN_PASSED=1
   echo "wrote $EVIDENCE/baseline/summary.txt and $EVIDENCE/candidate/summary.txt"
 }
@@ -1091,9 +1182,9 @@ main() {
   local cmd="${1:-}"
   shift || true
   trap on_exit EXIT
-  # A signal exits through the EXIT trap with its own status: without these, bash 3.2 runs
-  # that trap with status 0.
-  trap 'exit 143' TERM; trap 'exit 130' INT
+  # A signal exits through the EXIT trap with its own status, once a running compare side
+  # has stopped (see on_signal).
+  trap 'on_signal 143' TERM; trap 'on_signal 130' INT
   case "$cmd" in
     seed) cmd_seed "$@" ;;
     launch) cmd_launch "$@" ;;
