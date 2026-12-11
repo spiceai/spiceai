@@ -28322,37 +28322,46 @@ impl CayenneTableProvider {
         // any it carries into its snapshot. Its commit lands only while the
         // source snapshot names no other file with rows.
         let mut read_files: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
-        let (writer_guards, carried_files, generation_before) = if append_only {
-            match self
-                .hold_writers_and_carry_appends(
-                    files,
-                    source_snapshot_id,
-                    &new_snapshot_id,
-                    is_s3,
-                    &positions_at_capture,
-                )
-                .await
-            {
-                Ok(Some(carry)) => {
-                    let count = carry.files.len();
-                    read_files.extend(carry.files.iter().map(|(path, _)| path.clone()));
-                    carried.extend(carry.rows);
-                    (Some(carry.guards), count, carry.generation)
+        let (writer_guards, carried_files, carried_compaction_eligible, generation_before) =
+            if append_only {
+                match self
+                    .hold_writers_and_carry_appends(
+                        files,
+                        source_snapshot_id,
+                        &new_snapshot_id,
+                        is_s3,
+                        &positions_at_capture,
+                    )
+                    .await
+                {
+                    Ok(Some(carry)) => {
+                        let tiers = self.context.compaction_picker_config().tiers;
+                        let count = carry.files.len();
+                        let eligible = carry
+                            .files
+                            .iter()
+                            .filter(|(_, size)| {
+                                super::compaction::Tier::classify(*size, &tiers).is_some()
+                            })
+                            .count();
+                        read_files.extend(carry.files.iter().map(|(path, _)| path.clone()));
+                        carried.extend(carry.rows);
+                        (Some(carry.guards), count, eligible, carry.generation)
+                    }
+                    Ok(None) => {
+                        self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                            .await;
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                            .await;
+                        return Err(e);
+                    }
                 }
-                Ok(None) => {
-                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
-                        .await;
-                    return Ok(false);
-                }
-                Err(e) => {
-                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
-                        .await;
-                    return Err(e);
-                }
-            }
-        } else {
-            (None, 0, generation_before)
-        };
+            } else {
+                (None, 0, 0, generation_before)
+            };
         // Built after the guards, so a schema change that landed during the encode is in it.
         let new_listing_table = {
             let snapshot_dir_url = Self::snapshot_dir_url(
@@ -28594,11 +28603,21 @@ impl CayenneTableProvider {
             // the reclaim that takes them out counts the rows they hid here.
             self.reclaim_yield_inputs
                 .record_rows_removed_before_reclaim(rows_deleted_by(&with_deletes_for_metrics));
-            // An append-only table keeps the files this pass left unmerged on the trigger
-            // counter, so the next trigger takes them on rather than waiting for as many new
-            // files as the trigger asks for; every other table counts afresh.
+            // An append-only table keeps the compaction-eligible files this pass left
+            // unmerged (excluding settled files at or above `mid_max_bytes` and newly
+            // written outputs) on the trigger counter so remaining Small/Mid backlogs
+            // still trigger without settled files re-triggering empty passes; every
+            // other table counts afresh.
             let unmerged = if append_only {
-                unpicked.len() + carried_files
+                let tiers = self.context.compaction_picker_config().tiers;
+                let unpicked_compaction_eligible = files
+                    .iter()
+                    .filter(|(path, size)| {
+                        !picked.contains(path.as_str())
+                            && super::compaction::Tier::classify(*size, &tiers).is_some()
+                    })
+                    .count();
+                unpicked_compaction_eligible + carried_compaction_eligible
             } else {
                 0
             };
