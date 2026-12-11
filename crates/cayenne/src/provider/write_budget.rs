@@ -302,16 +302,26 @@ fn forget_or_owe(sem: &Semaphore, owed: &AtomicUsize, delta: usize) {
 /// live budget converges to its cap as in-flight encodes finish, without ever
 /// having re-added capacity.
 fn drain_owed(sem: &Semaphore, owed: &AtomicUsize) {
-    // Claim the whole debt before forgetting any of it, so two writes draining
-    // at once never both forget the same permits: the second claims nothing.
-    // What could not be forgotten yet is owed again.
-    let claimed = owed.swap(0, Ordering::AcqRel);
-    if claimed == 0 {
-        return;
-    }
-    let forgot = sem.forget_permits(claimed);
-    if forgot < claimed {
-        owed.fetch_add(claimed - forgot, Ordering::AcqRel);
+    // Take from the debt, by compare and swap, only what is free to forget now,
+    // so two writes draining at once never both forget the same permits, and
+    // the debt never reads lower than what is still owed while a write takes
+    // permits. What an acquire took first is owed again.
+    let mut debt = owed.load(Ordering::Acquire);
+    loop {
+        let take = debt.min(sem.available_permits());
+        if take == 0 {
+            return;
+        }
+        match owed.compare_exchange_weak(debt, debt - take, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                let forgot = sem.forget_permits(take);
+                if forgot < take {
+                    owed.fetch_add(take - forgot, Ordering::AcqRel);
+                }
+                return;
+            }
+            Err(now) => debt = now,
+        }
     }
 }
 

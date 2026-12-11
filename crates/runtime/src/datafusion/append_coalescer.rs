@@ -153,6 +153,9 @@ pub(crate) struct AppendQueue {
     groups: AtomicU64,
     /// Appends written as members of those groups.
     members: AtomicU64,
+    /// Notified when a queued append is measured or withdrawn, for a turn
+    /// waiting on an append at the head that is still being measured.
+    changed: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -169,8 +172,9 @@ struct PendingAppend {
     schema: SchemaRef,
     data: Arc<Vec<RecordBatch>>,
     rows: usize,
-    bytes: usize,
-    keys: RowKeys,
+    /// Its keys and size, or `None` while it is still being measured: no group
+    /// is formed past it until it is.
+    measured: Option<MeasuredAppend>,
     /// The append's hold on the dataset's provider, released once its rows are
     /// written, as an append written alone releases it.
     rebind_guard: OwnedRwLockReadGuard<()>,
@@ -205,7 +209,13 @@ impl Drop for QueuedAppend {
         };
         // Released outside the queue's lock: it hands the dataset's provider back
         // to a schema change that may be waiting for it.
+        let was_queued = withdrawn.is_some();
         drop(withdrawn);
+        if was_queued {
+            // A turn waiting on this append, still being measured at the head
+            // of the queue, need wait no more.
+            self.queue.changed.notify_waiters();
+        }
     }
 }
 
@@ -270,19 +280,19 @@ impl AppendQueue {
         Arc::clone(&self.turn).lock_owned().await
     }
 
-    /// Queue an append's rows to be written with the appends around it.
-    /// `measured` is [`measure_append`]'s answer for the rows.
-    pub(crate) fn enqueue(
+    /// Queue an append's rows in their place before they are measured, so no
+    /// later append overtakes them while they are; [`Self::fill`] gives them
+    /// their measurement. No group forms past them until then, and a turn that
+    /// finds them at the head waits for it ([`Self::changed`]).
+    pub(crate) fn reserve(
         self: &Arc<Self>,
         table_reference: TableReference,
         provider: Arc<dyn TableProvider>,
         schema: SchemaRef,
         data: Arc<Vec<RecordBatch>>,
-        measured: MeasuredAppend,
         rebind_guard: OwnedRwLockReadGuard<()>,
     ) -> QueuedAppend {
         let rows = data.iter().map(RecordBatch::num_rows).sum();
-        let MeasuredAppend { keys, bytes } = measured;
         let (claimed_tx, claimed_rx) = oneshot::channel();
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let id = {
@@ -296,8 +306,7 @@ impl AppendQueue {
                 schema,
                 data,
                 rows,
-                bytes,
-                keys,
+                measured: None,
                 rebind_guard,
                 claimed: claimed_tx,
                 outcome: outcome_tx,
@@ -312,6 +321,37 @@ impl AppendQueue {
         }
     }
 
+    /// Give a reserved append its measurement, and wake a turn waiting on it.
+    pub(crate) fn fill(&self, queued: &QueuedAppend, measured: MeasuredAppend) {
+        {
+            let mut pending = self.pending.lock();
+            if let Some(append) = pending
+                .appends
+                .iter_mut()
+                .find(|append| append.id == queued.id)
+            {
+                append.measured = Some(measured);
+            }
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Whether `queued` is still waiting in the queue, unclaimed.
+    pub(crate) fn is_queued(&self, queued: &QueuedAppend) -> bool {
+        self.pending
+            .lock()
+            .appends
+            .iter()
+            .any(|append| append.id == queued.id)
+    }
+
+    /// Resolves once a queued append is measured or withdrawn. Enable it before
+    /// [`Self::claim`] finds the head still being measured, so a measurement
+    /// that lands between the two still wakes it.
+    pub(crate) fn changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
+    }
+
     /// Claim the group at the head of the queue for an append that holds the
     /// dataset's turn while `queued` is still waiting, or `None` when a group has
     /// already claimed `queued`.
@@ -319,26 +359,38 @@ impl AppendQueue {
     /// The group takes appends from the head while they go to the head's
     /// provider with the head's schema, share no key value with an append already
     /// taken, and fit the group's bounds. It always takes the head, and it may
-    /// stop before `queued`, which then waits for a later group.
+    /// stop before `queued`, which then waits for a later group. It takes
+    /// nothing while the head is still being measured, and stops before a
+    /// member that is, so appends are written in the order they were queued:
+    /// `None` with `queued` still queued ([`Self::is_queued`]) means the head
+    /// is still being measured.
     pub(crate) fn claim(&self, queued: &QueuedAppend) -> Option<AppendGroup> {
         let taken = {
             let mut pending = self.pending.lock();
             if !pending.appends.iter().any(|append| append.id == queued.id) {
                 return None;
             }
-            let mut head = pending.appends.pop_front()?;
+            let MeasuredAppend {
+                keys: mut group_keys,
+                mut bytes,
+            } = pending
+                .appends
+                .front_mut()
+                .and_then(|head| head.measured.take())?;
+            let head = pending.appends.pop_front()?;
             let mut rows = head.rows;
-            let mut bytes = head.bytes;
-            let mut group_keys = std::mem::replace(&mut head.keys, RowKeys::Unkeyed);
             let provider = Arc::clone(&head.provider);
             let schema = Arc::clone(&head.schema);
             let mut taken = vec![head];
             while let Some(next) = pending.appends.front() {
+                let Some(next_measured) = next.measured.as_ref() else {
+                    break;
+                };
                 let fits = rows.saturating_add(next.rows) <= GROUP_MAX_ROWS
-                    && bytes.saturating_add(next.bytes) <= GROUP_MAX_BYTES;
+                    && bytes.saturating_add(next_measured.bytes) <= GROUP_MAX_BYTES;
                 let same_table = same_provider(&provider, &next.provider)
                     && (Arc::ptr_eq(&schema, &next.schema) || schema == next.schema);
-                let disjoint = match (&group_keys, &next.keys) {
+                let disjoint = match (&group_keys, &next_measured.keys) {
                     (RowKeys::Keyed(group), RowKeys::Keyed(keys)) => {
                         keys.iter().all(|key| !group.contains(key))
                     }
@@ -354,12 +406,15 @@ impl AppendQueue {
                     break;
                 };
                 rows = rows.saturating_add(next.rows);
-                bytes = bytes.saturating_add(next.bytes);
-                if let (RowKeys::Keyed(group), RowKeys::Keyed(keys)) = (
-                    &mut group_keys,
-                    std::mem::replace(&mut next.keys, RowKeys::Unkeyed),
-                ) {
-                    group.extend(keys);
+                if let Some(MeasuredAppend {
+                    keys,
+                    bytes: next_bytes,
+                }) = next.measured.take()
+                {
+                    bytes = bytes.saturating_add(next_bytes);
+                    if let (RowKeys::Keyed(group), RowKeys::Keyed(keys)) = (&mut group_keys, keys) {
+                        group.extend(keys);
+                    }
                 }
                 taken.push(next);
             }
@@ -1482,14 +1537,15 @@ mod tests {
         let data = vec![batch(rows)];
         let measured = measure_append(&grouping(&["id"], &["id"]), &schema(), &data);
         let guard = Arc::new(tokio::sync::RwLock::new(())).read_owned().await;
-        queue.enqueue(
+        let queued = queue.reserve(
             TableReference::bare("t"),
             Arc::clone(provider),
             schema(),
             Arc::new(data),
-            measured,
             guard,
-        )
+        );
+        queue.fill(&queued, measured);
+        queued
     }
 
     #[tokio::test]
@@ -1602,14 +1658,14 @@ mod tests {
             measured.keys == RowKeys::Alone && measured.bytes <= 64 * 1024,
             "premise: a null key keeps the append out of groups, and its size would fit beside its neighbors: {measured:?}"
         );
-        let alone = queue.enqueue(
+        let alone = queue.reserve(
             TableReference::bare("t"),
             Arc::clone(&table),
             schema(),
             Arc::new(data),
-            measured,
             Arc::new(tokio::sync::RwLock::new(())).read_owned().await,
         );
+        queue.fill(&alone, measured);
         let third = enqueue(&queue, &table, &[(Some(3), 30)]).await;
 
         let group = queue.claim(&third).expect("third is queued");
@@ -1620,6 +1676,80 @@ mod tests {
         assert!(queue.claim(&alone).is_none());
         let group = queue.claim(&third).expect("third is still queued");
         assert_eq!(values(&group.batches), vec![30]);
+    }
+
+    /// An append queued before it is measured keeps its place: no group forms
+    /// past it while it is measured, a turn that finds it at the head claims
+    /// nothing until it is, and once measured it is written before the appends
+    /// queued after it. Withdrawn instead, it wakes the waiting turn and holds
+    /// up nothing.
+    #[tokio::test]
+    async fn an_append_being_measured_keeps_its_place() {
+        let queue = Arc::new(AppendQueue::default());
+        let table = provider();
+        let reserve = |data: &Arc<Vec<RecordBatch>>| {
+            let queue = Arc::clone(&queue);
+            let table = Arc::clone(&table);
+            let data = Arc::clone(data);
+            async move {
+                queue.reserve(
+                    TableReference::bare("t"),
+                    table,
+                    schema(),
+                    data,
+                    Arc::new(tokio::sync::RwLock::new(())).read_owned().await,
+                )
+            }
+        };
+        let first = enqueue(&queue, &table, &[(Some(1), 10)]).await;
+        let second_rows = Arc::new(vec![batch(&[(Some(2), 20)])]);
+        let second = reserve(&second_rows).await;
+        let third = enqueue(&queue, &table, &[(Some(3), 30)]).await;
+
+        let group = queue.claim(&first).expect("first is queued");
+        assert_eq!(
+            values(&group.batches),
+            vec![10],
+            "a group stops before an append still being measured"
+        );
+        assert!(
+            queue.claim(&third).is_none() && queue.is_queued(&third),
+            "nothing is claimed while the head is being measured"
+        );
+        let changed = queue.changed();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        queue.fill(
+            &second,
+            measure_append(&grouping(&["id"], &["id"]), &schema(), &second_rows),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), changed)
+            .await
+            .expect("measuring the head wakes a waiting turn");
+        let group = queue.claim(&third).expect("third is queued");
+        assert_eq!(
+            values(&group.batches),
+            vec![20, 30],
+            "once measured it is written first, with the appends after it"
+        );
+
+        let fourth_rows = Arc::new(vec![batch(&[(Some(4), 40)])]);
+        let fourth = reserve(&fourth_rows).await;
+        let fifth = enqueue(&queue, &table, &[(Some(5), 50)]).await;
+        assert!(queue.claim(&fifth).is_none() && queue.is_queued(&fifth));
+        let changed = queue.changed();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        drop(fourth);
+        tokio::time::timeout(std::time::Duration::from_secs(5), changed)
+            .await
+            .expect("withdrawing the head wakes a waiting turn");
+        let group = queue.claim(&fifth).expect("fifth is queued");
+        assert_eq!(
+            values(&group.batches),
+            vec![50],
+            "a withdrawn append holds up nothing"
+        );
     }
 
     #[test]

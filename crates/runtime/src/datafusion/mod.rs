@@ -3649,57 +3649,42 @@ impl DataFusion {
         };
 
         // The turn is taken at once only when it is free and no append is
-        // queued. An append that finds it free with appends queued goes behind
-        // them, and writes them before its own, so it never overtakes an earlier
-        // append of the same key.
+        // queued; the append then writes alone.
         //
-        // An append that does not find the turn idle is measured first, holding
-        // no turn, and then looks for the turn again and queues with no wait in
-        // between: so appends queue in the order they found the turn, and no
-        // write of the dataset waits on a measurement. Measured, it is written in
-        // a group even if it now finds the turn idle, which holds the turn
-        // until its update is published, so an append that met another is never
-        // published after a later one.
-        let mut measured = None;
-        let (mut turn, measured) = loop {
-            let turn = match queue.try_take_turn() {
-                Some(append_coalescer::FreeTurn::Idle(turn)) if measured.is_none() => {
-                    let result = self
-                        .insert_alone(table_provider, schema, data, overwrite)
-                        .await;
-                    drop(turn);
-                    drop(rebind_guard);
-                    return result
-                        .map(|()| Written::Alone)
-                        .map_err(|failure| insert_error(table_reference, failure));
-                }
-                Some(
-                    append_coalescer::FreeTurn::Idle(turn)
-                    | append_coalescer::FreeTurn::Behind(turn),
-                ) => Some(turn),
-                None => None,
-            };
-            if let Some(measured) = measured.take() {
-                break (turn, measured);
+        // Any other append takes its place in the queue at once, as it found the
+        // turn, and is measured there, off the async workers and holding no
+        // turn: no group forms past an append still being measured, and a turn
+        // that finds one at the head waits for it. So appends are written, and
+        // their updates published, in the order they found the turn, however
+        // long each takes to measure. An append too large to share a write, or
+        // with rows the accelerator refuses, is written in a group of its own,
+        // in its place.
+        let turn = match queue.try_take_turn() {
+            Some(append_coalescer::FreeTurn::Idle(turn)) => {
+                let result = self
+                    .insert_alone(table_provider, schema, data, overwrite)
+                    .await;
+                drop(turn);
+                drop(rebind_guard);
+                return result
+                    .map(|()| Written::Alone)
+                    .map_err(|failure| insert_error(table_reference, failure));
             }
-            drop(turn);
-            // The schema the table writes now: an in-place schema change keeps
-            // the provider, so the one registration saw may be out of date.
-            measured =
-                Some(measure_append(Arc::clone(&grouping), table_provider.schema(), data).await);
+            Some(append_coalescer::FreeTurn::Behind(turn)) => Some(turn),
+            None => None,
         };
-
-        // An append too large to share a write, or with rows the accelerator
-        // refuses, is still queued, in a group of its own, so that it too keeps
-        // its place behind earlier appends.
-        let mut queued = queue.enqueue(
+        let mut queued = queue.reserve(
             table_reference.clone(),
             Arc::clone(table_provider),
             Arc::clone(schema),
             Arc::clone(data),
-            measured,
             rebind_guard,
         );
+        // The appends ahead are written while this one is measured.
+        drop(turn);
+        let measured = measure_append(grouping, write_schema_of(table_provider), data).await;
+        queue.fill(&queued, measured);
+        let mut turn = None;
         loop {
             let woken = if let Some(turn) = turn.take() {
                 Woken::Turn(turn)
@@ -3716,13 +3701,25 @@ impl DataFusion {
                     return member_result(table_reference, outcome).map(|()| Written::InGroup);
                 }
                 Woken::Claimed => break,
-                Woken::Turn(turn) => {
+                Woken::Turn(held) => {
+                    // Registered before the claim, so a measurement that lands
+                    // between the two still wakes this turn.
+                    let changed = queue.changed();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
                     // Claiming the group and spawning its write happen with no
                     // `.await` between them, so a cancelled caller cannot leave
                     // claimed rows unwritten.
                     match queue.claim(&queued) {
                         Some(group) => {
-                            self.spawn_group_insert(Arc::clone(&queue), group, turn);
+                            self.spawn_group_insert(Arc::clone(&queue), group, held);
+                        }
+                        // The append at the head is still being measured, and
+                        // nothing may be written before it: hold the turn until
+                        // it is measured or withdrawn, then claim again.
+                        None if queue.is_queued(&queued) => {
+                            changed.await;
+                            turn = Some(held);
                         }
                         // Another append's group holds these rows; its outcome
                         // follows. Hand the turn to the next group.
@@ -8397,6 +8394,23 @@ async fn insert_batches(
         .await
         .map_err(|error| InsertFailure::new(InsertStage::Execute, find_datafusion_root(error)))?;
     Ok(())
+}
+
+/// The schema an append to `provider` is converted to when it is written: the
+/// stored schema of the engine table beneath it, which the provider registered
+/// for the dataset may advertise otherwise (with view types for strings, for
+/// one), or the provider's own when there is no engine table. Read when the
+/// append is measured, so an in-place schema change is seen.
+fn write_schema_of(provider: &Arc<dyn TableProvider>) -> SchemaRef {
+    accelerated_table_of(provider, |accelerated| {
+        data_accelerator_api::hooks::find_engine_store(
+            accelerated.get_accelerator_ref().as_ref(),
+            spice_table::LayerWalk::Write,
+        )
+        .map(|store| store.table_schema())
+    })
+    .flatten()
+    .unwrap_or_else(|| provider.schema())
 }
 
 /// The keys an append joins a group by and its size as written

@@ -1502,26 +1502,6 @@ fn split_by_partition(
         .collect()
 }
 
-/// Write `data` as files that each hold one partition key ([`ShardSpec::Partitioned`]).
-///
-/// Every key has at most one open file, and a file rolls at the target size,
-/// like a shard's. At most `max_open_files` files are open or finishing at
-/// once, and one more for each encoder the write takes for a key that arrives
-/// when they all are, up to `max_encoders`. A key that arrives when no slot is
-/// free and no encoder is free to take is held in memory rather than given a
-/// file at once: up to `max_buffered_bytes`, and only while the
-/// write's memory pool grants it. Past either bound the largest held key gets a
-/// file, closing the least recently written open file first, and its rows go
-/// to that file. So a write whose every batch holds more keys than it keeps
-/// open still writes each key in large pieces, instead of a file per key per
-/// batch. A closed file finishes in the background and counts against
-/// `max_open_files` until it has.
-///
-/// Files are named `{write_id}_{index:05}.{extension}` with one index across the
-/// write, so the names never collide whatever the keys are. Each file is only
-/// staged until the whole write has succeeded, and then they are published
-/// together (`publish_staged_files`); on any error every staged file is
-/// aborted, so nothing of the write is visible.
 /// The next batch of a partitioned write's input. While it waits for one, it
 /// records the files that finish and gives back the encoders their slots no
 /// longer need, so an input that stalls holds none the write does not use, and
@@ -1542,6 +1522,26 @@ async fn next_input(
     }
 }
 
+/// Write `data` as files that each hold one partition key ([`ShardSpec::Partitioned`]).
+///
+/// Every key has at most one open file, and a file rolls at the target size,
+/// like a shard's. At most `max_open_files` files are open or finishing at
+/// once, and one more for each encoder the write takes for a key that arrives
+/// when they all are, up to `max_encoders`. A key that arrives when no slot is
+/// free and no encoder is free to take is held in memory rather than given a
+/// file at once: up to `max_buffered_bytes`, and only while the
+/// write's memory pool grants it. Past either bound the largest held key gets a
+/// file, closing the least recently written open file first, and its rows go
+/// to that file. So a write whose every batch holds more keys than it keeps
+/// open still writes each key in large pieces, instead of a file per key per
+/// batch. A closed file finishes in the background and counts against
+/// `max_open_files` until it has.
+///
+/// Files are named `{write_id}_{index:05}.{extension}` with one index across the
+/// write, so the names never collide whatever the keys are. Each file is only
+/// staged until the whole write has succeeded, and then they are published
+/// together (`publish_staged_files`); on any error every staged file is
+/// aborted, so nothing of the write is visible.
 async fn write_partitioned_files(
     write: PartitionedWrite<'_>,
     mut data: SendableRecordBatchStream,
