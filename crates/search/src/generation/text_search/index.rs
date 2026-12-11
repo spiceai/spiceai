@@ -959,6 +959,9 @@ impl FullTextDatabaseIndex {
             })();
             if let Err(e) = &write_result {
                 tracing::warn!("Rolling back index writer after failed write: {e}");
+                // The rollback discards everything staged since the last commit, so the
+                // held-back NULL-key document goes with it.
+                pending_null_key_doc.lock().take();
                 if let Err(rb_err) = rollback_writer(&mut index_writer) {
                     tracing::error!("Failed to rollback index writer: {rb_err}");
                 }
@@ -3439,9 +3442,9 @@ mod tests {
         keys
     }
 
-    /// A NULL key has no term to delete its document by, so each write of the row used to add
-    /// another document: the row matched once per write, and still matched text it no longer
-    /// held. A write now replaces the row's document, as it does for any other key.
+    /// A NULL key has no term to delete its document by, so a write deletes the documents with
+    /// no key value before it adds the row's: the row keeps one document, and matches only the
+    /// text it holds, as a row with any other key does.
     #[tokio::test]
     async fn a_null_key_keeps_one_document_across_writes() {
         let index = null_key_index();
@@ -3725,6 +3728,79 @@ mod tests {
                 search_keys(&index, "apple").await,
                 vec![None, Some("b".to_string()), Some("c".to_string())],
                 "stream_attached={stream_attached}"
+            );
+        }
+    }
+
+    /// On a stream-attached index, a change stream's write for a NULL-key row decides the row's
+    /// document even while an abandoned window holds one back. A delete leaves the row with no
+    /// document, and an upsert's document replaces the held-back one. The next append window's
+    /// commit publishes that outcome with the rest of what the abandoned window staged.
+    #[tokio::test]
+    async fn a_stream_write_during_an_abandoned_window_decides_the_null_key_document() {
+        for delete in [true, false] {
+            let index = null_key_index_fed_by_a_stream(true);
+            index
+                .compute_index(vec![keyed_rows(&[(None, "apple null committed")])])
+                .await
+                .expect("compute_index failed");
+
+            // Neither `on_write_complete` nor `on_write_failed` runs for this window.
+            index
+                .on_write_start(WriteWindow::Rebuild)
+                .await
+                .expect("on_write_start failed");
+            index
+                .compute_index(vec![keyed_rows(&[
+                    (None, "apple null abandoned"),
+                    (Some("b"), "apple b abandoned"),
+                ])])
+                .await
+                .expect("compute_index failed");
+
+            // The change stream writes outside the window lifecycle.
+            if delete {
+                index
+                    .delete_by_keys(keyed_rows(&[(None, "")]))
+                    .await
+                    .expect("delete_by_keys failed");
+            } else {
+                index
+                    .compute_index(vec![keyed_rows(&[(None, "apple null streamed")])])
+                    .await
+                    .expect("compute_index failed");
+            }
+
+            write_window(
+                &index,
+                WriteWindow::Append,
+                keyed_rows(&[(Some("c"), "apple c")]),
+            )
+            .await;
+
+            let (apple, streamed) = if delete {
+                (vec![Some("b".to_string()), Some("c".to_string())], vec![])
+            } else {
+                (
+                    vec![None, Some("b".to_string()), Some("c".to_string())],
+                    vec![None],
+                )
+            };
+            assert_eq!(search_keys(&index, "apple").await, apple, "delete={delete}");
+            assert_eq!(
+                search_keys(&index, "streamed").await,
+                streamed,
+                "delete={delete}"
+            );
+            assert_eq!(
+                search_keys(&index, "abandoned").await,
+                vec![Some("b".to_string())],
+                "delete={delete}"
+            );
+            assert_eq!(
+                search_keys(&index, "committed").await,
+                Vec::<Option<String>>::new(),
+                "delete={delete}"
             );
         }
     }
