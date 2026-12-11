@@ -362,6 +362,18 @@ pub enum Error {
         reason: String,
     },
 
+    /// A staged batch that does not fit the dataset as it is now, which
+    /// changed after the batch was staged; none of its rows were added, and
+    /// staged again from its rows it may commit.
+    #[snafu(display(
+        "Failed to commit {rows} staged row(s) to dataset '{table}', so none of them were added: {reason}, which changed after they were staged. Write the rows again"
+    ))]
+    StagedBatchConflict {
+        table: String,
+        rows: u64,
+        reason: String,
+    },
+
     /// Bytes that are not a staged batch this build can read.
     #[snafu(display(
         "Failed to read a staged batch sent by another instance: {reason}. Write the rows again"

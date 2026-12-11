@@ -26,7 +26,7 @@ use cayenne::CayenneTransaction;
 use cayenne::{CayenneStagedAppend, CayenneTableProvider};
 use data_accelerator_api::store::BoxError;
 use data_accelerator_api::{
-    AcceleratedStore, EngineTransaction, StagedAppend, StagedBatchOutcome, TransactionCommitError,
+    AcceleratedStore, EngineTransaction, PublishOutcome, StagedAppend, TransactionCommitError,
 };
 use datafusion::catalog::TableProvider;
 use datafusion::common::Statistics;
@@ -103,7 +103,7 @@ impl AcceleratedStore for CayenneStore {
         Ok(batch.encode())
     }
 
-    async fn commit_staged_batch(&self, batch: &[u8]) -> Result<StagedBatchOutcome, BoxError> {
+    async fn publish_staged_batch(&self, batch: &[u8]) -> Result<PublishOutcome, BoxError> {
         staged_batch_outcome(match cayenne::provider::StagedBatch::decode(batch) {
             Ok(batch) => self.0.commit_staged_files(batch).await,
             Err(error) => Err(error),
@@ -198,17 +198,25 @@ impl AcceleratedStore for CayenneStore {
 /// to the sender, which sends the batch again.
 fn staged_batch_outcome(
     committed: cayenne::provider::Result<cayenne::provider::StagedCommit>,
-) -> Result<StagedBatchOutcome, BoxError> {
+) -> Result<PublishOutcome, BoxError> {
     use cayenne::provider::{Error, StagedCommit};
     match committed {
-        Ok(StagedCommit::Committed { rows }) => Ok(StagedBatchOutcome::Committed { rows }),
+        Ok(StagedCommit::Committed { rows }) => Ok(PublishOutcome::Committed { rows }),
         Ok(StagedCommit::AlreadyCommitted { position }) => {
-            Ok(StagedBatchOutcome::AlreadyCommitted { position })
+            Ok(PublishOutcome::AlreadyCommitted { position })
         }
-        Err(Error::StagedBatchNotPublisher { .. }) => Ok(StagedBatchOutcome::NotPublisher),
+        Err(Error::StagedBatchNotPublisher { .. }) => Ok(PublishOutcome::NotPublisher),
         Err(error @ Error::StagedBatchOutOfOrder { position, .. }) => {
-            Ok(StagedBatchOutcome::OutOfOrder {
+            Ok(PublishOutcome::OutOfOrder {
                 position,
+                reason: error.to_string(),
+            })
+        }
+        // Definite: refused before any record was sent. The files the batch
+        // was staged against changed (a write conflict) or its schema no
+        // longer fits, so the sender stages its rows again.
+        Err(error @ (Error::StagedBatchConflict { .. } | Error::WriteConflict { .. })) => {
+            Ok(PublishOutcome::Conflict {
                 reason: error.to_string(),
             })
         }
@@ -216,7 +224,7 @@ fn staged_batch_outcome(
             error @ (Error::StagedAppendUnsupported { .. }
             | Error::StagedBatchRefused { .. }
             | Error::StagedBatchUndecodable { .. }),
-        ) => Ok(StagedBatchOutcome::Refused {
+        ) => Ok(PublishOutcome::Refused {
             reason: error.to_string(),
         }),
         Err(error) => Err(Box::new(error)),
@@ -349,5 +357,50 @@ impl data_accelerator_api::MetadataSchema for CayenneMetadataSchema {
             !metadata.primary_key.is_empty(),
             metadata.on_conflict.is_some(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cayenne::provider::Error;
+
+    /// A sender stages its rows again only on a definite conflict, and sends
+    /// the same batch again only when the outcome is unknown: a conflict read
+    /// as unknown would resend files that may no longer be held, and an
+    /// unknown outcome read as a conflict would stage rows that may have
+    /// committed a second time.
+    #[test]
+    fn only_a_refusal_before_the_record_is_a_conflict() {
+        let conflict = Error::StagedBatchConflict {
+            table: "t".to_string(),
+            rows: 2,
+            reason: "its files' statistics are not for the dataset's current schema".to_string(),
+        };
+        assert!(matches!(
+            staged_batch_outcome(Err(conflict)),
+            Ok(PublishOutcome::Conflict { reason }) if reason.contains("current schema")
+        ));
+        assert!(matches!(
+            staged_batch_outcome(Err(Error::WriteConflict {
+                table: "t".to_string()
+            })),
+            Ok(PublishOutcome::Conflict { .. })
+        ));
+        assert!(matches!(
+            staged_batch_outcome(Err(Error::StagedBatchRefused {
+                table: "t".to_string(),
+                rows: 2,
+                reason: "its file 'a' is already part of the dataset".to_string(),
+            })),
+            Ok(PublishOutcome::Refused { .. })
+        ));
+        assert!(
+            staged_batch_outcome(Err(Error::StagedCommitStopped {
+                table: "t".to_string()
+            }))
+            .is_err(),
+            "a commit that stopped mid-way leaves its outcome unknown"
+        );
     }
 }

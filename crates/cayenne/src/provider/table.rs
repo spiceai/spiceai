@@ -31695,6 +31695,11 @@ impl CayenneTableProvider {
         Ok(files.into_iter().collect())
     }
 
+    /// The table's partition key; `None` when it is unpartitioned.
+    pub(super) fn partition_key(&self) -> Option<&super::partition_key::PartitionKey> {
+        self.partition_key.as_deref()
+    }
+
     /// The record of files this table's writers put in snapshot directories
     /// that no commit names yet.
     pub(crate) fn uncommitted_files(&self) -> &super::uncommitted_files::UncommittedFiles {

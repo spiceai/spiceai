@@ -867,6 +867,12 @@ pub struct Runtime {
 
     /// The startup check of `runtime.state.location`, when it is set.
     state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
+
+    /// Whether `runtime.params.cayenne_vnext` is `enabled`: shared
+    /// accelerations then keep their state in `runtime.state.location`, and
+    /// an instance that does not write such a dataset stages its writes for
+    /// the instance that does.
+    cayenne_vnext: bool,
 }
 
 impl Debug for Runtime {
@@ -1086,13 +1092,14 @@ impl Runtime {
         Arc::clone(&self.accelerator_engine_registry)
     }
 
-    /// Whether this instance serves `PublisherService` on its internal port:
-    /// only under its test switch ([`staged_ingest::publisher_switched_on`]),
-    /// then see [`staged_ingest::serves_publisher`]. Only an instance that
-    /// shares state through `runtime.state.location` has staged batches to
-    /// commit.
+    /// Whether this instance takes part in staged ingest: it serves
+    /// `PublisherService` on its internal port for the datasets it writes, and
+    /// stages writes to the datasets another instance writes. Only with
+    /// `runtime.params.cayenne_vnext: enabled`, then see
+    /// [`staged_ingest::serves_publisher`]: only an instance that shares
+    /// state through `runtime.state.location` has staged batches to commit.
     pub(crate) fn serves_publisher(&self) -> bool {
-        staged_ingest::publisher_switched_on()
+        self.cayenne_vnext
             && staged_ingest::serves_publisher(
                 &self.df.cluster_config,
                 self.state_location_check.is_some(),
@@ -1103,7 +1110,7 @@ impl Runtime {
     /// when it serves `PublisherService` ([`Self::serves_publisher`]).
     #[must_use]
     pub fn publisher_endpoint(&self) -> Option<String> {
-        if !staged_ingest::publisher_switched_on() {
+        if !self.cayenne_vnext {
             return None;
         }
         staged_ingest::internal_endpoint(

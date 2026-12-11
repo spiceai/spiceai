@@ -54,10 +54,10 @@ pub trait StagedAppend: Send + Sync {
 }
 
 /// What the dataset's publisher did with a staged batch
-/// ([`AcceleratedStore::commit_staged_batch`]). Each is definite: the batch
+/// ([`AcceleratedStore::publish_staged_batch`]). Each is definite: the batch
 /// is committed now, was committed before, or was not committed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StagedBatchOutcome {
+pub enum PublishOutcome {
     /// The batch committed now, adding `rows`.
     Committed { rows: u64 },
     /// The dataset already holds the batch: its slice has committed through
@@ -73,6 +73,11 @@ pub enum StagedBatchOutcome {
     /// This instance does not write the dataset, so it committed nothing:
     /// the batch is for the instance that does.
     NotPublisher,
+    /// The batch was not committed, for `reason`: the dataset changed after
+    /// the batch was staged (its schema, or the files the batch was staged
+    /// against) in a way the batch does not fit. Staged again from its rows
+    /// against the dataset as it is now, it may commit.
+    Conflict { reason: String },
 }
 
 /// The engine operations the runtime needs on one accelerated table.
@@ -105,7 +110,7 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// Writes `data` as data files in the dataset's location for its
     /// publisher to commit, as batch `number` (from 1) of the stager's
     /// `slice`, and returns the batch, encoded for
-    /// [`Self::commit_staged_batch`] on whichever instance publishes the
+    /// [`Self::publish_staged_batch`] on whichever instance publishes the
     /// dataset. Nothing is visible until it commits. Any instance may stage.
     ///
     /// # Errors
@@ -119,12 +124,12 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     ) -> Result<Vec<u8>, BoxError>;
 
     /// Commits the staged batch `batch` ([`Self::stage_batch`]) exactly once:
-    /// a resent batch is [`StagedBatchOutcome::AlreadyCommitted`].
+    /// a resent batch is [`PublishOutcome::AlreadyCommitted`].
     ///
     /// # Errors
     /// Returns an error when the commit failed in a way that may or may not
     /// have committed the batch; sending it again is safe.
-    async fn commit_staged_batch(&self, batch: &[u8]) -> Result<StagedBatchOutcome, BoxError>;
+    async fn publish_staged_batch(&self, batch: &[u8]) -> Result<PublishOutcome, BoxError>;
 
     fn is_durable_write_back(&self) -> bool;
 

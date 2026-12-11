@@ -106,10 +106,11 @@ use super::delta_encoding::WritePolicy;
 use super::table::{CayenneTableProvider, record_cayenne_write_phase};
 use super::uncommitted_files::UncommittedFiles;
 use super::{
-    Error, Result, StagedAppendUnsupportedSnafu, StagedBatchNotPublisherSnafu,
-    StagedBatchOutOfOrderSnafu, StagedBatchRefusedSnafu, StagedCommitStoppedSnafu,
+    Error, Result, StagedAppendUnsupportedSnafu, StagedBatchConflictSnafu,
+    StagedBatchNotPublisherSnafu, StagedBatchOutOfOrderSnafu, StagedBatchRefusedSnafu,
+    StagedCommitStoppedSnafu,
 };
-use crate::metadata::RecordedFileStatistics;
+use crate::metadata::{PartitionSpecField, RecordedFileStatistics};
 use crate::metastore::object_native::ObjectNativeCatalog;
 
 /// The bookkeeping key, before `/<dataset>`, under which a dataset's log keeps
@@ -249,6 +250,10 @@ pub struct StagedFile {
     /// scan reads its footer to learn them. A batch commits only when every
     /// file has them.
     pub statistics: Option<RecordedFileStatistics>,
+    /// The partition key of the file's rows, one encoded value per field of
+    /// [`StagedBatch::partition_spec`], as its writer recorded it. `None` for
+    /// an untagged file, which every scan reads whatever its filter.
+    pub partition_values: Option<Vec<String>>,
 }
 
 /// The data files of a keyless append, written and not yet committed. Only
@@ -267,6 +272,11 @@ pub struct StagedBatch {
     /// [`crate::hll::NdvSketches::serialize`] writes them; `None` when no
     /// column has one.
     pub ndv_sketches: Option<bytes::Bytes>,
+    /// The partition key the files' values were computed under; empty for an
+    /// unpartitioned table. A batch whose files are tagged commits only into a
+    /// table with the same key, so no scan skips a file by a tag computed
+    /// another way.
+    pub partition_spec: Vec<PartitionSpecField>,
     /// The stager's hold on the files, until the batch is handed off.
     hold: Option<StagedHold>,
 }
@@ -498,7 +508,9 @@ const STAGED_BATCH_FORMAT: u32 = 1;
 /// into; a commit no longer depends on it, so a record that carries it still
 /// decodes, and the tag is never reused. Tags 7 and 8 carry the batch's
 /// [`StagedBatchId`]; a record without them decodes with no id, which a
-/// commit refuses.
+/// commit refuses. Tag 9, and a file's tag 4, carry the partition key its
+/// files are tagged under: a record without them commits its files untagged,
+/// which every scan reads.
 #[derive(Clone, PartialEq, Message)]
 struct StagedBatchRecord {
     #[prost(uint32, tag = "1")]
@@ -515,6 +527,24 @@ struct StagedBatchRecord {
     slice: String,
     #[prost(uint64, tag = "8")]
     number: u64,
+    #[prost(message, repeated, tag = "9")]
+    partition_spec: Vec<PartitionSpecFieldRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct PartitionSpecFieldRecord {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(string, tag = "2")]
+    expression: String,
+    #[prost(string, tag = "3")]
+    column: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct PartitionValuesRecord {
+    #[prost(string, repeated, tag = "1")]
+    values: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -525,6 +555,8 @@ struct StagedFileRecord {
     size: u64,
     #[prost(message, optional, tag = "3")]
     statistics: Option<RecordedStatisticsRecord>,
+    #[prost(message, optional, tag = "4")]
+    partition_values: Option<PartitionValuesRecord>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -549,6 +581,7 @@ impl StagedBatch {
             files,
             rows,
             ndv_sketches,
+            partition_spec,
             hold,
         } = self;
         drop(hold);
@@ -565,12 +598,23 @@ impl StagedBatch {
                         blob: statistics.blob,
                         schema: statistics.schema,
                     }),
+                    partition_values: file
+                        .partition_values
+                        .map(|values| PartitionValuesRecord { values }),
                 })
                 .collect(),
             rows,
             ndv_sketches,
             slice: id.slice,
             number: id.number,
+            partition_spec: partition_spec
+                .into_iter()
+                .map(|field| PartitionSpecFieldRecord {
+                    name: field.name,
+                    expression: field.expression,
+                    column: field.column,
+                })
+                .collect(),
         }
         .encode_to_vec()
     }
@@ -612,10 +656,20 @@ impl StagedBatch {
                         blob: statistics.blob,
                         schema: statistics.schema,
                     }),
+                    partition_values: file.partition_values.map(|record| record.values),
                 })
                 .collect(),
             rows: record.rows,
             ndv_sketches: record.ndv_sketches,
+            partition_spec: record
+                .partition_spec
+                .into_iter()
+                .map(|field| PartitionSpecField {
+                    name: field.name,
+                    expression: field.expression,
+                    column: field.column,
+                })
+                .collect(),
             hold: None,
         })
     }
@@ -694,6 +748,7 @@ impl CayenneTableProvider {
                 files: Vec::new(),
                 rows: 0,
                 ndv_sketches: None,
+                partition_spec: Vec::new(),
             });
         }
         // The write's observer recorded each file it closed, with its size and
@@ -702,13 +757,17 @@ impl CayenneTableProvider {
             .uncommitted_files()
             .files(&write_key)
             .into_iter()
-            .map(|(name, size)| StagedFile {
-                statistics: self
-                    .uncommitted_files()
-                    .written_record(&name)
-                    .and_then(|record| record.statistics),
-                name,
-                size,
+            .map(|(name, size)| {
+                let record = self.uncommitted_files().written_record(&name);
+                let (statistics, partition_values) = record
+                    .map(|record| (record.statistics, record.partition_values))
+                    .unwrap_or_default();
+                StagedFile {
+                    name,
+                    size,
+                    statistics,
+                    partition_values,
+                }
             })
             .collect();
         let ndv_sketches = stats.to_ndv_sketches().serialize().map(bytes::Bytes::from);
@@ -722,6 +781,10 @@ impl CayenneTableProvider {
             files,
             rows,
             ndv_sketches,
+            partition_spec: self
+                .partition_key()
+                .map(super::partition_key::PartitionKey::spec)
+                .unwrap_or_default(),
         })
     }
 
@@ -778,12 +841,14 @@ impl CayenneTableProvider {
             files,
             rows,
             ndv_sketches,
+            partition_spec,
             hold,
         } = batch;
         // Until the batch is checked, a stager's hold ends whenever this
         // returns or is cancelled, leaving the files to the orphan sweep.
         self.ensure_stages_files()?;
         let number = self.staged_batch_number(&id, rows)?;
+        self.check_partition_tags(&partition_spec, &files, rows)?;
         // Staged by this table, under the key it declares, and still held by
         // its stager: the files are the ones this process wrote for it. Bound
         // to the hold's own key, so a declaration naming another write's key
@@ -1465,6 +1530,68 @@ impl CayenneTableProvider {
         Ok(u64::try_from(stored).unwrap_or(0))
     }
 
+    /// Check a batch's partition tags before it queues: tagged files commit
+    /// with their tags only under `spec`, and only when `spec` is the table's
+    /// own key, so a scan never skips a file by a tag computed another way.
+    /// Untagged files need no key: every scan reads them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StagedBatchConflict`] when `spec` is not the table's key (the
+    /// table was rebuilt with another key after the batch was staged), and
+    /// [`Error::StagedBatchRefused`] for a tagged file without a key to read
+    /// it by, or with a value count other than the key's field count.
+    fn check_partition_tags(
+        &self,
+        spec: &[PartitionSpecField],
+        files: &[StagedFile],
+        rows: u64,
+    ) -> Result<()> {
+        let table = self.table_name();
+        let mut tagged = files
+            .iter()
+            .filter_map(|file| Some((file, file.partition_values.as_ref()?)));
+        if spec.is_empty() {
+            if let Some((file, _)) = tagged.next() {
+                return StagedBatchRefusedSnafu {
+                    table,
+                    rows,
+                    reason: format!(
+                        "its file '{}' is tagged with a partition key, and the batch names none",
+                        file.name
+                    ),
+                }
+                .fail();
+            }
+            return Ok(());
+        }
+        let matches = self
+            .partition_key()
+            .is_some_and(|key| key.matches_spec(spec));
+        ensure!(
+            matches,
+            StagedBatchConflictSnafu {
+                table,
+                rows,
+                reason: "its files are tagged under a partition key other than the dataset's",
+            }
+        );
+        if let Some((file, values)) = tagged.find(|(_, values)| values.len() != spec.len()) {
+            return StagedBatchRefusedSnafu {
+                table,
+                rows,
+                reason: format!(
+                    "its file '{}' is tagged with {} partition value(s), not one per key field ({})",
+                    file.name,
+                    values.len(),
+                    spec.len()
+                ),
+            }
+            .fail();
+        }
+        Ok(())
+    }
+
     /// `id`'s number, once `id` names a slice and a number this dataset can
     /// record as its position.
     fn staged_batch_number(&self, id: &StagedBatchId, rows: u64) -> Result<u64> {
@@ -1604,13 +1731,24 @@ impl CayenneTableProvider {
                 "its files hold {declared_rows} row(s), not the {rows} it declares"
             )));
         }
-        let Some(stats) = ColumnStatsAccumulator::from_recorded_files(
-            &self.table_schema(),
-            recorded,
-            ndv_sketches,
-        ) else {
+        let schema = self.table_schema();
+        // Statistics recorded for another schema mean the dataset's schema
+        // changed after the batch was staged: staged again, its rows may fit.
+        if crate::stats::schema_identity(&schema)
+            .is_some_and(|identity| recorded.iter().any(|file| file.schema != identity))
+        {
+            return Err(StagedBatchConflictSnafu {
+                table,
+                rows,
+                reason: "its files' statistics are not for the dataset's current schema",
+            }
+            .build());
+        }
+        let Some(stats) =
+            ColumnStatsAccumulator::from_recorded_files(&schema, recorded, ndv_sketches)
+        else {
             return Err(refused(
-                "its files' statistics are not for the dataset's current schema".to_string(),
+                "its files' statistics cannot be read for the dataset's schema".to_string(),
             ));
         };
         let uncommitted = self.uncommitted_files();
@@ -1649,7 +1787,7 @@ impl CayenneTableProvider {
                 file.size,
                 super::uncommitted_files::WrittenFileRecord {
                     statistics: file.statistics.clone(),
-                    partition_values: None,
+                    partition_values: file.partition_values.clone(),
                 },
             );
         }

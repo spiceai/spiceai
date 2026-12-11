@@ -73,7 +73,7 @@ pub use planning::{
     TableProviderPredicate,
 };
 pub use store::{
-    AcceleratedStore, EngineTransaction, StagedAppend, StagedBatchOutcome, TransactionCommitError,
+    AcceleratedStore, EngineTransaction, PublishOutcome, StagedAppend, TransactionCommitError,
 };
 
 pub mod keep_first;

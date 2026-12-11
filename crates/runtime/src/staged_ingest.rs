@@ -22,22 +22,23 @@ limitations under the License.
 //! The channel is the `Publish` RPC of the internal
 //! `PublisherService`, whose request and reply are the
 //! `PublishRequest` and `PublishReply` messages of
-//! `runtime-proto`. A server serves it on its internal port
-//! (`--node-bind-address`), never a public one, only under the test switch
-//! `SPICE_TEST_STAGED_BATCHES=enabled` ([`publisher_switched_on`]), and only
-//! in plaintext under `--allow-insecure-connections` ([`serves_publisher`]). The publisher is the
-//! instance the dataset's writer lease names, reached at the internal address
-//! that lease names ([`util::instance_id::endpoint_of`]; [`internal_endpoint`]
-//! is what this instance names). A batch goes to another instance only in
-//! plaintext, when `--allow-insecure-connections` allows it and cluster mTLS
-//! is not configured: staged batches over mTLS are not supported yet, so a
-//! stager with it refuses before connecting, and a publisher with it serves
-//! nothing. Otherwise this instance commits only the batches it publishes
-//! itself.
+//! `runtime-proto`. With `runtime.params.cayenne_vnext: enabled`, a server
+//! that shares `runtime.state.location` serves it on its internal port
+//! (`--node-bind-address`), never a public one ([`serves_publisher`]): over
+//! cluster mTLS, which admits only a client the cluster CA signed, or in
+//! plaintext under `--allow-insecure-connections` without it. The publisher
+//! is the instance the dataset's writer lease names, reached at the internal
+//! address that lease names ([`util::instance_id::endpoint_of`];
+//! [`internal_endpoint`] is what this instance names, `https` when it serves
+//! mTLS). Both ends use cluster mTLS or neither does: a stager with mTLS never
+//! sends a batch in plaintext, and one without it cannot reach a publisher
+//! that serves mTLS. Without either, this instance commits only the batches
+//! it publishes itself.
 //!
 //! Every send ends one of three ways: a definite outcome from the publisher
-//! (committed, already committed, refused, or out of order: its slice has not
-//! committed the batch before it yet), *not sent* (nothing reached a
+//! (committed, already committed, refused, out of order: its slice has not
+//! committed the batch before it yet, or a conflict: the dataset changed after
+//! the batch was staged, so its rows are staged again), *not sent* (nothing reached a
 //! publisher, so sending again is safe), or *outcome unknown* (the batch may
 //! have committed). A batch commits at most once whatever is resent: its
 //! slice and number are recorded with its files, so a resend after an unknown
@@ -46,11 +47,11 @@ limitations under the License.
 use std::sync::Arc;
 use std::time::Duration;
 
-use data_accelerator_api::{AcceleratedStore, StagedBatchOutcome};
+use data_accelerator_api::{AcceleratedStore, PublishOutcome};
 use datafusion::common::TableReference;
 use runtime_proto::{
-    PublishReply, PublishRequest, PublishAlreadyCommitted,
-    PublishCommitted, PublishNotPublisher, PublishOutOfOrder, PublishRefused,
+    PublishAlreadyCommitted, PublishCommitted, PublishConflict, PublishNotPublisher,
+    PublishOutOfOrder, PublishRefused, PublishReply, PublishRequest,
     publish_reply::Outcome as ReplyOutcome, publish_request::Change,
     publisher_service_client::PublisherServiceClient, publisher_service_server::PublisherService,
 };
@@ -96,6 +97,10 @@ pub enum Sent {
     /// batch `position`, short of the batch before it. Sent again once its
     /// predecessors have committed, it commits.
     OutOfOrder { position: u64, reason: String },
+    /// The batch was not committed, as the dataset changed after it was
+    /// staged in a way it does not fit. Staged again from its rows, it may
+    /// commit.
+    Conflict { reason: String },
 }
 
 #[derive(Debug, Snafu)]
@@ -114,21 +119,13 @@ pub enum Error {
     ))]
     OutcomeUnknown { dataset: String, cause: String },
 
-    /// Another instance writes the dataset, and this instance has not opted
-    /// into the cluster channel (`--allow-insecure-connections`). Nothing was
-    /// sent.
+    /// Another instance writes the dataset, and this instance has neither
+    /// cluster mTLS nor the insecure opt-in for the cluster channel. Nothing
+    /// was sent.
     #[snafu(display(
-        "Failed to send a staged batch of dataset '{dataset}' to instance '{writer}', which writes it, so it was not committed: this instance sends batches to other instances only over the cluster channel, which, until staged batches over cluster mTLS are supported, needs `--allow-insecure-connections` on every instance. Set it on a trusted network only."
+        "Failed to send a staged batch of dataset '{dataset}' to instance '{writer}', which writes it, so it was not committed: this instance sends batches to other instances only over the cluster channel, which needs cluster mTLS (the `--node-mtls-*` flags, with certificates from `spice cluster tls init`) on every instance, or `--allow-insecure-connections` on every instance on a trusted network."
     ))]
     ClusterChannelRequired { dataset: String, writer: String },
-
-    /// Another instance writes the dataset, and this instance has cluster
-    /// mTLS configured, over which staged batches are not supported yet.
-    /// Nothing was sent.
-    #[snafu(display(
-        "Failed to send a staged batch of dataset '{dataset}' to instance '{writer}', which writes it, so it was not committed: staged batches over cluster mTLS are not supported yet, and nothing was sent. On a trusted network, run the instances without cluster mTLS and with `--allow-insecure-connections`."
-    ))]
-    ClusterMtlsNotSupported { dataset: String, writer: String },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -285,11 +282,11 @@ pub(crate) async fn handle_commit(
             let _permit = permit;
             match staging_store(&df, &dataset).await {
                 Ok(store) => store
-                    .commit_staged_batch(&batch)
+                    .publish_staged_batch(&batch)
                     .await
                     .map_err(|error| Status::internal(error.to_string())),
                 Err(StoreLookup::NotLoaded(cause)) => Err(Status::unavailable(cause)),
-                Err(StoreLookup::Unsupported(reason)) => Ok(StagedBatchOutcome::Refused { reason }),
+                Err(StoreLookup::Unsupported(reason)) => Ok(PublishOutcome::Refused { reason }),
             }
         }
     };
@@ -309,21 +306,18 @@ pub(crate) async fn handle_commit(
         ));
     }
     let outcome = match outcome {
-        StagedBatchOutcome::Committed { rows } => {
-            ReplyOutcome::Committed(PublishCommitted { rows })
-        }
-        StagedBatchOutcome::AlreadyCommitted { position } => {
+        PublishOutcome::Committed { rows } => ReplyOutcome::Committed(PublishCommitted { rows }),
+        PublishOutcome::AlreadyCommitted { position } => {
             ReplyOutcome::AlreadyCommitted(PublishAlreadyCommitted { position })
         }
-        StagedBatchOutcome::Refused { reason } => {
-            ReplyOutcome::Refused(PublishRefused { reason })
-        }
-        StagedBatchOutcome::OutOfOrder { position, reason } => {
+        PublishOutcome::Refused { reason } => ReplyOutcome::Refused(PublishRefused { reason }),
+        PublishOutcome::OutOfOrder { position, reason } => {
             ReplyOutcome::OutOfOrder(PublishOutOfOrder { position, reason })
         }
-        StagedBatchOutcome::NotPublisher => ReplyOutcome::NotPublisher(PublishNotPublisher {
+        PublishOutcome::NotPublisher => ReplyOutcome::NotPublisher(PublishNotPublisher {
             publisher: known_writer(df, &request.dataset).unwrap_or_default(),
         }),
+        PublishOutcome::Conflict { reason } => ReplyOutcome::Conflict(PublishConflict { reason }),
     };
     Ok(PublishReply {
         format: FORMAT,
@@ -357,8 +351,8 @@ static TEST_DROP_REPLIES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(||
         .unwrap_or(0)
 });
 
-fn test_drops_reply(outcome: &StagedBatchOutcome) -> bool {
-    matches!(outcome, StagedBatchOutcome::Committed { .. })
+fn test_drops_reply(outcome: &PublishOutcome) -> bool {
+    matches!(outcome, PublishOutcome::Committed { .. })
         && TEST_DROPPED_REPLIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             < *TEST_DROP_REPLIES
 }
@@ -386,9 +380,13 @@ pub(crate) fn writes_here(df: &DataFusion, dataset: &str) -> bool {
 enum Destination {
     /// This instance publishes the dataset.
     Here,
-    /// Another instance does, reached at `endpoint` on its internal port in
-    /// plaintext, by the insecure opt-in.
-    At { id: String, endpoint: Arc<str> },
+    /// Another instance does, reached at `endpoint` on its internal port,
+    /// over cluster mTLS (`tls`) or in plaintext by the insecure opt-in.
+    At {
+        id: String,
+        endpoint: Arc<str>,
+        tls: Option<tonic::transport::ClientTlsConfig>,
+    },
 }
 
 fn find_publisher(df: &DataFusion, dataset: &str) -> Result<Destination> {
@@ -402,34 +400,37 @@ fn find_publisher(df: &DataFusion, dataset: &str) -> Result<Destination> {
     if id == util::instance_id::instance_id() {
         return Ok(Destination::Here);
     }
-    cluster_channel(&df.cluster_config, dataset, &id)?;
+    let tls = cluster_channel(&df.cluster_config, dataset, &id)?;
     let Some(endpoint) = util::instance_id::endpoint_of(&id) else {
         return Err(not_sent(format!(
-            "its writer '{id}' names no internal address other instances reach it at; it serves staged batches only as a server run with `--allow-insecure-connections`"
+            "its writer '{id}' names no internal address other instances reach it at; it serves staged batches only as a server with `runtime.params.cayenne_vnext: enabled` and cluster mTLS or `--allow-insecure-connections`"
         )));
     };
-    Ok(Destination::At { id, endpoint })
+    Ok(Destination::At { id, endpoint, tls })
 }
 
-/// Whether this instance may send another a batch over the cluster channel:
-/// only in plaintext, by the insecure opt-in, without cluster mTLS.
+/// How this instance may send another a batch over the cluster channel:
+/// over cluster mTLS when it is configured (the client configuration, which
+/// presents this instance's cluster certificate), else in plaintext by the
+/// insecure opt-in (`None`).
 ///
 /// # Errors
 ///
-/// [`Error::ClusterMtlsNotSupported`] when cluster mTLS is configured
-/// (staged batches over it are not supported yet; it fails closed rather
-/// than sending in the clear), and [`Error::ClusterChannelRequired`] when
-/// neither it nor the insecure opt-in is.
-fn cluster_channel(cluster: &ResolvedClusterConfig, dataset: &str, writer: &str) -> Result<()> {
-    ensure!(
-        !cluster.tls_enabled(),
-        ClusterMtlsNotSupportedSnafu { dataset, writer }
-    );
+/// [`Error::ClusterChannelRequired`] when neither cluster mTLS nor the
+/// insecure opt-in is configured.
+fn cluster_channel(
+    cluster: &ResolvedClusterConfig,
+    dataset: &str,
+    writer: &str,
+) -> Result<Option<tonic::transport::ClientTlsConfig>> {
+    if let Some(tls) = cluster.client_tls_config() {
+        return Ok(Some(tls));
+    }
     ensure!(
         cluster.allow_insecure_connections(),
         ClusterChannelRequiredSnafu { dataset, writer }
     );
-    Ok(())
+    Ok(None)
 }
 
 /// Stage `data` as batch `number` of `slice` of `dataset` on this instance,
@@ -468,7 +469,7 @@ pub async fn stage(
 pub async fn send(df: &DataFusion, dataset: &str, batch: &[u8]) -> Result<Sent> {
     match find_publisher(df, dataset)? {
         Destination::Here => commit_here(df, dataset, batch).await,
-        Destination::At { id, endpoint } => send_to(dataset, &id, &endpoint, batch).await,
+        Destination::At { id, endpoint, tls } => send_to(dataset, &id, &endpoint, tls, batch).await,
     }
 }
 
@@ -500,7 +501,7 @@ async fn commit_here(df: &DataFusion, dataset: &str, batch: &[u8]) -> Result<Sen
         let batch = batch.to_vec();
         async move {
             let _permit = permit;
-            store.commit_staged_batch(&batch).await
+            store.publish_staged_batch(&batch).await
         }
     };
     let query_runtime = df.cpu_runtime().unwrap_or(&df.io_runtime);
@@ -512,19 +513,20 @@ async fn commit_here(df: &DataFusion, dataset: &str, batch: &[u8]) -> Result<Sen
             cause: format!("its commit stopped: {error}"),
         })?;
     match committed {
-        Ok(StagedBatchOutcome::Committed { rows }) => Ok(Sent::Committed { rows }),
-        Ok(StagedBatchOutcome::AlreadyCommitted { position }) => {
+        Ok(PublishOutcome::Committed { rows }) => Ok(Sent::Committed { rows }),
+        Ok(PublishOutcome::AlreadyCommitted { position }) => {
             Ok(Sent::AlreadyCommitted { position })
         }
-        Ok(StagedBatchOutcome::Refused { reason }) => Ok(Sent::Refused { reason }),
-        Ok(StagedBatchOutcome::OutOfOrder { position, reason }) => {
+        Ok(PublishOutcome::Refused { reason }) => Ok(Sent::Refused { reason }),
+        Ok(PublishOutcome::OutOfOrder { position, reason }) => {
             Ok(Sent::OutOfOrder { position, reason })
         }
-        Ok(StagedBatchOutcome::NotPublisher) => NotSentSnafu {
+        Ok(PublishOutcome::NotPublisher) => NotSentSnafu {
             dataset,
             cause: "this instance is taking writing it over".to_string(),
         }
         .fail(),
+        Ok(PublishOutcome::Conflict { reason }) => Ok(Sent::Conflict { reason }),
         Err(error) => OutcomeUnknownSnafu {
             dataset,
             cause: error.to_string(),
@@ -533,7 +535,13 @@ async fn commit_here(df: &DataFusion, dataset: &str, batch: &[u8]) -> Result<Sen
     }
 }
 
-async fn send_to(dataset: &str, id: &str, url: &str, batch: &[u8]) -> Result<Sent> {
+async fn send_to(
+    dataset: &str,
+    id: &str,
+    url: &str,
+    tls: Option<tonic::transport::ClientTlsConfig>,
+    batch: &[u8],
+) -> Result<Sent> {
     let not_sent = |cause: String| Error::NotSent {
         dataset: dataset.to_string(),
         cause,
@@ -545,13 +553,27 @@ async fn send_to(dataset: &str, id: &str, url: &str, batch: &[u8]) -> Result<Sen
     let endpoint = tonic::transport::Endpoint::from_shared(url.to_string())
         .map_err(|e| not_sent(format!("its writer's address '{url}' is invalid: {e}")))?
         .connect_timeout(CONNECT_TIMEOUT);
-    // This instance runs without cluster mTLS; a publisher that runs with it
-    // gets nothing in the clear.
-    if url.starts_with("https://") {
-        return Err(not_sent(format!(
-            "its writer '{id}' at '{url}' accepts only cluster mTLS, over which staged batches are not supported yet"
-        )));
-    }
+    // Both ends use cluster mTLS or neither does: a batch never goes out in
+    // the clear from an instance that has mTLS, and an instance without it
+    // cannot reach a writer that accepts only mTLS.
+    let endpoint = match (tls, url.starts_with("https://")) {
+        (Some(tls), true) => endpoint.tls_config(tls).map_err(|e| {
+            not_sent(format!(
+                "the cluster mTLS configuration for its writer '{id}' at '{url}' is invalid: {e}"
+            ))
+        })?,
+        (None, false) => endpoint,
+        (Some(_), false) => {
+            return Err(not_sent(format!(
+                "its writer '{id}' at '{url}' serves staged batches in plaintext, and this instance sends them only over cluster mTLS; give every instance the same cluster mTLS configuration"
+            )));
+        }
+        (None, true) => {
+            return Err(not_sent(format!(
+                "its writer '{id}' at '{url}' accepts only cluster mTLS, which this instance does not have; give every instance the same cluster mTLS configuration"
+            )));
+        }
+    };
     // Connected before anything is sent: a failure here sent nothing.
     let channel = endpoint.connect().await.map_err(|e| {
         not_sent(format!(
@@ -567,16 +589,15 @@ async fn send_to(dataset: &str, id: &str, url: &str, batch: &[u8]) -> Result<Sen
         change: Some(Change::StagedFiles(batch.to_vec())),
     };
     // From here on the batch may reach the publisher.
-    let reply =
-        match tokio::time::timeout(ANSWER_TIMEOUT, client.publish(request)).await {
-            Ok(Ok(reply)) => reply.into_inner(),
-            Ok(Err(status)) => return classify_status(&status, dataset, id),
-            Err(_) => {
-                return Err(unknown(format!(
-                    "its writer '{id}' did not answer within {ANSWER_TIMEOUT:?}"
-                )));
-            }
-        };
+    let reply = match tokio::time::timeout(ANSWER_TIMEOUT, client.publish(request)).await {
+        Ok(Ok(reply)) => reply.into_inner(),
+        Ok(Err(status)) => return classify_status(&status, dataset, id),
+        Err(_) => {
+            return Err(unknown(format!(
+                "its writer '{id}' did not answer within {ANSWER_TIMEOUT:?}"
+            )));
+        }
+    };
     classify_reply(reply, dataset, id)
 }
 
@@ -593,9 +614,7 @@ fn classify_reply(reply: PublishReply, dataset: &str, id: &str) -> Result<Sent> 
         .fail();
     }
     match reply.outcome {
-        Some(ReplyOutcome::Committed(PublishCommitted { rows })) => {
-            Ok(Sent::Committed { rows })
-        }
+        Some(ReplyOutcome::Committed(PublishCommitted { rows })) => Ok(Sent::Committed { rows }),
         Some(ReplyOutcome::AlreadyCommitted(PublishAlreadyCommitted { position })) => {
             Ok(Sent::AlreadyCommitted { position })
         }
@@ -603,6 +622,7 @@ fn classify_reply(reply: PublishReply, dataset: &str, id: &str) -> Result<Sent> 
         Some(ReplyOutcome::OutOfOrder(PublishOutOfOrder { position, reason })) => {
             Ok(Sent::OutOfOrder { position, reason })
         }
+        Some(ReplyOutcome::Conflict(PublishConflict { reason })) => Ok(Sent::Conflict { reason }),
         // It committed nothing: sending again, to the writer the leases name
         // then, is safe.
         Some(ReplyOutcome::NotPublisher(PublishNotPublisher { publisher })) => NotSentSnafu {
@@ -640,38 +660,25 @@ fn classify_status(status: &Status, dataset: &str, id: &str) -> Result<Sent> {
     }
 }
 
-/// For tests: when set to `enabled`, this instance may serve
-/// `PublisherService` ([`Runtime::serves_publisher`](crate::Runtime)); without
-/// it the instance opens no internal publisher port and names no internal
-/// address in its writer leases. Not a setting.
-const PUBLISHER_ENV: &str = "SPICE_TEST_STAGED_BATCHES";
-
-/// Whether the test switch [`PUBLISHER_ENV`] lets this instance serve
-/// `PublisherService`.
-#[must_use]
-pub fn publisher_switched_on() -> bool {
-    std::env::var(PUBLISHER_ENV).is_ok_and(|value| value == "enabled")
-}
-
 /// Whether this instance serves `PublisherService` on its internal port
-/// (`--node-bind-address`), once the test switch allows it
-/// ([`publisher_switched_on`]): only a server (`--role server`, the default) run
-/// with `--allow-insecure-connections` and without cluster mTLS, over which
-/// staged batches are not supported yet, that shares state with other
-/// instances through `runtime.state.location` (`shares_state`): without it
-/// no other instance stages batches for it, so the flag alone opens no port.
-/// A cluster scheduler or executor keeps its accelerations on the `SQLite`
-/// metastore, which shares none.
+/// (`--node-bind-address`), once `runtime.params.cayenne_vnext` is enabled
+/// ([`Runtime::serves_publisher`](crate::Runtime)): only a server (`--role
+/// server`, the default) that shares state with other instances through
+/// `runtime.state.location` (`shares_state`), and only over cluster mTLS or,
+/// without it, in plaintext by `--allow-insecure-connections`. Without
+/// shared state no other instance stages batches for it. A cluster scheduler
+/// or executor keeps its accelerations on the `SQLite` metastore, which
+/// shares none.
 #[must_use]
 pub fn serves_publisher(cluster: &ResolvedClusterConfig, shares_state: bool) -> bool {
     shares_state
         && cluster.role() == Role::Server
-        && cluster.allow_insecure_connections()
-        && !cluster.tls_enabled()
+        && (cluster.tls_enabled() || cluster.allow_insecure_connections())
 }
 
 /// Where other instances send this one staged batches:
-/// `http://<host>:<internal port>`, when it serves `PublisherService`
+/// `https://<host>:<internal port>` (`http://` without cluster mTLS), when it
+/// serves `PublisherService`
 /// ([`serves_publisher`]); `None` otherwise, and an instance that names no
 /// address commits only the batches it stages itself. The host is the node
 /// advertise address, else the internal bind address when it names one
@@ -695,6 +702,12 @@ fn internal_endpoint_resolving(
     if !serves_publisher(cluster, shares_state) {
         return None;
     }
+    // Over cluster mTLS when it is configured, in plaintext otherwise.
+    let scheme = if cluster.tls_enabled() {
+        "https"
+    } else {
+        "http"
+    };
     let bind = cluster.node_bind_address();
     let port = bind.port();
     if let Some(host) = cluster
@@ -706,17 +719,17 @@ fn internal_endpoint_resolving(
         } else {
             host.to_string()
         };
-        return Some(format!("http://{host}:{port}"));
+        return Some(format!("{scheme}://{host}:{port}"));
     }
     if !bind.ip().is_unspecified() {
-        return Some(format!("http://{bind}"));
+        return Some(format!("{scheme}://{bind}"));
     }
     let host = gethostname::gethostname().to_string_lossy().into_owned();
     // A wildcard listener accepts only its own family's connections.
     let resolved = resolve(&host, port).into_iter().find(|addr| {
         addr.is_ipv4() == bind.is_ipv4() && !addr.ip().is_loopback() && !addr.ip().is_unspecified()
     })?;
-    Some(format!("http://{resolved}"))
+    Some(format!("{scheme}://{resolved}"))
 }
 
 /// For end-to-end tests: when set to `enabled`, this instance serves
@@ -928,6 +941,9 @@ async fn test_hook_send(df: &DataFusion, dataset: &str, batch: &[u8]) -> serde_j
         Ok(Sent::OutOfOrder { position, reason }) => {
             serde_json::json!({ "outcome": "out_of_order", "position": position, "reason": reason })
         }
+        Ok(Sent::Conflict { reason }) => {
+            serde_json::json!({ "outcome": "conflict", "reason": reason })
+        }
         Err(Error::NotSent { cause, .. }) => {
             serde_json::json!({ "outcome": "not_sent", "cause": cause })
         }
@@ -936,9 +952,6 @@ async fn test_hook_send(df: &DataFusion, dataset: &str, batch: &[u8]) -> serde_j
         }
         Err(error @ Error::ClusterChannelRequired { .. }) => {
             serde_json::json!({ "outcome": "cluster_channel_required", "error": error.to_string() })
-        }
-        Err(error @ Error::ClusterMtlsNotSupported { .. }) => {
-            serde_json::json!({ "outcome": "cluster_mtls_not_supported", "error": error.to_string() })
         }
     }
 }
@@ -958,9 +971,7 @@ pub(crate) mod tests {
     fn a_reply_is_definite_unless_it_says_nothing_was_committed_or_states_nothing() {
         assert_eq!(
             classify_reply(
-                reply(Some(ReplyOutcome::Committed(PublishCommitted {
-                    rows: 3
-                }))),
+                reply(Some(ReplyOutcome::Committed(PublishCommitted { rows: 3 }))),
                 "t",
                 "a"
             )
@@ -1015,6 +1026,16 @@ pub(crate) mod tests {
                 "a"
             ),
             Err(Error::NotSent { cause, .. }) if cause.contains("names 'b'")
+        ));
+        assert!(matches!(
+            classify_reply(
+                reply(Some(ReplyOutcome::Conflict(PublishConflict {
+                    reason: "schema changed".to_string()
+                }))),
+                "t",
+                "a"
+            ),
+            Ok(Sent::Conflict { reason }) if reason == "schema changed"
         ));
         assert!(matches!(
             classify_reply(reply(None), "t", "a"),
@@ -1136,11 +1157,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// Staged batches over mTLS are not supported yet: a server with cluster
-    /// mTLS configured serves no `PublisherService` and names no address, even
-    /// with the insecure opt-in.
+    /// A server with cluster mTLS serves `PublisherService` over it, and names
+    /// an `https` address, even when the insecure opt-in is also given: the
+    /// opt-in never downgrades an instance that has mTLS to plaintext.
     #[test]
-    fn a_server_with_cluster_mtls_serves_no_publisher() {
+    fn with_cluster_mtls_and_the_insecure_opt_in_the_publisher_is_served_over_mtls() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = tempfile::tempdir().expect("temp dir should be created");
         let pki = test_framework::pki::init_pki(dir.path()).expect("cluster PKI should be created");
@@ -1153,8 +1174,13 @@ pub(crate) mod tests {
         ]);
         let config = cluster_config(&args);
         assert!(config.tls_enabled());
-        assert!(!serves_publisher(&config, true));
-        assert_eq!(internal_endpoint(&config, true), None);
+        assert!(serves_publisher(&config, true));
+        assert!(
+            !serves_publisher(&config, false),
+            "no shared state, no publisher"
+        );
+        let endpoint = internal_endpoint(&config, true).expect("a publisher names its address");
+        assert!(endpoint.starts_with("https://127.0.0.1:"), "{endpoint}");
     }
 
     /// A `DataFusion` for an instance started with `args` that knows instance
@@ -1220,52 +1246,135 @@ pub(crate) mod tests {
 
     /// Serves `PublisherService` for `publisher` on a loopback port, as the
     /// internal port does, and returns its URL.
-    async fn serve(
-        publisher: DataFusion,
-        allow_insecure_connections: bool,
-    ) -> (String, tokio_util::sync::CancellationToken) {
+    /// Serves `publisher`'s `PublisherService` on a free local port, over
+    /// cluster mTLS when its cluster configuration has it; returns its URL.
+    async fn serve(publisher: DataFusion) -> (String, tokio_util::sync::CancellationToken) {
         let listener = quiet_listener().await;
+        let scheme = if publisher.cluster_config.tls_enabled() {
+            "https"
+        } else {
+            "http"
+        };
         let url = format!(
-            "http://{}",
+            "{scheme}://{}",
             listener.local_addr().expect("listener address")
         );
         let shutdown = tokio_util::sync::CancellationToken::new();
         let token = shutdown.clone();
         tokio::spawn(async move {
-            crate::cluster::serve_publisher(
-                Arc::new(publisher),
-                allow_insecure_connections,
-                listener,
-                token,
-            )
-            .await
-            .expect("the publisher service should run");
+            crate::cluster::serve_publisher(Arc::new(publisher), listener, token)
+                .await
+                .expect("the publisher service should run");
         });
         (url, shutdown)
     }
 
-    /// Staged batches over mTLS are not supported yet: a stager with cluster
-    /// mTLS configured refuses a batch for another instance, naming why, and
-    /// opens no connection.
+    /// Over cluster mTLS a stager's batch reaches a publisher that serves
+    /// mTLS: the publisher, which has no dataset 'ev' loaded, answers
+    /// `UNAVAILABLE` once the request has reached it through the handshake.
+    /// A stager whose certificate another CA signed is turned away in the
+    /// handshake, so nothing was sent, and neither end sends or accepts a
+    /// batch across a mismatch: an mTLS stager never sends in plaintext, and
+    /// a plaintext stager cannot reach an mTLS publisher.
     #[tokio::test]
-    async fn an_mtls_stager_refuses_a_batch_for_another_instance_without_connecting() {
+    async fn over_cluster_mtls_a_staged_batch_reaches_only_a_publisher_of_the_same_cluster() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = tempfile::tempdir().expect("temp dir should be created");
-        let pki = test_framework::pki::init_pki(dir.path()).expect("cluster PKI should be created");
-        let quiet = quiet_listener().await;
-        let endpoint = format!(
-            "https://127.0.0.1:{}",
-            quiet.local_addr().expect("listener address").port()
-        );
-        let args = mtls_args(&pki, "stager");
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let df = instance(&args, "publisher-mtls-a", &endpoint).await;
-        let outcome =
-            tokio::time::timeout(Duration::from_secs(10), send(&df, "ev", b"declaration"))
-                .await
-                .expect("the stager should answer at once");
+        let pki = test_framework::pki::init_pki(&dir.path().join("cluster"))
+            .expect("cluster PKI should be created");
+        let publisher_args = mtls_args(&pki, "publisher");
+        let publisher_args: Vec<&str> = publisher_args.iter().map(String::as_str).collect();
+        let (url, shutdown) =
+            serve(instance(&publisher_args, "nobody", "https://unused").await).await;
+        assert!(url.starts_with("https://"), "{url}");
+
+        let stager_args = mtls_args(&pki, "stager");
+        let stager_args: Vec<&str> = stager_args.iter().map(String::as_str).collect();
+        let stager = instance(&stager_args, "publisher-mtls-a", &url).await;
+        match send(&stager, "ev", b"declaration").await {
+            Err(Error::OutcomeUnknown { dataset, cause }) => {
+                assert_eq!(dataset, "ev");
+                assert_eq!(
+                    cause,
+                    "its writer 'publisher-mtls-a' answered: code: 'The service is currently unavailable', message: \"Unable to get table: Error during planning: No table named 'ev'\""
+                );
+            }
+            other => panic!("expected the publisher's answer over mTLS, got {other:?}"),
+        }
+
+        let other = test_framework::pki::init_pki(&dir.path().join("other"))
+            .expect("another cluster's PKI should be created");
+        let outsider_args = mtls_args(&other, "outsider");
+        let outsider_args: Vec<&str> = outsider_args.iter().map(String::as_str).collect();
+        let outsider = instance(&outsider_args, "publisher-mtls-b", &url).await;
+        let outcome = send(&outsider, "ev", b"declaration").await;
         assert!(
-            matches!(&outcome, Err(error) if error.to_string() == "Failed to send a staged batch of dataset 'ev' to instance 'publisher-mtls-a', which writes it, so it was not committed: staged batches over cluster mTLS are not supported yet, and nothing was sent. On a trusted network, run the instances without cluster mTLS and with `--allow-insecure-connections`."),
+            matches!(&outcome, Err(Error::NotSent { dataset, .. }) if dataset == "ev"),
+            "another cluster's certificate is refused before anything is sent: {outcome:?}"
+        );
+
+        // A client that trusts this cluster's CA, so only the publisher can
+        // refuse it, built as the cluster builds its own client config: with
+        // this cluster's identity it is served, and with the other CA's it is
+        // refused before the service reads anything.
+        let client_tls = |identity: &test_framework::pki::PkiConfig, name: &str| {
+            let cert = identity.create_client_cert(name).expect("node certificate");
+            let read = |p: &std::path::Path| std::fs::read(p).expect("PEM file");
+            tonic::transport::ClientTlsConfig::new()
+                .ca_certificate(tonic::transport::Certificate::from_pem(read(
+                    &pki.ca_cert_path,
+                )))
+                .identity(tonic::transport::Identity::from_pem(
+                    read(&cert.cert_path),
+                    read(&cert.key_path),
+                ))
+        };
+        match send_to(
+            "ev",
+            "publisher",
+            &url,
+            Some(client_tls(&pki, "member")),
+            b"declaration",
+        )
+        .await
+        {
+            Err(Error::OutcomeUnknown { cause, .. }) => assert!(
+                cause.contains("No table named 'ev'"),
+                "a member's raw client reaches the service: {cause}"
+            ),
+            other => panic!("expected the publisher's answer to a member, got {other:?}"),
+        }
+        let outcome = send_to(
+            "ev",
+            "publisher",
+            &url,
+            Some(client_tls(&other, "impostor")),
+            b"declaration",
+        )
+        .await;
+        // Under TLS 1.3 the client's certificate is checked after the client
+        // considers the connection up, so the refusal reaches the sender as an
+        // answer of unknown outcome; nothing reached the service.
+        assert!(
+            matches!(&outcome, Err(Error::OutcomeUnknown { cause, .. })
+                if cause.contains("received fatal alert") && !cause.contains("No table named")),
+            "the publisher refuses a certificate from another CA in the handshake: {outcome:?}"
+        );
+
+        let plaintext = instance(&["--allow-insecure-connections"], "publisher-mtls-c", &url).await;
+        let outcome = send(&plaintext, "ev", b"declaration").await;
+        assert!(
+            matches!(&outcome, Err(Error::NotSent { cause, .. }) if cause.contains("accepts only cluster mTLS, which this instance does not have")),
+            "{outcome:?}"
+        );
+        shutdown.cancel();
+
+        let quiet = quiet_listener().await;
+        let plain_writer = format!("http://{}", quiet.local_addr().expect("listener address"));
+        let to_plaintext = instance(&stager_args, "publisher-mtls-d", &plain_writer).await;
+        let outcome = send(&to_plaintext, "ev", b"declaration").await;
+        assert!(
+            matches!(&outcome, Err(Error::NotSent { cause, .. }) if cause.contains("sends them only over cluster mTLS")),
             "{outcome:?}"
         );
         assert_no_connection(&quiet).await;
@@ -1298,11 +1407,9 @@ pub(crate) mod tests {
 
         // The publisher has no dataset 'ev' loaded: it answers UNAVAILABLE
         // once the request has reached it.
-        let (url, shutdown) = serve(
-            instance(&["--allow-insecure-connections"], "nobody", "http://unused").await,
-            true,
-        )
-        .await;
+        let (url, shutdown) =
+            serve(instance(&["--allow-insecure-connections"], "nobody", "http://unused").await)
+                .await;
         let insecure = instance(&["--allow-insecure-connections"], "publisher-plain-b", &url).await;
         match send(&insecure, "ev", b"declaration").await {
             Err(Error::OutcomeUnknown { dataset, cause }) => {
@@ -1317,12 +1424,12 @@ pub(crate) mod tests {
         shutdown.cancel();
     }
 
-    /// The internal port admits a `PublisherService` request only under the
-    /// insecure opt-in (no mTLS is served): without it every request is
+    /// Without cluster mTLS the internal port admits a `PublisherService`
+    /// request only under the insecure opt-in: without it every request is
     /// refused before the publisher reads it.
     #[tokio::test]
     async fn the_internal_port_refuses_a_batch_without_the_insecure_opt_in() {
-        let (url, shutdown) = serve(instance(&[], "nobody", "http://unused").await, false).await;
+        let (url, shutdown) = serve(instance(&[], "nobody", "http://unused").await).await;
         let mut client = PublisherServiceClient::new(
             tonic::transport::Endpoint::from_shared(url)
                 .expect("url")
@@ -1348,10 +1455,11 @@ pub(crate) mod tests {
         shutdown.cancel();
     }
 
-    /// Without the insecure opt-in, a batch for another instance is refused
-    /// here with the fix; with it, it may be sent.
+    /// Without cluster mTLS or the insecure opt-in, a batch for another
+    /// instance is refused here with the fix; with the opt-in it goes in
+    /// plaintext, and with mTLS over it.
     #[test]
-    fn another_instance_is_reached_only_by_the_insecure_opt_in() {
+    fn another_instance_is_reached_only_over_mtls_or_by_the_insecure_opt_in() {
         let error = cluster_channel(&cluster_config(&[]), "ev", "writer-a")
             .expect_err("a server without the insecure opt-in sends no batch");
         assert!(
@@ -1360,14 +1468,28 @@ pub(crate) mod tests {
         );
         assert_eq!(
             error.to_string(),
-            "Failed to send a staged batch of dataset 'ev' to instance 'writer-a', which writes it, so it was not committed: this instance sends batches to other instances only over the cluster channel, which, until staged batches over cluster mTLS are supported, needs `--allow-insecure-connections` on every instance. Set it on a trusted network only."
+            "Failed to send a staged batch of dataset 'ev' to instance 'writer-a', which writes it, so it was not committed: this instance sends batches to other instances only over the cluster channel, which needs cluster mTLS (the `--node-mtls-*` flags, with certificates from `spice cluster tls init`) on every instance, or `--allow-insecure-connections` on every instance on a trusted network."
         );
-        cluster_channel(
-            &cluster_config(&["--allow-insecure-connections"]),
-            "ev",
-            "writer-a",
-        )
-        .expect("the insecure opt-in allows plaintext");
+        assert!(
+            cluster_channel(
+                &cluster_config(&["--allow-insecure-connections"]),
+                "ev",
+                "writer-a",
+            )
+            .expect("the insecure opt-in allows plaintext")
+            .is_none()
+        );
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let pki = test_framework::pki::init_pki(dir.path()).expect("cluster PKI should be created");
+        let args = mtls_args(&pki, "stager");
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert!(
+            cluster_channel(&cluster_config(&args), "ev", "writer-a")
+                .expect("cluster mTLS allows the channel")
+                .is_some(),
+            "with cluster mTLS the batch goes over it"
+        );
     }
 
     /// The internal port is opened only by an instance that shares state
@@ -1386,6 +1508,28 @@ pub(crate) mod tests {
         assert_eq!(
             internal_endpoint(&config, true),
             Some("http://127.0.0.1:50097".to_string())
+        );
+        let without_channel = cluster_config(&["--node-bind-address", "127.0.0.1:50097"]);
+        assert!(
+            !serves_publisher(&without_channel, true),
+            "without mTLS or the insecure opt-in no port opens"
+        );
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let pki = test_framework::pki::init_pki(dir.path()).expect("cluster PKI should be created");
+        let mut args = mtls_args(&pki, "publisher");
+        args.extend([
+            "--node-bind-address".to_string(),
+            "127.0.0.1:50097".to_string(),
+        ]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mtls = cluster_config(&args);
+        assert!(serves_publisher(&mtls, true));
+        assert_eq!(
+            internal_endpoint(&mtls, true),
+            Some("https://127.0.0.1:50097".to_string()),
+            "a writer serving mTLS is named by an https address"
         );
     }
 

@@ -48,6 +48,9 @@ struct Fixture {
     bucket: Arc<dyn ObjectStore>,
     data_url: String,
     name: &'static str,
+    /// The partition key every instance opens the table with; empty when the
+    /// table is unpartitioned.
+    key: Vec<crate::provider::partition_key::PartitionKeyField>,
     provider: CayenneTableProvider,
 }
 
@@ -98,6 +101,36 @@ impl Fixture {
         bucket: Arc<dyn ObjectStore>,
         catalog: NativeCatalogConfig,
     ) -> Self {
+        Self::partitioned_in_bucket(name, ctx, config, bucket, catalog, Vec::new()).await
+    }
+
+    /// A table partitioned by `key` in the object-native location: each data
+    /// file holds the rows of one key and records it.
+    async fn partitioned(
+        name: &'static str,
+        ctx: &SessionContext,
+        key: Vec<crate::provider::partition_key::PartitionKeyField>,
+    ) -> Self {
+        Self::partitioned_in_bucket(
+            name,
+            ctx,
+            VortexConfig::default(),
+            Arc::new(InMemory::new()),
+            NativeCatalogConfig::default(),
+            key,
+        )
+        .await
+    }
+
+    /// [`Self::in_bucket`], partitioned by `key` (unpartitioned when empty).
+    async fn partitioned_in_bucket(
+        name: &'static str,
+        ctx: &SessionContext,
+        config: VortexConfig,
+        bucket: Arc<dyn ObjectStore>,
+        catalog: NativeCatalogConfig,
+        key: Vec<crate::provider::partition_key::PartitionKeyField>,
+    ) -> Self {
         let catalog = open_catalog_with(&bucket, catalog).await;
         let data_url = format!(
             "s3://bucket/{}/{}/data",
@@ -106,6 +139,7 @@ impl Fixture {
         );
         let provider = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
             .with_object_store(Self::store_config(&bucket, &data_url))
+            .with_partition_key(key.clone())
             .create(CreateTableOptions {
                 table_name: name.to_string(),
                 schema: schema(),
@@ -130,6 +164,7 @@ impl Fixture {
             bucket,
             data_url,
             name,
+            key,
             provider,
         }
     }
@@ -150,6 +185,7 @@ impl Fixture {
             ctx.runtime_env(),
         )
         .with_object_store(Self::store_config(&self.bucket, &self.data_url))
+        .with_partition_key(self.key.clone())
         .open(self.name)
         .await
         .expect("reopen the table")
@@ -179,6 +215,7 @@ impl Fixture {
         catalog.init().await.expect("init the replica's catalog");
         let replica = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
             .with_object_store(Self::store_config(&self.bucket, &self.data_url))
+            .with_partition_key(self.key.clone())
             .open(self.name)
             .await
             .expect("open the replica's table");
@@ -1425,10 +1462,10 @@ async fn a_batch_without_usable_statistics_is_refused() {
         .provider
         .commit_staged_files(foreign)
         .await
-        .expect_err("a batch with statistics for another schema is refused");
+        .expect_err("a batch with statistics for another schema is not committed");
     assert!(
-        matches!(&error, Error::StagedBatchRefused { rows: 3, reason, .. } if reason.contains("not for the dataset's current schema")),
-        "refused for its statistics' schema, got: {error}"
+        matches!(&error, Error::StagedBatchConflict { rows: 3, reason, .. } if reason.contains("not for the dataset's current schema")),
+        "a conflict with the dataset's schema, got: {error}"
     );
     assert_eq!(
         collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
@@ -1680,6 +1717,7 @@ async fn positions_survive_a_restart_and_a_takeover() {
         next_ctx.runtime_env(),
     )
     .with_object_store(Fixture::store_config(&fixture.bucket, &fixture.data_url))
+    .with_partition_key(fixture.key.clone())
     .open(fixture.name)
     .await
     .expect("another instance takes the dataset over");
@@ -1999,6 +2037,7 @@ async fn stored_size(fixture: &Fixture, relative: &str) -> Option<u64> {
         name: relative.to_string(),
         size: 0,
         statistics: None,
+        partition_values: None,
     });
     match fixture.bucket.head(&key).await {
         Ok(meta) => Some(meta.size),
@@ -2061,6 +2100,7 @@ async fn a_refused_declaration_deletes_no_file() {
                 name: staging_log.to_string(),
                 size: 0,
                 statistics: None,
+                partition_values: None,
             }),
             bytes::Bytes::from_static(b"staging log").into(),
         )
@@ -3900,4 +3940,195 @@ async fn a_file_removed_after_its_batch_arrived_is_still_refused() {
         rows_of([1, 30]),
         "the refused batches add no rows"
     );
+}
+
+/// The partition key each file of `provider`'s current snapshot records.
+async fn file_keys(provider: &CayenneTableProvider) -> Vec<Option<Vec<String>>> {
+    let mut keys: Vec<Option<Vec<String>>> = provider
+        .catalog()
+        .get_snapshot_files(provider.table_id(), &provider.get_current_snapshot_id())
+        .await
+        .expect("the current snapshot's files")
+        .into_iter()
+        .map(|file| file.partition_values)
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// A table partitioned by `id % 2`.
+fn by_parity() -> Vec<crate::provider::partition_key::PartitionKeyField> {
+    vec![crate::provider::partition_key::PartitionKeyField {
+        name: "parity".to_string(),
+        expression: "id % 2".to_string(),
+        expr: datafusion::prelude::col("id") % datafusion::prelude::lit(2_i64),
+    }]
+}
+
+/// A batch a replica stages for a partitioned table commits on the writer
+/// with each file recording its key, as the writer's own append records it:
+/// one file per key, the same keys, and every row read once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_staged_elsewhere_for_a_partitioned_table_keeps_each_files_key() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::partitioned("staged_partitioned", &ctx, by_parity()).await;
+    insert_batch(
+        &fixture.provider,
+        id_value_batch(schema(), &[1, 2], &[10, 20]),
+    )
+    .await;
+    let direct = file_keys(&fixture.provider).await;
+    assert_eq!(
+        direct.len(),
+        2,
+        "premise: the writer's append wrote one file per key: {direct:?}"
+    );
+    assert!(
+        direct.iter().all(Option::is_some),
+        "premise: the writer's own files record their key: {direct:?}"
+    );
+
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica(&replica_ctx).await;
+    let staged = stage_on(&replica, &[3, 4]).await;
+    commit_encoded(&fixture.provider, &staged.encode())
+        .await
+        .expect("the writer commits the staged batch");
+
+    let mut expected: Vec<Option<Vec<String>>> =
+        direct.iter().chain(direct.iter()).cloned().collect();
+    expected.sort();
+    assert_eq!(
+        file_keys(&fixture.provider).await,
+        expected,
+        "each staged file records its key, as the writer's own files do"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
+        rows_of([1, 2, 3, 4]),
+    );
+}
+
+/// A staged batch's tags commit only under the dataset's own partition key: a
+/// batch tagged under another key conflicts, and tags without a key or of
+/// another shape are refused, each with nothing committed and its files kept,
+/// so the batch as staged then commits with every file keyed. A batch of a
+/// build that records no tags commits its files untagged, which every scan
+/// reads, so none of its rows are skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_batch_commits_its_tags_only_under_the_datasets_partition_key() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::partitioned("staged_tags_checked", &ctx, by_parity()).await;
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica(&replica_ctx).await;
+    let staged = stage_on(&replica, &[3, 4]).await.encode();
+    let as_staged = StagedBatch::decode(&staged).expect("decode the batch");
+    assert_eq!(as_staged.files.len(), 2, "premise: one file per key");
+    assert!(
+        as_staged
+            .files
+            .iter()
+            .all(|file| file.partition_values.is_some()),
+        "premise: the replica's files are tagged"
+    );
+    assert_eq!(
+        as_staged.partition_spec.len(),
+        1,
+        "premise: the batch names the key"
+    );
+
+    let mut other_key = StagedBatch::decode(&staged).expect("decode the batch");
+    other_key.partition_spec[0].expression = "id % 3".to_string();
+    let error = fixture
+        .provider
+        .commit_staged_files(other_key)
+        .await
+        .expect_err("a batch tagged under another key does not commit");
+    assert!(
+        matches!(&error, Error::StagedBatchConflict { rows: 2, reason, .. } if reason.contains("partition key other than the dataset's")),
+        "got: {error}"
+    );
+
+    let mut no_key = StagedBatch::decode(&staged).expect("decode the batch");
+    no_key.partition_spec.clear();
+    let error = fixture
+        .provider
+        .commit_staged_files(no_key)
+        .await
+        .expect_err("tags without a key do not commit");
+    assert!(
+        matches!(&error, Error::StagedBatchRefused { rows: 2, reason, .. } if reason.contains("the batch names none")),
+        "got: {error}"
+    );
+
+    let mut misshapen = StagedBatch::decode(&staged).expect("decode the batch");
+    misshapen.files[0]
+        .partition_values
+        .as_mut()
+        .expect("a tagged file")
+        .push("v1.i64.v30".to_string());
+    let error = fixture
+        .provider
+        .commit_staged_files(misshapen)
+        .await
+        .expect_err("a tag of another shape does not commit");
+    assert!(
+        matches!(&error, Error::StagedBatchRefused { rows: 2, reason, .. } if reason.contains("with 2 partition value(s), not one per key field (1)")),
+        "got: {error}"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
+        Vec::<(i64, i64)>::new(),
+        "no refused attempt committed a row"
+    );
+
+    commit_encoded(&fixture.provider, &staged)
+        .await
+        .expect("the batch as staged commits");
+    let keyed = file_keys(&fixture.provider).await;
+    assert_eq!(keyed.len(), 2, "{keyed:?}");
+    assert!(keyed.iter().all(Option::is_some), "{keyed:?}");
+
+    // As a build that records no tags sends it: no key, no file tagged.
+    let mut untagged =
+        StagedBatch::decode(&stage_on(&replica, &[5, 6]).await.encode()).expect("decode the batch");
+    untagged.partition_spec.clear();
+    for file in &mut untagged.files {
+        file.partition_values = None;
+    }
+    fixture
+        .provider
+        .commit_staged_files(untagged)
+        .await
+        .expect("an untagged batch commits");
+    let keys = file_keys(&fixture.provider).await;
+    assert_eq!(
+        keys.iter().filter(|key| key.is_none()).count(),
+        2,
+        "its files commit untagged: {keys:?}"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
+        rows_of([3, 4, 5, 6]),
+    );
+    let filtered = ctx
+        .sql("SELECT id FROM staged_tags_checked WHERE id % 2 = 1 ORDER BY id")
+        .await
+        .expect("plan the filtered scan")
+        .collect()
+        .await
+        .expect("run the filtered scan");
+    let ids: Vec<i64> = filtered
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .expect("id is Int64")
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(ids, vec![3, 5], "a filter on the key skips no untagged row");
 }

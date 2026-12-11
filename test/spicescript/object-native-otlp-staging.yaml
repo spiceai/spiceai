@@ -5,18 +5,16 @@ description: >
   Three instances share one state location in a RustFS bucket and one OTLP
   logs dataset: A writes (publishes) it, and B and C, which do not, store the
   OTLP/HTTP log exports they take through staged batches they send to A
-  (the test-only `SPICE_TEST_OTLP_STAGING=non_publisher`; B with two lanes
-  that each keep up to eight batches in flight, staging the next while
-  earlier ones commit, and hold an export up to 50 ms for more to fill its
-  batch, and C with one lane that keeps one). B and C hold
-  the first send of each slice's batch 2 for two seconds (a test fault), so
-  B's later batches, sent meanwhile, reach A ahead of it: A answers them as
-  out of order, and B sends them again behind it.
+  (`runtime.params.cayenne_vnext: enabled`; each lane keeps several batches
+  in flight, staging the next while earlier ones commit). B and C hold the
+  first send of each slice's batch 2 for two seconds (a test fault), so
+  their later batches, sent meanwhile, reach A ahead of it: A answers them as
+  out of order, and they are sent again behind it.
   All three take exports at once, and each answers an export only once the
   batch carrying it is committed, so once every export is answered each
   instance reads exactly the records acknowledged: no record lost, none
-  twice. With `a_mode: always`, A stores its own exports through staged
-  batches too.
+  twice. With `a_mode: always` (the test-only `SPICE_TEST_OTLP_STAGING`), A
+  stores its own exports through staged batches too.
 
 matrix:
   a_mode: [non_publisher, always]
@@ -25,21 +23,9 @@ sources:
   lake: { kind: rustfs }
 
 variants:
-  a: { env: { SPICE_TEST_STAGED_BATCHES: enabled, SPICE_TEST_OTLP_STAGING: '${matrix.a_mode}' } }
-  b:
-    env:
-      SPICE_TEST_STAGED_BATCHES: enabled
-      SPICE_TEST_OTLP_STAGING: non_publisher
-      SPICE_TEST_OTLP_STAGING_LANES: '2'
-      SPICE_TEST_OTLP_STAGING_DEPTH: '8'
-      SPICE_TEST_OTLP_STAGING_LINGER_MS: '50'
-      SPICE_TEST_OTLP_STAGING_HOLD_SEND: '2:2000'
-  c:
-    env:
-      SPICE_TEST_STAGED_BATCHES: enabled
-      SPICE_TEST_OTLP_STAGING: non_publisher
-      SPICE_TEST_OTLP_STAGING_DEPTH: '1'
-      SPICE_TEST_OTLP_STAGING_HOLD_SEND: '2:2000'
+  a: { env: { SPICE_TEST_OTLP_STAGING: '${matrix.a_mode}', SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+  b: { env: { SPICE_TEST_OTLP_STAGING_HOLD_SEND: '2:2000', SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+  c: { env: { SPICE_TEST_OTLP_STAGING_HOLD_SEND: '2:2000', SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
 
 spicepod:
   version: v1
@@ -121,17 +107,15 @@ steps:
   - assert-log: { contains: "Staging OpenTelemetry log exports of dataset 'otel_logs' as slice 'otlp-" }
     when: { a_mode: always }
     only: a
-  # B sent batches while earlier ones of their slice waited for their
-  # commit, and some reached A ahead of the held batch 2; C, one batch at a
-  # time, never did either.
-  - assert-log:
-      contains: "OTLP log exports are stored through staged batches \\(SPICE_TEST_OTLP_STAGING=non_publisher, 2 lane\\(s\\) per dataset, up to 8 batch\\(es\\) in flight per lane, lingering up to 50 ms for a batch to fill\\)"
-    only: b
+  # B and C sent batches while earlier ones of their slice waited for their
+  # commit, and some reached A ahead of the held batch 2.
   - assert-log: { contains: "Sending batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' while \\d+ earlier batch\\(es\\) of it wait for their commit" }
-    only: b
+    only: [b, c]
   - assert-log: { contains: "Batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' reached its writer before batch 2 of the slice committed, so it is sent again behind it" }
-    only: b
+    only: [b, c]
   - assert-log: { contains: "Holding the first send of batch 2 of staged slice 'otlp-[^']+' of dataset 'otel_logs' for 2000ms" }
     only: [b, c]
-  - assert-log: { lacks: ["earlier batch\\(es\\) of it wait for their commit", "reached its writer before batch"] }
-    only: c
+  # A writes the dataset, so without the test override it stages nothing.
+  - assert-log: { lacks: "Staging OpenTelemetry log exports of dataset 'otel_logs'" }
+    when: { a_mode: non_publisher }
+    only: a
