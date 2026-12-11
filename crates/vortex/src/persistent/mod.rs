@@ -1639,4 +1639,224 @@ mod tests {
         }
         Ok(())
     }
+
+    /// Guard for spiceai/vortex#111 (`WeakArraySlot` in `FlatReader` and `DictReader`):
+    /// a long-lived `LayoutReader` must release segment buffers once active chunk reads drop.
+    #[tokio::test]
+    async fn layout_reader_releases_flat_and_dict_segments_after_reads_drop() -> anyhow::Result<()>
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use bytes::Bytes;
+        use futures::FutureExt;
+        use vortex::array::MaskFuture;
+        use vortex::array::arrays::PrimitiveArray;
+        use vortex::array::buffer::BufferHandle;
+        use vortex::buffer::{ByteBuffer, ByteBufferMut};
+        use vortex::dtype::{DType, Nullability};
+        use vortex::expr::{eq, get_item, lit, root};
+        use vortex::file::OpenOptionsSessionExt;
+        use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
+
+        struct TrackedOwner {
+            buf: ByteBuffer,
+            live: Arc<AtomicUsize>,
+        }
+
+        impl AsRef<[u8]> for TrackedOwner {
+            fn as_ref(&self) -> &[u8] {
+                self.buf.as_slice()
+            }
+        }
+
+        impl Drop for TrackedOwner {
+            fn drop(&mut self) {
+                self.live.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        struct TrackedSegmentSource {
+            inner: Arc<dyn SegmentSource>,
+            requests: Arc<AtomicUsize>,
+            live: Arc<AtomicUsize>,
+        }
+
+        impl SegmentSource for TrackedSegmentSource {
+            fn request(&self, id: SegmentId) -> SegmentFuture {
+                self.requests.fetch_add(1, Ordering::SeqCst);
+                let live = Arc::clone(&self.live);
+                let fut = self.inner.request(id);
+                async move {
+                    let handle = fut.await?;
+                    let host = handle.to_host().await;
+                    let alignment = host.alignment();
+                    let owned = ByteBuffer::copy_from_aligned(host.as_slice(), alignment);
+                    live.fetch_add(1, Ordering::SeqCst);
+                    let tracked = ByteBuffer::from_bytes_aligned(
+                        Bytes::from_owner(TrackedOwner { buf: owned, live }),
+                        alignment,
+                    );
+                    Ok(BufferHandle::new_host(tracked))
+                }
+                .boxed()
+            }
+        }
+
+        let session = VortexSession::default();
+        let row_count = 16_384usize;
+        let templates = [
+            "service=api level=info msg=request_completed",
+            "service=api level=warn msg=slow_upstream",
+            "service=api level=error msg=timeout",
+            "service=ingest level=info msg=batch_flushed",
+        ];
+        let ids = PrimitiveArray::from_iter(0u64..row_count as u64).into_array();
+        let bodies = VarBinArray::from_iter(
+            (0..row_count).map(|i| Some(templates[i % templates.len()])),
+            DType::Utf8(Nullability::NonNullable),
+        )
+        .into_array();
+        let table = StructArray::try_new(
+            ["id", "body"].into(),
+            vec![ids, bodies],
+            row_count,
+            Validity::NonNullable,
+        )?;
+
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut bytes, table.into_array().to_array_stream())
+            .await?;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
+        let base_file = session.open_options().open_buffer(bytes.freeze())?;
+        let tracked_source: Arc<dyn SegmentSource> = Arc::new(TrackedSegmentSource {
+            inner: base_file.segment_source(),
+            requests: Arc::clone(&requests),
+            live: Arc::clone(&live),
+        });
+        let file = base_file.with_segment_source(tracked_source);
+        let layout_reader = file.layout_reader()?;
+
+        let proj = root().bind(layout_reader.dtype())?;
+        let pred = eq(
+            get_item("body", root()),
+            lit("service=api level=error msg=timeout"),
+        )
+        .bind(layout_reader.dtype())?;
+
+        // Read both Flat (`id`) and Dict (`body`) columns via projection and filter, then drop
+        // all returned outputs while `layout_reader` stays alive.
+        let mask = layout_reader
+            .filter_evaluation(
+                &(0..row_count as u64),
+                &pred,
+                MaskFuture::new_true(row_count),
+            )?
+            .await?;
+        assert_eq!(mask.true_count(), row_count / templates.len());
+        let projected = layout_reader
+            .projection_evaluation(&(0..row_count as u64), &proj, MaskFuture::ready(mask))?
+            .await?;
+        assert_eq!(projected.len(), row_count / templates.len());
+        drop(projected);
+
+        assert!(
+            requests.load(Ordering::SeqCst) > 0,
+            "tracked segment source must have served segment reads"
+        );
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            0,
+            "LayoutReader retained segment buffers after active chunk reads dropped"
+        );
+        drop(layout_reader);
+        Ok(())
+    }
+
+    /// Guard for spiceai/vortex#111 (`SharedDictTakeKernel` registered in `VortexSession::default`):
+    /// sparse `Utf8` `Dict` execution over `Shared`-wrapped compressed dictionary values must
+    /// delegate to the source encoding's take kernel without populating `Shared`'s cache.
+    #[test]
+    fn sparse_dict_over_shared_values_avoids_full_dictionary_materialization() -> anyhow::Result<()>
+    {
+        use datafusion::arrow::array::{Array as _, StringViewArray};
+        use vortex::array::arrays::{DictArray, PrimitiveArray};
+        use vortex::array::{AnyCanonical, ArrayRef, Canonical, VortexSessionExecute};
+        use vortex::arrow::ArrowSessionExt;
+        use vortex::compressor::BtrBlocksCompressor;
+        use vortex::dtype::{DType, Nullability};
+        use vortex::layout::arrays::shared::{Shared, SharedArrayExt, SharedArraySlotsExt};
+
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let raw = VarBinArray::from_iter(
+            (0..2048).map(|i| {
+                Some(format!(
+                    "service=api level=info request_id=req-{i:06} msg=ok"
+                ))
+            }),
+            DType::Utf8(Nullability::NonNullable),
+        )
+        .into_array();
+        let compressed = BtrBlocksCompressor::from_session(&session).compress(&raw, &mut ctx)?;
+        assert!(
+            !compressed.is::<AnyCanonical>(),
+            "expected compressed non-canonical string array (OnPair/FSST), got {}",
+            compressed.encoding_id()
+        );
+
+        let shared = Shared::new(compressed);
+        let sparse_codes =
+            PrimitiveArray::from_option_iter([Some(3u32), None, Some(1024), Some(2047)])
+                .into_array();
+        let sparse_dict =
+            DictArray::try_new(sparse_codes, shared.clone().into_array())?.into_array();
+
+        // Direct canonical execution must leave `Shared` unmaterialized.
+        let canonical = sparse_dict.clone().execute::<Canonical>(&mut ctx)?;
+        assert_eq!(canonical.len(), 4);
+        assert!(
+            ArrayRef::ptr_eq(shared.current_array_ref(), shared.source()),
+            "sparse Dict::execute materialized Shared dictionary values"
+        );
+
+        // Arrow conversion (via `Dict::append_to_builder`) must also leave `Shared` unmaterialized.
+        let arrow = session.arrow().execute_arrow(sparse_dict, None, &mut ctx)?;
+        let arrow_strings = arrow
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .ok_or_else(|| anyhow::anyhow!("Utf8 executes to StringViewArray"))?;
+        assert_eq!(arrow_strings.len(), 4);
+        assert_eq!(
+            arrow_strings.value(0),
+            "service=api level=info request_id=req-000003 msg=ok"
+        );
+        assert!(arrow_strings.is_null(1));
+        assert_eq!(
+            arrow_strings.value(2),
+            "service=api level=info request_id=req-001024 msg=ok"
+        );
+        assert_eq!(
+            arrow_strings.value(3),
+            "service=api level=info request_id=req-002047 msg=ok"
+        );
+        assert!(
+            ArrayRef::ptr_eq(shared.current_array_ref(), shared.source()),
+            "sparse Arrow execution materialized Shared dictionary values"
+        );
+
+        // A dense selection must materialize `Shared` once, confirming the check above detects it.
+        let dense_codes = PrimitiveArray::from_iter(0u32..2048).into_array();
+        let dense_dict = DictArray::try_new(dense_codes, shared.clone().into_array())?.into_array();
+        let _ = dense_dict.execute::<Canonical>(&mut ctx)?;
+        assert!(
+            !ArrayRef::ptr_eq(shared.current_array_ref(), shared.source()),
+            "dense Dict execution must populate Shared cache"
+        );
+        Ok(())
+    }
 }
