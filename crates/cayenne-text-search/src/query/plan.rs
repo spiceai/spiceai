@@ -17,10 +17,12 @@ limitations under the License.
 use std::collections::HashMap;
 
 use snafu::{OptionExt, ensure};
-use tantivy::query_grammar::{Occur, UserInputAst, UserInputLeaf, parse_query};
-use tantivy::tokenizer::{TextAnalyzer, TokenStream};
+use tantivy::query_grammar::{
+    Delimiter, Occur, UserInputAst, UserInputLeaf, UserInputLiteral, parse_query,
+};
+use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer, TokenStream};
 
-use super::{InvalidAnalyzerSnafu, ParseSnafu, Result, UnsupportedSnafu};
+use super::{InvalidAnalyzerSnafu, Result, UnsupportedSnafu};
 
 #[derive(Clone, Copy)]
 pub(super) enum Leaf {
@@ -50,12 +52,15 @@ impl Match {
 pub(super) enum Expr {
     Leaf(Leaf),
     Clause(Vec<(Occur, Self)>),
+    /// Multiplies the score of a matching child, as Tantivy's `BoostQuery` does.
+    Boost(Box<Self>, f32),
 }
 
 impl Expr {
     pub(super) fn matches(&self, matched: &impl Fn(Leaf) -> Match) -> Match {
         match self {
             Self::Leaf(leaf) => matched(*leaf),
+            Self::Boost(child, _) => child.matches(matched),
             Self::Clause(children) => {
                 let mut required = Match::Yes;
                 let mut optional = None;
@@ -90,6 +95,7 @@ impl Expr {
     ) -> Result<f32> {
         match self {
             Self::Leaf(leaf) => score(*leaf),
+            Self::Boost(child, boost) => Ok(child.score(matched, score)? * boost),
             Self::Clause(children) => children
                 .iter()
                 .filter(|(occur, expr)| {
@@ -103,6 +109,8 @@ impl Expr {
 pub(super) struct Phrase {
     /// Query-relative offsets, with the first token at zero.
     pub(super) terms: Vec<(usize, u64)>,
+    /// Total position distance allowed across the phrase (`"a b"~N`).
+    pub(super) slop: u32,
 }
 
 pub(super) struct Plan {
@@ -121,7 +129,9 @@ impl Plan {
 }
 
 pub(super) fn plan(query: &str, column: &str, analyzer: &mut TextAnalyzer) -> Result<Option<Plan>> {
-    let ast = parse_query(query).map_err(|_| ParseSnafu.build())?;
+    // Match the Tantivy-backed `text_search`: input that the grammar rejects,
+    // such as an unbalanced quote, is searched as optional bare words.
+    let ast = parse_query(query).unwrap_or_else(|_| bag_of_words(query));
     let mut builder = Planner {
         column,
         analyzer,
@@ -160,7 +170,16 @@ impl Planner<'_> {
                 Ok((!planned.is_empty()).then_some(Expr::Clause(planned)))
             }
             UserInputAst::Leaf(leaf) => self.leaf(*leaf),
-            UserInputAst::Boost(..) => UnsupportedSnafu { syntax: "boosts" }.fail(),
+            UserInputAst::Boost(child, boost) => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "Tantivy narrows parsed boosts to its f32 score type the same way"
+                )]
+                let boost = boost.into_inner() as f32;
+                Ok(self
+                    .expr(*child)?
+                    .map(|expr| Expr::Boost(Box::new(expr), boost)))
+            }
         }
     }
 
@@ -185,9 +204,9 @@ impl Planner<'_> {
             }
         );
         ensure!(
-            !literal.prefix && literal.slop == 0,
+            !literal.prefix,
             UnsupportedSnafu {
-                syntax: "prefix and proximity searches"
+                syntax: "prefix searches"
             }
         );
 
@@ -216,9 +235,35 @@ impl Planner<'_> {
             [(term, _)] => Ok(Some(Expr::Leaf(Leaf::Term(*term)))),
             _ => {
                 let id = self.phrases.len();
-                self.phrases.push(Phrase { terms: tokens });
+                self.phrases.push(Phrase {
+                    terms: tokens,
+                    slop: literal.slop,
+                });
                 Ok(Some(Expr::Leaf(Leaf::Phrase(id))))
             }
         }
     }
+}
+
+/// Split the raw query into lowercase words, each an optional clause.
+fn bag_of_words(query: &str) -> UserInputAst {
+    let mut words = TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(LowerCaser)
+        .build();
+    let mut stream = words.token_stream(query);
+    let mut clauses = Vec::new();
+    while stream.advance() {
+        let literal = UserInputLiteral {
+            field_name: None,
+            phrase: stream.token().text.clone(),
+            delimiter: Delimiter::None,
+            slop: 0,
+            prefix: false,
+        };
+        clauses.push((
+            Some(Occur::Should),
+            UserInputAst::Leaf(Box::new(UserInputLeaf::Literal(literal))),
+        ));
+    }
+    UserInputAst::Clause(clauses)
 }

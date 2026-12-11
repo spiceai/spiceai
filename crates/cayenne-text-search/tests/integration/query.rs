@@ -184,6 +184,11 @@ async fn query_matches_snapshot() {
         "NOT timeout",
         "*",
         "missing",
+        "\"connection timeout\"~1",
+        "\"connection timeout\"~2",
+        "\"timeout connection\"~1",
+        "timeout^2",
+        "\"connection retry\"^3 OR timeout",
     ] {
         let hits = execute(&store, &runs, &snapshot, query, 100).await;
         writeln!(matches_by_query, "{query:?} => {:?}", addresses(&hits))
@@ -392,4 +397,119 @@ async fn top_hits_include_later_batches_and_preserve_tie_order() {
     };
     let hits = execute(&store, &runs, &snapshot, "red", 2).await;
     assert_eq!(hits.iter().map(|hit| hit.row).collect::<Vec<_>>(), [299, 1]);
+}
+
+#[tokio::test]
+async fn sloppy_phrases_match_tantivy_scored_search() {
+    let store = InMemory::new();
+    let rows = [
+        "red fox jumps",
+        "red big fox jumps",
+        "jumps fox red",
+        "red fox big big jumps",
+        "red red fox fox jumps jumps",
+        "fox red jumps red fox",
+        "red the fox jumps",
+        "red x x x x x fox jumps",
+    ];
+    let runs = [upload(&store, "run", build_run(&[("r", &rows)])).await];
+    let files = BTreeMap::from([(
+        "r".to_owned(),
+        FileVisibility {
+            row_count: rows.len() as u64,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: rows.iter().map(|text| text.len() as u64).sum(),
+    };
+    // Expected rows come from Tantivy 0.26.1 `TopDocs` over the same rows and
+    // analyzer. Tantivy's match-only path also accepts rows 2 and 5 at `~2`,
+    // but its scored path, which `text_search` uses, does not.
+    for (query, expected) in [
+        ("\"red fox jumps\"~1", &[0, 1, 4, 6][..]),
+        ("\"red fox jumps\"~2", &[0, 1, 3, 4, 6]),
+        ("\"red fox jumps\"~3", &[0, 1, 3, 4, 5, 6]),
+        ("\"red fox jumps\"~4", &[0, 1, 2, 3, 4, 5, 6]),
+        ("\"red the fox\"~1", &[0, 1, 3, 4, 5, 6]),
+        ("\"red fox\"~5", &[0, 1, 2, 3, 4, 5, 6, 7]),
+    ] {
+        let hits = execute(&store, &runs, &snapshot, query, 100).await;
+        let expected = expected.iter().map(|&row| ("r", row)).collect::<Vec<_>>();
+        assert_eq!(addresses(&hits), expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn boosts_multiply_the_boosted_clause_score() {
+    let store = InMemory::new();
+    let rows = ["red fox", "red", "fox fox", "blue"];
+    let runs = [upload(&store, "run", build_run(&[("a", &rows)])).await];
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: rows.len() as u64,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: rows.iter().map(|text| text.len() as u64).sum(),
+    };
+    let scores = |hits: Vec<Hit>| {
+        hits.into_iter()
+            .map(|hit| (hit.row, hit.score))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let red = scores(execute(&store, &runs, &snapshot, "red", 10).await);
+    let fox = scores(execute(&store, &runs, &snapshot, "fox", 10).await);
+    let boosted = scores(execute(&store, &runs, &snapshot, "red^2.5 fox", 10).await);
+    let nested = scores(execute(&store, &runs, &snapshot, "(red OR fox)^0.5", 10).await);
+    assert_eq!(boosted.keys().copied().collect::<Vec<_>>(), [0, 1, 2]);
+    for (row, score) in &boosted {
+        let expected =
+            2.5 * red.get(row).copied().unwrap_or(0.0) + fox.get(row).copied().unwrap_or(0.0);
+        assert!(
+            (score - expected).abs() < 0.000_001,
+            "row {row}: {score} != {expected}"
+        );
+        let half =
+            0.5 * (red.get(row).copied().unwrap_or(0.0) + fox.get(row).copied().unwrap_or(0.0));
+        assert!(
+            (nested[row] - half).abs() < 0.000_001,
+            "row {row}: {} != {half}",
+            nested[row]
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejected_grammar_falls_back_to_optional_words() {
+    let store = InMemory::new();
+    let rows = ["billing review", "billing", "review", "other"];
+    let runs = [upload(&store, "run", build_run(&[("a", &rows)])).await];
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: rows.len() as u64,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: rows.iter().map(|text| text.len() as u64).sum(),
+    };
+    // Tantivy's grammar rejects each of these. The Tantivy-backed `text_search`
+    // then searches the lowercase words as optional terms.
+    for (query, expected) in [
+        ("billing\"", &[0, 1][..]),
+        ("\"billing REVIEW", &[0, 1, 2]),
+        ("billing AND (", &[0, 1]),
+        ("NOT", &[]),
+    ] {
+        let hits = execute(&store, &runs, &snapshot, query, 10).await;
+        let expected = expected.iter().map(|&row| ("a", row)).collect::<Vec<_>>();
+        assert_eq!(addresses(&hits), expected, "{query}");
+    }
 }
