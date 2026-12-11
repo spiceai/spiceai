@@ -101,12 +101,19 @@ impl AnalyzerRule for ExactFloatLiteralDecimalCast {
             // window expression names its output column, so restore the name
             // or the analyzer's schema check fails the query.
             let name_preserver = NamePreserver::new(&plan);
-            plan.map_expressions(|expr| {
+            let rewrite_named = |expr: Expr| {
                 let saved_name = name_preserver.save(&expr);
                 // Top down, so a cast sees its literal's spelling before the
                 // literal itself is visited and has the spelling removed.
                 expr.transform_down(|expr| Ok(rewrite_expr(expr)))
                     .map(|transformed| transformed.update_data(|expr| saved_name.restore(expr)))
+            };
+            plan.map_expressions(|expr| match expr {
+                // A grouping set is recognized only as the whole group
+                // expression: aliasing it would hide its keys from the
+                // aggregate. Preserve the name of each key instead.
+                Expr::GroupingSet(_) => expr.map_children(rewrite_named),
+                expr => rewrite_named(expr),
             })
         })
         .map(|transformed| transformed.data)
@@ -1153,6 +1160,19 @@ mod tests {
                 rows(&[&["1", "1.50"], &["2", "3.00"]]),
             ),
             ("VALUES (CAST(1.5 AS DECIMAL(18, 2)))", rows(&[&["1.50"]])),
+            (
+                "SELECT count(*) FROM t GROUP BY ROLLUP (id, CAST(1.5 AS DECIMAL(18, 2))) ORDER BY 1",
+                rows(&[&["1"], &["1"], &["1"], &["1"], &["2"]]),
+            ),
+            (
+                "SELECT count(*) FROM t GROUP BY CUBE (id, CAST(1.5 AS DECIMAL(18, 2))) ORDER BY 1",
+                rows(&[&["1"], &["1"], &["1"], &["1"], &["2"], &["2"]]),
+            ),
+            (
+                "SELECT CAST(1.5 AS DECIMAL(18, 2)), count(*) FROM t \
+                 GROUP BY GROUPING SETS ((CAST(1.5 AS DECIMAL(18, 2))), ()) ORDER BY 2, 1",
+                rows(&[&["1.50", "2"], &["", "2"]]),
+            ),
         ] {
             let (names, actual) = run_with_t(sql, true).await;
             assert_eq!(actual, expected, "{sql}");
