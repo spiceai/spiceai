@@ -144,6 +144,33 @@ http_addr_ok() {
 # Whether the spiced this run started still runs. It is this shell's child, which bash
 # lists as a running or stopped job until it reaps it, and until then its pid cannot name
 # another process. Call it from this shell, not a subshell, which lists its own children.
+# The absolute path of the existing file $1 names, every symlink resolved: readlink -f
+# where it exists (Linux, macOS 12.3 and later), otherwise the same walk by hand. Fails
+# when no file is there (a missing directory or file, a dangling link, a link loop).
+real_path() {
+  local p="$1" t d n=0
+  t="$(readlink -f -- "$p" 2>/dev/null || true)"
+  if [[ -n "$t" ]]; then
+    [[ -e "$t" ]] || return 1
+    printf '%s\n' "$t"
+    return 0
+  fi
+  # Each directory is entered with cd -P, so a link in it is followed before a `..` after
+  # it applies, as the kernel does; then the last part is followed while it is a link.
+  while :; do
+    d="$(CDPATH='' cd -P -- "$(dirname -- "$p")" 2>/dev/null && pwd -P)" || return 1
+    p="${d%/}/$(basename -- "$p")"
+    [[ -L "$p" ]] || break
+    (( n < 40 )) || return 1
+    n=$((n + 1))
+    t="$(readlink -- "$p" 2>/dev/null)" || return 1
+    [[ "$t" == /* ]] || t="$d/$t"
+    p="$t"
+  done
+  [[ -e "$p" ]] || return 1
+  printf '%s\n' "$p"
+}
+
 spiced_running() {
   local p
   [[ -n "$PID" ]] || return 1
@@ -160,7 +187,8 @@ RUN_DONE=0
 if [[ "${1:-}" == "--url" ]]; then
   URL="${2:?--url needs a value}"
 else
-  SPICED="$(realpath "${1:?usage: $0 <spiced-binary> | --url http://host:port}")"
+  given="${1:?usage: $0 <spiced-binary> | --url http://host:port}"
+  SPICED="$(real_path "$given")" && [[ -f "$SPICED" && -x "$SPICED" ]] || { echo "spiced binary '$given' is not an executable file"; exit 2; }
   HTTP_ADDR="${HTTP_ADDR:-127.0.0.1:18493}"
   FLIGHT_ADDR="${FLIGHT_ADDR:-127.0.0.1:15493}"
   METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:19493}"
@@ -230,7 +258,8 @@ YAML
     # group (Ctrl-C, timeout) cannot kill one of them.
     trap '' TERM INT
     if spiced_running; then
-      stop_spiced || return 0
+      # A spiced left running fails the run, even one that passed: its pid and port stay held.
+      stop_spiced || exit "$(( status == 0 ? 1 : status ))"
     fi
     # A run that started spiced and did not pass keeps the work directory its errors name,
     # as KEEP=1 does; RUN_DONE, not only the status, because bash 3.2 runs this trap with

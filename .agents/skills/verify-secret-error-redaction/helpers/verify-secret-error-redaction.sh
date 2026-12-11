@@ -20,7 +20,9 @@ verify-secret-error-redaction.sh <seed|launch|doctor|drive|cleanup|check|compare
 EOF
 }
 
-die() { echo "error: $*" >&2; exit 1; }
+# The message is written from a child and bounded (say_bounded), so a caller that has
+# stopped reading stderr delays the exit by at most 2 s, and a signal still ends it.
+die() { say_bounded "error: $*"; exit 1; }
 
 # launch and cleanup rewrite the run files in WORK, so one at a time per work dir. A
 # second one refuses instead of waiting. The lock is a directory, created atomically,
@@ -44,6 +46,12 @@ SIGNAL_STATUS=""
 SIDE_OUTPUT=""
 SIDE_OUT_SENT=0
 SIDE_ERR_SENT=0
+# What the reader took of each stream: a copy counts once it has exited 0. A stream whose
+# copy failed is not copied again, as a retry could repeat what reached the reader.
+SIDE_OUT_COPIED=0
+SIDE_ERR_COPIED=0
+SIDE_OUT_FAILED=""
+SIDE_ERR_FAILED=""
 # The background copies of the side's two streams, whether one ran at the last poll, and
 # the running side's work directory.
 RELAY_OUT_PID=""
@@ -407,24 +415,31 @@ require_work() {
   require_regular_records "$(pidfile)" "$(identityfile)" "$(binfile)"
 }
 
-# The absolute path of the file $1 names, every symlink resolved: readlink -f where it
-# exists (Linux, macOS 12.3 and later), otherwise each link followed with plain readlink.
+# The absolute path of the existing file $1 names, every symlink resolved: readlink -f
+# where it exists (Linux, macOS 12.3 and later), otherwise the same walk by hand. Fails
+# when no file is there (a missing directory or file, a dangling link, a link loop).
 real_path() {
-  local p="$1" t n=0
+  local p="$1" t d n=0
   t="$(readlink -f -- "$p" 2>/dev/null || true)"
   if [[ -n "$t" ]]; then
+    [[ -e "$t" ]] || return 1
     printf '%s\n' "$t"
     return 0
   fi
-  [[ "$p" == /* ]] || p="$(pwd -P)/$p"
-  while [[ -L "$p" ]] && (( n < 40 )); do
-    t="$(readlink -- "$p" 2>/dev/null)" || return 1
-    [[ "$t" == /* ]] || t="$(dirname -- "$p")/$t"
-    p="$t"
+  # Each directory is entered with cd -P, so a link in it is followed before a `..` after
+  # it applies, as the kernel does; then the last part is followed while it is a link.
+  while :; do
+    d="$(CDPATH='' cd -P -- "$(dirname -- "$p")" 2>/dev/null && pwd -P)" || return 1
+    p="${d%/}/$(basename -- "$p")"
+    [[ -L "$p" ]] || break
+    (( n < 40 )) || return 1
     n=$((n + 1))
+    t="$(readlink -- "$p" 2>/dev/null)" || return 1
+    [[ "$t" == /* ]] || t="$d/$t"
+    p="$t"
   done
-  t="$(cd "$(dirname -- "$p")" 2>/dev/null && pwd -P)" || return 1
-  printf '%s/%s\n' "$t" "$(basename -- "$p")"
+  [[ -e "$p" ]] || return 1
+  printf '%s\n' "$p"
 }
 
 resolve_spiced() {
@@ -433,7 +448,7 @@ resolve_spiced() {
   [[ -x "$path" ]] || die "spiced is not executable: $path"
   local resolved
   resolved="$(real_path "$path")" || resolved=""
-  [[ -x "$resolved" ]] || die "spiced is not executable: $resolved"
+  [[ -f "$resolved" && -x "$resolved" ]] || die "spiced is not an executable file: $path"
   printf '%s\n' "$resolved"
 }
 
@@ -690,7 +705,7 @@ cmd_doctor() {
   exe="$(process_exe "$pid")"
   if [[ -n "$SPICED" ]]; then
     local want
-    want="$(real_path "$SPICED")"
+    want="$(real_path "$SPICED")" || die "cannot resolve --spiced $SPICED to a file"
     same_exe "$want" "$want_exe" && same_exe "$exe" "$want" || \
       die "pid $pid exe is ${exe}, expected ${want} (launch identity ${want_exe})"
   fi
@@ -799,7 +814,7 @@ on_signal() {
   # While an EXIT trap runs, the signal is only recorded: that trap stops what was
   # launched.
   for f in "${FUNCNAME[@]}"; do
-    case "$f" in on_exit | cleanup_on_exit | side_exit | release_on_exit) return 0 ;; esac
+    case "$f" in on_exit | cleanup_on_exit | side_exit | release_on_exit | abandon_side) return 0 ;; esac
   done
   if [[ -n "$SIDE_PID" ]]; then
     ! own_unreaped_child "$SIDE_PID" || kill -TERM "$SIDE_PID" 2>/dev/null || true
@@ -846,10 +861,14 @@ write_out() { # [--stderr] command...
 # Writes $1 to stderr from a background child, waiting at most 2 s for it: a caller that
 # has stopped reading compare's stderr cannot hold compare here.
 say_bounded() {
-  local i
-  [[ -z "$NOTES_FILE" ]] || printf '%s\n' "$1" 2>/dev/null >>"$NOTES_FILE" || true
+  local i held="$HOLD_SIGNALS"
+  [[ -z "${NOTES_FILE:-}" ]] || printf '%s\n' "$1" 2>/dev/null >>"$NOTES_FILE" || true
+  # As in write_out, a signal waits from starting the writer until its pid is recorded, so
+  # the EXIT trap can stop it; a hold the caller already took stays.
+  hold_signals
   printf '%s\n' "$1" >&2 &
   SAY_PID=$!
+  [[ -n "$held" ]] || release_signals
   for i in 1 2 3 4 5 6 7 8 9 10; do
     own_unreaped_child "$SAY_PID" || break
     sleep 0.2 || true
@@ -872,19 +891,29 @@ file_size() {
 # Starts copying what the side added to SIDE_OUTPUT/$1 since the last copy to fd $2, unless
 # the last copy of that stream still runs; sets RELAY_BUSY while a copy runs.
 relay_stream() { # $1 = stdout or stderr, $2 = 1 or 2
-  local f="${SIDE_OUTPUT}/$1" chunk="${SIDE_OUTPUT}/.$1.chunk" sent pid size
-  if [[ "$1" == stdout ]]; then sent="$SIDE_OUT_SENT"; pid="$RELAY_OUT_PID"; else sent="$SIDE_ERR_SENT"; pid="$RELAY_ERR_PID"; fi
+  local f="${SIDE_OUTPUT}/$1" chunk="${SIDE_OUTPUT}/.$1.chunk" sent pid size copied failed rc
+  if [[ "$1" == stdout ]]; then
+    sent="$SIDE_OUT_SENT"; pid="$RELAY_OUT_PID"; copied="$SIDE_OUT_COPIED"; failed="$SIDE_OUT_FAILED"
+  else
+    sent="$SIDE_ERR_SENT"; pid="$RELAY_ERR_PID"; copied="$SIDE_ERR_COPIED"; failed="$SIDE_ERR_FAILED"
+  fi
   if [[ -n "$pid" ]] && own_unreaped_child "$pid"; then
     RELAY_BUSY=1
     return 0
   fi
-  [[ -z "$pid" ]] || wait "$pid" 2>/dev/null || true
+  if [[ -n "$pid" ]]; then
+    # The copy that ended took everything staged (sent) only if it exited 0; a copy to a
+    # reader that has gone fails, and its bytes stay only in the side's files.
+    rc=0
+    wait "$pid" 2>/dev/null || rc=$?
+    if (( rc == 0 )); then copied="$sent"; else failed=1; fi
+  fi
   pid=""
   size="$(file_size "$f")"
   # The cursor moves only once the chunk holds every byte asked for: otherwise the next
   # poll stages them again, and wait_side keeps the side's files if they never are. Errors
   # go nowhere, as they would land on compare's stderr.
-  if (( size > sent )) \
+  if [[ -z "$failed" ]] && (( size > sent )) \
     && { { tail -c +"$(( sent + 1 ))" "$f" | head -c "$(( size - sent ))"; } >"$chunk"; } 2>/dev/null \
     && [[ "$(file_size "$chunk")" == "$(( size - sent ))" ]]; then
     # The copy's own errors go nowhere: they would land on the stream it copies to.
@@ -893,7 +922,11 @@ relay_stream() { # $1 = stdout or stderr, $2 = 1 or 2
     sent="$size"
     RELAY_BUSY=1
   fi
-  if [[ "$1" == stdout ]]; then SIDE_OUT_SENT="$sent"; RELAY_OUT_PID="$pid"; else SIDE_ERR_SENT="$sent"; RELAY_ERR_PID="$pid"; fi
+  if [[ "$1" == stdout ]]; then
+    SIDE_OUT_SENT="$sent"; RELAY_OUT_PID="$pid"; SIDE_OUT_COPIED="$copied"; SIDE_OUT_FAILED="$failed"
+  else
+    SIDE_ERR_SENT="$sent"; RELAY_ERR_PID="$pid"; SIDE_ERR_COPIED="$copied"; SIDE_ERR_FAILED="$failed"
+  fi
 }
 relay_side_output() {
   RELAY_BUSY=""
@@ -980,13 +1013,15 @@ wait_side() {
     sleep 0.2 || true
   done
   SIDE_FLUSHING=""
-  # Output compare could not stage stays in the side's files, which are kept and named.
-  if (( SIDE_OUT_SENT < $(file_size "$SIDE_OUTPUT/stdout") || SIDE_ERR_SENT < $(file_size "$SIDE_OUTPUT/stderr") )); then
-    say_bounded "compare could not copy all of the output of the side in ${SIDE_RUNNING_WORK} to its own; it is kept in ${SIDE_OUTPUT}/stdout and stderr"
-  else
-    rm -rf "$SIDE_OUTPUT"
-  fi
+  local kept="$SIDE_OUTPUT"
   SIDE_OUTPUT=""
+  # Output the reader did not take whole (a chunk that could not be staged, or a copy that
+  # failed) stays in the side's files, which are kept and named.
+  if (( SIDE_OUT_COPIED < $(file_size "$kept/stdout") || SIDE_ERR_COPIED < $(file_size "$kept/stderr") )); then
+    say_bounded "compare could not copy all of the output of the side in ${SIDE_RUNNING_WORK} to its own; it is kept in ${kept}/stdout and stderr"
+  else
+    rm -rf "$kept"
+  fi
   [[ -z "$SIGNAL_STATUS" ]] || exit "$SIGNAL_STATUS"
   return "$rc"
 }
@@ -1154,12 +1189,16 @@ run_one_side() {
   local binary="$2"
   local ev="$3"
   local work
-  work="$(mktemp -d "/tmp/spice-secret-error-redaction-${label}.XXXXXX")"
+  work="$(mktemp -d "/tmp/spice-secret-error-redaction-${label}.XXXXXX" 2>/dev/null)" || die "cannot create a work directory in /tmp for the ${label} side"
   SIDE_WORKS="${SIDE_WORKS}${work}"$'\n'
-  SIDE_OUTPUT="$(mktemp -d "${work}-output.XXXXXX")"
+  SIDE_OUTPUT="$(mktemp -d "${work}-output.XXXXXX" 2>/dev/null)" || die "cannot create a directory in /tmp for the output of the ${label} side"
   SIDE_RUNNING_WORK="$work"
   SIDE_OUT_SENT=0
   SIDE_ERR_SENT=0
+  SIDE_OUT_COPIED=0
+  SIDE_ERR_COPIED=0
+  SIDE_OUT_FAILED=""
+  SIDE_ERR_FAILED=""
   SIDE_STARTING=1
   (
     # This subshell runs no side of its own.
@@ -1228,7 +1267,7 @@ run_one_side() {
     scan_log
     echo "drive complete ${EVIDENCE} label=${LABEL}"
     side_done=1
-  ) >"${SIDE_OUTPUT}/stdout" 2>"${SIDE_OUTPUT}/stderr" &
+  ) 2>/dev/null >"${SIDE_OUTPUT}/stdout" 2>"${SIDE_OUTPUT}/stderr" &
   SIDE_PID=$!
   wait_side
 }
@@ -1242,7 +1281,8 @@ run_one_side() {
 # its stderr when it fails, the way compare writes its own lines.
 verify_evidence() {
   local mode="$1" rc=0
-  python3 - "$EVIDENCE" "$FAKE_KEY" "$mode" >"$EVIDENCE/verdict.txt" 2>&1 <<'PY' || rc=$?
+  # bash's own error, when it cannot open verdict.txt, goes nowhere, and die names the file.
+  { python3 - "$EVIDENCE" "$FAKE_KEY" "$mode" >"$EVIDENCE/verdict.txt" 2>&1 <<'PY'
 import json, pathlib, sys
 ev, key, mode = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 
@@ -1282,6 +1322,8 @@ if mode == "compare":
 else:
     print("check ok: candidate reached InvalidAccessKeyId in the status and the log, and kept the canary out of both")
 PY
+  } 2>/dev/null || rc=$?
+  [[ -f "$EVIDENCE/verdict.txt" ]] || die "cannot write the verdict to $EVIDENCE/verdict.txt"
   if (( rc == 0 )); then
     write_out cat "$EVIDENCE/verdict.txt"
   else
@@ -1296,8 +1338,8 @@ cmd_check() {
   candidate="$(resolve_spiced "$SPICED")"
   # Each run writes and verifies its own directory, so a concurrent run sharing
   # --evidence cannot replace the files this run checks.
-  mkdir -p "$EVIDENCE"
-  EVIDENCE="$(mktemp -d "${EVIDENCE}/check.XXXXXX")"
+  mkdir -p "$EVIDENCE" 2>/dev/null || die "cannot create --evidence $EVIDENCE"
+  EVIDENCE="$(mktemp -d "${EVIDENCE}/check.XXXXXX" 2>/dev/null)" || die "cannot create a directory in --evidence $EVIDENCE"
   NOTES_FILE="$EVIDENCE/notes.txt"
   write_out printf '%s\n' "check candidate=${candidate} evidence=${EVIDENCE}"
   run_one_side candidate "$candidate" "$EVIDENCE"
@@ -1311,8 +1353,8 @@ cmd_compare() {
     die "--baseline-spiced --candidate-spiced --evidence are required"
   BASELINE_SPICED="$(resolve_spiced "$BASELINE_SPICED")"
   CANDIDATE_SPICED="$(resolve_spiced "$CANDIDATE_SPICED")"
-  mkdir -p "$EVIDENCE"
-  EVIDENCE="$(mktemp -d "${EVIDENCE}/compare.XXXXXX")"
+  mkdir -p "$EVIDENCE" 2>/dev/null || die "cannot create --evidence $EVIDENCE"
+  EVIDENCE="$(mktemp -d "${EVIDENCE}/compare.XXXXXX" 2>/dev/null)" || die "cannot create a directory in --evidence $EVIDENCE"
   NOTES_FILE="$EVIDENCE/notes.txt"
   write_out printf '%s\n' "compare baseline=${BASELINE_SPICED} candidate=${CANDIDATE_SPICED} evidence=${EVIDENCE}"
   run_one_side baseline "$BASELINE_SPICED" "$EVIDENCE"
