@@ -7,10 +7,11 @@
 #
 # Same fail-fast order as local sign-off:
 #   0. Skip Rust lint/build/tests when the branch has no Rust-affecting files
-#      vs trunk (.rs, Cargo.toml/lock, rust-toolchain*, .cargo/*)
+#      (.rs, Cargo.toml/lock, rust-toolchain*, .cargo/*) vs trunk, nor vs the
+#      open PR's base branch when that is another branch Attestation runs for
 #   0b. Refuse a branch whose Makefile has no rule for a target the gate invokes
 #      (a branch based before the target was added would build for hours first)
-#   1. Targeted lint of crates touched by the branch vs trunk (off by default
+#   1. Targeted lint of crates touched by the branch vs its base (off by default
 #      here — see the run_targeted_prechecks input)
 #   2. Targeted unit tests for those crates (runs only when step 1 does)
 #   3. Full workspace lint (make lint-rust)
@@ -253,7 +254,7 @@ jobs:
           # Keys the sign-off job's concurrency group — see its comment.
           echo "head_sha=${head_sha}" >> "$GITHUB_OUTPUT"
           echo "Triggered by: ${{ github.actor }}"
-          echo "Targeted pre-lint base: trunk (fixed)"
+          echo "Targeted pre-lint base: the open PR's base branch when Attestation runs for it, else trunk"
 
   sign-off:
     name: "Sign off on ${{ inputs.pr_number && format('PR #{0}', inputs.pr_number) || github.event.inputs.branch }}"
@@ -436,6 +437,9 @@ jobs:
           git remote remove fork-source
           echo "Checked out: $(git rev-parse HEAD)"
 
+      # The Rust-changes skip always diffs against trunk. The open PR's base
+      # branch, which the script looks up itself, is already here: the
+      # full-history checkout above fetches every branch.
       - name: Fetch trunk for targeted pre-lint
         run: |
           set -euo pipefail

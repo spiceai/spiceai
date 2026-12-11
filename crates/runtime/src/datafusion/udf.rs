@@ -224,8 +224,11 @@ async fn register_user_functions(runtime: &crate::Runtime, ctx: &SessionContext)
     }
 
     let enabled_functions = resolve_function_params(runtime.secrets(), &enabled_functions).await;
-    let (built, errors) =
-        runtime_datafusion_udfs::user_functions::build_all(&enabled_functions).await;
+    let (built, errors) = runtime_datafusion_udfs::user_functions::build_all(
+        &enabled_functions,
+        &runtime_datafusion::session_config::get_df_default_config(),
+    )
+    .await;
     for err in &errors {
         tracing::error!("{err}");
     }
@@ -578,8 +581,11 @@ async fn apply_function_diff_inner(
     let functions_to_register = refuse_sidecar_code_functions(runtime, functions_to_register);
     let functions_to_register =
         resolve_function_params(runtime.secrets(), &functions_to_register).await;
-    let (built, errors) =
-        runtime_datafusion_udfs::user_functions::build_all(&functions_to_register).await;
+    let (built, errors) = runtime_datafusion_udfs::user_functions::build_all(
+        &functions_to_register,
+        &runtime_datafusion::session_config::get_df_default_config(),
+    )
+    .await;
     for err in &errors {
         tracing::error!("{err}");
     }
