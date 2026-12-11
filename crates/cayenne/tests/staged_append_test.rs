@@ -1249,10 +1249,10 @@ async fn test_corrupt_data_file_detected_on_read_impl(
 }
 
 // ============================================================================
-// Same-size damage to a local data file, with no integrity opt-in: the digest
-// is recorded by default for a local table, and reopening the table compares
-// each file's bytes to it, so damaged bytes are a detected fault (a rebuild
-// from the source, or a refusal), never silently wrong aggregates.
+// Same-size damage to a local data file, with data-file digests on: the digest
+// is recorded for a local table, and reopening the table compares each file's
+// bytes to it, so damaged bytes are a detected fault (a rebuild from the
+// source, or a refusal), never silently wrong aggregates.
 // ============================================================================
 
 #[test]
@@ -1264,14 +1264,14 @@ fn test_same_size_damage_in_appended_file_detected_on_reopen() -> Result<(), Str
 }
 
 #[test]
-fn test_same_size_damage_detected_on_reopen_by_default() -> Result<(), String> {
+fn test_same_size_damage_detected_on_reopen() -> Result<(), String> {
     common::run_with_backend_blocking(
         common::BackendType::Sqlite,
-        test_same_size_damage_detected_on_reopen_by_default_impl,
+        test_same_size_damage_detected_on_reopen_impl,
     )
 }
 
-async fn test_same_size_damage_detected_on_reopen_by_default_impl(
+async fn test_same_size_damage_detected_on_reopen_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     same_size_damage_is_detected_on_reopen(fixture, "same_size_damage", false).await
@@ -1290,11 +1290,11 @@ async fn same_size_damage_is_detected_on_reopen(
     table_name: &str,
     append: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // No `integrity_checksums`: the default a spicepod without
-    // `cayenne_integrity_checksums` gets.
+    // Digests alone, without the checks `integrity_checksums` adds to reads.
     let vortex_config = cayenne::metadata::VortexConfig {
         inline_max_rows: 0,
         compaction_background_interval_ms: 0,
+        data_file_digests: true,
         ..Default::default()
     };
     assert!(!vortex_config.integrity_checksums);
@@ -1409,6 +1409,86 @@ async fn same_size_damage_is_detected_on_reopen(
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn test_data_file_digests_are_off_by_default() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::Sqlite,
+        test_data_file_digests_are_off_by_default_impl,
+    )
+}
+
+/// By default a write records no digests, and reopening a table whose files have
+/// digests does not check them.
+async fn test_data_file_digests_are_off_by_default_impl(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let default_config = cayenne::metadata::VortexConfig {
+        inline_max_rows: 0,
+        compaction_background_interval_ms: 0,
+        ..Default::default()
+    };
+    for (table_name, digests) in [("without_digests", false), ("with_digests", true)] {
+        let mut vortex_config = default_config.clone();
+        if digests {
+            vortex_config.data_file_digests = true;
+        }
+        let (table, ctx) = setup_table_with_context(&fixture, table_name, vortex_config).await;
+        overwrite_batch(&table, large_batch(0, 50_000)).await?;
+        table.flush_pending_maintenance().await?;
+        let meta = fixture.catalog.get_table(table_name).await?;
+        let files = fixture
+            .catalog
+            .get_snapshot_files(&meta.table_id, &meta.current_snapshot_id)
+            .await?;
+        assert!(!files.is_empty(), "the overwrite records its data files");
+        for file in &files {
+            assert_eq!(
+                file.digest.is_some(),
+                digests,
+                "the digest of data file {} of {table_name}",
+                file.file_path
+            );
+        }
+        drop(ctx);
+        drop(table);
+
+        let vortex_file = PathBuf::from(&meta.path)
+            .join(&meta.table_id)
+            .join(&meta.current_snapshot_id)
+            .join(&files[0].file_path);
+        let mut bytes = std::fs::read(&vortex_file)?;
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xFF;
+        std::fs::write(&vortex_file, &bytes)?;
+
+        for settings_change in [
+            cayenne::metadata::SettingsChangeAction::Rebuild,
+            cayenne::metadata::SettingsChangeAction::HoldUntilSourceReadable,
+            cayenne::metadata::SettingsChangeAction::KeepStored,
+        ] {
+            fixture
+                .catalog
+                .create_table(CreateTableOptions {
+                    table_name: table_name.to_string(),
+                    schema: test_schema(),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: fixture.data_path.to_string_lossy().to_string(),
+                    partition_column: None,
+                    vortex_config: cayenne::metadata::VortexConfig {
+                        settings_change,
+                        ..default_config.clone()
+                    },
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{table_name} reopens with {settings_change:?}: {error}")
+                });
+        }
+    }
     Ok(())
 }
 
