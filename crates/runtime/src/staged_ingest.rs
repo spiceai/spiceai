@@ -557,7 +557,7 @@ async fn send_to(
     // the clear from an instance that has mTLS, and an instance without it
     // cannot reach a writer that accepts only mTLS.
     let endpoint = match (tls, url.starts_with("https://")) {
-        (Some(tls), true) => endpoint.tls_config(tls).map_err(|e| {
+        (Some(tls), true) => endpoint.tls_config(server_name_for(&endpoint, tls)).map_err(|e| {
             not_sent(format!(
                 "the cluster mTLS configuration for its writer '{id}' at '{url}' is invalid: {e}"
             ))
@@ -676,6 +676,21 @@ pub fn serves_publisher(cluster: &ResolvedClusterConfig, shares_state: bool) -> 
         && (cluster.tls_enabled() || cluster.allow_insecure_connections())
 }
 
+/// `tls` checking the writer's certificate against the host of `endpoint`'s
+/// address, given without the brackets of an IPv6 address, which the TLS
+/// connector would otherwise take for part of a DNS name and refuse.
+fn server_name_for(
+    endpoint: &tonic::transport::Endpoint,
+    tls: tonic::transport::ClientTlsConfig,
+) -> tonic::transport::ClientTlsConfig {
+    match endpoint.uri().host() {
+        Some(host) if host.starts_with('[') => {
+            tls.domain_name(host.trim_start_matches('[').trim_end_matches(']'))
+        }
+        _ => tls,
+    }
+}
+
 /// Where other instances send this one staged batches:
 /// `https://<host>:<internal port>` (`http://` without cluster mTLS), when it
 /// serves `PublisherService`
@@ -720,26 +735,42 @@ fn internal_endpoint_resolving(
             format!("{scheme}://{host}:{port}")
         }
     };
+    // An address set to advertise is the one other instances dial.
     if let Some(host) = cluster
         .node_advertise_address()
         .filter(|host| !host.is_empty())
     {
         return named(host).then(|| url(host));
     }
+    let hostname = gethostname::gethostname().to_string_lossy().into_owned();
     if !bind.ip().is_unspecified() {
         let host = bind.ip().to_string();
-        return named(&host).then(|| url(&host));
+        if named(&host) {
+            return Some(url(&host));
+        }
+        // A listener on one address is reached by this host's name only
+        // where the name resolves to that address.
+        return (named(&hostname)
+            && resolve(&hostname, port)
+                .iter()
+                .any(|addr| addr.ip() == bind.ip()))
+        .then(|| url(&hostname));
     }
-    let host = gethostname::gethostname().to_string_lossy().into_owned();
-    if tls.is_some() && named(&host) {
-        return Some(url(&host));
+    if tls.is_some() && named(&hostname) {
+        return Some(url(&hostname));
     }
-    // A wildcard listener accepts only its own family's connections.
-    let resolved = resolve(&host, port).into_iter().find(|addr| {
-        addr.is_ipv4() == bind.is_ipv4() && !addr.ip().is_loopback() && !addr.ip().is_unspecified()
-    })?;
-    let host = resolved.ip().to_string();
-    named(&host).then(|| url(&host))
+    // A wildcard listener accepts only its own family's connections: the
+    // first such address of this host the certificate names, if any.
+    resolve(&hostname, port)
+        .into_iter()
+        .filter(|addr| {
+            addr.is_ipv4() == bind.is_ipv4()
+                && !addr.ip().is_loopback()
+                && !addr.ip().is_unspecified()
+        })
+        .map(|addr| addr.ip().to_string())
+        .find(|host| named(host))
+        .map(|host| url(&host))
 }
 
 /// Logged when an instance serves `PublisherService` over cluster mTLS but
@@ -748,7 +779,7 @@ fn internal_endpoint_resolving(
 #[must_use]
 pub fn unnamed_publisher_message(bind_address: std::net::SocketAddr) -> String {
     format!(
-        "Other instances cannot send staged batches to this instance's internal port {bind_address}, so the datasets it writes take no rows staged elsewhere: its cluster certificate names neither `--node-advertise-address`, nor this host's name, nor the address that name resolves to. Set `--node-advertise-address` to a host the certificate names, or issue the certificate for this host with `spice cluster tls add`."
+        "Other instances cannot send staged batches to this instance's internal port {bind_address}, so the datasets it writes take no rows staged elsewhere: its cluster certificate names neither `--node-advertise-address`, nor the bind address, nor this host's name, nor an address that name resolves to. Set `--node-advertise-address` to a host the certificate names, or issue the certificate for this host with `spice cluster tls add`."
     )
 }
 
@@ -1557,7 +1588,7 @@ pub(crate) mod tests {
     fn an_unnamed_publisher_message_says_what_to_set() {
         assert_eq!(
             unnamed_publisher_message("0.0.0.0:50052".parse().expect("address")),
-            "Other instances cannot send staged batches to this instance's internal port 0.0.0.0:50052, so the datasets it writes take no rows staged elsewhere: its cluster certificate names neither `--node-advertise-address`, nor this host's name, nor the address that name resolves to. Set `--node-advertise-address` to a host the certificate names, or issue the certificate for this host with `spice cluster tls add`."
+            "Other instances cannot send staged batches to this instance's internal port 0.0.0.0:50052, so the datasets it writes take no rows staged elsewhere: its cluster certificate names neither `--node-advertise-address`, nor the bind address, nor this host's name, nor an address that name resolves to. Set `--node-advertise-address` to a host the certificate names, or issue the certificate for this host with `spice cluster tls add`."
         );
     }
 
@@ -1628,6 +1659,94 @@ pub(crate) mod tests {
             None,
             "an advertise address the certificate does not name names no endpoint"
         );
+
+        // A listener on one address the certificate does not name is named by
+        // this host's name when that resolves to the address, and only then.
+        let specific = ["--node-bind-address", "10.0.0.7:50095"];
+        let by_name_on_one_address = config("by-name-specific", &[hostname.as_str()], &specific);
+        assert_eq!(
+            internal_endpoint_resolving(&by_name_on_one_address, true, |_, port| resolved(port)),
+            Some(format!("https://{hostname}:50095")),
+        );
+        assert_eq!(
+            internal_endpoint_resolving(&by_name_on_one_address, true, |_, port| {
+                vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)),
+                    port,
+                )]
+            }),
+            None,
+            "this host's name resolving elsewhere does not reach a listener on one address"
+        );
+
+        // The certificate names this host's second address, not its first.
+        let second = config("by-second-address", &["10.0.0.8"], &wildcard);
+        assert_eq!(
+            internal_endpoint_resolving(&second, true, |_, port| {
+                vec![
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)), port),
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8)), port),
+                ]
+            }),
+            Some("https://10.0.0.8:50095".to_string()),
+        );
+    }
+
+    /// A writer named by an IPv6 address is reached over cluster mTLS: the
+    /// stager checks the writer's certificate against the address, without
+    /// the brackets of its URL.
+    #[tokio::test]
+    async fn over_cluster_mtls_a_writer_named_by_an_ipv6_address_is_reached() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("[::1]:0")
+            .await
+            .expect("this host should listen on IPv6 loopback");
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let pki = test_framework::pki::init_pki(&dir.path().join("cluster"))
+            .expect("cluster PKI should be created");
+        let args = |name: &str| {
+            let path = |p: &std::path::Path| p.to_str().expect("utf-8 path").to_string();
+            let cert = pki
+                .create_client_cert_with_hosts(name, &["::1"])
+                .expect("node certificate");
+            vec![
+                "--node-mtls-ca-certificate-file".to_string(),
+                path(&pki.ca_cert_path),
+                "--node-mtls-certificate-file".to_string(),
+                path(&cert.cert_path),
+                "--node-mtls-key-file".to_string(),
+                path(&cert.key_path),
+            ]
+        };
+        let publisher_args = args("publisher6");
+        let publisher_args: Vec<&str> = publisher_args.iter().map(String::as_str).collect();
+        let publisher = instance(&publisher_args, "nobody", "https://unused").await;
+        let url = format!(
+            "https://{}",
+            listener.local_addr().expect("listener address")
+        );
+        assert!(url.starts_with("https://[::1]:"), "{url}");
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let token = shutdown.clone();
+        tokio::spawn(async move {
+            crate::cluster::serve_publisher(Arc::new(publisher), listener, token)
+                .await
+                .expect("the publisher service should run");
+        });
+        let stager_args = args("stager6");
+        let stager_args: Vec<&str> = stager_args.iter().map(String::as_str).collect();
+        let stager = instance(&stager_args, "publisher-mtls-6", &url).await;
+        match send(&stager, "ev", b"declaration").await {
+            Err(Error::OutcomeUnknown { dataset, cause }) => {
+                assert_eq!(dataset, "ev");
+                assert_eq!(
+                    cause,
+                    "its writer 'publisher-mtls-6' answered: code: 'The service is currently unavailable', message: \"Unable to get table: Error during planning: No table named 'ev'\""
+                );
+            }
+            other => panic!("expected the publisher's answer over mTLS, got {other:?}"),
+        }
+        shutdown.cancel();
     }
 
     /// A listener on a wildcard address accepts only its own family, so the
