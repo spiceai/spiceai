@@ -883,13 +883,13 @@ impl Inner {
         read: &[String],
     ) -> impl Future<Output = CatalogResult<()>> + use<> {
         let checked = self.table(id).and_then(|table| {
-            let snapshot: Arc<str> = Arc::from(snapshot_id);
-            let manifest = table
-                .files
-                .range((Arc::clone(&snapshot), Arc::from(""))..)
-                .take_while(|((file_snapshot, _), _)| **file_snapshot == *snapshot_id)
-                .map(|((_, path), entry)| (&**path, entry.size));
-            crate::catalog::ensure_snapshot_files_read(id, snapshot_id, manifest, read)
+            let manifest = table.snapshot_manifest(snapshot_id).unwrap_or_default();
+            crate::catalog::ensure_snapshot_files_read(
+                id,
+                snapshot_id,
+                manifest.iter().map(|(path, entry)| (&**path, entry.size)),
+                read,
+            )
         });
         async move {
             checked?;
@@ -1322,6 +1322,7 @@ impl Domain {
             vortex_config_json,
             current_snapshot_id: snapshot,
             seq: 0,
+            snapshot_departures: 0,
         }))];
         // In the record that creates the table, so no build ever sees the
         // table without its spec, and one that predates the spec refuses it.

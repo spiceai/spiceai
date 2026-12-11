@@ -5198,6 +5198,21 @@ impl MetadataCatalog for CayenneCatalog {
     async fn forget_retired_files(&self, _table_id: &str, _keys: &[String]) -> CatalogResult<bool> {
         Ok(false)
     }
+    async fn replaced_snapshots(
+        &self,
+        _table_id: &str,
+    ) -> CatalogResult<Option<Vec<(String, u64)>>> {
+        // The SQLite metastore keeps a replaced snapshot's rows until its own
+        // snapshot cleanup removes them.
+        Ok(None)
+    }
+    async fn forget_replaced_snapshots(
+        &self,
+        _table_id: &str,
+        _snapshots: &[(String, u64)],
+    ) -> CatalogResult<bool> {
+        Ok(false)
+    }
     async fn get_all_snapshot_files(&self, table_id: &str) -> CatalogResult<Vec<SnapshotFile>> {
         self.metastore
             .query_helper(
