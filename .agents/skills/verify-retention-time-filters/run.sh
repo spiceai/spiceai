@@ -71,22 +71,16 @@ DATA=$W/data/events.parquet
 # the response is HTTP 200 and complete within 60s, and the spiced started here ran and
 # held the listening socket on the HTTP port before and after it: then it held the
 # socket throughout, so the answer came from it.
-# With Q_CLOCK set, it also writes the clock just before sending the query and just after
-# its answer to $Q_CLOCK.before and $Q_CLOCK.after: the query's now() lies between them.
 q() {
   local out code body
   serving || { echo "query failed: spiced (pid ${PID:-none}) is not running or does not hold 127.0.0.1:$HP" >&2; return 1; }
-  [ -z "${Q_CLOCK:-}" ] || clock >"$Q_CLOCK.before"
   out=$(curl -q --noproxy '*' -sS --max-time 60 -w '\n%{http_code}' -XPOST 127.0.0.1:$HP/v1/sql -H 'Content-Type: text/plain' -H 'Accept: text/csv' --data "$1" 2>&1) \
     || { echo "query failed: $1: ${out:0:300}" >&2; return 1; }
-  [ -z "${Q_CLOCK:-}" ] || clock >"$Q_CLOCK.after"
   code=${out##*$'\n'}; body=${out%$'\n'*}
   [ "$code" = 200 ] || { echo "query failed (HTTP $code): $1: ${body:0:300}" >&2; return 1; }
   serving || { echo "query failed: spiced (pid $PID) exited or released 127.0.0.1:$HP during: $1" >&2; return 1; }
   printf '%s\n' "$body" | grep -v '^$' | tail -n +2
 }
-# The clock now, in seconds since the epoch.
-clock() { $PY -c 'import time; print(repr(time.time()))'; }
 # Whether the spiced this script started is still running: PID is a child of this
 # shell (so a reused pid never counts) and has not exited (a zombie does not count).
 # Asks the OS, not the job table, so it holds inside $(...) too.
@@ -186,30 +180,26 @@ EXPIRED_BEFORE=$($PY -c "import datetime as d, sys; print((d.datetime.fromtimest
 start_pod iso
 for m in $MODES; do for c in ts_iso ts_iso_off ts_iso_naive; do
   t=${c}_$m
-  # The query's now() is a moment between the clock read just before it was sent and
-  # just after its answer, so the live count is between the parquet's counts at them.
-  rm -f "$W/clock.before" "$W/clock.after"
-  out=$(Q_CLOCK=$W/clock q "select count(*) filter (where ts < TIMESTAMP '$EXPIRED_BEFORE'), count(*) filter (where ts >= now() - interval '24 hours' + interval '5 seconds'), count(*) filter (where ts is null) from $t") \
+  # One cutoff for the query and the parquet: a timestamp literal taken from the clock
+  # after the loads, 24 h back plus 5 s. A row at or after it was inside the window at
+  # every load and retention check, so the dataset holds exactly the parquet's rows from it.
+  LIVE_FROM=$($PY -c "import datetime as d; print((d.datetime.now(d.timezone.utc).replace(microsecond=0) - d.timedelta(hours=24) + d.timedelta(seconds=5)).strftime('%Y-%m-%d %H:%M:%S'))")
+  out=$(q "select count(*) filter (where ts < TIMESTAMP '$EXPIRED_BEFORE'), count(*) filter (where ts >= TIMESTAMP '$LIVE_FROM'), count(*) filter (where ts is null) from $t") \
     || { fail "$t: query failed"; continue; }
-  before_q=$(cat "$W/clock.before") && after_q=$(cat "$W/clock.after") || { fail "$t: the clock around the query was not recorded"; continue; }
   # Exactly one row of three counts; anything else is not an answer to this query.
   [[ "$out" =~ ^[0-9]+,[0-9]+,[0-9]+$ ]] || { fail "$t: expected one row of three counts, got [${out//$'\n'/ | }]"; continue; }
   IFS=, read -r expired live nulls <<<"$out"
-  bounds=$($PY - "$DATA" "$before_q" "$after_q" <<'P'
+  want_live=$($PY - "$DATA" "$LIVE_FROM" <<'P'
 import sys, datetime as dt, pyarrow.parquet as pq
 t = pq.read_table(sys.argv[1]).column('ts').to_pylist()
-def live(at):
-    now = dt.datetime.fromtimestamp(float(at), dt.timezone.utc).replace(tzinfo=None)
-    return sum(1 for v in t if v is not None and v >= now - dt.timedelta(hours=24) + dt.timedelta(seconds=5))
-# Fewer rows are live at the later moment.
-print(live(sys.argv[3]), live(sys.argv[2]))
+cut = dt.datetime.strptime(sys.argv[2], '%Y-%m-%d %H:%M:%S')
+print(sum(1 for v in t if v is not None and v >= cut))
 P
-) || { fail "$t: could not count the parquet's live rows"; continue; }
-  read -r live_lo live_hi <<<"$bounds"
-  if [ "$expired" = 0 ] && [ -n "$live_lo" ] && [ -n "$live_hi" ] && [ "$live" -ge "$live_lo" ] && [ "$live" -le "$live_hi" ] && [ "$nulls" = 4 ]; then
-    pass "$t: expired=0 live=$live (expected $live_lo..$live_hi) null=4"
+) || { fail "$t: could not count the parquet's rows from $LIVE_FROM"; continue; }
+  if [ "$expired" = 0 ] && [ "$live" = "$want_live" ] && [ "$nulls" = 4 ]; then
+    pass "$t: expired=0 live=$live (expected $want_live, rows from $LIVE_FROM UTC) null=4"
   else
-    fail "$t: expired=$expired live=$live (expected $live_lo..$live_hi) null=$nulls raw=[$out]"
+    fail "$t: expired=$expired live=$live (expected $want_live, rows from $LIVE_FROM UTC) null=$nulls raw=[$out]"
   fi
 done; done
 

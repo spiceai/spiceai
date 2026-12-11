@@ -43,6 +43,15 @@ SIGNAL_STATUS=""
 SIDE_OUTPUT=""
 SIDE_OUT_SENT=0
 SIDE_ERR_SENT=0
+# The background copies of the side's two streams, whether one ran at the last poll, and
+# the running side's work directory.
+RELAY_OUT_PID=""
+RELAY_ERR_PID=""
+RELAY_BUSY=""
+SIDE_RUNNING_WORK=""
+# Set while compare copies the rest of the output of a side that has exited: a signal
+# meanwhile is only recorded (on_signal), and wait_side acts on it.
+SIDE_FLUSHING=""
 # Set from starting a child until its pid is recorded (hold_signals).
 HOLD_SIGNALS=""
 # How long compare waits, after a signal, for the running side to stop what it launched:
@@ -58,7 +67,7 @@ finish_side_works() {
       [[ -n "$w" && -d "$w" ]] && rm -rf "$w"
     done <<<"$SIDE_WORKS"
   else
-    echo "kept the work directories:$(printf ' %s' $SIDE_WORKS)" >&2
+    say_bounded "kept the work directories:$(printf ' %s' $SIDE_WORKS)"
   fi
   SIDE_WORKS=""
 }
@@ -70,6 +79,7 @@ on_exit() {
   trap '' TERM INT
   rollback_spawn
   unlock_work
+  stop_running_side
   finish_side_works "$status"
 }
 
@@ -150,8 +160,8 @@ on_signal() {
     case "$f" in on_exit | cleanup_on_exit | side_exit | release_on_exit) return 0 ;; esac
   done
   if [[ -n "$SIDE_PID" ]]; then
-    kill -TERM "$SIDE_PID" 2>/dev/null || true
-  elif [[ -z "$SIDE_STARTING$HOLD_SIGNALS" ]]; then
+    ! own_unreaped_child "$SIDE_PID" || kill -TERM "$SIDE_PID" 2>/dev/null || true
+  elif [[ -z "$SIDE_STARTING$HOLD_SIGNALS$SIDE_FLUSHING" ]]; then
     # A further signal is ignored, here and in the commands the EXIT trap runs, so it
     # cannot end that trap.
     trap '' TERM INT
@@ -167,54 +177,147 @@ release_signals() {
   [[ -z "$SIGNAL_STATUS" ]] || on_signal "$SIGNAL_STATUS"
 }
 
-# What the running side has written to its stdout and stderr files since the last call,
-# copied to this shell's stdout and stderr. A side writes to files in SIDE_OUTPUT, not to
-# compare's output, so a side that outlives compare cannot hold a caller's pipe open.
-relay_new_bytes() { # $1 = file, $2 = bytes already copied, $3 = variable set to the new count
-  local size
-  size="$(wc -c <"$1" 2>/dev/null)" || return 0
+# Writes compare's own output (its first and last lines, and the file-connector report)
+# from a background child it polls, as it copies the side's output: a caller that has
+# stopped reading delays only that child, so a signal still ends compare (the EXIT trap
+# stops the child); a caller that has closed compare's stdout, or gone, loses the output,
+# but neither compare's status nor its evidence depends on it. A failed write is not
+# reported: the stream it would be reported on may be gone too.
+write_out() {
+  hold_signals
+  "$@" 2>/dev/null &
+  RELAY_OUT_PID=$!
+  release_signals
+  while own_unreaped_child "$RELAY_OUT_PID"; do
+    sleep 0.2 || true
+  done
+  wait "$RELAY_OUT_PID" 2>/dev/null || true
+  RELAY_OUT_PID=""
+}
+
+# Writes $1 to stderr from a background child, waiting at most 2 s for it: a caller that
+# has stopped reading compare's stderr cannot hold compare here.
+say_bounded() {
+  local p i
+  printf '%s\n' "$1" >&2 &
+  p=$!
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    own_unreaped_child "$p" || break
+    sleep 0.2 || true
+  done
+  ! own_unreaped_child "$p" || kill -KILL "$p" 2>/dev/null || true
+  wait "$p" 2>/dev/null || true
+}
+# A side writes its stdout and stderr to files in SIDE_OUTPUT, not to compare's output, so
+# nothing a side leaves running holds a caller's pipe open. compare copies them to its own
+# stdout and stderr with a background cat per stream, so a caller that stops reading blocks
+# only that cat, and a stream compare cannot write to fails only the copy.
+# Starts copying what the side added to SIDE_OUTPUT/$1 since the last copy to fd $2, unless
+# the last copy of that stream still runs; sets RELAY_BUSY while a copy runs.
+relay_stream() { # $1 = stdout or stderr, $2 = 1 or 2
+  local f="${SIDE_OUTPUT}/$1" chunk="${SIDE_OUTPUT}/.$1.chunk" sent pid size
+  if [[ "$1" == stdout ]]; then sent="$SIDE_OUT_SENT"; pid="$RELAY_OUT_PID"; else sent="$SIDE_ERR_SENT"; pid="$RELAY_ERR_PID"; fi
+  if [[ -n "$pid" ]] && own_unreaped_child "$pid"; then
+    RELAY_BUSY=1
+    return 0
+  fi
+  [[ -z "$pid" ]] || wait "$pid" 2>/dev/null || true
+  pid=""
+  size="$(wc -c <"$f" 2>/dev/null || true)"
   size="${size//[!0-9]/}"
-  [[ -n "$size" ]] && (( size > $2 )) || return 0
-  { tail -c +"$(( $2 + 1 ))" "$1" | head -c "$(( size - $2 ))"; } 2>/dev/null || true
-  printf -v "$3" '%s' "$size"
+  if [[ -n "$size" ]] && (( size > sent )); then
+    { tail -c +"$(( sent + 1 ))" "$f" | head -c "$(( size - sent ))"; } >"$chunk" 2>/dev/null || true
+    # The copy's own errors go nowhere: they would land on the stream it copies to.
+    cat "$chunk" >&"$2" 2>/dev/null &
+    pid=$!
+    sent="$size"
+    RELAY_BUSY=1
+  fi
+  if [[ "$1" == stdout ]]; then SIDE_OUT_SENT="$sent"; RELAY_OUT_PID="$pid"; else SIDE_ERR_SENT="$sent"; RELAY_ERR_PID="$pid"; fi
 }
 relay_side_output() {
+  RELAY_BUSY=""
   [[ -n "$SIDE_OUTPUT" ]] || return 0
-  relay_new_bytes "${SIDE_OUTPUT}/stdout" "$SIDE_OUT_SENT" SIDE_OUT_SENT
-  relay_new_bytes "${SIDE_OUTPUT}/stderr" "$SIDE_ERR_SENT" SIDE_ERR_SENT >&2
+  relay_stream stdout 1
+  relay_stream stderr 2
 }
-# Waits for the side running in the background as SIDE_PID, with work directory $1, relaying
-# its output, and returns its status; after a signal, for at most SIDE_STOP_SECONDS: a side
-# still running then is stopped or blocked, and is left, with its work directory and its
-# output files, to the user. It polls rather than blocking in wait, because a signal that
-# lands between a check and a wait would leave that wait blocked with no deadline. A signal
-# to the whole process group may kill the sleep, which only ends that poll early.
+# Stops the running copies: this shell's unreaped children, so their pids are still theirs.
+stop_relays() {
+  local p
+  for p in "$RELAY_OUT_PID" "$RELAY_ERR_PID"; do
+    if [[ -n "$p" ]] && own_unreaped_child "$p"; then
+      kill -KILL "$p" 2>/dev/null || true
+      wait "$p" 2>/dev/null || true
+    fi
+  done
+  RELAY_OUT_PID=""
+  RELAY_ERR_PID=""
+}
+# At compare's deadline after a signal, with $1 set while the side still runs: stops the
+# copies, says what is left, and exits with the signal's status. A side still running is
+# left to finish its own cleanup.
+abandon_side() { # $1 = the side's pid while it still runs
+  local msg
+  stop_relays
+  if [[ -n "$1" ]]; then
+    msg="error: the side in ${SIDE_RUNNING_WORK} (pid ${SIDE_PID}) still runs ${SIDE_STOP_SECONDS} s after the signal, so compare exits without it, and what it launched may still run. Its output is in ${SIDE_OUTPUT}/stdout and stderr. Check it with ps -p ${SIDE_PID}, and once it has exited, run cleanup --work ${SIDE_RUNNING_WORK}"
+  else
+    msg="error: compare's output was not read for ${SIDE_STOP_SECONDS} s after the signal, so compare exits without copying all of the side's output. The side in ${SIDE_RUNNING_WORK} has exited; its output is in ${SIDE_OUTPUT}/stdout and stderr"
+  fi
+  SIDE_PID=""
+  SIDE_FLUSHING=""
+  SIDE_OUTPUT=""
+  say_bounded "$msg"
+  exit "$SIGNAL_STATUS"
+}
+# Run by the EXIT trap: stops any copy still running, and a compare that exits while its
+# side still runs (an error in compare itself) sends the side TERM and waits for it, as
+# long as after a signal, so the side stops what it launched. A side still running then is
+# left, and named.
+stop_running_side() {
+  stop_relays
+  [[ -n "$SIDE_PID" ]] && own_unreaped_child "$SIDE_PID" || return 0
+  kill -TERM "$SIDE_PID" 2>/dev/null || true
+  local deadline=$((SECONDS + SIDE_STOP_SECONDS))
+  while own_unreaped_child "$SIDE_PID" && (( SECONDS < deadline )); do
+    sleep 0.2 || true
+  done
+  if own_unreaped_child "$SIDE_PID"; then
+    say_bounded "error: compare is exiting, and the side in ${SIDE_RUNNING_WORK} (pid ${SIDE_PID}) still runs ${SIDE_STOP_SECONDS} s after TERM, so what it launched may still run. Its output is in ${SIDE_OUTPUT}/stdout and stderr. Check it with ps -p ${SIDE_PID}, and once it has exited, run cleanup --work ${SIDE_RUNNING_WORK}"
+  else
+    say_bounded "error: compare is exiting, so it stopped the side in ${SIDE_RUNNING_WORK} (pid ${SIDE_PID}) first; the side's output is in ${SIDE_OUTPUT}/stdout and stderr"
+  fi
+  SIDE_PID=""
+}
+# Waits for the side running in the background as SIDE_PID, with work directory $1, and for
+# its output to be copied, and returns its status; after a signal, for at most
+# SIDE_STOP_SECONDS (abandon_side). It polls rather than blocking in wait, because a signal
+# that lands between a check and a wait would leave that wait blocked with no deadline. A
+# signal to the whole process group may kill the sleep, which only ends that poll early.
 wait_side() {
-  local work="$1" rc deadline=""
+  local rc=0 deadline=""
   SIDE_STARTING=""
   [[ -z "$SIGNAL_STATUS" ]] || kill -TERM "$SIDE_PID" 2>/dev/null || true
-  while own_unreaped_child "$SIDE_PID"; do
-    relay_side_output
-    if [[ -z "$SIGNAL_STATUS" ]]; then
-      sleep 0.2 || true
-      continue
+  while :; do
+    # Checked before copying, so everything an exited side wrote is copied. Its status is
+    # taken at once (wait returns it without blocking) and SIDE_PID cleared, so no signal
+    # goes to its pid, which may be reused.
+    if [[ -n "$SIDE_PID" ]] && ! own_unreaped_child "$SIDE_PID"; then
+      SIDE_FLUSHING=1
+      wait "$SIDE_PID" || rc=$?
+      SIDE_PID=""
     fi
-    deadline="${deadline:-$((SECONDS + SIDE_STOP_SECONDS))}"
-    if (( SECONDS >= deadline )); then
-      relay_side_output
-      echo "error: the side in ${work} (pid ${SIDE_PID}) still runs ${SIDE_STOP_SECONDS} s after the signal, so compare exits without it, and what it launched may still run. Its further output goes to ${SIDE_OUTPUT}/stdout and stderr. Check it with ps -p ${SIDE_PID}, and once it has exited, run cleanup --work ${work}" >&2
-      SIDE_OUTPUT=""
-      exit "$SIGNAL_STATUS"
+    relay_side_output
+    [[ -n "${SIDE_PID}${RELAY_BUSY}" ]] || break
+    if [[ -n "$SIGNAL_STATUS" ]]; then
+      deadline="${deadline:-$((SECONDS + SIDE_STOP_SECONDS))}"
+      (( SECONDS < deadline )) || abandon_side "$SIDE_PID"
     fi
     sleep 0.2 || true
   done
-  # Once the side has exited, wait returns the side's own status.
-  rc=0
-  wait "$SIDE_PID" || rc=$?
-  relay_side_output
+  SIDE_FLUSHING=""
   rm -rf "$SIDE_OUTPUT"
   SIDE_OUTPUT=""
-  SIDE_PID=""
   [[ -z "$SIGNAL_STATUS" ]] || exit "$SIGNAL_STATUS"
   return "$rc"
 }
@@ -1699,8 +1802,8 @@ lines += [
     "",
 ]
 report.write_text("\n".join(lines) + "\n", encoding="utf-8")
-print(report.read_text(encoding="utf-8"))
 PY
+  write_out cat "$ev/COMPARE.md"
 }
 
 run_one_side() {
@@ -1711,6 +1814,7 @@ run_one_side() {
   work="$(mktemp -d "/tmp/spice-file-connector-${label}.XXXXXX")"
   SIDE_WORKS="${SIDE_WORKS}${work}"$'\n'
   SIDE_OUTPUT="$(mktemp -d "${work}-output.XXXXXX")"
+  SIDE_RUNNING_WORK="$work"
   SIDE_OUT_SENT=0
   SIDE_ERR_SENT=0
   SIDE_STARTING=1
@@ -1778,7 +1882,7 @@ run_one_side() {
     side_done=1
   ) >"${SIDE_OUTPUT}/stdout" 2>"${SIDE_OUTPUT}/stderr" &
   SIDE_PID=$!
-  wait_side "$work"
+  wait_side
 }
 
 cmd_compare() {
@@ -1789,12 +1893,12 @@ cmd_compare() {
   mkdir -p "$EVIDENCE"
   # Each compare writes into a new directory, so its sides never sit beside another run's.
   EVIDENCE="$(mktemp -d "${EVIDENCE}/compare.XXXXXX")"
-  echo "compare baseline=${BASELINE_SPICED} candidate=${CANDIDATE_SPICED} evidence=${EVIDENCE}"
+  write_out printf '%s\n' "compare baseline=${BASELINE_SPICED} candidate=${CANDIDATE_SPICED} evidence=${EVIDENCE}"
   run_one_side baseline "$BASELINE_SPICED" "$EVIDENCE"
   run_one_side candidate "$CANDIDATE_SPICED" "$EVIDENCE"
   write_compare_report "$EVIDENCE"
   RUN_PASSED=1
-  echo "evidence ${EVIDENCE}"
+  write_out printf '%s\n' "evidence ${EVIDENCE}"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
