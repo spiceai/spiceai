@@ -208,10 +208,9 @@ async fn lock_timeout_is_not_a_conflict_and_cannot_publish_later() {
         other => panic!("acquisition timeout must be a storage error, not a conflict: {other:?}"),
     }
     held.unlock().expect("release");
-    store
-        .put(&key, "acknowledged".into())
+    conditional_put(&store, &key, "acknowledged".into(), &expected)
         .await
-        .expect("same-key barrier after timeout");
+        .expect("same-key conditional barrier must still match the initial version after timeout");
     assert_eq!(
         store
             .get(&key)
@@ -483,6 +482,88 @@ async fn preexisting_directory_at_a_lock_sibling_is_preserved() {
 }
 
 #[tokio::test]
+async fn reservation_lock_sibling_directory_keeps_existing_objects_usable() {
+    for component in [
+        ".spice-occ-lock#0",
+        ".SPICE-OCC-LOCK#0",
+        ".\u{017f}PICE-OCC-LOC\u{212a}#0",
+    ] {
+        let directory = tempfile::tempdir().expect("directory");
+        let store = LocalConditionalPut::new_durable(directory.path()).expect("store");
+        let child = Path::parse(format!("partition/{component}/child")).expect("child");
+        store
+            .put(&child, "child".into())
+            .await
+            .expect("existing directory remains usable");
+        let key = Path::from("partition/head");
+        let initial = store
+            .put(&key, "before".into())
+            .await
+            .expect("head beside reservation-sibling directory");
+        let version = UpdateVersion::from(initial);
+        let updated = store
+            .put_opts(
+                &key,
+                "after".into(),
+                PutOptions::from(PutMode::Update(version.clone())),
+            )
+            .await
+            .expect("conditional update uses directory barrier");
+        let actual = store.get(&key).await.expect("updated head");
+        assert_eq!(updated.e_tag, actual.meta.e_tag);
+        assert_eq!(actual.bytes().await.expect("body").as_ref(), b"after");
+        assert!(matches!(
+            store
+                .put_opts(
+                    &key,
+                    "stale".into(),
+                    PutOptions::from(PutMode::Update(version)),
+                )
+                .await,
+            Err(object_store::Error::Precondition { .. })
+        ));
+        store.delete(&key).await.expect("delete head");
+        assert_eq!(
+            store
+                .get(&child)
+                .await
+                .expect("existing child survives")
+                .bytes()
+                .await
+                .expect("child body")
+                .as_ref(),
+            b"child"
+        );
+        store.delete(&child).await.expect("delete child");
+        assert!(matches!(
+            store.get(&child).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        store
+            .put(&key, "recreated".into())
+            .await
+            .expect("head remains writable after child deletion");
+        assert_eq!(
+            store
+                .get(&key)
+                .await
+                .expect("recreated head")
+                .bytes()
+                .await
+                .expect("recreated body")
+                .as_ref(),
+            b"recreated"
+        );
+        assert!(
+            directory
+                .path()
+                .join(format!("partition/{component}"))
+                .is_dir()
+        );
+    }
+}
+
+#[tokio::test]
 async fn literal_hash_staging_stays_out_of_object_listings() {
     let directory = tempfile::tempdir().expect("directory");
     std::fs::create_dir(directory.path().join("partition")).expect("parent");
@@ -672,7 +753,20 @@ async fn reserved_lock_aliases_cannot_replace_or_expose_internal_files() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_objects_reserve_distinct_monotonic_directory_timestamps() {
+    check_concurrent_reservations(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_objects_reserve_distinct_timestamps_with_reservation_directory() {
+    check_concurrent_reservations(true).await;
+}
+
+async fn check_concurrent_reservations(reservation_directory: bool) {
     let directory = tempfile::tempdir().expect("directory");
+    if reservation_directory {
+        std::fs::create_dir_all(directory.path().join("partition/.spice-occ-lock#0"))
+            .expect("existing reservation-sibling directory");
+    }
     let store = Arc::new(LocalConditionalPut::new_durable(directory.path()).expect("store"));
     let writers = (0..32).map(|index| {
         let store = Arc::clone(&store);

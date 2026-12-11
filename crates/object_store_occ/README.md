@@ -168,7 +168,8 @@ Stop all store users and reopen stores after external directory changes so
 cached ancestry cannot outlive the namespace it certifies.
 The filename preserves the filesystem's own case and normalization rules.
 Literal `#` names and existing directories at a lock-sibling name use the
-directory barrier instead, preserving valid existing objects. Their staged
+directory barrier instead, including a directory at the reservation-lock
+sibling, preserving valid existing objects. Their staged
 uploads remain in the native numeric staging namespace. Reserved internal names
 are rejected through case-equivalent spellings as well.
 

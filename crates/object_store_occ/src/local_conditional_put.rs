@@ -39,6 +39,8 @@ limitations under the License.
 //! cached durable ancestry is valid only for that stable namespace lifetime.
 //! Existing literal-`#` object names and lock-sibling directories instead use
 //! the directory barrier, so the new lock name never strands their data.
+//! A directory at the reservation-lock sibling uses that same exclusive
+//! directory barrier for reservation, without replacing the directory.
 //!
 //! Lock order is legacy root shared, legacy directory shared, then either the
 //! timestamp reservation exclusive or the object exclusive, never both. An old
@@ -893,14 +895,23 @@ fn publish(
             let deadline = request
                 .lock_deadline
                 .unwrap_or_else(|| Instant::now() + LOCK_WAIT);
-            let (_legacy, directory) =
+            let floor_path = publication_lock_path(root, &request.location);
+            let reservation_path = object_lock_path(&floor_path);
+            let (_legacy, mut directory) =
                 compatibility_guards(root, base, &request.location, deadline, false)?;
-            let _reservation = try_lock_file(
-                &object_lock_path(&publication_lock_path(root, &request.location)),
-                false,
-                deadline,
-                &request.location,
-            )?;
+            let _reservation =
+                match try_lock_file(&reservation_path, false, deadline, &request.location) {
+                    Ok(guard) => Some(guard),
+                    Err(PublishError::Store { .. }) if reservation_path.is_dir() => {
+                        // An existing public directory cannot become a lock file.
+                        // Drop shared exclusion before taking it exclusively; never
+                        // upgrade a held shared lock or wait while holding it.
+                        drop(directory);
+                        directory = try_lock_file(&floor_path, false, deadline, &request.location)?;
+                        None
+                    }
+                    Err(error) => return Err(error),
+                };
             let current = current_metadata(&request.path)?;
             check_precondition(&request.location, &request.options, current.as_ref())?;
             let floor = mtime_or_epoch(&directory.metadata().map_err(worker_error)?);

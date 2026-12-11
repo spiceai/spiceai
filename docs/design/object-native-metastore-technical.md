@@ -224,6 +224,8 @@ recheck and rename/link. Contended acquisition is rescheduled and bounded,
 but this does not revoke a frozen holder or bound filesystem I/O. See
 [`object_store_occ` concurrency control](../../crates/object_store_occ/README.md#concurrency-control)
 for compatibility and stable-directory requirements.
+These barriers implement the local backend's conditional-write contract; they
+do not extend Cayenne's deployment guarantee to OS crashes or power loss.
 
 A head is written only after every object it references has returned. Local
 reads used to resolve commit evidence sync the returned file descriptor and
