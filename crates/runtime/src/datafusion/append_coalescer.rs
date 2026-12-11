@@ -57,7 +57,7 @@ use crate::accelerated::AppendGrouping;
 /// a group of its own, in queue order.
 const MEMBER_MAX_ROWS: usize = 8_192;
 
-/// The most bytes one append may bring to a group, as written ([`append_bytes`]).
+/// The most bytes one append may bring to a group, as written ([`measure_append`]).
 const MEMBER_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// The most rows one group writes. A group always takes the append at the head
@@ -65,7 +65,7 @@ const MEMBER_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// ahead of it.
 const GROUP_MAX_ROWS: usize = 32_768;
 
-/// The most bytes one group writes, as written ([`append_bytes`]).
+/// The most bytes one group writes, as written ([`measure_append`]).
 const GROUP_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Which step of an insert failed.
@@ -115,7 +115,7 @@ pub(crate) enum RowKeys {
     Keyed(HashSet<Box<[u8]>>),
 }
 
-/// An append's keys with its size as written ([`append_bytes`]), which bounds
+/// An append's keys with its size as written ([`column_bytes`]), which bounds
 /// the groups it may join; see [`measure_append`].
 #[derive(Debug)]
 pub(crate) struct MeasuredAppend {
@@ -416,11 +416,13 @@ fn same_provider(a: &Arc<dyn TableProvider>, b: &Arc<dyn TableProvider>) -> bool
 /// once for both: [`RowKeys::Alone`] when it is too large to share a write or
 /// [`member_keys`] finds rows it cannot group. It is sized as the accelerator
 /// writes it to `table` ([`as_written`]), so a column the table widens counts
-/// at its width and one the append lacks as the nulls written for it. An
-/// append written alone before it is sized, because it has more rows than a
-/// member may bring, its buffers alone pass a member's share, or a batch does
-/// not convert, is counted larger than any group, which it never joins: so
-/// measuring an append never converts or walks more than a member's share.
+/// at its width and one the append lacks as the nulls written for it. Each
+/// column is sized before it is converted or its nulls are made, and an append
+/// is written alone as soon as it passes a member's share, so measuring one
+/// never allocates or walks much more than that share. An append written alone
+/// before it is sized, because it has more rows than a member may bring, it
+/// passes a member's share, or a batch does not convert, is counted larger
+/// than any group, which it never joins.
 pub(crate) fn measure_append(
     grouping: &AppendGrouping,
     table: &Schema,
@@ -431,26 +433,20 @@ pub(crate) fn measure_append(
         bytes: usize::MAX,
     };
     let rows: usize = data.iter().map(RecordBatch::num_rows).sum();
-    let buffers = data
-        .iter()
-        .map(RecordBatch::get_array_memory_size)
-        .fold(0, usize::saturating_add);
-    if rows > MEMBER_MAX_ROWS || buffers > MEMBER_MAX_BYTES {
+    if rows > MEMBER_MAX_ROWS {
         return alone();
     }
-    let Some(written) = data
-        .iter()
-        .map(|batch| as_written(table, batch))
-        .collect::<Option<Vec<RecordBatch>>>()
-    else {
-        return alone();
-    };
-    let bytes = append_bytes(&written);
-    let keys = if bytes > MEMBER_MAX_BYTES {
-        RowKeys::Alone
-    } else {
-        member_keys(grouping, &written).unwrap_or(RowKeys::Alone)
-    };
+    let mut written = Vec::with_capacity(data.len());
+    let mut bytes = 0_usize;
+    for batch in data {
+        let Some((batch, size)) = as_written(table, batch, MEMBER_MAX_BYTES.saturating_sub(bytes))
+        else {
+            return alone();
+        };
+        bytes = bytes.saturating_add(size);
+        written.push(batch);
+    }
+    let keys = member_keys(grouping, &written).unwrap_or(RowKeys::Alone);
     MeasuredAppend { keys, bytes }
 }
 
@@ -463,7 +459,7 @@ pub(crate) fn measure_append(
 /// `grouping.non_null` is missing or holds a null, which the accelerator
 /// refuses; the partition key fails on a row ([`computes_partition_key`]); or a
 /// key column is dictionary-encoded, whose values encoding the key copies once
-/// per row, past what [`append_bytes`] counts. The keys are read from the rows
+/// per row, past what [`column_bytes`] counts. The keys are read from the rows
 /// as written.
 fn member_keys(grouping: &AppendGrouping, data: &[RecordBatch]) -> Option<RowKeys> {
     let Some(schema) = data.first().map(RecordBatch::schema) else {
@@ -530,22 +526,43 @@ fn member_keys(grouping: &AppendGrouping, data: &[RecordBatch]) -> Option<RowKey
     Some(RowKeys::Keyed(keys))
 }
 
-/// The bytes an append brings to a group, as the accelerator writes them: its
+/// The bytes a column brings to a group, as the accelerator writes them: its
 /// buffers, and for strings or binary values held as views, at any depth, its
 /// values laid out once per row, as the table stores them. A view may share
 /// its bytes with every row, so its buffers can be a small part of what the
-/// write holds.
-pub(crate) fn append_bytes(data: &[RecordBatch]) -> usize {
-    data.iter()
-        .map(|batch| {
-            batch
-                .columns()
-                .iter()
-                .fold(batch.get_array_memory_size(), |bytes, column| {
-                    bytes.saturating_add(view_value_bytes(column))
-                })
-        })
-        .fold(0, usize::saturating_add)
+/// write holds. `None` once either passes `budget`: its views are walked only
+/// once its buffers are within it.
+fn column_bytes(column: &ArrayRef, budget: usize) -> Option<usize> {
+    let buffers = column.get_array_memory_size();
+    let left = budget.checked_sub(buffers)?;
+    let views = view_value_bytes(column);
+    (views <= left).then_some(buffers.saturating_add(views))
+}
+
+/// About the bytes of a column of `rows` nulls of `data_type`, as
+/// [`arrow::array::new_null_array`] makes it, counted without making it.
+fn null_column_bytes(data_type: &arrow::datatypes::DataType, rows: usize) -> usize {
+    use arrow::datatypes::DataType;
+    let width = |width: i32| usize::try_from(width).unwrap_or(usize::MAX);
+    let offsets = |width: usize| rows.saturating_add(1).saturating_mul(width);
+    let bytes = match data_type {
+        DataType::Null => 0,
+        DataType::Boolean => rows.div_ceil(8),
+        DataType::Utf8 | DataType::Binary | DataType::List(_) | DataType::Map(_, _) => offsets(4),
+        DataType::LargeUtf8 | DataType::LargeBinary | DataType::LargeList(_) => offsets(8),
+        DataType::Utf8View | DataType::BinaryView => rows.saturating_mul(16),
+        DataType::FixedSizeBinary(size) => rows.saturating_mul(width(*size)),
+        DataType::FixedSizeList(field, size) => {
+            null_column_bytes(field.data_type(), rows.saturating_mul(width(*size)))
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| null_column_bytes(field.data_type(), rows))
+            .fold(0, usize::saturating_add),
+        DataType::Dictionary(keys, _) => null_column_bytes(keys, rows),
+        other => rows.saturating_mul(other.primitive_width().unwrap_or(16)),
+    };
+    bytes.saturating_add(rows.div_ceil(8))
 }
 
 /// The bytes of the string or binary values `column` holds as views, in it or
@@ -667,10 +684,12 @@ fn holds_views(data_type: &arrow::datatypes::DataType) -> bool {
     }
 }
 
-/// `batch` as the accelerator writes it to `table`, for the checks an append
-/// takes before it joins a group, without copying its values; or `None` when
-/// one of its values would fail the write's conversion, or the check cannot
-/// tell without copying them.
+/// `batch` as the accelerator writes it to `table`, with its size as written
+/// ([`column_bytes`]), for the checks an append takes before it joins a group,
+/// without copying its values; or `None` when one of its values would fail the
+/// write's conversion, the check cannot tell without copying them, or its size
+/// passes `budget`. Each column is sized before it is converted or its nulls
+/// are made, so a batch that passes `budget` allocates nothing past it.
 ///
 /// A column of the table's type is kept as it is, as is one whose type differs
 /// only in allowing nulls the table's allows too, which the write relabels. A
@@ -679,11 +698,16 @@ fn holds_views(data_type: &arrow::datatypes::DataType) -> bool {
 /// column, and a value the conversion refuses fails the check. A string or
 /// binary column of another layout, such as `Utf8View` for `Utf8`, is kept as
 /// it is: converting it copies every value, as many times as rows share it, and
-/// [`append_bytes`] already counts it at its size as written, far below what
-/// 32-bit offsets hold. A column the append lacks is written as nulls. A null
+/// it is counted at its size as written, far below what 32-bit offsets hold. A column the append lacks is written as nulls. A null
 /// in a NOT NULL column, or a column of any other type to convert, fails the
 /// check.
-fn as_written(table: &Schema, batch: &RecordBatch) -> Option<RecordBatch> {
+fn as_written(table: &Schema, batch: &RecordBatch, budget: usize) -> Option<(RecordBatch, usize)> {
+    fn spend(left: &mut usize, bytes: usize) -> Option<()> {
+        *left = left.checked_sub(bytes)?;
+        Some(())
+    }
+    let rows = batch.num_rows();
+    let mut left = budget;
     let mut fields = Vec::with_capacity(table.fields().len());
     let mut columns = Vec::with_capacity(table.fields().len());
     for field in table.fields() {
@@ -691,15 +715,13 @@ fn as_written(table: &Schema, batch: &RecordBatch) -> Option<RecordBatch> {
             if !field.is_nullable() {
                 return None;
             }
+            spend(&mut left, null_column_bytes(field.data_type(), rows))?;
             fields.push(arrow::datatypes::Field::new(
                 field.name(),
                 field.data_type().clone(),
                 true,
             ));
-            columns.push(arrow::array::new_null_array(
-                field.data_type(),
-                batch.num_rows(),
-            ));
+            columns.push(arrow::array::new_null_array(field.data_type(), rows));
             continue;
         };
         if !field.is_nullable() && column.null_count() > 0 {
@@ -711,10 +733,17 @@ fn as_written(table: &Schema, batch: &RecordBatch) -> Option<RecordBatch> {
                 column.data_type(),
                 field.data_type(),
             ) {
+            let bytes = column_bytes(column, left)?;
+            spend(&mut left, bytes)?;
             Arc::clone(column)
-        } else if column.data_type().primitive_width().is_some()
-            && field.data_type().primitive_width().is_some()
-        {
+        } else if let (Some(_), Some(width)) = (
+            column.data_type().primitive_width(),
+            field.data_type().primitive_width(),
+        ) {
+            spend(
+                &mut left,
+                rows.saturating_mul(width).saturating_add(rows.div_ceil(8)),
+            )?;
             arrow::compute::cast_with_options(
                 column,
                 field.data_type(),
@@ -734,12 +763,13 @@ fn as_written(table: &Schema, batch: &RecordBatch) -> Option<RecordBatch> {
         ));
         columns.push(written);
     }
-    RecordBatch::try_new_with_options(
+    let written = RecordBatch::try_new_with_options(
         Arc::new(Schema::new(fields)),
         columns,
-        &arrow::array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        &arrow::array::RecordBatchOptions::new().with_row_count(Some(rows)),
     )
-    .ok()
+    .ok()?;
+    Some((written, budget.saturating_sub(left)))
 }
 
 /// Whether `a` and `b` hold the same values in different layouts: both
@@ -845,7 +875,7 @@ mod tests {
 
     use super::{
         AppendQueue, FreeTurn, InsertFailure, InsertStage, MeasuredAppend, QueuedAppend, RowKeys,
-        append_bytes, measure_append,
+        measure_append,
     };
     use crate::accelerated::AppendGrouping;
 
@@ -1415,7 +1445,6 @@ mod tests {
         let table = provider();
         let first = enqueue(&queue, &table, &[(Some(1), 10)]).await;
         let data = vec![batch(&[(None, 20)])];
-        let bytes = append_bytes(&data);
         let alone = queue.enqueue(
             TableReference::bare("t"),
             Arc::clone(&table),
@@ -1423,7 +1452,7 @@ mod tests {
             Arc::new(data),
             MeasuredAppend {
                 keys: RowKeys::Alone,
-                bytes,
+                bytes: usize::MAX,
             },
             Arc::new(tokio::sync::RwLock::new(())).read_owned().await,
         );
