@@ -983,6 +983,9 @@ impl Model for Protocol {
                 // commits, so it ends without committing
                 // (table.rs::rewrite_current_snapshot_holding_bounded).
                 next.cancelled_rewrite = next.rewrite.take().is_some();
+                // An apply interleaved with that rewrite counts only for a
+                // rewrite that commits.
+                next.rewrite_interleaved &= !next.cancelled_rewrite;
                 next.cancels += 1;
                 next.cancelled_staged |= !next.pending.is_empty();
                 // The cancelled operation leaves the table's outcome unknown

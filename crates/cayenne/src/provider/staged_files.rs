@@ -366,6 +366,7 @@ struct QueuedBatch {
     files: Vec<StagedFile>,
     rows: u64,
     ndv_sketches: Option<bytes::Bytes>,
+    partition_spec: Vec<PartitionSpecField>,
     hold: Option<StagedHold>,
     staged_here: bool,
     /// Its files' sizes as read when it arrived, outside the write lock
@@ -833,7 +834,11 @@ impl CayenneTableProvider {
     /// [`Error::StagedBatchRefused`] for an incomplete or inconsistent batch,
     /// or one without a valid [`StagedBatchId`],
     /// [`Error::StagedBatchOutOfOrder`] for a batch whose slice predecessor
-    /// has not committed, and the commit's error otherwise.
+    /// has not committed, [`Error::StagedBatchConflict`], with nothing
+    /// committed, for a batch whose files' statistics are for another schema
+    /// or whose files are tagged under another partition key than the
+    /// dataset's (checked after a batch already committed is answered as
+    /// such), and the commit's error otherwise.
     pub async fn commit_staged_files(&self, batch: StagedBatch) -> Result<StagedCommit> {
         let StagedBatch {
             id,
@@ -848,7 +853,6 @@ impl CayenneTableProvider {
         // returns or is cancelled, leaving the files to the orphan sweep.
         self.ensure_stages_files()?;
         let number = self.staged_batch_number(&id, rows)?;
-        self.check_partition_tags(&partition_spec, &files, rows)?;
         // Staged by this table, under the key it declares, and still held by
         // its stager: the files are the ones this process wrote for it. Bound
         // to the hold's own key, so a declaration naming another write's key
@@ -883,6 +887,7 @@ impl CayenneTableProvider {
             files,
             rows,
             ndv_sketches,
+            partition_spec,
             hold,
             staged_here,
             sizes,
@@ -965,6 +970,7 @@ impl CayenneTableProvider {
                     queued.files,
                     queued.rows,
                     queued.ndv_sketches,
+                    &queued.partition_spec,
                     queued.hold,
                     queued.staged_here,
                     queued.sizes.as_ref(),
@@ -1048,6 +1054,7 @@ impl CayenneTableProvider {
         files: Vec<StagedFile>,
         rows: u64,
         ndv_sketches: Option<bytes::Bytes>,
+        partition_spec: &[PartitionSpecField],
         hold: Option<StagedHold>,
         staged_here: bool,
         sizes: Option<&ArrivalSizes>,
@@ -1104,6 +1111,7 @@ impl CayenneTableProvider {
                 &files,
                 rows,
                 ndv_sketches.as_deref(),
+                partition_spec,
                 staged_here,
                 sizes,
             )
@@ -1682,6 +1690,7 @@ impl CayenneTableProvider {
         files: &[StagedFile],
         rows: u64,
         ndv_sketches: Option<&[u8]>,
+        partition_spec: &[PartitionSpecField],
         staged_here: bool,
         sizes: Option<&ArrivalSizes>,
     ) -> Result<Arc<ColumnStatsAccumulator>> {
@@ -1731,6 +1740,7 @@ impl CayenneTableProvider {
                 "its files hold {declared_rows} row(s), not the {rows} it declares"
             )));
         }
+        self.check_partition_tags(partition_spec, files, rows)?;
         let schema = self.table_schema();
         // Statistics recorded for another schema mean the dataset's schema
         // changed after the batch was staged: staged again, its rows may fit.

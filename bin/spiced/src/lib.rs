@@ -930,7 +930,8 @@ pub async fn run(
     // Where other instances send this one what only the writer of an
     // acceleration shared through `runtime.state.location` commits: the
     // internal address it serves `PublisherService` at, when it serves it
-    // (a server under `--allow-insecure-connections`). Recorded before any
+    // (`Runtime::serves_publisher`: `runtime.params.cayenne_vnext: enabled`,
+    // over cluster mTLS or under `--allow-insecure-connections`). Recorded before any
     // dataset opens, so every writer lease it takes names it.
     if let Some(endpoint) = rt.publisher_endpoint() {
         util::instance_id::set_instance_endpoint(endpoint);

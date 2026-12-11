@@ -683,7 +683,9 @@ pub fn serves_publisher(cluster: &ResolvedClusterConfig, shares_state: bool) -> 
 /// address commits only the batches it stages itself. The host is the node
 /// advertise address, else the internal bind address when it names one
 /// interface, else an address of the bind address's family this host's name
-/// resolves to.
+/// resolves to. Under cluster mTLS the host must be one the instance's
+/// certificate names, and this host's name is tried before its address; when
+/// the certificate names none of them, the instance names no address.
 #[must_use]
 pub fn internal_endpoint(cluster: &ResolvedClusterConfig, shares_state: bool) -> Option<String> {
     internal_endpoint_resolving(cluster, shares_state, |host, port| {
@@ -702,34 +704,52 @@ fn internal_endpoint_resolving(
     if !serves_publisher(cluster, shares_state) {
         return None;
     }
+    let tls = cluster.tls_config();
     // Over cluster mTLS when it is configured, in plaintext otherwise.
-    let scheme = if cluster.tls_enabled() {
-        "https"
-    } else {
-        "http"
-    };
+    let scheme = if tls.is_some() { "https" } else { "http" };
     let bind = cluster.node_bind_address();
     let port = bind.port();
+    // Under mTLS a stager checks the writer's certificate against the host it
+    // dials, so only a host the certificate names will do; the hostname is
+    // then tried before its address, as certificates usually name hosts.
+    let named = |host: &str| tls.is_none_or(|tls| tls.self_certificate_names_host(host));
+    let url = |host: &str| {
+        if host.contains(':') && !host.starts_with('[') {
+            format!("{scheme}://[{host}]:{port}")
+        } else {
+            format!("{scheme}://{host}:{port}")
+        }
+    };
     if let Some(host) = cluster
         .node_advertise_address()
         .filter(|host| !host.is_empty())
     {
-        let host = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]")
-        } else {
-            host.to_string()
-        };
-        return Some(format!("{scheme}://{host}:{port}"));
+        return named(host).then(|| url(host));
     }
     if !bind.ip().is_unspecified() {
-        return Some(format!("{scheme}://{bind}"));
+        let host = bind.ip().to_string();
+        return named(&host).then(|| url(&host));
     }
     let host = gethostname::gethostname().to_string_lossy().into_owned();
+    if tls.is_some() && named(&host) {
+        return Some(url(&host));
+    }
     // A wildcard listener accepts only its own family's connections.
     let resolved = resolve(&host, port).into_iter().find(|addr| {
         addr.is_ipv4() == bind.is_ipv4() && !addr.ip().is_loopback() && !addr.ip().is_unspecified()
     })?;
-    Some(format!("{scheme}://{resolved}"))
+    let host = resolved.ip().to_string();
+    named(&host).then(|| url(&host))
+}
+
+/// Logged when an instance serves `PublisherService` over cluster mTLS but
+/// names no address for it ([`internal_endpoint`]): its certificate names no
+/// host other instances could dial.
+#[must_use]
+pub fn unnamed_publisher_message(bind_address: std::net::SocketAddr) -> String {
+    format!(
+        "Other instances cannot send staged batches to this instance's internal port {bind_address}, so the datasets it writes take no rows staged elsewhere: its cluster certificate names neither `--node-advertise-address`, nor this host's name, nor the address that name resolves to. Set `--node-advertise-address` to a host the certificate names, or issue the certificate for this host with `spice cluster tls add`."
+    )
 }
 
 /// For end-to-end tests: when set to `enabled`, this instance serves
@@ -1530,6 +1550,83 @@ pub(crate) mod tests {
             internal_endpoint(&mtls, true),
             Some("https://127.0.0.1:50097".to_string()),
             "a writer serving mTLS is named by an https address"
+        );
+    }
+
+    #[test]
+    fn an_unnamed_publisher_message_says_what_to_set() {
+        assert_eq!(
+            unnamed_publisher_message("0.0.0.0:50052".parse().expect("address")),
+            "Other instances cannot send staged batches to this instance's internal port 0.0.0.0:50052, so the datasets it writes take no rows staged elsewhere: its cluster certificate names neither `--node-advertise-address`, nor this host's name, nor the address that name resolves to. Set `--node-advertise-address` to a host the certificate names, or issue the certificate for this host with `spice cluster tls add`."
+        );
+    }
+
+    /// Under mTLS a stager checks the writer's certificate against the host
+    /// it dials, so a writer names only a host its certificate names: the
+    /// advertise address, else the hostname, else the address it resolves to;
+    /// none when the certificate names none of them.
+    #[test]
+    fn under_mtls_the_writer_is_named_only_by_a_host_its_certificate_names() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let pki = test_framework::pki::init_pki(dir.path()).expect("cluster PKI should be created");
+        let hostname = gethostname::gethostname().to_string_lossy().into_owned();
+        let resolved = |port: u16| {
+            vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)),
+                port,
+            )]
+        };
+        let config = |name: &str, hosts: &[&str], extra: &[&str]| {
+            let path = |p: &std::path::Path| p.to_str().expect("utf-8 path").to_string();
+            let cert = pki
+                .create_client_cert_with_hosts(name, hosts)
+                .expect("node certificate");
+            let mut args = vec![
+                "--node-mtls-ca-certificate-file".to_string(),
+                path(&pki.ca_cert_path),
+                "--node-mtls-certificate-file".to_string(),
+                path(&cert.cert_path),
+                "--node-mtls-key-file".to_string(),
+                path(&cert.key_path),
+            ];
+            args.extend(extra.iter().map(ToString::to_string));
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            cluster_config(&args)
+        };
+        let wildcard = ["--node-bind-address", "0.0.0.0:50095"];
+
+        let unnamed = config("unnamed", &[], &wildcard);
+        assert_eq!(
+            internal_endpoint_resolving(&unnamed, true, |_, port| resolved(port)),
+            None,
+            "a certificate naming neither the hostname nor its address names no endpoint"
+        );
+        let by_name = config("by-name", &[hostname.as_str()], &wildcard);
+        assert_eq!(
+            internal_endpoint_resolving(&by_name, true, |_, port| resolved(port)),
+            Some(format!("https://{hostname}:50095")),
+        );
+        let by_address = config("by-address", &["10.0.0.7"], &wildcard);
+        assert_eq!(
+            internal_endpoint_resolving(&by_address, true, |_, port| resolved(port)),
+            Some("https://10.0.0.7:50095".to_string()),
+        );
+        let advertised = config(
+            "advertised",
+            &[],
+            &[
+                "--node-bind-address",
+                "127.0.0.1:50095",
+                "--node-advertise-address",
+                "writer.example",
+            ],
+        );
+        assert_eq!(
+            internal_endpoint_resolving(&advertised, true, |_, port| resolved(port)),
+            None,
+            "an advertise address the certificate does not name names no endpoint"
         );
     }
 

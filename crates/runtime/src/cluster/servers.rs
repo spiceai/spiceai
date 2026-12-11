@@ -256,6 +256,12 @@ pub async fn start_internal_publisher_server(
         tracing::info!(
             "Serving staged batches from other instances over cluster mTLS on internal port {bind_address}"
         );
+        if rt.publisher_endpoint().is_none() {
+            tracing::warn!(
+                "{}",
+                crate::staged_ingest::unnamed_publisher_message(bind_address)
+            );
+        }
     } else {
         tracing::warn!(
             "Serving staged batches from other instances in plaintext on internal port {bind_address}, because `--allow-insecure-connections` is set. Use it only on a trusted network, and do not expose this port publicly."
