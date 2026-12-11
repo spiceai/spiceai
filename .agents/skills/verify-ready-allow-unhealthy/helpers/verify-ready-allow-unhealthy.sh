@@ -18,7 +18,54 @@ verify-ready-allow-unhealthy.sh <seed|launch|doctor|poll|cleanup|compare> [flags
 EOF
 }
 
-die() { echo "error: $*" >&2; unlock_work; exit 1; }
+die() { echo "error: $*" >&2; rollback_launch; unlock_work; exit 1; }
+
+# The children a launch in progress started, one "pid|start time" per line. If the
+# launch fails they are stopped, each only while its start time still names it (they
+# are this shell's own children, but a reaped pid can be reused).
+LAUNCH_CHILDREN=""
+LAUNCH_SUBSHELL=""
+track_child() {
+  local start
+  start="$(process_stat_field "$1" 19)"
+  LAUNCH_SUBSHELL="$BASH_SUBSHELL"
+  LAUNCH_CHILDREN="${LAUNCH_CHILDREN}$1|${start}"$'\n'
+}
+child_alive() {
+  [[ -n "$2" && "$(process_stat_field "$1" 0)" != "Z" && "$(process_stat_field "$1" 19)" == "$2" ]]
+}
+# Stops what a failed launch started (TERM, then KILL) and removes its run files. A
+# child it cannot stop keeps its files, so cleanup can try again. Runs only in the
+# shell that launched: a die inside $(...) leaves it to that shell.
+rollback_launch() {
+  [[ -n "$LAUNCH_CHILDREN" && "$BASH_SUBSHELL" == "$LAUNCH_SUBSHELL" ]] || return 0
+  local entry pid start i survived=""
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    pid="${entry%%|*}"
+    start="${entry#*|}"
+    child_alive "$pid" "$start" || continue
+    kill "$pid" 2>/dev/null || true
+    for i in $(seq 1 20); do
+      child_alive "$pid" "$start" || break
+      sleep 0.25
+    done
+    if child_alive "$pid" "$start"; then
+      kill -KILL "$pid" 2>/dev/null || true
+      sleep 0.5
+      child_alive "$pid" "$start" && survived="$survived $pid"
+    fi
+  done <<< "$LAUNCH_CHILDREN"
+  LAUNCH_CHILDREN=""
+  if [[ -n "$survived" ]]; then
+    echo "error: launch could not stop pid(s)$survived; run cleanup --work $WORK" >&2
+    return 0
+  fi
+  rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary" "$WORK/http.addr" \
+    "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)" "$WORK"/source.handshake.*
+}
+# On every exit: a set -e exit skips die.
+release_on_exit() { rollback_launch; unlock_work; }
 
 # launch and cleanup rewrite the run files in WORK, so one at a time per work dir. A
 # second one refuses instead of waiting. The lock is a directory, created atomically.
@@ -211,6 +258,7 @@ publish("%s.%d" % (handshake, os.getpid()), "%d %d\n" % (os.getpid(), httpd.serv
 httpd.serve_forever()
 PY
   local py_pid=$!
+  track_child "$py_pid"
   local handshake="$WORK/source.handshake.$py_pid"
   local deadline=$((SECONDS + 10))
   while (( SECONDS < deadline )); do
@@ -369,6 +417,9 @@ cmd_launch() {
   HTTP_ADDR="${HTTP_ADDR:-127.0.0.1:18490}"
   FLIGHT_ADDR="${FLIGHT_ADDR:-127.0.0.1:15451}"
   METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:19490}"
+  # spiced logs the address it binds as IPv4:port; launch waits for that line.
+  [[ "$HTTP_ADDR" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]+$ ]] || \
+    die "--http must be an IPv4 address and port, such as 127.0.0.1:18490, not $HTTP_ADDR"
 
   if [[ -f "$(pidfile)" ]] && identity_matches "$(cat "$(pidfile)" 2>/dev/null || true)"; then
     die "already running in $WORK (pid $(cat "$(pidfile)"))"
@@ -382,14 +433,19 @@ cmd_launch() {
 
   local log
   log="$(logfile)"
-  (cd "$WORK" && exec "$SPICED" --telemetry-enabled=false \
+  # runtime-http logs the bind at info; a caller's SPICED_LOG must not hide it.
+  (cd "$WORK" && { [[ -z "${SPICED_LOG:-}" ]] || export SPICED_LOG="$SPICED_LOG,runtime::http=info"; } \
+    && exec "$SPICED" --telemetry-enabled=false \
     --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" . \
     > "$log" 2>&1) &
   local pid=$!
+  track_child "$pid"
   # The identity first: a pid file always has a record to check it against.
   write_identity "$pid" "$SPICED"
   echo "$pid" > "$(pidfile)"
   echo "$SPICED" > "$WORK/spiced.binary"
+  echo "$HTTP_ADDR" > "$WORK/http.addr"
+  local bound="HTTP listening on ${HTTP_ADDR//./\\.}([^0-9]|\$)"
 
   local deadline=$((SECONDS + 90))
   local health=""
@@ -398,30 +454,35 @@ cmd_launch() {
       tail -n 40 "$log" >&2
       die "spiced exited during launch"
     fi
-    health="$(http_code "http://${HTTP_ADDR}/health")"
+    # Only after spiced logged binding the address: until then /health could be
+    # answered by another process on that port.
+    if grep -qE "$bound" "$log"; then
+      health="$(http_code "http://${HTTP_ADDR}/health")"
+    fi
     if [[ "$health" == "200" ]]; then
       # By now the child has exec'd: it must run the binary asked for.
       identity_matches "$pid" || \
-        abort_launch "$pid" "pid $pid answers /health but runs $(process_exe "$pid"), not $SPICED"
+        die "pid $pid answers /health but runs $(process_exe "$pid"), not $SPICED"
       echo "launched pid=$pid health=200 http=$HTTP_ADDR"
+      LAUNCH_CHILDREN=""
       unlock_work
       return 0
     fi
     sleep 0.5
   done
   tail -n 40 "$log" >&2
-  abort_launch "$pid" "GET /health never answered 200 (last=$health)"
+  grep -qE "$bound" "$log" || die "spiced did not log binding $HTTP_ADDR within 90s"
+  die "GET /health on $HTTP_ADDR never answered 200 within 90s (last=$health)"
 }
 
-# Stops the child this launch started, while its start time still names it (it is
-# this shell's own child, but may not run the binary asked for), then dies.
-abort_launch() {
-  local pid="$1" message="$2" start
-  start="$(awk -F= '/^starttime=/{print $2}' "$(identityfile)" 2>/dev/null || true)"
-  if [[ -n "$start" && "$(process_stat_field "$pid" 19)" == "$start" ]]; then
-    kill "$pid" 2>/dev/null || true
-  fi
-  die "$message"
+# The address launch gave spiced, which spiced logged binding. doctor and poll accept
+# only that address, and check the recorded spiced before and after their requests:
+# while it runs it holds the port, so the answers came from it.
+require_launched_endpoint() {
+  local recorded
+  recorded="$(cat "$WORK/http.addr" 2>/dev/null || true)"
+  [[ -n "$recorded" ]] || die "no recorded HTTP address in $WORK; launch first"
+  [[ "$HTTP_ADDR" == "$recorded" ]] || die "spiced in $WORK was launched on $recorded, not $HTTP_ADDR"
 }
 
 cmd_doctor() {
@@ -429,6 +490,7 @@ cmd_doctor() {
   require_cmd curl
   [[ -n "$WORK" && -n "$HTTP_ADDR" ]] || die "doctor needs --work and --http"
   WORK="$(cd "$WORK" && pwd)"
+  require_launched_endpoint
   local pid
   pid="$(cat "$(pidfile)" 2>/dev/null || true)"
   identity_matches "$pid" || die "identity does not match pid in $WORK"
@@ -451,6 +513,7 @@ cmd_doctor() {
   missing="$(dataset_status "$datasets" missing)"
   [[ "$nation" != "absent" && "$nation" != "unreadable" ]] || die "nation not listed ($nation)"
   [[ "$missing" != "absent" && "$missing" != "unreadable" ]] || die "missing not listed ($missing)"
+  identity_matches "$pid" || die "spiced pid $pid exited or changed while doctor ran"
   echo "doctor ok health=$health ready=$ready nation=$nation missing=$missing"
 }
 
@@ -460,6 +523,10 @@ cmd_poll() {
   [[ -n "$WORK" && -n "$HTTP_ADDR" && -n "$EVIDENCE" && -n "$LABEL" ]] || \
     die "poll needs --work --http --evidence --label"
   WORK="$(cd "$WORK" && pwd)"
+  require_launched_endpoint
+  local poll_pid
+  poll_pid="$(cat "$(pidfile)" 2>/dev/null || true)"
+  identity_matches "$poll_pid" || die "identity does not match pid in $WORK"
   mkdir -p "$EVIDENCE/$LABEL"
   local dest="$EVIDENCE/$LABEL"
   dest="$(cd "$dest" && pwd)"
@@ -513,6 +580,7 @@ cmd_poll() {
     prev_allow="$allow"
     sleep 1
   done
+  identity_matches "$poll_pid" || die "spiced pid $poll_pid exited or changed during the poll; its samples are not evidence"
 
   if [[ -f "$(logfile)" ]]; then
     cp "$(logfile)" "$dest/spiced.log"
@@ -565,7 +633,7 @@ cmd_cleanup() {
     stop_pid_if_ours "$pid" identity_matches || \
       echo "cleanup: identity mismatch; not signalling pid $pid" >&2
   fi
-  rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary"
+  rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary" "$WORK/http.addr"
   if [[ -f "$(source_pidfile)" ]]; then
     local src_pid
     src_pid="$(cat "$(source_pidfile)")"
@@ -594,6 +662,7 @@ run_one_side() {
     SIDE_WORK="$work"
     side_exit() {
       local status=$?
+      rollback_launch
       unlock_work
       ( cmd_cleanup --work "$SIDE_WORK" ) || true
       exit "$status"
@@ -624,8 +693,7 @@ cmd_compare() {
 main() {
   local cmd="${1:-}"
   shift || true
-  # A set -e exit skips die, so the lock is released on every exit.
-  trap unlock_work EXIT
+  trap release_on_exit EXIT
   case "$cmd" in
     seed) cmd_seed "$@" ;;
     launch) cmd_launch "$@" ;;

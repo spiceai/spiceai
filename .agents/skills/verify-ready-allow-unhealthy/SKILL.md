@@ -45,7 +45,7 @@ The seeded spicepod has:
 
 Bind HTTP/Flight/metrics to ephemeral localhost ports when running two binaries at once. Capture stdout/stderr to `$WORK_DIR/spiced.log`. Record the pid.
 
-Never `pkill -f`. Ready is not an open port: launch succeeds when `GET /health` answers and the launched pid runs the binary given as `--spiced`. Pass the `spiced` binary itself (a symlink or hard link to it works), not a wrapper script: launch stops a process running anything else and fails. Plain `/v1/ready` is expected to stay `503` for this spicepod.
+Never `pkill -f`. Ready is not an open port: launch succeeds when `spiced` has logged binding `--http`, `GET /health` answers, and the launched pid runs the binary given as `--spiced`. `--http` is an IPv4 address and port (`127.0.0.1:18490`), the form `spiced` logs. Pass the `spiced` binary itself (a symlink or hard link to it works), not a wrapper script: launch stops a process running anything else and fails. A launch that fails stops the source and `spiced` it started, so nothing is left to clean up. Plain `/v1/ready` is expected to stay `503` for this spicepod.
 
 ### 2. Doctor
 
@@ -56,7 +56,7 @@ Never `pkill -f`. Ready is not an open port: launch succeeds when `GET /health` 
   --spiced target/debug/spiced
 ```
 
-Doctor requires the pid/identity still match, `/health` reachable, and `GET /v1/datasets?status=true` listing `nation` and `missing`. `/v1/ready` may be 503.
+Doctor requires `--http` to be the address `launch` used, the pid/identity to match before and after its requests, `/health` reachable, and `GET /v1/datasets?status=true` listing `nation` and `missing`. `/v1/ready` may be 503.
 
 ### 3. Drive
 
@@ -75,7 +75,7 @@ Poll once a second:
   --seconds 330
 ```
 
-`$LABEL` is `trunk` or `branch`. Default `--seconds` is 60; a flip-count claim needs 5+ minutes (330s) on the same spicepod before and after the change.
+`$LABEL` is `trunk` or `branch`. `--http` must be the address `launch` used, and the poll fails unless the launched `spiced` is the same process when it starts and ends. Default `--seconds` is 60; a flip-count claim needs 5+ minutes (330s) on the same spicepod before and after the change.
 
 ### 4. Evidence
 
