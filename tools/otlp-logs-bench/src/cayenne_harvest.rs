@@ -91,7 +91,7 @@ mod imp {
     use cayenne::{CayenneTableProviderBuilder, MetadataCatalog};
     use datafusion::datasource::TableProvider;
     use datafusion::functions_aggregate::expr_fn::{max, min};
-    use datafusion::prelude::{Expr, SessionContext, col, lit};
+    use datafusion::prelude::{Expr, SessionContext, col, ident, lit};
     use datafusion::scalar::ScalarValue;
     use futures::TryStreamExt;
     use object_store::aws::AmazonS3Builder;
@@ -319,7 +319,7 @@ mod imp {
         let mut push_if_present = |name: &str| -> Option<usize> {
             if schema.index_of(name).is_ok() {
                 let idx = exprs.len();
-                exprs.push(col(name));
+                exprs.push(ident(name));
                 Some(idx)
             } else {
                 None
