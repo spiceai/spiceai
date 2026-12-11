@@ -152,16 +152,32 @@ write_source_identity() {
 # Whether PID is the source process recorded at launch: the record must name PID, and
 # PID's executable and start time must match it.
 source_identity_matches() {
-  local pid="$1" record rec_pid exe starttime got_exe got_start
+  identity_in_record "$1" "$(source_identityfile)"
+}
+
+# Whether PID is the process RECORD describes: 0 when the record names PID and PID's
+# executable and start time match it; 1 when PID's executable or start time can be
+# read and differs, so PID now names another process; 3 when that cannot be told (no
+# complete record for PID, or PID's executable or start time cannot be read). On a
+# match, MATCHED_EXE is PID's executable.
+identity_in_record() {
+  local pid="$1" file="$2" record rec_pid exe starttime got_exe got_start
   [[ -n "$pid" ]] || return 1
-  record="$(cat "$(source_identityfile)" 2>/dev/null || true)"
+  record="$(cat "$file" 2>/dev/null || true)"
   rec_pid="$(printf '%s\n' "$record" | awk -F= '/^pid=/{print $2}')"
   exe="$(printf '%s\n' "$record" | awk -F= '/^exe=/{print substr($0,5)}')"
   starttime="$(printf '%s\n' "$record" | awk -F= '/^starttime=/{print $2}')"
-  [[ "$rec_pid" == "$pid" && -n "$exe" && -n "$starttime" ]] || return 1
+  [[ "$rec_pid" == "$pid" && -n "$exe" && -n "$starttime" ]] || return 3
   got_exe="$(process_exe "$pid")"
   got_start="$(process_stat_field "$pid" 19)"
-  same_exe "$got_exe" "$exe" && [[ "$got_start" == "$starttime" ]]
+  if [[ -n "$got_start" && "$got_start" != "$starttime" ]]; then
+    return 1
+  fi
+  if [[ -n "$got_exe" ]] && ! same_exe "$got_exe" "$exe"; then
+    return 1
+  fi
+  [[ -n "$got_exe" && -n "$got_start" ]] || return 3
+  MATCHED_EXE="$got_exe"
 }
 
 # Stops PID if CHECK (identity_matches or source_identity_matches) accepts it, checking
@@ -171,30 +187,42 @@ process_gone() {
   [[ -z "$1" ]] || ! kill -0 "$1" 2>/dev/null || [[ "$(process_stat_field "$1" 0)" == "Z" ]]
 }
 
-# TERM, then KILL, each only while CHECK still matches PID. Returns 1, signalling
-# nothing, when CHECK does not match at the start, and 2 when PID is still running,
-# and still matches, 5 s after KILL.
+# TERM, then KILL, each only while CHECK (identity_matches or source_identity_matches)
+# says PID is the process launched here. Returns 0 once PID has exited or names another
+# process; 1, signalling nothing, when CHECK says from the start that it is another
+# process; 3, signalling nothing, when CHECK cannot tell from the start; and 2 when 5 s
+# after KILL it still runs and is, or may still be, the launched one.
 stop_pid_if_ours() {
-  local pid="$1" check="$2"
+  local pid="$1" check="$2" rc=0 i
   [[ -n "$pid" ]] || return 0
-  "$check" "$pid" || return 1
+  "$check" "$pid" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) return 1 ;;
+    *) return 3 ;;
+  esac
   kill "$pid" 2>/dev/null || true
-  local i
   for i in $(seq 1 20); do
     process_gone "$pid" && break
     sleep 0.25
   done
-  if ! process_gone "$pid" && "$check" "$pid"; then
-    kill -KILL "$pid" 2>/dev/null || true
-    for i in $(seq 1 20); do
-      process_gone "$pid" && break
-      sleep 0.25
-    done
+  if ! process_gone "$pid"; then
+    rc=0
+    "$check" "$pid" || rc=$?
+    if (( rc == 0 )); then
+      kill -KILL "$pid" 2>/dev/null || true
+      for i in $(seq 1 20); do
+        process_gone "$pid" && break
+        sleep 0.25
+      done
+    fi
   fi
   wait "$pid" 2>/dev/null || true
-  if ! process_gone "$pid" && "$check" "$pid"; then
-    return 2
-  fi
+  process_gone "$pid" && return 0
+  rc=0
+  "$check" "$pid" || rc=$?
+  (( rc != 1 )) || return 0
+  return 2
 }
 
 write_spicepod() {
@@ -229,8 +257,10 @@ start_failing_source() {
   # if that source is still running, otherwise clear them before the handshake.
   local old_pid
   old_pid="$(cat "$(source_pidfile)" 2>/dev/null || true)"
-  if [[ -n "$old_pid" ]] && source_identity_matches "$old_pid"; then
-    die "source already running in $WORK (pid $old_pid); run cleanup first"
+  if [[ -n "$old_pid" ]] && ! process_gone "$old_pid"; then
+    local rc=0
+    source_identity_matches "$old_pid" || rc=$?
+    (( rc == 1 )) || die "source already running in $WORK (pid $old_pid), or its identity cannot be read; run cleanup first"
   fi
   rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)" "$WORK"/source.handshake.*
   python3 - "$WORK/data/nation.csv" "$WORK/source.handshake" <<'PY' > "$WORK/source.log" 2>&1 &
@@ -366,17 +396,7 @@ write_identity() {
 # Whether PID is the spiced recorded at launch: the record must name PID, and PID's
 # executable and start time must match it. On a match, MATCHED_EXE is PID's executable.
 identity_matches() {
-  local pid="$1" record rec_pid exe starttime got_exe got_start
-  [[ -n "$pid" ]] || return 1
-  record="$(cat "$(identityfile)" 2>/dev/null || true)"
-  rec_pid="$(printf '%s\n' "$record" | awk -F= '/^pid=/{print $2}')"
-  exe="$(printf '%s\n' "$record" | awk -F= '/^exe=/{print substr($0,5)}')"
-  starttime="$(printf '%s\n' "$record" | awk -F= '/^starttime=/{print $2}')"
-  [[ "$rec_pid" == "$pid" && -n "$exe" && -n "$starttime" ]] || return 1
-  got_exe="$(process_exe "$pid")"
-  got_start="$(process_stat_field "$pid" 19)"
-  same_exe "$got_exe" "$exe" && [[ "$got_start" == "$starttime" ]] || return 1
-  MATCHED_EXE="$got_exe"
+  identity_in_record "$1" "$(identityfile)"
 }
 
 # Probes go straight to the address: -q skips ~/.curlrc and --noproxy '*' any proxy
@@ -497,8 +517,13 @@ cmd_launch() {
   [[ "${HTTP_ADDR%:*}" != "0.0.0.0" ]] || \
     die "--http must name one address, such as 127.0.0.1:${HTTP_ADDR##*:}, not 0.0.0.0"
 
-  if [[ -f "$(pidfile)" ]] && identity_matches "$(cat "$(pidfile)" 2>/dev/null || true)"; then
-    die "already running in $WORK (pid $(cat "$(pidfile)"))"
+  if [[ -f "$(pidfile)" ]]; then
+    local old_spiced rc=0
+    old_spiced="$(cat "$(pidfile)" 2>/dev/null || true)"
+    if ! process_gone "$old_spiced"; then
+      identity_matches "$old_spiced" || rc=$?
+      (( rc == 1 )) || die "already running in $WORK (pid $old_spiced), or its identity cannot be read; run cleanup first"
+    fi
   fi
   if curl -q --noproxy '*' -s -o /dev/null --max-time 2 "http://${HTTP_ADDR}/health"; then
     die "something is already listening on $HTTP_ADDR"
@@ -729,7 +754,8 @@ cmd_cleanup() {
   [[ -n "$WORK" ]] || die "cleanup needs --work"
   WORK="$(cd "$WORK" && pwd)"
   lock_work
-  # A process still running after KILL keeps its run files, so cleanup can run again.
+  # A process cleanup could not stop, or cannot tell from another, keeps its run files,
+  # so cleanup can run again.
   local left="" rc
   if [[ -f "$(pidfile)" ]]; then
     local pid
@@ -742,11 +768,12 @@ cmd_cleanup() {
       case "$rc" in
         0) ;;
         1) echo "cleanup: pid $pid is not the spiced launched here (identity mismatch); not signalling it" >&2 ;;
-        *) left="${left:+$left and }spiced pid $pid" ;;
+        2) left="${left:+$left; }spiced pid $pid still runs after TERM and KILL" ;;
+        *) left="${left:+$left; }the identity of spiced pid $pid cannot be read, so it was not signalled" ;;
       esac
     fi
   fi
-  [[ -n "$left" ]] || rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary" "$WORK/spiced.version" "$WORK/http.addr"
+  [[ "$left" == *"spiced pid"* ]] || rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary" "$WORK/spiced.version" "$WORK/http.addr"
   if [[ -f "$(source_pidfile)" ]]; then
     local src_pid
     src_pid="$(cat "$(source_pidfile)")" || die "cannot read $(source_pidfile), so cleanup cannot tell which source to stop"
@@ -758,13 +785,14 @@ cmd_cleanup() {
       case "$rc" in
         0) ;;
         1) echo "cleanup: pid $src_pid is not the source launched here (identity mismatch); not signalling it" >&2 ;;
-        *) left="${left:+$left and }source pid $src_pid" ;;
+        2) left="${left:+$left; }source pid $src_pid still runs after TERM and KILL" ;;
+        *) left="${left:+$left; }the identity of source pid $src_pid cannot be read, so it was not signalled" ;;
       esac
     fi
   fi
   [[ "$left" == *"source pid"* ]] || rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)"
   [[ -z "$left" ]] || \
-    die "cleanup could not stop ${left} with TERM and KILL, so its port may stay in use; its run files stay in $WORK, so run cleanup again once it has exited"
+    die "cleanup did not finish: ${left}. Its run files stay in $WORK; check the process with ps -p, and run cleanup again once it has exited"
   rm -rf "$WORK/.spice"
   unlock_work
 }

@@ -379,6 +379,57 @@ s.close()
 PY
 }
 
+# Whether PID holds the listening TCP socket on ADDR (IPv4:port). While it does, no
+# other process accepts connections to ADDR, so an answer from ADDR came from PID.
+owns_listener() {
+  local pid="$1" addr="$2"
+  if [[ -d /proc/self ]]; then
+    python3 - "$pid" "${addr%:*}" "${addr##*:}" <<'PY'
+import os, socket, sys
+pid, ip, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+# /proc/net/tcp prints the local address as a host-order u32 and the port, in hex.
+want = "%08X:%04X" % (int.from_bytes(socket.inet_aton(ip), sys.byteorder), port)
+inodes = set()
+with open("/proc/net/tcp") as f:
+    next(f)
+    for line in f:
+        fields = line.split()
+        if fields[1] == want and fields[3] == "0A":
+            inodes.add("socket:[%s]" % fields[9])
+fds = "/proc/%s/fd" % pid
+try:
+    names = os.listdir(fds)
+except OSError:
+    sys.exit(1)
+for name in names:
+    try:
+        if os.readlink(os.path.join(fds, name)) in inodes:
+            sys.exit(0)
+    except OSError:
+        pass
+sys.exit(1)
+PY
+  else
+    [[ "$(lsof -a -nP -p "$pid" -iTCP@"$addr" -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)" == "$addr" ]]
+  fi
+}
+
+# Dies unless --http is one IPv4 address and port, and the spiced launch recorded in
+# WORK still runs and holds the listening socket there: then every answer from
+# HTTP_ADDR comes from it. WHEN names the step, for the message.
+require_launched_listener() {
+  local when="$1" pid want_pid want_exe want_start
+  [[ "$HTTP_ADDR" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ && "${HTTP_ADDR%:*}" != "0.0.0.0" ]] || \
+    die "--http must name one IPv4 address and port, such as 127.0.0.1:18090, not ${HTTP_ADDR}"
+  pid="$(cat "$(pidfile)" 2>/dev/null || true)"
+  [[ -n "$pid" && -f "$(identityfile)" ]] || die "no launched spiced is recorded in ${WORK} ${when}"
+  IFS=$'\t' read -r want_pid want_exe want_start <"$(identityfile)"
+  [[ "$pid" == "$want_pid" ]] && process_matches_identity "$pid" "$want_exe" "$want_start" || \
+    die "spiced pid ${pid} is no longer the launched process ${when}"
+  owns_listener "$pid" "$HTTP_ADDR" || \
+    die "spiced pid ${pid} does not hold the listening socket on ${HTTP_ADDR} ${when}, so another process answered there; stop that process, or launch on another --http"
+}
+
 wait_ready() {
   local url="http://${HTTP_ADDR}/v1/ready"
   local deadline=$((SECONDS + 90))
@@ -398,6 +449,7 @@ wait_ready() {
     body="$(tr -d '\r' <"${WORK}/ready.body" 2>/dev/null || true)"
     last="${code:-000} ${body}"
     if (( curl_rc == 0 )) && [[ "$code" == "200" && "$body" == "ready" ]]; then
+      require_launched_listener "after /v1/ready answered"
       echo "ready: ${url} -> 200 ready"
       return 0
     fi
@@ -451,6 +503,7 @@ cmd_doctor() {
   if ! process_matches_identity "$pid" "$want_exe" "$want_start"; then
     die "pid ${pid} is not the launched spiced (exe/starttime mismatch); refusing to accept"
   fi
+  require_launched_listener "at doctor"
   local exe
   exe="$(process_exe "$pid")"
   if [[ -n "$SPICED" ]]; then
@@ -855,6 +908,7 @@ cmd_drive() {
   [[ -n "$HTTP_ADDR" && -n "$EVIDENCE" && -n "$LABEL" ]] || \
     die "--work --http --evidence --label are required"
   require_work
+  require_launched_listener "before drive"
   local ev="${EVIDENCE}/${LABEL}"
   mkdir -p "$ev"
   : >"${ev}/summary.txt"
@@ -969,6 +1023,10 @@ cmd_drive() {
   echo "empty datasets: $(summarize_datasets "${ev}/datasets-empty.json")" | tee -a "${ev}/summary.txt"
 
   cp "$(logfile)" "${ev}/spiced.log"
+  if ! ( require_launched_listener "after drive" ); then
+    echo "rejected=the launched spiced exited, changed, or released ${HTTP_ADDR} during drive" >>"${ev}/summary.txt"
+    die "the evidence in ${ev} is not from the launched spiced"
+  fi
   echo "drive complete ${ev}"
 }
 
@@ -1009,6 +1067,12 @@ cmd_cleanup() {
             die "pid ${pid} changed identity before KILL; refusing to signal"
         else
           kill -KILL "$pid" 2>/dev/null || true
+          for i in $(seq 1 40); do
+            process_is_stopped "$pid" && break
+            sleep 0.1
+          done
+          # Its run files stay, so cleanup can run again once it has exited.
+          process_is_stopped "$pid" || die "pid ${pid} did not exit after SIGKILL; its run files stay in ${WORK}"
         fi
       fi
       rm -f "$pf" "$identf"

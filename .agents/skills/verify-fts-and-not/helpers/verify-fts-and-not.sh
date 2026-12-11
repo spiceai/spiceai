@@ -97,6 +97,47 @@ search() {
     --data-binary "$body"
 }
 
+# Whether PID holds the listening TCP socket on ADDR (IPv4:port). While it does, no
+# other process accepts connections to ADDR, so an answer from ADDR came from PID.
+owns_listener() {
+  local pid="$1" addr="$2"
+  if [[ -d /proc/self ]]; then
+    python3 - "$pid" "${addr%:*}" "${addr##*:}" <<'PY'
+import os, socket, sys
+pid, ip, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+# /proc/net/tcp prints the local address as a host-order u32 and the port, in hex.
+want = "%08X:%04X" % (int.from_bytes(socket.inet_aton(ip), sys.byteorder), port)
+inodes = set()
+with open("/proc/net/tcp") as f:
+    next(f)
+    for line in f:
+        fields = line.split()
+        if fields[1] == want and fields[3] == "0A":
+            inodes.add("socket:[%s]" % fields[9])
+fds = "/proc/%s/fd" % pid
+try:
+    names = os.listdir(fds)
+except OSError:
+    sys.exit(1)
+for name in names:
+    try:
+        if os.readlink(os.path.join(fds, name)) in inodes:
+            sys.exit(0)
+    except OSError:
+        pass
+sys.exit(1)
+PY
+  else
+    [[ "$(lsof -a -nP -p "$pid" -iTCP@"$addr" -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)" == "$addr" ]]
+  fi
+}
+
+# HTTP_ADDR as owns_listener reads it: one IPv4 address and port, not 0.0.0.0, on which
+# another process could answer on a more specific address of the same port.
+http_addr_ok() {
+  [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ && "${1%:*}" != "0.0.0.0" ]]
+}
+
 URL=""
 PID=""
 if [[ "${1:-}" == "--url" ]]; then
@@ -155,6 +196,8 @@ YAML
     if [[ "$OWN_WORK_DIR" == 1 && "${KEEP:-0}" != 1 ]]; then rm -rf "$WORK_DIR"; fi
   }
   trap cleanup EXIT
+  http_addr_ok "$HTTP_ADDR" || { echo "HTTP_ADDR must be one IPv4 address and port, such as 127.0.0.1:18493, not $HTTP_ADDR"; exit 2; }
+  [[ -d /proc/self ]] || command -v lsof >/dev/null 2>&1 || { echo "missing command: lsof (needed without /proc to check which process holds HTTP_ADDR)"; exit 2; }
   if curl -q --noproxy '*' -s -o /dev/null --max-time 2 "http://$HTTP_ADDR/v1/ready"; then
     echo "something is already listening on $HTTP_ADDR; stop it or set HTTP_ADDR"; exit 2
   fi
@@ -170,11 +213,14 @@ YAML
   ready=0
   deadline=$((SECONDS + 90))
   while (( SECONDS < deadline )); do
-    if [[ "$(curl -q --noproxy '*' -s --max-time 2 "$URL/v1/ready" || true)" == "ready" ]]; then ready=1; break; fi
     kill -0 "$PID" 2>/dev/null || { echo "spiced exited"; tail -n 40 "$WORK_DIR/spiced.log"; exit 1; }
+    if [[ "$(curl -q --noproxy '*' -s --max-time 2 "$URL/v1/ready" || true)" == "ready" ]]; then ready=1; break; fi
     sleep 1
   done
   [[ $ready == 1 ]] || { echo "not ready after 90s"; tail -n 40 "$WORK_DIR/spiced.log"; exit 1; }
+  # Answers count only while this spiced holds the socket: one that lost the bind to
+  # another process still runs for about a second, while the other one answers.
+  owns_listener "$PID" "$HTTP_ADDR" || { echo "spiced pid $PID does not hold the listening socket on $HTTP_ADDR, so another process answered; stop it or set HTTP_ADDR"; tail -n 40 "$WORK_DIR/spiced.log"; exit 1; }
 fi
 
 # FTS is built during dataset load; poll until the known-positive query hits.
@@ -311,6 +357,10 @@ else
   search_case 'title:(spice OR runtime) -title:draft' 'title:(spice OR runtime) -title:draft' '1,3,6'
 fi
 
+if [[ -n "$PID" ]] && ! { kill -0 "$PID" 2>/dev/null && owns_listener "$PID" "$HTTP_ADDR"; }; then
+  echo "result | FAIL spiced pid $PID exited or released $HTTP_ADDR during the run, so the answers above may not be its own"
+  exit 1
+fi
 if [[ $FAILED != 0 ]]; then
   echo "result | FAIL"
   exit 1

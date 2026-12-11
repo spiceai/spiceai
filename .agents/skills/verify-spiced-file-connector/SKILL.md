@@ -78,6 +78,7 @@ Doctor requires all of:
 
 - `$WORK_DIR/spiced.identity` still names the pid in `$WORK_DIR/spiced.pid` (pid, executable, and start time: `/proc/<pid>` on Linux, `ps` and `lsof` without procfs). A missing identity, a reused PID, or a starttime/exe mismatch is refused even when `--spiced` is omitted
 - when `--spiced` is supplied, that path must be the same executable the identity recorded
+- that pid holds the listening socket on `--http` (`/proc/net/tcp` on Linux, `lsof` on macOS), which must be one IPv4 address and port. `launch` checks this once `/v1/ready` answers, and `drive` before it starts and after it ends; a `drive` that fails the second check writes `rejected=` to `summary.txt` and exits 1
 - `GET /v1/ready` is reachable (200 `ready` on a clean launch; after an expected Error the helper reports the 503 and still requires HTTP). A transport failure is refused.
 - `GET /v1/datasets?status=true` lists `csv_fed`, `csv_acc`, `json_fed`, `json_acc`, `json_array_fed`, `json_array_acc`, `json_ptr_fed`, `json_ptr_acc`
 
@@ -147,7 +148,7 @@ Each side runs in a subshell. An `EXIT` trap installed before launch always runs
 .agents/skills/verify-spiced-file-connector/helpers/verify-file-connector.sh cleanup --work "$WORK_DIR"
 ```
 
-Sends `TERM` (then `KILL` if needed) only to the pid in `$WORK_DIR/spiced.pid` when `$WORK_DIR/spiced.identity` still names that same process (pid, executable, and start time, as above). An unreaped zombie (state `Z`) is stopped: `kill -0` still succeeds, but its executable is gone, so cleanup treats `Z` as gone instead of an ownership change. An unreadable process state is not treated as terminated. Refuses to signal when ownership cannot be established. Removes the work dir's runtime scratch (pidfile, identity, `.spice/`). Leaves `$EVIDENCE_DIR` untouched.
+Sends `TERM` (then `KILL` if needed) only to the pid in `$WORK_DIR/spiced.pid` when `$WORK_DIR/spiced.identity` still names that same process (pid, executable, and start time, as above). An unreaped zombie (state `Z`) is stopped: `kill -0` still succeeds, but its executable is gone, so cleanup treats `Z` as gone instead of an ownership change. An unreadable process state is not treated as terminated. Refuses to signal when ownership cannot be established. Removes the work dir's runtime scratch (pidfile, identity, `.spice/`). Leaves `$EVIDENCE_DIR` untouched. If the pid still runs after `KILL`, cleanup fails and keeps its run files, so it can be run again.
 
 ## Helpers
 

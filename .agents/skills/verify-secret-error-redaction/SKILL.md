@@ -64,7 +64,7 @@ Never `pkill -f`. Teardown is `cleanup`.
   --spiced target/debug/spiced
 ```
 
-Doctor requires the pid/identity still match, `/health` reachable, and `GET /v1/datasets?status=true` listing `nation` with a non-empty `error_message`.
+Doctor requires the pid/identity still match, that pid to hold the listening socket on `--http` (`/proc/net/tcp` on Linux, `lsof` on macOS), `/health` reachable, and `GET /v1/datasets?status=true` listing `nation` with a non-empty `error_message`. `launch` checks the socket once `/health` answers and after the error appears, and `drive` before and after it reads the status; `--http` must be one IPv4 address and port.
 
 ### 3. Drive
 
