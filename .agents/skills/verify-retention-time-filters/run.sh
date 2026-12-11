@@ -106,7 +106,7 @@ for m in $MODES; do for c in ts_iso ts_iso_off ts_iso_naive; do
   out=$(q "select count(*) filter (where ts < TIMESTAMP '$EXPIRED_BEFORE'), count(*) filter (where ts >= now() - interval '24 hours' + interval '5 seconds'), count(*) filter (where ts is null) from $t") \
     || { fail "$t: query failed"; continue; }
   # Exactly one row of three counts; anything else is not an answer to this query.
-  [[ "$out" =~ ^[0-9]+,[0-9]+,[0-9]+$ ]] || { fail "$t: expected one row of three counts, got [$out]"; continue; }
+  [[ "$out" =~ ^[0-9]+,[0-9]+,[0-9]+$ ]] || { fail "$t: expected one row of three counts, got [${out//$'\n'/ | }]"; continue; }
   IFS=, read -r expired live nulls <<<"$out"
   want_live=$($PY - "$DATA" <<'P'
 import sys, datetime as dt, pyarrow.parquet as pq
