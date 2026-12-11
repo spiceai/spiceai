@@ -38,6 +38,11 @@ RUN_PASSED=0
 SIDE_PID=""
 SIDE_STARTING=""
 SIGNAL_STATUS=""
+# The running side's stdout and stderr files, and how many bytes of each wait_side has
+# relayed.
+SIDE_OUTPUT=""
+SIDE_OUT_SENT=0
+SIDE_ERR_SENT=0
 # Set from starting a child until its pid is recorded (hold_signals).
 HOLD_SIGNALS=""
 # How long compare waits, after a signal, for the running side to stop what it launched:
@@ -162,66 +167,43 @@ release_signals() {
   [[ -z "$SIGNAL_STATUS" ]] || on_signal "$SIGNAL_STATUS"
 }
 
-# Pids whose parent is $1: from /proc/<pid>/stat (the field after comm's last `)` is the
-# state, then the parent pid), or from ps without procfs.
-children_of() {
-  local parent="$1" d line rest
-  if [[ ! -d /proc/self ]]; then
-    LC_ALL=C ps -A -o pid= -o ppid= 2>/dev/null | awk -v p="$parent" '$2 == p {print $1}' || true
-    return 0
-  fi
-  for d in /proc/[0-9]*; do
-    line=""
-    { read -r line <"$d/stat"; } 2>/dev/null || true
-    rest="${line##*) }"
-    [[ -n "$line" && "$rest" != "$line" ]] || continue
-    set -- $rest
-    [[ "${2:-}" != "$parent" ]] || echo "${d#/proc/}"
-  done
+# What the running side has written to its stdout and stderr files since the last call,
+# copied to this shell's stdout and stderr. A side writes to files in SIDE_OUTPUT, not to
+# compare's output, so a side that outlives compare cannot hold a caller's pipe open.
+relay_new_bytes() { # $1 = file, $2 = bytes already copied, $3 = variable set to the new count
+  local size
+  size="$(wc -c <"$1" 2>/dev/null)" || return 0
+  size="${size//[!0-9]/}"
+  [[ -n "$size" ]] && (( size > $2 )) || return 0
+  { tail -c +"$(( $2 + 1 ))" "$1" | head -c "$(( size - $2 ))"; } 2>/dev/null || true
+  printf -v "$3" '%s' "$size"
 }
-# Sends KILL to the side $1 (this shell's unreaped child) and every process under it, and
-# prints their pids. Each is stopped (SIGSTOP) before its children are listed, and KILL goes
-# to children before their parents: a stopped parent cannot reap a child, so each pid
-# signalled still names the process that was listed.
-kill_side_tree() {
-  local todo="$1" all="" p c
-  while [[ -n "$todo" ]]; do
-    p="${todo%% *}"
-    if [[ "$todo" == *" "* ]]; then todo="${todo#* }"; else todo=""; fi
-    kill -STOP "$p" 2>/dev/null || continue
-    all="${p}${all:+ ${all}}"
-    for c in $(children_of "$p"); do todo="${todo:+${todo} }${c}"; done
-  done
-  [[ -z "$all" ]] || kill -KILL $all 2>/dev/null || true
-  echo "$all"
+relay_side_output() {
+  [[ -n "$SIDE_OUTPUT" ]] || return 0
+  relay_new_bytes "${SIDE_OUTPUT}/stdout" "$SIDE_OUT_SENT" SIDE_OUT_SENT
+  relay_new_bytes "${SIDE_OUTPUT}/stderr" "$SIDE_ERR_SENT" SIDE_ERR_SENT >&2
 }
-# Waits for the side running in the background as SIDE_PID, with work directory $1, and
-# returns its status; after a signal, for at most SIDE_STOP_SECONDS. A side still running
-# then is stopped or blocked: it and every process under it get KILL, so none of them
-# keeps running or holds compare's output open, and its run files are left to cleanup. It
-# polls rather than blocking in wait, because a signal that lands between a check and a
-# wait would leave that wait blocked with no deadline. A signal to the whole process group
-# may kill the sleep, which only ends that poll early.
+# Waits for the side running in the background as SIDE_PID, with work directory $1, relaying
+# its output, and returns its status; after a signal, for at most SIDE_STOP_SECONDS: a side
+# still running then is stopped or blocked, and is left, with its work directory and its
+# output files, to the user. It polls rather than blocking in wait, because a signal that
+# lands between a check and a wait would leave that wait blocked with no deadline. A signal
+# to the whole process group may kill the sleep, which only ends that poll early.
 wait_side() {
   local work="$1" rc deadline=""
   SIDE_STARTING=""
   [[ -z "$SIGNAL_STATUS" ]] || kill -TERM "$SIDE_PID" 2>/dev/null || true
   while own_unreaped_child "$SIDE_PID"; do
+    relay_side_output
     if [[ -z "$SIGNAL_STATUS" ]]; then
       sleep 0.2 || true
       continue
     fi
     deadline="${deadline:-$((SECONDS + SIDE_STOP_SECONDS))}"
     if (( SECONDS >= deadline )); then
-      # compare exits now, so nothing may interrupt this.
-      trap '' TERM INT
-      local killed i left=" It still runs 5 s after KILL: check it with ps -p ${SIDE_PID}."
-      killed="$(kill_side_tree "$SIDE_PID")"
-      for i in 1 2 3 4 5 6 7 8 9 10; do
-        own_unreaped_child "$SIDE_PID" || { left=""; wait "$SIDE_PID" 2>/dev/null || true; break; }
-        sleep 0.5
-      done
-      echo "error: the side in ${work} (pid ${SIDE_PID}) still ran ${SIDE_STOP_SECONDS} s after the signal, so compare sent KILL to it and every process under it (pids ${killed:-none found}) and exits.${left} Its run files stay in ${work}: run cleanup --work ${work}, which stops anything it launched that still runs and removes them" >&2
+      relay_side_output
+      echo "error: the side in ${work} (pid ${SIDE_PID}) still runs ${SIDE_STOP_SECONDS} s after the signal, so compare exits without it, and what it launched may still run. Its further output goes to ${SIDE_OUTPUT}/stdout and stderr. Check it with ps -p ${SIDE_PID}, and once it has exited, run cleanup --work ${work}" >&2
+      SIDE_OUTPUT=""
       exit "$SIGNAL_STATUS"
     fi
     sleep 0.2 || true
@@ -229,6 +211,9 @@ wait_side() {
   # Once the side has exited, wait returns the side's own status.
   rc=0
   wait "$SIDE_PID" || rc=$?
+  relay_side_output
+  rm -rf "$SIDE_OUTPUT"
+  SIDE_OUTPUT=""
   SIDE_PID=""
   [[ -z "$SIGNAL_STATUS" ]] || exit "$SIGNAL_STATUS"
   return "$rc"
@@ -294,7 +279,13 @@ lock_work() {
   fi
   LOCK_DIR="$lock"
   LOCK_SUBSHELL="$BASH_SUBSHELL"
-  echo "$$" >"$lock/pid"
+  # The pid of the shell that holds the lock: in a subshell, such as a compare side, $$
+  # names the parent shell. bash 3.2 has no BASHPID, so a child sh reports its parent.
+  if [[ -n "${BASHPID:-}" ]]; then
+    echo "$BASHPID" >"$lock/pid"
+  else
+    sh -c 'echo "$PPID"' >"$lock/pid"
+  fi
 }
 unlock_work() {
   [[ -n "$LOCK_DIR" && "$BASH_SUBSHELL" == "$LOCK_SUBSHELL" ]] || return 0
@@ -1719,6 +1710,9 @@ run_one_side() {
   local work
   work="$(mktemp -d "/tmp/spice-file-connector-${label}.XXXXXX")"
   SIDE_WORKS="${SIDE_WORKS}${work}"$'\n'
+  SIDE_OUTPUT="$(mktemp -d "${work}-output.XXXXXX")"
+  SIDE_OUT_SENT=0
+  SIDE_ERR_SENT=0
   SIDE_STARTING=1
   (
     # This subshell runs no side of its own.
@@ -1782,7 +1776,7 @@ run_one_side() {
     cmd_doctor
     cmd_drive
     side_done=1
-  ) &
+  ) >"${SIDE_OUTPUT}/stdout" 2>"${SIDE_OUTPUT}/stderr" &
   SIDE_PID=$!
   wait_side "$work"
 }

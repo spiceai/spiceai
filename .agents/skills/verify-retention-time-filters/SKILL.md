@@ -19,7 +19,9 @@ the host zone shows up):
 1. **ISO 8601 retention.** One dataset per string column, `time_format: iso8601`,
    `retention_period: 24h`. No row older than `24h` before the loads start stays
    (a row that ages out after its load waits for the hourly check), the live count
-   is within 10 rows of the parquet, and the 4 NULL-time rows remain. A text
+   equals the parquet's count at some moment between sending the query and its
+   answer (the bounds come from the clock read just before and just after), and
+   the 4 NULL-time rows remain. A text
    compare of the cutoff keeps or drops rows by string order, and can fail with
    `LargeUtf8 >= Utf8`. A parse that drops `ts_iso_off`'s offsets or reads
    `ts_iso_naive` in the host zone deletes or keeps hours of rows.
