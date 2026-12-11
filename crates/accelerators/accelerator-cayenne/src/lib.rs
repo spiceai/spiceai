@@ -2052,11 +2052,10 @@ impl CayenneAccelerator {
         if let Some(acceleration) = source.acceleration()
             && let Some(v) = acceleration.params.get("cayenne_integrity_checksums")
         {
-            // Opt in to end-to-end WAL/data-file integrity checksums. Any value
-            // other than `false` enables the feature; unset keeps it off.
+            // Opt in to end-to-end WAL/data-file integrity checksums and to local
+            // data-file digests checked when the table opens. Any value other
+            // than `false` enables them; unset keeps them off.
             config.integrity_checksums = !v.trim().eq_ignore_ascii_case("false");
-            // Local data-file digests are on unless the param is explicitly
-            // `false`, which opts out of every integrity check.
             config.data_file_digests = config.integrity_checksums;
         }
 

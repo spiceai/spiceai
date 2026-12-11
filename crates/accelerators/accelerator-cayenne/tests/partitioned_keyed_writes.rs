@@ -46,6 +46,9 @@ use tokio::runtime::Handle;
 
 type Row = (i64, i64, i64);
 
+/// Turns on the digests that check data files when a table opens.
+const DIGESTS_ON: (&str, &str) = ("cayenne_integrity_checksums", "true");
+
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -162,9 +165,22 @@ async fn sql(ctx: &SessionContext, statement: &str) {
 
 /// Reopen `t` from its data directory, as a restart does.
 async fn reopen(ctx: &SessionContext, dir: &Path, keyed: bool, table: Arc<dyn TableProvider>) {
+    reopen_with_params(ctx, dir, keyed, table, &[]).await;
+}
+
+/// [`reopen`] with extra acceleration `params`.
+async fn reopen_with_params(
+    ctx: &SessionContext,
+    dir: &Path,
+    keyed: bool,
+    table: Arc<dyn TableProvider>,
+    params: &[(&str, &str)],
+) {
     drop(table);
     ctx.deregister_table("t").expect("deregister");
-    let reopened = partitioned_table(ctx, dir, keyed).await;
+    let reopened = try_partitioned_table(ctx, dir, keyed, params)
+        .await
+        .expect("partitioned table");
     ctx.register_table("t", reopened)
         .expect("register reopened");
 }
@@ -523,7 +539,9 @@ fn partitioned_wals(dir: &Path) -> usize {
 async fn a_restart_rolls_back_a_partitioned_append_the_catalog_never_committed() {
     let dir = tempfile::tempdir().expect("dir");
     let ctx = SessionContext::new();
-    let table = partitioned_table(&ctx, dir.path(), true).await;
+    let table = try_partitioned_table(&ctx, dir.path(), true, &[DIGESTS_ON])
+        .await
+        .expect("partitioned table");
     ctx.register_table("t", Arc::clone(&table))
         .expect("register");
     sql(&ctx, "INSERT INTO t VALUES (1, 1, 0), (2, 0, 0), (3, 1, 0)").await;
@@ -538,7 +556,7 @@ async fn a_restart_rolls_back_a_partitioned_append_the_catalog_never_committed()
     assert_eq!(overlays, [true, true]);
     assert_eq!(partitioned_wals(dir.path()), 1);
 
-    reopen(&ctx, dir.path(), true, table).await;
+    reopen_with_params(&ctx, dir.path(), true, table, &[DIGESTS_ON]).await;
     assert_eq!(rows(&ctx).await, [(1, 1, 0), (2, 0, 0), (3, 1, 0)]);
     assert_eq!(partitioned_wals(dir.path()), 0);
 }
@@ -549,7 +567,9 @@ async fn a_restart_rolls_back_a_partitioned_append_the_catalog_never_committed()
 async fn a_restart_rolls_forward_a_partitioned_append_the_catalog_committed() {
     let dir = tempfile::tempdir().expect("dir");
     let ctx = SessionContext::new();
-    let table = partitioned_table(&ctx, dir.path(), true).await;
+    let table = try_partitioned_table(&ctx, dir.path(), true, &[DIGESTS_ON])
+        .await
+        .expect("partitioned table");
     ctx.register_table("t", Arc::clone(&table))
         .expect("register");
     sql(&ctx, "INSERT INTO t VALUES (1, 1, 0), (2, 0, 0), (3, 1, 0)").await;
@@ -563,7 +583,7 @@ async fn a_restart_rolls_forward_a_partitioned_append_the_catalog_committed() {
     .await;
     assert_eq!(overlays, [true, true]);
 
-    reopen(&ctx, dir.path(), true, table).await;
+    reopen_with_params(&ctx, dir.path(), true, table, &[DIGESTS_ON]).await;
     assert_eq!(
         rows(&ctx).await,
         [(1, 1, 7), (2, 0, 7), (3, 1, 0), (4, 0, 7)]
@@ -596,7 +616,9 @@ fn vortex_files(dir: &Path) -> std::collections::BTreeSet<std::path::PathBuf> {
 async fn a_restart_rejects_a_same_size_damaged_file_of_a_committed_overlay() {
     let dir = tempfile::tempdir().expect("dir");
     let ctx = SessionContext::new();
-    let table = partitioned_table(&ctx, dir.path(), true).await;
+    let table = try_partitioned_table(&ctx, dir.path(), true, &[DIGESTS_ON])
+        .await
+        .expect("partitioned table");
     ctx.register_table("t", Arc::clone(&table))
         .expect("register");
     sql(&ctx, "INSERT INTO t VALUES (1, 1, 0), (2, 0, 0), (3, 1, 0)").await;
@@ -627,7 +649,7 @@ async fn a_restart_rejects_a_same_size_damaged_file_of_a_committed_overlay() {
 
     drop(table);
     ctx.deregister_table("t").expect("deregister");
-    let error = try_partitioned_table(&ctx, dir.path(), true, &[])
+    let error = try_partitioned_table(&ctx, dir.path(), true, &[DIGESTS_ON])
         .await
         .expect_err("a table with a damaged overlay file must not open as it is");
     assert!(error.contains("damaged"), "{error}");
@@ -641,7 +663,7 @@ async fn a_restart_rejects_a_same_size_damaged_file_of_a_committed_overlay() {
 /// refuse to open the table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_reads_a_committed_overlay_and_pointer_move_as_one_commit() {
-    let params = [("cayenne_pk_conflict_detection", "none")];
+    let params = [("cayenne_pk_conflict_detection", "none"), DIGESTS_ON];
     let dir = tempfile::tempdir().expect("dir");
     let ctx = SessionContext::new();
     let table = try_partitioned_table(&ctx, dir.path(), true, &params)

@@ -36,6 +36,7 @@ use arrow::{
 use data_accelerator_api::{AccelerationSource, AcceleratorEngineRegistry};
 use datafusion::{
     common::TableReference, datasource::TableProvider, execution::context::SessionContext,
+    prelude::SessionConfig,
 };
 use runtime_acceleration::{
     Engine,
@@ -45,6 +46,9 @@ use runtime_acceleration::{
 
 const ROWS: i64 = 1000;
 
+/// Turns on the check of each data file's bytes against its recorded digest.
+const DIGESTS_ON: &[(&str, &str)] = &[("cayenne_integrity_checksums", "true")];
+
 /// The file-mode Cayenne acceleration of `t (id)` stored under `dir`, as the
 /// runtime opens it. Under `refresh_mode: full` a reload brings back every row,
 /// so damage is reported for the runtime to rebuild it; under `append` it is not.
@@ -52,6 +56,16 @@ async fn table(
     ctx: &SessionContext,
     dir: &Path,
     refresh_mode: RefreshMode,
+) -> Result<Arc<dyn TableProvider>, String> {
+    table_with_params(ctx, dir, refresh_mode, &[]).await
+}
+
+/// [`table`] with extra acceleration `params`.
+async fn table_with_params(
+    ctx: &SessionContext,
+    dir: &Path,
+    refresh_mode: RefreshMode,
+    params: &[(&str, &str)],
 ) -> Result<Arc<dyn TableProvider>, String> {
     let source = TestAccelerationSource::new("t").with_acceleration(Acceleration {
         enabled: true,
@@ -72,6 +86,11 @@ async fn table(
             ("cayenne_inline_max_rows".to_string(), "0".to_string()),
         ]
         .into_iter()
+        .chain(
+            params
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
+        )
         .collect(),
         ..Default::default()
     });
@@ -94,10 +113,26 @@ async fn table(
         .map_err(|error| error.to_string())
 }
 
+/// A session that, like the runtime's, accepts an aggregate over a table whose
+/// schema metadata its physical plan does not carry.
+fn session() -> SessionContext {
+    let mut config = SessionConfig::new();
+    config
+        .options_mut()
+        .execution
+        .skip_physical_aggregate_schema_check = true;
+    SessionContext::new_with_config(config)
+}
+
 /// Loads [`ROWS`] rows into `t` the way a full refresh does, then closes it.
 async fn store(dir: &Path) {
-    let ctx = SessionContext::new();
-    let table = table(&ctx, dir, RefreshMode::Full)
+    store_with_params(dir, &[]).await;
+}
+
+/// [`store`] with extra acceleration `params`.
+async fn store_with_params(dir: &Path, params: &[(&str, &str)]) {
+    let ctx = session();
+    let table = table_with_params(&ctx, dir, RefreshMode::Full, params)
         .await
         .expect("create the acceleration");
     ctx.register_table("t", table).expect("register");
@@ -156,7 +191,7 @@ async fn a_healthy_acceleration_reopens_with_every_row() {
     for refresh_mode in [RefreshMode::Full, RefreshMode::Append] {
         let dir = tempfile::tempdir().expect("dir");
         store(dir.path()).await;
-        let ctx = SessionContext::new();
+        let ctx = session();
         let table = table(&ctx, dir.path(), refresh_mode).await.expect("reopen");
         ctx.register_table("t", table).expect("register");
         assert_eq!(count(&ctx).await, ROWS, "{refresh_mode:?}");
@@ -245,13 +280,14 @@ async fn a_truncated_data_file_is_not_served() {
 }
 
 /// Regression test: a data file whose bytes changed but whose size did not
-/// (bit rot, a partial overwrite, a bad restore) used to open as healthy and
-/// serve silently wrong aggregates. Its content digest, recorded by default
-/// when the file was written, no longer matches.
+/// (bit rot, a partial overwrite, a bad restore) opens as healthy and serves
+/// silently wrong aggregates unless `cayenne_integrity_checksums` is on. With
+/// it on, the content digest recorded when the file was written no longer
+/// matches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_same_size_damaged_data_file_is_not_served() {
     let dir = tempfile::tempdir().expect("dir");
-    store(dir.path()).await;
+    store_with_params(dir.path(), DIGESTS_ON).await;
     let file = data_files(dir.path()).remove(0);
     let mut bytes = std::fs::read(&file).expect("read a data file");
     let size = bytes.len();
@@ -266,9 +302,14 @@ async fn a_same_size_damaged_data_file_is_not_served() {
         .to_string_lossy()
         .into_owned();
 
-    let error = table(&SessionContext::new(), dir.path(), RefreshMode::Full)
-        .await
-        .expect_err("an acceleration with a damaged file must not open as it is");
+    let error = table_with_params(
+        &SessionContext::new(),
+        dir.path(),
+        RefreshMode::Full,
+        DIGESTS_ON,
+    )
+    .await
+    .expect_err("an acceleration with a damaged file must not open as it is");
     assert!(
         error.starts_with(
             "the existing acceleration of dataset 't' does not match its Cayenne metastore ("
@@ -278,8 +319,13 @@ async fn a_same_size_damaged_data_file_is_not_served() {
         "{error}"
     );
 
-    let error = table(&SessionContext::new(), dir.path(), RefreshMode::Append)
-        .await
-        .expect_err("an acceleration with a damaged file must not open as it is");
+    let error = table_with_params(
+        &SessionContext::new(),
+        dir.path(),
+        RefreshMode::Append,
+        DIGESTS_ON,
+    )
+    .await
+    .expect_err("an acceleration with a damaged file must not open as it is");
     assert!(error.contains("Failed to load table 't'"), "{error}");
 }

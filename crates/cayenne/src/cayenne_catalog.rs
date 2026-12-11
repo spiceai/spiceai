@@ -13327,10 +13327,16 @@ mod tests {
             .await
             .expect("record the digests");
 
+        let checked_options = |settings_change| {
+            let mut options = reopen_options("same_size", &base_path, settings_change);
+            options.vortex_config.data_file_digests = true;
+            options
+        };
+
         // Recorded digests that match open the table as it was.
         for settings_change in EVERY_SETTINGS_CHANGE {
             catalog
-                .create_table(reopen_options("same_size", &base_path, settings_change))
+                .create_table(checked_options(settings_change))
                 .await
                 .unwrap_or_else(|error| {
                     panic!("a healthy reopen with {settings_change:?} failed: {error}")
@@ -13351,11 +13357,7 @@ mod tests {
         );
 
         let error = catalog
-            .create_table(reopen_options(
-                "same_size",
-                &base_path,
-                SettingsChangeAction::Rebuild,
-            ))
+            .create_table(checked_options(SettingsChangeAction::Rebuild))
             .await
             .expect_err("a table with a damaged data file is rebuilt");
         let CatalogError::StoredDataFilesRequireRebuild { table_name, damage } = &error else {
@@ -13377,7 +13379,7 @@ mod tests {
             SettingsChangeAction::KeepStored,
         ] {
             let error = catalog
-                .create_table(reopen_options("same_size", &base_path, settings_change))
+                .create_table(checked_options(settings_change))
                 .await
                 .expect_err("a table with a damaged data file is not served");
             assert!(
@@ -13386,7 +13388,7 @@ mod tests {
             );
         }
 
-        // `cayenne_integrity_checksums: false` opts out of the content check.
+        // Without `cayenne_integrity_checksums`, a recorded digest is not checked.
         let mut options = reopen_options("same_size", &base_path, SettingsChangeAction::Rebuild);
         options.vortex_config.data_file_digests = false;
         catalog
