@@ -31,10 +31,14 @@ LOCK_SUBSHELL=""
 # at exit only when the whole command passed, verdict included, unless KEEP=1; a failed
 # run keeps them, with the full log of each side.
 SIDE_WORKS=""
+# Set when a check or compare has passed every check: only then are its work dirs removed.
+RUN_PASSED=0
 finish_side_works() {
   local status="$1" w
   [[ -n "$SIDE_WORKS" && "$BASH_SUBSHELL" == 0 ]] || return 0
-  if (( status == 0 )) && [[ "${KEEP:-0}" != 1 ]]; then
+  # RUN_PASSED, not only the status: bash 3.2 runs this trap with status 0 when a signal
+  # ends the run.
+  if (( status == 0 )) && [[ "$RUN_PASSED" == 1 && "${KEEP:-0}" != 1 ]]; then
     while IFS= read -r w; do
       [[ -n "$w" && -d "$w" ]] && rm -rf "$w"
     done <<<"$SIDE_WORKS"
@@ -72,6 +76,9 @@ require_claimed_work() {
 # The spiced a launch started, until its pid file and identity are written. A launch that
 # fails before then leaves no record of it, so the exit trap stops it (rollback_spawn).
 LAUNCH_PID=""
+# The spiced this shell launched, kept after the launch: a compare side stops it on exit if
+# cleanup could not.
+LAUNCHED_PID=""
 LAUNCH_START=""
 LAUNCH_SUBSHELL=""
 # Whether PID is a child this shell started and has not reaped. Until it is reaped its
@@ -81,6 +88,33 @@ own_unreaped_child() {
   for p in $(jobs -rp); do
     [[ "$p" != "$1" ]] || return 0
   done
+  return 1
+}
+# Stops each given pid that is still this shell's unreaped child (until bash reaps it,
+# its pid cannot be reused): TERM, then KILL 30 s later. Returns 0 when none was running,
+# 1 when some were and all have exited, 2 when one still runs after KILL.
+any_own_child() {
+  local p
+  for p in "$@"; do
+    ! own_unreaped_child "$p" || return 0
+  done
+  return 1
+}
+stop_own_children() {
+  local p deadline running=""
+  for p in "$@"; do
+    [[ -z "$p" ]] || ! own_unreaped_child "$p" || running="$running $p"
+  done
+  [[ -n "$running" ]] || return 0
+  for p in $running; do kill -TERM "$p" 2>/dev/null || true; done
+  deadline=$((SECONDS + 30))
+  while (( SECONDS < deadline )) && any_own_child $running; do sleep 0.1; done
+  for p in $running; do
+    ! own_unreaped_child "$p" || kill -KILL "$p" 2>/dev/null || true
+  done
+  deadline=$((SECONDS + 5))
+  while (( SECONDS < deadline )) && any_own_child $running; do sleep 0.1; done
+  ! any_own_child $running || return 2
   return 1
 }
 # 0 while PID is the spiced launch started (this shell's unreaped child, or its start
@@ -673,6 +707,7 @@ cmd_launch() {
   ) >"$(logfile)" 2>&1 </dev/null &
   pid=$!
   LAUNCH_PID="$pid"
+  LAUNCHED_PID="$pid"
   LAUNCH_SUBSHELL="$BASH_SUBSHELL"
   LAUNCH_START="$(process_stat_field "$pid" 19)" || LAUNCH_START=""
   echo "$pid" >"$(pidfile)"
@@ -1129,10 +1164,16 @@ cmd_drive() {
     die "--work --http --evidence --label are required"
   require_work
   require_claimed_work
+  # A label names one entry inside the evidence directory, so it is one plain name.
+  [[ "$LABEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || \
+    die "--label must be one name of letters, digits, '.', '_' and '-' that starts with a letter or digit, such as candidate; not ${LABEL}"
   require_launched_listener "before drive"
   local started="$LAUNCHED_IDENTITY"
   local ev="${EVIDENCE}/${LABEL}"
   mkdir -p "$ev"
+  # Nothing from an earlier drive of this label may sit beside this one's files. Removed
+  # only once this drive has a launched spiced to read, so a refused drive keeps them.
+  find "$ev" -mindepth 1 -maxdepth 1 -type f -exec rm -f {} +
   : >"${ev}/summary.txt"
   cp "${WORK}/spicepod.yaml" "${ev}/spicepod.yaml"
   echo "label=${LABEL}" >>"${ev}/summary.txt"
@@ -1511,17 +1552,31 @@ run_one_side() {
     EVIDENCE="$ev"
     LABEL="$label"
     verify_status=0
+    side_done=0
     cleanup_on_exit() {
       local trap_status=$?
       local status="$verify_status"
       if (( status == 0 && trap_status != 0 )); then
         status="$trap_status"
       fi
+      if (( status == 0 )) && [[ "$side_done" != 1 ]]; then
+        # A signal ends the side with status 0 in this trap on bash 3.2.
+        echo "error: the ${label} side ended before it finished, so its evidence is incomplete" >&2
+        status=1
+      fi
       rollback_spawn
       unlock_work
       local cleanup_status=0
       # Nested subshell so `die` in cleanup cannot overwrite a verify failure.
       ( trap unlock_work EXIT; cmd_cleanup ) || cleanup_status=$?
+      # A spiced cleanup could not stop from the run files (a pid file it could not use, or
+      # one naming another process) is stopped from this side's own launch record.
+      local stop_rc=0
+      stop_own_children "$LAUNCHED_PID" || stop_rc=$?
+      if (( stop_rc != 0 )); then
+        echo "error: spiced pid ${LAUNCHED_PID} still ran after cleanup, so the ${label} side stopped it from its own launch record$( (( stop_rc != 2 )) || echo ", but it still runs after TERM and KILL; check it with ps -p ${LAUNCHED_PID}")" >&2
+        (( cleanup_status != 0 )) || cleanup_status=1
+      fi
       if (( status != 0 )); then
         exit "$status"
       fi
@@ -1531,10 +1586,14 @@ run_one_side() {
       fi
     }
     trap cleanup_on_exit EXIT
+    # A signal exits through the EXIT trap with its own status: without these, bash 3.2 runs
+    # that trap with status 0.
+    trap 'exit 143' TERM; trap 'exit 130' INT
     cmd_seed
     cmd_launch
     cmd_doctor
     cmd_drive
+    side_done=1
   )
 }
 
@@ -1548,6 +1607,7 @@ cmd_compare() {
   run_one_side baseline "$BASELINE_SPICED" "$EVIDENCE"
   run_one_side candidate "$CANDIDATE_SPICED" "$EVIDENCE"
   write_compare_report "$EVIDENCE"
+  RUN_PASSED=1
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
@@ -1555,6 +1615,9 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   shift || true
   parse_args "$@"
   trap on_exit EXIT
+  # A signal exits through the EXIT trap with its own status: without these, bash 3.2 runs
+  # that trap with status 0.
+  trap 'exit 143' TERM; trap 'exit 130' INT
   # Without procfs, the process identity checks read a pid's executable with lsof.
   case "$cmd" in
     seed | "" | -h | --help) ;;

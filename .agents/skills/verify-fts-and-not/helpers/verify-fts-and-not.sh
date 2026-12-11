@@ -150,6 +150,10 @@ spiced_running() {
 
 URL=""
 PID=""
+# Set once spiced is started, and once the run has passed every check; the EXIT trap
+# keeps the work directory of a run that started spiced and did not pass.
+SPICED_STARTED=""
+RUN_DONE=0
 if [[ "${1:-}" == "--url" ]]; then
   URL="${2:?--url needs a value}"
 else
@@ -221,12 +225,21 @@ YAML
     if spiced_running; then
       stop_spiced || return 0
     fi
-    # A failed run keeps the work directory its errors name, as KEEP=1 does.
+    # A run that started spiced and did not pass keeps the work directory its errors name,
+    # as KEEP=1 does; RUN_DONE, not only the status, because bash 3.2 runs this trap with
+    # status 0 when a signal ends the run. A refusal before spiced started keeps nothing.
     if [[ "$OWN_WORK_DIR" == 1 ]]; then
-      if (( status == 0 )) && [[ "${KEEP:-0}" != 1 ]]; then rm -rf "$WORK_DIR"; else echo "kept $WORK_DIR" >&2; fi
+      if [[ "${KEEP:-0}" == 1 ]] || { [[ -n "$SPICED_STARTED" ]] && ! (( status == 0 && RUN_DONE == 1 )); }; then
+        echo "kept $WORK_DIR" >&2
+      else
+        rm -rf "$WORK_DIR"
+      fi
     fi
   }
   trap cleanup EXIT
+  # A signal exits through the EXIT trap with its own status: without these, bash 3.2 runs
+  # that trap with status 0.
+  trap 'exit 143' TERM; trap 'exit 130' INT
   http_addr_ok "$HTTP_ADDR" || { echo "HTTP_ADDR must be one IPv4 address and port, such as 127.0.0.1:18493, not $HTTP_ADDR"; exit 2; }
   [[ -d /proc/self ]] || command -v lsof >/dev/null 2>&1 || { echo "missing command: lsof (needed without /proc to check which process holds HTTP_ADDR)"; exit 2; }
   if curl -q --noproxy '*' -s -o /dev/null --max-time 2 "http://$HTTP_ADDR/v1/ready"; then
@@ -236,6 +249,7 @@ YAML
     --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" . \
     > "$WORK_DIR/spiced.log" 2>&1) &
   PID=$!
+  SPICED_STARTED=1
   URL="http://$HTTP_ADDR"
   echo "binary: $("$SPICED" --version 2>/dev/null | head -1)"
   echo "binary_path: $SPICED"
@@ -402,4 +416,5 @@ if [[ $FAILED != 0 ]]; then
   echo "result | FAIL"
   exit 1
 fi
+RUN_DONE=1
 echo "result | PASS"

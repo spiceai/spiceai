@@ -78,7 +78,7 @@ Doctor requires the pid/identity still match, that pid to hold the listening soc
   --label "$LABEL"
 ```
 
-`$LABEL` names the binary, such as `candidate` or `baseline`. Drive first removes the files an earlier `drive` of the same label wrote, then writes:
+`$LABEL` is one plain name (letters, digits, `.`, `_`, `-`) such as `baseline` or `candidate`; any other is refused. It names the binary. Once `drive` has checked the launched `spiced`, it removes the files an earlier `drive` of the same label wrote, then writes:
 
 - `$EVIDENCE_DIR/$LABEL-datasets.json` — `GET /v1/datasets?status=true`
 - `$EVIDENCE_DIR/$LABEL-spiced.log` — the copy of `spiced.log` that was scanned
@@ -103,7 +103,7 @@ Reads run files and signals only in a directory with this helper's mark: the oth
   --evidence "$EVIDENCE_DIR"
 ```
 
-`check` launches the binary in its own work directory on free ports, captures the status, stops `spiced` and waits up to 30 s for it to exit, then reads its final log. A `spiced` that had to be killed, or that exited with a status other than 0 (a clean shutdown exits 0), fails the check, because its log may end before what it was writing. So does a run whose `spiced.pid` no longer names the launched `spiced` when cleanup runs; that `spiced` is then stopped from the launch's own record. It requires that `error_message` and the log both name `InvalidAccessKeyId` (so the S3 error that carries the key was reached and logged) and that neither the status JSON nor the log contains `AKIAMINREPRO0000TEST`. It exits non-zero with the reason otherwise. Each run writes its files to a new `$EVIDENCE_DIR/check.XXXXXX/` directory, named on the last line, so runs that share `$EVIDENCE_DIR` cannot overwrite each other. Record the binary's commit SHA next to the output.
+`check` launches the binary in its own work directory on free ports, captures the status, stops `spiced` and waits up to 30 s for it to exit, then reads its final log. A `spiced` that had to be killed, or that exited with a status other than 0 (a clean shutdown exits 0), fails the check, because its log may end before what it was writing. So does a run whose `spiced.pid` no longer names the launched `spiced`, or cannot be used, when cleanup runs; that `spiced` is then stopped from the launch's own record. It requires that `error_message` and the log both name `InvalidAccessKeyId` (so the S3 error that carries the key was reached and logged) and that neither the status JSON nor the log contains `AKIAMINREPRO0000TEST`. It exits non-zero with the reason otherwise. Each run writes its files to a new `$EVIDENCE_DIR/check.XXXXXX/` directory, named on the last line, so runs that share `$EVIDENCE_DIR` cannot overwrite each other. Record the binary's commit SHA next to the output.
 
 ## Before / after
 
@@ -116,6 +116,6 @@ The redaction is on trunk, so a before/after needs a baseline built without it, 
   --evidence "$EVIDENCE_DIR"
 ```
 
-`compare` runs both binaries the way `check` does, into a new `$EVIDENCE_DIR/compare.XXXXXX/`, and applies the same checks to the candidate. The evidence keeps each side's scanned log. A `check` or `compare` that passes, verdict included, removes the work dirs it created (`/tmp/spice-secret-error-redaction-<label>.*`) as it exits; one that fails, or any run with `KEEP=1`, keeps them and prints their paths. The baseline must reach `InvalidAccessKeyId` and leak the canary in both the status JSON and the log (`log_matches` above 0), or it is not a build without the redaction.
+`compare` runs both binaries the way `check` does, into a new `$EVIDENCE_DIR/compare.XXXXXX/`, and applies the same checks to the candidate. The evidence keeps each side's scanned log. A `check` or `compare` that passes, verdict included, removes the work dirs it created (`/tmp/spice-secret-error-redaction-<label>.*`) as it exits; one that fails or is interrupted (a signal), or any run with `KEEP=1`, keeps them and prints their paths. The baseline must reach `InvalidAccessKeyId` and leak the canary in both the status JSON and the log (`log_matches` above 0), or it is not a build without the redaction.
 
 The live harness is `InvalidAccessKeyId`. `SignatureDoesNotMatch` (including `<SignatureProvided>`), a GCS 401 that echoes `service_account_key`, HTTP 401, and a connection-string parse error are covered by unit tests in `redact`, `runtime-object-store` (`RedactedErrors` / `redact_error`), `runtime-parameters`, `data-connector-types`, and `connector-gcs`. The object-store wrap is `build_s3_object_store` and `build_gcs_object_store`.

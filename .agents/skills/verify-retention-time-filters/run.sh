@@ -91,9 +91,15 @@ stop() {
   running && kill -KILL "$PID" 2>/dev/null
   wait "$PID" 2>/dev/null; PID=
 }
-# A failed run keeps the workdir its errors name, as KEEP=1 does.
-cleanup() { local status=$?; stop; if [ "${KEEP:-0}" = 1 ] || [ "$status" != 0 ]; then echo "kept $W"; else rm -rf "$W"; fi; }
+# A run that started spiced and did not pass keeps the workdir its errors name, as KEEP=1
+# does; DONE, not only the status, because bash 3.2 runs this trap with status 0 when a
+# signal ends the run. A refusal before any spiced started keeps nothing.
+STARTED=0; DONE=0
+cleanup() { local status=$?; stop; if [ "${KEEP:-0}" = 1 ] || { [ "$STARTED" = 1 ] && { [ "$status" != 0 ] || [ "$DONE" != 1 ]; }; }; then echo "kept $W"; else rm -rf "$W"; fi; }
 trap cleanup EXIT
+# A signal exits through the EXIT trap with its own status: without these, bash 3.2 runs
+# that trap with status 0.
+trap 'exit 143' TERM; trap 'exit 130' INT
 pod() { mkdir -p "$W/$1"; sed "s#__DATA__#$DATA#g" > "$W/$1/spicepod.yaml"; } # $1 = name; spicepod on stdin
 # Starts spiced on pod $1 and returns 0 once it is ready, within 60s. Only the spiced
 # started here counts: the HTTP port must be free beforehand, and spiced must still be
@@ -107,7 +113,7 @@ run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
   [ $rc = 7 ] || { echo "(port $HP already answers (curl exit $rc); set HP to a free port)"; return 1; }
   ( cd "$dir" && { [ -z "${SPICED_LOG+set}" ] || export SPICED_LOG="${SPICED_LOG:+$SPICED_LOG,}runtime::http=info"; } \
     && TZ=$SPICED_TZ exec "$SPICED" --http 127.0.0.1:$HP --flight 127.0.0.1:$FP --metrics 127.0.0.1:$((HP+1000)) > spiced.log 2>&1 ) &
-  PID=$!
+  PID=$!; STARTED=1
   while [ $SECONDS -lt $deadline ]; do
     running || { echo "(spiced exited during startup: $dir/spiced.log)"; tail -5 "$dir/spiced.log"; stop; return 1; }
     if grep -qE "HTTP listening on 127\.0\.0\.1:$HP([^0-9]|\$)" "$dir/spiced.log"; then
@@ -248,4 +254,5 @@ P
 done
 
 [ $FAIL = 0 ] && echo "ALL PASS" || echo "SOME CHECKS FAILED"
+DONE=1
 exit $FAIL

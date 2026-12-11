@@ -25,11 +25,15 @@ die() { echo "error: $*" >&2; rollback_launch; unlock_work; exit 1; }
 # are this shell's own children, but a reaped pid can be reused).
 LAUNCH_CHILDREN=""
 LAUNCH_SUBSHELL=""
+# Every child a launch in this shell started, kept after the launch succeeds, so a compare
+# side can stop one that cleanup could not stop from the run files.
+LAUNCHED_PIDS=""
 track_child() {
   local before="$LAUNCH_CHILDREN" start=""
   # Registered before its start time is read, so a failed read still rolls it back.
   LAUNCH_SUBSHELL="$BASH_SUBSHELL"
   LAUNCH_CHILDREN="${before}$1|"$'\n'
+  LAUNCHED_PIDS="${LAUNCHED_PIDS:+$LAUNCHED_PIDS }$1"
   start="$(process_stat_field "$1" 19)" || start=""
   [[ -n "$start" ]] || die "cannot read the start time of pid $1, which this launch just started, so no later check could tell it from another process"
   LAUNCH_CHILDREN="${before}$1|${start}"$'\n'
@@ -41,6 +45,33 @@ own_unreaped_child() {
   for p in $(jobs -rp); do
     [[ "$p" != "$1" ]] || return 0
   done
+  return 1
+}
+# Stops each given pid that is still this shell's unreaped child (until bash reaps it,
+# its pid cannot be reused): TERM, then KILL 30 s later. Returns 0 when none was running,
+# 1 when some were and all have exited, 2 when one still runs after KILL.
+any_own_child() {
+  local p
+  for p in "$@"; do
+    ! own_unreaped_child "$p" || return 0
+  done
+  return 1
+}
+stop_own_children() {
+  local p deadline running=""
+  for p in "$@"; do
+    [[ -z "$p" ]] || ! own_unreaped_child "$p" || running="$running $p"
+  done
+  [[ -n "$running" ]] || return 0
+  for p in $running; do kill -TERM "$p" 2>/dev/null || true; done
+  deadline=$((SECONDS + 30))
+  while (( SECONDS < deadline )) && any_own_child $running; do sleep 0.1; done
+  for p in $running; do
+    ! own_unreaped_child "$p" || kill -KILL "$p" 2>/dev/null || true
+  done
+  deadline=$((SECONDS + 5))
+  while (( SECONDS < deadline )) && any_own_child $running; do sleep 0.1; done
+  ! any_own_child $running || return 2
   return 1
 }
 # 0 while PID runs with start time START; 1 once it has exited or the pid names another
@@ -129,10 +160,14 @@ release_on_exit() { rollback_launch; unlock_work; }
 # The work directories compare made. They are removed at exit, and only when the whole
 # run passed, unless KEEP=1; otherwise their paths are printed.
 SIDE_WORKS=""
+# Set when a check or compare has passed every check: only then are its work dirs removed.
+RUN_PASSED=0
 finish_side_works() {
   local status="$1" w
   [[ -n "$SIDE_WORKS" && "$BASH_SUBSHELL" == 0 ]] || return 0
-  if (( status == 0 )) && [[ "${KEEP:-0}" != 1 ]]; then
+  # RUN_PASSED, not only the status: bash 3.2 runs this trap with status 0 when a signal
+  # ends the run.
+  if (( status == 0 )) && [[ "$RUN_PASSED" == 1 && "${KEEP:-0}" != 1 ]]; then
     while IFS= read -r w; do
       [[ -n "$w" && -d "$w" ]] && rm -rf "$w"
     done <<<"$SIDE_WORKS"
@@ -293,7 +328,7 @@ process_gone() {
 # process; 3, signalling nothing, when CHECK cannot tell from the start; and 2 when 5 s
 # after KILL it still runs and is, or may still be, the launched one.
 stop_pid_if_ours() {
-  local pid="$1" check="$2" rc=0 i
+  local pid="$1" check="$2" rc=0 i killed=""
   [[ -n "$pid" ]] || return 0
   "$check" "$pid" || rc=$?
   case "$rc" in
@@ -311,6 +346,7 @@ stop_pid_if_ours() {
     "$check" "$pid" || rc=$?
     if (( rc == 0 )); then
       kill -KILL "$pid" 2>/dev/null || true
+      killed=1
       for i in $(seq 1 20); do
         process_gone "$pid" && break
         sleep 0.25
@@ -322,6 +358,9 @@ stop_pid_if_ours() {
   rc=0
   "$check" "$pid" || rc=$?
   (( rc != 1 )) || return 0
+  # 4: still running 5 s after TERM, with an identity that could not be read then, so it
+  # was not sent KILL.
+  [[ -n "$killed" ]] || return 4
   return 2
 }
 
@@ -786,6 +825,9 @@ cmd_poll() {
   require_cmd curl
   [[ -n "$WORK" && -n "$HTTP_ADDR" && -n "$EVIDENCE" && -n "$LABEL" ]] || \
     die "poll needs --work --http --evidence --label"
+  # A label names one entry inside the evidence directory, so it is one plain name.
+  [[ "$LABEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || \
+    die "--label must be one name of letters, digits, '.', '_' and '-' that starts with a letter or digit, such as candidate; not ${LABEL}"
   WORK="$(cd "$WORK" && pwd)"
   require_launched_endpoint
   local poll_pid
@@ -932,6 +974,7 @@ cmd_cleanup() {
         0) ;;
         1) echo "cleanup: pid $pid is not the spiced launched here (identity mismatch); not signalling it" >&2 ;;
         2) left="${left:+$left; }spiced pid $pid still runs after TERM and KILL" ;;
+        4) left="${left:+$left; }spiced pid $pid still runs 5 s after TERM, and its identity cannot be read now, so it was not sent KILL" ;;
         *) left="${left:+$left; }the identity of spiced pid $pid cannot be read, so it was not signalled" ;;
       esac
     fi
@@ -951,6 +994,7 @@ cmd_cleanup() {
         0) ;;
         1) echo "cleanup: pid $src_pid is not the source launched here (identity mismatch); not signalling it" >&2 ;;
         2) left="${left:+$left; }source pid $src_pid still runs after TERM and KILL" ;;
+        4) left="${left:+$left; }source pid $src_pid still runs 5 s after TERM, and its identity cannot be read now, so it was not sent KILL" ;;
         *) left="${left:+$left; }the identity of source pid $src_pid cannot be read, so it was not signalled" ;;
       esac
     fi
@@ -983,13 +1027,27 @@ run_one_side() {
   (
     SIDE_WORK="$work"
     SIDE_DEST="$evidence/$label"
+    side_done=0
     side_exit() {
       local status=$?
+      if (( status == 0 )) && [[ "$side_done" != 1 ]]; then
+        # A signal ends the side with status 0 in this trap on bash 3.2.
+        echo "error: the side in $SIDE_WORK ended before it finished, so its evidence is incomplete" >&2
+        status=1
+      fi
       rollback_launch
       unlock_work
       # The nested subshell does not inherit this trap, so it sets its own to release the
       # lock. A side whose processes cleanup could not stop fails.
       ( trap release_on_exit EXIT; cmd_cleanup --work "$SIDE_WORK" ) || { (( status != 0 )) || status=1; }
+      # A process cleanup could not stop from the run files is stopped from this side's own
+      # launch record.
+      local stop_rc=0
+      stop_own_children $LAUNCHED_PIDS || stop_rc=$?
+      if (( stop_rc != 0 )); then
+        echo "error: a process the side in $SIDE_WORK launched (pids $LAUNCHED_PIDS) still ran after cleanup, so the side stopped it from its own launch record$( (( stop_rc != 2 )) || echo ", but one still runs after TERM and KILL; check them with ps -p")" >&2
+        (( status != 0 )) || status=1
+      fi
       # A passing compare removes the work dir, so a side that passed keeps both logs in
       # its evidence, as they stand once their processes have exited. A failed side keeps
       # them in its work dir and writes nothing beside an earlier run's evidence.
@@ -1002,10 +1060,14 @@ run_one_side() {
       exit "$status"
     }
     trap side_exit EXIT
+    # A signal exits through the EXIT trap with its own status: without these, bash 3.2 runs
+    # that trap with status 0.
+    trap 'exit 143' TERM; trap 'exit 130' INT
     cmd_seed --work "$work"
     cmd_launch --spiced "$spiced" --work "$work" --http "$http" --flight "$flight" --metrics "$metrics"
     cmd_doctor --work "$work" --http "$http" --spiced "$spiced"
     cmd_poll --work "$work" --http "$http" --evidence "$evidence" --label "$label" --seconds "$seconds"
+    side_done=1
   )
 }
 
@@ -1021,6 +1083,7 @@ cmd_compare() {
     127.0.0.1:18490 127.0.0.1:15451 127.0.0.1:19490
   run_one_side "$CANDIDATE_SPICED" candidate "$EVIDENCE" "$SECONDS_N" \
     127.0.0.1:18491 127.0.0.1:15452 127.0.0.1:19491
+  RUN_PASSED=1
   echo "wrote $EVIDENCE/baseline/summary.txt and $EVIDENCE/candidate/summary.txt"
 }
 
@@ -1028,6 +1091,9 @@ main() {
   local cmd="${1:-}"
   shift || true
   trap on_exit EXIT
+  # A signal exits through the EXIT trap with its own status: without these, bash 3.2 runs
+  # that trap with status 0.
+  trap 'exit 143' TERM; trap 'exit 130' INT
   case "$cmd" in
     seed) cmd_seed "$@" ;;
     launch) cmd_launch "$@" ;;

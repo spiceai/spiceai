@@ -3175,7 +3175,7 @@
           "default": "auto"
         },
         "engine": {
-          "description": "The acceleration engine. Defaults to `cayenne`, or to `arrow` on Windows, where\nCayenne is not available.\n\nEvery engine other than `cayenne` (`arrow`) is\ndeprecated in v2.4 and will be removed in v2.5; a Spicepod that uses one logs a\nwarning at startup and on hot reload. Set `engine: cayenne`, or leave `engine`\nunset, then delete the old engine's acceleration files and snapshots. On Windows,\nrun Spice in Docker or WSL to use Cayenne. `duckdb`, `postgres`, `sqlite` and\n`turso` were removed in v2.5: a dataset or view that sets one fails to load. See\n<https://spiceai.org/docs/components/data-accelerators/cayenne/migration>.",
+          "description": "The acceleration engine: `cayenne`, the default and the only engine. Cayenne is not\navailable on Windows; run Spice in Docker or WSL there to use it.\n\n`arrow`, `duckdb`, `postgres`, `sqlite` and `turso` were removed in v2.5: a dataset\nor view that sets one fails to load. Set `engine: cayenne`, or leave `engine` unset,\nthen delete the old engine's acceleration files and snapshots. See\n<https://spiceai.org/docs/components/data-accelerators/cayenne/migration>.",
           "type": [
             "string",
             "null"

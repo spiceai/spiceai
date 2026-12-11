@@ -75,7 +75,7 @@ Poll once a second:
   --seconds 330
 ```
 
-`$LABEL` names the binary, such as `baseline` or `candidate`. `--http` must be the address a completed `launch` recorded. The poll fails unless the launched `spiced` is the same process, holding the listening socket, when it starts and ends; its samples are then kept as `poll.rejected.csv`, not `poll.csv`, and no `summary.txt` is written. Default `--seconds` is 60; a flip-count claim needs 5+ minutes (330s) on the same spicepod before and after the change.
+`$LABEL` is one plain name (letters, digits, `.`, `_`, `-`) such as `baseline` or `candidate`; any other is refused. It names the binary. `--http` must be the address a completed `launch` recorded. The poll fails unless the launched `spiced` is the same process, holding the listening socket, when it starts and ends; its samples are then kept as `poll.rejected.csv`, not `poll.csv`, and no `summary.txt` is written. Default `--seconds` is 60; a flip-count claim needs 5+ minutes (330s) on the same spicepod before and after the change.
 
 ### 4. Evidence
 
@@ -108,7 +108,7 @@ Baseline vs candidate in one shot (builds are the caller's job; the baseline is 
   --seconds 330
 ```
 
-Each side runs in a subshell with its own work dir and ports. An `EXIT` trap installed before launch always runs `cleanup` for that side. `poll` copies the side's spicepod and data into the evidence, and a side that passed has its `EXIT` trap copy `spiced.log` and `source.log` once cleanup has stopped their processes, so when both sides pass with nothing left running, `compare` removes their work dirs (`/tmp/spice-ready-allow-unhealthy-<label>-*`) at exit; after any failure, or with `KEEP=1`, it keeps both and prints their paths.
+Each side runs in a subshell with its own work dir and ports. An `EXIT` trap installed before launch always runs `cleanup` for that side. `poll` copies the side's spicepod and data into the evidence, and a side that passed has its `EXIT` trap copy `spiced.log` and `source.log` once cleanup has stopped their processes, so when both sides pass with nothing left running, `compare` removes their work dirs (`/tmp/spice-ready-allow-unhealthy-<label>-*`) at exit; after any failure, an interruption (a signal), or with `KEEP=1`, it keeps both and prints their paths. A process a side launched that cleanup could not stop from the run files (a pid file it could not use) is stopped from the side's own launch record, and the side fails.
 
 ### 5. Cleanup
 
