@@ -56830,6 +56830,13 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         if !self.maintenance_still_admitted() {
             return Ok(false);
         }
+        // Only the instance that writes the dataset compacts it. A replica, or
+        // a table opened before this instance took the dataset over, would read
+        // and re-encode files only for the data-write gate to refuse their
+        // upload. A takeover reopens the table, and the reopened table compacts.
+        if !self.table_writes.allows() {
+            return Ok(false);
+        }
         // Compaction rewrites the table from its in-memory view, which may miss
         // rows after a write whose commit outcome is unknown.
         if self.ensure_publication_outcome_known().is_err() {

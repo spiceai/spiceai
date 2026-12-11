@@ -34,6 +34,10 @@ pub use reader::{DEFAULT_READ_CONCURRENCY, Opened, Poll, Reader, RecordWithCommi
 pub enum Error {
     #[snafu(display("Invalid head log: {reason}"))]
     Invalid { reason: String },
+    /// The store was not shown to enforce conditional writes, so no log is kept in it.
+    /// `reason` says what the probe found, or why it could not tell.
+    #[snafu(display("{reason}"))]
+    UnsuitableStore { reason: String },
     #[snafu(display("Head log storage error: {source}"))]
     Storage { source: object_store::Error },
     #[snafu(display("Head log conditional write error: {source}"))]
@@ -966,10 +970,58 @@ async fn load_checkpoint(
 
 async fn ensure_store(store: &dyn ObjectStore, prefix: &Path) -> Result<()> {
     let support = probe_conditional_writes(store, prefix).await;
-    if !support.is_enforced() {
-        return invalid(&format!(
-            "conditional write probe refused store: {support:?}"
-        ));
+    if support.is_enforced() {
+        return Ok(());
     }
-    Ok(())
+    Err(Error::UnsuitableStore {
+        reason: unsuitable_store_reason(&support),
+    })
+}
+
+/// Why a store whose probe found `support` keeps no log, worded as a cause clause.
+fn unsuitable_store_reason(support: &crate::ConditionalWriteSupport) -> String {
+    if let Some(refusal) = support.refusal_reason() {
+        format!("the store {refusal}, and shared state needs conditional writes it enforces")
+    } else if let Some(reason) = support.inconclusive_reason() {
+        format!("could not confirm that the store enforces conditional writes: {reason}")
+    } else {
+        "the store does not enforce conditional writes".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unsuitable_store_reason;
+    use crate::{ConditionalWriteSupport, Enforcement};
+
+    /// The refusal of a store says what the probe found, without the probe's debug value.
+    #[test]
+    fn unsuitable_store_reason_is_a_cause_clause() {
+        let unknown = |reason: &str| Enforcement::Unknown(reason.to_string());
+        for (support, expected) in [
+            (
+                ConditionalWriteSupport {
+                    create: unknown("could not write a probe object: bucket missing"),
+                    update: unknown("could not write a probe object: bucket missing"),
+                },
+                "could not confirm that the store enforces conditional writes: could not write a probe object: bucket missing",
+            ),
+            (
+                ConditionalWriteSupport {
+                    create: Enforcement::Enforced,
+                    update: Enforcement::Ignored,
+                },
+                "the store accepted a write whose If-None-Match or If-Match condition did not hold, and shared state needs conditional writes it enforces",
+            ),
+            (
+                ConditionalWriteSupport {
+                    create: Enforcement::Unsupported,
+                    update: Enforcement::Enforced,
+                },
+                "the store does not support conditional writes, and shared state needs conditional writes it enforces",
+            ),
+        ] {
+            assert_eq!(unsuitable_store_reason(&support), expected);
+        }
+    }
 }

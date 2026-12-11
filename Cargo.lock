@@ -3355,6 +3355,7 @@ dependencies = [
  "datafusion",
  "fundu",
  "futures",
+ "http 1.4.1",
  "moka",
  "opentelemetry 0.32.0",
  "parking_lot",
@@ -18829,6 +18830,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "util",
 ]
 
 [[package]]
