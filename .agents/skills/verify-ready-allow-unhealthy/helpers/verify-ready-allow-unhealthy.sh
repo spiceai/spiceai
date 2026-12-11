@@ -90,8 +90,9 @@ on_signal() {
   if [[ -n "$SIDE_PID" ]]; then
     kill -TERM "$SIDE_PID" 2>/dev/null || true
   elif [[ -z "$SIDE_STARTING$HOLD_SIGNALS" ]]; then
-    # A further signal is ignored, so it cannot end the EXIT trap this exit runs.
-    trap : TERM INT
+    # A further signal is ignored, here and in the commands the EXIT trap runs, so it
+    # cannot end that trap.
+    trap '' TERM INT
     exit "$1"
   fi
 }
@@ -105,16 +106,18 @@ release_signals() {
 }
 
 # Waits for the side running in the background as SIDE_PID, with work directory $1, and
-# returns its status. A signal ends a wait early, so it waits again until the side has
-# exited; after a signal, for at most SIDE_STOP_SECONDS: a side still running then is
-# stopped or blocked, and is left, with its work directory, to the user.
+# returns its status; after a signal, for at most SIDE_STOP_SECONDS: a side still running
+# then is stopped or blocked, and is left, with its work directory, to the user. It polls
+# rather than blocking in wait, because a signal that lands between a check and a wait
+# would leave that wait blocked with no deadline. A signal to the whole process group may
+# kill the sleep, which only ends that poll early.
 wait_side() {
   local work="$1" rc deadline=""
   SIDE_STARTING=""
   [[ -z "$SIGNAL_STATUS" ]] || kill -TERM "$SIDE_PID" 2>/dev/null || true
   while own_unreaped_child "$SIDE_PID"; do
     if [[ -z "$SIGNAL_STATUS" ]]; then
-      wait "$SIDE_PID" || true
+      sleep 0.2 || true
       continue
     fi
     deadline="${deadline:-$((SECONDS + SIDE_STOP_SECONDS))}"
@@ -122,7 +125,7 @@ wait_side() {
       echo "error: the side in ${work} (pid ${SIDE_PID}) still runs ${SIDE_STOP_SECONDS} s after the signal, so compare exits without it, and what it launched may still run; check it with ps -p ${SIDE_PID}, and once it has exited, run cleanup --work ${work}" >&2
       exit "$SIGNAL_STATUS"
     fi
-    sleep 0.2
+    sleep 0.2 || true
   done
   # Once the side has exited, wait returns the side's own status.
   rc=0
@@ -135,22 +138,16 @@ wait_side() {
 # Run records are regular files this helper writes. Anything else in their place (a FIFO,
 # a device, a symlink) is refused before one is read: a read from a FIFO blocks, so the
 # command would never reach the process the records name.
-# drive (poll) writes only into a new or empty directory it claims, so its files never sit
-# beside an earlier run's or another tool's, and it removes no file it did not write. The
-# claim is summary.txt, created only where none exists (noclobber opens it with O_EXCL), so
-# of two runs given one label at once, one stops here.
+# drive (poll) writes only into a new directory, which it claims by creating it, so its
+# files never sit beside an earlier run's or another tool's, and it removes nothing. mkdir
+# is atomic and fails on any existing entry (a directory, a file, a FIFO, a symlink), so of
+# two runs given one label at once, one stops here, and nothing that was there is opened.
 claim_label_dir() {
   local ev="$1"
-  if [[ -e "$ev" || -L "$ev" ]]; then
-    [[ -d "$ev" && ! -L "$ev" ]] || die "${ev} exists and is not a directory; pick another --label"
-  fi
-  mkdir -p "$ev"
-  ( set -C; : >"${ev}/summary.txt" ) 2>/dev/null || \
-    die "${ev} already holds a summary.txt, from an earlier run, another tool, or a run given the same --label now, and this helper neither mixes its evidence with it nor removes it; move that directory aside or pick another --label"
-  if [[ "$(ls -A "$ev")" != summary.txt ]]; then
-    rm -f "${ev}/summary.txt"
-    die "${ev} already holds files, from an earlier run or another tool, and this helper neither mixes its evidence with them nor removes them; move that directory aside or pick another --label"
-  fi
+  mkdir -p "$(dirname "$ev")"
+  mkdir "$ev" 2>/dev/null || \
+    die "${ev} already exists, from an earlier run, another tool, or a run given the same --label now, and this helper neither mixes its evidence with it nor removes it; move it aside or pick another --label"
+  : >"${ev}/summary.txt"
 }
 require_regular_records() {
   local r
@@ -277,8 +274,10 @@ finish_side_works() {
 }
 on_exit() {
   local status=$?
-  # A signal now must not end this trap before it finishes.
-  trap : TERM INT
+  # A signal now must not end this trap before it finishes. It is ignored (''), not
+  # handled, so the commands the trap runs ignore it too: a signal to the whole process
+  # group (Ctrl-C, timeout) cannot kill one of them and end the trap through set -e.
+  trap '' TERM INT
   rollback_launch
   unlock_work
   finish_side_works "$status"
@@ -1087,9 +1086,9 @@ stop_from_records() { # $1 = spiced or source, $2 = pid file, $3 = identity file
   case "$rc" in
     0) return 0 ;;
     1) echo "cleanup: pid $pid is not the $what launched here (identity mismatch); not signalling it" >&2; return 0 ;;
-    2) left="${left:+$left; }$what pid $pid still runs after TERM and KILL" ;;
-    4) left="${left:+$left; }$what pid $pid still runs 5 s after TERM, and its identity cannot be read now, so it was not sent KILL" ;;
-    *) left="${left:+$left; }the identity of $what pid $pid cannot be read, so it was not signalled" ;;
+    2) left="${left:+$left; }$what pid $pid still runs after TERM and KILL: check it with ps -p $pid" ;;
+    4) left="${left:+$left; }$what pid $pid still runs 5 s after TERM, and its identity cannot be read now, so it was not sent KILL: check it with ps -p $pid" ;;
+    *) left="${left:+$left; }the identity of $what pid $pid cannot be read, so it was not signalled: check it with ps -p $pid" ;;
   esac
   return 1
 }
@@ -1110,15 +1109,24 @@ cmd_cleanup() {
   # Each process is stopped from its own records, so one that cannot be used leaves the
   # other to stop. A process cleanup could not stop, or cannot tell from another, keeps its
   # run files, so cleanup can run again.
-  local left=""
+  local left="" spiced_stopped="" source_stopped=""
   if stop_from_records spiced "$(pidfile)" "$(identityfile)" identity_matches "$(logfile)"; then
-    rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary" "$WORK/spiced.version" "$WORK/http.addr"
+    spiced_stopped=1
   fi
   if stop_from_records source "$(source_pidfile)" "$(source_identityfile)" source_identity_matches "$WORK/source.log"; then
-    rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)"
+    source_stopped=1
+  fi
+  # Records are removed only once both stops have been tried.
+  if [[ -n "$spiced_stopped" ]]; then
+    rm -f "$(pidfile)" "$(identityfile)" "$WORK/spiced.binary" "$WORK/spiced.version" "$WORK/http.addr" || \
+      left="${left:+${left}; }spiced no longer runs, but its run files could not all be removed (rm names them above): remove them"
+  fi
+  if [[ -n "$source_stopped" ]]; then
+    rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)" || \
+      left="${left:+${left}; }the source no longer runs, but its run files could not all be removed (rm names them above): remove them"
   fi
   [[ -z "$left" ]] || \
-    die "cleanup did not finish: ${left}. Its run files stay in $WORK; check the process with ps -p, and run cleanup again once it has exited"
+    die "cleanup did not finish: ${left}. The run files it did not remove stay in $WORK; once each of these is resolved, run cleanup again"
   # Cayenne's files from this run, only in a directory seed made: elsewhere .spice may hold
   # state that is not this helper's.
   if [[ -f "$WORK/$WORK_MARK" ]]; then
@@ -1156,13 +1164,16 @@ run_one_side() {
         echo "error: the side in $SIDE_WORK ended before it finished, so its evidence is incomplete" >&2
         status=1
       fi
-      # A signal now must not end cleanup before it stops what the side launched.
-      trap : TERM INT
+      # A signal now must not end cleanup before it stops what the side launched. It is
+      # ignored (''), not handled, so the commands cleanup runs ignore it too: a signal to
+      # the whole process group (Ctrl-C, timeout) cannot kill one of them and end cleanup
+      # through set -e.
+      trap '' TERM INT
       rollback_launch
       unlock_work
       # The nested subshell does not inherit this trap, so it sets its own to release the
       # lock. A side whose processes cleanup could not stop fails.
-      ( trap release_on_exit EXIT; trap : TERM INT; cmd_cleanup --work "$SIDE_WORK" ) || { (( status != 0 )) || status=1; }
+      ( trap release_on_exit EXIT; trap '' TERM INT; cmd_cleanup --work "$SIDE_WORK" ) || { (( status != 0 )) || status=1; }
       # A process cleanup could not stop from the run files is stopped from this side's own
       # launch record.
       local stop_rc=0

@@ -110,8 +110,10 @@ YAML
   }
   cleanup() {
     local status=$?
-    # A signal now must not end cleanup before it stops spiced.
-    trap : TERM INT
+    # A signal now must not end cleanup before it stops spiced. It is ignored (''), not
+    # handled, so the commands cleanup runs ignore it too: a signal to the whole process
+    # group (Ctrl-C, timeout) cannot kill one of them.
+    trap '' TERM INT
     if spiced_running; then
       stop_spiced || return 0
     fi
@@ -137,7 +139,7 @@ YAML
     local f
     # A cleanup already running finishes.
     for f in "${FUNCNAME[@]}"; do [[ "$f" != cleanup ]] || return 0; done
-    trap : TERM INT
+    trap '' TERM INT
     exit "$1"
   }
   trap 'on_signal 143' TERM; trap 'on_signal 130' INT
@@ -145,6 +147,7 @@ YAML
   # from that process, not from the binary under test.
   http_addr_ok "$HTTP_ADDR" || { echo "HTTP_ADDR must be one IPv4 address and port, such as 127.0.0.1:18391, not $HTTP_ADDR"; exit 2; }
   [[ -d /proc/self ]] || command -v lsof >/dev/null 2>&1 || { echo "missing command: lsof (needed without /proc to check which process holds HTTP_ADDR)"; exit 2; }
+  [[ ! -d /proc/self ]] || command -v python3 >/dev/null 2>&1 || { echo "missing command: python3 (needed with /proc to check which process holds HTTP_ADDR)"; exit 2; }
   if curl -q --noproxy '*' -s -o /dev/null --max-time 2 "http://$HTTP_ADDR/v1/ready"; then
     echo "something is already listening on $HTTP_ADDR; stop it or set HTTP_ADDR"; exit 2
   fi

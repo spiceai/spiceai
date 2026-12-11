@@ -23,14 +23,19 @@ stop() {
   running && kill -TERM "$PID" 2>/dev/null
   for _ in $(seq 1 30); do running || break; sleep 1; done
   running && kill -KILL "$PID" 2>/dev/null
+  for _ in $(seq 1 10); do running || break; sleep 1; done
+  # One that outlives KILL (stuck in uninterruptible I/O) is not waited for without a bound.
+  if running; then echo "spiced pid $PID still runs 10 s after KILL, so the run fails; check it with ps -p $PID"; FAIL=1; return 1; fi
   wait "$PID" 2>/dev/null; PID=
 }
 # A run that started spiced and did not pass keeps the workdir its errors name, as KEEP=1
 # does; DONE, not only the status, because bash 3.2 runs this trap with status 0 when a
 # signal ends the run. A refusal before any spiced started keeps nothing.
 STARTED=0; DONE=0
-# A signal during cleanup must not end it before it stops spiced.
-cleanup() { local status=$?; trap : TERM INT; stop; if [ "${KEEP:-0}" = 1 ] || { [ "$STARTED" = 1 ] && { [ "$status" != 0 ] || [ "$DONE" != 1 ]; }; }; then echo "kept $W"; else rm -rf "$W"; fi; }
+# A signal during cleanup must not end it before it stops spiced. It is ignored (''), not
+# handled, so the commands cleanup runs ignore it too: a signal to the whole process group
+# (Ctrl-C, timeout) cannot kill one of them.
+cleanup() { local status=$?; trap '' TERM INT; stop || { status=1; KEEP=1; }; if [ "${KEEP:-0}" = 1 ] || { [ "$STARTED" = 1 ] && { [ "$status" != 0 ] || [ "$DONE" != 1 ]; }; }; then echo "kept $W"; else rm -rf "$W"; fi; exit "$status"; }
 trap cleanup EXIT
 # A signal exits through the EXIT trap with its own status (without a trap, bash 3.2 runs
 # that trap with status 0), first ignoring any further signal, which could end the trap
@@ -42,7 +47,7 @@ on_signal() {
   local f
   # A cleanup already running finishes.
   for f in "${FUNCNAME[@]}"; do [ "$f" != cleanup ] || return 0; done
-  trap : TERM INT
+  trap '' TERM INT
   exit "$1"
 }
 trap 'on_signal 143' TERM; trap 'on_signal 130' INT
@@ -122,7 +127,7 @@ pod() { mkdir -p "$W/$1"; sed "s#__DATA__#$DATA#g" > "$W/$1/spicepod.yaml"; } # 
 # answer /v1/ready with a complete 200 whose body is `ready` while it holds the port.
 # Otherwise it stops spiced and returns 1, so no check reads another process.
 run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
-  stop; local dir=$W/$1 rc code deadline=$((SECONDS + 60))
+  stop || return 1; local dir=$W/$1 rc code deadline=$((SECONDS + 60))
   curl -q --noproxy '*' -s -o /dev/null --max-time 2 "127.0.0.1:$HP/"; rc=$?
   [ $rc = 7 ] || { echo "(port $HP already answers (curl exit $rc); set HP to a free port)"; return 1; }
   HOLD=1

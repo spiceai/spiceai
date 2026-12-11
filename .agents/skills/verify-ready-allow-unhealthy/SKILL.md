@@ -85,7 +85,7 @@ Each label writes:
 
 - `spicepod.yaml` and `data/nation.csv`
 - `poll.csv` — one row per second: unix time, plain code, allow_unhealthy code, nation status, missing status. A request whose answer did not arrive whole within 2 s is recorded as `curl_exit_N` (its dataset statuses as `unreadable`), counted in `plain_failed` or `allow_unhealthy_failed`, and skipped when counting flips.
-- `summary.txt` — `helper_git_head` (the helper checkout, not the binary), `binary_version` and `binary_allocator` (from the running `spiced`'s own startup line, recorded at launch; the allocator is `default` when the line names none), duration, flip counts, status timeline. `poll` writes only into a new or empty `$EVIDENCE_DIR/$LABEL/`, and claims it once it has checked the launched `spiced`, so it holds one poll (of two polls given one label at once, one fails) and `poll` removes no file; to poll a label again, move its directory aside or pick another label.
+- `summary.txt` — `helper_git_head` (the helper checkout, not the binary), `binary_version` and `binary_allocator` (from the running `spiced`'s own startup line, recorded at launch; the allocator is `default` when the line names none), duration, flip counts, status timeline. `poll` writes only into a new `$EVIDENCE_DIR/$LABEL/`, and claims it by creating it once it has checked the launched `spiced`, so it holds one poll (of two polls given one label at once, one fails) and `poll` removes no file; to poll a label again, move its directory aside or pick another label.
 - `spiced.log` and `source.log` — for a `compare` side that passed, copied once their processes have exited (a failed side keeps them in its work dir)
 
 Expected after the sticky-failure fix:

@@ -60,8 +60,10 @@ finish_side_works() {
 }
 on_exit() {
   local status=$?
-  # A signal now must not end this trap before it finishes.
-  trap : TERM INT
+  # A signal now must not end this trap before it finishes. It is ignored (''), not
+  # handled, so the commands the trap runs ignore it too: a signal to the whole process
+  # group (Ctrl-C, timeout) cannot kill one of them and end the trap through set -e.
+  trap '' TERM INT
   rollback_spawn
   unlock_work
   finish_side_works "$status"
@@ -354,22 +356,16 @@ refuse_if_already_running() {
 # Run records are regular files this helper writes. Anything else in their place (a FIFO,
 # a device, a symlink) is refused before one is read: a read from a FIFO blocks, so the
 # command would never reach the process the records name.
-# drive (poll) writes only into a new or empty directory it claims, so its files never sit
-# beside an earlier run's or another tool's, and it removes no file it did not write. The
-# claim is summary.txt, created only where none exists (noclobber opens it with O_EXCL), so
-# of two runs given one label at once, one stops here.
+# drive (poll) writes only into a new directory, which it claims by creating it, so its
+# files never sit beside an earlier run's or another tool's, and it removes nothing. mkdir
+# is atomic and fails on any existing entry (a directory, a file, a FIFO, a symlink), so of
+# two runs given one label at once, one stops here, and nothing that was there is opened.
 claim_label_dir() {
   local ev="$1"
-  if [[ -e "$ev" || -L "$ev" ]]; then
-    [[ -d "$ev" && ! -L "$ev" ]] || die "${ev} exists and is not a directory; pick another --label"
-  fi
-  mkdir -p "$ev"
-  ( set -C; : >"${ev}/summary.txt" ) 2>/dev/null || \
-    die "${ev} already holds a summary.txt, from an earlier run, another tool, or a run given the same --label now, and this helper neither mixes its evidence with it nor removes it; move that directory aside or pick another --label"
-  if [[ "$(ls -A "$ev")" != summary.txt ]]; then
-    rm -f "${ev}/summary.txt"
-    die "${ev} already holds files, from an earlier run or another tool, and this helper neither mixes its evidence with them nor removes them; move that directory aside or pick another --label"
-  fi
+  mkdir -p "$(dirname "$ev")"
+  mkdir "$ev" 2>/dev/null || \
+    die "${ev} already exists, from an earlier run, another tool, or a run given the same --label now, and this helper neither mixes its evidence with it nor removes it; move it aside or pick another --label"
+  : >"${ev}/summary.txt"
 }
 require_regular_records() {
   local r
@@ -770,8 +766,9 @@ on_signal() {
   if [[ -n "$SIDE_PID" ]]; then
     kill -TERM "$SIDE_PID" 2>/dev/null || true
   elif [[ -z "$SIDE_STARTING$HOLD_SIGNALS" ]]; then
-    # A further signal is ignored, so it cannot end the EXIT trap this exit runs.
-    trap : TERM INT
+    # A further signal is ignored, here and in the commands the EXIT trap runs, so it
+    # cannot end that trap.
+    trap '' TERM INT
     exit "$1"
   fi
 }
@@ -785,16 +782,18 @@ release_signals() {
 }
 
 # Waits for the side running in the background as SIDE_PID, with work directory $1, and
-# returns its status. A signal ends a wait early, so it waits again until the side has
-# exited; after a signal, for at most SIDE_STOP_SECONDS: a side still running then is
-# stopped or blocked, and is left, with its work directory, to the user.
+# returns its status; after a signal, for at most SIDE_STOP_SECONDS: a side still running
+# then is stopped or blocked, and is left, with its work directory, to the user. It polls
+# rather than blocking in wait, because a signal that lands between a check and a wait
+# would leave that wait blocked with no deadline. A signal to the whole process group may
+# kill the sleep, which only ends that poll early.
 wait_side() {
   local work="$1" rc deadline=""
   SIDE_STARTING=""
   [[ -z "$SIGNAL_STATUS" ]] || kill -TERM "$SIDE_PID" 2>/dev/null || true
   while own_unreaped_child "$SIDE_PID"; do
     if [[ -z "$SIGNAL_STATUS" ]]; then
-      wait "$SIDE_PID" || true
+      sleep 0.2 || true
       continue
     fi
     deadline="${deadline:-$((SECONDS + SIDE_STOP_SECONDS))}"
@@ -802,7 +801,7 @@ wait_side() {
       echo "error: the side in ${work} (pid ${SIDE_PID}) still runs ${SIDE_STOP_SECONDS} s after the signal, so compare exits without it, and what it launched may still run; check it with ps -p ${SIDE_PID}, and once it has exited, run cleanup --work ${work}" >&2
       exit "$SIGNAL_STATUS"
     fi
-    sleep 0.2
+    sleep 0.2 || true
   done
   # Once the side has exited, wait returns the side's own status.
   rc=0
@@ -996,12 +995,15 @@ run_one_side() {
         echo "error: the ${LABEL} side ended before it finished, so its evidence is incomplete" >&2
         status=1
       fi
-      # A signal now must not end cleanup before it stops what the side launched.
-      trap : TERM INT
+      # A signal now must not end cleanup before it stops what the side launched. It is
+      # ignored (''), not handled, so the commands cleanup runs ignore it too: a signal to
+      # the whole process group (Ctrl-C, timeout) cannot kill one of them and end cleanup
+      # through set -e.
+      trap '' TERM INT
       rollback_spawn
       unlock_work
       local cleanup_status=0
-      ( trap unlock_work EXIT; trap : TERM INT; cmd_cleanup ) || cleanup_status=$?
+      ( trap unlock_work EXIT; trap '' TERM INT; cmd_cleanup ) || cleanup_status=$?
       # A spiced cleanup could not stop from the run files (a pid file it could not use, or
       # one naming another process) is stopped from this side's own launch record.
       local stop_rc=0

@@ -78,7 +78,7 @@ Doctor requires the pid/identity still match, that pid to hold the listening soc
   --label "$LABEL"
 ```
 
-`$LABEL` is one plain name (letters, digits, `.`, `_`, `-`) such as `baseline` or `candidate`; any other is refused. It names the binary. `drive` writes into `$EVIDENCE_DIR/$LABEL/` only when that directory is new or empty, and claims it once it has checked the launched `spiced`, so it holds one run (of two drives given one label at once, one fails) and `drive` removes no file; to drive a label again, move its directory aside or pick another label. It writes:
+`$LABEL` is one plain name (letters, digits, `.`, `_`, `-`) such as `baseline` or `candidate`; any other is refused. It names the binary. `drive` writes into `$EVIDENCE_DIR/$LABEL/` only when that directory is new, and claims it by creating it once it has checked the launched `spiced`, so it holds one run (of two drives given one label at once, one fails) and `drive` removes no file; to drive a label again, move its directory aside or pick another label. It writes:
 
 - `$EVIDENCE_DIR/$LABEL/datasets.json` — `GET /v1/datasets?status=true`
 - `$EVIDENCE_DIR/$LABEL/spiced.log` — the copy of `spiced.log` that was scanned
