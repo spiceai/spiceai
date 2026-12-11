@@ -1118,7 +1118,7 @@
       ]
     },
     "OtelExporterConfig": {
-      "description": "Configuration for pushing metrics and logs to an OpenTelemetry collector.\n\nThe protocol is inferred from the endpoint:\n- **HTTP**: When endpoint has `http://` or `https://` scheme, or contains `/v1/metrics`\n- **gRPC**: When endpoint is just a hostname and optional port (defaults to 4317)\n\n`signals` chooses what is sent, and defaults to metrics only.\n\n# Examples\n\ngRPC (hostname only, port defaults to 4317):\n```yaml\notel_exporter:\n  enabled: true\n  endpoint: \"otel-collector\"\n```\n\nWith metric whitelist:\n```yaml\notel_exporter:\n  enabled: true\n  endpoint: \"otel-collector:4317\"\n  metrics:\n    - requests_total\n    - request_duration_seconds\n```\n\nHTTP:\n```yaml\notel_exporter:\n  enabled: true\n  endpoint: \"http://localhost:4318/v1/metrics\"\n```\n\nMetrics and logs:\n```yaml\notel_exporter:\n  endpoint: \"otel-collector:4317\"\n  signals: [metrics, logs]\n```",
+      "description": "Configuration for pushing metrics and logs to an OpenTelemetry collector.\n\nThe protocol is inferred from the endpoint:\n- **HTTP**: When endpoint has `http://` or `https://` scheme, or contains `/v1/metrics`\n- **gRPC**: When endpoint is just a hostname and optional port (defaults to 4317)\n\nWithout `endpoint`, the standard `OTEL_EXPORTER_OTLP_*` environment\nvariables supply the address and protocol.\n\n`signals` chooses what is sent, and defaults to metrics only.\n\n# Examples\n\ngRPC (hostname only, port defaults to 4317):\n```yaml\notel_exporter:\n  enabled: true\n  endpoint: \"otel-collector\"\n```\n\nWith metric whitelist:\n```yaml\notel_exporter:\n  enabled: true\n  endpoint: \"otel-collector:4317\"\n  metrics:\n    - requests_total\n    - request_duration_seconds\n```\n\nHTTP:\n```yaml\notel_exporter:\n  enabled: true\n  endpoint: \"http://localhost:4318/v1/metrics\"\n```\n\nMetrics and logs:\n```yaml\notel_exporter:\n  endpoint: \"otel-collector:4317\"\n  signals: [metrics, logs]\n```",
       "type": "object",
       "properties": {
         "enabled": {
@@ -1127,8 +1127,11 @@
           "default": true
         },
         "endpoint": {
-          "description": "The endpoint of the OTEL collector.\n\nFor gRPC: use hostname with optional port (e.g., `otel-collector` or `localhost:4317`)\nFor HTTP: use full URL (e.g., `http://localhost:4318/v1/metrics`)",
-          "type": "string"
+          "description": "The endpoint of the OTEL collector.\n\nFor gRPC: use hostname with optional port (e.g., `otel-collector` or `localhost:4317`)\nFor HTTP: use full URL (e.g., `http://localhost:4318/v1/metrics`)\n\nWhen omitted, the address comes from `OTEL_EXPORTER_OTLP_{SIGNAL}_ENDPOINT`,\nthen `OTEL_EXPORTER_OTLP_ENDPOINT`.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "push_interval": {
           "description": "How often to push metrics to the collector (e.g., \"30s\", \"1m\", \"5m\")",
@@ -1165,10 +1168,7 @@
           ]
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "endpoint"
-      ]
+      "additionalProperties": false
     },
     "OtelTemporality": {
       "description": "Aggregation temporality preference for the OTEL metrics push exporter.\n\nControls how counter and histogram values are encoded on the wire:\n\n- **`Delta`** (default): each export contains the change since the previous\n  export. Required by Datadog's OTLP intake and recommended by AWS\n  `CloudWatch`, New Relic, and most push-based `SaaS` backends. Aligns with the\n  `OpenTelemetry` guidance for push exporters.\n- **`Cumulative`**: each export carries the running total since process\n  start. Use this for `OTel` collectors that downstream into Prometheus or\n  other pull-based / cumulative-native backends.\n- **`LowMemory`**: synchronous counters and histograms use delta; observable\n  counters, up-down counters, and gauges use cumulative. Delta lets the SDK\n  drop per-series state after each export, which reduces memory for\n  high-cardinality counters and histograms.\n\nThis setting only affects the OTLP push exporter; the runtime's Prometheus\nscrape endpoint always exposes cumulative metrics regardless of this value.",
@@ -4591,6 +4591,24 @@
               "type": "null"
             }
           ]
+        },
+        "access": {
+          "description": "On a `from: mcp:` tool, what the server's tools may change: `read` (every tool only\nreads, so callers without write access may call them) or `read_write` (the default).\nSpice does not verify it. A built-in tool's access is fixed, so it does not take one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccessMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "read_only_tools": {
+          "description": "On a `from: mcp:` tool with `access: read_write`, the server's tools that only read\nanyway, by the names the server reports; `*` matches any run of characters.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false,
@@ -9859,7 +9877,7 @@
           "type": "string"
         },
         "cayenne_cdc_durability": {
-          "description": "Durability mode for the inline CDC write path. 'memory' (default, eligibility-gated) appends batches to an in-RAM tier and defers the source slot ack to a periodic/cap-triggered checkpoint, collapsing per-batch durability cost; on crash the un-checkpointed tail is replayed from the source slot (the apply is PK-idempotent, so exactly-once). Bounded by a per-table byte cap and a process-global byte budget so it cannot OOM. The memory path applies only to the small-write/CDC profile and non-partitioned tables; other profiles use 'file'. 'file' persists each CDC batch durably before advancing the source slot and remains the explicit conservative opt-out.",
+          "description": "Durability mode for the inline CDC write path. 'memory' (default, eligibility-gated) appends batches to an in-RAM tier and defers the source slot ack to a periodic/cap-triggered checkpoint, collapsing per-batch durability cost; on crash the un-checkpointed tail is replayed from the source slot (the apply is PK-idempotent, so exactly-once). Bounded by a per-table byte cap and a process-global byte budget so it cannot OOM. The memory path applies only to the small-write/CDC profile and non-partitioned tables; other profiles use 'file'. 'file' persists each CDC batch durably before advancing the source slot and remains the explicit conservative opt-out. Ignored, with a warning, for a dataset whose acceleration is in `runtime.state.location` (`runtime.params.cayenne_vnext`): there a change is visible once it is committed to the location, on every instance.",
           "type": "string",
           "default": "memory",
           "enum": [

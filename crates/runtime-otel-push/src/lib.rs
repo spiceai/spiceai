@@ -22,6 +22,9 @@ limitations under the License.
 //! - Endpoints with `http://` or `https://` scheme use HTTP protocol
 //! - Bare hostname/port (e.g., `otel-collector:4317`) use gRPC protocol
 //!
+//! Without a Spicepod `endpoint`, the standard `OTEL_EXPORTER_OTLP_*` variables
+//! supply the address and protocol; see [`otlp_target`].
+//!
 //! The exporter creates a [`PeriodicReader`] that should be added to the runtime's
 //! [`SdkMeterProvider`] alongside other readers (prometheus, `spice_metrics`) to ensure
 //! only runtime metrics are exported (not global/anonymous telemetry metrics).
@@ -182,6 +185,204 @@ fn map_temporality(t: OtelTemporality) -> Temporality {
     }
 }
 
+/// The transport an exporter sends OTLP over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtlpProtocol {
+    Grpc,
+    Http,
+}
+
+impl OtlpProtocol {
+    /// The name startup log lines report.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Grpc => "grpc",
+            Self::Http => "http",
+        }
+    }
+}
+
+/// Where one signal is exported to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtlpTarget {
+    /// The address as the operator wrote it, for log lines.
+    pub endpoint: String,
+    /// The URL to pass the exporter, or `None` to let `opentelemetry-otlp`
+    /// resolve it from the standard `OTEL_EXPORTER_OTLP_*` variables.
+    pub url: Option<String>,
+    pub protocol: OtlpProtocol,
+}
+
+/// Where `config` sends `signal`.
+///
+/// A Spicepod `endpoint` is used as written and picks the protocol by its
+/// form, as it always has. Without one, `opentelemetry-otlp` resolves the
+/// address from the standard variables (`OTEL_EXPORTER_OTLP_{SIGNAL}_ENDPOINT`,
+/// then `OTEL_EXPORTER_OTLP_ENDPOINT`); this only picks the transport from
+/// `OTEL_EXPORTER_OTLP_{SIGNAL}_PROTOCOL`, then `OTEL_EXPORTER_OTLP_PROTOCOL`,
+/// defaulting to `http/protobuf` as the specification does.
+///
+/// # Errors
+///
+/// Returns a message, worded for the operator, when no address is set, an
+/// address is not a valid URL, or the protocol variable names an unsupported
+/// protocol.
+pub fn otlp_target(
+    config: &OtelExporterConfig,
+    signal: OtelSignal,
+) -> std::result::Result<OtlpTarget, String> {
+    otlp_target_from(config, signal, &|name| std::env::var(name).ok())
+}
+
+/// Checks that every signal `config` sends has a collector address, so an
+/// exporter without one stops startup, as a missing `endpoint` always has.
+/// An address that is present but unusable is reported when the exporter
+/// starts, and the runtime runs on, as before.
+///
+/// # Errors
+///
+/// Returns the missing-address message, worded for the operator.
+pub fn validate_exporter(config: &OtelExporterConfig) -> std::result::Result<(), String> {
+    validate_exporter_from(config, &|name| std::env::var(name).ok())
+}
+
+fn validate_exporter_from(
+    config: &OtelExporterConfig,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> std::result::Result<(), String> {
+    if !config.enabled || config.endpoint.is_some() {
+        return Ok(());
+    }
+    let set = |name: &str| env(name).is_some_and(|value| !value.is_empty());
+    for (signal, name) in [(OtelSignal::Metrics, "METRICS"), (OtelSignal::Logs, "LOGS")] {
+        if config.exports(signal)
+            && !set(&format!("OTEL_EXPORTER_OTLP_{name}_ENDPOINT"))
+            && !set(ENDPOINT_VAR)
+        {
+            return Err(no_address_message());
+        }
+    }
+    Ok(())
+}
+
+fn no_address_message() -> String {
+    format!(
+        "`runtime.telemetry.otel_exporter` has no collector address. Set `endpoint` to it ('host:4317' for gRPC, 'http://host:4318' for HTTP), or set `{ENDPOINT_VAR}` to its URL. See: {OTEL_EXPORTER_DOCS_URL}"
+    )
+}
+
+const ENDPOINT_FIELD: &str = "runtime.telemetry.otel_exporter.endpoint";
+const ENDPOINT_VAR: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+const PROTOCOL_VAR: &str = "OTEL_EXPORTER_OTLP_PROTOCOL";
+
+fn otlp_target_from(
+    config: &OtelExporterConfig,
+    signal: OtelSignal,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> std::result::Result<OtlpTarget, String> {
+    let (signal_name, signal_path) = match signal {
+        OtelSignal::Metrics => ("METRICS", "/v1/metrics"),
+        OtelSignal::Logs => ("LOGS", "/v1/logs"),
+    };
+    if let Some(endpoint) = config.endpoint.clone() {
+        let protocol = if endpoint.starts_with("http://")
+            || endpoint.starts_with("https://")
+            || endpoint.contains("/v1/metrics")
+        {
+            OtlpProtocol::Http
+        } else {
+            OtlpProtocol::Grpc
+        };
+        let url = match protocol {
+            // tonic needs a scheme; 4317 is the OTLP/gRPC port.
+            OtlpProtocol::Grpc if endpoint.contains(':') => format!("http://{endpoint}"),
+            OtlpProtocol::Grpc => format!("http://{endpoint}:4317"),
+            OtlpProtocol::Http => http_signal_url(&endpoint, signal_path),
+        };
+        check_url(&url, ENDPOINT_FIELD, &endpoint).map_err(|e| {
+            format!(
+                "{e} To take the address from the environment, remove `endpoint` and set `{ENDPOINT_VAR}`. See: {OTEL_EXPORTER_DOCS_URL}"
+            )
+        })?;
+        return Ok(OtlpTarget {
+            endpoint,
+            url: Some(url),
+            protocol,
+        });
+    }
+
+    // Empty means unset, as the specification and `opentelemetry-otlp` treat it.
+    let set = |name: &str| env(name).filter(|value| !value.is_empty());
+    let signal_endpoint_var = format!("OTEL_EXPORTER_OTLP_{signal_name}_ENDPOINT");
+    let Some((source, endpoint)) = set(&signal_endpoint_var)
+        .map(|value| (signal_endpoint_var.clone(), value))
+        .or_else(|| set(ENDPOINT_VAR).map(|value| (ENDPOINT_VAR.to_string(), value)))
+    else {
+        return Err(no_address_message());
+    };
+    // `opentelemetry-otlp` replaces an address it cannot parse with
+    // `localhost`, so a bad one is rejected here rather than sent nowhere.
+    check_url(&endpoint, &source, &endpoint)
+        .map_err(|e| format!("{e} See: {OTEL_EXPORTER_DOCS_URL}"))?;
+
+    let signal_protocol_var = format!("OTEL_EXPORTER_OTLP_{signal_name}_PROTOCOL");
+    let protocol = match set(&signal_protocol_var)
+        .map(|value| (signal_protocol_var, value))
+        .or_else(|| set(PROTOCOL_VAR).map(|value| (PROTOCOL_VAR.to_string(), value)))
+    {
+        None => OtlpProtocol::Http,
+        Some((_, value)) if value == "grpc" => OtlpProtocol::Grpc,
+        Some((_, value)) if value == "http/protobuf" => OtlpProtocol::Http,
+        Some((name, value)) => {
+            return Err(format!(
+                "`{name}` is '{value}', which Spice does not support. Use 'grpc' or 'http/protobuf'. See: {OTEL_EXPORTER_DOCS_URL}"
+            ));
+        }
+    };
+
+    Ok(OtlpTarget {
+        endpoint,
+        url: None,
+        protocol,
+    })
+}
+
+/// Rejects `url` unless it is an `http://` or `https://` URL with a host.
+/// `source` and `written` name where the address came from and how it reads.
+fn check_url(url: &str, source: &str, written: &str) -> std::result::Result<(), String> {
+    let cause = match url.parse::<tonic::codegen::http::Uri>() {
+        Err(e) => e.to_string(),
+        Ok(uri)
+            if matches!(uri.scheme_str(), Some("http" | "https"))
+                && uri.host().is_some_and(|host| !host.is_empty()) =>
+        {
+            return Ok(());
+        }
+        Ok(_) => "expected an http:// or https:// URL with a host".to_string(),
+    };
+    Err(format!(
+        "`{source}` is '{}', which is not a valid collector address ({cause}). Use 'host:4317' for gRPC or 'http://host:4318' for HTTP in `endpoint`, or a URL such as 'http://host:4317' in `{ENDPOINT_VAR}`.",
+        redact::redact_url_credentials(written),
+    ))
+}
+
+/// `endpoint` as an OTLP/HTTP base URL with `signal_path` appended.
+///
+/// A trailing `/v1/metrics`, the form this exporter has always documented, is
+/// removed first, so one endpoint serves every signal. A query string is kept.
+fn http_signal_url(endpoint: &str, signal_path: &str) -> String {
+    let (base, query) = endpoint
+        .find(['?', '#'])
+        .map_or((endpoint, ""), |at| endpoint.split_at(at));
+    let base = base.trim_end_matches('/');
+    let base = base
+        .strip_suffix("/v1/metrics")
+        .unwrap_or(base)
+        .trim_end_matches('/');
+    format!("{base}{signal_path}{query}")
+}
+
 /// Creates a [`PeriodicReader`] for pushing metrics to an OTEL collector.
 ///
 /// This reader should be added to the runtime's [`SdkMeterProvider`] alongside
@@ -214,7 +415,7 @@ fn map_temporality(t: OtelTemporality) -> Temporality {
 ///
 /// let config = OtelExporterConfig {
 ///     enabled: true,
-///     endpoint: "otel-collector:4317".to_string(),
+///     endpoint: Some("otel-collector:4317".to_string()),
 ///     push_interval: "30s".to_string(),
 ///     metrics: vec![],
 ///     headers: HashMap::new(),
@@ -245,11 +446,12 @@ pub fn create_otel_periodic_reader(
                 message: e.to_string(),
             })?;
 
-    let protocol = if config.is_http() { "http" } else { "grpc" };
+    let target = otlp_target(config, OtelSignal::Metrics)
+        .map_err(|message| Error::ExporterCreationFailed { message })?;
     let temporality = map_temporality(config.temporality);
     tracing::info!(
-        endpoint = %redact::redact_url_credentials(&config.endpoint),
-        protocol = protocol,
+        endpoint = %redact::redact_url_credentials(&target.endpoint),
+        protocol = target.protocol.as_str(),
         push_interval_secs = push_interval.as_secs(),
         metrics_filter = ?config.metrics,
         num_headers = resolved_headers.len(),
@@ -257,10 +459,13 @@ pub fn create_otel_periodic_reader(
         "Creating OTEL metrics periodic reader"
     );
 
-    let inner_exporter = if config.is_http() {
-        create_http_exporter(&config.endpoint, resolved_headers, temporality)?
-    } else {
-        create_grpc_exporter(&config.grpc_endpoint(), &resolved_headers, temporality)?
+    let inner_exporter = match target.protocol {
+        OtlpProtocol::Http => {
+            create_http_exporter(target.url.as_deref(), resolved_headers, temporality)?
+        }
+        OtlpProtocol::Grpc => {
+            create_grpc_exporter(target.url.as_deref(), &resolved_headers, temporality)?
+        }
     };
 
     // Wrap with filtering exporter
@@ -273,16 +478,20 @@ pub fn create_otel_periodic_reader(
     Ok(reader)
 }
 
+/// `url: None` lets `opentelemetry-otlp` resolve the address from the
+/// standard `OTEL_EXPORTER_OTLP_*` variables.
 fn create_grpc_exporter(
-    endpoint: &str,
+    url: Option<&str>,
     headers: &HashMap<String, String>,
     temporality: Temporality,
 ) -> Result<MetricExporter> {
     let mut builder = MetricExporter::builder()
         .with_tonic()
-        .with_endpoint(endpoint)
         .with_protocol(Protocol::Grpc)
         .with_temporality(temporality);
+    if let Some(url) = url {
+        builder = builder.with_endpoint(url);
+    }
 
     if !headers.is_empty() {
         let metadata =
@@ -324,27 +533,24 @@ fn otlp_http_client() -> std::result::Result<Client, String> {
         .map_err(|e| format!("Failed to build OTEL HTTP client: {e}"))
 }
 
+/// `url: None` lets `opentelemetry-otlp` resolve the address from the
+/// standard `OTEL_EXPORTER_OTLP_*` variables.
 fn create_http_exporter(
-    endpoint: &str,
+    url: Option<&str>,
     headers: HashMap<String, String>,
     temporality: Temporality,
 ) -> Result<MetricExporter> {
-    // For HTTP, the endpoint should include the /v1/metrics path
-    let full_endpoint = if endpoint.ends_with("/v1/metrics") {
-        endpoint.to_string()
-    } else {
-        format!("{}/v1/metrics", endpoint.trim_end_matches('/'))
-    };
-
     let http_client =
         otlp_http_client().map_err(|message| Error::ExporterCreationFailed { message })?;
 
     let mut builder = MetricExporter::builder()
         .with_http()
         .with_http_client(http_client)
-        .with_endpoint(full_endpoint)
         .with_protocol(Protocol::HttpBinary)
         .with_temporality(temporality);
+    if let Some(url) = url {
+        builder = builder.with_endpoint(url);
+    }
 
     if !headers.is_empty() {
         builder = builder.with_headers(headers);
@@ -359,10 +565,10 @@ fn create_http_exporter(
 /// report, which an operator can filter stdout on.
 pub const DIAGNOSTICS_TARGET: &str = module_path!();
 
-/// Creates the exporter that sends log records to `config.endpoint`.
+/// Creates the exporter that sends log records to the [`otlp_target`] for logs.
 ///
 /// gRPC endpoints receive them on the OTLP logs service at the same address.
-/// HTTP endpoints receive them at [`OtelExporterConfig::logs_http_endpoint`].
+/// HTTP endpoints receive them at the `/v1/logs` path of the base URL.
 /// The exporter reports a failing endpoint on stdout once per outage; see
 /// [`ReportingLogExporter`].
 ///
@@ -371,7 +577,8 @@ pub const DIAGNOSTICS_TARGET: &str = module_path!();
 ///
 /// # Errors
 ///
-/// Returns an error if a header cannot be sent or the exporter cannot be built.
+/// Returns an error if the endpoint is missing or invalid, a header cannot be
+/// sent, or the exporter cannot be built.
 #[expect(
     clippy::implicit_hasher,
     reason = "public API accepts the standard HashMap; callers pass std::collections::HashMap<String, String>"
@@ -380,15 +587,19 @@ pub fn create_otel_log_exporter(
     config: &OtelExporterConfig,
     resolved_headers: HashMap<String, String>,
 ) -> Result<ReportingLogExporter<LogExporter>> {
-    let exporter = if config.is_http() {
+    let target = otlp_target(config, OtelSignal::Logs)
+        .map_err(|message| Error::LogExporterCreationFailed { message })?;
+    let exporter = if target.protocol == OtlpProtocol::Http {
         let mut builder = LogExporter::builder()
             .with_http()
             .with_http_client(
                 otlp_http_client()
                     .map_err(|message| Error::LogExporterCreationFailed { message })?,
             )
-            .with_endpoint(config.logs_http_endpoint())
             .with_protocol(Protocol::HttpBinary);
+        if let Some(url) = &target.url {
+            builder = builder.with_endpoint(url);
+        }
         if !resolved_headers.is_empty() {
             builder = builder.with_headers(resolved_headers);
         }
@@ -396,8 +607,10 @@ pub fn create_otel_log_exporter(
     } else {
         let mut builder = LogExporter::builder()
             .with_tonic()
-            .with_endpoint(config.grpc_endpoint())
             .with_protocol(Protocol::Grpc);
+        if let Some(url) = &target.url {
+            builder = builder.with_endpoint(url);
+        }
         if !resolved_headers.is_empty() {
             builder = builder.with_metadata(
                 grpc_metadata(&resolved_headers)
@@ -410,7 +623,7 @@ pub fn create_otel_log_exporter(
         message: e.to_string(),
     })?;
 
-    Ok(ReportingLogExporter::new(exporter, config.endpoint.clone()))
+    Ok(ReportingLogExporter::new(exporter, target.endpoint))
 }
 
 /// A log exporter that tells the operator, on stdout, when its endpoint stops
@@ -776,8 +989,14 @@ mod tests {
             collector.clone(),
             format!("{collector}/"),
         ] {
-            let exporter = create_http_exporter(&endpoint, headers.clone(), Temporality::Delta)
-                .unwrap_or_else(|e| panic!("HTTP exporter for {endpoint} should build: {e}"));
+            let target =
+                otlp_target_from(&log_config(endpoint.clone()), OtelSignal::Metrics, &|_| {
+                    None
+                })
+                .unwrap_or_else(|e| panic!("{endpoint} should resolve: {e}"));
+            let exporter =
+                create_http_exporter(target.url.as_deref(), headers.clone(), Temporality::Delta)
+                    .unwrap_or_else(|e| panic!("HTTP exporter for {endpoint} should build: {e}"));
             exporter
                 .export(&metrics)
                 .await
@@ -848,9 +1067,12 @@ mod tests {
             ("api-key".to_string(), "test-key".to_string()),
             ("x-custom-header".to_string(), "value".to_string()),
         ]);
-        let exporter =
-            create_grpc_exporter(&format!("http://{address}"), &headers, Temporality::Delta)
-                .expect("gRPC exporter with valid headers should build");
+        let exporter = create_grpc_exporter(
+            Some(&format!("http://{address}")),
+            &headers,
+            Temporality::Delta,
+        )
+        .expect("gRPC exporter with valid headers should build");
         exporter
             .export(&collected_metrics())
             .await
@@ -868,7 +1090,7 @@ mod tests {
     fn log_config(endpoint: String) -> OtelExporterConfig {
         OtelExporterConfig {
             enabled: true,
-            endpoint,
+            endpoint: Some(endpoint),
             push_interval: "60s".to_string(),
             metrics: vec![],
             headers: HashMap::new(),
@@ -1198,7 +1420,8 @@ mod tests {
         let _guard = rt.enter();
         // gRPC metadata keys must be lowercase ASCII
         let headers = HashMap::from([("Invalid Key With Spaces".to_string(), "value".to_string())]);
-        let result = create_grpc_exporter("http://localhost:4317", &headers, Temporality::Delta);
+        let result =
+            create_grpc_exporter(Some("http://localhost:4317"), &headers, Temporality::Delta);
         assert!(result.is_err());
         let err = result.expect_err("should fail with invalid metadata key");
         let msg = err.to_string();
@@ -1210,5 +1433,288 @@ mod tests {
             msg.contains("lowercase ASCII"),
             "Error should hint about lowercase ASCII: {msg}"
         );
+    }
+
+    fn target(
+        endpoint: Option<&str>,
+        signal: OtelSignal,
+        vars: &[(&str, &str)],
+    ) -> std::result::Result<OtlpTarget, String> {
+        let mut config = log_config(String::new());
+        config.endpoint = endpoint.map(str::to_string);
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect();
+        otlp_target_from(&config, signal, &|name| vars.get(name).cloned())
+    }
+
+    /// A Spicepod endpoint keeps its form-based protocol and URL rules, and the
+    /// standard variables never override it.
+    #[test]
+    fn test_otlp_target_spicepod_endpoint_unchanged() {
+        use OtelSignal::{Logs, Metrics};
+        use OtlpProtocol::{Grpc, Http};
+        let env = [
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://from-env:4318"),
+            (
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                "http://from-env:4318/v1/logs",
+            ),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+        ];
+        for (endpoint, signal, url, protocol) in [
+            ("otel-collector", Logs, "http://otel-collector:4317", Grpc),
+            (
+                "otel-collector:9090",
+                Metrics,
+                "http://otel-collector:9090",
+                Grpc,
+            ),
+            ("localhost:4317", Logs, "http://localhost:4317", Grpc),
+            (
+                "http://otel-collector:4318",
+                Logs,
+                "http://otel-collector:4318/v1/logs",
+                Http,
+            ),
+            (
+                "http://otel-collector:4318/",
+                Metrics,
+                "http://otel-collector:4318/v1/metrics",
+                Http,
+            ),
+            (
+                "http://otel-collector:4318/v1/metrics",
+                Logs,
+                "http://otel-collector:4318/v1/logs",
+                Http,
+            ),
+            (
+                "http://otel-collector:4318/v1/metrics",
+                Metrics,
+                "http://otel-collector:4318/v1/metrics",
+                Http,
+            ),
+            (
+                "http://otel-collector:4318/v1/metrics/",
+                Logs,
+                "http://otel-collector:4318/v1/logs",
+                Http,
+            ),
+            (
+                "https://otlp.example.com/otlp",
+                Logs,
+                "https://otlp.example.com/otlp/v1/logs",
+                Http,
+            ),
+            (
+                "https://otlp.example.com/otlp/v1/metrics?tenant=a",
+                Logs,
+                "https://otlp.example.com/otlp/v1/logs?tenant=a",
+                Http,
+            ),
+        ] {
+            assert_eq!(
+                target(Some(endpoint), signal, &env),
+                Ok(OtlpTarget {
+                    endpoint: endpoint.to_string(),
+                    url: Some(url.to_string()),
+                    protocol,
+                }),
+                "endpoint={endpoint} signal={signal:?}"
+            );
+        }
+    }
+
+    /// Without a Spicepod endpoint, `opentelemetry-otlp` resolves the address
+    /// (no URL is passed); the transport follows the protocol variables, the
+    /// signal's first, and defaults to `http/protobuf` as the specification does.
+    #[test]
+    fn test_otlp_target_from_standard_variables() {
+        use OtelSignal::{Logs, Metrics};
+        use OtlpProtocol::{Grpc, Http};
+        for (signal, vars, endpoint, protocol) in [
+            (
+                Logs,
+                vec![
+                    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4317"),
+                    ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
+                ],
+                "http://collector:4317",
+                Grpc,
+            ),
+            (
+                Logs,
+                vec![("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318")],
+                "http://collector:4318",
+                Http,
+            ),
+            (
+                Logs,
+                vec![
+                    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4317"),
+                    ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+                    ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "grpc"),
+                ],
+                "http://collector:4317",
+                Grpc,
+            ),
+            (
+                Logs,
+                vec![
+                    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://generic:4318"),
+                    (
+                        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                        "http://logs:4318/custom/path",
+                    ),
+                ],
+                "http://logs:4318/custom/path",
+                Http,
+            ),
+            (
+                Metrics,
+                vec![
+                    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://generic:4318"),
+                    (
+                        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                        "http://logs:4318/custom/path",
+                    ),
+                ],
+                "http://generic:4318",
+                Http,
+            ),
+            (
+                Logs,
+                vec![
+                    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://generic:4318"),
+                    ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", ""),
+                ],
+                "http://generic:4318",
+                Http,
+            ),
+        ] {
+            assert_eq!(
+                target(None, signal, &vars),
+                Ok(OtlpTarget {
+                    endpoint: endpoint.to_string(),
+                    url: None,
+                    protocol,
+                }),
+                "signal={signal:?} vars={vars:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_otlp_target_errors_name_the_fix() {
+        let docs = OTEL_EXPORTER_DOCS_URL;
+        let use_forms = "Use 'host:4317' for gRPC or 'http://host:4318' for HTTP in `endpoint`, or a URL such as 'http://host:4317' in `OTEL_EXPORTER_OTLP_ENDPOINT`.";
+        assert_eq!(
+            target(None, OtelSignal::Logs, &[]),
+            Err(format!(
+                "`runtime.telemetry.otel_exporter` has no collector address. Set `endpoint` to it ('host:4317' for gRPC, 'http://host:4318' for HTTP), or set `OTEL_EXPORTER_OTLP_ENDPOINT` to its URL. See: {docs}"
+            ))
+        );
+        assert_eq!(
+            target(
+                Some("${env:OTEL_EXPORTER_OTLP_ENDPOINT}"),
+                OtelSignal::Logs,
+                &[]
+            ),
+            Err(format!(
+                "`runtime.telemetry.otel_exporter.endpoint` is '${{env:OTEL_EXPORTER_OTLP_ENDPOINT}}', which is not a valid collector address (invalid uri character). {use_forms} To take the address from the environment, remove `endpoint` and set `OTEL_EXPORTER_OTLP_ENDPOINT`. See: {docs}"
+            ))
+        );
+        // A Spicepod `endpoint` is used as written, even when empty: the
+        // standard variables apply only when it is left out.
+        assert_eq!(
+            target(
+                Some(""),
+                OtelSignal::Logs,
+                &[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4317")]
+            ),
+            Err(format!(
+                "`runtime.telemetry.otel_exporter.endpoint` is '', which is not a valid collector address (expected an http:// or https:// URL with a host). {use_forms} To take the address from the environment, remove `endpoint` and set `OTEL_EXPORTER_OTLP_ENDPOINT`. See: {docs}"
+            ))
+        );
+        // The specification requires a URL in the variables.
+        assert_eq!(
+            target(
+                None,
+                OtelSignal::Metrics,
+                &[("OTEL_EXPORTER_OTLP_ENDPOINT", "collector:4317")]
+            ),
+            Err(format!(
+                "`OTEL_EXPORTER_OTLP_ENDPOINT` is 'collector:4317', which is not a valid collector address (expected an http:// or https:// URL with a host). {use_forms} See: {docs}"
+            ))
+        );
+        assert_eq!(
+            target(
+                None,
+                OtelSignal::Logs,
+                &[
+                    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+                    ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
+                ]
+            ),
+            Err(format!(
+                "`OTEL_EXPORTER_OTLP_PROTOCOL` is 'http/json', which Spice does not support. Use 'grpc' or 'http/protobuf'. See: {docs}"
+            ))
+        );
+    }
+
+    /// Only a missing address stops startup; a present but unusable one is
+    /// left to the exporter, which logs it and lets the runtime run.
+    #[test]
+    fn test_validate_exporter_rejects_only_a_missing_address() {
+        let config = |endpoint: Option<&str>, signals: Vec<OtelSignal>| {
+            let mut config = log_config(String::new());
+            config.endpoint = endpoint.map(str::to_string);
+            config.signals = signals;
+            config
+        };
+        let validate = |config: &OtelExporterConfig, vars: &[(&str, &str)]| {
+            let vars: HashMap<String, String> = vars
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect();
+            validate_exporter_from(config, &|name| vars.get(name).cloned())
+        };
+        let both = vec![OtelSignal::Metrics, OtelSignal::Logs];
+        let logs_only = [(
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+            "http://logs:4318/v1/logs",
+        )];
+
+        assert_eq!(
+            validate(&config(None, both.clone()), &[]),
+            Err(no_address_message())
+        );
+        assert_eq!(
+            validate(&config(None, both.clone()), &logs_only),
+            Err(no_address_message())
+        );
+        assert_eq!(
+            validate(&config(None, vec![OtelSignal::Logs]), &logs_only),
+            Ok(())
+        );
+        assert_eq!(
+            validate(
+                &config(None, both.clone()),
+                &[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4318")]
+            ),
+            Ok(())
+        );
+        for present in ["", "${env:OTEL_EXPORTER_OTLP_ENDPOINT}", "collector:4317"] {
+            assert_eq!(
+                validate(&config(Some(present), both.clone()), &[]),
+                Ok(()),
+                "{present}"
+            );
+        }
+        let mut disabled = config(None, both);
+        disabled.enabled = false;
+        assert_eq!(validate(&disabled, &[]), Ok(()));
     }
 }

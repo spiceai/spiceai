@@ -121,6 +121,7 @@ use podswatcher::PodsWatcher;
 use runtime::cluster::ResolvedClusterConfig;
 use runtime::config::{ClusterRole, Role};
 use runtime::datafusion::DataFusion;
+use runtime::otel_push_exporter::otlp_target;
 use runtime::spice_metrics;
 use runtime::{Runtime, auth::EndpointAuth, extension::ExtensionFactory};
 use runtime_async::ManagedTokioRuntime;
@@ -229,6 +230,9 @@ pub enum Error {
         "Both `runtime.allowed_hosts` and the deprecated `runtime.mcp.allowed_hosts` are set. Remove `runtime.mcp.allowed_hosts`; `runtime.allowed_hosts` applies to `/v1/mcp` as well. See https://spiceai.org/docs/reference/spicepod/runtime#allowed_hosts"
     ))]
     BothAllowedHostsSet,
+
+    #[snafu(display("{message}"))]
+    InvalidOtelExporter { message: String },
 
     #[snafu(display("Unable to initialize tracing: {source}"))]
     UnableToInitializeTracing {
@@ -503,6 +507,10 @@ pub async fn run(
         let config = runtime_config
             .map(|rt| rt.telemetry.clone())
             .unwrap_or_default();
+        if let Some(exporter) = &config.otel_exporter {
+            runtime::otel_push_exporter::validate_exporter(exporter)
+                .map_err(|message| Error::InvalidOtelExporter { message })?;
+        }
         let _ = telemetry_config.set(config);
     }
 
@@ -1658,7 +1666,7 @@ fn exporter_resource(attributes: Vec<KeyValue>) -> Resource {
     Resource::builder().with_attributes(resolved).build()
 }
 
-/// Starts exporting logs to `exporter.endpoint` and reports the outcome.
+/// Starts exporting logs to the collector `exporter` names and reports the outcome.
 ///
 /// A failure is logged and leaves logging on stdout only: the runtime starts
 /// either way, as it does when the metrics exporter cannot start.
@@ -1672,12 +1680,13 @@ async fn start_otel_logs(
     let resource = exporter_resource(telemetry_properties(properties));
     match otel_logs::start(sink, exporter, headers, resource) {
         Ok(()) => {
-            let protocol = if exporter.is_http() { "http" } else { "grpc" };
-            tracing::info!(
-                endpoint = %redact::redact_url_credentials(&exporter.endpoint),
-                protocol = protocol,
-                "OTEL logs exporter enabled"
-            );
+            if let Ok(target) = otlp_target(exporter, OtelSignal::Logs) {
+                tracing::info!(
+                    endpoint = %redact::redact_url_credentials(&target.endpoint),
+                    protocol = target.protocol.as_str(),
+                    "OTEL logs exporter enabled"
+                );
+            }
         }
         Err(e) => tracing::error!("Failed to initialize OTEL logs exporter: {e}"),
     }
@@ -1809,14 +1818,15 @@ fn init_metrics(
         match create_otel_reader(config, resolved_otel_headers) {
             Ok(otel_reader) => {
                 provider_builder = provider_builder.with_reader(otel_reader);
-                let protocol = if config.is_http() { "http" } else { "grpc" };
-                tracing::info!(
-                    endpoint = %redact::redact_url_credentials(&config.endpoint),
-                    protocol = protocol,
-                    push_interval = %config.push_interval,
-                    temporality = ?config.temporality,
-                    "OTEL metrics exporter enabled"
-                );
+                if let Ok(target) = otlp_target(config, OtelSignal::Metrics) {
+                    tracing::info!(
+                        endpoint = %redact::redact_url_credentials(&target.endpoint),
+                        protocol = target.protocol.as_str(),
+                        push_interval = %config.push_interval,
+                        temporality = ?config.temporality,
+                        "OTEL metrics exporter enabled"
+                    );
+                }
             }
             Err(e) => {
                 tracing::error!("Failed to initialize OTEL metrics exporter: {e}");

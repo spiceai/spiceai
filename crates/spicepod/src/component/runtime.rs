@@ -476,6 +476,9 @@ pub enum OtelTemporality {
 /// - **HTTP**: When endpoint has `http://` or `https://` scheme, or contains `/v1/metrics`
 /// - **gRPC**: When endpoint is just a hostname and optional port (defaults to 4317)
 ///
+/// Without `endpoint`, the standard `OTEL_EXPORTER_OTLP_*` environment
+/// variables supply the address and protocol.
+///
 /// `signals` chooses what is sent, and defaults to metrics only.
 ///
 /// # Examples
@@ -522,7 +525,11 @@ pub struct OtelExporterConfig {
     ///
     /// For gRPC: use hostname with optional port (e.g., `otel-collector` or `localhost:4317`)
     /// For HTTP: use full URL (e.g., `http://localhost:4318/v1/metrics`)
-    pub endpoint: String,
+    ///
+    /// When omitted, the address comes from `OTEL_EXPORTER_OTLP_{SIGNAL}_ENDPOINT`,
+    /// then `OTEL_EXPORTER_OTLP_ENDPOINT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
 
     /// How often to push metrics to the collector (e.g., "30s", "1m", "5m")
     #[serde(default = "default_otel_push_interval")]
@@ -559,21 +566,6 @@ pub struct OtelExporterConfig {
 }
 
 impl OtelExporterConfig {
-    /// Returns true if the endpoint is configured for HTTP protocol.
-    ///
-    /// HTTP is used when:
-    /// - The endpoint has an `http://` or `https://` scheme
-    /// - The endpoint contains `/v1/metrics` path
-    ///
-    /// gRPC is used when the endpoint is just a hostname and optional port
-    /// (e.g., `localhost:4317` or `otel-collector`)
-    #[must_use]
-    pub fn is_http(&self) -> bool {
-        self.endpoint.starts_with("http://")
-            || self.endpoint.starts_with("https://")
-            || self.endpoint.contains("/v1/metrics")
-    }
-
     /// Whether this exporter sends `signal`.
     #[must_use]
     pub fn exports(&self, signal: OtelSignal) -> bool {
@@ -592,39 +584,6 @@ impl OtelExporterConfig {
             ));
         }
         Ok(())
-    }
-
-    /// The OTLP/HTTP URL that log records are sent to.
-    ///
-    /// `endpoint` is treated as the base URL the OTLP exporter specification
-    /// describes, and `/v1/logs` is appended to it. A trailing `/v1/metrics` —
-    /// the form this exporter has always accepted for metrics — is removed
-    /// first, so one endpoint serves both signals. A query string is kept.
-    #[must_use]
-    pub fn logs_http_endpoint(&self) -> String {
-        let endpoint = self.endpoint.as_str();
-        let (base, query) = endpoint
-            .find(['?', '#'])
-            .map_or((endpoint, ""), |at| endpoint.split_at(at));
-        let base = base.trim_end_matches('/');
-        let base = base
-            .strip_suffix("/v1/metrics")
-            .unwrap_or(base)
-            .trim_end_matches('/');
-        format!("{base}/v1/logs{query}")
-    }
-
-    /// Returns the endpoint formatted for gRPC use.
-    /// If no port is specified, defaults to 4317.
-    #[must_use]
-    pub fn grpc_endpoint(&self) -> String {
-        let endpoint = &self.endpoint;
-        // If it already has a port, use as-is with http:// prefix for tonic
-        if endpoint.contains(':') {
-            format!("http://{endpoint}")
-        } else {
-            format!("http://{endpoint}:4317")
-        }
     }
 
     /// Parses the push interval string into a Duration
@@ -3002,8 +2961,7 @@ datasets:
             .telemetry
             .otel_exporter
             .expect("otel_exporter should be present");
-        assert_eq!(otel_config.endpoint, "otel-collector:4317");
-        assert!(!otel_config.is_http()); // gRPC: bare hostname:port
+        assert_eq!(otel_config.endpoint.as_deref(), Some("otel-collector:4317"));
         assert_eq!(otel_config.push_interval, "30s");
     }
 
@@ -3022,8 +2980,10 @@ datasets:
             .telemetry
             .otel_exporter
             .expect("otel_exporter should be present");
-        assert_eq!(otel_config.endpoint, "http://localhost:4318/v1/metrics");
-        assert!(otel_config.is_http()); // HTTP: has http:// scheme
+        assert_eq!(
+            otel_config.endpoint.as_deref(),
+            Some("http://localhost:4318/v1/metrics")
+        );
         assert_eq!(otel_config.push_interval, "1m");
     }
 
@@ -3041,8 +3001,7 @@ datasets:
             .telemetry
             .otel_exporter
             .expect("otel_exporter should be present");
-        assert_eq!(otel_config.endpoint, "otel-collector");
-        assert!(!otel_config.is_http()); // gRPC: bare hostname
+        assert_eq!(otel_config.endpoint.as_deref(), Some("otel-collector"));
         assert_eq!(otel_config.push_interval, "60s"); // default
         assert_eq!(otel_config.temporality, OtelTemporality::Delta); // default
     }
@@ -3426,7 +3385,7 @@ datasets:
     fn test_otel_exporter_push_interval_duration_parsing() {
         let config = OtelExporterConfig {
             enabled: true,
-            endpoint: "otel-collector".to_string(),
+            endpoint: Some("otel-collector".to_string()),
             push_interval: "30s".to_string(),
             metrics: vec![],
             headers: HashMap::new(),
@@ -3440,7 +3399,7 @@ datasets:
 
         let config_minutes = OtelExporterConfig {
             enabled: true,
-            endpoint: "otel-collector".to_string(),
+            endpoint: Some("otel-collector".to_string()),
             push_interval: "5m".to_string(),
             metrics: vec![],
             headers: HashMap::new(),
@@ -3454,7 +3413,7 @@ datasets:
 
         let config_hours = OtelExporterConfig {
             enabled: true,
-            endpoint: "otel-collector".to_string(),
+            endpoint: Some("otel-collector".to_string()),
             push_interval: "1h".to_string(),
             metrics: vec![],
             headers: HashMap::new(),
@@ -3469,7 +3428,7 @@ datasets:
         // Sub-second intervals should also work
         let config_ms = OtelExporterConfig {
             enabled: true,
-            endpoint: "otel-collector".to_string(),
+            endpoint: Some("otel-collector".to_string()),
             push_interval: "500ms".to_string(),
             metrics: vec![],
             headers: HashMap::new(),
@@ -3486,7 +3445,7 @@ datasets:
     fn test_otel_exporter_push_interval_zero_fails() {
         let config = OtelExporterConfig {
             enabled: true,
-            endpoint: "otel-collector".to_string(),
+            endpoint: Some("otel-collector".to_string()),
             push_interval: "0s".to_string(),
             metrics: vec![],
             headers: HashMap::new(),
@@ -3505,7 +3464,7 @@ datasets:
     fn test_otel_exporter_push_interval_invalid_fails() {
         let config = OtelExporterConfig {
             enabled: true,
-            endpoint: "otel-collector".to_string(),
+            endpoint: Some("otel-collector".to_string()),
             push_interval: "invalid".to_string(),
             metrics: vec![],
             headers: HashMap::new(),
@@ -3533,108 +3492,6 @@ datasets:
         ";
         let runtime: Runtime = yaml::from_str(yaml).expect("Failed to parse Runtime");
         assert!(runtime.telemetry.otel_exporter.is_none());
-    }
-
-    #[test]
-    fn test_otel_exporter_is_http_detection() {
-        // gRPC: bare hostname
-        let grpc_bare = OtelExporterConfig {
-            enabled: true,
-            endpoint: "otel-collector".to_string(),
-            push_interval: "60s".to_string(),
-            metrics: vec![],
-            headers: HashMap::new(),
-            temporality: OtelTemporality::default(),
-            signals: default_otel_signals(),
-        };
-        assert!(!grpc_bare.is_http());
-
-        // gRPC: hostname with port
-        let grpc_port = OtelExporterConfig {
-            enabled: true,
-            endpoint: "otel-collector:4317".to_string(),
-            push_interval: "60s".to_string(),
-            metrics: vec![],
-            headers: HashMap::new(),
-            temporality: OtelTemporality::default(),
-            signals: default_otel_signals(),
-        };
-        assert!(!grpc_port.is_http());
-
-        // HTTP: http:// scheme
-        let http_scheme = OtelExporterConfig {
-            enabled: true,
-            endpoint: "http://localhost:4318".to_string(),
-            push_interval: "60s".to_string(),
-            metrics: vec![],
-            headers: HashMap::new(),
-            temporality: OtelTemporality::default(),
-            signals: default_otel_signals(),
-        };
-        assert!(http_scheme.is_http());
-
-        // HTTP: https:// scheme
-        let https_config = OtelExporterConfig {
-            enabled: true,
-            endpoint: "https://otel.example.com:4318".to_string(),
-            push_interval: "60s".to_string(),
-            metrics: vec![],
-            headers: HashMap::new(),
-            temporality: OtelTemporality::default(),
-            signals: default_otel_signals(),
-        };
-        assert!(https_config.is_http());
-
-        // HTTP: with /v1/metrics path
-        let http_path = OtelExporterConfig {
-            enabled: true,
-            endpoint: "http://localhost:4318/v1/metrics".to_string(),
-            push_interval: "60s".to_string(),
-            metrics: vec![],
-            headers: HashMap::new(),
-            temporality: OtelTemporality::default(),
-            signals: default_otel_signals(),
-        };
-        assert!(http_path.is_http());
-    }
-
-    #[test]
-    fn test_otel_exporter_grpc_endpoint() {
-        // Bare hostname gets default port 4317
-        let bare = OtelExporterConfig {
-            enabled: true,
-            endpoint: "otel-collector".to_string(),
-            push_interval: "60s".to_string(),
-            metrics: vec![],
-            headers: HashMap::new(),
-            temporality: OtelTemporality::default(),
-            signals: default_otel_signals(),
-        };
-        assert_eq!(bare.grpc_endpoint(), "http://otel-collector:4317");
-
-        // Hostname with port preserves port
-        let with_port = OtelExporterConfig {
-            enabled: true,
-            endpoint: "otel-collector:9090".to_string(),
-            push_interval: "60s".to_string(),
-            metrics: vec![],
-            headers: HashMap::new(),
-            temporality: OtelTemporality::default(),
-            signals: default_otel_signals(),
-        };
-        assert_eq!(with_port.grpc_endpoint(), "http://otel-collector:9090");
-
-        // localhost with port
-        let localhost = OtelExporterConfig {
-            enabled: true,
-            endpoint: "localhost:4317".to_string(),
-            push_interval: "60s".to_string(),
-            metrics: vec![],
-            headers: HashMap::new(),
-            temporality: OtelTemporality::default(),
-            signals: default_otel_signals(),
-        };
-        assert_eq!(localhost.grpc_endpoint(), "http://localhost:4317");
     }
 
     fn otel_exporter_from(yaml: &str) -> Result<OtelExporterConfig, String> {
@@ -3724,48 +3581,20 @@ datasets:
         );
     }
 
-    /// The logs URL follows the OTLP exporter specification's base-URL rule,
-    /// and also accepts the `/v1/metrics` URL this exporter documents for
-    /// metrics, so one endpoint serves both signals.
+    /// Without `endpoint` the exporter still parses, so the standard
+    /// `OTEL_EXPORTER_OTLP_*` variables can supply the address.
     #[test]
-    fn test_otel_exporter_logs_http_endpoint() {
-        for (endpoint, expected) in [
-            (
-                "http://otel-collector:4318",
-                "http://otel-collector:4318/v1/logs",
-            ),
-            (
-                "http://otel-collector:4318/",
-                "http://otel-collector:4318/v1/logs",
-            ),
-            (
-                "http://otel-collector:4318/v1/metrics",
-                "http://otel-collector:4318/v1/logs",
-            ),
-            (
-                "http://otel-collector:4318/v1/metrics/",
-                "http://otel-collector:4318/v1/logs",
-            ),
-            (
-                "https://otlp.example.com/otlp",
-                "https://otlp.example.com/otlp/v1/logs",
-            ),
-            (
-                "https://otlp.example.com/otlp/v1/metrics?tenant=a",
-                "https://otlp.example.com/otlp/v1/logs?tenant=a",
-            ),
-        ] {
-            let config = OtelExporterConfig {
-                enabled: true,
-                endpoint: endpoint.to_string(),
-                push_interval: "60s".to_string(),
-                metrics: vec![],
-                headers: HashMap::new(),
-                temporality: OtelTemporality::default(),
-                signals: vec![OtelSignal::Logs],
-            };
-            assert_eq!(config.logs_http_endpoint(), expected, "endpoint={endpoint}");
-        }
+    fn test_otel_exporter_endpoint_optional() {
+        let config = otel_exporter_from(
+            r"
+            telemetry:
+                otel_exporter:
+                    signals: [logs]
+        ",
+        )
+        .expect("an exporter without endpoint must parse");
+        assert_eq!(config.endpoint, None);
+        assert_eq!(config.signals, vec![OtelSignal::Logs]);
     }
 
     #[test]
@@ -3872,7 +3701,7 @@ datasets:
             .telemetry
             .otel_exporter
             .expect("otel_exporter should be present");
-        assert_eq!(otel_config.endpoint, "otel-collector:4317");
+        assert_eq!(otel_config.endpoint.as_deref(), Some("otel-collector:4317"));
         assert_eq!(otel_config.push_interval, "45s");
     }
 
@@ -3893,10 +3722,9 @@ datasets:
             .otel_exporter
             .expect("otel_exporter should be present");
         assert_eq!(
-            otel_config.endpoint,
-            "https://otel.datadoghq.com/v1/metrics"
+            otel_config.endpoint.as_deref(),
+            Some("https://otel.datadoghq.com/v1/metrics")
         );
-        assert!(otel_config.is_http());
         assert_eq!(otel_config.headers.len(), 2);
         assert_eq!(
             otel_config.headers.get("DD-API-KEY"),
