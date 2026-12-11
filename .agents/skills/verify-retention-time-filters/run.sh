@@ -16,16 +16,25 @@ SPICED_TZ=${SPICED_TZ:-Asia/Tokyo}
 [ -d /proc/self ] || command -v lsof >/dev/null 2>&1 || { echo "missing command: lsof (needed without /proc to check which process holds the HTTP port)"; exit 2; }
 W=$(mktemp -d /tmp/verify-retention-XXXX)
 # From here an exit runs cleanup, so one that comes early, such as a gen.py failure, leaves
-# no work dir behind. stop calls running, defined below, only once PID is set.
+# no work dir behind. stop and alive, below, act only once PID is set.
 PID=
+# Whether the spiced this script started has not exited, from bash's job table: bash lists
+# its child until it reaps it, so the pid cannot name another process, and a ps that fails
+# cannot make a running spiced look exited. Call it from this shell, not from $(...).
+alive() {
+  local p
+  [ -n "$PID" ] || return 1
+  for p in $(jobs -rp); do [ "$p" != "$PID" ] || return 0; done
+  return 1
+}
 stop() {
   [ -n "$PID" ] || return 0
-  running && kill -TERM "$PID" 2>/dev/null
-  for _ in $(seq 1 30); do running || break; sleep 1; done
-  running && kill -KILL "$PID" 2>/dev/null
-  for _ in $(seq 1 10); do running || break; sleep 1; done
+  alive && kill -TERM "$PID" 2>/dev/null
+  for _ in $(seq 1 30); do alive || break; sleep 1; done
+  alive && kill -KILL "$PID" 2>/dev/null
+  for _ in $(seq 1 10); do alive || break; sleep 1; done
   # One that outlives KILL (stuck in uninterruptible I/O) is not waited for without a bound.
-  if running; then echo "spiced pid $PID still runs 10 s after KILL, so the run fails; check it with ps -p $PID"; FAIL=1; return 1; fi
+  if alive; then echo "spiced pid $PID still runs 10 s after KILL, so the run fails; check it with ps -p $PID"; FAIL=1; return 1; fi
   wait "$PID" 2>/dev/null; PID=
 }
 # A run that started spiced and did not pass keeps the workdir its errors name, as KEEP=1
@@ -136,7 +145,7 @@ run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
   PID=$!; STARTED=1
   HOLD=; [ -z "$HELD" ] || on_signal "$HELD"
   while [ $SECONDS -lt $deadline ]; do
-    running || { echo "(spiced exited during startup: $dir/spiced.log)"; tail -5 "$dir/spiced.log"; stop; return 1; }
+    alive || { echo "(spiced exited during startup: $dir/spiced.log)"; tail -5 "$dir/spiced.log"; stop; return 1; }
     if grep -qE "HTTP listening on 127\.0\.0\.1:$HP([^0-9]|\$)" "$dir/spiced.log"; then
       # Ready only on a whole response (curl exits 0): status 200 and body `ready`.
       code=$(curl -q --noproxy '*' -s -w '\n%{http_code}' --max-time 2 127.0.0.1:$HP/v1/ready) || code="incomplete"

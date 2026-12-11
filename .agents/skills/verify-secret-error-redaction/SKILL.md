@@ -66,7 +66,7 @@ Never `pkill -f`. Teardown is `cleanup`.
   --spiced target/debug/spiced
 ```
 
-Doctor requires the pid/identity still match, that pid to hold the listening socket on `--http` (`/proc/net/tcp` on Linux, `lsof` on macOS), `/health` reachable, and `GET /v1/datasets?status=true` listing `nation` with a non-empty `error_message`. `launch` checks the socket once `/health` answers and after the error appears, and `drive` before and after it reads the status and after it scans the log, each time requiring the process `drive` started with; a `drive` that fails the last check writes `rejected=` to `$LABEL-summary.txt` and exits 1. `--http` must be one IPv4 address and port.
+Doctor requires the pid/identity still match, that pid to hold the listening socket on `--http` (`/proc/net/tcp` on Linux, `lsof` on macOS), `/health` reachable, and `GET /v1/datasets?status=true` listing `nation` with a non-empty `error_message`. `launch` checks the socket once `/health` answers and after the error appears, and `drive` before and after it reads the status and after it scans the log, each time requiring the process `drive` started with; a `drive` that fails the last check writes `rejected=` to `$EVIDENCE_DIR/$LABEL/summary.txt` and exits 1. `--http` must be one IPv4 address and port.
 
 ### 3. Drive
 

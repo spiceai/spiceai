@@ -781,12 +781,46 @@ release_signals() {
   [[ -z "$SIGNAL_STATUS" ]] || on_signal "$SIGNAL_STATUS"
 }
 
+# Pids whose parent is $1: from /proc/<pid>/stat (the field after comm's last `)` is the
+# state, then the parent pid), or from ps without procfs.
+children_of() {
+  local parent="$1" d line rest
+  if [[ ! -d /proc/self ]]; then
+    LC_ALL=C ps -A -o pid= -o ppid= 2>/dev/null | awk -v p="$parent" '$2 == p {print $1}' || true
+    return 0
+  fi
+  for d in /proc/[0-9]*; do
+    line=""
+    { read -r line <"$d/stat"; } 2>/dev/null || true
+    rest="${line##*) }"
+    [[ -n "$line" && "$rest" != "$line" ]] || continue
+    set -- $rest
+    [[ "${2:-}" != "$parent" ]] || echo "${d#/proc/}"
+  done
+}
+# Sends KILL to the side $1 (this shell's unreaped child) and every process under it, and
+# prints their pids. Each is stopped (SIGSTOP) before its children are listed, and KILL goes
+# to children before their parents: a stopped parent cannot reap a child, so each pid
+# signalled still names the process that was listed.
+kill_side_tree() {
+  local todo="$1" all="" p c
+  while [[ -n "$todo" ]]; do
+    p="${todo%% *}"
+    if [[ "$todo" == *" "* ]]; then todo="${todo#* }"; else todo=""; fi
+    kill -STOP "$p" 2>/dev/null || continue
+    all="${p}${all:+ ${all}}"
+    for c in $(children_of "$p"); do todo="${todo:+${todo} }${c}"; done
+  done
+  [[ -z "$all" ]] || kill -KILL $all 2>/dev/null || true
+  echo "$all"
+}
 # Waits for the side running in the background as SIDE_PID, with work directory $1, and
-# returns its status; after a signal, for at most SIDE_STOP_SECONDS: a side still running
-# then is stopped or blocked, and is left, with its work directory, to the user. It polls
-# rather than blocking in wait, because a signal that lands between a check and a wait
-# would leave that wait blocked with no deadline. A signal to the whole process group may
-# kill the sleep, which only ends that poll early.
+# returns its status; after a signal, for at most SIDE_STOP_SECONDS. A side still running
+# then is stopped or blocked: it and every process under it get KILL, so none of them
+# keeps running or holds compare's output open, and its run files are left to cleanup. It
+# polls rather than blocking in wait, because a signal that lands between a check and a
+# wait would leave that wait blocked with no deadline. A signal to the whole process group
+# may kill the sleep, which only ends that poll early.
 wait_side() {
   local work="$1" rc deadline=""
   SIDE_STARTING=""
@@ -798,7 +832,15 @@ wait_side() {
     fi
     deadline="${deadline:-$((SECONDS + SIDE_STOP_SECONDS))}"
     if (( SECONDS >= deadline )); then
-      echo "error: the side in ${work} (pid ${SIDE_PID}) still runs ${SIDE_STOP_SECONDS} s after the signal, so compare exits without it, and what it launched may still run; check it with ps -p ${SIDE_PID}, and once it has exited, run cleanup --work ${work}" >&2
+      # compare exits now, so nothing may interrupt this.
+      trap '' TERM INT
+      local killed i left=" It still runs 5 s after KILL: check it with ps -p ${SIDE_PID}."
+      killed="$(kill_side_tree "$SIDE_PID")"
+      for i in 1 2 3 4 5 6 7 8 9 10; do
+        own_unreaped_child "$SIDE_PID" || { left=""; wait "$SIDE_PID" 2>/dev/null || true; break; }
+        sleep 0.5
+      done
+      echo "error: the side in ${work} (pid ${SIDE_PID}) still ran ${SIDE_STOP_SECONDS} s after the signal, so compare sent KILL to it and every process under it (pids ${killed:-none found}) and exits.${left} Its run files stay in ${work}: run cleanup --work ${work}, which stops anything it launched that still runs and removes them" >&2
       exit "$SIGNAL_STATUS"
     fi
     sleep 0.2 || true
@@ -905,6 +947,14 @@ cmd_cleanup() {
     IFS=$'\t' read -r pid _ <"$identf" || true
     [[ "$pid" =~ ^[0-9]+$ ]] || \
       die "${identf} names no pid, so cleanup cannot tell whether a spiced from the launch still runs; its run files stay in ${WORK}. Such a spiced holds $(logfile) open: find it with lsof $(logfile), stop it, and remove ${identf}"
+  fi
+  # Both records come from one launch, so they name one pid. When they do not, either may
+  # name the launched spiced, so neither one's state can show that it exited.
+  if [[ -f "$pf" && -f "$identf" ]]; then
+    local id_pid=""
+    IFS=$'\t' read -r id_pid _ <"$identf" || true
+    [[ "$id_pid" == "$pid" ]] || \
+      die "${pf} names pid ${pid} but ${identf} names ${id_pid:-no pid}, so cleanup cannot tell which process the launch started; its run files stay in ${WORK}. Check pid ${pid}${id_pid:+ and pid ${id_pid}} with ps -p, stop the spiced launched there, and remove both files"
   fi
   if [[ -n "$pid" ]]; then
     if process_is_stopped "$pid"; then
