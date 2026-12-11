@@ -138,8 +138,9 @@ impl Slots {
     /// Waits for `n` slots (all of them when `n` is more than there are),
     /// counting the time they are held toward each of `busy`.
     async fn take(&self, n: u32, busy: &[Arc<Busy>]) -> Result<Held> {
+        let n = n.clamp(1, self.size);
         let permit = Arc::clone(&self.semaphore)
-            .acquire_many_owned(n.clamp(1, self.size))
+            .acquire_many_owned(n)
             .await
             .context("the --jobs budget was closed")?;
         for b in busy {
@@ -148,6 +149,8 @@ impl Slots {
         Ok(Held {
             _permit: permit,
             busy: busy.to_vec(),
+            n,
+            size: self.size,
         })
     }
 }
@@ -225,6 +228,16 @@ impl ComboSlots<'_> {
 struct Held {
     _permit: tokio::sync::OwnedSemaphorePermit,
     busy: Vec<Arc<Busy>>,
+    /// How many slots it holds, of the budget's `size`.
+    n: u32,
+    size: u32,
+}
+
+impl Held {
+    /// Whether these slots are enough for what `take(want)` would hold.
+    fn covers(&self, want: u32) -> bool {
+        self.n >= want.clamp(1, self.size)
+    }
 }
 
 impl Drop for Held {
@@ -235,11 +248,14 @@ impl Drop for Held {
     }
 }
 
-/// The `spiced` processes one instance of `variant` runs at once: itself, its
-/// executors on a cluster, and its sidecar.
+/// The `spiced` processes one instance of `variant` can run at once: itself,
+/// its executors on a cluster (spares included, which `add-executor` starts
+/// while the instance holds its slots), and its sidecar.
 fn instance_weight(script: &Script, variant: &VariantSpec, options: &Options) -> u32 {
     let executors = if runs_cluster(script, variant, options) {
-        script.cluster_of(variant).map_or(1, |c| c.executors)
+        script
+            .cluster_of(variant)
+            .map_or(1, |c| c.executors + c.spare)
     } else {
         usize::from(script.defaults.executor_args.is_some())
     };
@@ -928,8 +944,10 @@ async fn run_combination(
         }
     }
     // Each instance holds its own variant's slots, all of them at once in
-    // lockstep. In an independent run the first instance, of the first
-    // variant (`create_instances` order), takes its slots before it exists.
+    // lockstep. In an independent run the slots of the first variant
+    // (`create_instances` order) are taken before any instance exists; when
+    // that variant is skipped, the first instance created gives them back and
+    // waits for its own if they are too few (`run_independent`).
     let weights = combo_instance_weights(script, options, combo);
     let targets = u32::try_from(options.targets.len()).unwrap_or(u32::MAX);
     let all_weight = weights
@@ -1806,14 +1824,21 @@ fn sidecar_spicepod(
     let mut spicepod = if let Some(spicepod) = &spec.spicepod {
         template::substitute(spicepod, context)?
     } else {
-        let set = |pointer: &str| upstream.pointer(pointer).is_some_and(|v| !v.is_null());
+        // As `spiced` reads them: TLS only when `tls.enabled` is true, and an
+        // API key only when `auth.api-key` is present and not disabled.
+        let tls = upstream.pointer("/runtime/tls/enabled") == Some(&Value::Bool(true));
+        let api_key = ["/runtime/auth/api-key", "/runtime/auth/api_key"]
+            .iter()
+            .filter_map(|pointer| upstream.pointer(pointer))
+            .find(|v| !v.is_null());
+        let auth = api_key.is_some_and(|k| k.get("enabled") != Some(&Value::Bool(false)));
         ensure!(
-            !upstream_tls && !set("/runtime/tls"),
+            !upstream_tls && !tls,
             "the upstream serves TLS, which a sidecar spicepod made from its datasets does not trust; write `sidecar.spicepod`"
         );
         ensure!(
-            upstream_api_key.is_some() || !set("/runtime/auth"),
-            "the upstream's spicepod sets `runtime.auth` but the runner has no key for it, so a sidecar spicepod made from its datasets could not read them; set `defaults.api-key` or write `sidecar.spicepod`"
+            upstream_api_key.is_some() || !auth,
+            "the upstream's spicepod enables `runtime.auth.api-key` but the runner has no key for it, so a sidecar spicepod made from its datasets could not read them; set `defaults.api-key` or write `sidecar.spicepod`"
         );
         upstream_mirror(upstream, context, upstream_api_key)?
     };
@@ -1969,7 +1994,12 @@ async fn run_independent(
 ) {
     let mut first_permit = Some(first_permit);
     let jobs = instances.iter_mut().map(|instance| {
-        let held = first_permit.take();
+        // Slots taken for a variant that was skipped may be too few for the
+        // instance that runs in its place. It gives them back before waiting,
+        // so it never holds some slots while it waits for more.
+        let held = first_permit
+            .take()
+            .filter(|permit| permit.covers(instance.weight));
         buffered(async move {
             let mut part = Report::default();
             let _permit = match held {
@@ -2754,9 +2784,21 @@ steps: [{ start: {} }]
         let refused = sidecar_spicepod(&spec, &context, &auth, None, false)
             .expect_err("auth without a key is refused");
         assert!(
-            format!("{refused:#}").contains("`runtime.auth`"),
+            format!("{refused:#}").contains("`runtime.auth.api-key`"),
             "{refused:#}"
         );
+        let default_on = pod(json!({ "auth": { "api_key": { "keys": ["k"] } } }));
+        sidecar_spicepod(&spec, &context, &default_on, None, false)
+            .expect_err("an API key is enabled unless it says otherwise");
+        // What `spiced` serves without TLS or a key is mirrored as is.
+        for runtime in [
+            json!({ "tls": { "enabled": false } }),
+            json!({ "auth": {} }),
+            json!({ "auth": { "api-key": { "enabled": false, "keys": [] } } }),
+        ] {
+            sidecar_spicepod(&spec, &context, &pod(runtime.clone()), None, false)
+                .unwrap_or_else(|e| panic!("{runtime} needs neither TLS nor a key: {e:#}"));
+        }
         let made = sidecar_spicepod(&spec, &context, &auth, Some("k"), false)
             .expect("auth with the runner's key is mirrored");
         assert!(made.contains("spiceai_api_key: k"), "{made}");
