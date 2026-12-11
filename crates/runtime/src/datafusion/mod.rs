@@ -3652,27 +3652,40 @@ impl DataFusion {
         // queued. An append that finds it free with appends queued goes behind
         // them, and writes them before its own, so it never overtakes an earlier
         // append of the same key.
-        let mut turn = match queue.try_take_turn() {
-            Some(append_coalescer::FreeTurn::Idle(turn)) => {
-                let result = self
-                    .insert_alone(table_provider, schema, data, overwrite)
-                    .await;
-                drop(turn);
-                drop(rebind_guard);
-                return result
-                    .map(|()| Written::Alone)
-                    .map_err(|failure| insert_error(table_reference, failure));
+        //
+        // An append that does not find the turn idle is measured first, holding
+        // no turn, and then looks for the turn again and queues with no wait in
+        // between: so appends queue in the order they found the turn, and no
+        // write of the dataset waits on a measurement.
+        let mut measured = None;
+        let (mut turn, measured) = loop {
+            let turn = match queue.try_take_turn() {
+                Some(append_coalescer::FreeTurn::Idle(turn)) => {
+                    let result = self
+                        .insert_alone(table_provider, schema, data, overwrite)
+                        .await;
+                    drop(turn);
+                    drop(rebind_guard);
+                    return result
+                        .map(|()| Written::Alone)
+                        .map_err(|failure| insert_error(table_reference, failure));
+                }
+                Some(append_coalescer::FreeTurn::Behind(turn)) => Some(turn),
+                None => None,
+            };
+            if let Some(measured) = measured.take() {
+                break (turn, measured);
             }
-            Some(append_coalescer::FreeTurn::Behind(turn)) => Some(turn),
-            None => None,
+            drop(turn);
+            // The schema the table writes now: an in-place schema change keeps
+            // the provider, so the one registration saw may be out of date.
+            measured =
+                Some(measure_append(Arc::clone(&grouping), table_provider.schema(), data).await);
         };
 
         // An append too large to share a write, or with rows the accelerator
         // refuses, is still queued, in a group of its own, so that it too keeps
         // its place behind earlier appends.
-        // The schema the table writes now: an in-place schema change keeps the
-        // provider, so the one registration saw may be out of date.
-        let measured = measure_append(grouping, table_provider.schema(), data).await;
         let mut queued = queue.enqueue(
             table_reference.clone(),
             Arc::clone(table_provider),
@@ -8394,9 +8407,19 @@ async fn measure_append(
     table: SchemaRef,
     data: &Arc<Vec<RecordBatch>>,
 ) -> append_coalescer::MeasuredAppend {
+    measure_append_with(grouping, table, data, rayon::spawn).await
+}
+
+/// [`measure_append`], running its job with `spawn`.
+async fn measure_append_with(
+    grouping: Arc<AppendGrouping>,
+    table: SchemaRef,
+    data: &Arc<Vec<RecordBatch>>,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
+) -> append_coalescer::MeasuredAppend {
     let rows = Arc::downgrade(data);
     let (send, receive) = tokio::sync::oneshot::channel();
-    rayon::spawn(move || {
+    spawn(Box::new(move || {
         if send.is_closed() {
             return;
         }
@@ -8410,7 +8433,7 @@ async fn measure_append(
         // The receiver is gone only when the append was cancelled; nothing
         // waits for its keys.
         let _ = send.send(measured);
-    });
+    }));
     match receive.await {
         Ok(Ok(measured)) => measured,
         Ok(Err(_)) | Err(_) => append_coalescer::MeasuredAppend {
@@ -9303,19 +9326,7 @@ mod tests {
     /// no work once it runs.
     #[test]
     fn a_cancelled_append_leaves_no_rows_with_its_waiting_job() {
-        let threads = rayon::current_num_threads();
-        let gate = Arc::new(parking_lot::RwLock::new(()));
-        let held = gate.write();
-        let started = Arc::new(std::sync::Barrier::new(threads + 1));
-        for _ in 0..threads {
-            let gate = Arc::clone(&gate);
-            let started = Arc::clone(&started);
-            rayon::spawn(move || {
-                started.wait();
-                drop(gate.read());
-            });
-        }
-        started.wait();
+        let jobs = parking_lot::Mutex::new(Vec::<Box<dyn FnOnce() + Send>>::new());
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
         let data = Arc::new(vec![
             RecordBatch::try_new(
@@ -9330,19 +9341,24 @@ mod tests {
             non_null: Arc::from([]),
             partition_key: Arc::from([]),
         });
-        let mut measuring = Box::pin(measure_append(grouping, schema, &data));
+        let mut measuring = Box::pin(measure_append_with(grouping, schema, &data, |job| {
+            jobs.lock().push(job);
+        }));
         assert!(
             futures::FutureExt::now_or_never(&mut measuring).is_none(),
-            "premise: the job waits for a CPU thread"
+            "premise: the append waits for its job"
         );
         drop(measuring);
         drop(data);
-        let kept = rows.upgrade().is_some();
-        drop(held);
         assert!(
-            !kept,
+            rows.upgrade().is_none(),
             "the cancelled append's rows are freed while its job waits"
         );
+        let jobs = jobs.into_inner();
+        assert_eq!(jobs.len(), 1, "premise: the append queued one job");
+        for job in jobs {
+            job();
+        }
     }
 
     /// The dataset's source is named without the credentials its URL carries.

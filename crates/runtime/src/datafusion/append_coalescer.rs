@@ -414,18 +414,37 @@ fn same_provider(a: &Arc<dyn TableProvider>, b: &Arc<dyn TableProvider>) -> bool
 
 /// The key values `data` brings to a group, with its size as written, counted
 /// once for both: [`RowKeys::Alone`] when it is too large to share a write or
-/// [`member_keys`] finds rows it cannot group.
+/// [`member_keys`] finds rows it cannot group. It is sized as the accelerator
+/// writes it to `table` ([`as_written`]), so a column the table widens counts
+/// at its width and one the append lacks as the nulls written for it. An
+/// append written alone before it is sized, because it has more rows than a
+/// member may bring or a batch does not convert, is counted larger than any
+/// group, which it never joins.
 pub(crate) fn measure_append(
     grouping: &AppendGrouping,
     table: &Schema,
     data: &[RecordBatch],
 ) -> MeasuredAppend {
+    let alone = || MeasuredAppend {
+        keys: RowKeys::Alone,
+        bytes: usize::MAX,
+    };
     let rows: usize = data.iter().map(RecordBatch::num_rows).sum();
-    let bytes = append_bytes(data);
-    let keys = if rows > MEMBER_MAX_ROWS || bytes > MEMBER_MAX_BYTES {
+    if rows > MEMBER_MAX_ROWS {
+        return alone();
+    }
+    let Some(written) = data
+        .iter()
+        .map(|batch| as_written(table, batch))
+        .collect::<Option<Vec<RecordBatch>>>()
+    else {
+        return alone();
+    };
+    let bytes = append_bytes(&written);
+    let keys = if bytes > MEMBER_MAX_BYTES {
         RowKeys::Alone
     } else {
-        member_keys(grouping, table, data).unwrap_or(RowKeys::Alone)
+        member_keys(grouping, &written).unwrap_or(RowKeys::Alone)
     };
     MeasuredAppend { keys, bytes }
 }
@@ -441,11 +460,7 @@ pub(crate) fn measure_append(
 /// key column is dictionary-encoded, whose values encoding the key copies once
 /// per row, past what [`append_bytes`] counts. The keys are read from the rows
 /// as written.
-fn member_keys(grouping: &AppendGrouping, table: &Schema, data: &[RecordBatch]) -> Option<RowKeys> {
-    let data = data
-        .iter()
-        .map(|batch| as_written(table, batch))
-        .collect::<Option<Vec<RecordBatch>>>()?;
+fn member_keys(grouping: &AppendGrouping, data: &[RecordBatch]) -> Option<RowKeys> {
     let Some(schema) = data.first().map(RecordBatch::schema) else {
         return Some(if grouping.key.is_empty() {
             RowKeys::Unkeyed
@@ -457,7 +472,6 @@ fn member_keys(grouping: &AppendGrouping, table: &Schema, data: &[RecordBatch]) 
     if data.iter().any(|batch| batch.schema() != *schema) {
         return None;
     }
-    let data = data.as_slice();
     let non_null = grouping
         .non_null
         .iter()
@@ -530,29 +544,88 @@ pub(crate) fn append_bytes(data: &[RecordBatch]) -> usize {
 }
 
 /// The bytes of the string or binary values `column` holds as views, in it or
-/// in a struct, list, map or other array it nests them in, counted once per row
-/// that holds them; zero when it holds none. A list or map is counted for every
-/// value its child holds, which for a sliced one can be more than its rows
-/// hold, so an append is counted larger than it is, never smaller.
+/// in a struct, list, map, dictionary or other array it nests them in, counted
+/// once per row that holds them; zero when it holds none. A list or map counts
+/// the values its rows cover; a union, list view or run-end encoded array every
+/// value its children hold, once.
 fn view_value_bytes(column: &ArrayRef) -> usize {
     use arrow::array::AsArray;
     use arrow::datatypes::DataType;
+    if !holds_views(column.data_type()) {
+        return 0;
+    }
     let lengths = match column.data_type() {
         DataType::Utf8View => column.as_string_view().lengths().map(u64::from).sum(),
         DataType::BinaryView => column.as_binary_view().lengths().map(u64::from).sum(),
-        nested if holds_views(nested) => column
+        DataType::Struct(_) => columns_view_bytes(column.as_struct().columns()),
+        DataType::List(_) => {
+            let list = column.as_list::<i32>();
+            let (start, len) = offset_range(list.value_offsets());
+            sized(view_value_bytes(&list.values().slice(start, len)))
+        }
+        DataType::LargeList(_) => {
+            let list = column.as_list::<i64>();
+            let (start, len) = offset_range(list.value_offsets());
+            sized(view_value_bytes(&list.values().slice(start, len)))
+        }
+        DataType::FixedSizeList(_, _) => {
+            sized(view_value_bytes(column.as_fixed_size_list().values()))
+        }
+        DataType::Map(_, _) => {
+            let map = column.as_map();
+            let (start, len) = offset_range(map.value_offsets());
+            columns_view_bytes(map.entries().slice(start, len).columns())
+        }
+        DataType::Dictionary(_, _) => dictionary_view_bytes(column.as_any_dictionary()),
+        // Unions, list views and run-end encoded arrays: every value their
+        // children hold, once.
+        _ => column
             .to_data()
             .child_data()
             .iter()
-            .filter(|child| holds_views(child.data_type()))
-            .map(|child| {
-                let child = arrow::array::make_array(child.clone());
-                u64::try_from(view_value_bytes(&child)).unwrap_or(u64::MAX)
-            })
+            .map(|child| sized(view_value_bytes(&arrow::array::make_array(child.clone()))))
             .fold(0, u64::saturating_add),
-        _ => 0_u64,
     };
     usize::try_from(lengths).unwrap_or(usize::MAX)
+}
+
+/// [`view_value_bytes`] of each of `columns`, summed.
+fn columns_view_bytes(columns: &[ArrayRef]) -> u64 {
+    columns
+        .iter()
+        .map(|column| sized(view_value_bytes(column)))
+        .fold(0, u64::saturating_add)
+}
+
+/// [`view_value_bytes`] of a dictionary, counted once per row that holds its
+/// values: a string or binary value once for each key that points at it, and
+/// nested values once each.
+fn dictionary_view_bytes(dictionary: &dyn arrow::array::AnyDictionaryArray) -> u64 {
+    use arrow::array::AsArray;
+    use arrow::datatypes::DataType;
+    let values = dictionary.values();
+    let lengths: Vec<u32> = match values.data_type() {
+        DataType::Utf8View => values.as_string_view().lengths().collect(),
+        DataType::BinaryView => values.as_binary_view().lengths().collect(),
+        _ => return sized(view_value_bytes(values)),
+    };
+    dictionary
+        .normalized_keys()
+        .into_iter()
+        .map(|key| lengths.get(key).copied().map_or(0, u64::from))
+        .fold(0, u64::saturating_add)
+}
+
+/// The start and length of the child values a list's or map's offsets cover.
+fn offset_range<O: arrow::array::OffsetSizeTrait>(offsets: &[O]) -> (usize, usize) {
+    let bound = |offset: Option<&O>| offset.and_then(|offset| offset.to_usize()).unwrap_or(0);
+    let start = bound(offsets.first());
+    (start, bound(offsets.last()).saturating_sub(start))
+}
+
+/// `bytes` as a `u64`, saturating.
+fn sized(bytes: usize) -> u64 {
+    u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
 /// Whether `data_type` holds strings or binary values as views, at any depth.
@@ -597,10 +670,19 @@ fn as_written(table: &Schema, batch: &RecordBatch) -> Option<RecordBatch> {
     let mut columns = Vec::with_capacity(table.fields().len());
     for field in table.fields() {
         let Some(column) = batch.column_by_name(field.name()) else {
-            if field.is_nullable() {
-                continue;
+            if !field.is_nullable() {
+                return None;
             }
-            return None;
+            fields.push(arrow::datatypes::Field::new(
+                field.name(),
+                field.data_type().clone(),
+                true,
+            ));
+            columns.push(arrow::array::new_null_array(
+                field.data_type(),
+                batch.num_rows(),
+            ));
+            continue;
         };
         if !field.is_nullable() && column.null_count() > 0 {
             return None;
@@ -902,17 +984,23 @@ mod tests {
         );
     }
 
-    /// Views nested in a struct, a list or a map are counted at their size as
-    /// written too: an append whose nested strings, laid out as the table
-    /// stores them, exceed its share of a group is written alone, as one whose
-    /// top-level strings do, and one whose nested strings fit joins a group.
+    /// Views nested in a struct, a list, a map or a dictionary are counted at
+    /// their size as written too, once per row that holds them: an append whose
+    /// nested strings, laid out as the table stores them, exceed its share of a
+    /// group is written alone, as one whose top-level strings do, and one whose
+    /// nested strings fit joins a group. A sliced list counts only the values
+    /// its rows cover.
     #[test]
     fn an_append_is_sized_as_written_with_its_nested_strings() {
-        use arrow::array::{Array, ArrayRef, ListArray, MapArray, StringViewArray, StructArray};
+        use arrow::array::{
+            Array, ArrayRef, DictionaryArray, Int32Array, ListArray, MapArray, StringViewArray,
+            StructArray,
+        };
         use arrow::buffer::OffsetBuffer;
         use arrow::datatypes::Fields;
 
         const ROWS: usize = 8_192;
+        const SLICED: usize = 64;
         let shared = |bytes: usize| -> ArrayRef {
             let text = "x".repeat(bytes);
             let mut strings = arrow::array::StringViewBuilder::new().with_deduplicate_strings();
@@ -954,8 +1042,19 @@ mod tests {
                 false,
             ))
         };
-        let nestings: [(&str, &dyn Fn(ArrayRef) -> ArrayRef); 3] =
-            [("struct", &in_struct), ("list", &in_list), ("map", &in_map)];
+        // Every row's key points at the one value.
+        let in_dictionary = |strings: ArrayRef| -> ArrayRef {
+            Arc::new(DictionaryArray::<arrow::datatypes::Int32Type>::new(
+                Int32Array::from(vec![0; ROWS]),
+                strings.slice(0, 1),
+            ))
+        };
+        let nestings: [(&str, &dyn Fn(ArrayRef) -> ArrayRef); 4] = [
+            ("struct", &in_struct),
+            ("list", &in_list),
+            ("map", &in_map),
+            ("dictionary", &in_dictionary),
+        ];
         let mut kinds = Vec::with_capacity(nestings.len());
         for (nesting, nest) in nestings {
             let batch = |bytes: usize| {
@@ -998,8 +1097,98 @@ mod tests {
                 ("struct", "unkeyed", "alone"),
                 ("list", "unkeyed", "alone"),
                 ("map", "unkeyed", "alone"),
+                ("dictionary", "unkeyed", "alone"),
             ],
             "rows whose nested strings fit join a group; an append whose nested strings, laid out as written, exceed its share of a group is written alone"
+        );
+
+        // 64 rows of a list whose child holds 8,192 values of 64 KiB: its rows
+        // cover 4 MiB of them, within its share.
+        let list = in_list(shared(64 * 1024)).slice(0, SLICED);
+        let ids: Vec<i64> = (0..i64::try_from(SLICED).expect("rows")).collect();
+        let sliced = vec![
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int64, true),
+                    Field::new("value", DataType::Int64, false),
+                    Field::new("n", list.data_type().clone(), true),
+                ])),
+                vec![
+                    Arc::new(Int64Array::from(ids.clone())),
+                    Arc::new(Int64Array::from(ids)),
+                    list,
+                ],
+            )
+            .expect("batch"),
+        ];
+        assert_eq!(
+            kind_of_keys(&[], &sliced[0].schema(), &sliced),
+            "unkeyed",
+            "a sliced list counts only the values its rows cover"
+        );
+    }
+
+    /// An append is sized as the accelerator writes it to the table: a column
+    /// the table widens counts at the table's width, and a nullable column the
+    /// append lacks counts as the nulls written for it. Either can take an
+    /// append whose own buffers fit its share of a group past it.
+    #[test]
+    fn an_append_is_sized_as_the_table_writes_its_columns() {
+        const ROWS: usize = 8_192;
+        const COLUMNS: usize = 200;
+        let names: Vec<String> = (0..COLUMNS).map(|column| format!("c{column}")).collect();
+        let table_of = |data_type: &DataType| -> SchemaRef {
+            Arc::new(Schema::new(
+                names
+                    .iter()
+                    .map(|name| Field::new(name, data_type.clone(), true))
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        let narrow = vec![
+            RecordBatch::try_new(
+                table_of(&DataType::Int32),
+                names
+                    .iter()
+                    .map(|_| {
+                        Arc::new(arrow::array::Int32Array::from(vec![1; ROWS]))
+                            as arrow::array::ArrayRef
+                    })
+                    .collect(),
+            )
+            .expect("batch"),
+        ];
+        assert!(
+            narrow
+                .iter()
+                .map(RecordBatch::get_array_memory_size)
+                .sum::<usize>()
+                < super::MEMBER_MAX_BYTES,
+            "premise: the append's buffers are within its share of a group"
+        );
+        let mut sparse_fields = vec![Field::new("c0", DataType::Int32, true)];
+        sparse_fields.extend(
+            names
+                .iter()
+                .skip(1)
+                .map(|name| Field::new(name, DataType::Int64, true)),
+        );
+        let sparse: SchemaRef = Arc::new(Schema::new(sparse_fields));
+        let one_column = vec![
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new("c0", DataType::Int32, true)])),
+                vec![Arc::new(arrow::array::Int32Array::from(vec![1; ROWS]))],
+            )
+            .expect("batch"),
+        ];
+        assert_eq!(
+            [
+                kind_of_keys(&[], &table_of(&DataType::Int32), &narrow),
+                kind_of_keys(&[], &table_of(&DataType::Int64), &narrow),
+                kind_of_keys(&[], &sparse, &one_column),
+            ],
+            ["unkeyed", "alone", "alone"],
+            "as stored it fits; widened to 64 bits, or with 199 columns of nulls written for it, it does not"
         );
     }
 

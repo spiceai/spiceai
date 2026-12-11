@@ -1233,7 +1233,16 @@ mod tests {
     async fn a_partitioned_write_takes_its_encoders_only_from_its_grants_budget() {
         use vortex_datafusion::PartitionEncoders as _;
         const REPLACED_BY: usize = 16;
+        /// Clears the global budget however the test ends, before the lock
+        /// that serializes the tests installing one is released.
+        struct InstalledBudget;
+        impl Drop for InstalledBudget {
+            fn drop(&mut self) {
+                clear_global_encode_budget();
+            }
+        }
         let _serialized = GLOBAL_ENCODE_BUDGET_TEST_LOCK.lock().await;
+        let _installed = InstalledBudget;
         let installed_free = || {
             GLOBAL_ENCODE_BUDGET
                 .read()
@@ -1282,6 +1291,5 @@ mod tests {
         );
         drop(taken);
         drop(delta);
-        clear_global_encode_budget();
     }
 }
