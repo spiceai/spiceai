@@ -1645,18 +1645,81 @@ runtime:
 #[cfg(unix)]
 #[test]
 fn the_standard_otlp_variables_name_the_collector_when_the_spicepod_does_not() {
-    let enabled = exporter_enabled_record(
-        "",
-        &[
+    // `host:port` reads as it does in `endpoint`; an `http://` address with
+    // `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` is the form platforms inject.
+    for env in [
+        vec![("OTEL_EXPORTER_OTLP_ENDPOINT", "{receiver}")],
+        vec![
             ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://{receiver}"),
             ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
         ],
-    );
-    assert_eq!(
-        enabled.attributes.get("protocol").map(String::as_str),
-        Some("string:grpc"),
-        "{enabled:?}"
-    );
+    ] {
+        let enabled = exporter_enabled_record("", &env);
+        assert_eq!(
+            enabled.attributes.get("protocol").map(String::as_str),
+            Some("string:grpc"),
+            "{env:?}: {enabled:?}"
+        );
+    }
+}
+
+/// One address sends both signals, whether the Spicepod `endpoint` or
+/// `OTEL_EXPORTER_OTLP_ENDPOINT` names it.
+#[cfg(unix)]
+#[test]
+fn one_collector_address_sends_both_metrics_and_logs() {
+    for (endpoint_line, env) in [
+        ("      endpoint: {receiver}\n", vec![]),
+        ("", vec![("OTEL_EXPORTER_OTLP_ENDPOINT", "{receiver}")]),
+    ] {
+        let rt = tokio::runtime::Runtime::new().expect("receiver runtime");
+        let inbox = Inbox::default();
+        let (receiver, metrics_exports) = serve_grpc(&rt, inbox.clone());
+        let receiver = receiver.to_string();
+
+        let dir = tempfile::tempdir().expect("create the spicepod directory");
+        std::fs::write(
+            dir.path().join("spicepod.yaml"),
+            format!(
+                "version: v1
+kind: Spicepod
+name: otel-both-signals
+runtime:
+  telemetry:
+    otel_exporter:
+{endpoint_line}      push_interval: 1s
+      signals: [metrics, logs]
+"
+            )
+            .replace("{receiver}", &receiver),
+        )
+        .expect("write the spicepod");
+
+        let mut command = spiced_in(dir.path(), unused_local_addr());
+        command.envs(
+            env.iter()
+                .map(|(name, value)| (*name, value.replace("{receiver}", &receiver))),
+        );
+        let mut child = spawn(&mut command);
+        inbox.wait_for_spiced(
+            Some(&mut child),
+            "saying the logs exporter is enabled",
+            STARTUP,
+            |r| r.body == "OTEL logs exporter enabled",
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while metrics_exports.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let status = terminate(&mut child);
+        assert!(status.success(), "spiced exits cleanly: {status}");
+        assert!(
+            metrics_exports.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "{endpoint_line:?} {env:?}: the collector received no metrics"
+        );
+    }
 }
 
 /// An exporter with no collector address anywhere stops startup, as a missing
@@ -1685,13 +1748,13 @@ runtime:
         + &std::fs::read_to_string(dir.path().join(STDERR_LOG)).expect("read stderr");
     assert!(
         output.contains(
-            "`runtime.telemetry.otel_exporter` has no collector address. Set `endpoint` to it ('host:4317' for gRPC, 'http://host:4318' for HTTP), or set `OTEL_EXPORTER_OTLP_ENDPOINT` to its URL. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimetelemetryotel_exporter"
+            "`runtime.telemetry.otel_exporter` has no collector address. Set `endpoint` or `OTEL_EXPORTER_OTLP_ENDPOINT` to it: 'host:4317' for gRPC, 'http://host:4318' for HTTP. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimetelemetryotel_exporter"
         ),
         "{output}"
     );
 }
 
-/// A Spicepod `endpoint` still wins over the standard variables.
+/// A Spicepod `endpoint` still wins over the standard endpoint variables.
 #[cfg(unix)]
 #[test]
 fn a_spicepod_endpoint_wins_over_the_standard_otlp_variables() {
@@ -1703,8 +1766,23 @@ fn a_spicepod_endpoint_wins_over_the_standard_otlp_variables() {
                 "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
                 "http://127.0.0.1:9/v1/logs",
             ),
-            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
         ],
+    );
+    assert_eq!(
+        enabled.attributes.get("protocol").map(String::as_str),
+        Some("string:grpc"),
+        "{enabled:?}"
+    );
+}
+
+/// `OTEL_EXPORTER_OTLP_PROTOCOL` applies to a Spicepod endpoint as it does to
+/// one from the environment: `http://host:port` with `grpc` is sent over gRPC.
+#[cfg(unix)]
+#[test]
+fn the_otlp_protocol_variable_applies_to_a_spicepod_endpoint() {
+    let enabled = exporter_enabled_record(
+        "      endpoint: http://{receiver}\n",
+        &[("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")],
     );
     assert_eq!(
         enabled.attributes.get("protocol").map(String::as_str),
