@@ -7,7 +7,7 @@ description: Drive a real `spiced` over HTTP to prove `/v1/ready?allow_unhealthy
 
 Unit tests in `crates/runtime-status` and `crates/runtime-http/src/v1/ready.rs` cover the status tracker. This skill proves the probe a Kubernetes readiness check calls, on a built `spiced`, with a healthy local dataset plus a dataset whose first load fails and retries.
 
-Do not treat unit tests or a compile as proof. A claim of before/after needs the same helper on trunk and on the branch, with the commit SHA recorded next to the output.
+Do not treat unit tests or a compile as proof. A claim of before/after needs the same helper on a baseline built without the fix and on the candidate, with each build's commit SHA recorded next to its output. Trunk has the fix (#16885), so a trunk build is a candidate, not a baseline.
 
 ## Build
 
@@ -45,7 +45,7 @@ The seeded spicepod has:
 
 Bind HTTP/Flight/metrics to ephemeral localhost ports when running two binaries at once. Capture stdout/stderr to `$WORK_DIR/spiced.log`. Record the pid.
 
-Never `pkill -f`. Ready is not an open port: launch succeeds when `spiced` has logged binding `--http`, `GET /health` answers, the launched pid runs the binary given as `--spiced`, and that pid holds the listening socket (`/proc/net/tcp` on Linux, `lsof` on macOS). `--http` is one IPv4 address and port (`127.0.0.1:18490`), the form `spiced` logs; `0.0.0.0` is refused, because another process could answer on a more specific address of the same port. Requests skip proxies and `~/.curlrc` (`curl -q --noproxy '*'`). Pass the `spiced` binary itself (a symlink or hard link to it works), not a wrapper script: launch stops a process running anything else and fails. A launch that fails stops the source and `spiced` it started, so nothing is left to clean up. The source's request log goes to `$WORK_DIR/source.log`, so `launch` can be piped. Plain `/v1/ready` is expected to stay `503` for this spicepod.
+Never `pkill -f`. Ready is not an open port: launch succeeds when `spiced` has logged binding `--http`, `GET /health` answers, the launched pid runs the binary given as `--spiced`, and that pid holds the listening socket (`/proc/net/tcp` on Linux, `lsof` on macOS). `--http` is one IPv4 address and port (`127.0.0.1:18490`), the form `spiced` logs; `0.0.0.0` is refused, because another process could answer on a more specific address of the same port. Requests skip proxies and `~/.curlrc` (`curl -q --noproxy '*'`). Pass the `spiced` binary itself (a symlink or hard link to it works), not a wrapper script: launch stops a process running anything else and fails. A launch that fails stops the source and `spiced` it started, so nothing is left to clean up. Launch refuses before starting anything when process start times cannot be read (`/proc/PID/stat`, or `ps -o lstart`): every later check tells the launched processes from a reused pid by them. It records each pid before that process's identity, so a launch stopped between the two leaves a pid that `cleanup` finds and refuses to signal. The source's request log goes to `$WORK_DIR/source.log`, so `launch` can be piped. Plain `/v1/ready` is expected to stay `503` for this spicepod.
 
 ### 2. Doctor
 
@@ -75,7 +75,7 @@ Poll once a second:
   --seconds 330
 ```
 
-`$LABEL` is `trunk` or `branch`. `--http` must be the address a completed `launch` recorded. The poll fails unless the launched `spiced` is the same process, holding the listening socket, when it starts and ends; its samples are then kept as `poll.rejected.csv`, not `poll.csv`, and no `summary.txt` is written. Default `--seconds` is 60; a flip-count claim needs 5+ minutes (330s) on the same spicepod before and after the change.
+`$LABEL` names the binary, such as `baseline` or `candidate`. `--http` must be the address a completed `launch` recorded. The poll fails unless the launched `spiced` is the same process, holding the listening socket, when it starts and ends; its samples are then kept as `poll.rejected.csv`, not `poll.csv`, and no `summary.txt` is written. Default `--seconds` is 60; a flip-count claim needs 5+ minutes (330s) on the same spicepod before and after the change.
 
 ### 4. Evidence
 
@@ -85,7 +85,7 @@ Each label writes:
 
 - `spicepod.yaml` and `data/nation.csv`
 - `poll.csv` — one row per second: unix time, plain code, allow_unhealthy code, nation status, missing status. A request whose answer did not arrive whole within 2 s is recorded as `curl_exit_N` (its dataset statuses as `unreadable`), counted in `plain_failed` or `allow_unhealthy_failed`, and skipped when counting flips.
-- `summary.txt` — `helper_git_head` (the helper checkout, not the binary), `binary_version` (from the running `spiced`'s own startup line, recorded at launch), duration, flip counts, status timeline. A new poll of a label first removes the files an earlier poll of it left.
+- `summary.txt` — `helper_git_head` (the helper checkout, not the binary), `binary_version` and `binary_allocator` (from the running `spiced`'s own startup line, recorded at launch; the allocator is `default` when the line names none), duration, flip counts, status timeline. A new poll of a label first removes the files an earlier poll of it left.
 - `spiced.log`
 
 Expected after the sticky-failure fix:
@@ -98,17 +98,17 @@ Expected after the sticky-failure fix:
 
 Before the fix, `allow_unhealthy` is 503 on first-attempt `Refreshing`, 200 on `Error`, then 503 again on each retry `Refreshing`. A first-attempt `Refreshing` dataset (no failure yet) must still keep `allow_unhealthy` at 503.
 
-Trunk vs branch:
+Baseline vs candidate in one shot (builds are the caller's job; the baseline is built from a commit before #16885):
 
 ```bash
 .agents/skills/verify-ready-allow-unhealthy/helpers/verify-ready-allow-unhealthy.sh compare \
-  --trunk-spiced /path/to/spiced-trunk \
-  --branch-spiced /path/to/spiced-branch \
+  --baseline-spiced /path/to/spiced-baseline \
+  --candidate-spiced /path/to/spiced-candidate \
   --evidence "$EVIDENCE_DIR" \
   --seconds 330
 ```
 
-Each side runs in a subshell with its own work dir and ports. An `EXIT` trap installed before launch always runs `cleanup` for that side.
+Each side runs in a subshell with its own work dir and ports. An `EXIT` trap installed before launch always runs `cleanup` for that side. `poll` copies the side's log, spicepod, and data into the evidence, so a side that passes, with nothing left running, removes its work dir (`/tmp/spice-ready-allow-unhealthy-<label>-*`); a side that fails, or any side with `KEEP=1`, keeps it and prints its path.
 
 ### 5. Cleanup
 
@@ -116,7 +116,7 @@ Each side runs in a subshell with its own work dir and ports. An `EXIT` trap ins
 .agents/skills/verify-ready-allow-unhealthy/helpers/verify-ready-allow-unhealthy.sh cleanup --work "$WORK_DIR"
 ```
 
-Stops the two processes `launch` started, `spiced` and the failing source server. Each gets `TERM`, then `KILL` if it is still running, and only while its pid, executable and start time match what `launch` recorded; the match is checked again before `KILL`. A process that already exited is reported as such and not signalled. A pid counts as exited only when no process has it (or it is a zombie): `kill -0` also fails for a process this user may not signal. If one is still running 5 s after `KILL`, or its identity cannot be read, cleanup fails and keeps its run files, so it can be run again; `compare` then fails too. A `launch` that fails stops what it started the same way, and keeps the run files of a process it cannot account for. Leaves `$EVIDENCE_DIR` untouched.
+Stops the two processes `launch` started, `spiced` and the failing source server. Each gets `TERM`, then `KILL` if it is still running, and only while its pid, executable and start time match what `launch` recorded; the match is checked again before `KILL`. A process that already exited is reported as such and not signalled. A pid counts as exited only when no process has it (or it is a zombie): `kill -0` also fails for a process this user may not signal. The start time decides: a pid with another start time is another process, and is not signalled. One with the recorded start time but another executable cannot be told apart, so it counts as unreadable (a binary replaced on disk after launch, which Linux reports as `PATH (deleted)`, still matches). If one is still running 5 s after `KILL`, or its identity cannot be read, cleanup fails and keeps its run files, so it can be run again; `compare` then fails too. A `launch` that fails stops what it started the same way, and keeps the run files of a process it cannot account for. Leaves `$EVIDENCE_DIR` untouched.
 
 `launch` and `cleanup` take a lock on the work dir, and a second one on the same dir refuses instead of waiting. If a helper was killed while it held the lock, the refusal names `$WORK_DIR/.helper.lock`; remove it once no `launch` or `cleanup` is running there.
 

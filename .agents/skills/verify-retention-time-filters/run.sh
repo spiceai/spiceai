@@ -9,6 +9,8 @@ HP=${HP:-18190}; FP=${FP:-50161}
 MODES=${MODES:-"memory file"}          # Cayenne acceleration modes to cover
 # A non-UTC zone, so a read of an offset-free string in the host zone shows up.
 SPICED_TZ=${SPICED_TZ:-Asia/Tokyo}
+# Without /proc, lsof tells which process holds the HTTP port.
+[ -d /proc/self ] || command -v lsof >/dev/null 2>&1 || { echo "missing command: lsof (needed without /proc to check which process holds the HTTP port)"; exit 2; }
 W=$(mktemp -d /tmp/verify-retention-XXXX)
 FAIL=0
 pass() { echo "PASS $*"; }
@@ -18,17 +20,17 @@ DATA=$W/data/events.parquet
 # gen.py: 2880 rows 1/min over 48h back from now, 151 rows at 1/s around now-24h,
 # 3 future rows, 4 NULL-time rows; every string column encodes the same instant as `ts`.
 # Rows of a query as CSV without the header. Returns non-zero, without rows, unless
-# the response is HTTP 200 and complete within 60s, and the spiced started here was
-# running before and after it: while that spiced runs it holds the port, so the
-# answer came from it.
+# the response is HTTP 200 and complete within 60s, and the spiced started here ran and
+# held the listening socket on the HTTP port before and after it: then it held the
+# socket throughout, so the answer came from it.
 q() {
   local out code body
-  running || { echo "query failed: spiced (pid ${PID:-none}) is not running" >&2; return 1; }
+  serving || { echo "query failed: spiced (pid ${PID:-none}) is not running or does not hold 127.0.0.1:$HP" >&2; return 1; }
   out=$(curl -q --noproxy '*' -sS --max-time 60 -w '\n%{http_code}' -XPOST 127.0.0.1:$HP/v1/sql -H 'Content-Type: text/plain' -H 'Accept: text/csv' --data "$1" 2>&1) \
     || { echo "query failed: $1: ${out:0:300}" >&2; return 1; }
   code=${out##*$'\n'}; body=${out%$'\n'*}
   [ "$code" = 200 ] || { echo "query failed (HTTP $code): $1: ${body:0:300}" >&2; return 1; }
-  running || { echo "query failed: spiced (pid $PID) exited during: $1" >&2; return 1; }
+  serving || { echo "query failed: spiced (pid $PID) exited or released 127.0.0.1:$HP during: $1" >&2; return 1; }
   printf '%s\n' "$body" | grep -v '^$' | tail -n +2
 }
 PID=
@@ -44,6 +46,41 @@ running() {
   fi
   [ -n "${1:-}" ] && [ "${1#Z}" = "$1" ] && [ "${2:-}" = "$$" ]
 }
+# Whether PID holds the listening socket on ADDR (IPv4:port).
+owns_listener() {
+  local pid="$1" addr="$2"
+  if [ -d /proc/self ]; then
+    "$PY" - "$pid" "${addr%:*}" "${addr##*:}" <<'PY'
+import os, socket, sys
+pid, ip, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+# /proc/net/tcp prints the local address as a host-order u32 and the port, in hex.
+want = "%08X:%04X" % (int.from_bytes(socket.inet_aton(ip), sys.byteorder), port)
+inodes = set()
+with open("/proc/net/tcp") as f:
+    next(f)
+    for line in f:
+        fields = line.split()
+        if fields[1] == want and fields[3] == "0A":
+            inodes.add("socket:[%s]" % fields[9])
+fds = "/proc/%s/fd" % pid
+try:
+    names = os.listdir(fds)
+except OSError:
+    sys.exit(1)
+for name in names:
+    try:
+        if os.readlink(os.path.join(fds, name)) in inodes:
+            sys.exit(0)
+    except OSError:
+        pass
+sys.exit(1)
+PY
+  else
+    [ "$(lsof -a -nP -p "$pid" -iTCP@"$addr" -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)" = "$addr" ]
+  fi
+}
+# The spiced started here runs and holds the HTTP port, so what answers there is it.
+serving() { running && owns_listener "$PID" "127.0.0.1:$HP"; }
 stop() {
   [ -n "$PID" ] || return 0
   running && kill -TERM "$PID" 2>/dev/null
@@ -58,8 +95,8 @@ pod() { mkdir -p "$W/$1"; sed "s#__DATA__#$DATA#g" > "$W/$1/spicepod.yaml"; } # 
 # started here counts: the HTTP port must be free beforehand, and spiced must still be
 # running, have logged that it bound the port (runtime-http logs it at info after the
 # bind succeeds; a SPICED_LOG from the caller gets `runtime::http=info` appended), and
-# answer /v1/ready with a complete 200. Otherwise it stops spiced and returns 1, so no check
-# reads another process.
+# answer /v1/ready with a complete 200 whose body is `ready` while it holds the port.
+# Otherwise it stops spiced and returns 1, so no check reads another process.
 run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
   stop; local dir=$W/$1 rc code deadline=$((SECONDS + 60))
   curl -q --noproxy '*' -s -o /dev/null --max-time 2 "127.0.0.1:$HP/"; rc=$?
@@ -70,9 +107,9 @@ run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
   while [ $SECONDS -lt $deadline ]; do
     running || { echo "(spiced exited during startup: $dir/spiced.log)"; tail -5 "$dir/spiced.log"; stop; return 1; }
     if grep -qE "HTTP listening on 127\.0\.0\.1:$HP([^0-9]|\$)" "$dir/spiced.log"; then
-      # A 200 counts only when the whole response arrived (curl exits 0).
-      code=$(curl -q --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 127.0.0.1:$HP/v1/ready) || code="incomplete ($code)"
-      [ "$code" = 200 ] && running && return 0
+      # Ready only on a whole response (curl exits 0): status 200 and body `ready`.
+      code=$(curl -q --noproxy '*' -s -w '\n%{http_code}' --max-time 2 127.0.0.1:$HP/v1/ready) || code="incomplete"
+      [ "$code" = "ready"$'\n'"200" ] && serving && return 0
     fi
     sleep 1
   done

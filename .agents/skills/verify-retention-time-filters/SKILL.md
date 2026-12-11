@@ -41,8 +41,14 @@ the host zone shows up):
 
 ## Run
 
-Needs a `spiced` build (Cayenne is always linked), `curl`, and `python3` with
-`pyarrow`.
+Needs a `spiced` build (Cayenne is always linked), `curl`, `python3` with
+`pyarrow`, and, without `/proc` (macOS), `lsof`.
+
+Each pod's `spiced` counts as started once it has logged binding the HTTP port and
+answers `GET /v1/ready` with a whole HTTP 200 `ready` while it holds the listening
+socket (`/proc/net/tcp` on Linux, `lsof` on macOS). Every query requires that
+`spiced` to run and hold the socket before and after it, so no answer comes from
+another process.
 
 ```bash
 SPICED=/path/to/spiced .agents/skills/verify-retention-time-filters/run.sh

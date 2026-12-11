@@ -53,6 +53,8 @@ Launch exports `MIN_S3_KEY=AKIAMINREPRO0000TEST` and a fake `MIN_S3_SECRET` into
 
 Ready is not an open port. Launch succeeds when `GET /health` is `200`. `/v1/ready` stays `503` because the dataset never becomes Ready. Launch then polls `GET /v1/datasets?status=true` until `nation` has an `error_message` (timeout 90s).
 
+Launch refuses before starting `spiced` when `--http` is not one IPv4 address and port other than `0.0.0.0`, when process start times cannot be read (`/proc/PID/stat`, or `ps -o lstart`), or when the work dir's `spiced.pid` names a running pid it cannot tell from the launched one (no identity names it, or its start time or executable cannot be read). `launch` and `cleanup` take a lock on the work dir, and a second one on the same dir refuses instead of waiting; if a helper was killed while it held the lock, the refusal names `$WORK_DIR/.helper.lock`, to remove once no `launch` or `cleanup` runs there.
+
 Never `pkill -f`. Teardown is `cleanup`.
 
 ### 2. Doctor
@@ -90,7 +92,7 @@ A build with the redaction keeps the canary out of both while `error_message` st
 .agents/skills/verify-secret-error-redaction/helpers/verify-secret-error-redaction.sh cleanup --work "$WORK_DIR"
 ```
 
-Sends `TERM` to the recorded pid, waits, then `KILL` if needed, each only while the pid's executable and start time match the launch record. A pid counts as exited only when no process has it (or it is a zombie): `kill -0` also fails for a process this user may not signal. A pid whose identity cannot be read is not signalled, and its run files stay. Does not `pkill -f`.
+Sends `TERM` to the recorded pid, waits, then `KILL` if needed, each only while the pid's executable and start time match the launch record. A pid counts as exited only when no process has it (or it is a zombie): `kill -0` also fails for a process this user may not signal. The start time decides: a pid with another start time is another process. One with the recorded start time but another executable cannot be told apart (a binary replaced on disk after launch, which Linux reports as `PATH (deleted)`, still matches). A pid whose identity cannot be read is not signalled, and its run files stay. Does not `pkill -f`.
 
 ## Check one binary
 
@@ -113,6 +115,6 @@ The redaction is on trunk, so a before/after needs a baseline built without it, 
   --evidence "$EVIDENCE_DIR"
 ```
 
-`compare` runs both binaries the way `check` does, into a new `$EVIDENCE_DIR/compare.XXXXXX/`, and applies the same checks to the candidate. The baseline must reach `InvalidAccessKeyId` and leak the canary in both the status JSON and the log (`log_matches` above 0), or it is not a build without the redaction.
+`compare` runs both binaries the way `check` does, into a new `$EVIDENCE_DIR/compare.XXXXXX/`, and applies the same checks to the candidate. The evidence keeps each side's log, so a side that passes, and whose cleanup succeeds, removes its work dir (`/tmp/spice-secret-error-redaction-<label>.*`); a side that fails, or any side with `KEEP=1`, keeps it and prints its path. The baseline must reach `InvalidAccessKeyId` and leak the canary in both the status JSON and the log (`log_matches` above 0), or it is not a build without the redaction.
 
 The live harness is `InvalidAccessKeyId`. `SignatureDoesNotMatch` (including `<SignatureProvided>`), a GCS 401 that echoes `service_account_key`, HTTP 401, and a connection-string parse error are covered by unit tests in `redact`, `runtime-object-store` (`RedactedErrors` / `redact_error`), `runtime-parameters`, `data-connector-types`, and `connector-gcs`. The object-store wrap is `build_s3_object_store` and `build_gcs_object_store`.

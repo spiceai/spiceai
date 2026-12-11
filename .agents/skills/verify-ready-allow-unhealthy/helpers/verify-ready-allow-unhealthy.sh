@@ -14,7 +14,7 @@ verify-ready-allow-unhealthy.sh <seed|launch|doctor|poll|cleanup|compare> [flags
   doctor   --work DIR --http ADDR [--spiced PATH]
   poll     --work DIR --http ADDR --evidence DIR --label LABEL [--seconds N]
   cleanup  --work DIR
-  compare  --trunk-spiced PATH --branch-spiced PATH --evidence DIR [--seconds N]
+  compare  --baseline-spiced PATH --candidate-spiced PATH --evidence DIR [--seconds N]
 EOF
 }
 
@@ -129,8 +129,8 @@ METRICS_ADDR=""
 EVIDENCE=""
 LABEL=""
 SECONDS_N="60"
-TRUNK_SPICED=""
-BRANCH_SPICED=""
+BASELINE_SPICED=""
+CANDIDATE_SPICED=""
 
 parse_args() {
   while [[ $# -gt 0 ]]; do
@@ -143,8 +143,8 @@ parse_args() {
       --evidence) EVIDENCE="$2"; shift 2 ;;
       --label) LABEL="$2"; shift 2 ;;
       --seconds) SECONDS_N="$2"; shift 2 ;;
-      --trunk-spiced) TRUNK_SPICED="$2"; shift 2 ;;
-      --branch-spiced) BRANCH_SPICED="$2"; shift 2 ;;
+      --baseline-spiced) BASELINE_SPICED="$2"; shift 2 ;;
+      --candidate-spiced) CANDIDATE_SPICED="$2"; shift 2 ;;
       --help|-h) usage; exit 0 ;;
       *) die "unknown flag: $1" ;;
     esac
@@ -173,11 +173,12 @@ source_identity_matches() {
   identity_in_record "$1" "$(source_identityfile)"
 }
 
-# Whether PID is the process RECORD describes: 0 when the record names PID and PID's
-# executable and start time match it; 1 when PID's executable or start time can be
-# read and differs, so PID now names another process; 3 when that cannot be told (no
-# complete record for PID, or PID's executable or start time cannot be read). On a
-# match, MATCHED_EXE is PID's executable.
+# Whether PID is the process RECORD describes. The start time decides: a reused pid
+# starts later than the process recorded. 0 when the record names PID, PID has the
+# recorded start time, and it runs the recorded executable; 1 when PID's start time
+# differs, so PID now names another process; 3 when that cannot be told: no complete
+# record for PID, PID's start time or executable cannot be read, or it has the recorded
+# start time but another executable. On a match, MATCHED_EXE is PID's executable.
 identity_in_record() {
   local pid="$1" file="$2" record rec_pid exe starttime got_exe got_start
   [[ -n "$pid" ]] || return 1
@@ -186,15 +187,11 @@ identity_in_record() {
   exe="$(printf '%s\n' "$record" | awk -F= '/^exe=/{print substr($0,5)}')"
   starttime="$(printf '%s\n' "$record" | awk -F= '/^starttime=/{print $2}')"
   [[ "$rec_pid" == "$pid" && -n "$exe" && -n "$starttime" ]] || return 3
-  got_exe="$(process_exe "$pid")"
   got_start="$(process_stat_field "$pid" 19)"
-  if [[ -n "$got_start" && "$got_start" != "$starttime" ]]; then
-    return 1
-  fi
-  if [[ -n "$got_exe" ]] && ! same_exe "$got_exe" "$exe"; then
-    return 1
-  fi
-  [[ -n "$got_exe" && -n "$got_start" ]] || return 3
+  [[ -n "$got_start" ]] || return 3
+  [[ "$got_start" == "$starttime" ]] || return 1
+  got_exe="$(process_exe "$pid")"
+  [[ -n "$got_exe" ]] && same_exe "$got_exe" "$exe" || return 3
   MATCHED_EXE="$got_exe"
 }
 
@@ -346,6 +343,9 @@ publish("%s.%d" % (handshake, os.getpid()), "%d %d\n" % (os.getpid(), httpd.serv
 httpd.serve_forever()
 PY
   local py_pid=$!
+  # The pid file first: if launch stops before the identity is written, cleanup still
+  # finds this process, and keeps its files rather than signal what it cannot verify.
+  echo "$py_pid" > "$(source_pidfile)"
   track_child "$py_pid"
   local handshake="$WORK/source.handshake.$py_pid"
   local deadline=$((SECONDS + 10))
@@ -363,7 +363,6 @@ PY
     die "source HTTP server (pid $py_pid) did not report its pid and port within 10s (got '${src_pid} ${src_port}')"
   fi
   write_source_identity "$py_pid"
-  echo "$py_pid" > "$(source_pidfile)"
   echo "$src_port" > "$(source_portfile)"
   SOURCE_PORT="$src_port"
   echo "source http://127.0.0.1:${src_port} pid=$py_pid"
@@ -412,8 +411,15 @@ process_exe() {
 # Whether two executable paths name the same file. lsof reports a running binary by
 # whichever of its hard-link names was looked up last, so a path that differs from the
 # recorded one can still be the same binary. The start time still has to match.
+# Whether executable path GOT names WANT. On Linux, /proc/PID/exe of a process whose
+# binary was replaced or removed after it started (a rebuild) reads "PATH (deleted)".
 same_exe() {
-  [[ -n "$1" && -n "$2" ]] && { [[ "$1" == "$2" ]] || [[ "$1" -ef "$2" ]]; }
+  local got="$1" want="$2"
+  [[ -n "$got" && -n "$want" ]] || return 1
+  [[ "$got" == "$want" || "$got" -ef "$want" ]] && return 0
+  [[ "$got" == *" (deleted)" ]] || return 1
+  got="${got% (deleted)}"
+  [[ "$(basename "$got")" == "$(basename "$want")" && "$(dirname "$got")" -ef "$(dirname "$want")" ]]
 }
 
 # Records PID as the spiced launched from EXE. Right after the fork PID may still be
@@ -539,6 +545,9 @@ cmd_launch() {
   [[ -x "$SPICED" ]] || die "not executable: $SPICED"
   WORK="$(cd "$WORK" && pwd)"
   lock_work
+  # Every later check tells a process launch started from a reused pid by its start time.
+  [[ -n "$(process_stat_field "$$" 19)" ]] || \
+    die "cannot read process start times (/proc/PID/stat, or ps -o lstart), so launch could not tell the processes it starts from others later; nothing was started"
   HTTP_ADDR="${HTTP_ADDR:-127.0.0.1:18490}"
   FLIGHT_ADDR="${FLIGHT_ADDR:-127.0.0.1:15451}"
   METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:19490}"
@@ -574,10 +583,11 @@ cmd_launch() {
     --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" . \
     > "$log" 2>&1) &
   local pid=$!
-  track_child "$pid"
-  # The identity first: a pid file always has a record to check it against.
-  write_identity "$pid" "$SPICED"
+  # The pid file first: if launch stops before the identity is written, cleanup still
+  # finds this process, and keeps its files rather than signal what it cannot verify.
   echo "$pid" > "$(pidfile)"
+  track_child "$pid"
+  write_identity "$pid" "$SPICED"
   echo "$SPICED" > "$WORK/spiced.binary"
   local bound="HTTP listening on ${HTTP_ADDR//./\\.}([^0-9]|\$)"
 
@@ -601,9 +611,9 @@ cmd_launch() {
         die "/health on $HTTP_ADDR answered, but pid $pid does not hold its listening socket"
       # The version as the running spiced reported it, not a later --version of a path
       # that may since name another build.
-      local version
-      version="$(sed -n 's/.*Starting runtime \(.*\)$/\1/p' "$log" | head -n 1)"
-      echo "${version:-unknown: no startup line in spiced.log}" > "$WORK/spiced.version"
+      local banner
+      banner="$(sed -n 's/.*Starting runtime \(.*\)$/\1/p' "$log" | head -n 1)"
+      startup_version "$banner" > "$WORK/spiced.version"
       # Published last: doctor and poll accept only an address a launch completed.
       echo "$HTTP_ADDR" > "$WORK/http.addr"
       echo "launched pid=$pid health=200 http=$HTTP_ADDR"
@@ -616,6 +626,20 @@ cmd_launch() {
   tail -n 40 "$log" >&2
   grep -qE "$bound" "$log" || die "spiced did not log binding $HTTP_ADDR within 90s"
   die "GET /health on $HTTP_ADDR never answered 200 within 90s (last=$health)"
+}
+
+# The version and allocator from what follows "Starting runtime " in spiced's first
+# line: "VERSION", or "VERSION (allocator: NAME)" for a build with an allocator other
+# than its default. Prints version= and allocator= lines.
+startup_version() {
+  local banner="$1"
+  if [[ -z "$banner" ]]; then
+    printf 'version=unknown: no startup line in spiced.log\nallocator=unknown\n'
+  elif [[ "$banner" =~ ^(.+)\ \(allocator:\ ([^()]+)\)$ ]]; then
+    printf 'version=%s\nallocator=%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  else
+    printf 'version=%s\nallocator=default\n' "$banner"
+  fi
 }
 
 # The address a completed launch recorded. doctor and poll accept only that address,
@@ -692,8 +716,9 @@ cmd_poll() {
   if [[ -n "$repo" ]]; then
     sha="$(git -C "$repo" rev-parse HEAD 2>/dev/null || true)"
   fi
-  local version
-  version="$(cat "$WORK/spiced.version" 2>/dev/null || echo "unknown: no spiced.version in $WORK")"
+  local version allocator
+  version="$(sed -n 's/^version=//p' "$WORK/spiced.version" 2>/dev/null || true)"
+  allocator="$(sed -n 's/^allocator=//p' "$WORK/spiced.version" 2>/dev/null || true)"
 
   echo "unix,plain,allow_unhealthy,nation,missing" > "$dest/poll.csv"
   local prev_allow=""
@@ -747,7 +772,8 @@ cmd_poll() {
   {
     echo "label=$LABEL"
     echo "helper_git_head=${sha}"
-    echo "binary_version=${version}"
+    echo "binary_version=${version:-unknown: no spiced.version in $WORK}"
+    echo "binary_allocator=${allocator:-unknown: no spiced.version in $WORK}"
     echo "http=$HTTP_ADDR"
     echo "seconds=$SECONDS_N"
     echo "samples=$samples"
@@ -852,6 +878,13 @@ run_one_side() {
       # The nested subshell does not inherit this trap, so it sets its own to release the
       # lock. A side whose processes cleanup could not stop fails.
       ( trap release_on_exit EXIT; cmd_cleanup --work "$SIDE_WORK" ) || { (( status != 0 )) || status=1; }
+      # Poll copied the side's log, spicepod and data into the evidence, so its work
+      # directory stays only after a failure, or with KEEP=1.
+      if (( status == 0 )) && [[ "${KEEP:-0}" != 1 ]]; then
+        rm -rf "$SIDE_WORK"
+      else
+        echo "kept the work directory $SIDE_WORK" >&2
+      fi
       exit "$status"
     }
     trap side_exit EXIT
@@ -864,17 +897,17 @@ run_one_side() {
 
 cmd_compare() {
   parse_args "$@"
-  [[ -n "$TRUNK_SPICED" && -n "$BRANCH_SPICED" && -n "$EVIDENCE" ]] || \
-    die "compare needs --trunk-spiced --branch-spiced --evidence"
-  TRUNK_SPICED="$(cd "$(dirname "$TRUNK_SPICED")" && pwd)/$(basename "$TRUNK_SPICED")"
-  BRANCH_SPICED="$(cd "$(dirname "$BRANCH_SPICED")" && pwd)/$(basename "$BRANCH_SPICED")"
+  [[ -n "$BASELINE_SPICED" && -n "$CANDIDATE_SPICED" && -n "$EVIDENCE" ]] || \
+    die "compare needs --baseline-spiced --candidate-spiced --evidence"
+  BASELINE_SPICED="$(cd "$(dirname "$BASELINE_SPICED")" && pwd)/$(basename "$BASELINE_SPICED")"
+  CANDIDATE_SPICED="$(cd "$(dirname "$CANDIDATE_SPICED")" && pwd)/$(basename "$CANDIDATE_SPICED")"
   mkdir -p "$EVIDENCE"
   EVIDENCE="$(cd "$EVIDENCE" && pwd)"
-  run_one_side "$TRUNK_SPICED" trunk "$EVIDENCE" "$SECONDS_N" \
+  run_one_side "$BASELINE_SPICED" baseline "$EVIDENCE" "$SECONDS_N" \
     127.0.0.1:18490 127.0.0.1:15451 127.0.0.1:19490
-  run_one_side "$BRANCH_SPICED" branch "$EVIDENCE" "$SECONDS_N" \
+  run_one_side "$CANDIDATE_SPICED" candidate "$EVIDENCE" "$SECONDS_N" \
     127.0.0.1:18491 127.0.0.1:15452 127.0.0.1:19491
-  echo "wrote $EVIDENCE/trunk/summary.txt and $EVIDENCE/branch/summary.txt"
+  echo "wrote $EVIDENCE/baseline/summary.txt and $EVIDENCE/candidate/summary.txt"
 }
 
 main() {

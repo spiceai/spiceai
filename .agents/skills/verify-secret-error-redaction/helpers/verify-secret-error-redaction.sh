@@ -22,6 +22,27 @@ EOF
 
 die() { echo "error: $*" >&2; exit 1; }
 
+# launch and cleanup rewrite the run files in WORK, so one at a time per work dir. A
+# second one refuses instead of waiting. The lock is a directory, created atomically,
+# and released on exit (the dispatch and compare set the EXIT traps).
+LOCK_DIR=""
+LOCK_SUBSHELL=""
+lock_work() {
+  local lock="${WORK}/.helper.lock" holder
+  if ! mkdir "$lock" 2>/dev/null; then
+    holder="$(cat "$lock/pid" 2>/dev/null || true)"
+    die "another launch or cleanup is using ${WORK} (pid ${holder:-unknown}); if none is running, remove $lock"
+  fi
+  LOCK_DIR="$lock"
+  LOCK_SUBSHELL="$BASH_SUBSHELL"
+  echo "$$" >"$lock/pid"
+}
+unlock_work() {
+  [[ -n "$LOCK_DIR" && "$BASH_SUBSHELL" == "$LOCK_SUBSHELL" ]] || return 0
+  rm -rf "$LOCK_DIR"
+  LOCK_DIR=""
+}
+
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "missing command: $1"
 }
@@ -102,8 +123,15 @@ process_exe() {
 # Whether two executable paths name the same file. lsof reports a running binary by
 # whichever of its hard-link names was looked up last, so a path that differs from the
 # recorded one can still be the same binary. The start time still has to match.
+# Whether executable path GOT names WANT. On Linux, /proc/PID/exe of a process whose
+# binary was replaced or removed after it started (a rebuild) reads "PATH (deleted)".
 same_exe() {
-  [[ -n "$1" && -n "$2" ]] && { [[ "$1" == "$2" ]] || [[ "$1" -ef "$2" ]]; }
+  local got="$1" want="$2"
+  [[ -n "$got" && -n "$want" ]] || return 1
+  [[ "$got" == "$want" || "$got" -ef "$want" ]] && return 0
+  [[ "$got" == *" (deleted)" ]] || return 1
+  got="${got% (deleted)}"
+  [[ "$(basename "$got")" == "$(basename "$want")" && "$(dirname "$got")" -ef "$(dirname "$want")" ]]
 }
 
 process_starttime() {
@@ -139,36 +167,47 @@ write_process_identity() {
   local pid="$1"
   local exe="$2"
   local start
-  start="$(process_starttime "$pid")"
+  # Without a start time no later check could tell PID from a reused pid. The pid file
+  # stays, so cleanup finds PID and refuses to signal it.
+  start="$(process_starttime "$pid")" || \
+    die "could not read the start time of spiced pid ${pid}, so it cannot be told from another process later; it was not stopped: check it with ps -p ${pid}"
   printf '%s\t%s\t%s\n' "$pid" "$exe" "$start" >"$(identityfile)"
 }
 
-# 0 on a match; 1 once PID has exited, or its executable or start time can be read and
-# differs, so the pid names another process; 3 while PID runs but its executable or start
-# time cannot be read.
+# Same pid, start time and executable as launch recorded. The start time decides: a
+# reused pid starts later than the process recorded. 0 on a match; 1 once PID has exited
+# or has another start time, so the pid names another process; 3 while PID runs but no
+# start time was recorded, its start time or executable cannot be read, or it has the
+# recorded start time but another executable.
 process_matches_identity() {
   local pid="$1"
   local want_exe="$2"
   local want_start="$3"
   process_is_stopped "$pid" && return 1
   local exe start
-  exe="$(process_exe "$pid")"
   start="$(process_starttime "$pid" 2>/dev/null || true)"
-  if [[ -n "$start" && "$start" != "$want_start" ]]; then return 1; fi
-  if [[ -n "$exe" ]] && ! same_exe "$exe" "$want_exe"; then return 1; fi
-  [[ -n "$exe" && -n "$start" ]] || return 3
+  [[ -n "$start" && -n "$want_start" ]] || return 3
+  [[ "$start" == "$want_start" ]] || return 1
+  exe="$(process_exe "$pid")"
+  [[ -n "$exe" ]] && same_exe "$exe" "$want_exe" || return 3
   return 0
 }
 
+# Whether `$WORK` still tracks a live spiced, as process_matches_identity answers for the
+# pid file's pid: 0 tracks it; 1 no pid file, or its pid has exited or names another
+# process; 3 its pid runs but cannot be told from the spiced launched here, including
+# when no identity names it (a launch stopped before it wrote one).
 work_tracks_live_spiced() {
   local pf identf
   pf="$(pidfile)"
   identf="$(identityfile)"
-  [[ -f "$pf" && -f "$identf" ]] || return 1
+  [[ -f "$pf" ]] || return 1
   local pid want_pid want_exe want_start
   pid="$(cat "$pf")"
+  [[ -n "$pid" ]] && ! process_is_stopped "$pid" || return 1
+  [[ -f "$identf" ]] || return 3
   IFS=$'\t' read -r want_pid want_exe want_start <"$identf"
-  [[ -n "$pid" && "$pid" == "$want_pid" ]] || return 1
+  [[ "$pid" == "$want_pid" ]] || return 3
   process_matches_identity "$pid" "$want_exe" "$want_start"
 }
 
@@ -178,7 +217,7 @@ refuse_if_already_running() {
   (( rc != 1 )) || return 0
   pid="$(cat "$(pidfile)")"
   (( rc != 0 )) || die "work directory already tracks live pid ${pid}; refusing to launch a second instance"
-  die "work directory records pid ${pid}, which still runs but whose identity cannot be read, so it may be the spiced launched here; check it with ps -p ${pid}, and run cleanup once it has exited"
+  die "work directory records pid ${pid}, which still runs and cannot be told from the spiced launched here (its identity is missing or cannot be read); check it with ps -p ${pid}, and run cleanup once it has exited"
 }
 
 require_work() {
@@ -277,10 +316,15 @@ PY
 # HTTP_ADDR comes from it. WHEN names the step, for the message. Sets
 # LAUNCHED_IDENTITY; given an earlier one as EXPECT, the record must still name that
 # same process, since a cleanup and a new launch in between would pass both checks.
-require_launched_listener() {
-  local when="$1" expect="${2:-}" pid want_pid want_exe want_start rc=0
+# The listener checks find spiced's socket by the one IPv4 address it binds.
+require_local_http_addr() {
   [[ "$HTTP_ADDR" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ && "${HTTP_ADDR%:*}" != "0.0.0.0" ]] || \
     die "--http must name one IPv4 address and port, such as 127.0.0.1:18090, not ${HTTP_ADDR}"
+}
+
+require_launched_listener() {
+  local when="$1" expect="${2:-}" pid want_pid want_exe want_start rc=0
+  require_local_http_addr
   pid="$(cat "$(pidfile)" 2>/dev/null || true)"
   [[ -n "$pid" && -f "$(identityfile)" ]] || die "no launched spiced is recorded in ${WORK} ${when}"
   IFS=$'\t' read -r want_pid want_exe want_start <"$(identityfile)"
@@ -361,12 +405,17 @@ cmd_launch() {
   [[ -n "$WORK" && -n "$SPICED" ]] || die "--work and --spiced are required"
   require_cmd curl
   require_work
+  lock_work
   SPICED="$(resolve_spiced "$SPICED")"
+  # Every later check tells the launched spiced from a reused pid by its start time.
+  [[ -n "$(process_starttime "$$")" ]] || \
+    die "cannot read process start times (/proc/PID/stat, or ps -o lstart), so launch could not tell the spiced it starts from another process later; nothing was started"
   refuse_if_already_running
   [[ -f "${WORK}/spicepod.yaml" ]] || seed_spicepod
   HTTP_ADDR="${HTTP_ADDR:-127.0.0.1:$(free_port)}"
   FLIGHT_ADDR="${FLIGHT_ADDR:-127.0.0.1:$(free_port)}"
   METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:$(free_port)}"
+  require_local_http_addr
   : >"$(logfile)"
   local pid
   pid="$(
@@ -386,6 +435,7 @@ cmd_launch() {
   wait_health
   wait_dataset_error
   require_launched_listener "after the dataset error appeared"
+  unlock_work
 }
 
 cmd_doctor() {
@@ -515,6 +565,7 @@ cmd_drive() {
 
 cmd_cleanup() {
   require_work
+  lock_work
   local pf identf
   pf="$(pidfile)"
   identf="$(identityfile)"
@@ -558,6 +609,7 @@ cmd_cleanup() {
   else
     echo "no pidfile; nothing to stop"
   fi
+  unlock_work
 }
 
 run_one_side() {
@@ -581,8 +633,16 @@ run_one_side() {
       if (( status == 0 && trap_status != 0 )); then
         status="$trap_status"
       fi
+      unlock_work
       local cleanup_status=0
-      ( cmd_cleanup ) || cleanup_status=$?
+      ( trap unlock_work EXIT; cmd_cleanup ) || cleanup_status=$?
+      # The side's evidence is in EVIDENCE: its work directory stays only after a
+      # failure, or with KEEP=1.
+      if (( status == 0 && cleanup_status == 0 )) && [[ "${KEEP:-0}" != 1 ]]; then
+        rm -rf "$WORK"
+      else
+        echo "kept the work directory ${WORK}" >&2
+      fi
       if (( status != 0 )); then
         exit "$status"
       fi
@@ -685,6 +745,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   cmd="${1:-}"
   shift || true
   parse_args "$@"
+  trap unlock_work EXIT
   # Without procfs, the process identity checks read a pid's executable with lsof.
   case "$cmd" in
     seed | "" | -h | --help) ;;

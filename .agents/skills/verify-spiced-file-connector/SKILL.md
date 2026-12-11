@@ -46,7 +46,7 @@ Start only this instance, with logs and a pidfile under `$WORK_DIR`:
 
 `--spiced` and `--work` may be relative to the caller's directory. The helper canonicalizes both to absolute paths before changing to `$WORK_DIR` (so `logfile` / `pidfile` do not become `$WORK_DIR/$WORK_DIR/...`), and writes the binary path to `$WORK_DIR/spiced.binary`.
 
-A second `launch` on the same `--work` is refused when that directory still tracks a live process (`spiced.pid` plus `spiced.identity` still match pid, executable, and starttime), or a running pid whose executable or start time cannot be read. The existing log, pidfile, and identity stay in place so `cleanup` can still stop the first instance. A dead or recycled PID may relaunch.
+A second `launch` on the same `--work` is refused when that directory still tracks a live process (`spiced.pid` plus `spiced.identity` still match pid, executable, and starttime), or when `spiced.pid` names a running pid that cannot be told from the launched one: no identity names it (a launch stopped before writing one), or its start time or executable cannot be read. The start time decides: a pid with another start time is another process. One with the recorded start time but another executable cannot be told apart (a binary replaced on disk after launch, which Linux reports as `PATH (deleted)`, still matches). `launch` and `cleanup` take a lock on the work dir, and a second one on the same dir refuses instead of waiting; if a helper was killed while it held the lock, the refusal names `$WORK_DIR/.helper.lock`, to remove once no `launch` or `cleanup` runs there. Launch refuses before starting `spiced` when `--http` is not one IPv4 address and port other than `0.0.0.0`, or when process start times cannot be read (`/proc/PID/stat`, or `ps -o lstart`). The existing log, pidfile, and identity stay in place so `cleanup` can still stop the first instance. A dead or recycled PID may relaunch.
 
 Exact process command the helper runs (cwd is `$WORK_DIR`, so `file:` paths resolve; `$SPICED` is already absolute):
 
@@ -104,7 +104,7 @@ The mapped journeys are in `features/`. Drive them with:
   --label "$LABEL"
 ```
 
-`$LABEL` is `trunk` or `branch`. The helper writes, then queries, for baseline → reorder → rename → restore → empty-JSON on CSV, JSONL, `file_format: json` (array), and `json_pointer`, federated and accelerated. Federated reads see the file immediately. Accelerated reads see it only after refresh. Emptying the JSON sources (`[]` / `{"data":[]}` / blank JSONL) must clear the JSON accelerations; CSV stays populated. An unregistered JSON key that changes type after registration is not in this HTTP drive; prove it with `create_listing_table_allows_json_unregistered_field_type_change_on_refresh`. A flattened object that becomes null is not in this HTTP drive; prove it with `json_refresh_allows_a_flattened_object_that_becomes_null` and `create_listing_table_allows_json_flatten_null_parent_refresh`. A mid-scan CSV replacement is not in this HTTP drive; prove it with `replacing_the_object_between_header_and_data_reads_fails_the_scan`.
+`$LABEL` names the binary, such as `baseline` or `candidate`. The helper writes, then queries, for baseline → reorder → rename → restore → empty-JSON on CSV, JSONL, `file_format: json` (array), and `json_pointer`, federated and accelerated. Federated reads see the file immediately. Accelerated reads see it only after refresh. Emptying the JSON sources (`[]` / `{"data":[]}` / blank JSONL) must clear the JSON accelerations; CSV stays populated. An unregistered JSON key that changes type after registration is not in this HTTP drive; prove it with `create_listing_table_allows_json_unregistered_field_type_change_on_refresh`. A flattened object that becomes null is not in this HTTP drive; prove it with `json_refresh_allows_a_flattened_object_that_becomes_null` and `create_listing_table_allows_json_flatten_null_parent_refresh`. A mid-scan CSV replacement is not in this HTTP drive; prove it with `replacing_the_object_between_header_and_data_reads_fails_the_scan`.
 
 ## Evidence
 
@@ -129,18 +129,18 @@ Standards:
 - A doctor `/v1/ready` transport failure is refused. HTTP 503 after an expected refresh Error is still HTTP and is accepted.
 - Capture the action (file rewrite, refresh POST) and the resulting sums/status/log, not only the last query.
 - Re-run from a clean work dir. The helper is deterministic: same files, same SQL, same endpoints.
-- Compare `trunk` vs `branch` with the same helper so the numbers are from the same recipe.
+- Compare a baseline built without the fix with the candidate, using the same helper so the numbers are from the same recipe. Trunk has the fix (#15454), so a trunk build is a candidate, not a baseline.
 
-Trunk vs branch in one shot (builds are the caller's job):
+Baseline vs candidate in one shot (builds are the caller's job; the baseline is built from a commit before #15454):
 
 ```bash
 .agents/skills/verify-spiced-file-connector/helpers/verify-file-connector.sh compare \
-  --trunk-spiced /path/to/spiced-trunk \
-  --branch-spiced /path/to/spiced-branch \
+  --baseline-spiced /path/to/spiced-baseline \
+  --candidate-spiced /path/to/spiced-candidate \
   --evidence "$EVIDENCE_DIR"
 ```
 
-Each side runs in a subshell. An `EXIT` trap installed before launch always runs `cleanup` for that side, so a readiness, doctor, or refresh failure still stops the runtime. The original failure status is preserved. If verification succeeds and cleanup fails, the helper reports the cleanup failure and exits with that status.
+Each side runs in a subshell. An `EXIT` trap installed before launch always runs `cleanup` for that side, so a readiness, doctor, or refresh failure still stops the runtime. The original failure status is preserved. If verification succeeds and cleanup fails, the helper reports the cleanup failure and exits with that status. `drive` copies the side's log into the evidence, so a side that passes, and whose cleanup succeeds, removes its work dir (`/tmp/spice-file-connector-<label>.*`); a side that fails, or any side with `KEEP=1`, keeps it and prints its path.
 
 ## Cleanup
 

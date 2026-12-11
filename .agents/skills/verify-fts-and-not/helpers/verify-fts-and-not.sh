@@ -223,6 +223,8 @@ YAML
   trap cleanup EXIT
   http_addr_ok "$HTTP_ADDR" || { echo "HTTP_ADDR must be one IPv4 address and port, such as 127.0.0.1:18493, not $HTTP_ADDR"; exit 2; }
   [[ -d /proc/self ]] || command -v lsof >/dev/null 2>&1 || { echo "missing command: lsof (needed without /proc to check which process holds HTTP_ADDR)"; exit 2; }
+  # Every later check tells the spiced started here from a reused pid by its start time.
+  [[ -n "$(proc_start "$$")" ]] || { echo "cannot read process start times (/proc/PID/stat, or ps -o lstart), so this run could not tell the spiced it starts from another process; nothing was started"; exit 2; }
   if curl -q --noproxy '*' -s -o /dev/null --max-time 2 "http://$HTTP_ADDR/v1/ready"; then
     echo "something is already listening on $HTTP_ADDR; stop it or set HTTP_ADDR"; exit 2
   fi
@@ -231,6 +233,12 @@ YAML
     > "$WORK_DIR/spiced.log" 2>&1) &
   PID=$!
   PID_START="$(proc_start "$PID")"
+  if [[ -z "$PID_START" && "$(ps -o ppid= -p "$PID" 2>/dev/null | tr -d ' ')" == "$$" ]]; then
+    # Still this shell's child, so the spiced started here, but no later check could
+    # tell it from a reused pid. (A child that already exited reads as "spiced exited".)
+    kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true
+    echo "could not read the start time of spiced pid $PID, so it was stopped: no later check could tell it from another process"; exit 1
+  fi
   URL="http://$HTTP_ADDR"
   echo "binary: $("$SPICED" --version 2>/dev/null | head -1)"
   echo "binary_path: $SPICED"
