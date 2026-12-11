@@ -41,7 +41,9 @@ variants:
   a:
     spicepod:
       runtime: { state: { params: { s3_endpoint: '${sources.lake.endpoint}' } } }
-    env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' }
+    # Debug logs show when A flushes, compacts and reclaims `orders`, which the
+    # reclamation check below depends on.
+    env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20', SPICED_LOG: 'info,cayenne=debug' }
     # A writes each change to `orders` as a data file, so while it writes
     # `orders` it retires and reclaims files within the run. B and C keep the
     # default, under which changes stay inline in the dataset's log until
