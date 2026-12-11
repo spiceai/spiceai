@@ -11,7 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -159,9 +159,9 @@ impl CandidateAggregation for ReciprocalRankFusion {
         let mut table_names: Vec<TableReference> = Vec::with_capacity(num_inputs);
 
         // Find all additional columns in the schema that are not part of the primary key or the expected
-        // search columns.
-        let mut additional_columns = HashSet::new();
-        let mut matches: HashMap<String, Vec<String>> = HashMap::new();
+        // search columns, each once, in the order the candidates' schemas list them.
+        let mut additional_columns: Vec<Column> = Vec::new();
+        let mut matches: Vec<(String, Vec<String>)> = Vec::new();
 
         // Inefficient, but collect each stream, convert to [`MemTable`].
         let mut i = 0;
@@ -171,10 +171,11 @@ impl CandidateAggregation for ReciprocalRankFusion {
         } in data
         {
             let schema = stream.schema();
-            additional_columns.extend(additional_columns_of_schema(
-                &schema,
-                primary_key.as_slice(),
-            ));
+            for column in additional_columns_of_schema(&schema, primary_key.as_slice()) {
+                if !additional_columns.contains(&column) {
+                    additional_columns.push(column);
+                }
+            }
 
             let data = collect_reserved_batches(stream, &mut reservation, &mut counter)
                 .await
@@ -186,13 +187,14 @@ impl CandidateAggregation for ReciprocalRankFusion {
             }
 
             // Since we know what the `SEARCH_VALUE_COLUMN_NAME` column for the i'th column will be in the final schema,
-            // we can add it to the `matches` map now.
-            matches
-                .get_mut(derived_from.as_str())
-                .map(|v| v.push(ith_search_value_column(i)))
-                .unwrap_or_else(|| {
-                    matches.insert(derived_from.clone(), vec![ith_search_value_column(i)]);
-                });
+            // we can add it to `matches` now.
+            match matches
+                .iter_mut()
+                .find(|(column, _)| *column == derived_from)
+            {
+                Some((_, derived)) => derived.push(ith_search_value_column(i)),
+                None => matches.push((derived_from.clone(), vec![ith_search_value_column(i)])),
+            }
 
             let table_name = TableReference::bare(format!("search_candidates_{i}"));
             table_names.push(table_name.clone());
@@ -212,20 +214,19 @@ impl CandidateAggregation for ReciprocalRankFusion {
         // Now that we've filtered empty generation data, again check for <=1 inputs.
         if table_names.len() <= 1 {
             let tbl = table_names.pop().ok_or(Error::NoCandidatesGenerated)?;
-            let match_keys: Vec<_> = matches.keys().cloned().collect();
-
             let mut result = result_from_table(
                 &ctx,
                 &tbl,
-                match_keys.first().ok_or(Error::NoCandidatesGenerated)?,
+                matches
+                    .first()
+                    .map(|(column, _)| column)
+                    .ok_or(Error::NoCandidatesGenerated)?,
                 primary_key_str.as_slice(),
             )
             .await?;
             result.data = holding_reservation(result.data, reservation);
             return Ok(result);
         }
-
-        let additional_columns = additional_columns.into_iter().collect::<Vec<_>>();
 
         let plan = reciprocal_rank_fusion_plan(
             &ctx,
@@ -325,11 +326,10 @@ async fn result_from_table(
         data,
         primary_key: primary_key.to_vec(),
         data_columns,
-        matches: [(
+        matches: vec![(
             match_field.to_string(),
             vec![SEARCH_VALUE_COLUMN_NAME.to_string()],
-        )]
-        .into(),
+        )],
     })
 }
 
