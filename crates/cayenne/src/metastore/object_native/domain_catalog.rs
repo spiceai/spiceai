@@ -646,10 +646,13 @@ impl MetadataCatalog for Domain {
         {
             return Ok(false);
         }
-        // The inputs' files leave the live set and are retired, but keep their
-        // manifest rows: a scan that captured them as live before the in-memory
-        // swap still reads them from those rows. The retirement sweep forgets
-        // the rows together with the files, once no scan holds them.
+        // The inputs' files leave the live set and are retired, and the inputs
+        // are kept as deltas: a scan that captured them as live before the
+        // in-memory swap still resolves their files. A delta's successor is
+        // the current snapshot, which names few of a protected snapshot's
+        // files, so each input keeps most of its entries in its delta until
+        // the sweep forgets it, with the retired files' entries, once no scan
+        // holds them.
         let mut batch = vec![
             actions::remove_groups(table_id, proto::Select::Listed, old_snapshot_ids, true),
             actions::set_group(table_id, new_snapshot_id, new_sequence_number),
@@ -753,6 +756,15 @@ impl MetadataCatalog for Domain {
         &self,
         stats: &SnapshotFileStatistics,
     ) -> CatalogResult<()> {
+        // Statistics for a snapshot replaced since the scan collected them
+        // would be dropped by the commit: skip the upload and the commit.
+        if !self
+            .read()
+            .await?
+            .keeps_file_statistics(&stats.table_id, &stats.snapshot_id)
+        {
+            return Ok(());
+        }
         let blob = self.blobs().await?.put(&stats.statistics_blob).await?;
         self.inner
             .take()
@@ -858,16 +870,15 @@ impl MetadataCatalog for Domain {
         }
         // The log removes a snapshot's files by snapshot, so one record removes
         // the snapshot's manifest and adds back the files it still holds.
+        // A replaced snapshot's files come from its kept delta.
         let mut inner = self.inner.take().await;
         let kept: Vec<proto::FileEntry> = inner
             .table(table_id)?
-            .files
-            .iter()
-            .filter(|((snapshot, path), _)| {
-                snapshot.as_ref() == snapshot_id
-                    && !file_names.iter().any(|name| name.as_str() == path.as_ref())
-            })
-            .map(|(_, file)| (**file).clone())
+            .snapshot_manifest(snapshot_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(path, _)| !file_names.iter().any(|name| name.as_str() == path.as_ref()))
+            .map(|(_, file)| (*file).clone())
             .collect();
         let mut batch = vec![actions::remove_files(
             table_id,
@@ -1525,6 +1536,56 @@ impl MetadataCatalog for Domain {
             .await?;
         Ok(true)
     }
+    async fn replaced_snapshots(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<Vec<(String, u64)>>> {
+        let inner = self.inner.take().await;
+        // Only committed state may license a forget, as for retired files.
+        if inner.stop.is_some() || inner.has_uncommitted(table_id) || inner.reserved(table_id) {
+            return Ok(None);
+        }
+        Ok(Some(
+            inner
+                .table(table_id)?
+                .replaced
+                .iter()
+                .map(|(id, delta)| (id.to_string(), delta.generation))
+                .collect(),
+        ))
+    }
+    async fn forget_replaced_snapshots(
+        &self,
+        table_id: &str,
+        snapshots: &[(String, u64)],
+    ) -> CatalogResult<bool> {
+        if snapshots.is_empty() {
+            return Ok(true);
+        }
+        let mut inner = self.inner.take().await;
+        if inner.reserved(table_id) {
+            return Ok(false);
+        }
+        // Only a snapshot still kept under the generation the sweep timed: one
+        // made live again and replaced again since is timed afresh.
+        let replaced = &inner.table(table_id)?.replaced;
+        let ids: Vec<String> = snapshots
+            .iter()
+            .filter(|(id, generation)| {
+                replaced
+                    .get(id.as_str())
+                    .is_some_and(|delta| delta.generation == *generation)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Ok(true);
+        }
+        inner
+            .commit(vec![actions::forget_snapshots(table_id, &ids)])
+            .await?;
+        Ok(true)
+    }
     async fn upsert_snapshot_files(&self, files: &[SnapshotFile]) -> CatalogResult<()> {
         if files.is_empty() {
             return Ok(());
@@ -1574,12 +1635,19 @@ impl Domain {
         fn name(key: &str) -> &str {
             key.rsplit('/').next().unwrap_or(key)
         }
-        // Every snapshot's manifest rows (the live snapshots' among them) and
-        // every deletion vector: the live keys, and the manifested.
+        // Every snapshot's manifest rows (the live snapshots' among them), the
+        // entries replaced snapshots keep, and every deletion vector: the live
+        // keys, and the manifested.
         table
             .files
             .keys()
             .map(|(_, path)| name(path))
+            .chain(
+                table
+                    .replaced
+                    .values()
+                    .flat_map(|delta| delta.own.keys().map(|path| name(path))),
+            )
             .chain(table.delete_files.values().map(|dv| name(&dv.path)))
             .chain(table.retired.iter().map(|key| name(key)))
             .chain(in_flight.iter().map(String::as_str))

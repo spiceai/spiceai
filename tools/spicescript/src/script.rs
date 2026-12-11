@@ -681,6 +681,9 @@ pub enum Action {
         min: usize,
         /// At most this many; `None` for no limit.
         max: Option<usize>,
+        /// The last matching key in key order is at most this many bytes, such
+        /// as the newest of objects named by a zero-padded number.
+        last_max_bytes: Option<u64>,
         within: Option<Duration>,
     },
     /// Sample the objects under a prefix as a series over time, and require each
@@ -1015,6 +1018,9 @@ pub struct HttpStep {
     /// (as a substring, so a list-valued header such as `vary` matches one
     /// entry).
     pub expect_headers: Vec<(String, String)>,
+    /// Response headers that must be present, with a value matching the
+    /// pattern given (anchor it with `^…$` for an exact value).
+    pub headers_match: Vec<(String, regex::Regex)>,
     /// Response headers that must be absent.
     pub lacks_headers: Vec<String>,
     pub body_contains: Option<String>,
@@ -2720,6 +2726,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let background = inner.string("background")?;
             let mut body_matches = Vec::new();
             let mut body_lacks = Vec::new();
+            let mut headers_match = Vec::new();
             let mut json = Vec::new();
             let mut refused = false;
             let (status, expect_headers, lacks_headers, body_contains) = match opts.take("expect") {
@@ -2733,6 +2740,15 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                     );
                     let status = e.parse::<u16>("status", "`status` must be a number")?;
                     let expect_headers = pairs(e.take("headers"), "headers")?;
+                    headers_match = pairs(e.take("headers-match"), "headers-match")?
+                        .into_iter()
+                        .map(|(name, pattern)| {
+                            let pattern = regex::Regex::new(&pattern).with_context(|| {
+                                format!("invalid `headers-match` pattern '{pattern}'")
+                            })?;
+                            Ok((name, pattern))
+                        })
+                        .collect::<Result<_>>()?;
                     let lacks_headers: Vec<String> = e
                         .parse(
                             "lacks-headers",
@@ -2797,6 +2813,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 body,
                 status,
                 expect_headers,
+                headers_match,
                 lacks_headers,
                 body_contains,
                 body_matches,
@@ -2871,7 +2888,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
         "assert-objects" => {
             let mut inner = Opts::of_mapping(
                 arg,
-                "`assert-objects` takes `source`, `prefix`, `contains`, `min` and `max`",
+                "`assert-objects` takes `source`, `prefix`, `contains`, `min`, `max` and `last-max-bytes`",
             )?;
             let source = inner
                 .string("source")?
@@ -2885,6 +2902,10 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                         .and_then(|n| usize::try_from(n).ok())
                         .context("`max` must be a count")
                 })
+                .transpose()?;
+            let last_max_bytes = inner
+                .take("last-max-bytes")
+                .map(|v| v.as_u64().context("`last-max-bytes` must be a byte count"))
                 .transpose()?;
             // Without `max`, the step asks for objects to exist; with it, `min` is 0.
             let min = match inner.take("min") {
@@ -2905,6 +2926,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 contains,
                 min,
                 max,
+                last_max_bytes,
                 within: opts.duration("eventually")?,
             }
         }

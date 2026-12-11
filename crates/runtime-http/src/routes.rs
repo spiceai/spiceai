@@ -802,6 +802,16 @@ async fn package_generate_deprecation(req: Request<Body>, next: Next) -> axum::r
     response
 }
 
+/// Whether authentication (`401`) or the request-origin check refused the caller.
+/// Such a response names no instance, and its metrics carry no client dimensions,
+/// since the caller never proved who it is.
+fn caller_was_refused(status: http::StatusCode, request_context: &RequestContext) -> bool {
+    status == http::StatusCode::UNAUTHORIZED
+        || request_context
+            .extension::<super::host_policy::RequestOriginRefused>()
+            .is_some()
+}
+
 async fn track_metrics(
     State(df): State<Arc<DataFusion>>,
     Extension(app): Extension<Arc<RwLock<Option<Arc<App>>>>>,
@@ -840,8 +850,7 @@ async fn track_metrics(
     };
     let method = http_method_label(req.method());
 
-    let refused = Arc::clone(&request_context);
-    let response = Arc::clone(&request_context)
+    let (response, unauthenticated) = Arc::clone(&request_context)
         .scope(async move {
             // Install a drop guard on the request's cancellation token so
             // that if the response body is dropped before the body completes
@@ -857,19 +866,19 @@ async fn track_metrics(
             let response = next.run(req).await;
             let (mut parts, body) = response.into_parts();
             runtime_request_context::attach_trace_id(&mut parts.headers, &request_context);
+            let refused = caller_was_refused(parts.status, &request_context);
+            if !refused {
+                runtime_request_context::attach_instance_id(&mut parts.headers);
+            }
             let body = axum::body::Body::new(util::cancel_guard_body::CancelGuardBody::new(
                 body,
                 cancel_guard,
             ));
-            axum::response::Response::from_parts(parts, body)
+            (axum::response::Response::from_parts(parts, body), refused)
         })
         .await;
 
     let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let unauthenticated = response.status() == http::StatusCode::UNAUTHORIZED
-        || refused
-            .extension::<super::host_policy::RequestOriginRefused>()
-            .is_some();
     let status = http_status_label(response.status().as_u16());
 
     let mut labels = vec![

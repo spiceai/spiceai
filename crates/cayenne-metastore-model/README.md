@@ -688,6 +688,73 @@ Findings and limits:
   may happen later and are guaranteed only within T. The orphan sweep has no age floor here. Deletes go one
   key per request; batching and forgetting per batch are not modeled.
 
+## Replaced snapshots as deltas
+
+The `snapshot-deltas*` runs check how a table's state keeps a snapshot that a
+record replaced (#17333). Live snapshots keep full manifests; a replaced one is
+a delta from the current snapshot after the record (its own entries, the files
+it lacks, and its ranges as a default plus exceptions), and resolves through a
+chain of deltas to a live manifest. Appends, upserts and removals change the
+current manifest in place, after rebasing the deltas that resolve through it,
+and bump its version. A compaction is planned, possibly on another node, then
+published as a carry of the planned snapshot that names the version it read;
+`apply` refuses a stale one and the node re-plans. A replaced snapshot may be
+protected again (refused while it names a retired file) and replaced again
+when the protection is dropped; each departure keeps its delta under a new
+generation, and the sweep times and forgets a snapshot by snapshot and
+generation.
+The sweep forgets a replaced snapshot strictly after T on its own timer, with
+the snapshots that resolve through it, and a forgotten retired file leaves
+every delta. A restart loses the timers.
+
+The oracle is each snapshot's manifest when a record replaced it, recorded by
+that record and never derived from a delta. A query of a snapshot protected
+again checks that manifest exactly, since nothing changes it in place. A query
+of the current snapshot checks that each file it captured keeps its entry,
+since appends grow it in place; an in-place upsert or removal of a file drops
+that one file from what the current snapshot's queries captured.
+
+| Property | Checked as |
+|---|---|
+| A query resolves its snapshot's manifest exactly within T | In every state, every query started at most T ago resolves its snapshot: a replaced or protected-again one to exactly its manifest when it was replaced, and every one to every entry it captured that no in-place change has touched since. A query is dropped once T has passed, and the running queries are kept sorted, so the order they started in is not state |
+| Every kept replaced snapshot resolves | No delta's chain reaches a forgotten snapshot |
+| A live file's range covers its commit sequences | Every file of a live snapshot carries a range that contains its own sequences (an append's `seq`, a merge's inputs' range) |
+
+Bounds: three files, four snapshots, three ticks with T = 2, one in-place
+upsert or removal, and one compaction plan at a time. A restart and a revival
+together do not fit the checker's time cap, so the runs that must hold split
+them: `snapshot-deltas` has two queries and one restart, and
+`snapshot-deltas-revival` has one query and one replaced snapshot protected
+again. A restart only clears the sweep's timers, which delays a forget; a
+revival keeps the snapshot under a new generation, which restarts its timer;
+neither shortens the other's wait. The controls, which fail fast, have two
+queries, one restart and one revival.
+`snapshot-deltas` holds exhaustively (38,866,638 unique states, about 43
+seconds), and so does `snapshot-deltas-revival` (32,637,771 unique states,
+about 31 seconds). Controls:
+
+| Run | Removes | Fails |
+|---|---|---|
+| `snapshot-deltas-forget-at-departure` | the delta: a replaced snapshot is dropped by the record that replaces it | resolve: two appends, plan, query, publish |
+| `snapshot-deltas-forget-ignores-retention` | the timer: the sweep forgets a replaced snapshot when it first sees it | resolve: query, append, restat, sweep |
+| `snapshot-deltas-drops-ranges` | ranges: carried files take the successor's range | resolve: three appends, plan, query, publish |
+| `snapshot-deltas-drops-changed` | own entries for files the successor changed | resolve: three appends, restat, query, restat |
+| `snapshot-deltas-no-rebase` | the rebase before an in-place change | resolve: query, append, restat, append to the successor |
+| `snapshot-deltas-carry-no-version-check` | the carry's version check | range: two appends, plan, append, publish |
+| `snapshot-deltas-timer-by-id` | the generation in the sweep's timer key | resolve: append, restat, sweep, protect again, three ticks, query, unprotect, sweep |
+| `snapshot-deltas-no-cascade`, `snapshot-deltas-no-cascade-revival` | the cascade on forget | holds (rule not required): the sweep observes all replaced snapshots in one pass, and one that resolves through S was replaced before S, so it is due no later; a snapshot protected again and replaced again takes the current snapshot as its successor, so it resolves through nothing older |
+
+Limits: one table; one compaction plan at a time, which merges the two oldest
+files and stamps one range on the rest; leases and the head CAS are not
+modeled (`remote-maintenance*` covers them); a delta's successor is always the current snapshot after the
+replacing record, and a protected snapshot is never changed in place; checkpoint encoding is not modeled, the state is.
+At these bounds no delta needs a range exception: a compaction leaves one
+shared file, which either range choice covers, so "a delta keeps a range
+exception" is not reached. Exceptions are checked by
+`cayenne-metastore-actions`' `replaced_snapshots_resolve_exactly` (seeded,
+against manifests recorded when each snapshot was replaced) and
+`checkpoint_growth_does_not_scale_with_live_files` (which counts them).
+
 ## Composition boundaries and liveness
 
 `dataset-lifecycle` is one graph with shared head, committed versions, file/deletion

@@ -497,7 +497,7 @@ mod tests {
             records: Arc::new(vec![record_batch]),
             primary_keys: Vec::new(),
             data_columns: Vec::new(),
-            matches: HashMap::new(),
+            matches: Vec::new(),
             schema: cache_intern_schema(schema),
         };
 

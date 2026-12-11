@@ -1270,6 +1270,93 @@ their own (decision D2). The sweeps run in the writer's process.
   that keeps only the files live snapshots reference is not enough once files
   are shared ([Data-files model](#data-files-model)).
 
+**Replaced snapshots: kept as deltas, forgotten after T.**
+
+A query captures a snapshot and resolves its manifest (each file's entry and the
+commit-sequence range the snapshot tags it with) for up to T. So the state keeps
+a snapshot a record replaces until T has passed. Keeping it as a full manifest
+grows the state, and every checkpoint, with replaced snapshots times live files
+(#17333): a compaction carries most files into its new snapshot and stamps one
+merged range on all of them, so each replaced snapshot repeats nearly every
+live file's entry with an older range. And since only files are retired,
+nothing ever forgot a replaced snapshot's entries for files still live.
+
+- **Live snapshots keep full manifests.** A record that replaces snapshot S
+  keeps S as a delta from the table's current snapshot N after the record: the
+  paths N names that S does not (`added`), S's range for the files both name
+  with the same entry, and S's whole entry for every other file S names (`own`:
+  the files the record retires and those whose entry N changed). The ranges are
+  one default plus per-file exceptions, or, when that needs fewer exceptions,
+  N's own range for each file plus exceptions: a compaction stamps one range on
+  what it carries, and a restat keeps each file's range. S resolves through N,
+  and N may be replaced later, so through a chain of deltas to a live manifest.
+  A delta's maps are shared like the state's, so rebasing one copies only what
+  changes. A protected snapshot shares few files with N, so its delta keeps
+  most of its entries until it is forgotten.
+- **A change in place rebases the deltas.** Appends, upserts and removals
+  change the current snapshot's manifest in place. For each such record, `apply`
+  rebases every older delta that resolves through that snapshot, for the files
+  whose entry the record changed (it compares the manifest before and after
+  the record, so a removal that re-adds the files it keeps rebases only the
+  one it removed): a file it adds goes into the delta's `added`, and a file
+  whose entry it replaces or removes goes into the delta's `own` with the
+  delta's range. No later record changes what a replaced snapshot resolves to.
+- **Next: a compaction record that holds only its changes.** A compaction
+  record still lists every file it carries. `AddFiles` is to gain a `carry`
+  (the source snapshot, the files it leaves out, the range it stamps, and the
+  source's version) so the record does not repeat every carried entry. Each
+  in-place change bumps the current snapshot's version, and `apply` refuses a
+  carry whose version is stale. A compaction planned on another node, or
+  before an append, then re-plans: carried as `apply` finds the snapshot, a
+  file appended after the plan would take a range that does not cover its
+  sequence.
+- **A replaced snapshot made live again** (protected, or made current) is
+  refused while it names a retired file, as before; otherwise `apply` restores
+  its rows from its delta as it resolved before the record, and drops the
+  delta. Each departure keeps its delta under a new generation, a per-table
+  counter the checkpoint states, so a snapshot replaced a second time is timed
+  afresh.
+- **A record that writes a replaced snapshot's files** (adds them, or removes
+  them by snapshot, as clearing a snapshot's cached metadata does) first
+  restores its rows from its delta, so it changes the manifest the snapshot
+  resolves to; `apply` then rebases the deltas that resolve through it and
+  keeps it again as a delta from N, under the generation it was kept under,
+  since it has not been live since. Removing every snapshot's files, or all
+  but some, forgets the kept snapshots it selects, as it drops their rows; a
+  kept snapshot it leaves out that resolves through one it selects is
+  restored to rows first and kept again from N, so it keeps its manifest. A
+  record restores all the snapshots it touches from the state before any is
+  restored, so one restore never cuts another's chain, and a kept delta that
+  does not resolve refuses the record.
+- **The sweep forgets a replaced snapshot after T.** It observes replaced
+  snapshots like retired files, on in-memory timers keyed by snapshot and
+  generation, and once T plus a twelfth has passed it commits
+  `ForgetSnapshots`, for a snapshot still kept under the generation it timed.
+  A table whose files the sweep does not delete by name still forgets them. `apply` also forgets every kept
+  snapshot that resolves through a forgotten one, so no delta names a missing
+  snapshot; with one timer per pass that cascade never fires, because a
+  snapshot that resolves through S was replaced before S. Forgetting a retired
+  file removes it from every delta's `own`. Per-snapshot file statistics are
+  a cache kept only for snapshots that are live or hold rows: a replaced
+  snapshot keeps none, `SetFileStats` for one is dropped (the catalog skips
+  its upload), removing a snapshot's rows drops its statistics, and a record
+  that stores statistics for a snapshot it leaves neither live nor holding
+  rows (one it made live and took out again) drops them. A scan of
+  a replaced snapshot reads the statistics its entries record, or loses only
+  pruning.
+- **Checkpoints state each kept delta** (`SetSnapshotDelta`), so a checkpoint
+  grows with live files plus what changed within T. Protected snapshots still
+  repeat the files they share with the current one; encoding them as carries
+  comes with the `carry` above.
+
+Model: `snapshot-deltas`, `snapshot-deltas-revival`,
+`snapshot-deltas-forget-at-departure`,
+`snapshot-deltas-forget-ignores-retention`, `snapshot-deltas-drops-ranges`,
+`snapshot-deltas-drops-changed`, `snapshot-deltas-no-rebase`,
+`snapshot-deltas-carry-no-version-check`, `snapshot-deltas-timer-by-id`,
+`snapshot-deltas-no-cascade` and `snapshot-deltas-no-cascade-revival` (hold:
+the cascade is not required).
+
 **The retirement sweep.**
 
 - It runs after the table's commits. It does nothing while the table's
@@ -1580,7 +1667,10 @@ high-water mark, below every buffered delete. Coverage needs no cap beyond the
 
 A maintenance record that loses a race re-validates against the new head (inputs
 live, coverage on its outputs, the `Prepare` cap, its lease) and retries, or
-re-plans. A losing ingest writer retries its unchanged actions with their
+re-plans. Once compactions carry files by reference (next, see
+[replaced snapshots](#data-files-retirement-and-orphans)), such a record must
+name the version it read, so a writer's append to that snapshot is never
+compatible with it. A losing ingest writer retries its unchanged actions with their
 original `seq`s. File-set leases avoid duplicate work; correctness rests on the
 publication-time guards. Fencing follows decision C2: a unit's lease turnover
 is a head commit, a retry checks the unit's generation in the head it lost to,

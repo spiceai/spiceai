@@ -60,8 +60,10 @@ flowchart TB
 The cache sits between each dataset's scoped store and the metered location
 store, so it sees only byte-range reads and writes of objects; the Vortex
 reader and its memory caches are unchanged. Because the cache sits above the
-meter, `state_store_request_duration_ms{feature="cayenne_data"}` counts only
-real store traffic: for reads of cacheable files, only misses; writes,
+meter, `state_store_request_duration_ms{feature="cayenne_data"}` and the
+`state_store_read_bytes_total` and `state_store_write_bytes_total` counters
+for that feature count only real store traffic: for reads of cacheable
+files, only misses; writes,
 deletes, listings, HEADs and other paths pass through unchanged. The metastore's own store (heads, batches,
 checkpoints) is separate and does not pass through the cache.
 

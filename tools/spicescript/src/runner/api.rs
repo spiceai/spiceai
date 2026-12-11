@@ -402,11 +402,17 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
         .as_deref()
         .map(|text| instance.sql(text))
         .transpose()?;
+    let expect_headers = step
+        .expect_headers
+        .iter()
+        .map(|(name, value)| Ok((name.clone(), instance.sql(value)?)))
+        .collect::<Result<Vec<_>>>()?;
     // The step with its assertions' values substituted, as its response and a
     // background response are checked against it.
     let step = &HttpStep {
         body_contains,
         json,
+        expect_headers,
         ..step.clone()
     };
     if let Some(id) = &step.background {
@@ -513,6 +519,16 @@ fn check_http_response(
             .collect();
         if !seen.iter().any(|v| v.contains(value.as_str())) {
             problems.push(format!("header {name}: expected '{value}', got {seen:?}"));
+        }
+    }
+    for (name, pattern) in &step.headers_match {
+        let seen: Vec<&str> = got
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .collect();
+        if !seen.iter().any(|v| pattern.is_match(v)) {
+            problems.push(format!("header {name}: expected /{pattern}/, got {seen:?}"));
         }
     }
     for name in &step.lacks_headers {

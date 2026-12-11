@@ -30,6 +30,7 @@ mod replicas;
 mod retention;
 mod schema;
 mod seq_order;
+mod snapshot_deltas;
 mod source_positions;
 mod staged_files;
 mod standby;
@@ -94,7 +95,13 @@ impl Kind {
 }
 
 /// Runs that remove a safeguard or an assumption and still hold.
-const RULE_NOT_REQUIRED: [&str; 15] = [
+const RULE_NOT_REQUIRED: [&str; 17] = [
+    // The sweep observes every replaced snapshot in one pass, and a snapshot
+    // that resolves through S was replaced before S, so it is due no later
+    // than S: the cascade never fires. The state keeps it so that a forget
+    // record cannot leave a delta naming a forgotten snapshot.
+    "snapshot-deltas-no-cascade",
+    "snapshot-deltas-no-cascade-revival",
     // The watermark and the holds alone keep inline rows correct; readers
     // take the committed state for catalog state they do not cover.
     "group-commit-buffered-reads-4-exhaust",
@@ -2186,6 +2193,95 @@ pub fn runs() -> Vec<Run> {
             bound: 2,
             seed: None,
             failure: "unknown commit never lands after the log resumes",
+        },
+        // A replaced snapshot kept as a delta from its successor (#17333).
+        Run {
+            name: "snapshot-deltas",
+            family: "snapshot-deltas",
+            mode: "snapshot-deltas",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-revival",
+            family: "snapshot-deltas",
+            mode: "revival",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-forget-at-departure",
+            family: "snapshot-deltas",
+            mode: "forget-at-departure",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-forget-ignores-retention",
+            family: "snapshot-deltas",
+            mode: "forget-ignores-retention",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-no-cascade",
+            family: "snapshot-deltas",
+            mode: "no-cascade",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-no-cascade-revival",
+            family: "snapshot-deltas",
+            mode: "no-cascade-revival",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-drops-ranges",
+            family: "snapshot-deltas",
+            mode: "drops-ranges",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-drops-changed",
+            family: "snapshot-deltas",
+            mode: "drops-changed",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-no-rebase",
+            family: "snapshot-deltas",
+            mode: "no-rebase",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-carry-no-version-check",
+            family: "snapshot-deltas",
+            mode: "carry-no-version-check",
+            bound: 0,
+            seed: None,
+            failure: "a live file's range covers its commit sequences",
+        },
+        Run {
+            name: "snapshot-deltas-timer-by-id",
+            family: "snapshot-deltas",
+            mode: "timer-by-id",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
         },
         Run {
             name: "concurrent-floor-aligned-6-exhaust",
@@ -4316,6 +4412,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         }
         "window" => v.visit(window::Protocol::new(r.mode, r.bound), r, None),
         "floors" => v.visit(floors::Protocol::new(r.mode, r.bound), r, None),
+        "snapshot-deltas" => v.visit(snapshot_deltas::Protocol::new(r.mode), r, None),
         "unknown-outcome" => v.visit(unknown_outcome::Protocol::new(r.mode, r.bound), r, None),
         "group-commit" => v.visit(group_commit::Protocol::new(r.mode, r.bound), r, None),
         "publisher" => v.visit(publisher::Protocol::new(r.mode, r.bound), r, None),
@@ -4775,7 +4872,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 37, "{:?}", render.families);
+        assert_eq!(render.families.len(), 38, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",
