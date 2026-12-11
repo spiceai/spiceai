@@ -141,6 +141,7 @@ impl PreparedOnConflictDeletionPublish {
                 pending_durable_flips: &payload.pending_durable_flips,
                 dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
                 files: &[],
+                full_text_run: None,
             })
     }
 

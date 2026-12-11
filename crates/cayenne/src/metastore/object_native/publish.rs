@@ -50,6 +50,24 @@ pub(super) fn snapshot_manifest_action(
     Ok(actions::add_files(table_id, snapshot_id, files, upsert))
 }
 
+pub(super) fn full_text_run_action(
+    table: &str,
+    run: &crate::metadata::IndexRunRecord,
+) -> CatalogResult<Action> {
+    if run.table_id != table || !crate::full_text_index::owns_index_key(&run.index_key) {
+        return Err(invalid(format!(
+            "full-text run identity does not match table '{table}'"
+        )));
+    }
+    Ok(Action::new(Kind::AddIndexRun(proto::IndexRun {
+        table_id: run.table_id.clone(),
+        index_key: run.index_key.clone(),
+        run_name: run.run_name.clone(),
+        rows: run.row_count,
+        size: run.size_bytes,
+    })))
+}
+
 impl Inner {
     /// Buffer an applied record with the buffers it shares a table with, or
     /// commit it now outside a deferred scope.
@@ -336,6 +354,12 @@ impl Inner {
                     publication.files,
                     true,
                 )?);
+            }
+            if let Some(run) = publication.full_text_run {
+                if publication.files.is_empty() {
+                    return Err(invalid("full-text run requires data files".to_owned()));
+                }
+                batch.push(full_text_run_action(publication.table_id, run)?);
             }
             batch.extend(self.conflict_batch(
                 publication.delete_files.to_vec(),

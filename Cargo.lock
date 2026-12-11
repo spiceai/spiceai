@@ -3639,6 +3639,7 @@ dependencies = [
  "bytes",
  "cayenne-metastore-actions",
  "cayenne-metastore-model",
+ "cayenne-text-search",
  "chdb-rust",
  "chrono",
  "cpu-budget",
@@ -3682,6 +3683,7 @@ dependencies = [
  "paste",
  "prost 0.14.3",
  "range-rescale",
+ "rayon",
  "roaring",
  "rstest 0.26.1",
  "runtime-datafusion",
@@ -3755,6 +3757,17 @@ version = "2.5.0-unstable"
 dependencies = [
  "mimalloc",
  "stateright",
+]
+
+[[package]]
+name = "cayenne-text-search"
+version = "2.5.0-unstable"
+dependencies = [
+ "blake3",
+ "object_store 0.13.2",
+ "snafu",
+ "tantivy",
+ "tokio",
 ]
 
 [[package]]

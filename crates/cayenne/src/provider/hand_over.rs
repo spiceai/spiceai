@@ -867,7 +867,7 @@ impl MetadataCatalog for FencedCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::OverwriteManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
@@ -877,7 +877,7 @@ impl MetadataCatalog for FencedCatalog {
                 new_snapshot_id,
                 inlined,
                 delete_files,
-                files,
+                manifest,
                 table_statistics,
             )
             .await
@@ -949,6 +949,32 @@ impl MetadataCatalog for FencedCatalog {
     async fn upsert_snapshot_files(&self, files: &[SnapshotFile]) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner.upsert_snapshot_files(files).await
+    }
+
+    async fn append_with_full_text_run(
+        &self,
+        snapshot_id: &str,
+        files: &[SnapshotFile],
+        run: &IndexRunRecord,
+        requires_current: bool,
+    ) -> CatalogResult<()> {
+        let _change = self.admit_change()?;
+        self.inner
+            .append_with_full_text_run(snapshot_id, files, run, requires_current)
+            .await
+    }
+
+    async fn publish_protected_with_full_text_run(
+        &self,
+        snapshot_id: &str,
+        sequence: i64,
+        files: &[SnapshotFile],
+        run: &IndexRunRecord,
+    ) -> CatalogResult<()> {
+        let _change = self.admit_change()?;
+        self.inner
+            .publish_protected_with_full_text_run(snapshot_id, sequence, files, run)
+            .await
     }
 
     async fn upsert_current_snapshot_files(

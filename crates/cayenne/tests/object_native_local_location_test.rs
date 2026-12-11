@@ -738,3 +738,244 @@ async fn a_copy_created_with_memory_cdc_durability_reopens_with_the_configured_d
         "the catalog records the configured durability"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_text_runs_follow_file_publication_on_local_object_storage() {
+    use cayenne::full_text_index::{FullTextWrite, object_path};
+    use cayenne::metadata::SettingsChangeAction;
+    use cayenne_text_search::{FullTextColumn, Header};
+    use object_store::ObjectStoreExt;
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let name = "articles";
+    let data_url = format!(
+        "{root}/{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let mut options = placed_options(name, &data_url, false, SettingsChangeAction::default());
+    options.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let builder =
+        |catalog: Arc<dyn MetadataCatalog>, ctx: &SessionContext, store: &Arc<FaultStore>| {
+            crate::common::table_builder_on_store(
+                catalog,
+                ctx.runtime_env(),
+                object_store_config(store, &data_url),
+            )
+            .with_secondary_indexes(vec![vec!["id".to_string()]])
+            .with_full_text_write(FullTextWrite::new(
+                "body".to_string(),
+                "test-whitespace-v1".to_string(),
+                |text, emit| {
+                    for (position, term) in text.split_whitespace().enumerate() {
+                        emit(term, position as u64)?;
+                    }
+                    Ok(())
+                },
+            ))
+        };
+    let table = Arc::new(
+        builder(Arc::clone(&catalog), &ctx, &store)
+            .create(options.clone())
+            .await
+            .expect("create indexed table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register indexed table");
+
+    let table_id = table.table_id().to_string();
+    let table_url = url::Url::parse(&data_url).expect("table URL");
+    let table_root = Path::from(table_url.path()).join(table_id.as_str());
+    let index_key = FullTextColumn {
+        name: "body",
+        analyzer: "test-whitespace-v1",
+    }
+    .index_key();
+    let runs = |catalog: Arc<dyn MetadataCatalog>| {
+        let table_id = table_id.clone();
+        let index_key = index_key.clone();
+        async move {
+            let mut records = catalog
+                .list_index_runs(&table_id)
+                .await
+                .expect("list index runs");
+            records.retain(|record| record.index_key == index_key);
+            records.sort_unstable_by(|left, right| left.run_name.cmp(&right.run_name));
+            records
+        }
+    };
+    let exec = |sql: &'static str| {
+        let ctx = &ctx;
+        async move { ctx.sql(sql).await.expect("plan statement").collect().await }
+    };
+    exec("INSERT INTO articles VALUES (10, 'red blue red')")
+        .await
+        .expect("append one article");
+
+    let committed = runs(Arc::clone(&catalog)).await;
+    let [run] = committed.as_slice() else {
+        panic!("expected one full-text run, got {committed:?}");
+    };
+    assert_eq!(run.row_count, 1);
+    let bytes = store
+        .get(&object_path(&table_root, run))
+        .await
+        .expect("read run from local object store")
+        .bytes()
+        .await
+        .expect("read run bytes");
+    let header = Header::decode(&bytes, run.size_bytes).expect("decode run header");
+    let snapshot = catalog.get_table(name).await.expect("table metadata");
+    let files = catalog
+        .get_snapshot_files(&table_id, &snapshot.current_snapshot_id)
+        .await
+        .expect("snapshot manifest");
+    let [file] = files.as_slice() else {
+        panic!("expected one Vortex file, got {files:?}");
+    };
+    assert_eq!(
+        header
+            .files
+            .iter()
+            .map(|file| (file.name, file.row_count))
+            .collect::<Vec<_>>(),
+        vec![(file.file_path.as_str(), 1)]
+    );
+    let word = |offset: u64| {
+        let offset = usize::try_from(offset).expect("test offset");
+        u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("u64 word"))
+    };
+    assert_eq!(word(header.files[0].row_lengths.start), 12);
+    assert_eq!(
+        header
+            .terms
+            .iter()
+            .map(|entry| entry.term)
+            .collect::<Vec<_>>(),
+        vec!["blue", "red"],
+    );
+    let posting = &header.terms[1].listings[0];
+    let offset = posting.bytes.start;
+    let positions = word(offset + 16);
+    assert_eq!(
+        (
+            posting.file_id,
+            posting.bytes.end - offset,
+            word(offset),
+            word(offset + 8),
+            word(positions),
+            word(positions + 8)
+        ),
+        (0, 24, 0, 2, 0, 2)
+    );
+
+    store.fail_while(Op::Create, |path: &Path| {
+        path.as_ref().contains("/_fts_index/")
+    });
+    let error = exec("INSERT INTO articles VALUES (20, 'write blocked')")
+        .await
+        .expect_err("the index upload fault rejects the write");
+    assert!(
+        error.to_string().contains("write a full-text run"),
+        "{error}"
+    );
+    store.clear_rules();
+    assert_eq!(runs(Arc::clone(&catalog)).await, committed);
+    assert_eq!(
+        catalog
+            .get_snapshot_files(&table_id, &snapshot.current_snapshot_id)
+            .await
+            .expect("manifest after failed append")
+            .iter()
+            .map(|record| record.file_path.as_str())
+            .collect::<Vec<_>>(),
+        vec![file.file_path.as_str()],
+    );
+    let ids = || async {
+        exec("SELECT id FROM articles ORDER BY id")
+            .await
+            .expect("scan visible articles")
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id array")
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids().await, vec![10]);
+    exec("INSERT INTO articles VALUES (20, 'write blocked')")
+        .await
+        .expect("retry the failed append");
+    assert_eq!(ids().await, vec![10, 20]);
+    let after_retry = runs(Arc::clone(&catalog)).await;
+    assert_eq!(after_retry.len(), 2);
+    assert!(after_retry.contains(run));
+
+    exec("INSERT OVERWRITE articles VALUES (30, NULL)")
+        .await
+        .expect("overwrite with one null article");
+    let after_overwrite = runs(Arc::clone(&catalog)).await;
+    let replacement = after_overwrite
+        .iter()
+        .find(|record| !after_retry.contains(record))
+        .expect("overwrite publishes a replacement run");
+    assert_eq!(after_overwrite.len(), 3);
+    let bytes = store
+        .get(&object_path(&table_root, replacement))
+        .await
+        .expect("read replacement run")
+        .bytes()
+        .await
+        .expect("read replacement bytes");
+    let header = Header::decode(&bytes, replacement.size_bytes).expect("decode replacement header");
+    let snapshot = catalog.get_table(name).await.expect("replacement metadata");
+    let files = catalog
+        .get_snapshot_files(&table_id, &snapshot.current_snapshot_id)
+        .await
+        .expect("replacement manifest");
+    let [file] = files.as_slice() else {
+        panic!("expected one replacement Vortex file, got {files:?}");
+    };
+    assert_eq!(
+        header
+            .files
+            .iter()
+            .map(|file| (file.name, file.row_count))
+            .collect::<Vec<_>>(),
+        vec![(file.file_path.as_str(), 1)]
+    );
+    assert_eq!(replacement.row_count, 1);
+    assert!(header.terms.is_empty(), "NULL produces no postings");
+    assert_eq!(
+        &bytes[usize::try_from(header.files[0].row_lengths.start).expect("row length offset")..],
+        &0_u64.to_le_bytes()
+    );
+
+    drop(ctx);
+    drop(table);
+    drop(catalog);
+    let store = location.store();
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(location.open_catalog(&store).await);
+    let ctx = SessionContext::new();
+    let table = builder(Arc::clone(&catalog), &ctx, &store)
+        .create(options)
+        .await
+        .expect("reopen with the lookup and FTS indexes");
+    assert_eq!(table.table_id(), table_id);
+    assert_eq!(runs(catalog).await, after_overwrite);
+}
