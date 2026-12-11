@@ -699,17 +699,23 @@ pub async fn run(
         Some("sql_engine") | None => {
             // This needs to be created after tracing is set up, or else task_history events aren't emitted.
             //
-            // A pod that streams changes runs its analytical queries at nice 5, so on a
-            // saturated host the change apply, key lookups and the HTTP runtime (nice 0)
-            // keep running promptly while analytics take the CPU they leave, and
-            // compaction and refresh (nice 10) still yield to analytics.
-            let cpu_runtime = if runtime::builder::streams_cdc_changes(app.as_ref()) {
-                ManagedTokioRuntime::builder().with_nice(5).build()
-            } else {
-                ManagedTokioRuntime::try_new()
-            }
-            .boxed()
-            .context(UnableToInitializeDatafusionTokioRuntimeSnafu)?;
+            // A pod that streams CDC changes or ingests OTLP logs runs its analytical
+            // queries at nice 5, so on a saturated host ingest writes, key lookups and
+            // the HTTP/gRPC runtime (nice 0) keep running promptly while analytics take
+            // the CPU they leave, and compaction and refresh (nice 10) still yield to
+            // analytics.
+            let ingests_otlp_logs = runtime::builder::ingests_otlp_logs(app.as_ref());
+            let cpu_runtime =
+                if runtime::builder::streams_cdc_changes(app.as_ref()) || ingests_otlp_logs {
+                    if ingests_otlp_logs {
+                        runtime::builder::warm_global_rayon_pool();
+                    }
+                    ManagedTokioRuntime::builder().with_nice(5).build()
+                } else {
+                    ManagedTokioRuntime::try_new()
+                }
+                .boxed()
+                .context(UnableToInitializeDatafusionTokioRuntimeSnafu)?;
 
             rt.datafusion().set_cpu_runtime(cpu_runtime);
 
