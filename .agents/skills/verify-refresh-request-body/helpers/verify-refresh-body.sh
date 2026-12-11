@@ -97,9 +97,29 @@ datasets:
     params: {file_format: csv}
     acceleration: {enabled: true, engine: cayenne, refresh_mode: full}
 YAML
+  # Whether PID is a child this shell started and has not reaped. Until it is reaped its
+  # pid cannot be reused.
+  own_child() { local p; for p in $(jobs -rp); do [[ "$p" != "$1" ]] || return 0; done; return 1; }
+  # TERM, then KILL 10 s later if it still runs, each only while spiced_running.
+  stop_spiced() {
+    local deadline
+    kill "$PID" 2>/dev/null || true
+    deadline=$((SECONDS + 10))
+    while (( SECONDS < deadline )) && spiced_running; do sleep 0.1; done
+    if spiced_running; then
+      kill -KILL "$PID" 2>/dev/null || true
+      deadline=$((SECONDS + 5))
+      while (( SECONDS < deadline )) && spiced_running; do sleep 0.1; done
+    fi
+    if spiced_running; then
+      echo "warning: spiced pid $PID still runs after TERM and KILL, so $WORK_DIR stays; check it with ps -p $PID" >&2
+      return 1
+    fi
+    wait "$PID" 2>/dev/null || true
+  }
   cleanup() {
     if spiced_running; then
-      kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true
+      stop_spiced || return 0
     elif [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null && [[ -z "$(proc_start "$PID")" || -z "$PID_START" ]]; then
       # Something runs as PID, and without its start time it cannot be told from the
       # spiced started here: leave it, and its files, for the caller.
@@ -126,7 +146,10 @@ YAML
   if [[ -z "$PID_START" && "$(ps -o ppid= -p "$PID" 2>/dev/null | tr -d ' ')" == "$$" ]]; then
     # Still this shell's child, so the spiced started here, but no later check could
     # tell it from a reused pid. (A child that already exited reads as "spiced exited".)
-    kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true
+    kill "$PID" 2>/dev/null || true
+    for i in $(seq 1 50); do own_child "$PID" || break; sleep 0.1; done
+    if own_child "$PID"; then kill -KILL "$PID" 2>/dev/null || true; fi
+    wait "$PID" 2>/dev/null || true
     echo "could not read the start time of spiced pid $PID, so it was stopped: no later check could tell it from another process"; exit 1
   fi
   URL="http://$HTTP_ADDR"

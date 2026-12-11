@@ -26,10 +26,22 @@ die() { echo "error: $*" >&2; rollback_launch; unlock_work; exit 1; }
 LAUNCH_CHILDREN=""
 LAUNCH_SUBSHELL=""
 track_child() {
-  local start
-  start="$(process_stat_field "$1" 19)"
+  local before="$LAUNCH_CHILDREN" start=""
+  # Registered before its start time is read, so a failed read still rolls it back.
   LAUNCH_SUBSHELL="$BASH_SUBSHELL"
-  LAUNCH_CHILDREN="${LAUNCH_CHILDREN}$1|${start}"$'\n'
+  LAUNCH_CHILDREN="${before}$1|"$'\n'
+  start="$(process_stat_field "$1" 19)" || start=""
+  [[ -n "$start" ]] || die "cannot read the start time of pid $1, which this launch just started, so no later check could tell it from another process"
+  LAUNCH_CHILDREN="${before}$1|${start}"$'\n'
+}
+# Whether PID is a child this shell started and has not reaped. Until it is reaped its
+# pid cannot be reused, so it is still the process this shell started.
+own_unreaped_child() {
+  local p
+  for p in $(jobs -rp); do
+    [[ "$p" != "$1" ]] || return 0
+  done
+  return 1
 }
 # 0 while PID runs with start time START; 1 once it has exited or the pid names another
 # process; 3 while it runs but its start time cannot be read.
@@ -52,8 +64,27 @@ rollback_launch() {
     pid="${entry%%|*}"
     start="${entry#*|}"
     if [[ -z "$start" ]]; then
-      # Its start time could not be read, so it cannot be told from a reused pid.
-      process_gone "$pid" || unverified="$unverified $pid"
+      # Its start time could not be read. While it is this shell's unreaped child its pid
+      # cannot have been reused, so that is what each signal checks instead.
+      if own_unreaped_child "$pid"; then
+        kill "$pid" 2>/dev/null || true
+        for i in $(seq 1 20); do
+          own_unreaped_child "$pid" || break
+          sleep 0.25
+        done
+        if own_unreaped_child "$pid"; then
+          kill -KILL "$pid" 2>/dev/null || true
+          for i in $(seq 1 20); do
+            own_unreaped_child "$pid" || break
+            sleep 0.25
+          done
+        fi
+        if own_unreaped_child "$pid"; then
+          survived="$survived $pid"
+        fi
+      elif ! process_gone "$pid"; then
+        unverified="$unverified $pid"
+      fi
       continue
     fi
     state=0
@@ -94,6 +125,47 @@ rollback_launch() {
 }
 # On every exit: a set -e exit skips die.
 release_on_exit() { rollback_launch; unlock_work; }
+
+# The work directories compare made. They are removed at exit, and only when the whole
+# run passed, unless KEEP=1; otherwise their paths are printed.
+SIDE_WORKS=""
+finish_side_works() {
+  local status="$1" w
+  [[ -n "$SIDE_WORKS" && "$BASH_SUBSHELL" == 0 ]] || return 0
+  if (( status == 0 )) && [[ "${KEEP:-0}" != 1 ]]; then
+    while IFS= read -r w; do
+      [[ -n "$w" && -d "$w" ]] && rm -rf "$w"
+    done <<<"$SIDE_WORKS"
+  else
+    echo "kept the work directories:$(printf ' %s' $SIDE_WORKS)" >&2
+  fi
+  SIDE_WORKS=""
+}
+on_exit() {
+  local status=$?
+  rollback_launch
+  unlock_work
+  finish_side_works "$status"
+}
+
+# seed and launch write files in WORK, and cleanup deletes some, so the helper works only
+# in a directory seed made its own: one that was new or empty, which seed marks with
+# WORK_MARK.
+WORK_MARK=".verify-ready-allow-unhealthy"
+claim_work() {
+  [[ ! -e "$WORK/$WORK_MARK" ]] || return 0
+  local entry
+  for entry in "$WORK"/* "$WORK"/.[!.]* "$WORK"/..?*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    [[ "$entry" != "$WORK/.helper.lock" ]] || continue
+    die "refusing to use $WORK: it is not empty, and seed did not make it (no $WORK_MARK there); pass a new or empty directory"
+  done
+  : > "$WORK/$WORK_MARK"
+}
+require_claimed_work() {
+  [[ -f "$WORK/$WORK_MARK" ]] || \
+    die "$WORK was not made by seed (no $WORK_MARK there); run seed on a new or empty directory first"
+}
 
 # launch and cleanup rewrite the run files in WORK, so one at a time per work dir. A
 # second one refuses instead of waiting. The lock is a directory, created atomically.
@@ -195,8 +267,6 @@ identity_in_record() {
   MATCHED_EXE="$got_exe"
 }
 
-# Stops PID if CHECK (identity_matches or source_identity_matches) accepts it, checking
-# again before SIGKILL, so only a process verified at that moment is signalled.
 # Whether a process with PID exists, whoever owns it. `kill -0` also fails for a process
 # this user may not signal, which is no proof that it exited.
 process_listed() {
@@ -283,15 +353,15 @@ YAML
 
 # Sets RECORDED_PID to the pid in FILE, which an earlier launch wrote, or to nothing when
 # there is no FILE. Dies when FILE exists but cannot be read or names no pid: launch
-# cannot then tell whether the WHAT it recorded still runs. Not for $(...), where die
-# would end only the subshell.
+# cannot then tell whether the WHAT it recorded still runs. Such a process holds LOG
+# open. Not for $(...), where die would end only the subshell.
 RECORDED_PID=""
 recorded_pid() {
-  local file="$1" what="$2"
+  local file="$1" what="$2" log="$3"
   RECORDED_PID=""
   [[ -e "$file" ]] || return 0
   RECORDED_PID="$(cat "$file" 2>/dev/null)" || die "cannot read $file, so launch cannot tell whether the $what an earlier launch started still runs; check it, and run cleanup"
-  [[ "$RECORDED_PID" =~ ^[0-9]+$ ]] || die "$file names no pid, so launch cannot tell whether the $what an earlier launch started still runs; run cleanup to clear it"
+  [[ "$RECORDED_PID" =~ ^[0-9]+$ ]] || die "$file names no pid, so launch cannot tell whether the $what an earlier launch started still runs. Such a $what holds $log open: find it with lsof $log, stop it, and remove $file"
 }
 
 start_failing_source() {
@@ -299,7 +369,7 @@ start_failing_source() {
   # Files an earlier run left behind name a process this launch did not start: refuse
   # if that source is still running, otherwise clear them before the handshake.
   local old_pid
-  recorded_pid "$(source_pidfile)" source
+  recorded_pid "$(source_pidfile)" source "$WORK/source.log"
   old_pid="$RECORDED_PID"
   if [[ -n "$old_pid" ]] && ! process_gone "$old_pid"; then
     local rc=0
@@ -423,11 +493,11 @@ process_exe() {
   fi
 }
 
-# Whether two executable paths name the same file. lsof reports a running binary by
+# Whether executable path GOT names the file WANT names. lsof reports a running binary by
 # whichever of its hard-link names was looked up last, so a path that differs from the
-# recorded one can still be the same binary. The start time still has to match.
-# Whether executable path GOT names WANT. On Linux, /proc/PID/exe of a process whose
-# binary was replaced or removed after it started (a rebuild) reads "PATH (deleted)".
+# recorded one can still be the same binary. On Linux, /proc/PID/exe of a process whose
+# binary was replaced or removed after it started (a rebuild) reads "WANT (deleted)".
+# The start time still has to match.
 same_exe() {
   local got="$1" want="$2"
   [[ -n "$got" && -n "$want" ]] || return 1
@@ -540,8 +610,10 @@ PY
 cmd_seed() {
   parse_args "$@"
   [[ -n "$WORK" ]] || die "seed needs --work"
-  mkdir -p "$WORK/data"
+  mkdir -p "$WORK"
   WORK="$(cd "$WORK" && pwd)"
+  claim_work
+  mkdir -p "$WORK/data"
   cat > "$WORK/data/nation.csv" <<'CSV'
 n_nationkey,n_name,n_regionkey
 0,ALGERIA,0
@@ -554,11 +626,14 @@ CSV
 cmd_launch() {
   parse_args "$@"
   require_cmd curl
+  # The source is a python3 server, and on Linux start times are read through python3.
+  require_cmd python3
   [[ -n "$SPICED" && -n "$WORK" ]] || die "launch needs --spiced and --work"
   [[ -f "$WORK/spicepod.yaml" ]] || die "seed $WORK first"
   SPICED="$(cd "$(dirname "$SPICED")" && pwd)/$(basename "$SPICED")"
   [[ -x "$SPICED" ]] || die "not executable: $SPICED"
   WORK="$(cd "$WORK" && pwd)"
+  require_claimed_work
   lock_work
   # Every later check tells a process launch started from a reused pid by its start time.
   [[ -n "$(process_stat_field "$$" 19)" ]] || \
@@ -576,7 +651,7 @@ cmd_launch() {
 
   if [[ -e "$(pidfile)" ]]; then
     local old_spiced rc=0
-    recorded_pid "$(pidfile)" spiced
+    recorded_pid "$(pidfile)" spiced "$(logfile)"
     old_spiced="$RECORDED_PID"
     if ! process_gone "$old_spiced"; then
       identity_matches "$old_spiced" || rc=$?
@@ -834,6 +909,8 @@ cmd_cleanup() {
   if [[ -f "$(pidfile)" ]]; then
     local pid
     pid="$(cat "$(pidfile)")" || die "cannot read $(pidfile), so cleanup cannot tell which spiced to stop"
+    [[ "$pid" =~ ^[0-9]+$ ]] || \
+      die "$(pidfile) names no pid, so cleanup cannot tell whether the spiced a launch started still runs; its run files stay in $WORK. Such a spiced holds $(logfile) open: find it with lsof $(logfile), stop it, and remove $(pidfile)"
     if process_gone "$pid"; then
       echo "cleanup: spiced pid $pid already exited"
     else
@@ -851,6 +928,8 @@ cmd_cleanup() {
   if [[ -f "$(source_pidfile)" ]]; then
     local src_pid
     src_pid="$(cat "$(source_pidfile)")" || die "cannot read $(source_pidfile), so cleanup cannot tell which source to stop"
+    [[ "$src_pid" =~ ^[0-9]+$ ]] || \
+      die "$(source_pidfile) names no pid, so cleanup cannot tell whether the source a launch started still runs; its run files stay in $WORK. Such a source holds $WORK/source.log open: find it with lsof $WORK/source.log, stop it, and remove $(source_pidfile)"
     if process_gone "$src_pid"; then
       echo "cleanup: source pid $src_pid already exited"
     else
@@ -867,7 +946,11 @@ cmd_cleanup() {
   [[ "$left" == *"source pid"* ]] || rm -f "$(source_pidfile)" "$(source_identityfile)" "$(source_portfile)"
   [[ -z "$left" ]] || \
     die "cleanup did not finish: ${left}. Its run files stay in $WORK; check the process with ps -p, and run cleanup again once it has exited"
-  rm -rf "$WORK/.spice"
+  # Cayenne's files from this run, only in a directory seed made: elsewhere .spice may hold
+  # state that is not this helper's.
+  if [[ -f "$WORK/$WORK_MARK" ]]; then
+    rm -rf "$WORK/.spice"
+  fi
   unlock_work
 }
 
@@ -881,6 +964,7 @@ run_one_side() {
   local metrics="$7"
   local work
   work="$(mktemp -d "/tmp/spice-ready-allow-unhealthy-${label}-XXXXXX")"
+  SIDE_WORKS="${SIDE_WORKS}${work}"$'\n'
   # One subshell per side. Its EXIT trap reads only SIDE_WORK, a variable of the
   # subshell: on a set -e exit, bash 5 runs the trap after leaving this function, when
   # its locals are gone. The trap keeps the side's exit status.
@@ -893,13 +977,6 @@ run_one_side() {
       # The nested subshell does not inherit this trap, so it sets its own to release the
       # lock. A side whose processes cleanup could not stop fails.
       ( trap release_on_exit EXIT; cmd_cleanup --work "$SIDE_WORK" ) || { (( status != 0 )) || status=1; }
-      # Poll copied the side's log, spicepod and data into the evidence, so its work
-      # directory stays only after a failure, or with KEEP=1.
-      if (( status == 0 )) && [[ "${KEEP:-0}" != 1 ]]; then
-        rm -rf "$SIDE_WORK"
-      else
-        echo "kept the work directory $SIDE_WORK" >&2
-      fi
       exit "$status"
     }
     trap side_exit EXIT
@@ -928,7 +1005,7 @@ cmd_compare() {
 main() {
   local cmd="${1:-}"
   shift || true
-  trap release_on_exit EXIT
+  trap on_exit EXIT
   case "$cmd" in
     seed) cmd_seed "$@" ;;
     launch) cmd_launch "$@" ;;

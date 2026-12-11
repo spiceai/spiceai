@@ -46,8 +46,96 @@ finish_side_works() {
 }
 on_exit() {
   local status=$?
+  rollback_spawn
   unlock_work
   finish_side_works "$status"
+}
+
+# seed, launch and drive write files in WORK, and cleanup deletes some, so the helper
+# works only in a directory seed made its own: one that was new or empty, which seed
+# marks with WORK_MARK.
+WORK_MARK=".verify-secret-error-redaction"
+claim_work() {
+  [[ ! -e "${WORK}/${WORK_MARK}" ]] || return 0
+  local entry
+  for entry in "$WORK"/* "$WORK"/.[!.]* "$WORK"/..?*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    [[ "$entry" != "${WORK}/.helper.lock" ]] || continue
+    die "refusing to use ${WORK}: it is not empty, and seed did not make it (no ${WORK_MARK} there); pass a new or empty directory"
+  done
+  : >"${WORK}/${WORK_MARK}"
+}
+require_claimed_work() {
+  [[ -f "${WORK}/${WORK_MARK}" ]] || \
+    die "${WORK} was not made by seed (no ${WORK_MARK} there); run seed on a new or empty directory first"
+}
+
+# The spiced a launch started, until its pid file and identity are written. A launch that
+# fails before then leaves no record of it, so the exit trap stops it (rollback_spawn).
+LAUNCH_PID=""
+LAUNCH_START=""
+LAUNCH_SUBSHELL=""
+# Whether PID is a child this shell started and has not reaped. Until it is reaped its
+# pid cannot be reused, so it is still the process this shell started.
+own_unreaped_child() {
+  local p
+  for p in $(jobs -rp); do
+    [[ "$p" != "$1" ]] || return 0
+  done
+  return 1
+}
+# 0 while PID is the spiced launch started (this shell's unreaped child, or its start
+# time still LAUNCH_START); 1 once it has exited or the pid names another process; 3 while
+# it runs but cannot be told either way.
+spawn_state() {
+  local got
+  ! own_unreaped_child "$1" || return 0
+  ! process_is_stopped "$1" || return 1
+  [[ -n "$LAUNCH_START" ]] || return 3
+  got="$(process_stat_field "$1" 19)"
+  [[ -n "$got" ]] || return 3
+  [[ "$got" == "$LAUNCH_START" ]] || return 1
+  return 0
+}
+# Stops (TERM, then KILL) the spiced a failed launch started but had not recorded, each
+# signal only while spawn_state still names it, and removes its partial records. Runs only
+# in the shell that launched.
+rollback_spawn() {
+  [[ -n "$LAUNCH_PID" && "$BASH_SUBSHELL" == "$LAUNCH_SUBSHELL" ]] || return 0
+  local pid="$LAUNCH_PID" i state=0 signalled=""
+  LAUNCH_PID=""
+  spawn_state "$pid" || state=$?
+  if (( state == 0 )); then
+    signalled=1
+    kill -TERM "$pid" 2>/dev/null || true
+    for i in $(seq 1 50); do
+      state=0
+      spawn_state "$pid" || state=$?
+      (( state == 0 )) || break
+      sleep 0.1
+    done
+  fi
+  if (( state == 0 )); then
+    kill -KILL "$pid" 2>/dev/null || true
+    for i in $(seq 1 50); do
+      state=0
+      spawn_state "$pid" || state=$?
+      (( state == 0 )) || break
+      sleep 0.1
+    done
+  fi
+  case "$state" in
+    1)
+      rm -f "$(pidfile)" "$(identityfile)" "$(binfile)"
+      if [[ -n "$signalled" ]]; then
+        echo "launch failed before recording the spiced it started (pid ${pid}), so it stopped it" >&2
+      else
+        echo "launch failed before recording the spiced it started (pid ${pid}), which has exited" >&2
+      fi
+      ;;
+    0) echo "error: launch failed before recording the spiced it started (pid ${pid}), and could not stop it; check it with ps -p ${pid}" >&2 ;;
+    *) echo "error: launch failed before recording the spiced it started (pid ${pid}), and cannot tell whether it still runs; check it with ps -p ${pid}" >&2 ;;
+  esac
 }
 lock_work() {
   local lock="${WORK}/.helper.lock" holder
@@ -142,11 +230,11 @@ process_exe() {
   fi
 }
 
-# Whether two executable paths name the same file. lsof reports a running binary by
+# Whether executable path GOT names the file WANT names. lsof reports a running binary by
 # whichever of its hard-link names was looked up last, so a path that differs from the
-# recorded one can still be the same binary. The start time still has to match.
-# Whether executable path GOT names WANT. On Linux, /proc/PID/exe of a process whose
-# binary was replaced or removed after it started (a rebuild) reads "PATH (deleted)".
+# recorded one can still be the same binary. On Linux, /proc/PID/exe of a process whose
+# binary was replaced or removed after it started (a rebuild) reads "WANT (deleted)".
+# The start time still has to match.
 same_exe() {
   local got="$1" want="$2"
   [[ -n "$got" && -n "$want" ]] || return 1
@@ -190,10 +278,10 @@ write_process_identity() {
   local pid="$1"
   local exe="$2"
   local start
-  # Without a start time no later check could tell PID from a reused pid. The pid file
-  # stays, so cleanup finds PID and refuses to signal it.
+  # Without a start time no later check could tell PID from a reused pid. launch then
+  # stops it, as a spiced it could not record (rollback_spawn).
   start="$(process_starttime "$pid")" || \
-    die "could not read the start time of spiced pid ${pid}, so it cannot be told from another process later; it was not stopped: check it with ps -p ${pid}"
+    die "could not read the start time of spiced pid ${pid}, so no later check could tell it from another process"
   printf '%s\t%s\t%s\n' "$pid" "$exe" "$start" >"$(identityfile)"
 }
 
@@ -242,7 +330,7 @@ refuse_if_already_running() {
   work_tracks_live_spiced || rc=$?
   (( rc != 1 )) || return 0
   pid="$(cat "$(pidfile)" 2>/dev/null || true)"
-  [[ "$pid" =~ ^[0-9]+$ ]] || die "$(pidfile) cannot be read or names no pid, so launch cannot tell whether a spiced from an earlier launch still runs; check it, and run cleanup"
+  [[ "$pid" =~ ^[0-9]+$ ]] || die "$(pidfile) cannot be read or names no pid, so launch cannot tell whether a spiced from an earlier launch still runs. Such a spiced holds $(logfile) open: find it with lsof $(logfile), stop it, and remove $(pidfile)"
   (( rc != 0 )) || die "work directory already tracks live pid ${pid}; refusing to launch a second instance"
   die "work directory records pid ${pid}, which still runs and cannot be told from the spiced launched here (its identity is missing or cannot be read); check it with ps -p ${pid}, and run cleanup once it has exited"
 }
@@ -289,6 +377,7 @@ YAML
 
 cmd_seed() {
   require_work
+  claim_work
   seed_spicepod
   echo "seeded ${WORK}/spicepod.yaml"
 }
@@ -433,8 +522,11 @@ cmd_launch() {
   require_cmd curl
   require_work
   lock_work
+  claim_work
   SPICED="$(resolve_spiced "$SPICED")"
-  # Every later check tells the launched spiced from a reused pid by its start time.
+  # Every later check tells the launched spiced from a reused pid by its start time,
+  # which Linux reads through python3.
+  [[ ! -d /proc/self ]] || require_cmd python3
   [[ -n "$(process_starttime "$$")" ]] || \
     die "cannot read process start times (/proc/PID/stat, or ps -o lstart), so launch could not tell the spiced it starts from another process later; nothing was started"
   refuse_if_already_running
@@ -444,19 +536,25 @@ cmd_launch() {
   METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:$(free_port)}"
   require_local_http_addr
   : >"$(logfile)"
+  # spiced runs as this shell's child, so a launch that fails before recording it can
+  # still stop it.
   local pid
-  pid="$(
+  (
     cd "$WORK" || exit 1
     export MIN_S3_KEY="$FAKE_KEY"
     export MIN_S3_SECRET="$FAKE_SECRET"
-    nohup "$SPICED" --telemetry-enabled=false \
-      --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" \
-      . >"$(logfile)" 2>&1 &
-    echo $!
-  )"
+    exec nohup "$SPICED" --telemetry-enabled=false \
+      --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" .
+  ) >"$(logfile)" 2>&1 </dev/null &
+  pid=$!
+  LAUNCH_PID="$pid"
+  LAUNCH_SUBSHELL="$BASH_SUBSHELL"
+  LAUNCH_START="$(process_stat_field "$pid" 19)" || LAUNCH_START=""
   echo "$pid" >"$(pidfile)"
   printf '%s\n' "$SPICED" >"$(binfile)"
   write_process_identity "$pid" "$SPICED"
+  # Recorded: from here a failed launch leaves spiced to cleanup.
+  LAUNCH_PID=""
   printf '%s\n' "$HTTP_ADDR" >"${WORK}/http.addr"
   echo "started pid=${pid} http=${HTTP_ADDR} log=$(logfile)"
   wait_health
@@ -549,11 +647,15 @@ PY
   echo "status captured ${EVIDENCE}/${LABEL}-datasets.json"
 }
 
+# Set when cleanup had to KILL spiced, whose log may then end before what it was writing.
+CLEANUP_KILLED=0
 # Counts lines with the canary and lines naming the S3 error in one copy of the log, so
 # a line written while the log is read lands in both counts or in neither.
 scan_log() {
   local log snap rc=0 count error_lines
   log="$(logfile)"
+  [[ "$CLEANUP_KILLED" != 1 ]] || \
+    die "spiced did not exit within 30 s of TERM and was killed, so its log may be cut short and cannot show that no line leaks the canary"
   # The copy scanned is the evidence: it outlives the work directory.
   snap="${EVIDENCE}/${LABEL}-spiced.log"
   # A log that was not read must not count as a log without the canary.
@@ -600,6 +702,8 @@ cmd_cleanup() {
   if [[ -e "$pf" ]]; then
     local pid
     pid="$(cat "$pf")" || die "cannot read ${pf}, so cleanup cannot tell which spiced to stop; its run files stay in ${WORK}"
+    [[ "$pid" =~ ^[0-9]+$ ]] || \
+      die "${pf} names no pid, so cleanup cannot tell whether a spiced from the launch still runs; its run files stay in ${WORK}. Such a spiced holds $(logfile) open: find it with lsof $(logfile), stop it, and remove ${pf}"
     if process_is_stopped "$pid"; then
       rm -f "$pf" "$identf"
       echo "pid ${pid} is already gone"
@@ -616,14 +720,17 @@ cmd_cleanup() {
       (( id_rc != 3 )) || die "the identity of pid ${pid} cannot be read, so it may be the launched spiced; refusing to signal it. Its run files stay in ${WORK}; check it with ps -p ${pid}"
       (( id_rc == 0 )) || die "pid ${pid} is not the launched spiced (exe/starttime mismatch); refusing to signal"
       kill -TERM "$pid" 2>/dev/null || true
-      local i
-      for i in $(seq 1 40); do
+      local i deadline
+      # check and compare read the log after this, so spiced gets 30 s to finish it.
+      deadline=$((SECONDS + 30))
+      while (( SECONDS < deadline )); do
         process_is_stopped "$pid" && break
         sleep 0.1
       done
       if ! process_is_stopped "$pid"; then
         if process_matches_identity "$pid" "$want_exe" "$want_start"; then
           kill -KILL "$pid" 2>/dev/null || true
+          CLEANUP_KILLED=1
         fi
         for i in $(seq 1 40); do
           process_is_stopped "$pid" && break
@@ -662,6 +769,7 @@ run_one_side() {
       if (( status == 0 && trap_status != 0 )); then
         status="$trap_status"
       fi
+      rollback_spawn
       unlock_work
       local cleanup_status=0
       ( trap unlock_work EXIT; cmd_cleanup ) || cleanup_status=$?
