@@ -30,6 +30,9 @@ const SIGNED = 'd'.repeat(40);
 const MIDDLE = 'e'.repeat(40);
 const TREE = 'f'.repeat(40);
 
+/** What scripts/signoff posts for a sign-off that ran the Rust checks. */
+const RAN_CHECKS = 'Signed off by lukekim — lint+test passed in 4418s';
+
 /** The `attestation:` job's lines, so a step name elsewhere in the file can't match. */
 function attestationJob(workflow) {
   const lines = workflow.split('\n');
@@ -164,10 +167,12 @@ function stubCore() {
  * Run a step's script.
  *
  * `statuses` maps a commit SHA to the `signoff` state it carries (omit for a
- * commit with no status), and `commits` maps a SHA to its parent SHAs.
+ * commit with no status), or to `{ state, description }` to set the status
+ * description too; `commits` maps a SHA to its parent SHAs, and `baseRef` is the
+ * pull request's base branch.
  */
 async function runScript({
-  script, statuses = {}, commits = {}, files = [], headSha = HEAD, baseSha = BASE,
+  script, statuses = {}, commits = {}, files = [], headSha = HEAD, baseSha = BASE, baseRef = 'trunk',
 }) {
   const { calls, core } = stubCore();
   const reads = [];
@@ -178,7 +183,11 @@ async function runScript({
       repos: {
         getCombinedStatusForRef: async ({ ref }) => {
           reads.push(ref);
-          const state = statuses[ref];
+          const entry = statuses[ref];
+          // A bare state stands for what scripts/signoff posts: a success that ran
+          // the checks, or a failure.
+          const { state, description = state === 'success' ? RAN_CHECKS : `sign-off reported ${state}` } =
+            typeof entry === 'object' ? entry : { state: entry };
           return {
             data: {
               statuses: [
@@ -191,7 +200,7 @@ async function runScript({
                       {
                         context: 'signoff',
                         state,
-                        description: `sign-off reported ${state}`,
+                        description,
                         creator: { login: 'claudespice' },
                       },
                     ]),
@@ -215,7 +224,7 @@ async function runScript({
       pull_request: {
         number: 1,
         head: { sha: headSha, repo: { full_name: 'spiceai/spiceai' } },
-        base: { sha: baseSha, repo: { full_name: 'spiceai/spiceai' } },
+        base: { sha: baseSha, ref: baseRef, repo: { full_name: 'spiceai/spiceai' } },
       },
     },
   };
@@ -415,6 +424,272 @@ test('an unsigned non-merge commit cannot inherit', async () => {
   assert.match(result.failed[0], /not a two-parent merge/);
 });
 
+// --- A skipped sign-off covers only the bases it compared against -----------
+
+// scripts/signoff skips the Rust checks when the branch changes nothing
+// Rust-affecting against trunk or the pull request's base, and its status names
+// those bases. A pull request retargeted after that sign-off has a base the skip
+// never looked at.
+const skipped = (bases) => ({
+  state: 'success',
+  description: `Signed off by lukekim — no Rust changes vs ${bases} (lint/test skipped) in 3s`,
+});
+
+test('a sign-off that skipped against trunk fails a pull request retargeted to a release branch', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [HEAD]: skipped('trunk') },
+    baseRef: 'release/2.4',
+  });
+  assert.equal(result.failed.length, 1);
+  assert.equal(
+    result.failed[0],
+    `The sign-off on ${HEAD} skipped the Rust checks because it found no Rust-affecting ` +
+      "change against 'trunk', but this pull request's base is 'release/2.4', and it " +
+      'changes Rust-affecting files against that base (or that could not be checked). Run ' +
+      "make signoff on the pushed HEAD so it compares against 'release/2.4'. See " +
+      'docs/dev/ci_signoff.md.'
+  );
+  assert.deepEqual(result.notices, []);
+  assert.deepEqual(result.outputs, {});
+});
+
+test('a sign-off that skipped against a release branch fails a pull request retargeted to another', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [HEAD]: skipped('trunk or release/2.4') },
+    baseRef: 'release/2.5',
+  });
+  assert.equal(result.failed.length, 1);
+  assert.match(result.failed[0], /against 'trunk' or 'release\/2\.4', but this pull request's base is 'release\/2\.5'/);
+});
+
+test('a sign-off that skipped against the current base passes and records it', async () => {
+  for (const [bases, baseRef] of [['trunk', 'trunk'], ['trunk or release/2.4', 'release/2.4'], ['trunk or release/2.4', 'trunk']]) {
+    // eslint-disable-next-line no-await-in-loop
+    const result = await runScript({ script: inspectScript, statuses: { [HEAD]: skipped(bases) }, baseRef });
+    assert.deepEqual(result.failed, [], `${bases} / ${baseRef}`);
+    assert.equal(result.notices.length, 2, `${bases} / ${baseRef}`);
+    assert.match(result.notices[0], new RegExp(`includes this pull request's base '${baseRef.replace('/', '\\/')}'`));
+    assert.match(result.notices[1], /^Signed off by claudespice: /);
+  }
+});
+
+test('a sign-off that skipped before statuses named their bases counts as trunk only', async () => {
+  const legacy = { state: 'success', description: 'Signed off by lukekim — no Rust changes (lint/test skipped) in 3s' };
+  const onTrunk = await runScript({ script: inspectScript, statuses: { [HEAD]: legacy }, baseRef: 'trunk' });
+  assert.deepEqual(onTrunk.failed, []);
+  const onRelease = await runScript({ script: inspectScript, statuses: { [HEAD]: legacy }, baseRef: 'release/2.4' });
+  assert.equal(onRelease.failed.length, 1);
+  assert.match(onRelease.failed[0], /found no Rust-affecting change against 'trunk', but this pull request's base is 'release\/2\.4'/);
+});
+
+test('a skipped sign-off whose bases were cut from the status fails closed', async () => {
+  const truncated = { state: 'success', description: 'Signed off by lukekim — no Rust changes vs trunk or release/2' };
+  const result = await runScript({ script: inspectScript, statuses: { [HEAD]: truncated }, baseRef: 'trunk' });
+  assert.equal(result.failed.length, 1);
+  assert.match(result.failed[0], /because it does not name the base branches it compared against, but this pull request's base is 'trunk'/);
+});
+
+test('a sign-off that ran the Rust checks passes whatever the base', async () => {
+  const ran = { state: 'success', description: 'Signed off by lukekim — lint+test passed in 4418s' };
+  const result = await runScript({ script: inspectScript, statuses: { [HEAD]: ran }, baseRef: 'release/2.4' });
+  assert.deepEqual(result.failed, []);
+  assert.deepEqual(result.notices, ['Signed off by claudespice: Signed off by lukekim — lint+test passed in 4418s']);
+});
+
+test('an inherited sign-off that skipped against another base cannot be inherited', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [SIGNED]: skipped('trunk') },
+    commits: { [HEAD]: [SIGNED, BASE] },
+    baseRef: 'release/2.4',
+  });
+  assert.equal(result.failed.length, 1);
+  assert.match(result.failed[0], new RegExp(`^The sign-off on ${SIGNED} skipped the Rust checks`));
+  assert.deepEqual(result.outputs, {});
+});
+
+test('an inherited sign-off that skipped against the current base is inherited', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [SIGNED]: skipped('trunk or release/2.4') },
+    commits: { [HEAD]: [SIGNED, BASE] },
+    baseRef: 'release/2.4',
+  });
+  assert.deepEqual(result.failed, []);
+  assert.equal(result.outputs.inheritance_candidate, 'true');
+  assert.equal(result.outputs.signed_sha, SIGNED);
+});
+
+// --- An unverified sign-off covers only the base it was signed for ---------
+
+// `scripts/signoff --no-verify` attests without running the checks: the signer
+// vouches for the change against the pull request's base, which the status
+// names. A pull request retargeted after that sign-off can hold changes the
+// signer never saw.
+const notRun = (base, note = '') => ({
+  state: 'success',
+  description: `Signed off by lukekim (checks not run, base ${base})${note ? ` — ${note}` : ''}`,
+});
+
+test('an unverified sign-off for trunk fails a pull request retargeted to a release branch', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [HEAD]: notRun('trunk') },
+    baseRef: 'release/2.4',
+  });
+  assert.equal(result.failed.length, 1);
+  assert.equal(
+    result.failed[0],
+    `The sign-off on ${HEAD} attests without running the checks and was signed for the ` +
+      "base 'trunk', but this pull request's base is 'release/2.4', so the pull request " +
+      'can hold changes the signer did not vouch for. Sign off again on the pushed HEAD: ' +
+      'make signoff, or scripts/signoff --no-verify, which names the current base. See ' +
+      'docs/dev/ci_signoff.md.'
+  );
+  assert.deepEqual(result.notices, []);
+  assert.deepEqual(result.outputs, {});
+});
+
+test('an unverified sign-off for a feature branch fails a pull request retargeted to trunk', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [HEAD]: notRun('feature-search', 'lint+test passed in batch with #2 #3') },
+    baseRef: 'trunk',
+  });
+  assert.equal(result.failed.length, 1);
+  assert.match(result.failed[0], /was signed for the base 'feature-search', but this pull request's base is 'trunk'/);
+});
+
+test('an unverified sign-off for the current base passes and records it', async () => {
+  for (const [base, note] of [['trunk', ''], ['release/2.4', 'lint+test passed in batch with #2 #3']]) {
+    // eslint-disable-next-line no-await-in-loop
+    const result = await runScript({ script: inspectScript, statuses: { [HEAD]: notRun(base, note) }, baseRef: base });
+    assert.deepEqual(result.failed, [], base);
+    assert.equal(result.notices.length, 2, base);
+    assert.equal(
+      result.notices[0],
+      `The sign-off on ${HEAD} attests without running the checks, for this pull request's base '${base}'.`
+    );
+    assert.match(result.notices[1], /^Signed off by claudespice: Signed off by lukekim \(checks not run, base /);
+  }
+});
+
+test("a note cannot widen an unverified sign-off's base", async () => {
+  // The mark comes before the note, and the note quotes the other kinds' wording.
+  for (const note of [
+    'lint+test passed in 4418s',
+    'no Rust changes vs trunk or release/2.4 (lint/test skipped)',
+    '(checks not run, base release/2.4)',
+  ]) {
+    // eslint-disable-next-line no-await-in-loop
+    const result = await runScript({ script: inspectScript, statuses: { [HEAD]: notRun('trunk', note) }, baseRef: 'release/2.4' });
+    assert.equal(result.failed.length, 1, note);
+    assert.match(result.failed[0], /was signed for the base 'trunk', but this pull request's base is 'release\/2\.4'/, note);
+  }
+});
+
+test("a note quoting another kind's wording does not change a sign-off's kind", async () => {
+  // A note follows the summary or the mark, after a " — "; the kind is read before it.
+  const cases = [
+    // A skip compared against trunk alone stays a skip for trunk alone.
+    [`${skipped('trunk').description} — (checks not run, base release/2.4)`, 'release/2.4', 'fail'],
+    // A sign-off that ran the checks covers every base, whatever its note says.
+    [`${RAN_CHECKS} — (checks not run, base release/2.4)`, 'trunk', 'pass'],
+    [`${RAN_CHECKS} — no Rust changes vs release/2.4 (lint/test skipped)`, 'trunk', 'pass'],
+    [`${RAN_CHECKS} — lint/test skipped on the last push`, 'release/2.4', 'pass'],
+    // A sign-off without the checks covers its own base only.
+    [`${notRun('trunk').description} — no Rust changes vs release/2.4 (lint/test skipped)`, 'release/2.4', 'fail'],
+    [`${notRun('trunk').description} — lint+test passed in batch abc`, 'release/2.4', 'fail'],
+  ];
+  for (const [description, baseRef, expected] of cases) {
+    const result = await runScript({
+      script: inspectScript,
+      statuses: { [HEAD]: { state: 'success', description } },
+      baseRef,
+    });
+    assert.equal(result.failed.length, expected === 'fail' ? 1 : 0, `${description} on ${baseRef}`);
+  }
+});
+
+test('a sign-off is read from its whole summary', async () => {
+  const cases = [
+    // An unverified sign-off with a note, from before statuses named a base, has no summary.
+    ['Signed off by claudespice — lint+test passed in batch with #1 #2', 'trunk', 'fail'],
+    ['Signed off by claudespice — no Rust changes vs trunk (lint/test skipped) in batch with #1', 'trunk', 'fail'],
+    // A summary cut to fit, with no elapsed time, is still whole.
+    ['Signed off by claudespice — lint+test passed', 'release/2.4', 'pass'],
+    ['no Rust changes vs trunk (lint/test skipped)', 'trunk', 'pass'],
+    // A signer name from the VCS, written before names were cleaned.
+    ['Signed off by Jane (Contractor) — lint+test passed in 10s', 'release/2.4', 'pass'],
+    // A line break cannot end the summary early or stop the step.
+    ['lint+test passed\nsecond line', 'trunk', 'fail'],
+    // A mark that cannot be read leaves no summary: the note after it is not one.
+    ['Signed off by Jane (C) (checks not run, base trunk) — lint+test passed', 'trunk', 'fail'],
+    ['Signed off by Jane (C) (checks not run, base trunk) — no Rust changes vs release/2.4 (lint/test skipped)',
+      'release/2.4', 'fail'],
+    ['Signed off by alice (checks not run, base release/2.4) in 5s — lint+test passed', 'release/2.4', 'fail'],
+    ['Signed off by Jane (C) (checks not verified locally) — lint+test passed', 'trunk', 'fail'],
+  ];
+  for (const [description, baseRef, expected] of cases) {
+    const result = await runScript({
+      script: inspectScript,
+      statuses: { [HEAD]: { state: 'success', description } },
+      baseRef,
+    });
+    assert.equal(result.failed.length, expected === 'fail' ? 1 : 0, `${description} on ${baseRef}`);
+  }
+});
+
+test('an unverified sign-off from before the status named its base fails closed', async () => {
+  const legacy = { state: 'success', description: 'Signed off by lukekim (checks not verified locally)' };
+  for (const baseRef of ['trunk', 'release/2.4']) {
+    // eslint-disable-next-line no-await-in-loop
+    const result = await runScript({ script: inspectScript, statuses: { [HEAD]: legacy }, baseRef });
+    assert.equal(result.failed.length, 1, baseRef);
+    assert.match(result.failed[0], new RegExp(`attests without running the checks and does not name the base branch it was signed for, but this pull request's base is '${baseRef.replace('/', '\\/')}'`));
+  }
+});
+
+test('a sign-off whose status says neither which checks ran nor its base fails closed', async () => {
+  // An unverified sign-off from before the status named its base, with a note
+  // that replaced the mark, reads like this.
+  const noted = { state: 'success', description: 'Signed off by lukekim — ran on the lab box' };
+  const result = await runScript({ script: inspectScript, statuses: { [HEAD]: noted }, baseRef: 'trunk' });
+  assert.equal(result.failed.length, 1);
+  assert.equal(
+    result.failed[0],
+    `The sign-off on ${HEAD} does not say whether it ran the checks or which base branch it ` +
+      "was signed for, so it cannot cover this pull request's base 'trunk'. Run make signoff " +
+      'on the pushed HEAD. See docs/dev/ci_signoff.md.'
+  );
+});
+
+test('an inherited unverified sign-off for another base cannot be inherited', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [SIGNED]: notRun('trunk') },
+    commits: { [HEAD]: [SIGNED, BASE] },
+    baseRef: 'release/2.4',
+  });
+  assert.equal(result.failed.length, 1);
+  assert.match(result.failed[0], new RegExp(`^The sign-off on ${SIGNED} attests without running the checks`));
+  assert.deepEqual(result.outputs, {});
+});
+
+test('an inherited unverified sign-off for the current base is inherited', async () => {
+  const result = await runScript({
+    script: inspectScript,
+    statuses: { [SIGNED]: notRun('release/2.4') },
+    commits: { [HEAD]: [SIGNED, BASE] },
+    baseRef: 'release/2.4',
+  });
+  assert.deepEqual(result.failed, []);
+  assert.equal(result.outputs.inheritance_candidate, 'true');
+  assert.equal(result.outputs.signed_sha, SIGNED);
+});
+
 for (const filename of [
   'crates/runtime/tests/fixtures/result.snap',
   'crates/runtime/tests/fixtures/input.csv',
@@ -455,6 +730,12 @@ test('a test input no Rust source names can still fast-track', async () => {
     files: [{ filename: 'test/spicepods/chbench/accelerated/mysql-cayenne[file]-adaptive.yaml' }],
   });
   assert.equal(result.outputs.fast_track, 'true');
+});
+
+// GitHub sends `edited` when a pull request's base changes, so the trigger is what
+// makes Attestation judge a sign-off again after a retarget, without a push.
+test('changing the base re-runs Attestation', () => {
+  assert.match(workflow, /^ {2}pull_request:\n(?: {4}#.*\n)* {4}types: \[opened, synchronize, reopened, edited\]$/m);
 });
 
 let failures = 0;

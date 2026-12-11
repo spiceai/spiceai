@@ -51,6 +51,7 @@ use spicepod::{
     vector::VectorStore,
 };
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::HashMap,
     fmt::{self, Display},
@@ -701,6 +702,10 @@ fn normalize_search_response(mut json: Value) -> String {
     if let Some(duration) = json.get_mut("duration_ms") {
         *duration = json!("duration_ms_val");
     }
+    // The server writes each result's `primary_key`, `matches` and `data` objects in that row's
+    // own `HashMap` order. Sort every object's keys before the tie-break below compares them, so
+    // equal scores order the same way in every run.
+    sort_json_keys(&mut json);
     if let Some(matches) = json.get_mut("results").and_then(|m| m.as_array_mut()) {
         // To avoid inconsistent snapshots when scores are equal (common when using RRF),
         // we also order based on primary key.
@@ -855,7 +860,10 @@ pub(crate) async fn run_search(
                                     .try_collect::<Vec<arrow::record_batch::RecordBatch>>()
                                     .await
                                 {
-                                    Ok(c) => arrow::util::pretty::pretty_format_batches(&c)?.to_string(),
+                                    Ok(c) => arrow::util::pretty::pretty_format_batches(
+                                        &sanitize_cayenne_file_paths_in_batches(&c)?,
+                                    )?
+                                    .to_string(),
                                     Err(e) => format!("Could not prepare EXPLAIN plan: {e}"),
                                 },
                                 Err(e) => format!("Could not prepare EXPLAIN plan: {e}"),
@@ -917,41 +925,82 @@ async fn search_rejects_empty_and_whitespace_text_with_http_400() -> Result<(), 
 /// Sanitize file paths in physical plans for deterministic snapshots.
 /// Replaces absolute file paths with placeholders.
 fn sanitize_cayenne_file_paths(plan: &str) -> String {
-    // Replace absolute paths in file_groups with placeholder
     let mut result = String::new();
     for line in plan.lines() {
-        if line.contains("file_groups={") && line.contains(".vortex") {
-            // Find the start of file_groups
-            if let Some(fg_start) = line.find("file_groups=") {
-                // Find the closing ]]}
-                if let Some(fg_end) = line[fg_start..].find("]]}") {
-                    let prefix = &line[..fg_start];
-                    let suffix = &line[fg_start + fg_end + 3..];
-                    result.push_str(prefix);
-                    // need to add the correct number of file_groups.
-                    let num_files = line[fg_start..fg_start + fg_end + 3]
-                        .matches(".vortex")
-                        .count();
-                    result.push_str(
-                        format!(
-                            r"file_groups={{{} group: [[{}]]}}",
-                            num_files,
-                            ["<NORMALIZED_PATH>/.vortex"].repeat(num_files).join(", ")
-                        )
-                        .as_str(),
-                    );
-
-                    result.push_str(suffix);
-                } else {
-                    result.push_str(line);
-                }
-            } else {
-                result.push_str(line);
-            }
-        } else {
-            result.push_str(line);
-        }
+        result.push_str(&sanitize_cayenne_file_path_line(line));
         result.push('\n');
     }
     result
+}
+
+/// Replaces the absolute `.vortex` paths in one line of a plan with placeholders.
+fn sanitize_cayenne_file_path_line(line: &str) -> Cow<'_, str> {
+    if !(line.contains("file_groups={") && line.contains(".vortex")) {
+        return Cow::Borrowed(line);
+    }
+    let Some(fg_start) = line.find("file_groups=") else {
+        return Cow::Borrowed(line);
+    };
+    // Find the closing ]]}
+    let Some(fg_end) = line[fg_start..].find("]]}") else {
+        return Cow::Borrowed(line);
+    };
+    let prefix = &line[..fg_start];
+    let suffix = &line[fg_start + fg_end + 3..];
+    // need to add the correct number of file_groups.
+    let num_files = line[fg_start..fg_start + fg_end + 3]
+        .matches(".vortex")
+        .count();
+    Cow::Owned(format!(
+        r"{prefix}file_groups={{{num_files} group: [[{}]]}}{suffix}",
+        ["<NORMALIZED_PATH>/.vortex"].repeat(num_files).join(", ")
+    ))
+}
+
+/// Replaces the absolute Cayenne data file paths in an `EXPLAIN` result before it is laid out as
+/// a table. The paths are under the test's working directory; replacing them in the laid-out text
+/// instead would leave each row padded for the absolute path, so the snapshot would change with
+/// the length of the directory the tests run in.
+fn sanitize_cayenne_file_paths_in_batches(
+    batches: &[arrow::record_batch::RecordBatch],
+) -> Result<Vec<arrow::record_batch::RecordBatch>, arrow::error::ArrowError> {
+    use arrow::array::{ArrayRef, AsArray, StringArray};
+    use arrow::datatypes::DataType;
+
+    batches
+        .iter()
+        .map(|batch| {
+            let columns = batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    if !matches!(
+                        column.data_type(),
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    ) {
+                        return Ok(Arc::clone(column));
+                    }
+                    let text = arrow::compute::cast(column, &DataType::Utf8)?;
+                    let sanitized: StringArray = text
+                        .as_string::<i32>()
+                        .iter()
+                        .map(|value| {
+                            value.map(|value| {
+                                // `split`, not `lines`: a cell's trailing newline is a row of
+                                // the laid-out table.
+                                value
+                                    .split('\n')
+                                    .map(sanitize_cayenne_file_path_line)
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                        })
+                        .collect();
+                    let sanitized: ArrayRef = Arc::new(sanitized);
+                    arrow::compute::cast(&sanitized, column.data_type())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            arrow::record_batch::RecordBatch::try_new(batch.schema(), columns)
+        })
+        .collect()
 }
