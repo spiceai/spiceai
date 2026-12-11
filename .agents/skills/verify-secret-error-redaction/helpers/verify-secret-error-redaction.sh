@@ -548,6 +548,7 @@ cmd_launch() {
   ) >"$(logfile)" 2>&1 </dev/null &
   pid=$!
   LAUNCH_PID="$pid"
+  LAUNCHED_PID="$pid"
   LAUNCH_SUBSHELL="$BASH_SUBSHELL"
   LAUNCH_START="$(process_stat_field "$pid" 19)" || LAUNCH_START=""
   echo "$pid" >"$(pidfile)"
@@ -649,6 +650,25 @@ PY
 
 # Set when cleanup had to KILL spiced, whose log may then end before what it was writing.
 CLEANUP_KILLED=0
+# The spiced this shell launched: check and compare read its exit status after cleanup.
+LAUNCHED_PID=""
+# check and compare read the log as complete only once spiced has exited 0, as it does
+# when TERM shuts it down: a crash, or the KILL cleanup sends 30 s after TERM, can end
+# the log before a line spiced was writing. spiced is this shell's child, so wait reads
+# its exit status even after bash has reaped it.
+require_clean_exit() {
+  local status=0
+  [[ -n "$LAUNCHED_PID" ]] || die "no spiced was launched, so there is no log to read"
+  wait "$LAUNCHED_PID" 2>/dev/null || status=$?
+  (( status != 0 )) || return 0
+  [[ "$CLEANUP_KILLED" != 1 ]] || \
+    die "spiced did not exit within 30 s of TERM and was killed, so its log may be cut short and cannot show that no line leaks the canary"
+  (( status != 127 )) || \
+    die "cannot read the exit status of spiced pid ${LAUNCHED_PID}, so its log cannot be shown to be complete"
+  (( status <= 128 )) || \
+    die "spiced ended on signal $((status - 128)) instead of shutting down, so its log may be cut short and cannot show that no line leaks the canary"
+  die "spiced exited with status ${status}, not 0, so it did not shut down cleanly and its log cannot show that no line leaks the canary"
+}
 # Counts lines with the canary and lines naming the S3 error in one copy of the log, so
 # a line written while the log is read lands in both counts or in neither.
 scan_log() {
@@ -699,6 +719,15 @@ cmd_cleanup() {
   local pf identf
   pf="$(pidfile)"
   identf="$(identityfile)"
+  if [[ ! -f "${WORK}/${WORK_MARK}" ]]; then
+    # The other helpers write run files with these names, so only a directory this helper
+    # marked has its run files read and the process they name signalled.
+    [[ ! -e "$pf" ]] || \
+      die "${WORK} has $(basename "$pf") but no ${WORK_MARK}, so this helper did not launch what it names and neither reads nor signals it; run the cleanup of the helper that launched it. A directory an older version of this helper launched has no mark: add one with touch ${WORK}/${WORK_MARK}, then run cleanup again"
+    echo "no pidfile; nothing to stop"
+    unlock_work
+    return 0
+  fi
   if [[ -e "$pf" ]]; then
     local pid
     pid="$(cat "$pf")" || die "cannot read ${pf}, so cleanup cannot tell which spiced to stop; its run files stay in ${WORK}"
@@ -728,15 +757,24 @@ cmd_cleanup() {
         sleep 0.1
       done
       if ! process_is_stopped "$pid"; then
-        if process_matches_identity "$pid" "$want_exe" "$want_start"; then
+        id_rc=0
+        process_matches_identity "$pid" "$want_exe" "$want_start" || id_rc=$?
+        if (( id_rc != 0 )); then
+          # A dying process can lose its executable before it is gone, so only one that
+          # still runs is refused.
+          local why="no longer matches the launch record"
+          (( id_rc != 3 )) || why="cannot be read now"
+          process_is_stopped "$pid" || \
+            die "pid ${pid} still runs 30 s after TERM, and its identity ${why}, so it was not sent KILL; its run files stay in ${WORK}. Check it with ps -p ${pid}, and run cleanup again once it has exited"
+        else
           kill -KILL "$pid" 2>/dev/null || true
           CLEANUP_KILLED=1
+          for i in $(seq 1 40); do
+            process_is_stopped "$pid" && break
+            sleep 0.1
+          done
+          process_is_stopped "$pid" || die "pid ${pid} did not exit after SIGKILL; its run files stay in ${WORK}"
         fi
-        for i in $(seq 1 40); do
-          process_is_stopped "$pid" && break
-          sleep 0.1
-        done
-        process_is_stopped "$pid" || die "pid ${pid} did not exit after SIGKILL"
       fi
       rm -f "$pf" "$identf"
       echo "stopped pid ${pid}"
@@ -789,6 +827,7 @@ run_one_side() {
     # Stop spiced before reading its log, so a line it writes after the status was
     # captured, up to its exit, is read too.
     cmd_cleanup
+    require_clean_exit
     scan_log
     echo "drive complete ${EVIDENCE} label=${LABEL}"
   )

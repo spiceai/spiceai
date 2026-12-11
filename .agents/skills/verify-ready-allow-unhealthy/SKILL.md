@@ -86,7 +86,7 @@ Each label writes:
 - `spicepod.yaml` and `data/nation.csv`
 - `poll.csv` — one row per second: unix time, plain code, allow_unhealthy code, nation status, missing status. A request whose answer did not arrive whole within 2 s is recorded as `curl_exit_N` (its dataset statuses as `unreadable`), counted in `plain_failed` or `allow_unhealthy_failed`, and skipped when counting flips.
 - `summary.txt` — `helper_git_head` (the helper checkout, not the binary), `binary_version` and `binary_allocator` (from the running `spiced`'s own startup line, recorded at launch; the allocator is `default` when the line names none), duration, flip counts, status timeline. A new poll of a label first removes the files an earlier poll of it left.
-- `spiced.log`
+- `spiced.log` and `source.log` — each copied once its process has exited
 
 Expected after the sticky-failure fix:
 
@@ -108,7 +108,7 @@ Baseline vs candidate in one shot (builds are the caller's job; the baseline is 
   --seconds 330
 ```
 
-Each side runs in a subshell with its own work dir and ports. An `EXIT` trap installed before launch always runs `cleanup` for that side. `poll` copies the side's log, spicepod, and data into the evidence, so when both sides pass with nothing left running, `compare` removes their work dirs (`/tmp/spice-ready-allow-unhealthy-<label>-*`) at exit; after any failure, or with `KEEP=1`, it keeps both and prints their paths.
+Each side runs in a subshell with its own work dir and ports. An `EXIT` trap installed before launch always runs `cleanup` for that side. `poll` copies the side's spicepod and data into the evidence, and the side's `EXIT` trap copies `spiced.log` and `source.log` once cleanup has stopped their processes, so when both sides pass with nothing left running, `compare` removes their work dirs (`/tmp/spice-ready-allow-unhealthy-<label>-*`) at exit; after any failure, or with `KEEP=1`, it keeps both and prints their paths.
 
 ### 5. Cleanup
 
@@ -116,7 +116,7 @@ Each side runs in a subshell with its own work dir and ports. An `EXIT` trap ins
 .agents/skills/verify-ready-allow-unhealthy/helpers/verify-ready-allow-unhealthy.sh cleanup --work "$WORK_DIR"
 ```
 
-Stops the two processes `launch` started, `spiced` and the failing source server. Each gets `TERM`, then `KILL` if it is still running, and only while its pid, executable and start time match what `launch` recorded; the match is checked again before `KILL`. A process that already exited is reported as such and not signalled. A pid counts as exited only when no process has it (or it is a zombie): `kill -0` also fails for a process this user may not signal. The start time decides: a pid with another start time is another process, and is not signalled. One with the recorded start time but another executable cannot be told apart, so it counts as unreadable (a binary replaced on disk after launch, which Linux reports as `PATH (deleted)`, still matches). If one is still running 5 s after `KILL`, or its identity cannot be read, cleanup fails and keeps its run files, so it can be run again; `compare` then fails too. A `launch` that fails stops what it started the same way, and keeps the run files of a process it cannot account for. Leaves `$EVIDENCE_DIR` untouched.
+Stops the two processes `launch` started, `spiced` and the failing source server. It reads run files and signals only in a directory with this helper's mark: the other helpers write files with the same names, so a `spiced.pid` or `source.pid` in an unmarked directory makes cleanup fail and leave it (for a directory an older version of this helper launched, add the mark with `touch $WORK_DIR/.verify-ready-allow-unhealthy`, then run cleanup again). Each gets `TERM`, then `KILL` if it is still running, and only while its pid, executable and start time match what `launch` recorded; the match is checked again before `KILL`. A process that already exited is reported as such and not signalled. A pid counts as exited only when no process has it (or it is a zombie): `kill -0` also fails for a process this user may not signal. The start time decides: a pid with another start time is another process, and is not signalled. One with the recorded start time but another executable cannot be told apart, so it counts as unreadable (a binary replaced on disk after launch, which Linux reports as `PATH (deleted)`, still matches). If one is still running 5 s after `KILL`, or its identity cannot be read, cleanup fails and keeps its run files, so it can be run again; `compare` then fails too. A `launch` that fails stops what it started the same way, and keeps the run files of a process it cannot account for. Leaves `$EVIDENCE_DIR` untouched.
 
 `launch` and `cleanup` take a lock on the work dir, and a second one on the same dir refuses instead of waiting. If a helper was killed while it held the lock, the refusal names `$WORK_DIR/.helper.lock`; remove it once no `launch` or `cleanup` is running there.
 

@@ -630,8 +630,11 @@ cmd_launch() {
   require_cmd python3
   [[ -n "$SPICED" && -n "$WORK" ]] || die "launch needs --spiced and --work"
   [[ -f "$WORK/spicepod.yaml" ]] || die "seed $WORK first"
-  SPICED="$(cd "$(dirname "$SPICED")" && pwd)/$(basename "$SPICED")"
-  [[ -x "$SPICED" ]] || die "not executable: $SPICED"
+  # The identity records the file the path names now, so a symlink moved after launch
+  # still names the running spiced.
+  local given="$SPICED"
+  SPICED="$(readlink -f "$given" 2>/dev/null)" || SPICED=""
+  [[ -n "$SPICED" && -x "$SPICED" ]] || die "not executable: $given"
   WORK="$(cd "$WORK" && pwd)"
   require_claimed_work
   lock_work
@@ -903,6 +906,15 @@ cmd_cleanup() {
   [[ -n "$WORK" ]] || die "cleanup needs --work"
   WORK="$(cd "$WORK" && pwd)"
   lock_work
+  if [[ ! -f "$WORK/$WORK_MARK" ]]; then
+    # The other helpers write run files with these names, so only a directory this helper
+    # marked has its run files read and the processes they name signalled.
+    [[ ! -e "$(pidfile)" && ! -e "$(source_pidfile)" ]] || \
+      die "$WORK has spiced.pid or source.pid but no $WORK_MARK, so this helper did not launch what they name and neither reads nor signals it; run the cleanup of the helper that launched it. A directory an older version of this helper launched has no mark: add one with touch $WORK/$WORK_MARK, then run cleanup again"
+    echo "cleanup: no run files; nothing to stop"
+    unlock_work
+    return 0
+  fi
   # A process cleanup could not stop, or cannot tell from another, keeps its run files,
   # so cleanup can run again.
   local left="" rc
@@ -970,6 +982,7 @@ run_one_side() {
   # its locals are gone. The trap keeps the side's exit status.
   (
     SIDE_WORK="$work"
+    SIDE_DEST="$evidence/$label"
     side_exit() {
       local status=$?
       rollback_launch
@@ -977,6 +990,14 @@ run_one_side() {
       # The nested subshell does not inherit this trap, so it sets its own to release the
       # lock. A side whose processes cleanup could not stop fails.
       ( trap release_on_exit EXIT; cmd_cleanup --work "$SIDE_WORK" ) || { (( status != 0 )) || status=1; }
+      # A passing compare removes the work dir, so the evidence keeps both logs as they
+      # stand once their processes have exited.
+      if [[ -d "$SIDE_DEST" ]]; then
+        local f
+        for f in spiced.log source.log; do
+          [[ ! -f "$SIDE_WORK/$f" ]] || cp "$SIDE_WORK/$f" "$SIDE_DEST/$f" || { (( status != 0 )) || status=1; }
+        done
+      fi
       exit "$status"
     }
     trap side_exit EXIT

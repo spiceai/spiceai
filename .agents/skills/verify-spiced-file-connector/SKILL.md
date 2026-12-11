@@ -17,7 +17,7 @@ CC=cc CXX=g++ cargo build -p spiced --no-default-features
 
 The binary is `target/debug/spiced`.
 
-Create an isolated work directory (never the repo root, never a shared `.spice/`). `seed` refuses a directory that is not empty unless an earlier `seed` made it (it marks one with `.verify-spiced-file-connector`), `launch` and `drive` run only in a directory `seed` made, and `cleanup` deletes `.spice/` only there:
+Create an isolated work directory (never the repo root, never a shared `.spice/`). `seed` and `launch` refuse a directory that is not empty unless an earlier `seed` or `launch` made it (each marks the directory it takes with `.verify-spiced-file-connector`), `drive` runs only in a marked directory, and `cleanup` reads run files, signals, and deletes `.spice/` only there:
 
 ```bash
 WORK_DIR="${WORK_DIR:-/tmp/spice-file-connector-verify}"
@@ -148,7 +148,7 @@ Each side runs in a subshell. An `EXIT` trap installed before launch always runs
 .agents/skills/verify-spiced-file-connector/helpers/verify-file-connector.sh cleanup --work "$WORK_DIR"
 ```
 
-Sends `TERM` (then `KILL` if needed) only to the pid in `$WORK_DIR/spiced.pid` when `$WORK_DIR/spiced.identity` still names that same process (pid, executable, and start time, as above). An unreaped zombie (state `Z`) is stopped: `kill -0` still succeeds, but its executable is gone, so cleanup treats `Z` as gone instead of an ownership change. An unreadable process state is not treated as terminated. A pid counts as exited only when no process has it (or it is a zombie): `kill -0` also fails for a process this user may not signal. A `spiced.pid` that names no pid makes cleanup fail and keep the run files: a `spiced` from that launch holds `spiced.log` open, so find it with `lsof`, stop it, and remove the file. Refuses to signal, and keeps the run files, when ownership cannot be established. Removes the work dir's runtime scratch (pidfile, identity, `.spice/`). Leaves `$EVIDENCE_DIR` untouched. If the pid still runs after `KILL`, cleanup fails and keeps its run files, so it can be run again.
+Reads run files and signals only in a directory with this helper's mark: the other helpers write files with the same names, so a `spiced.pid` in an unmarked directory makes cleanup fail and leave it (for a directory an older version of this helper launched, add the mark with `touch $WORK_DIR/.verify-spiced-file-connector`, then run cleanup again). Sends `TERM` (then `KILL` if needed) only to the pid in `$WORK_DIR/spiced.pid` when `$WORK_DIR/spiced.identity` still names that same process (pid, executable, and start time, as above). An unreaped zombie (state `Z`) is stopped: `kill -0` still succeeds, but its executable is gone, so cleanup treats `Z` as gone instead of an ownership change. An unreadable process state is not treated as terminated. A pid counts as exited only when no process has it (or it is a zombie): `kill -0` also fails for a process this user may not signal. A `spiced.pid` that names no pid makes cleanup fail and keep the run files: a `spiced` from that launch holds `spiced.log` open, so find it with `lsof`, stop it, and remove the file. Refuses to signal, and keeps the run files, when ownership cannot be established. Removes the work dir's runtime scratch (pidfile, identity, `.spice/`). Leaves `$EVIDENCE_DIR` untouched. If the pid still runs after `KILL`, cleanup fails and keeps its run files, so it can be run again.
 
 ## Helpers
 

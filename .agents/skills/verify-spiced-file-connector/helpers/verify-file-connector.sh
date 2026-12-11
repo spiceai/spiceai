@@ -1257,6 +1257,15 @@ cmd_cleanup() {
   local pf identf
   pf="$(pidfile)"
   identf="$(identityfile)"
+  if [[ ! -f "${WORK}/${WORK_MARK}" ]]; then
+    # The other helpers write run files with these names, so only a directory this helper
+    # marked has its run files read and the process they name signalled.
+    [[ ! -e "$pf" ]] || \
+      die "${WORK} has $(basename "$pf") but no ${WORK_MARK}, so this helper did not launch what it names and neither reads nor signals it; run the cleanup of the helper that launched it. A directory an older version of this helper launched has no mark: add one with touch ${WORK}/${WORK_MARK}, then run cleanup again"
+    echo "no pidfile; nothing to stop"
+    unlock_work
+    return 0
+  fi
   if [[ -e "$pf" ]]; then
     local pid
     pid="$(cat "$pf")" || die "cannot read ${pf}, so cleanup cannot tell which spiced to stop; its run files stay in ${WORK}"
@@ -1284,12 +1293,16 @@ cmd_cleanup() {
         sleep 0.1
       done
       if ! process_is_stopped "$pid"; then
-        if ! process_matches_identity "$pid" "$want_exe" "$want_start"; then
+        id_rc=0
+        process_matches_identity "$pid" "$want_exe" "$want_start" || id_rc=$?
+        if (( id_rc != 0 )); then
           # Already sent TERM. A dying process can lose `/proc/<pid>/exe`
           # before state is `Z` or `kill -0` fails. Re-check before treating
           # that as a recycled PID.
+          local why="no longer matches the launch record"
+          (( id_rc != 3 )) || why="cannot be read now"
           process_is_stopped "$pid" || \
-            die "pid ${pid} changed identity before KILL; refusing to signal"
+            die "pid ${pid} still runs after TERM, and its identity ${why}, so it was not sent KILL; its run files stay in ${WORK}. Check it with ps -p ${pid}, and run cleanup again once it has exited"
         else
           kill -KILL "$pid" 2>/dev/null || true
           for i in $(seq 1 40); do

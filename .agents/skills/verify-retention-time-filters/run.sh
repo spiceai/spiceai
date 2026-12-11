@@ -7,6 +7,9 @@ SPICED=${SPICED:-spiced}
 PY=${PY:-python3}                      # needs pyarrow
 HP=${HP:-18190}; FP=${FP:-50161}
 MODES=${MODES:-"memory file"}          # Cayenne acceleration modes to cover
+# ENGINES named accelerators this script no longer runs; a caller who sets it expects a
+# matrix MODES does not give, so refuse it instead of running both modes.
+[ -z "${ENGINES+set}" ] || { echo "ENGINES is not read: set MODES to the Cayenne modes to cover (memory, file; default \"memory file\")"; exit 2; }
 # A non-UTC zone, so a read of an offset-free string in the host zone shows up.
 SPICED_TZ=${SPICED_TZ:-Asia/Tokyo}
 # Without /proc, lsof tells which process holds the HTTP port.

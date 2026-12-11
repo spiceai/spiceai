@@ -138,28 +138,18 @@ http_addr_ok() {
   [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ && "${1%:*}" != "0.0.0.0" ]]
 }
 
-# The start time of PID (/proc on Linux, ps otherwise); empty once it has exited.
-proc_start() {
-  local stat rest
-  if [[ -d /proc/self ]]; then
-    stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 0
-    rest="${stat##*) }"
-    set -- $rest
-    printf '%s\n' "${20:-}"
-  else
-    TZ=UTC LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | awk 'NF {$1 = $1; print}' || true
-  fi
-}
-
-# Whether the spiced this run started still runs: PID with the start time recorded at
-# launch. Once bash has reaped it, its pid can name an unrelated process.
+# Whether the spiced this run started still runs. It is this shell's child, which bash
+# lists as a running or stopped job until it reaps it, and until then its pid cannot name
+# another process. Call it from this shell, not a subshell, which lists its own children.
 spiced_running() {
-  [[ -n "$PID" && -n "$PID_START" && "$(proc_start "$PID")" == "$PID_START" ]] && kill -0 "$PID" 2>/dev/null
+  local p
+  [[ -n "$PID" ]] || return 1
+  for p in $(jobs -rp) $(jobs -sp); do [[ "$p" != "$PID" ]] || return 0; done
+  return 1
 }
 
 URL=""
 PID=""
-PID_START=""
 if [[ "${1:-}" == "--url" ]]; then
   URL="${2:?--url needs a value}"
 else
@@ -209,10 +199,8 @@ datasets:
           enabled: true
           row_id: [id]
 YAML
-  # Whether PID is a child this shell started and has not reaped. Until it is reaped its
-  # pid cannot be reused.
-  own_child() { local p; for p in $(jobs -rp); do [[ "$p" != "$1" ]] || return 0; done; return 1; }
-  # TERM, then KILL 10 s later if it still runs, each only while spiced_running.
+  # TERM, then KILL 10 s later if it still runs, each only while spiced_running. Once that
+  # is false bash has reaped it, so nothing is left to wait for.
   stop_spiced() {
     local deadline
     kill "$PID" 2>/dev/null || true
@@ -227,24 +215,16 @@ YAML
       echo "warning: spiced pid $PID still runs after TERM and KILL, so $WORK_DIR stays; check it with ps -p $PID" >&2
       return 1
     fi
-    wait "$PID" 2>/dev/null || true
   }
   cleanup() {
     if spiced_running; then
       stop_spiced || return 0
-    elif [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null && [[ -z "$(proc_start "$PID")" || -z "$PID_START" ]]; then
-      # Something runs as PID, and without its start time it cannot be told from the
-      # spiced started here: leave it, and its files, for the caller.
-      echo "warning: cannot tell whether pid $PID is the spiced this run started, so it was not stopped and $WORK_DIR stays; check it with ps -p $PID" >&2
-      return
     fi
     if [[ "$OWN_WORK_DIR" == 1 && "${KEEP:-0}" != 1 ]]; then rm -rf "$WORK_DIR"; fi
   }
   trap cleanup EXIT
   http_addr_ok "$HTTP_ADDR" || { echo "HTTP_ADDR must be one IPv4 address and port, such as 127.0.0.1:18493, not $HTTP_ADDR"; exit 2; }
   [[ -d /proc/self ]] || command -v lsof >/dev/null 2>&1 || { echo "missing command: lsof (needed without /proc to check which process holds HTTP_ADDR)"; exit 2; }
-  # Every later check tells the spiced started here from a reused pid by its start time.
-  [[ -n "$(proc_start "$$")" ]] || { echo "cannot read process start times (/proc/PID/stat, or ps -o lstart), so this run could not tell the spiced it starts from another process; nothing was started"; exit 2; }
   if curl -q --noproxy '*' -s -o /dev/null --max-time 2 "http://$HTTP_ADDR/v1/ready"; then
     echo "something is already listening on $HTTP_ADDR; stop it or set HTTP_ADDR"; exit 2
   fi
@@ -252,16 +232,6 @@ YAML
     --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" . \
     > "$WORK_DIR/spiced.log" 2>&1) &
   PID=$!
-  PID_START="$(proc_start "$PID")"
-  if [[ -z "$PID_START" && "$(ps -o ppid= -p "$PID" 2>/dev/null | tr -d ' ')" == "$$" ]]; then
-    # Still this shell's child, so the spiced started here, but no later check could
-    # tell it from a reused pid. (A child that already exited reads as "spiced exited".)
-    kill "$PID" 2>/dev/null || true
-    for i in $(seq 1 50); do own_child "$PID" || break; sleep 0.1; done
-    if own_child "$PID"; then kill -KILL "$PID" 2>/dev/null || true; fi
-    wait "$PID" 2>/dev/null || true
-    echo "could not read the start time of spiced pid $PID, so it was stopped: no later check could tell it from another process"; exit 1
-  fi
   URL="http://$HTTP_ADDR"
   echo "binary: $("$SPICED" --version 2>/dev/null | head -1)"
   echo "binary_path: $SPICED"
