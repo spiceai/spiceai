@@ -636,6 +636,38 @@
   "edge-values": [
     {
       "run": "edge-values",
+      "who": "cluster-flight",
+      "key": "query: SELECT id, f FROM e ORDER BY f DESC NULLS LAST, id",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: SortOrderViolation { side: \"right\", violation: SortOrderViolation { column: \"id\", row_number: 9, previous: \"5\", current: \"4\" } }",
+      "group": "cayenne"
+    },
+    {
+      "run": "edge-values",
+      "who": "cluster-flight",
+      "key": "query: SELECT id, octet_length(bin) AS n FROM e",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
+      "group": "cayenne"
+    },
+    {
+      "run": "edge-values",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id, f FROM e ORDER BY f DESC NULLS LAST, id",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: SortOrderViolation { side: \"right\", violation: SortOrderViolation { column: \"id\", row_number: 9, previous: \"5\", current: \"4\" } }",
+      "group": "cayenne"
+    },
+    {
+      "run": "edge-values",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id, octet_length(bin) AS n FROM e",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
+      "group": "cayenne"
+    },
+    {
+      "run": "edge-values",
       "who": "cayenne",
       "key": "query: SELECT id, f FROM e ORDER BY f DESC NULLS LAST, id",
       "kind": "wrong-answer",
@@ -2006,6 +2038,138 @@
   "query-coverage": [
     {
       "run": "query-coverage[backend=postgres]",
+      "who": "cluster-flight",
+      "key": "query: SELECT v.x, v.y, t.d FROM (VALUES (3, 'a'), (17, 'b'), (999, 'c')) AS v(x, y) LEFT JOIN t ON t.id = v.x",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Unsupported Query. Unsupported operator: Values(Values { schema: DFSchema { inner: Schema { fields: [Field { name: \"column1\", data_type: Int64 }, Field { name: \"column2\", data_type: Utf8 }], metadata: {} }, field_qualifiers: [None, None], functional_",
+      "group": "sql-unparser",
+      "pattern": "^Spice rejected the query: Query execution failed\\. Unsupported Query\\. Unsupported operator: Values\\(Values \\{ schema: DFSchema \\{ inner: Schema \\{ fields: \\[Field \\{ name: \"column1\", data_type: Int64 \\}, Field \\{ name: \"column2\", data_type: Utf8 \\}\\], "
+    },
+    {
+      "run": "query-coverage[backend=postgres]",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id FROM t WHERE EXISTS (SELECT max(t_id) FROM u WHERE u.label = 'none') AND id < 5",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"Query execution failed. join condition should not be empty\": code: 'Internal error', message: \"Query execution failed. join condition should not be empty\"",
+      "group": "sidecar"
+    },
+    {
+      "run": "query-coverage[backend=mysql]",
+      "who": "cluster-flight",
+      "key": "query: SELECT t.id, u.label FROM t JOIN u ON t.id = u.t_id AND u.label <> 'blue' WHERE t.b",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Cannot create filter with non-boolean predicate 't.b' returning Int8: Cannot create filter with non-boolean predicate 't.b' returning Int8",
+      "group": "cayenne"
+    },
+    {
+      "run": "query-coverage[backend=mysql]",
+      "who": "cluster-flight",
+      "key": "query: SELECT v.x, v.y, t.d FROM (VALUES (3, 'a'), (17, 'b'), (999, 'c')) AS v(x, y) LEFT JOIN t ON t.id = v.x",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Unsupported Query. Unsupported operator: Values(Values { schema: DFSchema { inner: Schema { fields: [Field { name: \"column1\", data_type: Int64 }, Field { name: \"column2\", data_type: Utf8 }], metadata: {} }, field_qualifiers: [None, None], functional_",
+      "group": "sql-unparser",
+      "pattern": "^Spice rejected the query: Query execution failed\\. Unsupported Query\\. Unsupported operator: Values\\(Values \\{ schema: DFSchema \\{ inner: Schema \\{ fields: \\[Field \\{ name: \"column1\", data_type: Int64 \\}, Field \\{ name: \"column2\", data_type: Utf8 \\}\\], "
+    },
+    {
+      "run": "query-coverage[backend=mysql]",
+      "who": "cluster-flight",
+      "key": "query: SELECT bool_and(b), bool_or(b), bool_and(i > -100) FROM t",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Failed to coerce arguments to satisfy a call to 'bool_and' function: coercion from Int8 to the signature Exact(Boolean) failed. No function matches the given name and argument types 'bool_and(Int8)'. You might need to add explicit type casts.",
+      "group": "cayenne"
+    },
+    {
+      "run": "query-coverage[backend=mysql]",
+      "who": "cluster-flight",
+      "key": "query: SELECT id FROM t WHERE i IN (SELECT i FROM t WHERE b) AND id < 100",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Cannot create filter with non-boolean predicate 't.b' returning Int8: Cannot create filter with non-boolean predicate 't.b' returning Int8",
+      "group": "cayenne"
+    },
+    {
+      "run": "query-coverage[backend=mysql]",
+      "who": "cluster-flight",
+      "key": "query: SELECT id, d FROM t WHERE d > (SELECT avg(d) FROM t WHERE b) AND id < 100",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Cannot create filter with non-boolean predicate 't.b' returning Int8: Cannot create filter with non-boolean predicate 't.b' returning Int8",
+      "group": "cayenne"
+    },
+    {
+      "run": "query-coverage[backend=mysql]",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT t.id, u.label FROM t JOIN u ON t.id = u.t_id AND u.label <> 'blue' WHERE t.b",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Cannot create filter with non-boolean predicate 't.b' returning Int8: Cannot create filter with non-boolean predicate 't.b' returning Int8",
+      "group": "cayenne"
+    },
+    {
+      "run": "query-coverage[backend=mysql]",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT bool_and(b), bool_or(b), bool_and(i > -100) FROM t",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Failed to coerce arguments to satisfy a call to 'bool_and' function: coercion from Int8 to the signature Exact(Boolean) failed. No function matches the given name and argument types 'bool_and(Int8)'. You might need to add explicit type casts.",
+      "group": "cayenne"
+    },
+    {
+      "run": "query-coverage[backend=mysql]",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id FROM t WHERE i IN (SELECT i FROM t WHERE b) AND id < 100",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Cannot create filter with non-boolean predicate 't.b' returning Int8: Cannot create filter with non-boolean predicate 't.b' returning Int8",
+      "group": "cayenne"
+    },
+    {
+      "run": "query-coverage[backend=mysql]",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id, d FROM t WHERE d > (SELECT avg(d) FROM t WHERE b) AND id < 100",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Cannot create filter with non-boolean predicate 't.b' returning Int8: Cannot create filter with non-boolean predicate 't.b' returning Int8",
+      "group": "cayenne"
+    },
+    {
+      "run": "query-coverage[backend=mysql]",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id FROM t WHERE EXISTS (SELECT max(t_id) FROM u WHERE u.label = 'none') AND id < 5",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"Query execution failed. join condition should not be empty\": code: 'Internal error', message: \"Query execution failed. join condition should not be empty\"",
+      "group": "sidecar"
+    },
+    {
+      "run": "query-coverage[backend=duckdb]",
+      "who": "cluster-flight",
+      "key": "query: SELECT v.x, v.y, t.d FROM (VALUES (3, 'a'), (17, 'b'), (999, 'c')) AS v(x, y) LEFT JOIN t ON t.id = v.x",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Unsupported Query. Unsupported operator: Values(Values { schema: DFSchema { inner: Schema { fields: [Field { name: \"column1\", data_type: Int64 }, Field { name: \"column2\", data_type: Utf8 }], metadata: {} }, field_qualifiers: [None, None], functional_",
+      "group": "sql-unparser",
+      "pattern": "^Spice rejected the query: Query execution failed\\. Unsupported Query\\. Unsupported operator: Values\\(Values \\{ schema: DFSchema \\{ inner: Schema \\{ fields: \\[Field \\{ name: \"column1\", data_type: Int64 \\}, Field \\{ name: \"column2\", data_type: Utf8 \\}\\], "
+    },
+    {
+      "run": "query-coverage[backend=duckdb]",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id FROM t WHERE EXISTS (SELECT max(t_id) FROM u WHERE u.label = 'none') AND id < 5",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"Query execution failed. join condition should not be empty\": code: 'Internal error', message: \"Query execution failed. join condition should not be empty\"",
+      "group": "sidecar"
+    },
+    {
+      "run": "query-coverage[backend=ducklake]",
+      "who": "cluster-flight",
+      "key": "query: SELECT v.x, v.y, t.d FROM (VALUES (3, 'a'), (17, 'b'), (999, 'c')) AS v(x, y) LEFT JOIN t ON t.id = v.x",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Unsupported Query. Unsupported operator: Values(Values { schema: DFSchema { inner: Schema { fields: [Field { name: \"column1\", data_type: Int64 }, Field { name: \"column2\", data_type: Utf8 }], metadata: {} }, field_qualifiers: [None, None], functional_",
+      "group": "sql-unparser",
+      "pattern": "^Spice rejected the query: Query execution failed\\. Unsupported Query\\. Unsupported operator: Values\\(Values \\{ schema: DFSchema \\{ inner: Schema \\{ fields: \\[Field \\{ name: \"column1\", data_type: Int64 \\}, Field \\{ name: \"column2\", data_type: Utf8 \\}\\], "
+    },
+    {
+      "run": "query-coverage[backend=ducklake]",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id FROM t WHERE EXISTS (SELECT max(t_id) FROM u WHERE u.label = 'none') AND id < 5",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"Query execution failed. join condition should not be empty\": code: 'Internal error', message: \"Query execution failed. join condition should not be empty\"",
+      "group": "sidecar"
+    },
+    {
+      "run": "query-coverage[backend=postgres]",
       "who": "federated",
       "key": "query: SELECT v.x, v.y, t.d FROM (VALUES (3, 'a'), (17, 'b'), (999, 'c')) AS v(x, y) LEFT JOIN t ON t.id = v.x",
       "kind": "error",
@@ -2382,6 +2546,207 @@
   "surface": [
     {
       "run": "surface",
+      "who": "cluster-flight",
+      "key": "query: SELECT id, CAST(tz AT TIME ZONE 'America/New_York' AS TIMESTAMP) AS ny FROM ev WHERE id < 40",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"ny\", row_number: 1, expected: \"\\\"2024-03-09 08:37:00.000000000\\\"\", actual: \"\\\"2024-03-09 13:37:00.000000000\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-flight",
+      "key": "query: SELECT id, ts - TIMESTAMP '2000-01-01 00:00:00' < INTERVAL '30 days' AS early FROM ev WHERE id < 40",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"early\", row_number: 4, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-flight",
+      "key": "query: SELECT id, to_char(dt, 'YYYY-MM-DD') AS c FROM ev WHERE id < 40",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"c\", row_number: 1, expected: \"\\\"2024-01-12\\\"\", actual: \"\\\"YYYY-MM-DD\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-flight",
+      "key": "query: SELECT j ->> 'k' AS k, count(*) FROM ev GROUP BY j ->> 'k'",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clau",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-flight",
+      "key": "query: SELECT id, array_agg(e ORDER BY e) AS sorted FROM (SELECT id, unnest(a) AS e FROM ev WHERE id < 50) u GROUP BY id",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"sorted\", row_number: 2, expected: \"\\\"[\\\\\\\"0\\\\\\\", \\\\\\\"2\\\\\\\", \\\\\\\"3\\\\\\\"]\\\"\", actual: \"\\\"[\\\\\\\"2\\\\\\\", \\\\\\\"3\\\\\\\", \\\\\\\"0\\\\\\\"]\\\"\" }",
+      "group": "sql-unparser"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-flight",
+      "key": "query: WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT dst FROM edges JOIN r ON edges.src = r.n) SELECT n FROM r",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Cannot project plan to expected schema: schema metadata differ: Cannot project plan to expected schema: schema metadata differ",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-flight",
+      "key": "query: WITH RECURSIVE r(n, depth) AS (SELECT 4, 0 UNION ALL SELECT dst, depth + 1 FROM edges JOIN r ON edges.src = r.n WHERE depth < 5) SELECT n, depth FROM r",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Cannot project plan to expected schema: schema metadata differ: Cannot project plan to expected schema: schema metadata differ",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-flight",
+      "key": "query: SELECT id, abs(n) AS a, sign(n) AS s FROM ev",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Invalid function 'sign'.",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-flight",
+      "key": "query: SELECT grp, string_agg(s, '|' ORDER BY id) AS joined FROM ev WHERE s IS NOT NULL GROUP BY grp",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"joined\", row_number: 3, expected: \"\\\"x,y,z||Gamma_delta|na\u00efve caf\u00e9|alpha beta|  spaced  |x,y,z||Gamma_delta|na\u00efve caf\u00e9|alpha beta|  spaced  |x,y,z||Gamma_delta|na\u00efve caf\u00e9|alpha beta|  spaced  |x,y,z||Gamma_delta|na\u00efve caf\u00e9|alpha beta|  sp",
+      "group": "sql-unparser"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-flight",
+      "key": "query: SELECT id FROM ev WHERE n BETWEEN SYMMETRIC 20 AND -20",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Expected: AND, found: 20 at Line: 1, Column: 45: Expected: AND, found: 20 at Line: 1, Column: 45",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-flight",
+      "key": "query: SELECT id FROM ev WHERE (n, grp) IN ((1, 'red'), (-3, 'blue'), (12, 'green'))",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Unsupported Query. Only identifiers and literals are supported in tuples: Unsupported Query. Only identifiers and literals are supported in tuples",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-flight",
+      "key": "query: SELECT ev.id, l.doubled FROM ev, LATERAL (SELECT ev.id * 2 AS doubled) l WHERE ev.id < 30",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Unsupported Query. Unsupported operator: Subquery(<subquery>): Unsupported Query. Unsupported operator: Subquery(<subquery>)",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id, CAST(tz AT TIME ZONE 'America/New_York' AS TIMESTAMP) AS ny FROM ev WHERE id < 40",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"ny\", row_number: 1, expected: \"\\\"2024-03-09 08:37:00.000000000\\\"\", actual: \"\\\"2024-03-09 13:37:00.000000000\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id, ts - TIMESTAMP '2000-01-01 00:00:00' < INTERVAL '30 days' AS early FROM ev WHERE id < 40",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"early\", row_number: 4, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id, to_char(dt, 'YYYY-MM-DD') AS c FROM ev WHERE id < 40",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"c\", row_number: 1, expected: \"\\\"2024-01-12\\\"\", actual: \"\\\"YYYY-MM-DD\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT j ->> 'k' AS k, count(*) FROM ev GROUP BY j ->> 'k'",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clau",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-sidecar",
+      "key": "query: WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT dst FROM edges JOIN r ON edges.src = r.n) SELECT n FROM r",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Cannot project plan to expected schema: schema metadata differ: Cannot project plan to expected schema: schema metadata differ",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-sidecar",
+      "key": "query: WITH RECURSIVE r(n, depth) AS (SELECT 4, 0 UNION ALL SELECT dst, depth + 1 FROM edges JOIN r ON edges.src = r.n WHERE depth < 5) SELECT n, depth FROM r",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Cannot project plan to expected schema: schema metadata differ: Cannot project plan to expected schema: schema metadata differ",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id, abs(n) AS a, sign(n) AS s FROM ev",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Invalid function 'sign'.",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id FROM ev WHERE n BETWEEN SYMMETRIC 20 AND -20",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Expected: AND, found: 20 at Line: 1, Column: 45: Expected: AND, found: 20 at Line: 1, Column: 45",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id FROM ev WHERE (n, grp) IN ((1, 'red'), (-3, 'blue'), (12, 'green'))",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Unsupported Query. Only identifiers and literals are supported in tuples: Unsupported Query. Only identifiers and literals are supported in tuples",
+      "group": "cayenne"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id, count(*) OVER (ORDER BY dt RANGE BETWEEN INTERVAL '10 days' PRECEDING AND CURRENT ROW) AS c FROM ev",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"c\", row_number: 2, expected: \"\\\"7\\\"\", actual: \"\\\"70\\\"\" }",
+      "group": "sidecar"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT ev.id, l.doubled FROM ev, LATERAL (SELECT ev.id * 2 AS doubled) l WHERE ev.id < 30",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Unsupported Query. Physical plan does not support logical expression OuterReferenceColumn(Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Column { relation: Some(Bare { table: \"ev\" }), name: \"id\" }): Unsupported Query. Ph",
+      "group": "cayenne",
+      "pattern": "^Spice rejected the query: Query execution failed\\. Unsupported Query\\. Physical plan does not support logical expression OuterReferenceColumn\\(Field \\{ name: \"id\", data_type: Int32, "
+    },
+    {
+      "run": "surface",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id FROM ev WHERE n > ALL (SELECT n FROM ev WHERE grp = 'red' AND n IS NOT NULL AND n < 0) AND id < 80",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"Query execution failed. Schema contains duplicate qualified field name ev.mark\": code: 'Internal error', message: \"Query execution failed. Schema contains duplicate qualified field name ev.mark\"",
+      "group": "sidecar"
+    },
+    {
+      "run": "surface",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id FROM ev WHERE n = ANY (SELECT src FROM edges) AND id < 120",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"Query execution failed. Schema contains duplicate qualified field name edges.mark\": code: 'Internal error', message: \"Query execution failed. Schema contains duplicate qualified field name edges.mark\"",
+      "group": "sidecar"
+    },
+    {
+      "run": "surface",
       "who": "federated",
       "key": "query: SELECT id, tz FROM ev WHERE tz >= TIMESTAMPTZ '2024-03-10 01:30:00-08' AND tz < TIMESTAMPTZ '2024-03-10 05:00:00-07'",
       "kind": "wrong-answer",
@@ -2691,6 +3056,204 @@
       "kind": "error",
       "signature": "Spice rejected the query: Query execution failed. Unsupported Query. Physical plan does not support logical expression OuterReferenceColumn(Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Column { relation: Some(Bare { table: \"ev\" }), name: \"id\" }): Unsupported Query. Ph",
       "group": "cayenne"
+    }
+  ],
+  "federation-matrix": [
+    {
+      "run": "federation-matrix[backend=postgres]",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id, i FROM t WHERE i IS NOT NULL ORDER BY id DESC LIMIT 7 OFFSET 3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 7, actual: 10 }",
+      "group": "sidecar"
+    },
+    {
+      "run": "federation-matrix[backend=postgres]",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT t.id, u.label FROM t JOIN u ON t.id = u.t_id WHERE t.i > 10",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Query execution failed. Tonic error: code: 'Client specified an invalid argument', message: \\\"Failed to execute query.\\\\nQuery execution failed.\\\\nERROR: missing FROM-clause entry for table \\\\\\\"t\\\\\\\"\\\\nSQL",
+      "group": "sidecar"
+    },
+    {
+      "run": "federation-matrix[backend=postgres]",
+      "who": "cluster-sidecar",
+      "key": "query: SELECT id FROM q WHERE disc > (9223372036854775807 + 1) * 1e-19 #2",
+      "kind": "error",
+      "signature": "the query succeeded, but the script expected an error:",
+      "group": "sidecar"
+    }
+  ],
+  "random-queries": [
+    {
+      "run": "random-queries[backend=postgres]",
+      "who": "cluster-flight",
+      "key": "random-queries: {\"depth\":3,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":2,\"tables\":[\"t\",\"u\"]}",
+      "query": 213,
+      "kind": "error",
+      "signature": "Spice rejected it: Tonic error: code: 'Client specified an invalid argument', message: \"Plan: [\\\"GlobalLimitExec: skip=0, fetch=18\\\", \\\" ProjectionExec: expr=[c3273@0 as c3279, c3276@3 as c3280, __spice_checked_add(c3275@2, CAST(c3274@1 AS Int64)) as c3281]\\\", \\\" RepartitionExec: partitioning=RoundR",
+      "group": "cluster-sql"
+    },
+    {
+      "run": "random-queries[backend=postgres]",
+      "who": "cluster-sidecar",
+      "key": "random-queries: {\"depth\":2,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":1,\"tables\":[\"t\",\"u\"]}",
+      "query": 215,
+      "kind": "error",
+      "signature": "Spice rejected it: Tonic error: code: 'Internal error', message: \"Query execution failed. Schema contains duplicate unqualified field name \\\"row_number() ORDER BY [t.Id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\\\"\": code: 'Internal error', message: \"Query execution failed. Sch",
+      "group": "sidecar",
+      "labels": [
+        "unsigned-rank"
+      ]
+    },
+    {
+      "run": "random-queries[backend=postgres]",
+      "who": "cluster-sidecar",
+      "key": "random-queries: {\"depth\":3,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":2,\"tables\":[\"t\",\"u\"]}",
+      "query": 106,
+      "kind": "error",
+      "signature": "Spice rejected it: Tonic error: code: 'Internal error', message: \"Query execution failed. Schema contains duplicate unqualified field name \\\"rank() PARTITION BY [u.Label] ORDER BY [u.Id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\\\"\": code: 'Internal error', message: \"Query exec",
+      "group": "sidecar",
+      "labels": [
+        "unsigned-rank"
+      ]
+    },
+    {
+      "run": "random-queries[backend=postgres]",
+      "who": "cluster-sidecar",
+      "key": "random-queries: {\"depth\":3,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":3,\"tables\":[\"t\",\"u\"]}",
+      "query": 89,
+      "kind": "error",
+      "signature": "Spice rejected it: Query execution failed. Internal error: Assertion failed: compatible: Failed due to a difference in schemas: original schema: DFSchema { inner: Schema { fields: [Field { name: \"c1489\", data_type: Int64, nullable: true }], metadata: {\"spice.inferred_primary_key\": \"[\\\"Id\\\"]\", \"spice",
+      "group": "sidecar",
+      "labels": [
+        "case-widening",
+        "set-operation-nulls",
+        "unread-groups"
+      ],
+      "pattern": "^Spice rejected it: Query execution failed\\. Internal error: Assertion failed: compatible: Failed due to a difference in schemas: original schema: DFSchema \\{ inner: Schema \\{ fields: \\[Field \\{ name: \"c1489\", data_type: Int64, nullable: true \\}\\], "
+    },
+    {
+      "run": "random-queries[backend=mysql]",
+      "who": "cluster-sidecar",
+      "key": "random-queries: {\"depth\":2,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":1,\"skip-columns\":[\"b\"],\"tables\":[\"t\",\"u\"]}",
+      "query": 219,
+      "kind": "error",
+      "signature": "Spice rejected it: Tonic error: code: 'Client specified an invalid argument', message: \"Remote Substrait result schema differs from the planned schema: expected Schema { fields: [Field { name: \\\"c2865\\\", data_type: Decimal128(20, 0) }], metadata: {\\\"spice.inferred_primary_key\\\": \\\"[\\\\\\\"Id\\\\\\\"]\\\", \\\"",
+      "group": "sidecar",
+      "labels": [
+        "not",
+        "unsigned-rank"
+      ],
+      "pattern": "^Spice rejected it: Tonic error: code: 'Client specified an invalid argument', message: \"Remote Substrait result schema differs from the planned schema: expected Schema \\{ fields: \\[Field \\{ name: \\\\\"c2865\\\\\", data_type: Decimal128\\(20, 0\\) \\}\\], "
+    },
+    {
+      "run": "random-queries[backend=mysql]",
+      "who": "cluster-sidecar",
+      "key": "random-queries: {\"depth\":3,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":2,\"skip-columns\":[\"b\"],\"tables\":[\"t\",\"u\"]}",
+      "query": 220,
+      "kind": "error",
+      "signature": "Spice rejected it: Tonic error: code: 'Internal error', message: \"Query execution failed. Schema contains duplicate unqualified field name \\\"row_number() ORDER BY [u.Id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\\\"\": code: 'Internal error', message: \"Query execution failed. Sch",
+      "group": "sidecar",
+      "labels": [
+        "unsigned-rank"
+      ]
+    },
+    {
+      "run": "random-queries[backend=duckdb]",
+      "who": "cluster-flight",
+      "key": "random-queries: {\"depth\":3,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":2,\"tables\":[\"t\",\"u\"]} #2",
+      "query": 213,
+      "kind": "error",
+      "signature": "Spice rejected it: Tonic error: code: 'Client specified an invalid argument', message: \"Plan: [\\\"GlobalLimitExec: skip=0, fetch=18\\\", \\\" ProjectionExec: expr=[c3273@0 as c3279, c3276@3 as c3280, __spice_checked_add(c3275@2, CAST(c3274@1 AS Int64)) as c3281]\\\", \\\" RepartitionExec: partitioning=RoundR",
+      "group": "cluster-sql"
+    },
+    {
+      "run": "random-queries[backend=duckdb]",
+      "who": "cluster-sidecar",
+      "key": "random-queries: {\"depth\":2,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":1,\"tables\":[\"t\",\"u\"]} #2",
+      "query": 215,
+      "kind": "error",
+      "signature": "Spice rejected it: Tonic error: code: 'Internal error', message: \"Query execution failed. Schema contains duplicate unqualified field name \\\"row_number() ORDER BY [t.Id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\\\"\": code: 'Internal error', message: \"Query execution failed. Sch",
+      "group": "sidecar",
+      "labels": [
+        "unsigned-rank"
+      ]
+    },
+    {
+      "run": "random-queries[backend=duckdb]",
+      "who": "cluster-sidecar",
+      "key": "random-queries: {\"depth\":3,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":2,\"tables\":[\"t\",\"u\"]} #2",
+      "query": 106,
+      "kind": "error",
+      "signature": "Spice rejected it: Tonic error: code: 'Internal error', message: \"Query execution failed. Schema contains duplicate unqualified field name \\\"rank() PARTITION BY [u.Label] ORDER BY [u.Id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\\\"\": code: 'Internal error', message: \"Query exec",
+      "group": "sidecar",
+      "labels": [
+        "unsigned-rank"
+      ]
+    },
+    {
+      "run": "random-queries[backend=duckdb]",
+      "who": "cluster-sidecar",
+      "key": "random-queries: {\"depth\":3,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":3,\"tables\":[\"t\",\"u\"]} #2",
+      "query": 89,
+      "kind": "error",
+      "signature": "Spice rejected it: Query execution failed. Internal error: Assertion failed: compatible: Failed due to a difference in schemas: original schema: DFSchema { inner: Schema { fields: [Field { name: \"c1489\", data_type: Int64, nullable: true }], metadata: {\"spice.accelerator\":\"cayenne\"} }, field_qualifie",
+      "group": "sidecar",
+      "labels": [
+        "case-widening",
+        "set-operation-nulls",
+        "unread-groups"
+      ],
+      "pattern": "^Spice rejected it: Query execution failed\\. Internal error: Assertion failed: compatible: Failed due to a difference in schemas: original schema: DFSchema \\{ inner: Schema \\{ fields: \\[Field \\{ name: \"c1489\", data_type: Int64, nullable: true \\}\\], "
+    },
+    {
+      "run": "random-queries[backend=ducklake]",
+      "who": "cluster-flight",
+      "key": "random-queries: {\"depth\":3,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":2,\"tables\":[\"t\",\"u\"]} #2",
+      "query": 213,
+      "kind": "error",
+      "signature": "Spice rejected it: Tonic error: code: 'Client specified an invalid argument', message: \"Plan: [\\\"GlobalLimitExec: skip=0, fetch=18\\\", \\\" ProjectionExec: expr=[c3273@0 as c3279, c3276@3 as c3280, __spice_checked_add(c3275@2, CAST(c3274@1 AS Int64)) as c3281]\\\", \\\" RepartitionExec: partitioning=RoundR",
+      "group": "cluster-sql"
+    },
+    {
+      "run": "random-queries[backend=ducklake]",
+      "who": "cluster-sidecar",
+      "key": "random-queries: {\"depth\":2,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":1,\"tables\":[\"t\",\"u\"]} #2",
+      "query": 215,
+      "kind": "error",
+      "signature": "Spice rejected it: Tonic error: code: 'Internal error', message: \"Query execution failed. Schema contains duplicate unqualified field name \\\"row_number() ORDER BY [t.Id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\\\"\": code: 'Internal error', message: \"Query execution failed. Sch",
+      "group": "sidecar",
+      "labels": [
+        "unsigned-rank"
+      ]
+    },
+    {
+      "run": "random-queries[backend=ducklake]",
+      "who": "cluster-sidecar",
+      "key": "random-queries: {\"depth\":3,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":2,\"tables\":[\"t\",\"u\"]} #2",
+      "query": 106,
+      "kind": "error",
+      "signature": "Spice rejected it: Tonic error: code: 'Internal error', message: \"Query execution failed. Schema contains duplicate unqualified field name \\\"rank() PARTITION BY [u.Label] ORDER BY [u.Id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\\\"\": code: 'Internal error', message: \"Query exec",
+      "group": "sidecar",
+      "labels": [
+        "unsigned-rank"
+      ]
+    },
+    {
+      "run": "random-queries[backend=ducklake]",
+      "who": "cluster-sidecar",
+      "key": "random-queries: {\"depth\":3,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":3,\"tables\":[\"t\",\"u\"]} #2",
+      "query": 89,
+      "kind": "error",
+      "signature": "Spice rejected it: Query execution failed. Internal error: Assertion failed: compatible: Failed due to a difference in schemas: original schema: DFSchema { inner: Schema { fields: [Field { name: \"c1489\", data_type: Int64, nullable: true }], metadata: {\"spice.accelerator\":\"cayenne\"} }, field_qualifie",
+      "group": "sidecar",
+      "labels": [
+        "case-widening",
+        "set-operation-nulls",
+        "unread-groups"
+      ],
+      "pattern": "^Spice rejected it: Query execution failed\\. Internal error: Assertion failed: compatible: Failed due to a difference in schemas: original schema: DFSchema \\{ inner: Schema \\{ fields: \\[Field \\{ name: \"c1489\", data_type: Int64, nullable: true \\}\\], "
     }
   ]
 }

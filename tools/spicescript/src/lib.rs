@@ -284,7 +284,7 @@ pub async fn run(cli: Args) -> Result<bool> {
             );
         }
     }
-    let selection = select_scripts(&scripts, &cli.only_tag, &cli.exclude_tag, cli.partition);
+    let selection = select_scripts(&mut scripts, &cli.only_tag, &cli.exclude_tag, cli.partition);
     if !cli.only_tag.is_empty() || !cli.exclude_tag.is_empty() {
         let selected = selection.as_ref().map_or(0, |(_, count)| *count);
         eprintln!(
@@ -293,6 +293,13 @@ pub async fn run(cli: Args) -> Result<bool> {
         );
     }
     let (indices, _) = selection?;
+    anyhow::ensure!(
+        !cli.record_durations
+            || indices
+                .iter()
+                .all(|&i| scripts[i].left_out.variants.is_empty()),
+        "--record-durations records whole scripts' run times, and the tag flags left out some variants; run it without them"
+    );
     (paths, scripts) = paths
         .into_iter()
         .zip(scripts)
@@ -330,7 +337,7 @@ pub async fn run(cli: Args) -> Result<bool> {
     if cli.from.is_none() {
         let mut specs = std::collections::BTreeSet::new();
         for script in &scripts {
-            for combo in script::matrix_combinations(&script.matrix) {
+            for combo in script.combinations() {
                 specs.extend(script.render_from(&combo)?);
             }
         }
@@ -817,20 +824,25 @@ fn parse_partition(text: &str) -> Result<(usize, usize), String> {
 /// Select by tags before balancing partitions. Return original indices and the
 /// total selected before partitioning, including when a share is empty.
 fn select_scripts(
-    scripts: &[script::Script],
+    scripts: &mut [script::Script],
     only: &[script::Tag],
     exclude: &[script::Tag],
     partition_share: Option<(usize, usize)>,
 ) -> Result<(Vec<usize>, usize)> {
-    let selected: Vec<usize> = scripts
-        .iter()
-        .enumerate()
-        .filter(|(_, script)| {
-            (only.is_empty() || only.iter().any(|tag| script.tags.contains(tag)))
-                && !exclude.iter().any(|tag| script.tags.contains(tag))
-        })
-        .map(|(i, _)| i)
-        .collect();
+    let mut selected = Vec::new();
+    for (i, script) in scripts.iter_mut().enumerate() {
+        let mut dropped = Vec::new();
+        if script.select_tags(only, exclude, &mut dropped) {
+            if !dropped.is_empty() {
+                println!(
+                    "{}: leaves out variants {} by their tags",
+                    script.name,
+                    dropped.join(", ")
+                );
+            }
+            selected.push(i);
+        }
+    }
     let count = selected.len();
     anyhow::ensure!(
         (only.is_empty() && exclude.is_empty()) || count > 0,
@@ -968,7 +980,8 @@ mod tests {
     #[test]
     fn only_tag_selects_the_tagged_scripts() {
         assert_eq!(
-            select_scripts(&tagged_scripts(), &[script::Tag::Long], &[], None).expect("selection"),
+            select_scripts(&mut tagged_scripts(), &[script::Tag::Long], &[], None)
+                .expect("selection"),
             (vec![1], 1)
         );
     }
@@ -976,15 +989,106 @@ mod tests {
     #[test]
     fn exclude_tag_drops_the_tagged_scripts() {
         assert_eq!(
-            select_scripts(&tagged_scripts(), &[], &[script::Tag::Long], None).expect("selection"),
+            select_scripts(&mut tagged_scripts(), &[], &[script::Tag::Long], None)
+                .expect("selection"),
             (vec![0, 2], 2)
+        );
+    }
+
+    #[test]
+    fn a_variants_tags_select_its_runs() {
+        let parse = |tags: &str| {
+            script::Script::parse(&format!(
+                "name: s\ntags: {tags}\nvariants: {{ quick: {{}}, slow: {{ tags: [long] }} }}\n\
+                 spicepod: {{}}\nsteps: [{{start: {{}}}}]"
+            ))
+            .expect("script with a long variant parses")
+        };
+        let variants =
+            |script: &script::Script| script.variants.keys().cloned().collect::<Vec<_>>();
+        let long = [script::Tag::Long];
+
+        // The merge queue runs the script without its long variant, and a
+        // ledger entry of that variant is not expected to fail.
+        let mut scripts = vec![parse("[]")];
+        assert_eq!(
+            select_scripts(&mut scripts, &[], &long, None).expect("selection"),
+            (vec![0], 1)
+        );
+        assert_eq!(variants(&scripts[0]), ["quick"]);
+        assert!(scripts[0].left_out.covers("s", "slow"));
+        assert!(!scripts[0].left_out.covers("s", "quick"));
+
+        // `--only-tag long` runs only the long variant.
+        let mut scripts = vec![parse("[]")];
+        assert_eq!(
+            select_scripts(&mut scripts, &long, &[], None).expect("selection"),
+            (vec![0], 1)
+        );
+        assert_eq!(variants(&scripts[0]), ["slow"]);
+
+        // A long script keeps every variant under `--only-tag long`, and
+        // `--exclude-tag long` leaves it out whole.
+        let mut scripts = vec![parse("[long]")];
+        assert_eq!(
+            select_scripts(&mut scripts, &long, &[], None).expect("selection"),
+            (vec![0], 1)
+        );
+        assert_eq!(variants(&scripts[0]), ["quick", "slow"]);
+        let mut scripts = vec![parse("[long]"), parse("[]")];
+        assert_eq!(
+            select_scripts(&mut scripts, &[], &long, None).expect("selection"),
+            (vec![1], 1)
+        );
+
+        // Leaving out every variant leaves out the script, rather than running
+        // its spicepod as written.
+        let mut scripts = vec![
+            script::Script::parse(
+                "name: s\nvariants: { slow: { tags: [long] } }\nspicepod: {}\nsteps: [{start: {}}]",
+            )
+            .expect("script with only a long variant parses"),
+            parse("[]"),
+        ];
+        assert_eq!(
+            select_scripts(&mut scripts, &[], &long, None).expect("selection"),
+            (vec![1], 1)
+        );
+
+        // A combination none of the kept variants runs in (by its `when:`)
+        // runs nothing, so it is left out; with none left, the script is.
+        let parse_matrix = || {
+            script::Script::parse(
+                "name: s\nmatrix: { backend: [mysql, postgres] }\n\
+                 variants: { quick: {}, slow: { when: { backend: postgres }, tags: [long] } }\n\
+                 spicepod: {}\nsteps: [{start: {}}]",
+            )
+            .expect("script with a conditional long variant parses")
+        };
+        let mut scripts = vec![parse_matrix()];
+        assert_eq!(
+            select_scripts(&mut scripts, &long, &[], None).expect("selection"),
+            (vec![0], 1)
+        );
+        assert_eq!(scripts[0].run_labels(), ["s[backend=postgres]"]);
+        assert!(scripts[0].left_out.covers("s[backend=mysql]", "quick"));
+        let mut scripts = vec![parse_matrix()];
+        assert!(scripts[0].select(&script::Selection {
+            matrix: std::collections::BTreeMap::from([("backend".into(), vec!["mysql".into()])]),
+            variants: Vec::new(),
+        }));
+        assert_eq!(
+            select_scripts(&mut scripts, &long, &[], None)
+                .expect_err("nothing runs")
+                .to_string(),
+            "--only-tag/--exclude-tag selected none of the 1 scripts given; check the tags in the scripts and on the command line"
         );
     }
 
     #[test]
     fn no_tag_flags_select_all() {
         assert_eq!(
-            select_scripts(&tagged_scripts(), &[], &[], None).expect("selection"),
+            select_scripts(&mut tagged_scripts(), &[], &[], None).expect("selection"),
             (vec![0, 1, 2], 3)
         );
     }
@@ -996,7 +1100,7 @@ mod tests {
         // Dealing all four first would put 95s in share 2, the 10s with it and
         // the 5s in share 1, so filtering afterwards would leave share 2 with
         // only 10s.
-        let scripts: Vec<script::Script> = [("[]", 100), ("[long]", 95), ("[]", 10), ("[]", 5)]
+        let mut scripts: Vec<script::Script> = [("[]", 100), ("[long]", 95), ("[]", 10), ("[]", 5)]
             .into_iter()
             .enumerate()
             .map(|(i, (tags, secs))| {
@@ -1011,15 +1115,15 @@ mod tests {
             .collect();
         let long = [script::Tag::Long];
         assert_eq!(
-            select_scripts(&scripts, &[], &long, Some((2, 2))).expect("selection"),
+            select_scripts(&mut scripts, &[], &long, Some((2, 2))).expect("selection"),
             (vec![2, 3], 3)
         );
         assert_eq!(
-            select_scripts(&scripts, &[], &long, Some((1, 2))).expect("selection"),
+            select_scripts(&mut scripts, &[], &long, Some((1, 2))).expect("selection"),
             (vec![0], 3)
         );
         assert_eq!(
-            select_scripts(&scripts, &[], &long, Some((4, 4))).expect("empty share is allowed"),
+            select_scripts(&mut scripts, &[], &long, Some((4, 4))).expect("empty share is allowed"),
             (vec![], 3)
         );
     }
@@ -1028,7 +1132,7 @@ mod tests {
     fn zero_tag_selection_is_an_error() {
         assert_eq!(
             select_scripts(
-                &tagged_scripts(),
+                &mut tagged_scripts(),
                 &[script::Tag::Long],
                 &[script::Tag::Long],
                 None

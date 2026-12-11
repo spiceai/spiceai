@@ -13,7 +13,9 @@ description: >
   backend unchanged; and SIMILAR TO, a LIKE pattern with a backslash, substr
   with a start below 1, a decimal quotient and DataFusion-only functions
   (to_char, to_unixtime, cardinality) answer as DataFusion does on DuckDB,
-  where Spice computes them instead of sending them.
+  where Spice computes them instead of sending them. On PostgreSQL the corpora
+  answer the same through a sidecar, sending Substrait plans to a cluster
+  that federates them.
 
 sources:
   backend: { kind: '${matrix.backend}' }
@@ -25,6 +27,15 @@ matrix:
 variants:
   # Keep the existing instance name and ledger identity for other backends.
   default: federated
+  # A sidecar sending Substrait plans to a scheduler and one executor, which
+  # federate them to PostgreSQL. Each `explain` asks the upstream, which for
+  # every other variant is the instance itself. `long`: the merge queue
+  # leaves it out (see variants.yaml).
+  cluster-sidecar:
+    when: { backend: postgres }
+    cluster: {}
+    sidecar: {}
+    tags: [long]
   adbc:
     when: { backend: duckdb }
     datasets:
@@ -200,54 +211,66 @@ steps:
   # MySQL reads `||` as OR, divides integers exactly with `/`, and reads
   # `30000.0` as a DECIMAL, so it is sent CONCAT, DIV and a float literal.
   - explain: SELECT id, s || '!' FROM t
+    on: upstream
     contains: [VirtualExecutionPlan, "CONCAT(`t`.`s`, '!')"]
     when: { backend: mysql }
   - explain: SELECT id, a / 2, a % 2, a / 30000.0 FROM w
+    on: upstream
     contains: [VirtualExecutionPlan, "(`w`.`a` DIV 2)", "(`w`.`a` % 2)", "/ 3E4)"]
     when: { backend: mysql }
   # A float constant compared with a decimal is sent as the decimal DataFusion
   # compares it as, which MySQL does not read as a DOUBLE; a float column
   # compared with a decimal stays local on MySQL, which compares them as DOUBLE.
   - explain: SELECT id FROM q WHERE disc BETWEEN 0.06 - 0.01 AND 0.06 + 0.01
+    on: upstream
     contains: [VirtualExecutionPlan, "BETWEEN 0.050000000000000 AND 0.070000000000000"]
     when: { backend: mysql }
   - explain: SELECT id FROM q WHERE disc < f
+    on: upstream
     contains: [VirtualExecutionPlan]
     omits: ["`q`.`disc` < `q`.`f`"]
     when: { backend: mysql }
   # A divisor that might be zero, or a decimal division, stays local on MySQL:
   # MySQL answers NULL for a zero divisor and rounds a decimal quotient.
   - explain: SELECT id FROM w WHERE CASE WHEN k > 0 THEN a / k ELSE NULL END > 1.2
+    on: upstream
     contains: [VirtualExecutionPlan]
     omits: ["`w`.`a` / `w`.`k`", "`w`.`a` DIV `w`.`k`"]
     when: { backend: mysql }
   - explain: SELECT id, dd / e FROM w
+    on: upstream
     contains: [VirtualExecutionPlan]
     omits: ["`w`.`dd` / `w`.`e`"]
     when: { backend: mysql }
   # Sample figures are sent under their standard names.
   - explain: SELECT g, stddev(x), var_samp(x) FROM w GROUP BY g
+    on: upstream
     contains: [VirtualExecutionPlan, "stddev_samp(", "var_samp("]
     when: { backend: [postgres, mysql, duckdb, ducklake] }
   - explain: SELECT id, stddev(x) OVER (PARTITION BY g) FROM w
+    on: upstream
     contains: [VirtualExecutionPlan, "stddev_samp(", ") OVER ("]
     when: { backend: [postgres, mysql, duckdb, ducklake] }
   # MySQL takes DISTINCT only in COUNT, SUM, AVG, MIN and MAX.
   - explain: SELECT g, stddev(DISTINCT x) FROM w GROUP BY g
+    on: upstream
     contains: [VirtualExecutionPlan]
     omits: ["(DISTINCT `"]
     when: { backend: mysql }
   - explain: SELECT g, stddev(DISTINCT x) FROM w GROUP BY g
+    on: upstream
     contains: [VirtualExecutionPlan, "stddev_samp(DISTINCT "]
     when: { backend: postgres }
   # So Spice computes `bit_xor(DISTINCT a)` beside a second DISTINCT argument,
   # and the aggregate itself keeps the DISTINCT: a rewrite into a GROUP BY
   # would keep only the output name `bit_xor(DISTINCT w.a)`.
   - explain: SELECT g, bit_xor(DISTINCT a), count(DISTINCT k), sum(DISTINCT a) FROM w GROUP BY g
+    on: upstream
     contains: [VirtualExecutionPlan, "aggr=[bit_xor(DISTINCT w.a)"]
     when: { backend: mysql }
   # Neither MySQL nor PostgreSQL takes DISTINCT in a window function.
   - explain: SELECT id, count(DISTINCT x) OVER (PARTITION BY g) FROM w
+    on: upstream
     contains: [VirtualExecutionPlan]
     omits: [") OVER ("]
     when: { backend: [mysql, postgres] }
@@ -255,20 +278,24 @@ steps:
   # as intDiv. Its `%` by a negative constant takes the divisor's sign, so that
   # stays local; by a positive constant or a column it is sent.
   - explain: SELECT id, a / 3, a / k, a % 3, a % k FROM w
+    on: upstream
     contains: [VirtualExecutionPlan, "intDiv(w.a, 3)", "intDiv(w.a, w.k)", "(w.a % 3)", "(w.a % w.k)"]
     when: { backend: clickhouse }
   - explain: SELECT id, a % -2 FROM w
+    on: upstream
     contains: [VirtualExecutionPlan, "base_sql=SELECT w.id, w.a FROM w"]
     omits: ["(w.a % -2)"]
     when: { backend: clickhouse }
   # PostgreSQL keeps more digits of a decimal quotient than DataFusion's scale.
   - explain: SELECT id, dd / e FROM w
+    on: upstream
     contains: [VirtualExecutionPlan, 'base_sql=SELECT "w"."id", "w"."dd", "w"."e" FROM "w"']
     omits: ['("w"."dd" / "w"."e")']
     when: { backend: postgres }
   # ClickHouse answers `nan` where SQL answers NULL, so Spice computes these:
   # the SQL sent to ClickHouse groups nothing.
   - explain: SELECT g, stddev(x), var_samp(x) FROM w GROUP BY g
+    on: upstream
     contains: [AggregateExec, VirtualExecutionPlan]
     omits: ["GROUP BY"]
     when: { backend: clickhouse }
@@ -280,6 +307,7 @@ steps:
   - query: SELECT id FROM w WHERE substr(p, -1, 3) = 'a'
     when: { backend: [postgres, clickhouse, duckdb, ducklake] }
   - explain: SELECT id FROM w WHERE substr(p, -1, 3) = 'a'
+    on: upstream
     contains: [VirtualExecutionPlan, 'substr(p@']
     when: { backend: [duckdb, ducklake] }
   # DataFusion's to_char and to_unixtime, which DuckDB does not have, are
@@ -293,4 +321,5 @@ steps:
   - query: SELECT id FROM w WHERE p LIKE 'a\%c' ESCAPE '\'
   # The federated query reached the backend rather than being answered locally.
   - explain: SELECT id FROM t WHERE i > 40
+    on: upstream
     contains: [VirtualExecutionPlan]
