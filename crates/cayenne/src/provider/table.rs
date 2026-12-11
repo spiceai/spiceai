@@ -44184,6 +44184,13 @@ impl CayenneTableProvider {
         if inline_max_rows == 0 || inline_max_bytes == 0 || total_rows > inline_max_rows {
             return Ok(None);
         }
+        // A flush writes a partitioned table's inline rows to files by key, so
+        // rows whose key cannot be computed are never kept inline: no flush of
+        // them could succeed, and their write would already be acknowledged.
+        // The write goes to files instead, where computing the key fails it.
+        if !self.partition_keys_compute(batches, total_rows).await {
+            return Ok(None);
+        }
         let has_file_deletions =
             !file_deleted_pk_i64.is_empty() || !file_deleted_row_keys.is_empty();
         // A pure append to a table without a primary key: its publish may add the
@@ -44410,6 +44417,37 @@ impl CayenneTableProvider {
             let _ = tx.send(built.ok().and_then(Result::ok));
         });
         rx
+    }
+
+    /// Whether the partition key of every row of `batches` can be computed
+    /// ([`super::partition_key::PartitionKey::computes_for`]), which keeping the
+    /// rows inline requires: a flush splits them by key. `true` for a table
+    /// without a key, or whose key fields are all columns.
+    ///
+    /// More than [`PARTITION_KEY_CHECK_ON_TASK_MAX_ROWS`] rows are judged on
+    /// rayon's pool rather than on the async task. A check that stops there
+    /// has judged nothing, so it answers `false`.
+    pub(super) async fn partition_keys_compute(
+        &self,
+        batches: &[RecordBatch],
+        total_rows: usize,
+    ) -> bool {
+        let Some(key) = self.partition_key.as_ref().filter(|key| key.computes_any()) else {
+            return true;
+        };
+        if total_rows <= PARTITION_KEY_CHECK_ON_TASK_MAX_ROWS {
+            return key.computes_for(batches);
+        }
+        let key = Arc::clone(key);
+        let batches = batches.to_vec();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rayon::spawn(move || {
+            let computes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                key.computes_for(&batches)
+            }));
+            let _ = tx.send(computes.unwrap_or(false));
+        });
+        rx.await.unwrap_or(false)
     }
 
     /// The payload to store for an inline entry's IPC stream
@@ -58235,6 +58273,12 @@ struct InlineCacheExtensionPoint {
 /// The error a read or write of the inline rows returns when the parallel decode
 /// of their entries stopped before it finished (it panicked).
 const INLINE_DECODE_STOPPED_MESSAGE: &str = "Failed to decode the inline rows: the decode task stopped before it finished; retry the query or write";
+
+/// The most rows whose partition keys an inline write computes on its own task
+/// ([`CayenneTableProvider::partition_keys_compute`]). A key expression can cost
+/// on the order of 100 ns a row, so more rows than this are computed on rayon's
+/// pool; the hop there costs more than computing this few.
+const PARTITION_KEY_CHECK_ON_TASK_MAX_ROWS: usize = 1_024;
 
 /// The error an inline write returns when the compression of its entry stopped
 /// before it finished (it panicked).
