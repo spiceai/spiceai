@@ -78,7 +78,10 @@ pub fn trace_parent_from_task_context(context: &TaskContext) -> Option<String> {
     Some(format!("00-{}-{}-01", tp.trace_id, tp.span_id))
 }
 
+pub mod auth;
 pub mod federation;
+
+use auth::{FlightSqlAuth, is_unauthenticated};
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -148,7 +151,7 @@ pub struct FlightSQLFactory {
     endpoint: String,
     cookie_store: Arc<CookieStore>,
     function_support: Option<FunctionSupport>,
-    token: Option<String>,
+    auth: Arc<FlightSqlAuth>,
 }
 
 impl FlightSQLFactory {
@@ -159,7 +162,7 @@ impl FlightSQLFactory {
             endpoint,
             cookie_store,
             function_support: None,
-            token: None,
+            auth: Arc::new(FlightSqlAuth::none()),
         }
     }
 
@@ -171,9 +174,12 @@ impl FlightSQLFactory {
         self
     }
 
+    /// Authenticate every call with `auth`, which logs in again when the server rejects
+    /// its token. The client also carries the current token, for code that copies it.
     #[must_use]
-    pub fn with_token(mut self, token: String) -> Self {
-        self.token = Some(token);
+    pub fn with_auth(mut self, auth: Arc<FlightSqlAuth>) -> Self {
+        auth.apply(&mut self.client);
+        self.auth = auth;
         self
     }
 }
@@ -182,7 +188,7 @@ impl std::fmt::Debug for FlightSQLFactory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FlightSQLFactory")
             .field("endpoint", &self.endpoint)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("auth", &self.auth)
             .finish_non_exhaustive()
     }
 }
@@ -193,18 +199,16 @@ impl Read for FlightSQLFactory {
         &self,
         table_reference: TableReference,
     ) -> Result<Arc<dyn TableProvider + 'static>, Box<dyn std::error::Error + Send + Sync>> {
-        let mut table = FlightSQLTable::create(
+        let table = FlightSQLTable::create_with_auth(
             "flightsql",
             &self.endpoint,
             self.client.clone(),
             table_reference,
             Arc::clone(&self.cookie_store),
+            Arc::clone(&self.auth),
         )
         .await?
         .with_function_support(self.function_support.clone());
-        if let Some(token) = &self.token {
-            table = table.with_token(token.clone());
-        }
         let table_provider = Arc::new(table);
 
         let table_provider = Arc::new(table_provider.create_federated_table_provider());
@@ -218,7 +222,7 @@ impl std::fmt::Debug for FlightSQLTable {
         f.debug_struct("FlightSQLTable")
             .field("name", &self.name)
             .field("table_reference", &self.table_reference)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("auth", &self.auth)
             .finish_non_exhaustive()
     }
 }
@@ -236,7 +240,8 @@ pub struct FlightSQLTable {
     /// as `json_get_str`) are evaluated locally instead of pushed into the SQL
     /// sent to the Flight SQL server. See issue #10703.
     function_support: Option<FunctionSupport>,
-    token: Option<String>,
+    /// Credentials and current bearer token, shared by every scan of the table.
+    auth: Arc<FlightSqlAuth>,
 }
 
 #[expect(clippy::needless_pass_by_value)]
@@ -248,8 +253,31 @@ impl FlightSQLTable {
         table_reference: impl Into<TableReference>,
         cookie_store: Arc<CookieStore>,
     ) -> Result<Self> {
+        Self::create_with_auth(
+            name,
+            endpoint,
+            client,
+            table_reference,
+            cookie_store,
+            Arc::new(FlightSqlAuth::none()),
+        )
+        .await
+    }
+
+    /// [`Self::create`], authenticating every call with `auth`. The client also carries the
+    /// current token, for code that copies it.
+    pub async fn create_with_auth(
+        name: &'static str,
+        endpoint: &str,
+        mut client: FlightSqlClient,
+        table_reference: impl Into<TableReference>,
+        cookie_store: Arc<CookieStore>,
+        auth: Arc<FlightSqlAuth>,
+    ) -> Result<Self> {
         let table_reference: TableReference = table_reference.into();
-        let schema = Self::get_schema(client.clone(), table_reference.clone()).await?;
+        auth.apply(&mut client);
+        let schema =
+            Self::get_schema_with_auth(client.clone(), table_reference.clone(), &auth).await?;
         // A server is free to declare a MAP's `entries` field nullable, which the Arrow map
         // layout forbids. Correcting it here keeps the schema this table reports to the planner
         // in step with the batches `execute` hands back, which are normalized to the same shape.
@@ -263,7 +291,7 @@ impl FlightSQLTable {
             cookie_store,
             statistics: None,
             function_support: None,
-            token: None,
+            auth,
         })
     }
 
@@ -286,7 +314,7 @@ impl FlightSQLTable {
             cookie_store,
             statistics: None,
             function_support: None,
-            token: None,
+            auth: Arc::new(FlightSqlAuth::none()),
         }
     }
 
@@ -304,10 +332,12 @@ impl FlightSQLTable {
         self
     }
 
-    /// Set the bearer token to propagate to per-endpoint `DoGet` clients.
+    /// Authenticate every call with `auth`, which logs in again when the server rejects
+    /// its token. The client also carries the current token, for code that copies it.
     #[must_use]
-    pub fn with_token(mut self, token: String) -> Self {
-        self.token = Some(token);
+    pub fn with_auth(mut self, auth: Arc<FlightSqlAuth>) -> Self {
+        auth.apply(&mut self.client);
+        self.auth = auth;
         self
     }
 
@@ -407,6 +437,31 @@ impl FlightSQLTable {
         }
     }
 
+    /// [`Self::get_schema`] with the current token of `auth`, logging in again and retrying
+    /// once when the server rejects the token.
+    pub async fn get_schema_with_auth(
+        mut client: FlightSqlClient,
+        table_reference: TableReference,
+        auth: &FlightSqlAuth,
+    ) -> Result<SchemaRef> {
+        auth.apply(&mut client);
+        let rejected = client.token().cloned();
+        match Self::get_schema(client.clone(), table_reference.clone()).await {
+            Err(Error::UnableToRetrieveSchemaFlight { source, .. })
+                if is_unauthenticated(&source)
+                    && auth.renew(&client, rejected.as_deref()).await.context(
+                        UnableToRetrieveSchemaFlightSnafu {
+                            table_name: table_reference.to_string(),
+                        },
+                    )? =>
+            {
+                auth.apply(&mut client);
+                Self::get_schema(client, table_reference).await
+            }
+            result => result,
+        }
+    }
+
     pub async fn get_schema(
         mut client: FlightSqlClient,
         table_reference: TableReference,
@@ -498,7 +553,7 @@ impl FlightSQLTable {
             limit,
             Arc::clone(&self.cookie_store),
         )?;
-        let exec = exec.with_token(self.token.clone());
+        let exec = exec.with_auth(Arc::clone(&self.auth));
         // Project the table-level statistics onto the scan's (projected) output
         // schema so the column-statistics list lines up with the output columns.
         //
@@ -597,7 +652,8 @@ pub struct FlightSqlExec {
     /// [`FlightSqlExec::with_statistics`] so downstream optimizer rules such as
     /// hash-join build-side selection can use them.
     statistics: Statistics,
-    token: Option<String>,
+    /// Credentials and current bearer token, shared with the table that built the scan.
+    auth: Arc<FlightSqlAuth>,
 }
 
 impl FlightSqlExec {
@@ -629,7 +685,7 @@ impl FlightSqlExec {
             metrics: ExecutionPlanMetricsSet::new(),
             trace_parent: None,
             statistics,
-            token: None,
+            auth: Arc::new(FlightSqlAuth::none()),
         })
     }
 
@@ -654,10 +710,21 @@ impl FlightSqlExec {
         self
     }
 
+    /// Authenticate the scan's calls with `auth`, which logs in again when the server
+    /// rejects its token. The client also carries the current token, for code that copies it.
     #[must_use]
-    pub fn with_token(mut self, token: Option<String>) -> Self {
-        self.token = token;
+    pub fn with_auth(mut self, auth: Arc<FlightSqlAuth>) -> Self {
+        auth.apply(&mut self.client);
+        self.auth = auth;
         self
+    }
+
+    /// The credentials and current bearer token the scan authenticates with. A plan that
+    /// replaces the scan passes them to [`query_to_stream_with_auth`] to keep logging in again
+    /// when the server rejects the token.
+    #[must_use]
+    pub fn auth(&self) -> &Arc<FlightSqlAuth> {
+        &self.auth
     }
 
     /// Returns the currently configured W3C `traceparent` value, if any.
@@ -870,7 +937,7 @@ impl ExecutionPlan for FlightSqlExec {
             metrics: ExecutionPlanMetricsSet::new(),
             trace_parent: self.trace_parent.clone(),
             statistics: self.statistics.clone(),
-            token: self.token.clone(),
+            auth: Arc::clone(&self.auth),
         };
 
         Ok(SortOrderPushdownResult::Exact {
@@ -900,15 +967,12 @@ impl ExecutionPlan for FlightSqlExec {
         if let Some(value) = trace_parent {
             client.set_header("traceparent", value);
         }
-        if let Some(token) = &self.token {
-            client.set_token(token.clone());
-        }
-
-        let inner = query_to_stream(
+        let inner = query_to_stream_with_auth(
             client,
             sql,
             Arc::clone(&self.cookie_store),
             self.table_reference.to_quoted_string(),
+            Arc::clone(&self.auth),
         )
         .map(move |result| result.and_then(|batch| coerce_batch_to_schema(&batch, &target_schema)));
 
@@ -981,7 +1045,7 @@ impl ExecutionPlan for FlightSqlExec {
             metrics: ExecutionPlanMetricsSet::new(),
             trace_parent: self.trace_parent.clone(),
             statistics,
-            token: self.token.clone(),
+            auth: Arc::clone(&self.auth),
         };
 
         Some(Arc::new(new_plan))
@@ -1081,69 +1145,127 @@ fn coerce_batch_to_schema(
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
 }
 
+/// Runs `sql` and streams its results with the token `client` already carries. A rejected
+/// token is an error; see [`query_to_stream_with_auth`] to log in again instead.
 pub fn query_to_stream(
-    mut client: FlightSqlClient,
+    client: FlightSqlClient,
     sql: String,
     cookie_store: Arc<CookieStore>,
     table_name: String,
 ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
-    stream! {
-        let flight_info = client
-            .execute(sql, None)
-            .await
-            .map_err(to_execution_error)?;
+    query_to_stream_with_auth(
+        client,
+        sql,
+        cookie_store,
+        table_name,
+        Arc::new(FlightSqlAuth::none()),
+    )
+}
 
-        for ep in flight_info.endpoint {
-            if let Some(tkt) = ep.clone().ticket {
-                // The raw stream rather than `do_get`, which decodes internally: arrow 59 refuses
-                // a schema message that declares a map's `entries` nullable (#13495), so the
-                // message is replaced with the form that decodes before the decoder sees it, and
-                // the batches are put back as the maps the server declared.
-                match get_client_for_flight_endpoint(
-                    &client,
-                    ep,
-                    &cookie_store,
-                )
-                .await
-                    .map_err(to_execution_error)?
-                    .do_get_flight_data(tkt.clone()).await {
-                        Ok(response) => {
-                            let declared = DeclaredSchema::default();
-                            let repair = declared.clone();
-                            let (headers, flight_data, _) = response.into_parts();
-                            let flight_data = flight_data
-                                .map_err(FlightError::from)
-                                .and_then(|message| std::future::ready(within_decompression_bound(message)))
-                                .map_ok(move |message| repair.repair(message));
-                            let mut flight_stream =
-                                FlightRecordBatchStream::new_from_flight_data(flight_data)
-                                    .with_headers(headers);
-                            let mut normalizer: Option<(SchemaRef, map_entries::MapEntriesNormalizer)> = None;
-                            while let Some(batch) = flight_stream.next().await {
-                                match batch {
-                                    Ok(batch) => {
-                                        let schema = declared.get(batch.schema());
-                                        let resolved = match normalizer.take() {
-                                            Some((seen, resolved)) if Arc::ptr_eq(&seen, &schema) => resolved,
-                                            _ => map_entries::MapEntriesNormalizer::for_schema(&schema),
-                                        };
-                                        let outcome = resolved.normalize(batch).map_err(|source| {
-                                            to_execution_error(Error::MapEntriesNotNormalizable {
-                                                table_name: table_name.clone(),
-                                                source,
-                                            })
-                                        });
-                                        normalizer = Some((schema, resolved));
-                                        yield outcome;
-                                    }
-                                    Err(error) => yield Err(to_execution_error(Error::UnableToQueryArrowFlight { source: error }))
-                                }
-                            }
-                        },
-                        Err(error) => yield Err(to_execution_error(Error::UnableToQueryArrowFlight { source: error } ))
+/// Runs `sql` and streams its results, sending the current token of `auth`.
+///
+/// When the server rejects the token as `Unauthenticated` before any row has been returned,
+/// for example because the server restarted and lost its sessions, logs in again and runs
+/// the query once more. A rejection after rows have been returned is an error, since running
+/// the query again would return those rows twice.
+pub fn query_to_stream_with_auth(
+    mut client: FlightSqlClient,
+    sql: String,
+    cookie_store: Arc<CookieStore>,
+    table_name: String,
+    auth: Arc<FlightSqlAuth>,
+) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
+    stream! {
+        let mut renewed = false;
+        'attempt: loop {
+            auth.apply(&mut client);
+            let rejected = client.token().cloned();
+            let flight_info = match client.execute(sql.clone(), None).await {
+                Ok(flight_info) => flight_info,
+                Err(error) => {
+                    if !renewed
+                        && is_unauthenticated(&error)
+                        && auth
+                            .renew(&client, rejected.as_deref())
+                            .await
+                            .map_err(to_execution_error)?
+                    {
+                        renewed = true;
+                        continue 'attempt;
+                    }
+                    yield Err(to_execution_error(error));
+                    break 'attempt;
                 }
-            }
-        };
+            };
+
+            let mut returned_rows = false;
+            for ep in flight_info.endpoint {
+                if let Some(tkt) = ep.clone().ticket {
+                    // The raw stream rather than `do_get`, which decodes internally: arrow 59 refuses
+                    // a schema message that declares a map's `entries` nullable (#13495), so the
+                    // message is replaced with the form that decodes before the decoder sees it, and
+                    // the batches are put back as the maps the server declared.
+                    match get_client_for_flight_endpoint(
+                        &client,
+                        ep,
+                        &cookie_store,
+                    )
+                    .await
+                        .map_err(to_execution_error)?
+                        .do_get_flight_data(tkt.clone()).await {
+                            Ok(response) => {
+                                let declared = DeclaredSchema::default();
+                                let repair = declared.clone();
+                                let (headers, flight_data, _) = response.into_parts();
+                                let flight_data = flight_data
+                                    .map_err(FlightError::from)
+                                    .and_then(|message| std::future::ready(within_decompression_bound(message)))
+                                    .map_ok(move |message| repair.repair(message));
+                                let mut flight_stream =
+                                    FlightRecordBatchStream::new_from_flight_data(flight_data)
+                                        .with_headers(headers);
+                                let mut normalizer: Option<(SchemaRef, map_entries::MapEntriesNormalizer)> = None;
+                                while let Some(batch) = flight_stream.next().await {
+                                    match batch {
+                                        Ok(batch) => {
+                                            let schema = declared.get(batch.schema());
+                                            let resolved = match normalizer.take() {
+                                                Some((seen, resolved)) if Arc::ptr_eq(&seen, &schema) => resolved,
+                                                _ => map_entries::MapEntriesNormalizer::for_schema(&schema),
+                                            };
+                                            let outcome = resolved.normalize(batch).map_err(|source| {
+                                                to_execution_error(Error::MapEntriesNotNormalizable {
+                                                    table_name: table_name.clone(),
+                                                    source,
+                                                })
+                                            });
+                                            normalizer = Some((schema, resolved));
+                                            returned_rows = true;
+                                            yield outcome;
+                                        }
+                                        Err(error) => yield Err(to_execution_error(Error::UnableToQueryArrowFlight { source: error }))
+                                    }
+                                }
+                            },
+                            Err(error) => {
+                                if !renewed
+                                    && !returned_rows
+                                    && is_unauthenticated(&error)
+                                    && auth
+                                        .renew(&client, rejected.as_deref())
+                                        .await
+                                        .map_err(to_execution_error)?
+                                {
+                                    renewed = true;
+                                    continue 'attempt;
+                                }
+                                yield Err(to_execution_error(Error::UnableToQueryArrowFlight { source: error } ))
+                            }
+                    }
+                }
+            };
+            break 'attempt;
+        }
     }
 }
 
@@ -2310,5 +2432,461 @@ mod tests {
         ) -> Result<Response<Self::ListActionsStream>, Status> {
             Err(Status::unimplemented("list_actions"))
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Test server that issues session tokens from `Handshake` and forgets them
+    // on `restart`, the way a Spice server's in-memory session store does.
+    // -----------------------------------------------------------------------
+    const SESSION_USERNAME: &str = "spice";
+    const SESSION_PASSWORD: &str = "secret";
+
+    /// The `Basic` authorization header for `SESSION_USERNAME` and `SESSION_PASSWORD`.
+    fn session_basic() -> String {
+        use base64::{Engine, prelude::BASE64_STANDARD};
+        let credentials = BASE64_STANDARD.encode(format!("{SESSION_USERNAME}:{SESSION_PASSWORD}"));
+        format!("Basic {credentials}")
+    }
+
+    #[derive(Clone, Copy)]
+    enum SessionMode {
+        /// One endpoint serving `id_batch`.
+        OneEndpoint,
+        /// Two endpoints; serving the first one forgets every session, so the second is
+        /// rejected after rows have been returned.
+        RestartAfterFirstEndpoint,
+    }
+
+    #[derive(Clone)]
+    struct SessionFlightSqlService {
+        sessions: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
+        handshakes: Arc<std::sync::atomic::AtomicUsize>,
+        mode: SessionMode,
+    }
+
+    impl SessionFlightSqlService {
+        fn new(mode: SessionMode) -> Self {
+            Self {
+                sessions: Arc::default(),
+                handshakes: Arc::default(),
+                mode,
+            }
+        }
+
+        fn restart(&self) {
+            self.sessions.lock().clear();
+        }
+
+        fn handshakes(&self) -> usize {
+            self.handshakes.load(Ordering::SeqCst)
+        }
+
+        fn authorize<T>(&self, request: &Request<T>) -> Result<(), Status> {
+            let token = request
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .ok_or_else(|| Status::unauthenticated("Missing authorization header"))?;
+            if self.sessions.lock().contains(token) {
+                Ok(())
+            } else {
+                Err(Status::unauthenticated("Invalid credentials"))
+            }
+        }
+
+        async fn start(&self) -> (TestServer, FlightSqlClient, Arc<CookieStore>) {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener should bind");
+            let addr = listener.local_addr().expect("listener should have addr");
+            let service = self.clone();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let handle = tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(FlightServiceServer::new(service))
+                    .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await
+            });
+            let cookie_store = Arc::new(CookieStore::new());
+            let channel = Channel::from_shared(format!("http://{addr}"))
+                .expect("channel should parse")
+                .connect()
+                .await
+                .expect("channel should connect");
+            let channel = CookieService::new(channel, Arc::clone(&cookie_store));
+            let client = arrow_flight::sql::client::FlightSqlServiceClient::new(channel);
+            let server = TestServer {
+                addr,
+                shutdown: Some(shutdown_tx),
+                handle,
+            };
+            (server, client, cookie_store)
+        }
+    }
+
+    fn id_batch() -> arrow::array::RecordBatch {
+        arrow::array::RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec![Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3]))],
+        )
+        .expect("batch should build")
+    }
+
+    fn ids(batches: &[arrow::array::RecordBatch]) -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .expect("id column should be Int64")
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    type BoxedResponseStream<T> =
+        std::pin::Pin<Box<dyn futures::Stream<Item = Result<T, Status>> + Send>>;
+
+    #[async_trait]
+    impl FlightService for SessionFlightSqlService {
+        type HandshakeStream = EmptyResponseStream<arrow_flight::HandshakeResponse>;
+        type ListFlightsStream = EmptyResponseStream<FlightInfo>;
+        type DoGetStream = BoxedResponseStream<FlightData>;
+        type DoPutStream = EmptyResponseStream<PutResult>;
+        type DoExchangeStream = EmptyResponseStream<FlightData>;
+        type DoActionStream = EmptyResponseStream<arrow_flight::Result>;
+        type ListActionsStream = EmptyResponseStream<ActionType>;
+
+        async fn handshake(
+            &self,
+            request: Request<tonic::Streaming<arrow_flight::HandshakeRequest>>,
+        ) -> Result<Response<Self::HandshakeStream>, Status> {
+            let basic = request
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok());
+            if basic != Some(session_basic().as_str()) {
+                return Err(Status::unauthenticated("Invalid credentials"));
+            }
+            let n = self.handshakes.fetch_add(1, Ordering::SeqCst) + 1;
+            let token = format!("session-{n}");
+            self.sessions.lock().insert(token.clone());
+            let mut response = Response::new(tokio_stream::empty());
+            response.metadata_mut().insert(
+                "authorization",
+                format!("Bearer {token}")
+                    .parse()
+                    .expect("header should parse"),
+            );
+            Ok(response)
+        }
+
+        async fn list_flights(
+            &self,
+            _request: Request<Criteria>,
+        ) -> Result<Response<Self::ListFlightsStream>, Status> {
+            Err(Status::unimplemented("list_flights"))
+        }
+
+        async fn get_flight_info(
+            &self,
+            request: Request<FlightDescriptor>,
+        ) -> Result<Response<FlightInfo>, Status> {
+            self.authorize(&request)?;
+            let endpoint = |ticket: &'static [u8]| FlightEndpoint {
+                ticket: Some(Ticket {
+                    ticket: Bytes::from_static(ticket),
+                }),
+                location: vec![],
+                expiration_time: None,
+                app_metadata: Bytes::new(),
+            };
+            let endpoint = match self.mode {
+                SessionMode::OneEndpoint => vec![endpoint(b"first")],
+                SessionMode::RestartAfterFirstEndpoint => {
+                    vec![endpoint(b"first"), endpoint(b"second")]
+                }
+            };
+            Ok(Response::new(FlightInfo {
+                schema: Bytes::new(),
+                flight_descriptor: None,
+                endpoint,
+                total_records: -1,
+                total_bytes: -1,
+                ordered: false,
+                app_metadata: Bytes::new(),
+            }))
+        }
+
+        async fn poll_flight_info(
+            &self,
+            _request: Request<FlightDescriptor>,
+        ) -> Result<Response<PollInfo>, Status> {
+            Err(Status::unimplemented("poll_flight_info"))
+        }
+
+        async fn get_schema(
+            &self,
+            _request: Request<FlightDescriptor>,
+        ) -> Result<Response<SchemaResult>, Status> {
+            Err(Status::unimplemented("get_schema"))
+        }
+
+        async fn do_get(
+            &self,
+            request: Request<Ticket>,
+        ) -> Result<Response<Self::DoGetStream>, Status> {
+            self.authorize(&request)?;
+            if matches!(self.mode, SessionMode::RestartAfterFirstEndpoint) {
+                self.restart();
+            }
+            let batch = id_batch();
+            let data =
+                arrow_flight::utils::batches_to_flight_data(batch.schema().as_ref(), vec![batch])
+                    .map_err(|e| Status::internal(format!("encoding the batch: {e}")))?;
+            Ok(Response::new(Box::pin(futures::stream::iter(
+                data.into_iter().map(Ok),
+            ))))
+        }
+
+        async fn do_put(
+            &self,
+            _request: Request<tonic::Streaming<FlightData>>,
+        ) -> Result<Response<Self::DoPutStream>, Status> {
+            Err(Status::unimplemented("do_put"))
+        }
+
+        async fn do_exchange(
+            &self,
+            _request: Request<tonic::Streaming<FlightData>>,
+        ) -> Result<Response<Self::DoExchangeStream>, Status> {
+            Err(Status::unimplemented("do_exchange"))
+        }
+
+        async fn do_action(
+            &self,
+            _request: Request<Action>,
+        ) -> Result<Response<Self::DoActionStream>, Status> {
+            Err(Status::unimplemented("do_action"))
+        }
+
+        async fn list_actions(
+            &self,
+            _request: Request<Empty>,
+        ) -> Result<Response<Self::ListActionsStream>, Status> {
+            Err(Status::unimplemented("list_actions"))
+        }
+    }
+
+    async fn login(client: &FlightSqlClient) -> Arc<super::FlightSqlAuth> {
+        Arc::new(
+            super::FlightSqlAuth::login(
+                client,
+                SESSION_USERNAME,
+                secrecy::SecretString::from(SESSION_PASSWORD),
+            )
+            .await
+            .expect("login should succeed"),
+        )
+    }
+
+    async fn select_ids(ctx: &datafusion::prelude::SessionContext) -> Vec<i64> {
+        let batches = ctx
+            .sql("SELECT id FROM t")
+            .await
+            .expect("query should plan")
+            .collect()
+            .await
+            .expect("query should succeed");
+        ids(&batches)
+    }
+
+    /// A server that restarts forgets the session its token names. The table logs in again
+    /// and answers instead of failing until it is recreated.
+    #[tokio::test]
+    async fn table_logs_in_again_after_the_server_forgets_its_session() {
+        let service = SessionFlightSqlService::new(SessionMode::OneEndpoint);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+        assert_eq!(service.handshakes(), 1);
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test server has no function deny-list to install"
+        )]
+        let factory = super::FlightSQLFactory::new(
+            client.clone(),
+            format!("http://{}", server.addr),
+            cookie_store,
+        )
+        .with_auth(Arc::clone(&auth));
+        let ctx = datafusion::prelude::SessionContext::new();
+        let table = crate::Read::table_provider(&factory, TableReference::bare("t"))
+            .await
+            .expect("table should be created");
+        ctx.register_table("t", table)
+            .expect("table should register");
+        assert_eq!(select_ids(&ctx).await, vec![1, 2, 3]);
+        assert_eq!(
+            service.handshakes(),
+            1,
+            "a valid token must not log in again"
+        );
+
+        service.restart();
+        // The server rejects the token the table holds ...
+        let mut stale = client.clone();
+        auth.apply(&mut stale);
+        let rejected = stale
+            .execute("SELECT id FROM t".to_string(), None)
+            .await
+            .expect_err("the server should reject the forgotten session");
+        assert!(super::is_unauthenticated(&rejected), "{rejected}");
+
+        // ... and the table logs in again and answers with the same rows.
+        assert_eq!(select_ids(&ctx).await, vec![1, 2, 3]);
+        assert_eq!(service.handshakes(), 2);
+
+        // A schema lookup on the same credentials logs in again too.
+        service.restart();
+        let schema =
+            super::FlightSQLTable::get_schema_with_auth(client, TableReference::bare("t"), &auth)
+                .await
+                .expect("schema lookup should succeed");
+        assert_eq!(schema, id_batch().schema());
+        assert_eq!(service.handshakes(), 3);
+
+        server.shutdown().await;
+    }
+
+    /// Queries rejected at the same time log in once between them.
+    #[tokio::test]
+    async fn concurrent_rejected_queries_log_in_once() {
+        let service = SessionFlightSqlService::new(SessionMode::OneEndpoint);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+        service.restart();
+
+        let queries = (0..8).map(|_| {
+            super::query_to_stream_with_auth(
+                client.clone(),
+                "SELECT id FROM t".to_string(),
+                Arc::clone(&cookie_store),
+                "\"t\"".to_string(),
+                Arc::clone(&auth),
+            )
+            .try_collect::<Vec<_>>()
+        });
+        for batches in futures::future::join_all(queries).await {
+            assert_eq!(ids(&batches.expect("query should succeed")), vec![1, 2, 3]);
+        }
+        assert_eq!(service.handshakes(), 2);
+
+        server.shutdown().await;
+    }
+
+    /// Running the query again after rows were returned would return them twice, so a
+    /// rejection at that point is an error.
+    #[tokio::test]
+    async fn rejection_after_rows_were_returned_is_an_error() {
+        let service = SessionFlightSqlService::new(SessionMode::RestartAfterFirstEndpoint);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+
+        let items: Vec<_> = super::query_to_stream_with_auth(
+            client,
+            "SELECT id FROM t".to_string(),
+            cookie_store,
+            "\"t\"".to_string(),
+            auth,
+        )
+        .collect()
+        .await;
+        assert_eq!(items.len(), 2, "one batch, then the rejection");
+        let batch = items[0].as_ref().expect("the first endpoint should answer");
+        assert_eq!(ids(std::slice::from_ref(batch)), vec![1, 2, 3]);
+        let error = items[1]
+            .as_ref()
+            .expect_err("the second endpoint should be rejected");
+        assert!(error.to_string().contains("Invalid credentials"), "{error}");
+        assert_eq!(service.handshakes(), 1);
+
+        server.shutdown().await;
+    }
+
+    /// Without credentials there is nothing to log in with, so the rejection is returned.
+    #[tokio::test]
+    async fn rejection_without_credentials_is_an_error() {
+        let service = SessionFlightSqlService::new(SessionMode::OneEndpoint);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+        let mut client = client;
+        auth.apply(&mut client);
+        service.restart();
+
+        let error = query_to_stream(
+            client,
+            "SELECT id FROM t".to_string(),
+            cookie_store,
+            "\"t\"".to_string(),
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .expect_err("the forgotten session should be rejected");
+        assert!(error.to_string().contains("Invalid credentials"), "{error}");
+        assert_eq!(service.handshakes(), 1);
+
+        server.shutdown().await;
+    }
+
+    /// Plans that replace a scan, such as the cluster's partial aggregate pushdown, copy the
+    /// scan's client. The client carries the login token, so those copies are authenticated.
+    #[tokio::test]
+    async fn scan_client_carries_the_login_token() {
+        let service = SessionFlightSqlService::new(SessionMode::OneEndpoint);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+        assert_eq!(
+            client.token(),
+            None,
+            "login leaves the client it was given unchanged"
+        );
+
+        let table = super::FlightSQLTable::create_with_auth(
+            "flightsql",
+            &format!("http://{}", server.addr),
+            client,
+            TableReference::bare("t"),
+            Arc::clone(&cookie_store),
+            Arc::clone(&auth),
+        )
+        .await
+        .expect("table should be created");
+        let plan = table
+            .create_physical_plan(None, &table.schema, &[], None)
+            .expect("plan should build");
+        let exec = plan
+            .downcast_ref::<FlightSqlExec>()
+            .expect("scan should be a FlightSqlExec");
+        assert_eq!(exec.client().token(), auth.token().as_ref());
+
+        let batches = query_to_stream(
+            exec.client().clone(),
+            "SELECT id FROM t".to_string(),
+            cookie_store,
+            "\"t\"".to_string(),
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("a copy of the scan's client should be authenticated");
+        assert_eq!(ids(&batches), vec![1, 2, 3]);
+
+        server.shutdown().await;
     }
 }
