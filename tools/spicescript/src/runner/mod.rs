@@ -1631,6 +1631,7 @@ async fn create_instances(
                         &spicepod,
                         api_key.as_deref(),
                         script.defaults.tls.is_some(),
+                        &spiced_args,
                         &dir,
                         &target.binary,
                         &format!("{run_id}-{index}-sidecar"),
@@ -1789,6 +1790,7 @@ fn new_sidecar(
     upstream: &Value,
     upstream_api_key: Option<&str>,
     upstream_tls: bool,
+    upstream_args: &[String],
     dir: &Path,
     binary: &Path,
     instance_id: &str,
@@ -1806,7 +1808,14 @@ fn new_sidecar(
     spiced.set_extra_args(sidecar_args(spec, context)?);
     Ok(Sidecar {
         spiced,
-        spicepod_yaml: sidecar_spicepod(spec, context, upstream, upstream_api_key, upstream_tls)?,
+        spicepod_yaml: sidecar_spicepod(
+            spec,
+            context,
+            upstream,
+            upstream_api_key,
+            upstream_tls,
+            upstream_args,
+        )?,
         parked_executors: Vec::new(),
     })
 }
@@ -1820,13 +1829,20 @@ fn sidecar_spicepod(
     upstream: &Value,
     upstream_api_key: Option<&str>,
     upstream_tls: bool,
+    upstream_args: &[String],
 ) -> Result<String> {
     let mut spicepod = if let Some(spicepod) = &spec.spicepod {
         template::substitute(spicepod, context)?
     } else {
         // As `spiced` reads them: TLS only when `tls.enabled` is true, and an
         // API key only when `auth.api-key` is present and not disabled.
-        let tls = upstream.pointer("/runtime/tls/enabled") == Some(&Value::Bool(true));
+        if let Some(arg) = runtime_override(upstream_args) {
+            bail!(
+                "the upstream's `spiced-args` override `{arg}`, which a sidecar spicepod made from its datasets cannot follow; write `sidecar.spicepod`"
+            );
+        }
+        let tls = upstream.pointer("/runtime/tls/enabled") == Some(&Value::Bool(true))
+            || tls_flag(upstream_args);
         let api_key = ["/runtime/auth/api-key", "/runtime/auth/api_key"]
             .iter()
             .filter_map(|pointer| upstream.pointer(pointer))
@@ -1844,6 +1860,47 @@ fn sidecar_spicepod(
     };
     disable_results_cache_unless_configured(&mut spicepod);
     Ok(yaml::to_string(&spicepod)?)
+}
+
+/// Whether `args` turn TLS on as `spiced` reads them: `--tls-enabled true`
+/// or `--tls-enabled=true`, the last one given winning.
+fn tls_flag(args: &[String]) -> bool {
+    let mut on = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let value = match arg.strip_prefix("--tls-enabled") {
+            Some("") => iter.next().map(String::as_str),
+            Some(rest) => rest.strip_prefix('='),
+            None => None,
+        };
+        if let Some(value) = value {
+            on = value.eq_ignore_ascii_case("true");
+        }
+    }
+    on
+}
+
+/// The first `--set-runtime` in `args` that overrides the runtime's TLS or
+/// authentication, which the upstream's spicepod then no longer shows.
+fn runtime_override(args: &[String]) -> Option<&str> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let set = match arg.strip_prefix("--set-runtime") {
+            Some("") => iter.next().map(String::as_str),
+            Some(rest) => rest.strip_prefix('='),
+            None => None,
+        };
+        if let Some(set) = set {
+            let key = set.split('=').next().unwrap_or_default().trim();
+            if ["tls", "auth"]
+                .iter()
+                .any(|k| key == *k || key.starts_with(&format!("{k}.")))
+            {
+                return Some(set);
+            }
+        }
+    }
+    None
 }
 
 /// A spicepod that reads every dataset of `upstream` by the same name, as a
@@ -2740,7 +2797,7 @@ steps: [{ start: {} }]
             "`role: server` runs an ordinary runtime in front of the upstream"
         );
         let spicepod: Value = yaml::from_str(
-            &sidecar_spicepod(spec, &context, &json!({}), None, false).expect("spicepod"),
+            &sidecar_spicepod(spec, &context, &json!({}), None, false, &[]).expect("spicepod"),
         )
         .expect("YAML");
         assert_eq!(
@@ -2754,8 +2811,15 @@ steps: [{ start: {} }]
                 "runtime": { "caching": { "sql_results": { "enabled": false } } },
             })
         );
-        let err = sidecar_spicepod(spec, &json!({ "instance": {} }), &json!({}), None, false)
-            .expect_err("no port");
+        let err = sidecar_spicepod(
+            spec,
+            &json!({ "instance": {} }),
+            &json!({}),
+            None,
+            false,
+            &[],
+        )
+        .expect_err("no port");
         assert!(
             err.to_string()
                 .contains("unknown placeholder '${instance.flight_port}'"),
@@ -2777,18 +2841,19 @@ steps: [{ start: {} }]
             &pod(json!({ "tls": { "enabled": true } })),
             None,
             false,
+            &[],
         )
         .expect_err("TLS in the upstream's spicepod is refused");
         assert!(format!("{tls:#}").contains("serves TLS"), "{tls:#}");
         let auth = pod(json!({ "auth": { "api-key": { "enabled": true, "keys": ["k"] } } }));
-        let refused = sidecar_spicepod(&spec, &context, &auth, None, false)
+        let refused = sidecar_spicepod(&spec, &context, &auth, None, false, &[])
             .expect_err("auth without a key is refused");
         assert!(
             format!("{refused:#}").contains("`runtime.auth.api-key`"),
             "{refused:#}"
         );
         let default_on = pod(json!({ "auth": { "api_key": { "keys": ["k"] } } }));
-        sidecar_spicepod(&spec, &context, &default_on, None, false)
+        sidecar_spicepod(&spec, &context, &default_on, None, false, &[])
             .expect_err("an API key is enabled unless it says otherwise");
         // What `spiced` serves without TLS or a key is mirrored as is.
         for runtime in [
@@ -2796,10 +2861,39 @@ steps: [{ start: {} }]
             json!({ "auth": {} }),
             json!({ "auth": { "api-key": { "enabled": false, "keys": [] } } }),
         ] {
-            sidecar_spicepod(&spec, &context, &pod(runtime.clone()), None, false)
+            sidecar_spicepod(&spec, &context, &pod(runtime.clone()), None, false, &[])
                 .unwrap_or_else(|e| panic!("{runtime} needs neither TLS nor a key: {e:#}"));
         }
-        let made = sidecar_spicepod(&spec, &context, &auth, Some("k"), false)
+        // `spiced` turns TLS on from its arguments too, and `--set-runtime`
+        // changes what the spicepod says.
+        let plain = pod(json!({ "tls": { "enabled": false } }));
+        let args = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
+        for (given, refusal) in [
+            (args(&["--tls-enabled", "true"]), "serves TLS"),
+            (args(&["--tls-enabled=true"]), "serves TLS"),
+            (
+                args(&["--set-runtime", "tls.enabled=true"]),
+                "override `tls.enabled=true`",
+            ),
+            (
+                args(&["--set-runtime=auth.api-key.enabled=true"]),
+                "override `auth.api-key.enabled=true`",
+            ),
+        ] {
+            let err = sidecar_spicepod(&spec, &context, &plain, None, false, &given)
+                .expect_err("refused");
+            assert!(format!("{err:#}").contains(refusal), "{given:?}: {err:#}");
+        }
+        for given in [
+            args(&["--tls-enabled", "false"]),
+            args(&["--tls-enabled", "true", "--tls-enabled", "false"]),
+            args(&["--set-runtime", "results_cache.enabled=false"]),
+            args(&["--set-runtime", "tlsx=1"]),
+        ] {
+            sidecar_spicepod(&spec, &context, &plain, None, false, &given)
+                .unwrap_or_else(|e| panic!("{given:?} leaves the upstream plain: {e:#}"));
+        }
+        let made = sidecar_spicepod(&spec, &context, &auth, Some("k"), false, &[])
             .expect("auth with the runner's key is mirrored");
         assert!(made.contains("spiceai_api_key: k"), "{made}");
     }
@@ -2818,7 +2912,7 @@ steps: [{ start: {} }]
             ],
         });
         let spicepod: Value = yaml::from_str(
-            &sidecar_spicepod(&spec, &context, &upstream, Some("k"), false).expect("spicepod"),
+            &sidecar_spicepod(&spec, &context, &upstream, Some("k"), false, &[]).expect("spicepod"),
         )
         .expect("YAML");
         let endpoint = "http://127.0.0.1:50061";
@@ -2845,7 +2939,8 @@ steps: [{ start: {} }]
                 "the upstream's spicepod has no datasets",
             ),
         ] {
-            let err = sidecar_spicepod(&spec, &context, &upstream, None, tls).expect_err("refused");
+            let err =
+                sidecar_spicepod(&spec, &context, &upstream, None, tls, &[]).expect_err("refused");
             assert!(err.to_string().contains(message), "{err}");
         }
     }
