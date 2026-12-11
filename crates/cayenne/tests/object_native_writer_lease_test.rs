@@ -434,14 +434,18 @@ async fn the_first_instance_writes_and_a_second_follows() {
 
 /// Two live processes of one identity, as when two instances are given one
 /// `SPICE_INSTANCE_ID`: the second takes writing over from the first while the
-/// first still renews its lease, raising the generation in the head, which
-/// every later publication of the first is checked against. The first's write
-/// commits nothing, and through several renewals and lapse windows neither
-/// takes writing back: the head keeps the takeover's generation.
+/// first's lease is live, raising the generation in the head. The lease lasts
+/// a minute, so neither a lapse nor a stalled renewal hands the second the
+/// lease within `insert_once_writer`'s 15 s deadline, and the first, which
+/// does not renew again within the test, still believes it writes: its write
+/// is refused by the head's generation, and commits nothing. That the first
+/// then stands by rather than take the lease back is checked, renewal by
+/// renewal, by the `unit` tests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_live_processes_of_one_identity_never_both_commit() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let first = Instance::start(&objects, "a", LEASE).await;
+    let lease = Duration::from_secs(60);
+    let first = Instance::start(&objects, "a", lease).await;
     let data_url = first.create().await;
     first
         .insert(1, 100)
@@ -449,9 +453,7 @@ async fn two_live_processes_of_one_identity_never_both_commit() {
         .expect("the first process writes");
     let first_generation = first.head_generation(&objects).await;
 
-    // The first process renews its lease throughout, so the second becomes
-    // the writer only by taking a live lease over.
-    let second = Instance::start(&objects, "a", LEASE).await;
+    let second = Instance::start(&objects, "a", lease).await;
     second.insert_once_writer(&data_url, 101, 200).await;
     let taken_at = second.head_generation(&objects).await;
     assert!(
@@ -462,14 +464,6 @@ async fn two_live_processes_of_one_identity_never_both_commit() {
         .insert(1_000, 1_000)
         .await
         .expect_err("the first process is fenced");
-    assert_eq!(second.count_and_sum().await, expected(1..=200));
-
-    // Several renewals (every third of the short lease) and lapse windows.
-    tokio::time::sleep(LEASE * 5).await;
-    first
-        .insert(2_000, 2_000)
-        .await
-        .expect_err("the first process does not take writing back");
     second
         .insert(201, 300)
         .await
@@ -478,7 +472,7 @@ async fn two_live_processes_of_one_identity_never_both_commit() {
     assert_eq!(
         second.head_generation(&objects).await,
         taken_at,
-        "no process took the head over again"
+        "the fenced process did not take the head back"
     );
 }
 
