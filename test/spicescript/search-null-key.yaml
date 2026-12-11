@@ -1,0 +1,235 @@
+name: search-null-key
+duration: 4s
+description: >
+  Search finds a row whose `row_id` has a NULL component as it finds any other
+  row: the NULL is part of the row's key. text_search returns the row with its
+  columns, rrf fuses it into one row whichever searches found it, a chunked or
+  multi-vector search returns it with its own columns, and /v1/search names it
+  in `primary_key` with `null` and merges its matches into one result with its
+  own columns. Rows that do not hold the term stay out of a keyword search.
+  Every expected answer comes from the fixture rows.
+
+sources:
+  src: { kind: files }
+
+variants:
+  file: cayenne-file
+  memory: cayenne-memory
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: search-null-key
+  embeddings:
+    - from: model2vec:minishlab/potion-base-2M
+      name: potion
+  datasets:
+    # A composite key whose first component is NULL in rows 2, 4 and 5. `tag` is in no index,
+    # so a search that returns it reads the row from the dataset.
+    - from: 'file:${sources.src.path}/docs.json'
+      name: keyed
+      params: { file_format: json, json_format: jsonl }
+      acceleration: { enabled: true }
+      columns:
+        - name: answer
+          full_text_search: { enabled: true, row_id: [question, id] }
+    # The same rows with a vector index as well, so /v1/search fuses two searches.
+    - from: 'file:${sources.src.path}/docs.json'
+      name: hybrid
+      params: { file_format: json, json_format: jsonl }
+      acceleration: { enabled: true }
+      columns:
+        - name: answer
+          full_text_search: { enabled: true, row_id: [question, id] }
+          embeddings: [{ from: potion, row_id: [question, id] }]
+    # A one-column key that is NULL in one row.
+    - from: 'file:${sources.src.path}/single.json'
+      name: single
+      params: { file_format: json, json_format: jsonl }
+      acceleration: { enabled: true }
+      columns:
+        - name: answer
+          full_text_search: { enabled: true, row_id: [question] }
+          embeddings: [{ from: potion, row_id: [question] }]
+    # Each answer split into several embedded chunks.
+    - from: 'file:${sources.src.path}/long.json'
+      name: chunked
+      params: { file_format: json, json_format: jsonl }
+      acceleration: { enabled: true }
+      columns:
+        - name: answer
+          full_text_search: { enabled: true, row_id: [question, id] }
+          embeddings:
+            - { from: potion, row_id: [question, id], chunking: { enabled: true, target_chunk_size: 8, overlap_size: 0 } }
+    # Three keyword searches, one per column. Rows 1, 2 and 3 each miss a different one, so
+    # whichever search /v1/search fuses first, a row whose key has a NULL is found only by the
+    # later two and joins on the key the earlier searches carried.
+    - from: 'file:${sources.src.path}/triple.json'
+      name: triple
+      params: { file_format: json, json_format: jsonl }
+      acceleration: { enabled: true }
+      columns:
+        - name: answer
+          full_text_search: { enabled: true, row_id: [question, id] }
+        - name: note
+          full_text_search: { enabled: true, row_id: [question, id] }
+        - name: title
+          full_text_search: { enabled: true, row_id: [question, id] }
+    # A list column, one embedding per element.
+    - from: 'file:${sources.src.path}/listed.json'
+      name: listed
+      params: { file_format: json, json_format: jsonl }
+      acceleration: { enabled: true }
+      columns:
+        - name: tags
+          embeddings: [{ from: potion, row_id: [question, id] }]
+
+steps:
+  - source-exec:
+      src: |
+        docs.json: |
+          {"id": 0, "question": "q0", "tag": "t0", "answer": "shared answer zero"}
+          {"id": 1, "question": "q1", "tag": "t1", "answer": "shared answer one"}
+          {"id": 2, "question": null, "tag": "t2", "answer": "shared answer two"}
+          {"id": 3, "question": "q3", "tag": "t3", "answer": "other text three"}
+          {"id": 4, "question": null, "tag": "t4", "answer": "other text four"}
+          {"id": 5, "question": null, "tag": "t5", "answer": "shared answer five"}
+        single.json: |
+          {"id": 0, "question": "q0", "tag": "t0", "answer": "shared zero"}
+          {"id": 1, "question": null, "tag": "t1", "answer": "shared one"}
+          {"id": 2, "question": "q2", "tag": "t2", "answer": "other two"}
+        long.json: |
+          {"id": 0, "question": "q0", "tag": "t0", "answer": "shared answer zero, written long enough that the chunker has to split it into several separate pieces"}
+          {"id": 1, "question": "q1", "tag": "t1", "answer": "shared answer one, written long enough that the chunker has to split it into several separate pieces"}
+          {"id": 2, "question": null, "tag": "t2", "answer": "shared answer two, written long enough that the chunker has to split it into several separate pieces"}
+          {"id": 3, "question": "q3", "tag": "t3", "answer": "other text three, written long enough that the chunker has to split it into several separate pieces"}
+          {"id": 4, "question": null, "tag": "t4", "answer": "other text four, written long enough that the chunker has to split it into several separate pieces"}
+          {"id": 5, "question": null, "tag": "t5", "answer": "shared answer five, written long enough that the chunker has to split it into several separate pieces"}
+        triple.json: |
+          {"id": 0, "question": "q0", "tag": "t0", "answer": "shared answer zero", "note": "shared note zero", "title": "shared title zero"}
+          {"id": 1, "question": null, "tag": "t1", "answer": "plain answer one", "note": "shared note one", "title": "shared title one"}
+          {"id": 2, "question": null, "tag": "t2", "answer": "shared answer two", "note": "plain note two", "title": "shared title two"}
+          {"id": 3, "question": null, "tag": "t3", "answer": "shared answer three", "note": "shared note three", "title": "plain title three"}
+          {"id": 4, "question": null, "tag": "t4", "answer": "plain answer four", "note": "plain note four", "title": "shared title four"}
+          {"id": 5, "question": "q5", "tag": "t5", "answer": "plain answer five", "note": "plain note five", "title": "plain title five"}
+        listed.json: |
+          {"id": 0, "question": "q0", "tag": "t0", "tags": ["shared answer zero", "filler zero"]}
+          {"id": 1, "question": "q1", "tag": "t1", "tags": ["shared answer one", "filler one"]}
+          {"id": 2, "question": null, "tag": "t2", "tags": ["shared answer two", "filler two"]}
+          {"id": 3, "question": "q3", "tag": "t3", "tags": ["other text three", "filler three"]}
+          {"id": 4, "question": null, "tag": "t4", "tags": ["other text four", "filler four"]}
+          {"id": 5, "question": null, "tag": "t5", "tags": ["shared answer five", "filler five"]}
+  - start: { ready-timeout: 300s }
+
+  # A keyword search returns every row whose answer holds 'shared', NULL key component or
+  # not, with its own `tag`, and no other row.
+  - query: SELECT id, question, tag FROM text_search(keyed, 'shared')
+    expect: { rows: [[0, q0, t0], [1, q1, t1], [2, null, t2], [5, null, t5]] }
+  - query: SELECT id, question, tag FROM text_search(hybrid, 'shared')
+    expect: { rows: [[0, q0, t0], [1, q1, t1], [2, null, t2], [5, null, t5]] }
+  - query: SELECT id, question, tag FROM text_search(single, 'shared')
+    expect: { rows: [[0, q0, t0], [1, null, t1]] }
+  - query: SELECT id, question, tag FROM text_search(chunked, 'shared')
+    expect: { rows: [[0, q0, t0], [1, q1, t1], [2, null, t2], [5, null, t5]] }
+
+  # rrf fuses the keyword and vector results into one row per document. With rrf's default
+  # k = 60, a document both searches find scores at least 2/(60 + 6), and one that only one
+  # search finds at most 1/(60 + 1), so the rows above 1/61 are the ones that hold 'shared'.
+  - query: SELECT id, question, tag FROM rrf(text_search(single, 'shared'), vector_search(single, 'shared'))
+    expect: { rows: [[0, q0, t0], [1, null, t1], [2, q2, t2]] }
+  - query: >-
+      SELECT id, question FROM rrf(text_search(single, 'shared'), vector_search(single, 'shared'))
+      WHERE _fused_score > 1.0 / 61
+    expect: { rows: [[0, q0], [1, null]] }
+  - query: SELECT id, question, tag FROM rrf(text_search(hybrid, 'shared'), vector_search(hybrid, 'shared'))
+    expect: { rows: [[0, q0, t0], [1, q1, t1], [2, null, t2], [3, q3, t3], [4, null, t4], [5, null, t5]] }
+  - query: >-
+      SELECT id, question FROM rrf(text_search(hybrid, 'shared'), vector_search(hybrid, 'shared'))
+      WHERE _fused_score > 1.0 / 61
+    expect: { rows: [[0, q0], [1, q1], [2, null], [5, null]] }
+
+  # rrf over three searches returns each row that holds the term once, with its own `tag`.
+  - query: >-
+      SELECT id, question, tag FROM rrf(text_search(triple, 'shared', answer), text_search(triple, 'shared', note),
+      text_search(triple, 'shared', title))
+    expect: { rows: [[0, q0, t0], [1, null, t1], [2, null, t2], [3, null, t3], [4, null, t4]] }
+
+  # A chunked vector search returns every row once, with its own `tag` and a chunk of its
+  # own answer.
+  - query: SELECT id, question, tag, strpos(answer, _value) > 0 FROM vector_search(chunked, 'shared')
+    expect: { rows: [[0, q0, t0, true], [1, q1, t1, true], [2, null, t2, true], [3, q3, t3, true], [4, null, t4, true], [5, null, t5, true]] }
+  # A search over a list column returns every row once, with its own `tag`, and one of its own
+  # elements as the match; so does one with several queries.
+  - query: SELECT id, question, tag, array_has(tags, _value) FROM vector_search(listed, 'shared')
+    expect: { rows: [[0, q0, t0, true], [1, q1, t1, true], [2, null, t2, true], [3, q3, t3, true], [4, null, t4, true], [5, null, t5, true]] }
+  - query: SELECT id, question, tag, array_has(tags, _value) FROM vector_search(listed, ['shared', 'filler'], tags, 10)
+    expect: { rows: [[0, q0, t0, true], [1, q1, t1, true], [2, null, t2, true], [3, q3, t3, true], [4, null, t4, true], [5, null, t5, true]] }
+
+  # /v1/search on the keyword index alone: the four rows, and the two whose key has a NULL
+  # component name it with `null`. Each result holds its own match and its own `tag`.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["keyed"], "text": "shared", "limit": 100, "additional_columns": ["tag"]}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /results, length: 4 }
+        - { pointer: /results/*/primary_key/question, type: 'null', count: 2 }
+        - { pointer: /results/*/primary_key/question, type: string, count: 2 }
+        - { pointer: /results/*/primary_key/id, type: integer, count: 4 }
+        - { pointer: /results/*/data/tag, type: string, count: 4 }
+      body-matches:
+        - '"matches":\{"answer":\["shared answer two"\]\},"data":\{"tag":"t2"\},"primary_key":\{"question":null,"id":2\}'
+        - '"matches":\{"answer":\["shared answer five"\]\},"data":\{"tag":"t5"\},"primary_key":\{"question":null,"id":5\}'
+  # A hybrid search: the vector search ranks all six rows and the keyword search finds four.
+  # Each row is one result with its own `tag`, and each of the four holds both its matches.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["hybrid"], "text": "shared", "limit": 100, "additional_columns": ["tag"]}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /results, length: 6 }
+        - { pointer: /results/*/matches/answer, length: 2, count: 4 }
+        - { pointer: /results/*/matches/answer, length: 1, count: 2 }
+        - { pointer: /results/*/primary_key/question, type: 'null', count: 3 }
+        - { pointer: /results/*/data/tag, type: string, count: 6 }
+      body-matches:
+        - '"matches":\{"answer":\["shared answer two","shared answer two"\]\},"data":\{"tag":"t2"\},"primary_key":\{"question":null,"id":2\}'
+        - '"matches":\{"answer":\["shared answer five","shared answer five"\]\},"data":\{"tag":"t5"\},"primary_key":\{"question":null,"id":5\}'
+        - '"matches":\{"answer":\["other text four"\]\},"data":\{"tag":"t4"\},"primary_key":\{"question":null,"id":4\}'
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["single"], "text": "shared", "limit": 100, "additional_columns": ["tag"]}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /results, length: 3 }
+        - { pointer: /results/*/matches/answer, length: 2, count: 2 }
+        - { pointer: /results/*/matches/answer, length: 1, count: 1 }
+        - { pointer: /results/*/primary_key/question, type: 'null', count: 1 }
+        - { pointer: /results/*/data/tag, type: string, count: 3 }
+      body-matches:
+        - '"matches":\{"answer":\["shared one","shared one"\]\},"data":\{"tag":"t1"\},"primary_key":\{"question":null\}'
+  # Over chunks, each row is still one result with its own `tag`; its keyword match is its own
+  # whole answer.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["chunked"], "text": "shared", "limit": 100, "additional_columns": ["tag"]}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /results, length: 6 }
+        - { pointer: /results/*/matches/answer, length: 2, count: 4 }
+        - { pointer: /results/*/matches/answer, length: 1, count: 2 }
+        - { pointer: /results/*/matches/answer/*, type: string, count: 10 }
+        - { pointer: /results/*/data/tag, type: string, count: 6 }
+      body-matches:
+        - '"matches":\{"answer":\["[^"]+","shared answer two, written [^"]+"\]\},"data":\{"tag":"t2"\},"primary_key":\{"question":null,"id":2\}'
+        - '"matches":\{"answer":\["[^"]+","shared answer five, written [^"]+"\]\},"data":\{"tag":"t5"\},"primary_key":\{"question":null,"id":5\}'
+  # Three searches: each row that holds the term is one result, with the matches of every
+  # search that found it and its own `tag`.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["triple"], "text": "shared", "limit": 100, "additional_columns": ["tag"]}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /results, length: 5 }
+        - { pointer: /results/*/primary_key/question, type: 'null', count: 4 }
+      body-matches:
+        - '"matches":\{"answer":\["shared answer zero"\],"note":\["shared note zero"\],"title":\["shared title zero"\]\},"data":\{"tag":"t0"\},"primary_key":\{"question":"q0","id":0\}'
+        - '"matches":\{"note":\["shared note one"\],"title":\["shared title one"\]\},"data":\{"tag":"t1"\},"primary_key":\{"question":null,"id":1\}'
+        - '"matches":\{"answer":\["shared answer two"\],"title":\["shared title two"\]\},"data":\{"tag":"t2"\},"primary_key":\{"question":null,"id":2\}'
+        - '"matches":\{"answer":\["shared answer three"\],"note":\["shared note three"\]\},"data":\{"tag":"t3"\},"primary_key":\{"question":null,"id":3\}'
+        - '"matches":\{"title":\["shared title four"\]\},"data":\{"tag":"t4"\},"primary_key":\{"question":null,"id":4\}'

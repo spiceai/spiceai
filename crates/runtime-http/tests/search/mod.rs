@@ -702,9 +702,9 @@ fn normalize_search_response(mut json: Value) -> String {
     if let Some(duration) = json.get_mut("duration_ms") {
         *duration = json!("duration_ms_val");
     }
-    // JSON object members are unordered, and some of a result's objects (`data`, `matches`)
-    // come out of a per-row hash map. Sort every object's keys before the tie-break below
-    // compares them, so equal scores order the same way in every run.
+    // JSON object members are unordered, so sort every object's keys before the tie-break below
+    // compares them: equal scores then order the same way whatever order the server writes a
+    // result's members in.
     sort_json_keys(&mut json);
     if let Some(matches) = json.get_mut("results").and_then(|m| m.as_array_mut()) {
         // To avoid inconsistent snapshots when scores are equal (common when using RRF),
@@ -755,6 +755,65 @@ fn normalize_search_response(mut json: Value) -> String {
     sort_json_keys(&mut json);
 
     serde_json::to_string_pretty(&json).unwrap_or_default()
+}
+
+// JSON object members are unordered, so results with equal scores must come out of the
+// normalizer in the same order whatever order the response lists each `primary_key`'s members in.
+// The ids and questions sort in opposite orders, so a tie-break that reads the members as written
+// gives a different order for a different member order.
+#[test]
+fn normalized_search_tie_order_ignores_primary_key_member_order() {
+    let result = |id: u64, question: &str, id_first: bool| -> String {
+        let primary_key = if id_first {
+            format!(r#"{{"id":{id},"question":"{question}"}}"#)
+        } else {
+            format!(r#"{{"question":"{question}","id":{id}}}"#)
+        };
+        format!(
+            r#"{{"_score":0.5,"dataset":"qs","matches":{{"answer":["a{id}"]}},"primary_key":{primary_key}}}"#
+        )
+    };
+
+    // Every member order for each result, with the results in either order.
+    let mut normalized = std::collections::BTreeSet::new();
+    for first_id_first in [true, false] {
+        for second_id_first in [true, false] {
+            let first = result(821, "a question", first_id_first);
+            let second = result(449, "z question", second_id_first);
+            for results in [format!("{first},{second}"), format!("{second},{first}")] {
+                let response: Value =
+                    serde_json::from_str(&format!(r#"{{"duration_ms":1,"results":[{results}]}}"#))
+                        .expect("response is valid JSON");
+                normalized.insert(normalize_search_response(response));
+            }
+        }
+    }
+
+    assert_eq!(
+        normalized.len(),
+        1,
+        "the tie order depends on the primary_key member order: {normalized:#?}"
+    );
+    let response: Value =
+        serde_json::from_str(normalized.first().expect("one normalized response"))
+            .expect("normalized response is valid JSON");
+    let keys: Vec<(Value, Value)> = response["results"]
+        .as_array()
+        .expect("normalized response has a results array")
+        .iter()
+        .map(|result| {
+            (
+                result["primary_key"]["id"].clone(),
+                result["_score"].clone(),
+            )
+        })
+        .collect();
+    // Ties order by primary key, descending, comparing the key's members by name (`id` first);
+    // each score is written with two decimals.
+    assert_eq!(
+        keys,
+        vec![(json!(821), json!("0.50")), (json!(449), json!("0.50"))]
+    );
 }
 
 pub async fn start_app(app: App) -> Result<Config, anyhow::Error> {
