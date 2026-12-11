@@ -68,6 +68,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::config::ConfigOptions;
 use datafusion::logical_expr::expr::{Alias, Cast, TryCast};
+use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::sql::parser::{CopyToSource, Statement as DFStatement};
@@ -94,9 +95,19 @@ impl ExactFloatLiteralDecimalCast {
 impl AnalyzerRule for ExactFloatLiteralDecimalCast {
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
         plan.transform_up_with_subqueries(|plan| {
-            // Top down, so a cast sees its literal's spelling before the literal
-            // itself is visited and has the spelling removed.
-            plan.map_expressions(|expr| expr.transform_down(|expr| Ok(rewrite_expr(expr))))
+            // Rewriting `CAST(1.5 AS DECIMAL(18, 2))` into a decimal literal
+            // changes the expression's derived name (`Float64(1.5)` becomes
+            // `Decimal128(1.50,18,2)`). An unaliased projection, aggregate or
+            // window expression names its output column, so restore the name
+            // or the analyzer's schema check fails the query.
+            let name_preserver = NamePreserver::new(&plan);
+            plan.map_expressions(|expr| {
+                let saved_name = name_preserver.save(&expr);
+                // Top down, so a cast sees its literal's spelling before the
+                // literal itself is visited and has the spelling removed.
+                expr.transform_down(|expr| Ok(rewrite_expr(expr)))
+                    .map(|transformed| transformed.update_data(|expr| saved_name.restore(expr)))
+            })
         })
         .map(|transformed| transformed.data)
     }
@@ -1024,5 +1035,149 @@ mod tests {
                 assert_eq!(count, 1, "$1 = {value}, scale {scale}");
             }
         }
+    }
+
+    /// Runs `sql` against a table `t(id)` holding 1 and 2, planned the way the
+    /// runtime plans SQL, with or without this rule. Returns the output field
+    /// names and the rows rendered as strings.
+    async fn run_with_t(sql: &str, exact: bool) -> (Vec<String>, Vec<Vec<String>>) {
+        use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )
+        .expect("valid batch");
+        let ctx = SessionContext::new();
+        if exact {
+            ctx.add_analyzer_rule(Arc::new(ExactFloatLiteralDecimalCast::new()));
+        }
+        ctx.register_batch("t", batch).expect("register");
+        let state = ctx.state();
+        let statement = state
+            .sql_to_statement(sql, &datafusion::common::config::Dialect::PostgreSQL)
+            .expect("parse");
+        let spellings = FloatLiteralSpellings::collect(&statement);
+        let plan = spellings
+            .retain(state.statement_to_plan(statement).await.expect("plan"))
+            .expect("retain");
+        let df = ctx.execute_logical_plan(plan).await.expect(sql);
+        let names = df
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        let batches = df.collect().await.expect(sql);
+        let options = FormatOptions::default();
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let formatters: Vec<_> = batch
+                .columns()
+                .iter()
+                .map(|column| ArrayFormatter::try_new(column, &options).expect("formatter"))
+                .collect();
+            for row in 0..batch.num_rows() {
+                rows.push(
+                    formatters
+                        .iter()
+                        .map(|formatter| formatter.value(row).to_string())
+                        .collect(),
+                );
+            }
+        }
+        (names, rows)
+    }
+
+    fn rows(rows: &[&[&str]]) -> Vec<Vec<String>> {
+        rows.iter()
+            .map(|row| row.iter().map(ToString::to_string).collect())
+            .collect()
+    }
+
+    /// An unaliased cast names its output column. Rewriting it into a decimal
+    /// literal must not rename the column, or the analyzer's schema check
+    /// fails the query with "difference in schemas".
+    #[tokio::test]
+    async fn an_unaliased_projected_cast_keeps_its_column_name() {
+        for (sql, expected) in [
+            ("SELECT CAST(1.5 AS DECIMAL(18, 2))", rows(&[&["1.50"]])),
+            (
+                "SELECT CAST(1.5 AS DECIMAL(18, 2)) AS d",
+                rows(&[&["1.50"]]),
+            ),
+            (
+                "SELECT id, CAST(0.05 AS DECIMAL(5, 2)) FROM t ORDER BY id",
+                rows(&[&["1", "0.05"], &["2", "0.05"]]),
+            ),
+            (
+                "SELECT CAST(1.5 AS DECIMAL(18, 2)) + CAST(0.5 AS DECIMAL(18, 2))",
+                rows(&[&["2.00"]]),
+            ),
+            (
+                "SELECT id, CAST(1.5 AS DECIMAL(18, 2)) * id FROM t ORDER BY id",
+                rows(&[&["1", "1.50"], &["2", "3.00"]]),
+            ),
+            ("SELECT TRY_CAST(1.5 AS DECIMAL(18, 2))", rows(&[&["1.50"]])),
+            (
+                "SELECT CAST(1.5 AS DECIMAL(18, 2)), CAST(0.25 AS DECIMAL(10, 2))",
+                rows(&[&["1.50", "0.25"]]),
+            ),
+            (
+                "SELECT id FROM t WHERE CAST(id AS DECIMAL(5, 2)) > CAST(1.5 AS DECIMAL(5, 2))",
+                rows(&[&["2"]]),
+            ),
+            (
+                "SELECT * FROM (SELECT id, CAST(0.05 AS DECIMAL(5, 2)) FROM t) s ORDER BY id",
+                rows(&[&["1", "0.05"], &["2", "0.05"]]),
+            ),
+            (
+                "WITH c AS (SELECT CAST(1.5 AS DECIMAL(18, 2)) AS v) SELECT v, CAST(0.05 AS DECIMAL(5, 2)) FROM c",
+                rows(&[&["1.50", "0.05"]]),
+            ),
+            (
+                "SELECT id FROM t WHERE id IN (SELECT CAST(1.5 AS DECIMAL(18, 2)) + id - 0.5 FROM t)",
+                rows(&[&["2"]]),
+            ),
+            (
+                "SELECT sum(CAST(1.5 AS DECIMAL(18, 2))) FROM t",
+                rows(&[&["3.00"]]),
+            ),
+            (
+                "SELECT id, count(CAST(0.05 AS DECIMAL(5, 2))) FROM t GROUP BY id ORDER BY id",
+                rows(&[&["1", "1"], &["2", "1"]]),
+            ),
+            (
+                "SELECT id, sum(CAST(1.5 AS DECIMAL(18, 2))) OVER (ORDER BY id) FROM t ORDER BY id",
+                rows(&[&["1", "1.50"], &["2", "3.00"]]),
+            ),
+            ("VALUES (CAST(1.5 AS DECIMAL(18, 2)))", rows(&[&["1.50"]])),
+        ] {
+            let (names, actual) = run_with_t(sql, true).await;
+            assert_eq!(actual, expected, "{sql}");
+            // The rewrite is invisible: the output columns are named as
+            // DataFusion names them without the rule.
+            let (plain_names, _) = run_with_t(sql, false).await;
+            assert_eq!(names, plain_names, "{sql}");
+        }
+    }
+
+    /// A literal whose token the `f64` cannot recover (`retain` marks it) keeps
+    /// its exact value and its column name in an unaliased projection.
+    #[tokio::test]
+    async fn an_unaliased_projected_long_literal_cast_keeps_its_column_name() {
+        let sql = "SELECT CAST(4.0700000000000003 AS DECIMAL(38, 17)), \
+                   id, CAST(4.0700000000000003 AS DECIMAL(38, 17)) + 1 FROM t ORDER BY id";
+        let (names, actual) = run_with_t(sql, true).await;
+        assert_eq!(
+            actual,
+            rows(&[
+                &["4.07000000000000030", "1", "5.07000000000000030"],
+                &["4.07000000000000030", "2", "5.07000000000000030"],
+            ])
+        );
+        let (plain_names, _) = run_with_t(sql, false).await;
+        assert_eq!(names, plain_names);
     }
 }
