@@ -1154,11 +1154,18 @@ table reload. The table first commits everything it buffered
 and the source replays from its last acknowledged position. A full rewrite in
 flight belongs to the table being replaced, whose outcome the cancel marked
 unknown; the rewrite checks that mark under the listing fence before it commits
-(`table.rs::rewrite_current_snapshot_holding_bounded`), so `Cancel` ends it
-without committing. Each run must reach `cancel during a full rewrite`, and the
-replay harness asserts the engine's rewrite then returns without committing
+(`table.rs::rewrite_current_snapshot_holding_bounded`), so a `Cancel` that
+lands before that check ends it without committing. Each run must reach
+`cancel during a full rewrite`, and the replay harness asserts the engine's
+rewrite then returns without committing
 (`mem_tier_model_replay_cancel_during_full_rewrite` goes red with that check
-removed). `Cancel` and
+removed). A cancel that lands after the check, while the rewrite holds the
+fence on its way to its catalog commit, lets the rewrite commit: that schedule
+is the model's `FullRewrite` then `Cancel`, and
+`mem_tier_model_replay_cancel_after_the_rewrites_outcome_check` replays it with
+the cancel parked between the check and the commit, also with the replacement
+table opened while the old rewrite is still paused, against the model's live
+reads, recovered rows and catalog. `Cancel` and
 `Crash` draw on one shared budget, because each ends with the same reload from
 committed state. That narrows the default runs, which allow one of the two per
 history: a cancel followed by a crash is explored only by the deep runs, whose

@@ -3488,6 +3488,12 @@ pub struct CayenneTableProvider {
     /// never read. Consumed on first fire.
     #[cfg(test)]
     test_pre_rewrite_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after a full rewrite finds every earlier commit's
+    /// outcome known, under the listing fence and before its catalog commit,
+    /// so a test can make an outcome unknown after the check. Consumed on
+    /// first fire.
+    #[cfg(test)]
+    test_post_rewrite_outcome_check_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired within an admitted write, so a test can take the
     /// table over while the write runs: within an `UPDATE` before it reads
     /// the rows it rewrites, and within a `MERGE` into the table between its
@@ -15529,6 +15535,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_post_rewrite_outcome_check_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_admitted_write_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_detached_publish_hook: Arc::new(ParkingMutex::new(None)),
@@ -18413,6 +18421,10 @@ impl CayenneTableProvider {
             ),
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::clone(&self.test_pre_rewrite_commit_hook),
+            #[cfg(test)]
+            test_post_rewrite_outcome_check_hook: Arc::clone(
+                &self.test_post_rewrite_outcome_check_hook,
+            ),
             #[cfg(test)]
             test_admitted_write_hook: Arc::clone(&self.test_admitted_write_hook),
             #[cfg(test)]
@@ -34300,6 +34312,13 @@ impl CayenneTableProvider {
                     CompactionOutcome::AbortedConcurrentChange,
                 );
                 return Ok(false);
+            }
+            #[cfg(test)]
+            {
+                let hook = self.test_post_rewrite_outcome_check_hook.lock().take();
+                if let Some(hook) = hook {
+                    hook().await;
+                }
             }
             let cold_cap = self.cold_tombstone_prune_cap().await;
             let outcome = CommitOutcomeGuard::arm(self);

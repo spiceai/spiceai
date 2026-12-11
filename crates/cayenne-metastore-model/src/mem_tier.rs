@@ -981,7 +981,9 @@ impl Model for Protocol {
                 // which the cancel marked as not knowing its outcome: the
                 // rewrite checks that mark under the listing fence before it
                 // commits, so it ends without committing
-                // (table.rs::rewrite_current_snapshot_holding_bounded).
+                // (table.rs::rewrite_current_snapshot_holding_bounded). A
+                // cancel that lands after that check lets the rewrite commit,
+                // which is `FullRewrite` then `Cancel` here.
                 next.cancelled_rewrite = next.rewrite.take().is_some();
                 // An apply interleaved with that rewrite counts only for a
                 // rewrite that commits.
