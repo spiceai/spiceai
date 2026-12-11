@@ -117,7 +117,13 @@ impl Storage {
                     };
                     for entry in entries {
                         let entry = entry?;
-                        let meta = entry.metadata()?;
+                        // Reclamation can delete an entry between the
+                        // directory read and this call; it is then not stored.
+                        let meta = match entry.metadata() {
+                            Ok(meta) => meta,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e.into()),
+                        };
                         if meta.is_dir() {
                             pending.push(entry.path());
                         } else {
