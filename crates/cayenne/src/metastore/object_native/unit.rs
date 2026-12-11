@@ -272,6 +272,7 @@ impl Units {
             member_leases: Mutex::new(BTreeMap::new()),
             shared,
             member_held_elsewhere: AtomicBool::new(false),
+            lease_unavailable: AtomicBool::new(false),
             members: Mutex::new(Vec::new()),
             held: tokio::sync::Mutex::new(Held::default()),
             holder: Mutex::new(None),
@@ -666,6 +667,9 @@ pub(super) struct UnitLease {
     /// Whether another instance writes a member under its own lease, as last
     /// found, so the change is logged once.
     member_held_elsewhere: AtomicBool,
+    /// Whether a renewal failed to read or write the lease since the lease
+    /// last read, so a replica logs a failure once until it reads again.
+    lease_unavailable: AtomicBool,
     members: Mutex<Vec<Weak<Domain>>>,
     held: tokio::sync::Mutex<Held>,
     /// The instance that held the lease when it was last read.
@@ -679,6 +683,37 @@ pub(super) struct UnitLease {
     /// holds is renewed, on the boot clock, read without waiting for a
     /// renewal in flight.
     deadline: Mutex<Option<u64>>,
+}
+
+/// What to check when the writer lease cannot be reached.
+const CHECK_THE_STATE_LOCATION: &str = "Check that `runtime.state.location` is reachable with the credentials in `runtime.state.params`. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate";
+
+/// Why `subject` could not open: it could not read or write its writer lease.
+fn writer_lease_unavailable_on_open_message(
+    subject: &str,
+    cause: &dyn std::fmt::Display,
+) -> String {
+    format!(
+        "{subject} could not read or write its writer lease in the state location, so it cannot load. {CHECK_THE_STATE_LOCATION} Cause: {cause}"
+    )
+}
+
+/// Why `subject` could not renew or read its writer lease in the background, by what that
+/// stops: `holds` when this instance holds the lease.
+fn writer_lease_unavailable_message(
+    subject: &str,
+    holds: bool,
+    cause: &dyn std::fmt::Display,
+) -> String {
+    if holds {
+        format!(
+            "{subject} could not renew its writer lease in the state location, so this instance stops writing once the lease lapses, and another instance may take over. {CHECK_THE_STATE_LOCATION} Cause: {cause}"
+        )
+    } else {
+        format!(
+            "{subject} could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops. {CHECK_THE_STATE_LOCATION} Cause: {cause}"
+        )
+    }
 }
 
 /// What reading the lease found.
@@ -778,13 +813,11 @@ impl UnitLease {
                 |previous| self.next_generation(previous, also),
             )
             .await
-            .map_err(|error| CatalogError::InvalidOperation {
-                message: format!(
-                    "{} could not read or write its writer lease:",
-                    self.subject()
-                ),
+            .map_err(|error| CatalogError::WriterLeaseUnavailable {
+                message: writer_lease_unavailable_on_open_message(&self.subject(), &error),
                 source: Box::new(error),
             })?;
+        self.lease_unavailable.store(false, Ordering::Release);
         self.log_duplicate_identity(&role, previous_version.as_ref());
         let valid_until_boot_ns = started_boot_ns.map_or(0, |started| {
             holder_deadline_boot_ns(started, self.lease.duration())
@@ -1347,14 +1380,28 @@ impl UnitLease {
         if self.units.upgrade().is_none_or(|units| units.closing()) || self.declined() {
             return;
         }
+        let holds = held.generation != 0;
         let found = match self.find(&mut held, None).await {
             Ok(found) => found,
             Err(error) => {
                 // Each member's writes close at the lease's deadline by
                 // themselves, so a writer that cannot renew sends no data
                 // write once another instance could take over; its commits
-                // are fenced by the head.
-                tracing::warn!("{error}");
+                // are fenced by the head. A replica's failure stops nothing
+                // it does now, so it is logged once until the lease reads
+                // again; a holder's every failure brings the lapse closer.
+                let message = match &error {
+                    CatalogError::WriterLeaseUnavailable { source, .. } => {
+                        writer_lease_unavailable_message(&self.subject(), holds, source)
+                    }
+                    other => other.to_string(),
+                };
+                let repeated = !holds && self.lease_unavailable.swap(true, Ordering::AcqRel);
+                if repeated {
+                    tracing::debug!("{message}");
+                } else {
+                    tracing::warn!("{message}");
+                }
                 return;
             }
         };
@@ -1636,6 +1683,32 @@ fn holder_deadline_boot_ns(started_boot_ns: u64, duration: std::time::Duration) 
 #[cfg(test)]
 mod tests {
     use super::HandoffRequest;
+
+    /// A failure to reach the writer lease says what this instance cannot do meanwhile, by
+    /// whether it holds the lease, without calling it an invalid operation.
+    #[test]
+    fn writer_lease_unavailable_message_says_what_stops() {
+        let cause = "Failed to read the lease at writer.json: Generic S3 error: connection refused";
+        let check = "Check that `runtime.state.location` is reachable with the credentials in `runtime.state.params`. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate";
+        assert_eq!(
+            super::writer_lease_unavailable_message("Dataset 'orders' (cayenne)", true, &cause),
+            format!(
+                "Dataset 'orders' (cayenne) could not renew its writer lease in the state location, so this instance stops writing once the lease lapses, and another instance may take over. {check} Cause: {cause}"
+            )
+        );
+        assert_eq!(
+            super::writer_lease_unavailable_message("Dataset 'orders' (cayenne)", false, &cause),
+            format!(
+                "Dataset 'orders' (cayenne) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops. {check} Cause: {cause}"
+            )
+        );
+        assert_eq!(
+            super::writer_lease_unavailable_on_open_message("Dataset 'orders' (cayenne)", &cause),
+            format!(
+                "Dataset 'orders' (cayenne) could not read or write its writer lease in the state location, so it cannot load. {check} Cause: {cause}"
+            )
+        );
+    }
 
     #[test]
     fn lease_holder_deadline_includes_rate_margin() {
