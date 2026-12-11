@@ -405,7 +405,10 @@ pub enum Acquired {
     /// wrote is treated as another holder's ([`Plan::Standby`] /
     /// [`Plan::TakeOver`]), not a renewal.
     Renewed { by_other_process: bool },
-    /// The previous holder let the lease lapse.
+    /// The previous holder let the lease lapse, handed it to this holder, or
+    /// is a previous run of this holder's instance whose lease this process
+    /// took over at its first sight ([`plan_as`]; `unrenewed_for` is then how
+    /// long it was seen unchanged, often zero).
     TookOver {
         holder: Option<String>,
         unrenewed_for: Duration,
@@ -526,7 +529,10 @@ type SeenKey = (String, Arc<str>, String);
 /// later in the process for a lease decided on before (a dataset reopened)
 /// does not take it over again. Keyed by the holder's process too, as one OS
 /// process names one, so a test that runs two holders' processes in one OS
-/// process sees each as its own.
+/// process sees each as its own. An entry is a few strings per lease path the
+/// process ever decided on, one per dataset or consumer unit it opened, and
+/// is kept for the life of the process: removing it when a dataset closes
+/// would let a reopen take the lease over again.
 static SEEN_IN_PROCESS: std::sync::LazyLock<Mutex<HashSet<SeenKey>>> =
     std::sync::LazyLock::new(Mutex::default);
 
@@ -1225,7 +1231,7 @@ mod tests {
     /// On its process's first sight, a holder whose writes the generation
     /// fences takes over a live lease that a previous run of its instance
     /// left, rather than wait for it to lapse (#17298); on any later sight it
-    /// stands by as before. A lease handed to another instance, or another
+    /// stands by. A lease handed to another instance, or another
     /// instance's live lease, is left alone even on first sight.
     #[test]
     fn a_first_sight_of_our_identitys_lease_takes_it_over_at_once() {
@@ -1809,7 +1815,7 @@ mod tests {
         ));
         assert_eq!(stored(&store).await.holder_process, "restart-test-run-2");
 
-        // A holder without the option waits for the lapse, as before.
+        // A holder without the option waits for the lapse.
         let unfenced = Lease::new(
             holder_process("a", "restart-test-run-3"),
             Duration::from_secs(30),

@@ -420,7 +420,16 @@ impl Model for Protocol {
             generation: 1,
             pos: 0,
         };
-        let mut instances = vec![Instance::default(); self.instances];
+        // In the `dup` runs every other instance starts as a new process of
+        // the holder's identity, whose first sight of the live lease lets it
+        // take the lease over, as a duplicate started beside it does.
+        let mut instances = vec![
+            Instance {
+                restarted: self.has("restart-dup"),
+                ..Instance::default()
+            };
+            self.instances
+        ];
         instances[0] = Instance {
             epoch: 1,
             left: DURATION,

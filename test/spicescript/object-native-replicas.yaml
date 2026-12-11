@@ -242,7 +242,7 @@ steps:
   # B must not take writing `orders` while A is alive. spicescript gives each
   # instance its own `SPICE_INSTANCE_ID`, so this covers distinct identities
   # only; two live processes sharing one identity are covered by the Cayenne
-  # test `two_live_processes_of_one_identity_do_not_both_write`. Only
+  # test `two_live_processes_of_one_identity_never_both_commit`. Only
   # `orders` is checked: the balancing below hands B four other units from
   # live A, and those handoffs log the same phrase, so a balancing round that
   # overlaps this step must not fail it. B never takes `orders` (see below).
