@@ -1376,4 +1376,211 @@ mod tests {
             "CREATE TABLE opens it as `auto` on key deletes: (records position deletes, is auto)"
         );
     }
+
+    /// Opens `public/orders` through the check every load of a catalog table goes
+    /// through, with data-file digests on. A catalog has no parameter for them.
+    async fn open_with_digests(
+        provider: &CayenneCatalogProvider,
+    ) -> Result<crate::CayenneTableProvider, crate::provider::Error> {
+        let mut metadata = provider
+            .catalog
+            .get_table("public/orders")
+            .await
+            .expect("the stored table");
+        metadata.vortex_config.data_file_digests = true;
+        super::open_catalog_table(
+            &provider.catalog,
+            &provider.runtime_env,
+            "public/orders",
+            &metadata,
+        )
+        .await
+    }
+
+    /// A table a Cayenne catalog reloads goes through the same open-time check of
+    /// its data files as an accelerated dataset: a data file whose bytes changed
+    /// but whose size did not is damage, so the table is not served with silently
+    /// wrong rows.
+    #[tokio::test]
+    async fn a_catalog_table_with_a_same_size_damaged_data_file_is_not_loaded() {
+        use std::sync::Arc;
+
+        use arrow::array::{Int64Array, RecordBatch, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use data_components::RefreshableCatalogProvider;
+        use datafusion::catalog::{CatalogProvider, TableProvider};
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::runtime_env::RuntimeEnv;
+        use datafusion::logical_expr::dml::InsertOp;
+        use datafusion::prelude::SessionContext;
+
+        use crate::metadata::{CreateTableOptions, VortexConfig};
+
+        let base = tempfile::tempdir().expect("temp dir");
+        let open_catalog = async || {
+            CayenneCatalogProvider::try_new(
+                config(&base.path().to_string_lossy()),
+                Arc::new(RuntimeEnv::default()),
+                data_components::catalog_filter::TableSelector::select_all(),
+            )
+            .await
+            .expect("open the catalog")
+        };
+
+        let provider = open_catalog().await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Utf8, true),
+        ]));
+        provider
+            .metadata_catalog()
+            .create_table(CreateTableOptions {
+                table_name: "public/orders".to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: provider.data_base_path().to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    compaction_background_interval_ms: 0,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create the table");
+
+        let table = open_with_digests(&provider)
+            .await
+            .expect("the table loads before any damage");
+        let ids: Vec<i64> = (0..20_000).collect();
+        let values: Vec<String> = ids.iter().map(|id| format!("value-{id:012}")).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(values)),
+            ],
+        )
+        .expect("rows");
+        let ctx = SessionContext::new();
+        let input = MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)
+            .expect("input");
+        let insert = table
+            .insert_into(&ctx.state(), input, InsertOp::Append)
+            .await
+            .expect("plan the insert");
+        datafusion::physical_plan::collect(insert, ctx.task_ctx())
+            .await
+            .expect("insert");
+
+        let metadata = provider
+            .metadata_catalog()
+            .get_table("public/orders")
+            .await
+            .expect("the stored table");
+        // The post-write maintenance records the files in the manifest.
+        table
+            .flush_pending_maintenance()
+            .await
+            .expect("record the files");
+        let files = provider
+            .metadata_catalog()
+            .get_snapshot_files(&metadata.table_id, &metadata.current_snapshot_id)
+            .await
+            .expect("the recorded files");
+        assert!(!files.is_empty(), "the insert records its data files");
+        assert!(
+            files.iter().all(|file| file.digest.is_some()),
+            "every recorded file has a digest: {files:?}"
+        );
+        let path = std::path::PathBuf::from(&metadata.path)
+            .join(&metadata.table_id)
+            .join(&metadata.current_snapshot_id)
+            .join(&files[0].file_path);
+        drop(table);
+        drop(provider);
+
+        // A restart with the files intact loads the table.
+        let provider = open_catalog().await;
+        open_with_digests(&provider)
+            .await
+            .expect("an undamaged table opens");
+        provider.refresh().await.expect("refresh");
+        assert!(
+            provider
+                .schema("public")
+                .expect("the namespace")
+                .table_exist("orders"),
+            "an undamaged table is loaded"
+        );
+        drop(provider);
+
+        // Flip 4 KiB in the middle of the file, keeping its size.
+        let mut bytes = std::fs::read(&path).expect("read the file");
+        let size = bytes.len();
+        let start = size / 3;
+        for byte in &mut bytes[start..(start + 4096).min(size)] {
+            *byte ^= 0xFF;
+        }
+        std::fs::write(&path, &bytes).expect("damage the file");
+        assert_eq!(
+            std::fs::metadata(&path).expect("stat the file").len(),
+            u64::try_from(size).expect("small size")
+        );
+
+        // The restart finds the damage and does not serve the table.
+        let provider = open_catalog().await;
+        let error = open_with_digests(&provider)
+            .await
+            .map(|_| ())
+            .expect_err("the damaged table does not open");
+        assert!(
+            error
+                .to_string()
+                .contains("do not match the content digest"),
+            "{error}"
+        );
+        provider.refresh().await.expect("refresh");
+        let namespace = provider.schema("public").expect("the namespace");
+        assert!(
+            !namespace.table_exist("orders"),
+            "a table with a same-size damaged data file is not loaded"
+        );
+
+        // `CREATE TABLE IF NOT EXISTS` re-registers an existing table it finds
+        // missing from the schema; it refuses the damaged one too.
+        #[cfg(feature = "partition-table-provider")]
+        {
+            use crate::ddl::operations::{CreateTableParams, create_table};
+            let error = create_table(
+                CreateTableParams {
+                    table_name: "orders".to_string(),
+                    schema_name: "public".to_string(),
+                    catalog_name: "cayenne".to_string(),
+                    arrow_schema: Arc::clone(&schema),
+                    primary_key: vec![],
+                    partition_expr_sql: None,
+                    cluster_by: vec![],
+                    if_not_exists: true,
+                    like_source_table: None,
+                    ctx: None,
+                },
+                &provider,
+                Arc::new(RuntimeEnv::default()),
+            )
+            .await
+            .expect_err("re-registering a damaged table is refused");
+            assert!(error.to_string().contains("is not loaded"), "{error}");
+            assert!(!namespace.table_exist("orders"));
+            assert!(
+                namespace
+                    .table("orders")
+                    .await
+                    .expect("look up the table")
+                    .is_none(),
+                "a query naming the table does not load it either"
+            );
+        }
+    }
 }

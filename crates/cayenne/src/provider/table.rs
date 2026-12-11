@@ -24331,9 +24331,9 @@ impl CayenneTableProvider {
     }
 
     /// Whether this table records a content digest for each data file it
-    /// publishes: always with `integrity_checksums` on, and by default for a
-    /// table whose data files sit in a local snapshot directory, where opening
-    /// the table verifies them (see
+    /// publishes: always with `integrity_checksums` on, and with
+    /// `data_file_digests` on for a table whose data files sit in a local
+    /// snapshot directory, where opening the table verifies them (see
     /// [`crate::metadata::VortexConfig::data_file_digests`]). Computing a digest
     /// reads the file back, so an object-store table does it only on request.
     pub(crate) fn records_data_file_digests(&self) -> bool {
@@ -62883,10 +62883,16 @@ mod tests {
             vortex_config: VortexConfig {
                 inline_max_rows: 0,
                 compaction_background_interval_ms: 3_600_000,
+                data_file_digests: true,
                 ..VortexConfig::default()
             },
         };
         let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .with_context(CayenneContext::new(
+                &options.vortex_config,
+                ctx.runtime_env(),
+                &options.table_name,
+            ))
             .create(options)
             .await
             .expect("table created");
