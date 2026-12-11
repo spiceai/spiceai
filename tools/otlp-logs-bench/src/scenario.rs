@@ -1,0 +1,3417 @@
+/*
+Copyright 2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! Cluster scenario driver (`otlp-logs-bench scenario`) for long-running OTLP log ingest,
+//! concurrent log-analytics SQL queries, freshness probes, and OTLP metrics export against an
+//! external Spice runtime (e.g. Kubernetes `log-ingest-query` soak runs).
+
+use crate::corpus::ChunkEntry;
+use crate::generator::now_unix_nanos;
+use anyhow::{Context, Result};
+use clap::Parser;
+use futures::TryStreamExt;
+use object_store::aws::AmazonS3Builder;
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, ObjectStoreExt};
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value};
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+use opentelemetry_proto::tonic::metrics::v1::{
+    AggregationTemporality, Gauge, Histogram as OtlpHistogram, HistogramDataPoint, Metric,
+    NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, metric, number_data_point,
+};
+use opentelemetry_proto::tonic::resource::v1::Resource;
+use prost::Message;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::JoinSet;
+use tonic::codec::CompressionEncoding;
+use tonic::metadata::MetadataValue;
+use tonic::transport::{Channel, Endpoint};
+
+/// Explicit latency histogram bucket bounds in milliseconds, matching Prometheus `histogram_quantile`.
+const LATENCY_BOUNDS_MS: &[f64] = &[
+    1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0,
+    60000.0,
+];
+
+const MAX_GRPC_MSG_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Parser)]
+pub struct ScenarioArgs {
+    /// Spice OTLP gRPC endpoint (`host:port` or `http(s)://host:port`).
+    #[arg(long, env = "SPICE_FLIGHT_ENDPOINT", default_value = "127.0.0.1:50051")]
+    pub flight_endpoint: String,
+
+    /// Spice HTTP endpoint URL.
+    #[arg(
+        long,
+        env = "SPICE_HTTP_ENDPOINT",
+        default_value = "http://127.0.0.1:8090"
+    )]
+    pub http_endpoint: String,
+
+    /// OTLP/HTTP metrics collector endpoint (empty disables push).
+    #[arg(long, env = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", default_value = "")]
+    pub otel_metrics_endpoint: String,
+
+    /// Unique run identifier attached to replayed logs and OTLP metrics.
+    #[arg(long, env = "RUN_ID", default_value = "local")]
+    pub run_id: String,
+
+    /// Scenario configuration name (e.g. `recommended`, `baseline`).
+    #[arg(long, env = "SCENARIO_CONFIG", default_value = "recommended")]
+    pub config: String,
+
+    /// Load profile (`full` or `smoke`).
+    #[arg(long, env = "PROFILE", default_value = "full")]
+    pub profile: String,
+
+    /// GitHub Actions run ID label.
+    #[arg(long, env = "GITHUB_RUN_ID", default_value = "unknown")]
+    pub github_run_id: String,
+
+    /// GitHub Actions run attempt label.
+    #[arg(long, env = "GITHUB_RUN_ATTEMPT", default_value = "1")]
+    pub github_run_attempt: String,
+
+    /// GitHub ref label.
+    #[arg(long, env = "GITHUB_REF_LABEL", default_value = "local")]
+    pub github_ref: String,
+
+    /// Git SHA label.
+    #[arg(
+        long,
+        env = "GIT_SHA",
+        default_value = "0000000000000000000000000000000000000000"
+    )]
+    pub git_sha: String,
+
+    /// Resolved Spice runtime version label.
+    #[arg(long, env = "INSTANCE_VERSION", default_value = "unknown")]
+    pub version: String,
+
+    /// Runtime build variant label (e.g. `jemalloc`).
+    #[arg(long, env = "SCENARIO_VARIANT", default_value = "jemalloc")]
+    pub variant: String,
+
+    /// Workflow trigger label.
+    #[arg(long, env = "TRIGGER", default_value = "manual")]
+    pub trigger: String,
+
+    /// Number of standard Spice units (e.g. replicas).
+    #[arg(long, default_value_t = 1.0)]
+    pub units: f64,
+
+    /// CPU cores per standard unit.
+    #[arg(long, default_value_t = 16.0)]
+    pub unit_cores: f64,
+
+    /// Memory GiB per standard unit.
+    #[arg(long, default_value_t = 48.0)]
+    pub unit_memory_gib: f64,
+
+    /// Concurrent OTLP gRPC ingest workers.
+    #[arg(long, default_value_t = 16)]
+    pub ingest_workers: usize,
+
+    /// Pooled OTLP gRPC HTTP/2 channels.
+    #[arg(long, default_value_t = 4)]
+    pub grpc_conns: usize,
+
+    /// Duration of each adaptive ramp step in seconds.
+    #[arg(long, default_value_t = 60)]
+    pub ramp_step_seconds: u64,
+
+    /// Duration of the sustained soak phase in seconds.
+    #[arg(long, default_value_t = 3600)]
+    pub soak_seconds: u64,
+
+    /// Comma-separated adaptive ramp target rates in raw MiB/s.
+    #[arg(
+        long,
+        env = "RAMP_STEPS_MIB",
+        default_value = "5,10,20,40,75,125,200,300,450,650,900,1200,1600,2000,2500"
+    )]
+    pub ramp_steps_mib: String,
+
+    /// Steady concurrent SQL query rate (queries/s).
+    #[arg(long, default_value_t = 2.0)]
+    pub query_qps: f64,
+
+    /// Maximum concurrent in-flight SQL queries.
+    #[arg(long, default_value_t = 8)]
+    pub max_query_in_flight: usize,
+
+    /// Per-query HTTP timeout in seconds.
+    #[arg(long, default_value_t = 60)]
+    pub query_timeout_seconds: u64,
+
+    /// Interval between freshness probes in seconds (`0` disables probes).
+    #[arg(long, default_value_t = 5)]
+    pub freshness_interval_seconds: u64,
+
+    /// Maximum wait for a freshness probe record to become queryable in seconds.
+    #[arg(long, default_value_t = 30)]
+    pub freshness_timeout_seconds: u64,
+
+    /// Ramp SLA ceiling for ingest error ratio.
+    #[arg(long, default_value_t = 0.005)]
+    pub max_ingest_error_ratio: f64,
+
+    /// Ramp SLA floor for achieved/offered ingest throughput ratio.
+    #[arg(long, default_value_t = 0.85)]
+    pub min_achieved_ratio: f64,
+
+    /// Ramp SLA ceiling for ingest write p99 (ms).
+    #[arg(long, default_value_t = 2000.0)]
+    pub max_ingest_p99_ms: f64,
+
+    /// Ramp SLA ceiling for concurrent log query p99 (ms).
+    #[arg(long, default_value_t = 5000.0)]
+    pub max_query_p99_ms: f64,
+
+    /// Ramp SLA ceiling for freshness latency p99 (ms).
+    #[arg(long, default_value_t = 10000.0)]
+    pub max_freshness_p99_ms: f64,
+
+    /// Output path for `headline.json`.
+    #[arg(long, env = "HEADLINE_PATH", default_value = "/results/headline.json")]
+    pub headline_path: PathBuf,
+
+    /// Output path for `summary.json`.
+    #[arg(long, env = "SUMMARY_PATH", default_value = "/results/summary.json")]
+    pub summary_path: PathBuf,
+
+    /// Local directory containing `manifest/chunks.jsonl` and `.otlp.zst` chunks.
+    #[arg(long, env = "CORPUS_DIR", default_value = "")]
+    pub corpus_dir: String,
+
+    /// RustFS/S3 endpoint URL for real log corpus chunks.
+    #[arg(long, env = "CORPUS_S3_ENDPOINT", default_value = "")]
+    pub corpus_s3_endpoint: String,
+
+    /// RustFS/S3 bucket name for real log corpus chunks.
+    #[arg(long, env = "CORPUS_S3_BUCKET", default_value = "")]
+    pub corpus_s3_bucket: String,
+
+    /// Optional S3 key prefix inside `--corpus-s3-bucket`.
+    #[arg(long, env = "CORPUS_S3_PREFIX", default_value = "")]
+    pub corpus_s3_prefix: String,
+
+    /// S3 region for corpus reads.
+    #[arg(long, env = "CORPUS_S3_REGION", default_value = "us-east-1")]
+    pub corpus_s3_region: String,
+
+    /// Maximum raw MiB to preload into the in-memory replay ring.
+    #[arg(long, default_value_t = 512)]
+    pub ring_mib: u64,
+
+    /// Allow synthetic logs when no corpus is provided (for local dev/CI self-tests only).
+    #[arg(long, default_value_t = false)]
+    pub synthetic_fallback: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ScenarioConfig {
+    args: ScenarioArgs,
+    ramp_steps_mib: Vec<f64>,
+    write_key: String,
+    read_key: String,
+    corpus_s3_access_key: String,
+    corpus_s3_secret_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RampStepResult {
+    step: usize,
+    offered_mib_per_sec: f64,
+    achieved_mib_per_sec: f64,
+    tb_per_day_per_unit: f64,
+    ingest_requests: u64,
+    ingest_errors: u64,
+    ingest_p99_ms: Option<f64>,
+    query_requests: u64,
+    query_errors: u64,
+    query_p99_ms: Option<f64>,
+    freshness_p99_ms: Option<f64>,
+    passed: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    breach_reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FamilySummary {
+    count: u64,
+    errors: u64,
+    p99_ms: Option<f64>,
+    max_ms: f64,
+    cache_hits: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct QuerySummary {
+    family: String,
+    count: u64,
+    errors: u64,
+    empty: u64,
+    cache_hits: u64,
+    p99_ms: Option<f64>,
+    max_ms: f64,
+    rows_min: Option<usize>,
+    rows_max: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct Headline {
+    run_id: String,
+    profile: String,
+    #[serde(skip_serializing_if = "is_false")]
+    cancelled: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    cancelled_phase: String,
+    units: f64,
+    unit_cores: f64,
+    unit_memory_gib: f64,
+    corpus_synthetic: bool,
+    corpus_chunks_loaded: usize,
+    corpus_ring_frames: usize,
+    corpus_ring_raw_bytes: u64,
+    corpus_sources: BTreeMap<String, usize>,
+    soak_duration_seconds: f64,
+    soak_offered_mib_per_sec: f64,
+    soak_achieved_mib_per_sec: f64,
+    tb_per_day_per_unit: f64,
+    mb_per_sec_per_core: f64,
+    soak_rows: u64,
+    soak_raw_bytes: u64,
+    soak_rows_per_second: f64,
+    ingest_p99_ms: Option<f64>,
+    ingest_errors: u64,
+    ingest_requests: u64,
+    query_requests: u64,
+    query_offered: u64,
+    query_dropped: u64,
+    query_achieved_qps: f64,
+    query_p99_ms: Option<f64>,
+    query_errors: u64,
+    query_cache_hits: u64,
+    freshness_samples: u64,
+    freshness_errors: u64,
+    freshness_p99_ms: Option<f64>,
+    ramp_ceiling_reached: bool,
+    ramp_steps: Vec<RampStepResult>,
+    families: BTreeMap<String, FamilySummary>,
+    queries: BTreeMap<String, QuerySummary>,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if signature"
+)]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone)]
+struct ReplayFrame {
+    template: ExportLogsServiceRequest,
+    rows: u64,
+    raw_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ScenarioCorpusRing {
+    frames: Vec<ReplayFrame>,
+    total_rows: u64,
+    total_raw_bytes: u64,
+    chunks_loaded: usize,
+    source_summary: BTreeMap<String, usize>,
+    services: Vec<String>,
+    high_terms: Vec<String>,
+    low_terms: Vec<String>,
+    synthetic: bool,
+}
+
+/// Runs the cluster scenario benchmark and returns `Ok(true)` if interrupted by `SIGTERM`/`SIGINT`
+/// after flushing partial metrics and writing `headline.json`/`summary.json`.
+pub async fn run_scenario(args: &ScenarioArgs) -> Result<bool> {
+    let ramp_steps_mib = parse_ramp_steps(&args.ramp_steps_mib)?;
+    let cfg = ScenarioConfig {
+        args: args.clone(),
+        ramp_steps_mib,
+        write_key: std::env::var("SPICE_WRITE_KEY").unwrap_or_default(),
+        read_key: std::env::var("SPICE_API_KEY").unwrap_or_default(),
+        corpus_s3_access_key: std::env::var("CORPUS_S3_ACCESS_KEY").unwrap_or_default(),
+        corpus_s3_secret_key: std::env::var("CORPUS_S3_SECRET_KEY").unwrap_or_default(),
+    };
+
+    let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+    #[expect(clippy::cast_precision_loss, reason = "display MiB fits in f64")]
+    let ring_mib = ring.total_raw_bytes as f64 / (1024.0 * 1024.0);
+    eprintln!(
+        "loaded corpus: synthetic={} chunks={} frames={} rows={} raw={ring_mib:.1} MiB services={}",
+        ring.synthetic,
+        ring.chunks_loaded,
+        ring.frames.len(),
+        ring.total_rows,
+        ring.services.len()
+    );
+
+    let cancel = Arc::new(CancelToken::new());
+    let signal_cancel = Arc::clone(&cancel);
+    tokio::spawn(async move {
+        wait_for_termination_signal().await;
+        signal_cancel.cancel();
+    });
+
+    let headline = run_benchmark(&cfg, &ring, Arc::clone(&cancel)).await?;
+
+    write_json_file(&cfg.args.headline_path, &headline)?;
+    write_json_file(&cfg.args.summary_path, &headline)?;
+
+    let status_suffix = if headline.cancelled {
+        format!(" [CANCELLED during {}]", headline.cancelled_phase)
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "RESULT: {:.1} GB/day per unit ({:.2} MB/s/core) | query_errors={} ingest_errors={} cache_hits={}{status_suffix}",
+        headline.tb_per_day_per_unit * 1000.0,
+        headline.mb_per_sec_per_core,
+        headline.query_errors,
+        headline.ingest_errors,
+        headline.query_cache_hits
+    );
+
+    Ok(headline.cancelled)
+}
+
+async fn wait_for_termination_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).ok();
+        let ctrl_c = tokio::signal::ctrl_c();
+        if let Some(ref mut sigterm) = term {
+            tokio::select! {
+                _ = sigterm.recv() => {}
+                _ = ctrl_c => {}
+            }
+        } else {
+            let _ = ctrl_c.await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+struct CancelToken {
+    flag: AtomicBool,
+    notify: Notify,
+}
+
+impl CancelToken {
+    fn new() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+
+    /// Sleeps for `dur` unless cancelled; returns `true` if the full duration elapsed.
+    async fn sleep(&self, dur: Duration) -> bool {
+        if dur.is_zero() {
+            return !self.is_cancelled();
+        }
+        tokio::select! {
+            () = self.cancelled() => false,
+            () = tokio::time::sleep(dur) => true,
+        }
+    }
+}
+
+struct ByteRateLimiter {
+    inner: Mutex<RateLimiterState>,
+}
+
+struct RateLimiterState {
+    bytes_per_sec: f64,
+    tokens: f64,
+    max_burst: f64,
+    last_refill: Instant,
+}
+
+impl ByteRateLimiter {
+    fn new(mib_per_sec: f64) -> Self {
+        let bps = mib_per_sec.max(0.1) * 1024.0 * 1024.0;
+        Self {
+            inner: Mutex::new(RateLimiterState {
+                bytes_per_sec: bps,
+                tokens: bps * 0.25,
+                max_burst: (bps * 0.5).max(4.0 * 1024.0 * 1024.0),
+                last_refill: Instant::now(),
+            }),
+        }
+    }
+
+    fn set_rate_mib(&self, mib_per_sec: f64) {
+        let bps = mib_per_sec.max(0.1) * 1024.0 * 1024.0;
+        let mut st = lock_unpoisoned(&self.inner);
+        st.bytes_per_sec = bps;
+        st.max_burst = (bps * 0.5).max(4.0 * 1024.0 * 1024.0);
+        if st.tokens > st.max_burst {
+            st.tokens = st.max_burst;
+        }
+    }
+
+    async fn wait(&self, cancel: &CancelToken, n_bytes: u64) -> bool {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "batch raw byte size fits in f64"
+        )]
+        let need = n_bytes as f64;
+        loop {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            let wait_secs = {
+                let mut st = lock_unpoisoned(&self.inner);
+                let now = Instant::now();
+                let elapsed = now.saturating_duration_since(st.last_refill).as_secs_f64();
+                if elapsed > 0.0 {
+                    st.tokens = (st.tokens + elapsed * st.bytes_per_sec).min(st.max_burst);
+                    st.last_refill = now;
+                }
+                if st.tokens >= need || st.tokens >= st.max_burst * 0.99 {
+                    st.tokens -= need;
+                    return true;
+                }
+                ((need - st.tokens) / st.bytes_per_sec).clamp(0.002, 0.25)
+            };
+            if !cancel.sleep(Duration::from_secs_f64(wait_secs)).await {
+                return false;
+            }
+        }
+    }
+}
+
+struct Histogram {
+    inner: Mutex<HistogramInner>,
+}
+
+struct HistogramInner {
+    buckets: Vec<u64>,
+    count: u64,
+    sum: f64,
+    max_val: f64,
+    samples: Vec<f64>,
+    max_keep: usize,
+    seen: u64,
+    rng: StdRng,
+}
+
+#[derive(Debug, Clone)]
+struct HistogramSnapshot {
+    count: u64,
+    sum: f64,
+    max: f64,
+    buckets: Vec<u64>,
+}
+
+impl Histogram {
+    fn new(max_keep: usize) -> Self {
+        let cap = if max_keep == 0 { 200_000 } else { max_keep };
+        Self {
+            inner: Mutex::new(HistogramInner {
+                buckets: vec![0; LATENCY_BOUNDS_MS.len() + 1],
+                count: 0,
+                sum: 0.0,
+                max_val: 0.0,
+                samples: Vec::new(),
+                max_keep: cap,
+                seen: 0,
+                rng: StdRng::seed_from_u64(0x5a17_c0de_9e37_79b9),
+            }),
+        }
+    }
+
+    fn observe(&self, v: f64) {
+        if !v.is_finite() || v < 0.0 {
+            return;
+        }
+        let mut inner = lock_unpoisoned(&self.inner);
+        inner.count += 1;
+        inner.sum += v;
+        if v > inner.max_val {
+            inner.max_val = v;
+        }
+        let idx = LATENCY_BOUNDS_MS.partition_point(|b| *b < v);
+        inner.buckets[idx] += 1;
+
+        inner.seen += 1;
+        let seen = inner.seen;
+        if inner.samples.len() < inner.max_keep {
+            inner.samples.push(v);
+        } else {
+            let slot = inner.rng.random_range(0..seen);
+            if let Ok(slot_idx) = usize::try_from(slot)
+                && slot_idx < inner.max_keep
+            {
+                inner.samples[slot_idx] = v;
+            }
+        }
+    }
+
+    fn snapshot(&self) -> HistogramSnapshot {
+        let inner = lock_unpoisoned(&self.inner);
+        HistogramSnapshot {
+            count: inner.count,
+            sum: inner.sum,
+            max: inner.max_val,
+            buckets: inner.buckets.clone(),
+        }
+    }
+
+    fn percentile(&self, q: f64) -> Option<f64> {
+        let mut samples = {
+            let inner = lock_unpoisoned(&self.inner);
+            if inner.samples.is_empty() {
+                return None;
+            }
+            inner.samples.clone()
+        };
+        samples.sort_by(f64::total_cmp);
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "percentile index fits in usize"
+        )]
+        let raw_idx = (q * samples.len() as f64).ceil().max(1.0) as usize - 1;
+        let idx = raw_idx.min(samples.len() - 1);
+        Some(samples[idx])
+    }
+}
+
+struct QueryStat {
+    family: &'static str,
+    hist: Histogram,
+    inner: Mutex<QueryStatCounters>,
+}
+
+#[derive(Default)]
+struct QueryStatCounters {
+    errors: u64,
+    empty: u64,
+    cache_hits: u64,
+    rows_min: Option<usize>,
+    rows_max: Option<usize>,
+}
+
+impl QueryStat {
+    fn new(family: &'static str) -> Self {
+        Self {
+            family,
+            hist: Histogram::new(50_000),
+            inner: Mutex::new(QueryStatCounters::default()),
+        }
+    }
+
+    fn record(&self, res: &QueryResult) {
+        let mut c = lock_unpoisoned(&self.inner);
+        if res.cache_hit {
+            c.cache_hits += 1;
+        }
+        if res.err.is_some() {
+            c.errors += 1;
+            return;
+        }
+        if res.rows == 0 {
+            c.empty += 1;
+        }
+        c.rows_min = Some(c.rows_min.map_or(res.rows, |m| m.min(res.rows)));
+        c.rows_max = Some(c.rows_max.map_or(res.rows, |m| m.max(res.rows)));
+        drop(c);
+        self.hist.observe(res.duration_ms);
+    }
+}
+
+struct WindowCounters {
+    inner: Mutex<WindowScalarCounters>,
+    ingest_hist: Histogram,
+    query_hist: Histogram,
+    freshness_hist: Histogram,
+    per_family: BTreeMap<&'static str, QueryStat>,
+    per_query: BTreeMap<&'static str, QueryStat>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct WindowScalarCounters {
+    raw_bytes: u64,
+    rows: u64,
+    ingest_ok: u64,
+    ingest_err: u64,
+    query_ok: u64,
+    query_err: u64,
+    query_dropped: u64,
+    query_offered: u64,
+    query_cache_hit: u64,
+    freshness_err: u64,
+}
+
+impl WindowCounters {
+    fn new() -> Self {
+        let mut per_family = BTreeMap::new();
+        for fam in ["count", "groupby", "fetch"] {
+            per_family.insert(fam, QueryStat::new(fam));
+        }
+        let mut per_query = BTreeMap::new();
+        for spec in SCENARIO_QUERY_MIX {
+            per_query.insert(spec.name, QueryStat::new(spec.family));
+        }
+        Self {
+            inner: Mutex::new(WindowScalarCounters::default()),
+            ingest_hist: Histogram::new(200_000),
+            query_hist: Histogram::new(200_000),
+            freshness_hist: Histogram::new(50_000),
+            per_family,
+            per_query,
+        }
+    }
+
+    fn record_ingest(&self, rows: u64, raw_bytes: u64, dur_ms: f64, ok: bool) {
+        {
+            let mut st = lock_unpoisoned(&self.inner);
+            if !ok {
+                st.ingest_err += 1;
+                return;
+            }
+            st.ingest_ok += 1;
+            st.rows += rows;
+            st.raw_bytes += raw_bytes;
+        }
+        self.ingest_hist.observe(dur_ms);
+    }
+
+    fn record_query_offered(&self) {
+        lock_unpoisoned(&self.inner).query_offered += 1;
+    }
+
+    fn record_query_dropped(&self) {
+        lock_unpoisoned(&self.inner).query_dropped += 1;
+    }
+
+    fn record_query(&self, spec: &QuerySpec, res: &QueryResult) {
+        {
+            let mut st = lock_unpoisoned(&self.inner);
+            if res.cache_hit {
+                st.query_cache_hit += 1;
+            }
+            if res.err.is_some() {
+                st.query_err += 1;
+            } else {
+                st.query_ok += 1;
+            }
+        }
+        if res.err.is_none() {
+            self.query_hist.observe(res.duration_ms);
+        }
+        if let Some(fam) = self.per_family.get(spec.family) {
+            fam.record(res);
+        }
+        if let Some(qs) = self.per_query.get(spec.name) {
+            qs.record(res);
+        }
+    }
+
+    fn record_freshness(&self, dur_ms: f64, ok: bool) {
+        if !ok {
+            lock_unpoisoned(&self.inner).freshness_err += 1;
+            return;
+        }
+        self.freshness_hist.observe(dur_ms);
+    }
+
+    fn scalars(&self) -> WindowScalarCounters {
+        *lock_unpoisoned(&self.inner)
+    }
+}
+
+struct ActiveWindow {
+    cur: RwLock<Arc<WindowCounters>>,
+}
+
+impl ActiveWindow {
+    fn new() -> Self {
+        Self {
+            cur: RwLock::new(Arc::new(WindowCounters::new())),
+        }
+    }
+
+    fn swap(&self, next: Arc<WindowCounters>) -> Arc<WindowCounters> {
+        let mut guard = self
+            .cur
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::replace(&mut *guard, next)
+    }
+
+    fn get(&self) -> Arc<WindowCounters> {
+        let guard = self
+            .cur
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(&guard)
+    }
+}
+
+struct MetricsRegistry {
+    start_time_ns: u64,
+    resource_attrs: BTreeMap<String, String>,
+    units: f64,
+    unit_cores: f64,
+    state: Mutex<MetricsState>,
+    ingest_hist_ramp: Histogram,
+    ingest_hist_soak: Histogram,
+    freshness_hist_ramp: Histogram,
+    freshness_hist_soak: Histogram,
+    query_hists: BTreeMap<(&'static str, &'static str), Histogram>,
+}
+
+struct MetricsState {
+    phase_name: &'static str,
+    phase_num: f64,
+    offered_mib_per_sec: f64,
+    achieved_mib_per_sec: f64,
+    tb_per_day_per_unit: f64,
+    soak_tb_per_day: f64,
+    mb_per_sec_per_core: f64,
+    has_soak_tb: bool,
+    soak_cancelled: bool,
+    raw_bytes: PhaseCounters,
+    rows: PhaseCounters,
+    ingest_ok: PhaseCounters,
+    ingest_err: PhaseCounters,
+    query_ok: PhaseCounters,
+    query_err: PhaseCounters,
+    query_cache: PhaseCounters,
+    query_dropped: PhaseCounters,
+    freshness_err: PhaseCounters,
+}
+
+#[derive(Default, Clone, Copy)]
+struct PhaseCounters {
+    ramp: u64,
+    soak: u64,
+}
+
+impl PhaseCounters {
+    fn add(&mut self, phase: &str, delta: u64) {
+        if phase == "soak" {
+            self.soak += delta;
+        } else {
+            self.ramp += delta;
+        }
+    }
+
+    fn get(self, phase: &str) -> u64 {
+        if phase == "soak" {
+            self.soak
+        } else {
+            self.ramp
+        }
+    }
+}
+
+impl MetricsRegistry {
+    fn new(resource_attrs: BTreeMap<String, String>, units: f64, unit_cores: f64) -> Self {
+        let mut query_hists = BTreeMap::new();
+        for phase in ["ramp", "soak"] {
+            let cap = if phase == "soak" { 100_000 } else { 50_000 };
+            for fam in ["count", "groupby", "fetch"] {
+                query_hists.insert((phase, fam), Histogram::new(cap));
+            }
+        }
+        Self {
+            start_time_ns: now_unix_nanos(),
+            resource_attrs,
+            units: units.max(1e-6),
+            unit_cores: unit_cores.max(1e-6),
+            state: Mutex::new(MetricsState {
+                phase_name: "ramp",
+                phase_num: 0.0,
+                offered_mib_per_sec: 0.0,
+                achieved_mib_per_sec: 0.0,
+                tb_per_day_per_unit: 0.0,
+                soak_tb_per_day: 0.0,
+                mb_per_sec_per_core: 0.0,
+                has_soak_tb: false,
+                soak_cancelled: false,
+                raw_bytes: PhaseCounters::default(),
+                rows: PhaseCounters::default(),
+                ingest_ok: PhaseCounters::default(),
+                ingest_err: PhaseCounters::default(),
+                query_ok: PhaseCounters::default(),
+                query_err: PhaseCounters::default(),
+                query_cache: PhaseCounters::default(),
+                query_dropped: PhaseCounters::default(),
+                freshness_err: PhaseCounters::default(),
+            }),
+            ingest_hist_ramp: Histogram::new(100_000),
+            ingest_hist_soak: Histogram::new(200_000),
+            freshness_hist_ramp: Histogram::new(50_000),
+            freshness_hist_soak: Histogram::new(50_000),
+            query_hists,
+        }
+    }
+
+    fn set_phase(&self, phase: &'static str) {
+        let mut st = lock_unpoisoned(&self.state);
+        st.phase_name = phase;
+        st.phase_num = if phase == "soak" { 1.0 } else { 0.0 };
+    }
+
+    fn phase(&self) -> &'static str {
+        lock_unpoisoned(&self.state).phase_name
+    }
+
+    fn set_cancelled(&self, cancelled: bool) {
+        lock_unpoisoned(&self.state).soak_cancelled = cancelled;
+    }
+
+    fn update_rates(&self, offered_mib: f64, achieved_mib: f64, mark_soak_headline: bool) {
+        let mut st = lock_unpoisoned(&self.state);
+        st.offered_mib_per_sec = offered_mib;
+        st.achieved_mib_per_sec = achieved_mib;
+        let raw_bps = achieved_mib * 1024.0 * 1024.0;
+        st.tb_per_day_per_unit = (raw_bps * 86_400.0) / 1e12 / self.units;
+        st.mb_per_sec_per_core = (raw_bps / 1e6) / (self.units * self.unit_cores);
+        if mark_soak_headline {
+            st.soak_tb_per_day = st.tb_per_day_per_unit;
+            st.has_soak_tb = true;
+        }
+    }
+
+    fn record_ingest(&self, phase: &str, rows: u64, raw_bytes: u64, dur_ms: f64, ok: bool) {
+        {
+            let mut st = lock_unpoisoned(&self.state);
+            if !ok {
+                st.ingest_err.add(phase, 1);
+                return;
+            }
+            st.ingest_ok.add(phase, 1);
+            st.rows.add(phase, rows);
+            st.raw_bytes.add(phase, raw_bytes);
+        }
+        if phase == "soak" {
+            self.ingest_hist_soak.observe(dur_ms);
+        } else {
+            self.ingest_hist_ramp.observe(dur_ms);
+        }
+    }
+
+    fn record_query(&self, phase: &'static str, family: &'static str, res: &QueryResult) {
+        {
+            let mut st = lock_unpoisoned(&self.state);
+            if res.cache_hit {
+                st.query_cache.add(phase, 1);
+            }
+            if res.err.is_some() {
+                st.query_err.add(phase, 1);
+                return;
+            }
+            st.query_ok.add(phase, 1);
+        }
+        if let Some(h) = self.query_hists.get(&(phase, family)) {
+            h.observe(res.duration_ms);
+        }
+    }
+
+    fn record_query_dropped(&self, phase: &str) {
+        lock_unpoisoned(&self.state).query_dropped.add(phase, 1);
+    }
+
+    fn record_freshness(&self, phase: &str, dur_ms: f64, ok: bool) {
+        if !ok {
+            lock_unpoisoned(&self.state).freshness_err.add(phase, 1);
+            return;
+        }
+        if phase == "soak" {
+            self.freshness_hist_soak.observe(dur_ms);
+        } else {
+            self.freshness_hist_ramp.observe(dur_ms);
+        }
+    }
+
+    fn build_otlp_request(&self, now_ns: u64) -> ExportMetricsServiceRequest {
+        let (
+            phase,
+            phase_num,
+            offered,
+            achieved,
+            tb_day,
+            soak_tb,
+            has_soak_tb,
+            soak_cancelled,
+            mb_core,
+            raw_bytes,
+            rows,
+            in_err,
+            q_err,
+            q_cache,
+            q_drop,
+            f_err,
+        ) = {
+            let st = lock_unpoisoned(&self.state);
+            (
+                st.phase_name,
+                st.phase_num,
+                st.offered_mib_per_sec,
+                st.achieved_mib_per_sec,
+                st.tb_per_day_per_unit,
+                st.soak_tb_per_day,
+                st.has_soak_tb,
+                st.soak_cancelled,
+                st.mb_per_sec_per_core,
+                st.raw_bytes,
+                st.rows,
+                st.ingest_err,
+                st.query_err,
+                st.query_cache,
+                st.query_dropped,
+                st.freshness_err,
+            )
+        };
+
+        let phase_attr = vec![kv_str("phase", phase)];
+        let in_hists = [
+            ("ramp", self.ingest_hist_ramp.snapshot()),
+            ("soak", self.ingest_hist_soak.snapshot()),
+        ];
+        let f_hists = [
+            ("ramp", self.freshness_hist_ramp.snapshot()),
+            ("soak", self.freshness_hist_soak.snapshot()),
+        ];
+
+        let mut metrics = vec![
+            gauge_metric(
+                "log_ingest_query_tb_per_day_per_unit",
+                tb_day,
+                now_ns,
+                phase_attr.clone(),
+            ),
+            gauge_metric(
+                "log_ingest_query_mb_per_sec_per_core",
+                mb_core,
+                now_ns,
+                phase_attr.clone(),
+            ),
+            gauge_metric(
+                "log_ingest_query_offered_mib_per_sec",
+                offered,
+                now_ns,
+                phase_attr.clone(),
+            ),
+            gauge_metric(
+                "log_ingest_query_achieved_mib_per_sec",
+                achieved,
+                now_ns,
+                phase_attr,
+            ),
+            gauge_metric("log_ingest_query_phase", phase_num, now_ns, Vec::new()),
+            sum_phase_metric(
+                "log_ingest_query_raw_bytes_total",
+                raw_bytes,
+                self.start_time_ns,
+                now_ns,
+            ),
+            sum_phase_metric(
+                "log_ingest_query_rows_total",
+                rows,
+                self.start_time_ns,
+                now_ns,
+            ),
+            sum_phase_metric(
+                "log_ingest_query_ingest_errors_total",
+                in_err,
+                self.start_time_ns,
+                now_ns,
+            ),
+            sum_phase_metric(
+                "log_ingest_query_query_errors_total",
+                q_err,
+                self.start_time_ns,
+                now_ns,
+            ),
+            sum_phase_metric(
+                "log_ingest_query_cache_hits_total",
+                q_cache,
+                self.start_time_ns,
+                now_ns,
+            ),
+            sum_phase_metric(
+                "log_ingest_query_query_dropped_total",
+                q_drop,
+                self.start_time_ns,
+                now_ns,
+            ),
+            sum_phase_metric(
+                "log_ingest_query_freshness_errors_total",
+                f_err,
+                self.start_time_ns,
+                now_ns,
+            ),
+            hist_phase_metric(
+                "log_ingest_query_ingest_duration_ms",
+                &in_hists,
+                self.start_time_ns,
+                now_ns,
+            ),
+            hist_phase_metric(
+                "log_ingest_query_freshness_ms",
+                &f_hists,
+                self.start_time_ns,
+                now_ns,
+            ),
+            hist_query_metric(
+                "log_ingest_query_query_duration_ms",
+                &self.query_hists,
+                self.start_time_ns,
+                now_ns,
+            ),
+        ];
+
+        if has_soak_tb {
+            let (cancelled_str, cancelled_num) = if soak_cancelled {
+                ("true", 1.0)
+            } else {
+                ("false", 0.0)
+            };
+            metrics.push(gauge_metric(
+                "log_ingest_query_soak_tb_per_day_per_unit",
+                soak_tb,
+                now_ns,
+                vec![kv_str("cancelled", cancelled_str)],
+            ));
+            metrics.push(gauge_metric(
+                "log_ingest_query_cancelled",
+                cancelled_num,
+                now_ns,
+                Vec::new(),
+            ));
+        }
+
+        let res_attrs: Vec<KeyValue> = self
+            .resource_attrs
+            .iter()
+            .map(|(k, v)| kv_str(k, v))
+            .collect();
+
+        ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: res_attrs,
+                    ..Resource::default()
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    scope: Some(InstrumentationScope {
+                        name: "otlp-logs-bench".to_string(),
+                        ..InstrumentationScope::default()
+                    }),
+                    metrics,
+                    ..ScopeMetrics::default()
+                }],
+                ..ResourceMetrics::default()
+            }],
+        }
+    }
+
+    async fn push_otlp(&self, client: &reqwest::Client, endpoint: &str) -> Result<()> {
+        if endpoint.is_empty() {
+            return Ok(());
+        }
+        let payload = self.build_otlp_request(now_unix_nanos()).encode_to_vec();
+        let resp = client
+            .post(endpoint)
+            .header("Content-Type", "application/x-protobuf")
+            .body(payload)
+            .send()
+            .await
+            .context("OTLP metrics push request failed")?;
+        if !resp.status().is_success() {
+            anyhow::bail!("OTLP metrics push HTTP {}", resp.status().as_u16());
+        }
+        Ok(())
+    }
+}
+
+fn kv_str(k: &str, v: &str) -> KeyValue {
+    KeyValue {
+        key: k.to_string(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(v.to_string())),
+        }),
+        ..KeyValue::default()
+    }
+}
+
+fn gauge_metric(name: &str, val: f64, now_ns: u64, attrs: Vec<KeyValue>) -> Metric {
+    Metric {
+        name: name.to_string(),
+        data: Some(metric::Data::Gauge(Gauge {
+            data_points: vec![NumberDataPoint {
+                attributes: attrs,
+                time_unix_nano: now_ns,
+                value: Some(number_data_point::Value::AsDouble(val)),
+                ..NumberDataPoint::default()
+            }],
+        })),
+        ..Metric::default()
+    }
+}
+
+fn sum_phase_metric(name: &str, counts: PhaseCounters, start_ns: u64, now_ns: u64) -> Metric {
+    let data_points = ["ramp", "soak"]
+        .into_iter()
+        .map(|phase| NumberDataPoint {
+            attributes: vec![kv_str("phase", phase)],
+            start_time_unix_nano: start_ns,
+            time_unix_nano: now_ns,
+            value: Some(number_data_point::Value::AsInt(
+                i64::try_from(counts.get(phase)).unwrap_or(i64::MAX),
+            )),
+            ..NumberDataPoint::default()
+        })
+        .collect();
+    Metric {
+        name: name.to_string(),
+        data: Some(metric::Data::Sum(Sum {
+            aggregation_temporality: i32::from(AggregationTemporality::Cumulative),
+            is_monotonic: true,
+            data_points,
+        })),
+        ..Metric::default()
+    }
+}
+
+fn hist_phase_metric(
+    name: &str,
+    by_phase: &[(&str, HistogramSnapshot); 2],
+    start_ns: u64,
+    now_ns: u64,
+) -> Metric {
+    let data_points = by_phase
+        .iter()
+        .map(|(phase, snap)| HistogramDataPoint {
+            attributes: vec![kv_str("phase", phase)],
+            start_time_unix_nano: start_ns,
+            time_unix_nano: now_ns,
+            count: snap.count,
+            sum: Some(snap.sum),
+            explicit_bounds: LATENCY_BOUNDS_MS.to_vec(),
+            bucket_counts: snap.buckets.clone(),
+            ..HistogramDataPoint::default()
+        })
+        .collect();
+    Metric {
+        name: name.to_string(),
+        data: Some(metric::Data::Histogram(OtlpHistogram {
+            aggregation_temporality: i32::from(AggregationTemporality::Cumulative),
+            data_points,
+        })),
+        ..Metric::default()
+    }
+}
+
+fn hist_query_metric(
+    name: &str,
+    by_phase_fam: &BTreeMap<(&'static str, &'static str), Histogram>,
+    start_ns: u64,
+    now_ns: u64,
+) -> Metric {
+    let mut data_points = Vec::with_capacity(6);
+    for phase in ["ramp", "soak"] {
+        for fam in ["count", "groupby", "fetch"] {
+            if let Some(h) = by_phase_fam.get(&(phase, fam)) {
+                let snap = h.snapshot();
+                data_points.push(HistogramDataPoint {
+                    attributes: vec![kv_str("phase", phase), kv_str("family", fam)],
+                    start_time_unix_nano: start_ns,
+                    time_unix_nano: now_ns,
+                    count: snap.count,
+                    sum: Some(snap.sum),
+                    explicit_bounds: LATENCY_BOUNDS_MS.to_vec(),
+                    bucket_counts: snap.buckets,
+                    ..HistogramDataPoint::default()
+                });
+            }
+        }
+    }
+    Metric {
+        name: name.to_string(),
+        data: Some(metric::Data::Histogram(OtlpHistogram {
+            aggregation_temporality: i32::from(AggregationTemporality::Cumulative),
+            data_points,
+        })),
+        ..Metric::default()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct QuerySpec {
+    name: &'static str,
+    family: &'static str,
+    weight: usize,
+    build: fn(u64, &ScenarioCorpusRing) -> String,
+}
+
+const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
+    // Counts (50%)
+    QuerySpec {
+        name: "count_term_hi",
+        family: "count",
+        weight: 10,
+        build: |seq, v| {
+            let t = sql_like_lit(pick(&v.high_terms, seq));
+            format!(
+                "SELECT count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND body LIKE '%{t}%' ESCAPE '\\'"
+            )
+        },
+    },
+    QuerySpec {
+        name: "count_term_lo",
+        family: "count",
+        weight: 10,
+        build: |seq, v| {
+            let t = sql_like_lit(pick(&v.low_terms, seq));
+            format!(
+                "SELECT count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND body LIKE '%{t}%' ESCAPE '\\'"
+            )
+        },
+    },
+    QuerySpec {
+        name: "count_and_2",
+        family: "count",
+        weight: 10,
+        build: |seq, v| {
+            let t1 = sql_like_lit(pick(&v.high_terms, seq));
+            let t2 = sql_like_lit(pick(&v.low_terms, seq + 1));
+            format!(
+                "SELECT count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND body LIKE '%{t1}%' ESCAPE '\\' AND body LIKE '%{t2}%' ESCAPE '\\'"
+            )
+        },
+    },
+    QuerySpec {
+        name: "count_or_2",
+        family: "count",
+        weight: 8,
+        build: |seq, v| {
+            let t1 = sql_like_lit(pick(&v.low_terms, seq));
+            let t2 = sql_like_lit(pick(&v.low_terms, seq + 1));
+            format!(
+                "SELECT count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND (body LIKE '%{t1}%' ESCAPE '\\' OR body LIKE '%{t2}%' ESCAPE '\\')"
+            )
+        },
+    },
+    QuerySpec {
+        name: "count_window_15m",
+        family: "count",
+        weight: 6,
+        build: |_, _| {
+            "SELECT count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '15 minutes' AND severity_text IN ('ERROR', 'WARN')".to_string()
+        },
+    },
+    QuerySpec {
+        name: "count_service_term",
+        family: "count",
+        weight: 6,
+        build: |seq, v| {
+            let svc = sql_str_lit(pick(&v.services, seq));
+            let t = sql_like_lit(pick(&v.high_terms, seq));
+            format!(
+                "SELECT count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND service_name = '{svc}' AND body LIKE '%{t}%' ESCAPE '\\'"
+            )
+        },
+    },
+    // Group-bys (25%)
+    QuerySpec {
+        name: "groupby_severity",
+        family: "groupby",
+        weight: 9,
+        build: |_, _| {
+            "SELECT severity_text, count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' GROUP BY severity_text ORDER BY cnt DESC".to_string()
+        },
+    },
+    QuerySpec {
+        name: "groupby_top20_service",
+        family: "groupby",
+        weight: 9,
+        build: |_, _| {
+            "SELECT service_name, count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' GROUP BY service_name ORDER BY cnt DESC LIMIT 20".to_string()
+        },
+    },
+    QuerySpec {
+        name: "groupby_minute_hist",
+        family: "groupby",
+        weight: 7,
+        build: |seq, v| {
+            let t = sql_like_lit(pick(&v.high_terms, seq));
+            format!(
+                "SELECT date_trunc('minute', timestamp) AS bucket, count(*) AS cnt FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND body LIKE '%{t}%' ESCAPE '\\' GROUP BY bucket ORDER BY bucket DESC LIMIT 60"
+            )
+        },
+    },
+    // Log Fetches (25%)
+    QuerySpec {
+        name: "fetch_recent_top100",
+        family: "fetch",
+        weight: 9,
+        build: |_, _| {
+            "SELECT timestamp, service_name, severity_text, body FROM otel_logs WHERE timestamp >= now() - INTERVAL '30 minutes' ORDER BY timestamp DESC LIMIT 100".to_string()
+        },
+    },
+    QuerySpec {
+        name: "fetch_error_top100",
+        family: "fetch",
+        weight: 8,
+        build: |_, _| {
+            "SELECT timestamp, service_name, severity_text, body FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND severity_text IN ('ERROR', 'FATAL') ORDER BY timestamp DESC LIMIT 100".to_string()
+        },
+    },
+    QuerySpec {
+        name: "fetch_service_top100",
+        family: "fetch",
+        weight: 8,
+        build: |seq, v| {
+            let svc = sql_str_lit(pick(&v.services, seq));
+            format!(
+                "SELECT timestamp, service_name, severity_text, body FROM otel_logs WHERE timestamp >= now() - INTERVAL '1 hour' AND service_name = '{svc}' ORDER BY timestamp DESC LIMIT 100"
+            )
+        },
+    },
+];
+
+struct WeightedPicker {
+    slots: Vec<QuerySpec>,
+    seq: AtomicU64,
+}
+
+impl WeightedPicker {
+    fn new(specs: &[QuerySpec]) -> Self {
+        let mut slots = Vec::new();
+        for s in specs {
+            for _ in 0..s.weight {
+                slots.push(*s);
+            }
+        }
+        Self {
+            slots,
+            seq: AtomicU64::new(0),
+        }
+    }
+
+    fn next(&self) -> (QuerySpec, u64) {
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
+        let idx = (n % self.slots.len() as u64) as usize;
+        (self.slots[idx], n)
+    }
+}
+
+struct QueryResult {
+    duration_ms: f64,
+    rows: usize,
+    cache_hit: bool,
+    err: Option<String>,
+}
+
+async fn execute_sql(
+    client: &reqwest::Client,
+    endpoint: &str,
+    read_key: &str,
+    sql: &str,
+    timeout: Duration,
+) -> QueryResult {
+    let start = Instant::now();
+    let url = format!("{}/v1/sql", endpoint.trim_end_matches('/'));
+    let mut req = client
+        .post(url)
+        .timeout(timeout)
+        .header("Content-Type", "text/plain")
+        .header("Cache-Control", "no-cache")
+        .body(sql.to_string());
+    if !read_key.is_empty() {
+        req = req.header("X-API-Key", read_key);
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            return QueryResult {
+                duration_ms: start.elapsed().as_secs_f64() * 1000.0,
+                rows: 0,
+                cache_hit: false,
+                err: Some(err.to_string()),
+            };
+        }
+    };
+    let status = resp.status();
+    let cache_hit = resp
+        .headers()
+        .get("Results-Cache-Status")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| {
+            let u = s.trim().to_ascii_uppercase();
+            u == "HIT" || u == "STALE"
+        });
+    let body = match resp.bytes().await {
+        Ok(b) => b,
+        Err(err) => {
+            return QueryResult {
+                duration_ms: start.elapsed().as_secs_f64() * 1000.0,
+                rows: 0,
+                cache_hit,
+                err: Some(err.to_string()),
+            };
+        }
+    };
+    let dur = start.elapsed().as_secs_f64() * 1000.0;
+    if !status.is_success() {
+        let mut msg = String::from_utf8_lossy(&body).trim().to_string();
+        if msg.len() > 200 {
+            let mut end = 200;
+            while end > 0 && !msg.is_char_boundary(end) {
+                end -= 1;
+            }
+            msg.truncate(end);
+        }
+        return QueryResult {
+            duration_ms: dur,
+            rows: 0,
+            cache_hit,
+            err: Some(format!("HTTP {}: {msg}", status.as_u16())),
+        };
+    }
+    match serde_json::from_slice::<Vec<serde_json::Value>>(&body) {
+        Ok(rows) => QueryResult {
+            duration_ms: dur,
+            rows: rows.len(),
+            cache_hit,
+            err: None,
+        },
+        Err(err) => QueryResult {
+            duration_ms: dur,
+            rows: 0,
+            cache_hit,
+            err: Some(format!("decode SQL JSON: {err}")),
+        },
+    }
+}
+
+async fn run_benchmark(
+    cfg: &ScenarioConfig,
+    ring: &Arc<ScenarioCorpusRing>,
+    cancel: Arc<CancelToken>,
+) -> Result<Headline> {
+    let n_conns = cfg.args.grpc_conns.max(1);
+    let grpc_uri = normalize_grpc_endpoint(&cfg.args.flight_endpoint);
+    let mut channels = Vec::with_capacity(n_conns);
+    for _ in 0..n_conns {
+        let ep = Endpoint::from_shared(grpc_uri.clone())
+            .with_context(|| format!("Invalid flight endpoint '{grpc_uri}'"))?
+            .connect_timeout(Duration::from_secs(10));
+        channels.push(ep.connect_lazy());
+    }
+
+    let sql_client = reqwest::Client::builder()
+        .pool_max_idle_per_host(cfg.args.max_query_in_flight.max(1) * 2)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .build()?;
+    let otel_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+
+    let mut res_attrs = BTreeMap::new();
+    res_attrs.insert("test_scenario".to_string(), "log-ingest-query".to_string());
+    res_attrs.insert("scenario".to_string(), "log-ingest-query".to_string());
+    res_attrs.insert("service.name".to_string(), "otlp-logs-bench".to_string());
+    res_attrs.insert("config".to_string(), cfg.args.config.clone());
+    res_attrs.insert("run_id".to_string(), cfg.args.run_id.clone());
+    res_attrs.insert("profile".to_string(), cfg.args.profile.clone());
+    res_attrs.insert("github_run_id".to_string(), cfg.args.github_run_id.clone());
+    res_attrs.insert(
+        "github_run_attempt".to_string(),
+        cfg.args.github_run_attempt.clone(),
+    );
+    res_attrs.insert("github_ref".to_string(), cfg.args.github_ref.clone());
+    res_attrs.insert("git_sha".to_string(), cfg.args.git_sha.clone());
+    res_attrs.insert("version".to_string(), cfg.args.version.clone());
+    res_attrs.insert("variant".to_string(), cfg.args.variant.clone());
+    res_attrs.insert("trigger".to_string(), cfg.args.trigger.clone());
+    res_attrs.insert("units".to_string(), format_units(cfg.args.units));
+
+    let metrics = Arc::new(MetricsRegistry::new(
+        res_attrs,
+        cfg.args.units,
+        cfg.args.unit_cores,
+    ));
+
+    let work_cancel = Arc::new(CancelToken::new());
+    let active_win = Arc::new(ActiveWindow::new());
+    let limiter = Arc::new(ByteRateLimiter::new(cfg.ramp_steps_mib[0]));
+    let frame_cursor = Arc::new(AtomicU64::new(0));
+    let total_ack_bytes = Arc::new(AtomicU64::new(0));
+    let logged_ingest_err = Arc::new(AtomicU64::new(0));
+    let logged_query_err = Arc::new(AtomicU64::new(0));
+
+    let mut worker_tasks = JoinSet::new();
+
+    // 1. Ingest worker pool replaying real corpus frames across pooled OTLP/gRPC channels.
+    let auth_header = (!cfg.write_key.is_empty())
+        .then(|| {
+            MetadataValue::try_from(format!("Bearer {}", cfg.write_key))
+                .context("Invalid SPICE_WRITE_KEY metadata value")
+        })
+        .transpose()?;
+
+    for i in 0..cfg.args.ingest_workers.max(1) {
+        let ch = channels[i % channels.len()].clone();
+        let ring = Arc::clone(ring);
+        let limiter = Arc::clone(&limiter);
+        let work_cancel = Arc::clone(&work_cancel);
+        let metrics = Arc::clone(&metrics);
+        let active_win = Arc::clone(&active_win);
+        let frame_cursor = Arc::clone(&frame_cursor);
+        let total_ack_bytes = Arc::clone(&total_ack_bytes);
+        let logged_ingest_err = Arc::clone(&logged_ingest_err);
+        let run_id = cfg.args.run_id.clone();
+        let auth_header = auth_header.clone();
+
+        worker_tasks.spawn(async move {
+            let mut client = LogsServiceClient::new(ch)
+                .send_compressed(CompressionEncoding::Gzip)
+                .max_encoding_message_size(MAX_GRPC_MSG_BYTES);
+            while !work_cancel.is_cancelled() {
+                let idx = frame_cursor.fetch_add(1, Ordering::Relaxed);
+                #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
+                let frame = &ring.frames[(idx % ring.frames.len() as u64) as usize];
+                if !limiter.wait(&work_cancel, frame.raw_bytes).await {
+                    return;
+                }
+                let payload = clone_for_replay(frame, &run_id, now_unix_nanos());
+                let mut req = tonic::Request::new(payload);
+                req.set_timeout(Duration::from_secs(30));
+                if let Some(ref auth) = auth_header {
+                    req.metadata_mut().insert("authorization", auth.clone());
+                }
+                let start = Instant::now();
+                let res = tokio::select! {
+                    () = work_cancel.cancelled() => return,
+                    r = client.export(req) => r,
+                };
+                let dur_ms = start.elapsed().as_secs_f64() * 1000.0;
+                if work_cancel.is_cancelled() {
+                    return;
+                }
+                let phase = metrics.phase();
+                let ok = match res {
+                    Ok(_) => {
+                        total_ack_bytes.fetch_add(frame.raw_bytes, Ordering::Relaxed);
+                        true
+                    }
+                    Err(err) => {
+                        if logged_ingest_err.fetch_add(1, Ordering::Relaxed) < 5 {
+                            eprintln!("warn: ingest export error: {err}");
+                        }
+                        false
+                    }
+                };
+                metrics.record_ingest(phase, frame.rows, frame.raw_bytes, dur_ms, ok);
+                active_win
+                    .get()
+                    .record_ingest(frame.rows, frame.raw_bytes, dur_ms, ok);
+            }
+        });
+    }
+
+    // 2. Concurrent log-analytics SQL query loop (open-loop ticker, bounded in-flight semaphore).
+    if cfg.args.query_qps > 0.0 {
+        let work_cancel = Arc::clone(&work_cancel);
+        let ring = Arc::clone(ring);
+        let metrics = Arc::clone(&metrics);
+        let active_win = Arc::clone(&active_win);
+        let sql_client = sql_client.clone();
+        let http_endpoint = cfg.args.http_endpoint.clone();
+        let read_key = cfg.read_key.clone();
+        let query_timeout = Duration::from_secs(cfg.args.query_timeout_seconds.max(1));
+        let query_qps = cfg.args.query_qps;
+        let max_in_flight = cfg.args.max_query_in_flight.max(1);
+        let logged_query_err = Arc::clone(&logged_query_err);
+
+        worker_tasks.spawn(async move {
+            let picker = Arc::new(WeightedPicker::new(SCENARIO_QUERY_MIX));
+            let sem = Arc::new(Semaphore::new(max_in_flight));
+            let interval = Duration::from_secs_f64((1.0 / query_qps).max(0.001));
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut in_flight = JoinSet::new();
+
+            loop {
+                tokio::select! {
+                    () = work_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        while in_flight.try_join_next().is_some() {}
+                        let w = active_win.get();
+                        w.record_query_offered();
+                        if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
+                            let (spec, seq) = picker.next();
+                            let sql = (spec.build)(seq, &ring);
+                            let sql_client = sql_client.clone();
+                            let http_endpoint = http_endpoint.clone();
+                            let read_key = read_key.clone();
+                            let work_cancel = Arc::clone(&work_cancel);
+                            let metrics = Arc::clone(&metrics);
+                            let active_win = Arc::clone(&active_win);
+                            let logged_query_err = Arc::clone(&logged_query_err);
+                            in_flight.spawn(async move {
+                                let _permit = permit;
+                                let res = tokio::select! {
+                                    () = work_cancel.cancelled() => return,
+                                    r = execute_sql(&sql_client, &http_endpoint, &read_key, &sql, query_timeout) => r,
+                                };
+                                if work_cancel.is_cancelled() {
+                                    return;
+                                }
+                                let phase = metrics.phase();
+                                if let Some(ref err) = res.err
+                                    && logged_query_err.fetch_add(1, Ordering::Relaxed) < 5
+                                {
+                                    eprintln!("warn: query {} error: {err}", spec.name);
+                                }
+                                metrics.record_query(phase, spec.family, &res);
+                                active_win.get().record_query(&spec, &res);
+                            });
+                        } else {
+                            let phase = metrics.phase();
+                            metrics.record_query_dropped(phase);
+                            w.record_query_dropped();
+                        }
+                    }
+                }
+            }
+            while in_flight.join_next().await.is_some() {}
+        });
+    }
+
+    // 3. End-to-end freshness probe loop (write unique sentinel -> poll SQL until visible).
+    if cfg.args.freshness_interval_seconds > 0 {
+        let ch = channels[0].clone();
+        let sql_client = sql_client.clone();
+        let cfg_clone = cfg.clone();
+        let work_cancel = Arc::clone(&work_cancel);
+        let metrics = Arc::clone(&metrics);
+        let active_win = Arc::clone(&active_win);
+        let auth_header = auth_header.clone();
+
+        worker_tasks.spawn(async move {
+            let mut logs_client = LogsServiceClient::new(ch)
+                .send_compressed(CompressionEncoding::Gzip)
+                .max_encoding_message_size(MAX_GRPC_MSG_BYTES);
+            let interval = Duration::from_secs(cfg_clone.args.freshness_interval_seconds);
+            let mut probe_seq = 0u64;
+            loop {
+                if !work_cancel.sleep(interval).await {
+                    return;
+                }
+                probe_seq += 1;
+                let (dur_ms, ok) = run_freshness_probe(
+                    &mut logs_client,
+                    &sql_client,
+                    &cfg_clone,
+                    auth_header.as_ref(),
+                    &work_cancel,
+                    probe_seq,
+                )
+                .await;
+                if work_cancel.is_cancelled() {
+                    return;
+                }
+                let phase = metrics.phase();
+                metrics.record_freshness(phase, dur_ms, ok);
+                active_win.get().record_freshness(dur_ms, ok);
+            }
+        });
+    }
+
+    // 4. Periodic OTLP/HTTP metrics pusher (every 15s, keeping Grafana live during the run).
+    let push_cancel = Arc::new(CancelToken::new());
+    let current_offered_bits = Arc::new(AtomicU64::new(cfg.ramp_steps_mib[0].to_bits()));
+    let push_task = if cfg.args.otel_metrics_endpoint.is_empty() {
+        None
+    } else {
+        let push_cancel = Arc::clone(&push_cancel);
+        let metrics = Arc::clone(&metrics);
+        let total_ack_bytes = Arc::clone(&total_ack_bytes);
+        let current_offered_bits = Arc::clone(&current_offered_bits);
+        let otel_client = otel_client.clone();
+        let endpoint = cfg.args.otel_metrics_endpoint.clone();
+        Some(tokio::spawn(async move {
+            let mut last_bytes = 0u64;
+            let mut last_tick = Instant::now();
+            loop {
+                if !push_cancel.sleep(Duration::from_secs(15)).await {
+                    return;
+                }
+                let now = Instant::now();
+                let cur_bytes = total_ack_bytes.load(Ordering::Relaxed);
+                let dt = now.saturating_duration_since(last_tick).as_secs_f64();
+                if dt > 0.0 && cur_bytes >= last_bytes {
+                    #[expect(clippy::cast_precision_loss, reason = "byte delta fits in f64")]
+                    let mib = (cur_bytes - last_bytes) as f64 / (1024.0 * 1024.0) / dt;
+                    let offered = f64::from_bits(current_offered_bits.load(Ordering::Relaxed));
+                    metrics.update_rates(offered, mib, false);
+                }
+                last_bytes = cur_bytes;
+                last_tick = now;
+                if let Err(err) = metrics.push_otlp(&otel_client, &endpoint).await {
+                    eprintln!("warn: OTLP metrics push failed: {err}");
+                }
+            }
+        }))
+    };
+
+    // Phase 1: Adaptive ramp (find highest SLA-passing step).
+    metrics.set_phase("ramp");
+    let mut ramp_steps = Vec::new();
+    let mut last_passing_rate = cfg.ramp_steps_mib[0];
+    let mut any_passed = false;
+    let mut cancelled = false;
+    let mut cancelled_phase = String::new();
+    let mut final_win: Option<Arc<WindowCounters>> = None;
+    let mut final_dur_sec = 0.0;
+    let mut final_offered = cfg.ramp_steps_mib[0];
+
+    for (i, &step_mib) in cfg.ramp_steps_mib.iter().enumerate() {
+        current_offered_bits.store(step_mib.to_bits(), Ordering::Relaxed);
+        limiter.set_rate_mib(step_mib);
+        let step_win = Arc::new(WindowCounters::new());
+        active_win.swap(Arc::clone(&step_win));
+        let step_start = Instant::now();
+
+        eprintln!(
+            "[ramp step {}/{}] offering {step_mib:.1} MiB/s raw for {}s",
+            i + 1,
+            cfg.ramp_steps_mib.len(),
+            cfg.args.ramp_step_seconds
+        );
+        let step_completed = cancel
+            .sleep(Duration::from_secs(cfg.args.ramp_step_seconds))
+            .await;
+        let dur_sec = step_start.elapsed().as_secs_f64();
+        let res = evaluate_step_sla(cfg, i, step_mib, dur_sec, &step_win);
+        metrics.update_rates(step_mib, res.achieved_mib_per_sec, false);
+        if !step_completed {
+            cancelled = true;
+            cancelled_phase = "ramp".to_string();
+            final_win = Some(step_win);
+            final_dur_sec = dur_sec;
+            final_offered = step_mib;
+            eprintln!(
+                "[ramp step {}] cancelled after {dur_sec:.1}s (achieved={:.2} MiB/s, {:.1} GB/day/unit)",
+                res.step,
+                res.achieved_mib_per_sec,
+                res.tb_per_day_per_unit * 1000.0
+            );
+            ramp_steps.push(res);
+            break;
+        }
+        eprintln!(
+            "[ramp step {}] achieved={:.2} MiB/s ({:.1} GB/day/unit) in_err={} q_err={} passed={} {}",
+            res.step,
+            res.achieved_mib_per_sec,
+            res.tb_per_day_per_unit * 1000.0,
+            res.ingest_errors,
+            res.query_errors,
+            res.passed,
+            res.breach_reason
+        );
+        let passed = res.passed;
+        ramp_steps.push(res);
+        if passed {
+            last_passing_rate = step_mib;
+            any_passed = true;
+        } else {
+            break;
+        }
+    }
+
+    // Phase 2: Sustained soak at the discovered ceiling (skipped if cancelled in ramp).
+    if !cancelled {
+        metrics.set_phase("soak");
+        current_offered_bits.store(last_passing_rate.to_bits(), Ordering::Relaxed);
+        limiter.set_rate_mib(last_passing_rate);
+        let soak_win = Arc::new(WindowCounters::new());
+        active_win.swap(Arc::clone(&soak_win));
+        let soak_start = Instant::now();
+        eprintln!(
+            "[soak] holding {last_passing_rate:.1} MiB/s raw for {}s",
+            cfg.args.soak_seconds
+        );
+        if !cancel
+            .sleep(Duration::from_secs(cfg.args.soak_seconds))
+            .await
+        {
+            cancelled = true;
+            cancelled_phase = "soak".to_string();
+            eprintln!(
+                "[soak] cancelled after {:.1}s; flushing partial metrics",
+                soak_start.elapsed().as_secs_f64()
+            );
+        }
+        final_win = Some(soak_win);
+        final_dur_sec = soak_start.elapsed().as_secs_f64();
+        final_offered = last_passing_rate;
+    }
+
+    work_cancel.cancel();
+    while worker_tasks.join_next().await.is_some() {}
+
+    let soak_win = final_win.unwrap_or_else(|| Arc::new(WindowCounters::new()));
+    let soak_dur_sec = if final_dur_sec <= 0.0 {
+        1.0
+    } else {
+        final_dur_sec
+    };
+    let s = soak_win.scalars();
+    #[expect(clippy::cast_precision_loss, reason = "byte/row counts fit in f64")]
+    let soak_raw_bps = s.raw_bytes as f64 / soak_dur_sec;
+    let soak_achieved_mib = soak_raw_bps / (1024.0 * 1024.0);
+    let units = cfg.args.units.max(1e-6);
+    let unit_cores = cfg.args.unit_cores.max(1e-6);
+    let tb_per_day_per_unit = (soak_raw_bps * 86_400.0) / 1e12 / units;
+    let mb_per_sec_per_core = (soak_raw_bps / 1e6) / (units * unit_cores);
+
+    metrics.set_cancelled(cancelled);
+    metrics.update_rates(final_offered, soak_achieved_mib, true);
+    push_cancel.cancel();
+    if let Some(handle) = push_task {
+        let _ = handle.await;
+    }
+    if !cfg.args.otel_metrics_endpoint.is_empty()
+        && let Err(err) = metrics
+            .push_otlp(&otel_client, &cfg.args.otel_metrics_endpoint)
+            .await
+    {
+        eprintln!("warn: final OTLP metrics push failed: {err}");
+    }
+
+    let mut families = BTreeMap::new();
+    for (&name, st) in &soak_win.per_family {
+        let snap = st.hist.snapshot();
+        let c = lock_unpoisoned(&st.inner);
+        families.insert(
+            name.to_string(),
+            FamilySummary {
+                count: snap.count,
+                errors: c.errors,
+                p99_ms: st.hist.percentile(0.99),
+                max_ms: round2(snap.max),
+                cache_hits: c.cache_hits,
+            },
+        );
+    }
+
+    let mut queries = BTreeMap::new();
+    for (&name, st) in &soak_win.per_query {
+        let snap = st.hist.snapshot();
+        let c = lock_unpoisoned(&st.inner);
+        queries.insert(
+            name.to_string(),
+            QuerySummary {
+                family: st.family.to_string(),
+                count: snap.count,
+                errors: c.errors,
+                empty: c.empty,
+                cache_hits: c.cache_hits,
+                p99_ms: st.hist.percentile(0.99),
+                max_ms: round2(snap.max),
+                rows_min: c.rows_min,
+                rows_max: c.rows_max,
+            },
+        );
+    }
+
+    let f_snap = soak_win.freshness_hist.snapshot();
+    #[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
+    let soak_rows_per_sec = round2(s.rows as f64 / soak_dur_sec);
+    #[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
+    let query_achieved_qps = round2(s.query_ok as f64 / soak_dur_sec);
+
+    Ok(Headline {
+        run_id: cfg.args.run_id.clone(),
+        profile: cfg.args.profile.clone(),
+        cancelled,
+        cancelled_phase,
+        units: cfg.args.units,
+        unit_cores: cfg.args.unit_cores,
+        unit_memory_gib: cfg.args.unit_memory_gib,
+        corpus_synthetic: ring.synthetic,
+        corpus_chunks_loaded: ring.chunks_loaded,
+        corpus_ring_frames: ring.frames.len(),
+        corpus_ring_raw_bytes: ring.total_raw_bytes,
+        corpus_sources: ring.source_summary.clone(),
+        soak_duration_seconds: round2(soak_dur_sec),
+        soak_offered_mib_per_sec: round2(final_offered),
+        soak_achieved_mib_per_sec: round2(soak_achieved_mib),
+        tb_per_day_per_unit: round4(tb_per_day_per_unit),
+        mb_per_sec_per_core: round2(mb_per_sec_per_core),
+        soak_rows: s.rows,
+        soak_raw_bytes: s.raw_bytes,
+        soak_rows_per_second: soak_rows_per_sec,
+        ingest_p99_ms: soak_win.ingest_hist.percentile(0.99),
+        ingest_errors: s.ingest_err,
+        ingest_requests: s.ingest_ok + s.ingest_err,
+        query_requests: s.query_ok + s.query_err,
+        query_offered: s.query_offered,
+        query_dropped: s.query_dropped,
+        query_achieved_qps,
+        query_p99_ms: soak_win.query_hist.percentile(0.99),
+        query_errors: s.query_err,
+        query_cache_hits: s.query_cache_hit,
+        freshness_samples: f_snap.count,
+        freshness_errors: s.freshness_err,
+        freshness_p99_ms: soak_win.freshness_hist.percentile(0.99),
+        ramp_ceiling_reached: any_passed,
+        ramp_steps,
+        families,
+        queries,
+    })
+}
+
+fn evaluate_step_sla(
+    cfg: &ScenarioConfig,
+    step_idx: usize,
+    offered: f64,
+    dur_sec: f64,
+    win: &WindowCounters,
+) -> RampStepResult {
+    let s = win.scalars();
+    let dur = if dur_sec <= 0.0 { 1.0 } else { dur_sec };
+    #[expect(clippy::cast_precision_loss, reason = "byte count fits in f64")]
+    let raw_bps = s.raw_bytes as f64 / dur;
+    let achieved_mib = raw_bps / (1024.0 * 1024.0);
+    let tb_per_day = (raw_bps * 86_400.0) / 1e12 / cfg.args.units.max(1e-6);
+    let in_p99 = win.ingest_hist.percentile(0.99);
+    let q_p99 = win.query_hist.percentile(0.99);
+    let f_p99 = win.freshness_hist.percentile(0.99);
+
+    let total_in = s.ingest_ok + s.ingest_err;
+    #[expect(clippy::cast_precision_loss, reason = "request counts fit in f64")]
+    let err_ratio = if total_in > 0 {
+        s.ingest_err as f64 / total_in as f64
+    } else {
+        0.0
+    };
+
+    let mut reasons = Vec::new();
+    if total_in == 0 {
+        reasons.push("zero ingest requests completed".to_string());
+    }
+    if err_ratio > cfg.args.max_ingest_error_ratio {
+        reasons.push(format!(
+            "ingest error ratio {err_ratio:.4} > {:.4}",
+            cfg.args.max_ingest_error_ratio
+        ));
+    }
+    if achieved_mib < offered * cfg.args.min_achieved_ratio {
+        reasons.push(format!(
+            "achieved {achieved_mib:.2} MiB/s < {:.0}% of {offered:.2} MiB/s offered",
+            cfg.args.min_achieved_ratio * 100.0
+        ));
+    }
+    if let Some(p) = in_p99
+        && p > cfg.args.max_ingest_p99_ms
+    {
+        reasons.push(format!(
+            "ingest p99 {p:.1} ms > {:.0} ms",
+            cfg.args.max_ingest_p99_ms
+        ));
+    }
+    if let Some(p) = q_p99
+        && p > cfg.args.max_query_p99_ms
+    {
+        reasons.push(format!(
+            "query p99 {p:.1} ms > {:.0} ms",
+            cfg.args.max_query_p99_ms
+        ));
+    }
+    if let Some(p) = f_p99
+        && p > cfg.args.max_freshness_p99_ms
+    {
+        reasons.push(format!(
+            "freshness p99 {p:.1} ms > {:.0} ms",
+            cfg.args.max_freshness_p99_ms
+        ));
+    }
+
+    RampStepResult {
+        step: step_idx + 1,
+        offered_mib_per_sec: round2(offered),
+        achieved_mib_per_sec: round2(achieved_mib),
+        tb_per_day_per_unit: round4(tb_per_day),
+        ingest_requests: total_in,
+        ingest_errors: s.ingest_err,
+        ingest_p99_ms: in_p99,
+        query_requests: s.query_ok + s.query_err,
+        query_errors: s.query_err,
+        query_p99_ms: q_p99,
+        freshness_p99_ms: f_p99,
+        passed: reasons.is_empty(),
+        breach_reason: reasons.join("; "),
+    }
+}
+
+async fn run_freshness_probe(
+    logs_client: &mut LogsServiceClient<Channel>,
+    sql_client: &reqwest::Client,
+    cfg: &ScenarioConfig,
+    auth_header: Option<&MetadataValue<tonic::metadata::Ascii>>,
+    cancel: &CancelToken,
+    seq: u64,
+) -> (f64, bool) {
+    let marker = format!("freshness-probe-{}-{seq}", cfg.args.run_id);
+    let start = Instant::now();
+    let now_ns = now_unix_nanos();
+    let payload = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(Resource {
+                attributes: vec![
+                    kv_str("service.name", "log-ingest-query-freshness-probe"),
+                    kv_str("log.source", "freshness_probe"),
+                    kv_str("run_id", &cfg.args.run_id),
+                ],
+                ..Resource::default()
+            }),
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![LogRecord {
+                    time_unix_nano: now_ns,
+                    observed_time_unix_nano: now_ns,
+                    severity_text: "INFO".to_string(),
+                    severity_number: 9,
+                    body: Some(AnyValue {
+                        value: Some(any_value::Value::StringValue(marker.clone())),
+                    }),
+                    ..LogRecord::default()
+                }],
+                ..ScopeLogs::default()
+            }],
+            ..ResourceLogs::default()
+        }],
+    };
+    let mut req = tonic::Request::new(payload);
+    req.set_timeout(Duration::from_secs(10));
+    if let Some(auth) = auth_header {
+        req.metadata_mut().insert("authorization", auth.clone());
+    }
+    let write_res = tokio::select! {
+        () = cancel.cancelled() => return (start.elapsed().as_secs_f64() * 1000.0, false),
+        r = logs_client.export(req) => r,
+    };
+    if write_res.is_err() {
+        return (start.elapsed().as_secs_f64() * 1000.0, false);
+    }
+
+    let sql = format!(
+        "SELECT count(*) AS n FROM otel_logs WHERE timestamp >= now() - INTERVAL '5 minutes' AND body = '{}'",
+        sql_str_lit(&marker)
+    );
+    let deadline = start + Duration::from_secs(cfg.args.freshness_timeout_seconds.max(1));
+    while Instant::now() < deadline {
+        let found = tokio::select! {
+            () = cancel.cancelled() => return (start.elapsed().as_secs_f64() * 1000.0, false),
+            r = check_freshness_count(sql_client, &cfg.args.http_endpoint, &cfg.read_key, &sql) => r,
+        };
+        if found {
+            return (start.elapsed().as_secs_f64() * 1000.0, true);
+        }
+        if !cancel.sleep(Duration::from_millis(150)).await {
+            return (start.elapsed().as_secs_f64() * 1000.0, false);
+        }
+    }
+    (start.elapsed().as_secs_f64() * 1000.0, false)
+}
+
+async fn check_freshness_count(
+    client: &reqwest::Client,
+    endpoint: &str,
+    read_key: &str,
+    sql: &str,
+) -> bool {
+    let url = format!("{}/v1/sql", endpoint.trim_end_matches('/'));
+    let mut req = client
+        .post(url)
+        .timeout(Duration::from_secs(5))
+        .header("Content-Type", "text/plain")
+        .header("Cache-Control", "no-cache")
+        .body(sql.to_string());
+    if !read_key.is_empty() {
+        req = req.header("X-API-Key", read_key);
+    }
+    let Ok(resp) = req.send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(rows) = resp
+        .json::<Vec<serde_json::Map<String, serde_json::Value>>>()
+        .await
+    else {
+        return false;
+    };
+    let Some(first) = rows.first() else {
+        return false;
+    };
+    first.values().any(|v| {
+        v.as_u64().is_some_and(|n| n >= 1)
+            || v.as_i64().is_some_and(|n| n >= 1)
+            || v.as_f64().is_some_and(|n| n >= 1.0)
+    })
+}
+
+async fn load_scenario_corpus(cfg: &ScenarioConfig) -> Result<ScenarioCorpusRing> {
+    let max_bytes = cfg.args.ring_mib.max(1).saturating_mul(1024 * 1024);
+
+    if !cfg.args.corpus_dir.is_empty() {
+        let dir = PathBuf::from(&cfg.args.corpus_dir);
+        let ring = load_corpus_from_dir(&dir, max_bytes)?;
+        if ring.frames.is_empty() {
+            anyhow::bail!(
+                "Corpus directory '{}' yielded zero OTLP frames",
+                dir.display()
+            );
+        }
+        return Ok(ring);
+    }
+
+    if !cfg.args.corpus_s3_bucket.is_empty() {
+        let ring = load_corpus_from_s3(cfg, max_bytes).await?;
+        if ring.frames.is_empty() {
+            anyhow::bail!(
+                "S3 corpus s3://{}/{} yielded zero OTLP frames",
+                cfg.args.corpus_s3_bucket,
+                cfg.args.corpus_s3_prefix
+            );
+        }
+        return Ok(ring);
+    }
+
+    if cfg.args.synthetic_fallback {
+        return Ok(build_synthetic_ring());
+    }
+
+    anyhow::bail!(
+        "No real log corpus configured (set --corpus-s3-bucket or --corpus-dir); refusing to fall back to synthetic logs"
+    );
+}
+
+fn load_corpus_from_dir(dir: &Path, max_raw_bytes: u64) -> Result<ScenarioCorpusRing> {
+    let manifest_path = dir.join("manifest").join("chunks.jsonl");
+    let entries = if manifest_path.exists() {
+        let raw = std::fs::read(&manifest_path)
+            .with_context(|| format!("Failed to read {}", manifest_path.display()))?;
+        parse_chunks_jsonl(&raw)?
+    } else {
+        let chunks_root = dir.join("chunks");
+        let mut out = Vec::new();
+        collect_zst_entries(dir, &chunks_root, &mut out)?;
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out
+    };
+    load_chunks_sync(&entries, max_raw_bytes, |rel| {
+        let p = dir.join(rel);
+        std::fs::read(&p).with_context(|| format!("Failed to read {}", p.display()))
+    })
+}
+
+fn collect_zst_entries(root: &Path, dir: &Path, out: &mut Vec<ChunkEntry>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("Failed to scan corpus directory {}", dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_zst_entries(root, &path, out)?;
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".otlp.zst"))
+        {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let source = infer_source_from_path(&rel);
+            out.push(ChunkEntry {
+                path: rel,
+                source,
+                dt: String::new(),
+                sha256: String::new(),
+                frames: 0,
+                rows: 0,
+                raw_bytes: 0,
+                zst_bytes: 0,
+                created_at: String::new(),
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn load_corpus_from_s3(
+    cfg: &ScenarioConfig,
+    max_raw_bytes: u64,
+) -> Result<ScenarioCorpusRing> {
+    let region = if cfg.args.corpus_s3_region.is_empty() {
+        "us-east-1"
+    } else {
+        cfg.args.corpus_s3_region.as_str()
+    };
+    let mut builder = AmazonS3Builder::from_env()
+        .with_bucket_name(&cfg.args.corpus_s3_bucket)
+        .with_region(region);
+    if !cfg.args.corpus_s3_endpoint.is_empty() {
+        let ep = &cfg.args.corpus_s3_endpoint;
+        builder = builder
+            .with_endpoint(ep)
+            .with_virtual_hosted_style_request(false);
+        if ep.starts_with("http://") {
+            builder = builder.with_allow_http(true);
+        }
+    }
+    if !cfg.corpus_s3_access_key.is_empty() {
+        builder = builder.with_access_key_id(&cfg.corpus_s3_access_key);
+    }
+    if !cfg.corpus_s3_secret_key.is_empty() {
+        builder = builder.with_secret_access_key(&cfg.corpus_s3_secret_key);
+    }
+    let store: Arc<dyn ObjectStore> = Arc::new(builder.build().with_context(|| {
+        format!(
+            "Failed to build S3 store for corpus bucket '{}'",
+            cfg.args.corpus_s3_bucket
+        )
+    })?);
+
+    let prefix = cfg.args.corpus_s3_prefix.trim_matches('/');
+    let join_key = |rel: &str| -> ObjectPath {
+        if prefix.is_empty() {
+            ObjectPath::from(rel)
+        } else {
+            ObjectPath::from(format!("{prefix}/{rel}"))
+        }
+    };
+
+    let manifest_key = join_key("manifest/chunks.jsonl");
+    let entries = match store.get(&manifest_key).await {
+        Ok(obj) => {
+            let bytes = obj.bytes().await?;
+            parse_chunks_jsonl(&bytes)?
+        }
+        Err(manifest_err) => {
+            let list_prefix = join_key("chunks/");
+            let metas: Vec<_> = store
+                .list(Some(&list_prefix))
+                .try_collect()
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to list s3://{}/{list_prefix} (manifest read failed: {manifest_err})",
+                        cfg.args.corpus_s3_bucket
+                    )
+                })?;
+            let mut out = Vec::new();
+            for item in metas {
+                let key = item.location.as_ref();
+                if !key.ends_with(".otlp.zst") {
+                    continue;
+                }
+                let rel = if prefix.is_empty() {
+                    key.to_string()
+                } else {
+                    key.strip_prefix(&format!("{prefix}/"))
+                        .unwrap_or(key)
+                        .to_string()
+                };
+                let source = infer_source_from_path(&rel);
+                out.push(ChunkEntry {
+                    path: rel,
+                    source,
+                    dt: String::new(),
+                    sha256: String::new(),
+                    frames: 0,
+                    rows: 0,
+                    raw_bytes: 0,
+                    zst_bytes: 0,
+                    created_at: String::new(),
+                });
+            }
+            out.sort_by(|a, b| a.path.cmp(&b.path));
+            out
+        }
+    };
+
+    if entries.is_empty() {
+        anyhow::bail!("Corpus manifest contains zero chunks");
+    }
+
+    let ordered = interleave_by_source(&entries);
+    let mut ring = ScenarioCorpusRing {
+        frames: Vec::new(),
+        total_rows: 0,
+        total_raw_bytes: 0,
+        chunks_loaded: 0,
+        source_summary: BTreeMap::new(),
+        services: Vec::new(),
+        high_terms: Vec::new(),
+        low_terms: Vec::new(),
+        synthetic: false,
+    };
+    let mut svc_counts: HashMap<String, u64> = HashMap::new();
+    let mut term_counts: HashMap<String, u64> = HashMap::new();
+
+    for entry in ordered {
+        if ring.total_raw_bytes >= max_raw_bytes && !ring.frames.is_empty() {
+            break;
+        }
+        validate_rel_path(&entry.path)?;
+        let key = join_key(&entry.path);
+        let compressed = store
+            .get(&key)
+            .await
+            .with_context(|| format!("Failed to fetch s3://{}/{key}", cfg.args.corpus_s3_bucket))?
+            .bytes()
+            .await?;
+        append_compressed_chunk(
+            &entry,
+            &compressed,
+            max_raw_bytes,
+            &mut ring,
+            &mut svc_counts,
+            &mut term_counts,
+        )?;
+    }
+
+    let (services, high_terms, low_terms) = finalize_vocabulary(&svc_counts, &term_counts);
+    ring.services = services;
+    ring.high_terms = high_terms;
+    ring.low_terms = low_terms;
+    Ok(ring)
+}
+
+fn load_chunks_sync<F>(
+    entries: &[ChunkEntry],
+    max_raw_bytes: u64,
+    mut fetch: F,
+) -> Result<ScenarioCorpusRing>
+where
+    F: FnMut(&str) -> Result<Vec<u8>>,
+{
+    if entries.is_empty() {
+        anyhow::bail!("Corpus manifest contains zero chunks");
+    }
+    let ordered = interleave_by_source(entries);
+    let mut ring = ScenarioCorpusRing {
+        frames: Vec::new(),
+        total_rows: 0,
+        total_raw_bytes: 0,
+        chunks_loaded: 0,
+        source_summary: BTreeMap::new(),
+        services: Vec::new(),
+        high_terms: Vec::new(),
+        low_terms: Vec::new(),
+        synthetic: false,
+    };
+    let mut svc_counts: HashMap<String, u64> = HashMap::new();
+    let mut term_counts: HashMap<String, u64> = HashMap::new();
+
+    for entry in ordered {
+        if ring.total_raw_bytes >= max_raw_bytes && !ring.frames.is_empty() {
+            break;
+        }
+        validate_rel_path(&entry.path)?;
+        let compressed = fetch(&entry.path)?;
+        append_compressed_chunk(
+            &entry,
+            &compressed,
+            max_raw_bytes,
+            &mut ring,
+            &mut svc_counts,
+            &mut term_counts,
+        )?;
+    }
+
+    let (services, high_terms, low_terms) = finalize_vocabulary(&svc_counts, &term_counts);
+    ring.services = services;
+    ring.high_terms = high_terms;
+    ring.low_terms = low_terms;
+    Ok(ring)
+}
+
+fn append_compressed_chunk(
+    entry: &ChunkEntry,
+    compressed: &[u8],
+    max_raw_bytes: u64,
+    ring: &mut ScenarioCorpusRing,
+    svc_counts: &mut HashMap<String, u64>,
+    term_counts: &mut HashMap<String, u64>,
+) -> Result<()> {
+    if !entry.sha256.is_empty() {
+        let mut h = Sha256::new();
+        h.update(compressed);
+        let got = hex::encode(h.finalize());
+        if !got.eq_ignore_ascii_case(&entry.sha256) {
+            anyhow::bail!(
+                "SHA-256 mismatch on {}: got {got} want {}",
+                entry.path,
+                entry.sha256
+            );
+        }
+    }
+    let uncompressed = zstd::stream::decode_all(compressed)
+        .with_context(|| format!("zstd decompress failed for {}", entry.path))?;
+    let frames = decode_frames(&uncompressed)
+        .with_context(|| format!("decode frames failed for {}", entry.path))?;
+    for f in frames {
+        observe_vocabulary(&f.template, svc_counts, term_counts);
+        ring.total_rows += f.rows;
+        ring.total_raw_bytes += f.raw_bytes;
+        ring.frames.push(f);
+        if ring.total_raw_bytes >= max_raw_bytes {
+            break;
+        }
+    }
+    ring.chunks_loaded += 1;
+    let src = if entry.source.is_empty() {
+        "unknown".to_string()
+    } else {
+        entry.source.clone()
+    };
+    *ring.source_summary.entry(src).or_insert(0) += 1;
+    Ok(())
+}
+
+fn parse_chunks_jsonl(raw: &[u8]) -> Result<Vec<ChunkEntry>> {
+    let text = std::str::from_utf8(raw).context("chunks.jsonl is not valid UTF-8")?;
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let entry: ChunkEntry =
+            serde_json::from_str(trimmed).context("Failed to decode chunks.jsonl entry")?;
+        validate_rel_path(&entry.path)?;
+        if seen.insert(entry.path.clone()) {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
+fn validate_rel_path(p: &str) -> Result<()> {
+    if p.is_empty() || p.starts_with('/') || p.contains('\\') {
+        anyhow::bail!("Invalid corpus relative path '{p}'");
+    }
+    for comp in Path::new(p).components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => anyhow::bail!("Unsafe corpus relative path '{p}'"),
+        }
+    }
+    Ok(())
+}
+
+fn infer_source_from_path(p: &str) -> String {
+    for seg in p.split('/') {
+        if let Some(src) = seg.strip_prefix("source=")
+            && !src.is_empty()
+        {
+            return src.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+fn interleave_by_source(entries: &[ChunkEntry]) -> Vec<ChunkEntry> {
+    let mut by_source: BTreeMap<String, Vec<ChunkEntry>> = BTreeMap::new();
+    for e in entries {
+        let src = if e.source.is_empty() {
+            "unknown".to_string()
+        } else {
+            e.source.clone()
+        };
+        by_source.entry(src).or_default().push(e.clone());
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    let mut idx = 0usize;
+    while out.len() < entries.len() {
+        let mut progressed = false;
+        for list in by_source.values() {
+            if let Some(item) = list.get(idx) {
+                out.push(item.clone());
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+        idx += 1;
+    }
+    out
+}
+
+fn decode_frames(buf: &[u8]) -> Result<Vec<ReplayFrame>> {
+    let mut frames = Vec::new();
+    let mut off = 0usize;
+    while off < buf.len() {
+        if off + 4 > buf.len() {
+            anyhow::bail!("Truncated frame length at offset {off}");
+        }
+        let len = u32::from_le_bytes(
+            buf[off..off + 4]
+                .try_into()
+                .context("frame length header")?,
+        ) as usize;
+        off += 4;
+        if len == 0 || off + len > buf.len() {
+            anyhow::bail!(
+                "Invalid frame length {len} at offset {} (buf {})",
+                off - 4,
+                buf.len()
+            );
+        }
+        let req = ExportLogsServiceRequest::decode(&buf[off..off + len])
+            .context("Failed to decode ExportLogsServiceRequest")?;
+        off += len;
+        let (rows, raw_bytes) = measure_request(&req);
+        if rows > 0 {
+            frames.push(ReplayFrame {
+                template: req,
+                rows,
+                raw_bytes,
+            });
+        }
+    }
+    Ok(frames)
+}
+
+fn measure_request(req: &ExportLogsServiceRequest) -> (u64, u64) {
+    let mut rows = 0u64;
+    let mut raw_bytes = 0u64;
+    for rl in &req.resource_logs {
+        let mut res_bytes = 0u64;
+        if let Some(ref res) = rl.resource {
+            for kv in &res.attributes {
+                res_bytes += (kv.key.len() + any_value_len(kv.value.as_ref()) + 4) as u64;
+            }
+        }
+        for sl in &rl.scope_logs {
+            for lr in &sl.log_records {
+                rows += 1;
+                let mut b = (any_value_len(lr.body.as_ref()) + lr.severity_text.len() + 32) as u64;
+                for kv in &lr.attributes {
+                    b += (kv.key.len() + any_value_len(kv.value.as_ref()) + 4) as u64;
+                }
+                if res_bytes > 0 {
+                    b += res_bytes.min(256);
+                }
+                raw_bytes += b;
+            }
+        }
+    }
+    (rows, raw_bytes)
+}
+
+fn any_value_len(val: Option<&AnyValue>) -> usize {
+    let Some(v) = val else {
+        return 0;
+    };
+    match v.value.as_ref() {
+        Some(any_value::Value::StringValue(s)) => s.len(),
+        Some(_) => v.encoded_len(),
+        None => 0,
+    }
+}
+
+fn observe_vocabulary(
+    req: &ExportLogsServiceRequest,
+    svc_counts: &mut HashMap<String, u64>,
+    term_counts: &mut HashMap<String, u64>,
+) {
+    const SAMPLE_BUDGET: usize = 32;
+    for rl in &req.resource_logs {
+        let svc = rl
+            .resource
+            .as_ref()
+            .and_then(|r| {
+                r.attributes.iter().find_map(|kv| {
+                    if kv.key == "service.name" {
+                        match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
+                            Some(any_value::Value::StringValue(s)) => Some(s.as_str()),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or("");
+        for sl in &rl.scope_logs {
+            if !svc.is_empty() && !sl.log_records.is_empty() {
+                *svc_counts.entry(svc.to_string()).or_insert(0) += sl.log_records.len() as u64;
+            }
+            for lr in sl.log_records.iter().take(SAMPLE_BUDGET) {
+                if let Some(any_value::Value::StringValue(body)) =
+                    lr.body.as_ref().and_then(|b| b.value.as_ref())
+                {
+                    for tok in extract_safe_tokens(body) {
+                        *term_counts.entry(tok).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_safe_tokens(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        if (5..=24).contains(&cur.len()) {
+            let lower = cur.to_ascii_lowercase();
+            if is_good_search_token(&lower) {
+                out.push(lower);
+            }
+        }
+        cur.clear();
+    };
+    for &b in body.as_bytes() {
+        if out.len() >= 6 {
+            break;
+        }
+        if b.is_ascii_alphabetic() {
+            cur.push(char::from(b));
+        } else {
+            flush(&mut cur, &mut out);
+        }
+    }
+    if out.len() < 6 {
+        flush(&mut cur, &mut out);
+    }
+    out
+}
+
+fn is_good_search_token(s: &str) -> bool {
+    !matches!(
+        s,
+        "https"
+            | "false"
+            | "true"
+            | "const"
+            | "return"
+            | "string"
+            | "value"
+            | "index"
+            | "total"
+            | "level"
+    )
+}
+
+fn finalize_vocabulary(
+    svc_counts: &HashMap<String, u64>,
+    term_counts: &HashMap<String, u64>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut svcs: Vec<(&String, u64)> = svc_counts
+        .iter()
+        .filter(|(k, _)| !k.is_empty() && !k.contains(['\'', '"', '\\', ';', '%']))
+        .map(|(k, &v)| (k, v))
+        .collect();
+    svcs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut services: Vec<String> = svcs.into_iter().take(16).map(|(k, _)| k.clone()).collect();
+    if services.is_empty() {
+        services.push("spiced".to_string());
+    }
+
+    let mut terms: Vec<(&String, u64)> = term_counts.iter().map(|(k, &v)| (k, v)).collect();
+    terms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut high_terms: Vec<String> = terms.iter().take(12).map(|(k, _)| (*k).clone()).collect();
+    let mut low_terms = Vec::new();
+    if terms.len() > 20 {
+        for (k, _) in terms.iter().skip(terms.len() / 2).take(12) {
+            low_terms.push((*k).clone());
+        }
+    }
+    if high_terms.is_empty() {
+        high_terms = ["runtime", "query", "dataset", "refresh"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+    }
+    if low_terms.is_empty() {
+        low_terms = ["timeout", "error", "failed", "evicted"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+    }
+    (services, high_terms, low_terms)
+}
+
+fn clone_for_replay(frame: &ReplayFrame, run_id: &str, base_ns: u64) -> ExportLogsServiceRequest {
+    let mut cloned = frame.template.clone();
+    let mut idx = 0u64;
+    for rl in &mut cloned.resource_logs {
+        let res = rl.resource.get_or_insert_with(Resource::default);
+        upsert_attr(&mut res.attributes, "log.source", "cloud_replay");
+        upsert_attr(&mut res.attributes, "run_id", run_id);
+        for sl in &mut rl.scope_logs {
+            for lr in &mut sl.log_records {
+                let ts = base_ns.saturating_add(idx);
+                idx += 1;
+                lr.time_unix_nano = ts;
+                lr.observed_time_unix_nano = ts;
+            }
+        }
+    }
+    cloned
+}
+
+fn upsert_attr(attrs: &mut Vec<KeyValue>, key: &str, val: &str) {
+    for kv in attrs.iter_mut() {
+        if kv.key == key {
+            kv.value = Some(AnyValue {
+                value: Some(any_value::Value::StringValue(val.to_string())),
+            });
+            return;
+        }
+    }
+    attrs.push(kv_str(key, val));
+}
+
+fn build_synthetic_ring() -> ScenarioCorpusRing {
+    let services = [
+        "spiced/runtime",
+        "gha/ci-runner",
+        "k8s/ingress",
+        "spice/query",
+    ];
+    let severities = [("INFO", 9), ("INFO", 9), ("WARN", 13), ("ERROR", 17)];
+    let mut frames = Vec::with_capacity(8);
+    let mut total_rows = 0u64;
+    let mut total_raw = 0u64;
+    for f in 0..8usize {
+        let mut rls = Vec::with_capacity(services.len());
+        for (s_idx, svc) in services.iter().enumerate() {
+            let mut recs = Vec::with_capacity(125);
+            for i in 0..125usize {
+                let (sev_text, sev_num) = severities[(i + f + s_idx) % severities.len()];
+                let body = format!(
+                    "synthetic fallback log frame={f} seq={i} service={svc} dataset refresh query timeout={} status=ok",
+                    i % 17 == 0
+                );
+                recs.push(LogRecord {
+                    severity_text: sev_text.to_string(),
+                    severity_number: sev_num,
+                    body: Some(AnyValue {
+                        value: Some(any_value::Value::StringValue(body)),
+                    }),
+                    ..LogRecord::default()
+                });
+            }
+            rls.push(ResourceLogs {
+                resource: Some(Resource {
+                    attributes: vec![kv_str("service.name", svc)],
+                    ..Resource::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    log_records: recs,
+                    ..ScopeLogs::default()
+                }],
+                ..ResourceLogs::default()
+            });
+        }
+        let req = ExportLogsServiceRequest { resource_logs: rls };
+        let (rows, raw) = measure_request(&req);
+        frames.push(ReplayFrame {
+            template: req,
+            rows,
+            raw_bytes: raw,
+        });
+        total_rows += rows;
+        total_raw += raw;
+    }
+    let mut source_summary = BTreeMap::new();
+    source_summary.insert("synthetic_fallback".to_string(), 1);
+    ScenarioCorpusRing {
+        frames,
+        total_rows,
+        total_raw_bytes: total_raw,
+        chunks_loaded: 1,
+        source_summary,
+        services: services.into_iter().map(String::from).collect(),
+        high_terms: ["dataset", "refresh", "query", "status"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        low_terms: ["timeout", "error", "failed"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        synthetic: true,
+    }
+}
+
+fn parse_ramp_steps(raw: &str) -> Result<Vec<f64>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let v: f64 = p
+            .parse()
+            .with_context(|| format!("Invalid ramp step MiB/s '{p}'"))?;
+        if !v.is_finite() || v <= 0.0 {
+            anyhow::bail!("Invalid ramp step MiB/s '{p}'");
+        }
+        out.push(v);
+    }
+    if out.is_empty() {
+        anyhow::bail!("At least one ramp step is required");
+    }
+    Ok(out)
+}
+
+fn normalize_grpc_endpoint(ep: &str) -> String {
+    let trimmed = ep.trim();
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+fn pick(list: &[String], seq: u64) -> &str {
+    if list.is_empty() {
+        return "error";
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
+    let idx = (seq % list.len() as u64) as usize;
+    &list[idx]
+}
+
+fn sql_str_lit(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+fn sql_like_lit(s: &str) -> String {
+    sql_str_lit(
+        &s.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_"),
+    )
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+fn format_units(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 {
+        format!("{v:.0}")
+    } else {
+        format!("{v}")
+    }
+}
+
+fn write_json_file<T: Serialize>(path: &Path, val: &T) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut bytes = serde_json::to_vec_pretty(val)?;
+    bytes.push(b'\n');
+    std::fs::write(path, bytes).with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(())
+}
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, post};
+    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceResponse;
+    use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::{
+        LogsService, LogsServiceServer,
+    };
+    use tokio::net::TcpListener;
+    use tonic::transport::Server;
+    use tonic::{Request, Response, Status};
+
+    struct MockLogsServer {
+        write_key: String,
+        markers: Arc<Mutex<HashSet<String>>>,
+        records: Arc<AtomicU64>,
+    }
+
+    #[tonic::async_trait]
+    impl LogsService for MockLogsServer {
+        async fn export(
+            &self,
+            request: Request<ExportLogsServiceRequest>,
+        ) -> std::result::Result<Response<ExportLogsServiceResponse>, Status> {
+            let expected = format!("Bearer {}", self.write_key);
+            let got = request
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if got != expected {
+                return Err(Status::unauthenticated("invalid write key"));
+            }
+            let req = request.into_inner();
+            for rl in &req.resource_logs {
+                for sl in &rl.scope_logs {
+                    for lr in &sl.log_records {
+                        self.records.fetch_add(1, Ordering::Relaxed);
+                        if let Some(any_value::Value::StringValue(body)) =
+                            lr.body.as_ref().and_then(|b| b.value.as_ref())
+                            && body.starts_with("freshness-probe-")
+                        {
+                            lock_unpoisoned(&self.markers).insert(body.clone());
+                        }
+                    }
+                }
+            }
+            Ok(Response::new(ExportLogsServiceResponse::default()))
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockHttpState {
+        read_key: String,
+        markers: Arc<Mutex<HashSet<String>>>,
+        manifest: Bytes,
+        chunk: Bytes,
+        metrics_reqs: Arc<Mutex<Vec<ExportMetricsServiceRequest>>>,
+    }
+
+    fn build_test_chunk() -> Result<(Bytes, Bytes, String)> {
+        let mut recs = Vec::with_capacity(64);
+        for i in 0..64usize {
+            recs.push(LogRecord {
+                time_unix_nano: now_unix_nanos(),
+                severity_text: "INFO".to_string(),
+                severity_number: 9,
+                body: Some(AnyValue {
+                    value: Some(any_value::Value::StringValue(format!(
+                        "smoke dataset refresh timeout seq={i}"
+                    ))),
+                }),
+                ..LogRecord::default()
+            });
+        }
+        let req = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(Resource {
+                    attributes: vec![kv_str("service.name", "spiced/smoke")],
+                    ..Resource::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    log_records: recs,
+                    ..ScopeLogs::default()
+                }],
+                ..ResourceLogs::default()
+            }],
+        };
+        let encoded = req.encode_to_vec();
+        let mut frame_buf = Vec::with_capacity(4 + encoded.len());
+        frame_buf.extend_from_slice(&u32::try_from(encoded.len())?.to_le_bytes());
+        frame_buf.extend_from_slice(&encoded);
+        let compressed = zstd::bulk::compress(&frame_buf, 3)?;
+        let mut h = Sha256::new();
+        h.update(&compressed);
+        let sha = hex::encode(h.finalize());
+        let rel = "chunks/source=smoke/dt=2026-12-10/part-0001.otlp.zst".to_string();
+        let entry = ChunkEntry {
+            path: rel.clone(),
+            source: "smoke".to_string(),
+            dt: "2026-12-10".to_string(),
+            sha256: sha,
+            frames: 1,
+            rows: 64,
+            raw_bytes: 4096,
+            zst_bytes: compressed.len() as u64,
+            created_at: "2026-12-10T00:00:00Z".to_string(),
+        };
+        let mut manifest_line = serde_json::to_vec(&entry)?;
+        manifest_line.push(b'\n');
+        Ok((Bytes::from(manifest_line), Bytes::from(compressed), rel))
+    }
+
+    async fn handle_sql(
+        State(st): State<MockHttpState>,
+        headers: HeaderMap,
+        body: String,
+    ) -> (StatusCode, String) {
+        let key = headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if key != st.read_key {
+            return (StatusCode::UNAUTHORIZED, "unauthorized".to_string());
+        }
+        let cc = headers
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if cc != "no-cache" {
+            return (StatusCode::BAD_REQUEST, "missing no-cache".to_string());
+        }
+        if body.contains("freshness-probe-") {
+            let found = {
+                let markers = lock_unpoisoned(&st.markers);
+                markers.iter().any(|m| body.contains(m))
+            };
+            let n = u8::from(found);
+            return (StatusCode::OK, format!("[{{\"n\":{n}}}]"));
+        }
+        (StatusCode::OK, "[{\"cnt\":1}]".to_string())
+    }
+
+    async fn handle_metrics(
+        State(st): State<MockHttpState>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> StatusCode {
+        let ct = headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if ct != "application/x-protobuf" {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE;
+        }
+        match ExportMetricsServiceRequest::decode(body) {
+            Ok(req) => {
+                lock_unpoisoned(&st.metrics_reqs).push(req);
+                StatusCode::OK
+            }
+            Err(_) => StatusCode::BAD_REQUEST,
+        }
+    }
+
+    async fn start_mock_servers() -> Result<(
+        String,
+        String,
+        Arc<Mutex<Vec<ExportMetricsServiceRequest>>>,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    )> {
+        let markers = Arc::new(Mutex::new(HashSet::new()));
+        let records = Arc::new(AtomicU64::new(0));
+        let metrics_reqs = Arc::new(Mutex::new(Vec::new()));
+        let (manifest, chunk, rel) = build_test_chunk()?;
+
+        let grpc_lis = TcpListener::bind("127.0.0.1:0").await?;
+        let grpc_addr = grpc_lis.local_addr()?;
+        let grpc_srv = MockLogsServer {
+            write_key: "test-write-key".to_string(),
+            markers: Arc::clone(&markers),
+            records: Arc::clone(&records),
+        };
+        let grpc_handle = tokio::spawn(async move {
+            let incoming = futures::stream::unfold(grpc_lis, |lis| async move {
+                let res = lis.accept().await.map(|(s, _)| s);
+                Some((res, lis))
+            });
+            let _ = Server::builder()
+                .add_service(
+                    LogsServiceServer::new(grpc_srv)
+                        .accept_compressed(CompressionEncoding::Gzip)
+                        .max_decoding_message_size(MAX_GRPC_MSG_BYTES),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let state = MockHttpState {
+            read_key: "test-read-key".to_string(),
+            markers: Arc::clone(&markers),
+            manifest,
+            chunk,
+            metrics_reqs: Arc::clone(&metrics_reqs),
+        };
+        let manifest_route = "/log-corpus/manifest/chunks.jsonl";
+        let expected_rel = rel;
+        let app = Router::new()
+            .route("/v1/sql", post(handle_sql))
+            .route("/v1/metrics", post(handle_metrics))
+            .route(
+                manifest_route,
+                get(|State(s): State<MockHttpState>| async move { s.manifest.clone() }),
+            )
+            .route(
+                "/log-corpus/{*key}",
+                get(
+                    move |State(s): State<MockHttpState>,
+                          axum::extract::Path(key): axum::extract::Path<String>| {
+                        let expected = expected_rel.clone();
+                        async move {
+                            if key == expected {
+                                (StatusCode::OK, s.chunk.clone())
+                            } else {
+                                (StatusCode::NOT_FOUND, Bytes::new())
+                            }
+                        }
+                    },
+                ),
+            )
+            .with_state(state);
+
+        let http_lis = TcpListener::bind("127.0.0.1:0").await?;
+        let http_addr = http_lis.local_addr()?;
+        let http_handle = tokio::spawn(async move {
+            let _ = axum::serve(http_lis, app).await;
+        });
+
+        Ok((
+            format!("{grpc_addr}"),
+            format!("http://{http_addr}"),
+            metrics_reqs,
+            grpc_handle,
+            http_handle,
+        ))
+    }
+
+    fn base_scenario_config(
+        grpc_ep: String,
+        http_ep: String,
+        ramp_step_seconds: u64,
+        soak_seconds: u64,
+    ) -> ScenarioConfig {
+        ScenarioConfig {
+            args: ScenarioArgs {
+                flight_endpoint: grpc_ep,
+                http_endpoint: http_ep.clone(),
+                otel_metrics_endpoint: format!("{http_ep}/v1/metrics"),
+                run_id: "unit-test-run".to_string(),
+                config: "recommended".to_string(),
+                profile: "smoke".to_string(),
+                github_run_id: "1".to_string(),
+                github_run_attempt: "1".to_string(),
+                github_ref: "trunk".to_string(),
+                git_sha: "abc12345".to_string(),
+                version: "2.5.0-test".to_string(),
+                variant: "jemalloc".to_string(),
+                trigger: "test".to_string(),
+                units: 1.0,
+                unit_cores: 16.0,
+                unit_memory_gib: 48.0,
+                ingest_workers: 2,
+                grpc_conns: 1,
+                ramp_step_seconds,
+                soak_seconds,
+                ramp_steps_mib: "0.2".to_string(),
+                query_qps: 5.0,
+                max_query_in_flight: 4,
+                query_timeout_seconds: 5,
+                freshness_interval_seconds: 1,
+                freshness_timeout_seconds: 5,
+                max_ingest_error_ratio: 0.05,
+                min_achieved_ratio: 0.5,
+                max_ingest_p99_ms: 5000.0,
+                max_query_p99_ms: 5000.0,
+                max_freshness_p99_ms: 5000.0,
+                headline_path: PathBuf::new(),
+                summary_path: PathBuf::new(),
+                corpus_dir: String::new(),
+                corpus_s3_endpoint: http_ep,
+                corpus_s3_bucket: "log-corpus".to_string(),
+                corpus_s3_prefix: String::new(),
+                corpus_s3_region: "us-east-1".to_string(),
+                ring_mib: 16,
+                synthetic_fallback: false,
+            },
+            ramp_steps_mib: vec![0.2],
+            write_key: "test-write-key".to_string(),
+            read_key: "test-read-key".to_string(),
+            corpus_s3_access_key: "smoke".to_string(),
+            corpus_s3_secret_key: "smoke".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn scenario_e2e_s3_corpus_ramp_soak_and_otlp_metrics() -> Result<()> {
+        let (grpc_ep, http_ep, metrics_reqs, grpc_h, http_h) = start_mock_servers().await?;
+        let cfg = base_scenario_config(grpc_ep, http_ep, 1, 2);
+
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        assert!(!ring.synthetic);
+        assert_eq!(ring.chunks_loaded, 1);
+
+        let cancel = Arc::new(CancelToken::new());
+        let headline = run_benchmark(&cfg, &ring, cancel).await?;
+        grpc_h.abort();
+        http_h.abort();
+
+        assert!(!headline.cancelled);
+        assert!(headline.tb_per_day_per_unit > 0.0);
+        assert_eq!(headline.ingest_errors, 0);
+        assert_eq!(headline.query_errors, 0);
+        assert!(headline.query_requests > 0);
+        assert!(headline.freshness_samples > 0);
+        assert!(!headline.corpus_synthetic);
+
+        let pushed = lock_unpoisoned(&metrics_reqs);
+        assert!(!pushed.is_empty(), "final OTLP metrics must be pushed");
+        let last = pushed.last().context("last metrics request")?;
+        let names: HashSet<&str> = last.resource_metrics[0].scope_metrics[0]
+            .metrics
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        for required in [
+            "log_ingest_query_tb_per_day_per_unit",
+            "log_ingest_query_soak_tb_per_day_per_unit",
+            "log_ingest_query_cancelled",
+            "log_ingest_query_ingest_duration_ms",
+            "log_ingest_query_query_duration_ms",
+            "log_ingest_query_freshness_ms",
+        ] {
+            assert!(names.contains(required), "missing metric {required}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scenario_e2e_graceful_cancel_preserves_metrics_and_marks_cancelled() -> Result<()> {
+        let (grpc_ep, http_ep, metrics_reqs, grpc_h, http_h) = start_mock_servers().await?;
+        let cfg = base_scenario_config(grpc_ep, http_ep, 1, 30);
+
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        let cancel = Arc::new(CancelToken::new());
+        let cancel_trigger = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2200)).await;
+            cancel_trigger.cancel();
+        });
+
+        let headline = run_benchmark(&cfg, &ring, cancel).await?;
+        grpc_h.abort();
+        http_h.abort();
+
+        assert!(headline.cancelled);
+        assert_eq!(headline.cancelled_phase, "soak");
+        assert!(headline.tb_per_day_per_unit > 0.0);
+        assert!(headline.soak_duration_seconds < 10.0);
+
+        let pushed = lock_unpoisoned(&metrics_reqs);
+        let last = pushed.last().context("final cancelled metrics push")?;
+        let cancelled_metric = last.resource_metrics[0].scope_metrics[0]
+            .metrics
+            .iter()
+            .find(|m| m.name == "log_ingest_query_cancelled")
+            .context("log_ingest_query_cancelled metric")?;
+        let val = match cancelled_metric.data.as_ref() {
+            Some(metric::Data::Gauge(g)) => match g.data_points[0].value.as_ref() {
+                Some(number_data_point::Value::AsDouble(v)) => *v,
+                other => anyhow::bail!("unexpected cancelled value {other:?}"),
+            },
+            other => anyhow::bail!("unexpected metric data {other:?}"),
+        };
+        assert!((val - 1.0).abs() < f64::EPSILON);
+
+        let soak_metric = last.resource_metrics[0].scope_metrics[0]
+            .metrics
+            .iter()
+            .find(|m| m.name == "log_ingest_query_soak_tb_per_day_per_unit")
+            .context("soak gauge")?;
+        let has_cancelled_true = match soak_metric.data.as_ref() {
+            Some(metric::Data::Gauge(g)) => g.data_points[0].attributes.iter().any(|kv| {
+                kv.key == "cancelled"
+                    && matches!(
+                        kv.value.as_ref().and_then(|v| v.value.as_ref()),
+                        Some(any_value::Value::StringValue(s)) if s == "true"
+                    )
+            }),
+            _ => false,
+        };
+        assert!(has_cancelled_true, "soak gauge must carry cancelled=true");
+        Ok(())
+    }
+}

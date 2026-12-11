@@ -73,3 +73,18 @@ cargo run --release -p otlp-logs-bench -- run \
   --corpus-max-date 2026-12-10 \
   --label real-corpus
 ```
+
+## Cluster Scenario (`scenario`)
+
+`otlp-logs-bench scenario` drives an external Spice runtime with adaptive raw-MiB/s ramp steps followed by a sustained soak using real `.otlp.zst` corpus chunks from S3/RustFS or local disk, concurrent log-analytics SQL queries, end-to-end freshness probes, and periodic OTLP/HTTP protobuf metrics export. On `SIGTERM`/`SIGINT`, it flushes final metrics with `cancelled=true`, writes `headline.json` and `summary.json`, and exits `130`.
+
+```bash
+otlp-logs-bench scenario \
+  --flight-endpoint spice-sink:50051 \
+  --http-endpoint http://spice-sink:8090 \
+  --otel-metrics-endpoint http://otel-collector:4318/v1/metrics \
+  --corpus-s3-endpoint http://rustfs:9000 \
+  --corpus-s3-bucket log-corpus \
+  --headline-path /results/headline.json \
+  --summary-path /results/summary.json
+```
