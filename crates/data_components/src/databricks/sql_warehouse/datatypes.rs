@@ -355,7 +355,9 @@ impl<'input> Parser<'input> {
                 Ok(ArrowDataType::Float32)
             }
             Some(Ok(Token::Identifier(id)))
-                if id.eq_ignore_ascii_case("CHARACTER") || id.eq_ignore_ascii_case("VARCHAR") =>
+                if id.eq_ignore_ascii_case("CHAR")
+                    || id.eq_ignore_ascii_case("CHARACTER")
+                    || id.eq_ignore_ascii_case("VARCHAR") =>
             {
                 self.advance();
                 // Consume optional trailing "varying" from "character varying"
@@ -363,11 +365,12 @@ impl<'input> Parser<'input> {
                 {
                     self.advance();
                 }
-                // Consume optional (length) from "varchar(255)"
+                // Consume optional (length) from "varchar(255)" or "char(25)". The
+                // values keep whatever padding Databricks returns them with.
                 if self.current == Some(Ok(Token::LParen)) {
                     self.advance(); // skip `(`
                     if !matches!(self.current, Some(Ok(Token::Number(_)))) {
-                        return Err("Expected number for CHARACTER/VARCHAR length".to_string());
+                        return Err("Expected number for CHAR/CHARACTER/VARCHAR length".to_string());
                     }
                     self.advance(); // skip length
                     self.expect(&Token::RParen)?;
@@ -865,6 +868,33 @@ mod tests {
             let result = parser.parse().expect("should parse DESCRIBE TABLE type");
             assert_eq!(result, *expected, "Failed for DESCRIBE TABLE type: {input}");
         }
+    }
+
+    /// `CHAR(n)` columns, as Databricks reports them for a Lakebase `PostgreSQL`
+    /// foreign table over TPC-H `region` (`r_name char(25)`). Regression test for
+    /// `databricks_sql_warehouse_foreign_table_test` failing to load that table.
+    #[test]
+    fn test_char_types() {
+        let cases = vec![
+            ("char", ArrowDataType::Utf8),
+            ("CHAR", ArrowDataType::Utf8),
+            ("char(25)", ArrowDataType::Utf8),
+            ("CHAR(1)", ArrowDataType::Utf8),
+            ("character", ArrowDataType::Utf8),
+            ("character(25)", ArrowDataType::Utf8),
+        ];
+        for (input, expected) in &cases {
+            let mut parser = Parser::new(input);
+            let result = parser
+                .parse()
+                .unwrap_or_else(|e| panic!("should parse CHAR type '{input}': {e}"));
+            assert_eq!(result, *expected, "Failed for CHAR type: {input}");
+        }
+        let mut parser = Parser::new("char(x)");
+        assert_eq!(
+            parser.parse(),
+            Err("Expected number for CHAR/CHARACTER/VARCHAR length".to_string())
+        );
     }
 
     /// Schema test for the Neon `PostgreSQL` foreign table from
