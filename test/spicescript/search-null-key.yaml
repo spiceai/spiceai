@@ -1,13 +1,15 @@
 name: search-null-key
-duration: 4s
+duration: 5s
 description: >
   Search finds a row whose `row_id` has a NULL component as it finds any other
   row: the NULL is part of the row's key. text_search returns the row with its
   columns, rrf fuses it into one row whichever searches found it, a chunked or
   multi-vector search returns it with its own columns, and /v1/search names it
   in `primary_key` with `null` and merges its matches into one result with its
-  own columns. Rows that do not hold the term stay out of a keyword search.
-  Every expected answer comes from the fixture rows.
+  own columns. Rows that do not hold the term stay out of a keyword search,
+  and a write replaces a row's keyword document whatever its key holds, so
+  an updated row matches once, on the text it holds now. Every expected
+  answer comes from the fixture rows.
 
 sources:
   src: { kind: files }
@@ -75,6 +77,26 @@ spicepod:
           full_text_search: { enabled: true, row_id: [question, id] }
         - name: title
           full_text_search: { enabled: true, row_id: [question, id] }
+    # Rows updated by append refreshes, which keep the newest version of each `id`, keyed for search by a single
+    # column that is NULL in row 1 and empty in row 2, and by that column with `id`.
+    - from: 'file:${sources.src.path}/upd/'
+      name: updated
+      params: { file_format: json, json_format: jsonl }
+      time_column: ts
+      time_format: unix_seconds
+      acceleration: { enabled: true, refresh_mode: append, primary_key: id }
+      columns:
+        - name: answer
+          full_text_search: { enabled: true, row_id: [question] }
+    - from: 'file:${sources.src.path}/upd/'
+      name: updated_pair
+      params: { file_format: json, json_format: jsonl }
+      time_column: ts
+      time_format: unix_seconds
+      acceleration: { enabled: true, refresh_mode: append, primary_key: id }
+      columns:
+        - name: answer
+          full_text_search: { enabled: true, row_id: [question, id] }
     # A list column, one embedding per element.
     - from: 'file:${sources.src.path}/listed.json'
       name: listed
@@ -112,6 +134,10 @@ steps:
           {"id": 3, "question": null, "tag": "t3", "answer": "shared answer three", "note": "shared note three", "title": "plain title three"}
           {"id": 4, "question": null, "tag": "t4", "answer": "plain answer four", "note": "plain note four", "title": "shared title four"}
           {"id": 5, "question": "q5", "tag": "t5", "answer": "plain answer five", "note": "plain note five", "title": "plain title five"}
+        upd/v1.json: |
+          {"id": 0, "question": "q0", "ts": 1704067200, "answer": "shared answer zero, version one"}
+          {"id": 1, "question": null, "ts": 1704067200, "answer": "shared answer one, version one"}
+          {"id": 2, "question": "", "ts": 1704067200, "answer": "shared answer two, version one"}
         listed.json: |
           {"id": 0, "question": "q0", "tag": "t0", "tags": ["shared answer zero", "filler zero"]}
           {"id": 1, "question": "q1", "tag": "t1", "tags": ["shared answer one", "filler one"]}
@@ -233,3 +259,63 @@ steps:
         - '"matches":\{"answer":\["shared answer two"\],"title":\["shared title two"\]\},"data":\{"tag":"t2"\},"primary_key":\{"question":null,"id":2\}'
         - '"matches":\{"answer":\["shared answer three"\],"note":\["shared note three"\]\},"data":\{"tag":"t3"\},"primary_key":\{"question":null,"id":3\}'
         - '"matches":\{"title":\["shared title four"\]\},"data":\{"tag":"t4"\},"primary_key":\{"question":null,"id":4\}'
+
+  # A write replaces a row's document whatever its key holds: after two updates, each row
+  # matches once, and only the text it holds now.
+  - source-exec:
+      src: |
+        upd/v2.json: |
+          {"id": 0, "question": "q0", "ts": 1706745600, "answer": "shared answer zero, version two"}
+          {"id": 1, "question": null, "ts": 1706745600, "answer": "shared answer one, version two"}
+          {"id": 2, "question": "", "ts": 1706745600, "answer": "shared answer two, version two"}
+  - refresh: updated
+  - refresh: updated_pair
+  - query: SELECT id, question, answer FROM text_search(updated, 'shared')
+    eventually: 30s
+    expect:
+      rows:
+        - [0, q0, 'shared answer zero, version two']
+        - [1, null, 'shared answer one, version two']
+        - [2, '', 'shared answer two, version two']
+  - query: SELECT id, question, answer FROM text_search(updated_pair, 'shared')
+    eventually: 30s
+    expect:
+      rows:
+        - [0, q0, 'shared answer zero, version two']
+        - [1, null, 'shared answer one, version two']
+        - [2, '', 'shared answer two, version two']
+  - source-exec:
+      src: |
+        upd/v3.json: |
+          {"id": 0, "question": "q0", "ts": 1709251200, "answer": "plain answer zero, version three"}
+          {"id": 1, "question": null, "ts": 1709251200, "answer": "plain answer one, version three"}
+          {"id": 2, "question": "", "ts": 1709251200, "answer": "plain answer two, version three"}
+  - refresh: updated
+  - refresh: updated_pair
+  - query: SELECT id, question, answer FROM text_search(updated, 'plain')
+    eventually: 30s
+    expect:
+      rows:
+        - [0, q0, 'plain answer zero, version three']
+        - [1, null, 'plain answer one, version three']
+        - [2, '', 'plain answer two, version three']
+  - query: SELECT id, question, answer FROM text_search(updated_pair, 'plain')
+    eventually: 30s
+    expect:
+      rows:
+        - [0, q0, 'plain answer zero, version three']
+        - [1, null, 'plain answer one, version three']
+        - [2, '', 'plain answer two, version three']
+  - query: SELECT id FROM text_search(updated, 'shared')
+    expect-empty: true
+  - query: SELECT id FROM text_search(updated_pair, 'shared')
+    expect-empty: true
+  # /v1/search names each row by the dataset's `primary_key`, `id`, once, with its own text.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["updated"], "text": "plain", "limit": 100}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /results, length: 3 }
+      body-matches:
+        - '"matches":\{"answer":\["plain answer one, version three"\]\},"primary_key":\{"id":1\}'
+        - '"matches":\{"answer":\["plain answer two, version three"\]\},"primary_key":\{"id":2\}'
