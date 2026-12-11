@@ -3886,8 +3886,9 @@ impl DataFusion {
         Some(lock.lock_owned().await)
     }
 
-    /// How many appends to `table_reference` wait to be written together, and
-    /// how many groups and appends have been written together so far.
+    /// How many appends to `table_reference` wait, measured, to be written
+    /// together, and how many groups and appends have been written together so
+    /// far.
     /// `#[doc(hidden)]` for integration tests; not a stable API.
     #[doc(hidden)]
     #[must_use]

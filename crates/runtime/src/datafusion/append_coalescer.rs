@@ -454,10 +454,17 @@ impl AppendQueue {
         })
     }
 
-    /// How many appends are waiting to be claimed.
+    /// How many appends wait, measured, to be claimed. One still being measured
+    /// is not counted: no group takes it yet, so a caller that waits for this
+    /// count before it lets a group form sees the appends that group can take.
     #[must_use]
     pub(crate) fn queued(&self) -> usize {
-        self.pending.lock().appends.len()
+        self.pending
+            .lock()
+            .appends
+            .iter()
+            .filter(|append| append.measured.is_some())
+            .count()
     }
 
     /// How many groups have been claimed, and how many appends they held.
