@@ -41,7 +41,7 @@ const ERROR_GRACE: Duration = Duration::from_secs(20);
 /// reported as loading.
 const SETTLE_AFTER_READY: Duration = Duration::from_secs(30);
 
-/// How long a `/metrics` scrape waits out `spiced`'s scrape limit (100 a
+/// How long a `/metrics` scrape waits out `spiced`'s scrape limit (1,200 a
 /// minute) before failing: past a full minute's refill, a `429` is not a
 /// burst the harness caused.
 const METRICS_THROTTLE_WAIT: Duration = Duration::from_secs(90);
@@ -675,7 +675,7 @@ impl Spiced {
 
     /// The Prometheus exposition from `/metrics`.
     ///
-    /// `spiced` limits `/metrics` to 100 scrapes a minute and answers past it
+    /// `spiced` limits `/metrics` to 1,200 scrapes a minute and answers past it
     /// with `429` and a plain-text body, which reads as a scrape with no series
     /// at all: a `mark-metrics` taken then records every counter as 0. A `429`
     /// therefore waits for its `Retry-After` and scrapes again, for up to

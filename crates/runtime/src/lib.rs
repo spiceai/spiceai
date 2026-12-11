@@ -75,7 +75,6 @@ use futures::{
     Stream, TryFutureExt,
     future::{join_all, try_join_all},
 };
-use governor::RateLimiter;
 use llms::rerank::RerankerModelStore;
 use model::{EmbeddingModelStore, LLMChatCompletionsModelStore};
 
@@ -2047,7 +2046,7 @@ impl Runtime {
         let prometheus_registry = self.prometheus_registry.clone();
         let cloned_tls_config = tls_config.clone();
         let metrics_rate_limiter =
-            Arc::new(RateLimiter::direct(self.rate_limits.metrics_endpoint_limit));
+            Arc::new(metrics_server::MetricsRateLimiter::new(&self.rate_limits));
 
         let metrics_future = self
             .start_runtime_task(METRICS_SERVER, None, async move {

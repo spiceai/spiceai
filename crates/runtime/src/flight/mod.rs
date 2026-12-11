@@ -1419,13 +1419,14 @@ pub struct RateLimits {
     /// Whether write rate limiting is enabled. When `false`, the rate limiter
     /// layer is still present but the check function always succeeds.
     flight_write_enabled: AtomicBool,
-    /// Rate limit applied to every request served by the `/metrics` HTTP endpoint
-    /// (both local scrapes and `?scope=cluster` fan-out). It is independent of the
-    /// data-path write limit so that clients can still retrieve observability data
-    /// even when their data requests are rate-limited. Because this throttles all
-    /// `/metrics` callers, lowering it to protect the expensive cluster fan-out
-    /// will also throttle ordinary local Prometheus scrapes.
+    /// Rate limit applied to the `/metrics` HTTP endpoint's scrapes of this
+    /// instance. It is independent of the data-path write limit so that clients
+    /// can still retrieve observability data even when their data requests are
+    /// rate-limited.
     pub metrics_endpoint_limit: Quota,
+    /// Rate limit applied to `/metrics?scope=cluster`, where each request fans
+    /// out to the cluster's nodes.
+    pub cluster_metrics_limit: Quota,
 }
 
 impl RateLimits {
@@ -1470,11 +1471,12 @@ impl Default for RateLimits {
                 NonZeroU32::new(100).unwrap_or_else(|| unreachable!("100 is always non-zero")),
             ),
             flight_write_enabled: AtomicBool::new(true),
-            // Allow 100 /metrics HTTP requests every 60 seconds by default.
-            // This is a separate limiter from the data-path write limit so that
-            // clients can still retrieve observability data even when data
-            // requests are rate-limited.
+            // Allow 1,200 /metrics HTTP requests every 60 seconds by default
             metrics_endpoint_limit: Quota::per_minute(
+                NonZeroU32::new(1_200).unwrap_or_else(|| unreachable!("1,200 is always non-zero")),
+            ),
+            // Allow 100 /metrics?scope=cluster HTTP requests every 60 seconds by default
+            cluster_metrics_limit: Quota::per_minute(
                 NonZeroU32::new(100).unwrap_or_else(|| unreachable!("100 is always non-zero")),
             ),
         }
