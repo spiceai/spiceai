@@ -684,12 +684,15 @@ fn holds_views(data_type: &arrow::datatypes::DataType) -> bool {
     }
 }
 
-/// `batch` as the accelerator writes it to `table`, with its size as written
-/// ([`column_bytes`]), for the checks an append takes before it joins a group,
-/// without copying its values; or `None` when one of its values would fail the
-/// write's conversion, the check cannot tell without copying them, or its size
-/// passes `budget`. Each column is sized before it is converted or its nulls
-/// are made, so a batch that passes `budget` allocates nothing past it.
+/// `batch` as the accelerator writes it to `table`, with the bytes it brings to
+/// a group, for the checks an append takes before it joins one, without copying
+/// its values; or `None` when one of its values would fail the write's
+/// conversion, the check cannot tell without copying them, or its bytes pass
+/// `budget`. A group holds the batch as it came and the write converts it, so a
+/// converted column counts both as it came and as written, and a missing one as
+/// its nulls, each with the memory of its arrays. Each column is counted before
+/// it is converted or its nulls are made, so a batch that passes `budget`
+/// allocates little past it.
 ///
 /// A column of the table's type is kept as it is, as is one whose type differs
 /// only in allowing nulls the table's allows too, which the write relabels. A
@@ -715,13 +718,19 @@ fn as_written(table: &Schema, batch: &RecordBatch, budget: usize) -> Option<(Rec
             if !field.is_nullable() {
                 return None;
             }
-            spend(&mut left, null_column_bytes(field.data_type(), rows))?;
+            let estimate = null_column_bytes(field.data_type(), rows);
+            spend(&mut left, estimate)?;
+            let nulls = arrow::array::new_null_array(field.data_type(), rows);
+            spend(
+                &mut left,
+                nulls.get_array_memory_size().saturating_sub(estimate),
+            )?;
             fields.push(arrow::datatypes::Field::new(
                 field.name(),
                 field.data_type().clone(),
                 true,
             ));
-            columns.push(arrow::array::new_null_array(field.data_type(), rows));
+            columns.push(nulls);
             continue;
         };
         if !field.is_nullable() && column.null_count() > 0 {
@@ -740,11 +749,11 @@ fn as_written(table: &Schema, batch: &RecordBatch, budget: usize) -> Option<(Rec
             column.data_type().primitive_width(),
             field.data_type().primitive_width(),
         ) {
-            spend(
-                &mut left,
-                rows.saturating_mul(width).saturating_add(rows.div_ceil(8)),
-            )?;
-            arrow::compute::cast_with_options(
+            let came = column_bytes(column, left)?;
+            spend(&mut left, came)?;
+            let estimate = rows.saturating_mul(width).saturating_add(rows.div_ceil(8));
+            spend(&mut left, estimate)?;
+            let converted = arrow::compute::cast_with_options(
                 column,
                 field.data_type(),
                 &arrow::compute::CastOptions {
@@ -752,7 +761,12 @@ fn as_written(table: &Schema, batch: &RecordBatch, budget: usize) -> Option<(Rec
                     ..arrow::compute::CastOptions::default()
                 },
             )
-            .ok()?
+            .ok()?;
+            spend(
+                &mut left,
+                converted.get_array_memory_size().saturating_sub(estimate),
+            )?;
+            converted
         } else {
             return None;
         };
@@ -874,7 +888,7 @@ mod tests {
     use datafusion::error::DataFusionError;
 
     use super::{
-        AppendQueue, FreeTurn, InsertFailure, InsertStage, MeasuredAppend, QueuedAppend, RowKeys,
+        AppendQueue, FreeTurn, InsertFailure, InsertStage, QueuedAppend, RowKeys,
         measure_append,
     };
     use crate::accelerated::AppendGrouping;
@@ -1445,15 +1459,17 @@ mod tests {
         let table = provider();
         let first = enqueue(&queue, &table, &[(Some(1), 10)]).await;
         let data = vec![batch(&[(None, 20)])];
+        let measured = measure_append(&grouping(&["id"], &["id"]), &schema(), &data);
+        assert!(
+            measured.keys == RowKeys::Alone && measured.bytes <= 64 * 1024,
+            "premise: a null key keeps the append out of groups, and its size would fit beside its neighbors: {measured:?}"
+        );
         let alone = queue.enqueue(
             TableReference::bare("t"),
             Arc::clone(&table),
             schema(),
             Arc::new(data),
-            MeasuredAppend {
-                keys: RowKeys::Alone,
-                bytes: usize::MAX,
-            },
+            measured,
             Arc::new(tokio::sync::RwLock::new(())).read_owned().await,
         );
         let third = enqueue(&queue, &table, &[(Some(3), 30)]).await;
