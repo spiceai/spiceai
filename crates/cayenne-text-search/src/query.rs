@@ -24,8 +24,9 @@ limitations under the License.
 //!
 //! The query analyzer must be the same pipeline used to create the runs. This
 //! module uses Tantivy query grammar, text analysis, BM25, and top-k collection.
-//! Posting intersections and exact phrase matching use the on-disk u64 row and
-//! position coordinates throughout.
+//! Posting intersections and phrase matching use the on-disk u64 row and
+//! position coordinates throughout. Sloppy phrases count matches the way
+//! Tantivy's scored phrase search does.
 
 mod plan;
 
@@ -100,9 +101,6 @@ pub struct Hit {
 /// Search execution error.
 #[derive(Debug, Snafu)]
 pub enum Error {
-    /// The query grammar rejected the input.
-    #[snafu(display("Invalid full-text query syntax"))]
-    Parse,
     /// The query uses a syntax this executor cannot evaluate.
     #[snafu(display("Unsupported full-text query syntax: {syntax}"))]
     Unsupported {
@@ -146,16 +144,18 @@ pub enum Error {
 /// Result of executing a full-text search.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Execute terms, exact phrases, Boolean clauses, and match-all queries.
+/// Execute terms, exact and sloppy phrases, Boolean clauses, boosts, and
+/// match-all queries.
 ///
-/// Bare terms are optional unless required with `AND` or `+`. Results are
+/// Bare terms are optional unless required with `AND` or `+`. Input that the
+/// grammar rejects is searched as optional bare words. Results are
 /// ordered by descending score, then by ascending file path and physical row.
 /// Supply runs for one column and analyzer in preference order. The first run
 /// covering a file owns that whole file for this search, including when a merged
 /// run overlaps one of its inputs.
 ///
 /// # Errors
-/// Returns an error for unsupported or invalid query syntax, invalid or
+/// Returns an error for unsupported query syntax, invalid or
 /// incomplete snapshot coverage, malformed payloads, and object-store failures.
 pub async fn search(
     store: &dyn ObjectStore,
@@ -568,6 +568,9 @@ async fn phrase_count(
             })?;
         words.push((tokens, offset));
     }
+    if phrase.slop > 0 {
+        return sloppy_phrase_count(&words, u64::from(phrase.slop));
+    }
     let mut count = 0;
     if let Some(((first, _), rest)) = words.split_first() {
         for &start in *first {
@@ -582,6 +585,164 @@ async fn phrase_count(
         }
     }
     Ok(count)
+}
+
+// The functions below port Tantivy's `PhraseScorer` slop counting. The count is
+// the BM25 term frequency of a phrase, so the port keeps Tantivy's results,
+// including where its multi-term count is approximate. Unlike Tantivy, slop
+// accumulates in u64, so slops above 255 do not wrap.
+fn sloppy_phrase_count(words: &[(&Vec<u64>, u64)], slop: u64) -> Result<u64> {
+    // Align every term to the phrase start without subtracting below zero.
+    let max_offset = words.iter().map(|&(_, offset)| offset).max().unwrap_or(0);
+    let mut aligned = Vec::with_capacity(words.len());
+    for &(tokens, offset) in words {
+        let shift = max_offset - offset;
+        let positions = tokens
+            .iter()
+            .map(|position| position.checked_add(shift))
+            .collect::<Option<Vec<_>>>()
+            .context(OverflowSnafu)?;
+        aligned.push(positions);
+    }
+    let Some((last, [first, middle @ ..])) = aligned.split_last() else {
+        return Ok(0);
+    };
+    if middle.is_empty() {
+        return Ok(slop_count(first, last, slop));
+    }
+    let mut left = first.clone();
+    let mut left_slops = Vec::new();
+    for right in middle {
+        carrying_slop_count(&mut left, &mut left_slops, right, slop, true);
+        if left.is_empty() {
+            return Ok(0);
+        }
+    }
+    Ok(carrying_slop_count(
+        &mut left,
+        &mut left_slops,
+        last,
+        slop,
+        false,
+    ))
+}
+
+// Tantivy's `intersection_count_with_slop` for a two-term phrase.
+fn slop_count(left: &[u64], right: &[u64], slop: u64) -> u64 {
+    let (mut left_index, mut right_index, mut count) = (0, 0, 0);
+    while left_index < left.len() && right_index < right.len() {
+        let (left_value, right_value) = (left[left_index], right[right_index]);
+        if left_value.abs_diff(right_value) <= slop {
+            // Prefer the last left position that does not pass the right one.
+            while left
+                .get(left_index + 1)
+                .is_some_and(|&next| next <= right_value)
+            {
+                left_index += 1;
+            }
+            count += 1;
+            left_index += 1;
+            right_index += 1;
+        } else if left_value < right_value {
+            left_index += 1;
+        } else {
+            right_index += 1;
+        }
+    }
+    count
+}
+
+// Tantivy's `intersection_count_with_carrying_slop`. Each kept left position
+// carries the slop spent so far. With `update_left`, `left` becomes the
+// positions that can still extend the phrase.
+fn carrying_slop_count(
+    left: &mut Vec<u64>,
+    left_slops: &mut Vec<u64>,
+    right: &[u64],
+    max_slop: u64,
+    update_left: bool,
+) -> u64 {
+    if left.is_empty() || right.is_empty() {
+        if update_left {
+            left.clear();
+            left_slops.clear();
+        }
+        return 0;
+    }
+    let mut positions = Vec::new();
+    let mut slops: Vec<u64> = Vec::new();
+    let mut keep = |slop: u64, position: u64| {
+        if !update_left {
+            return;
+        }
+        if positions.last() == Some(&position) {
+            if let Some(last) = slops.last_mut() {
+                *last = (*last).min(slop);
+            }
+        } else {
+            positions.push(position);
+            slops.push(slop);
+        }
+    };
+    let (mut left_index, mut right_index, mut count) = (0, 0, 0);
+    loop {
+        let left_value = left[left_index];
+        let spent = left_slops.get(left_index).copied().unwrap_or(0);
+        let right_value = right[right_index];
+        let distance = spent.saturating_add(left_value.abs_diff(right_value));
+        if distance <= max_slop {
+            let (smaller, larger, mut index, smaller_positions) = if left_value < right_value {
+                (left_value, right_value, left_index, left.as_slice())
+            } else {
+                (right_value, left_value, right_index, right)
+            };
+            let mut new_slop = distance;
+            keep(new_slop, smaller);
+            while let Some(&next) = smaller_positions.get(index + 1) {
+                if next > larger {
+                    break;
+                }
+                index += 1;
+                new_slop = spent.saturating_add(next.abs_diff(larger));
+                keep(new_slop, next);
+            }
+            keep(new_slop, larger);
+            count += 1;
+            left_index += 1;
+            right_index += 1;
+        } else if left_value < right_value {
+            left_index += 1;
+        } else {
+            right_index += 1;
+        }
+        if left_index >= left.len() {
+            let left_value = left[left.len() - 1];
+            let spent = left_slops.last().copied().unwrap_or(0);
+            for &right_value in &right[right_index..] {
+                let slop = spent.saturating_add(left_value.abs_diff(right_value));
+                if slop <= max_slop {
+                    keep(slop, right_value);
+                }
+            }
+            break;
+        }
+        if right_index >= right.len() {
+            let right_value = right[right.len() - 1];
+            for (index, &left_value) in left.iter().enumerate().skip(left_index) {
+                let spent = left_slops.get(index).copied().unwrap_or(0);
+                let slop = spent.saturating_add(left_value.abs_diff(right_value));
+                if slop <= max_slop {
+                    keep(slop, left_value);
+                }
+            }
+            break;
+        }
+    }
+    if update_left {
+        *left = positions;
+        *left_slops = slops;
+    }
+    count
 }
 
 fn match_leaf(file: &FilePostings<'_>, hit: &Candidate, leaf: Leaf) -> Match {
@@ -760,7 +921,40 @@ fn invalid_payload(reason: &'static str) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::row_length_ranges;
+    use super::{row_length_ranges, sloppy_phrase_count};
+
+    // Phrase frequencies from Tantivy 0.26.1 `explain` on the same rows with
+    // `TopDocs`. Each term is (positions in the row, offset in the query).
+    #[test]
+    fn sloppy_phrase_counts_match_tantivy() {
+        let count = |terms: &[(&[u64], u64)], slop| {
+            let terms = terms
+                .iter()
+                .map(|&(positions, offset)| (positions.to_vec(), offset))
+                .collect::<Vec<_>>();
+            let words = terms
+                .iter()
+                .map(|(positions, offset)| (positions, *offset))
+                .collect::<Vec<_>>();
+            sloppy_phrase_count(&words, slop).ok()
+        };
+        // "red red fox fox jumps jumps" for "red fox jumps"
+        let doubled: &[(&[u64], u64)] = &[(&[0, 1], 0), (&[2, 3], 1), (&[4, 5], 2)];
+        assert_eq!(count(doubled, 1), Some(1));
+        assert_eq!(count(doubled, 2), Some(2));
+        assert_eq!(count(doubled, 4), Some(2));
+        // "fox red jumps red fox" for "red fox jumps"
+        let shuffled: &[(&[u64], u64)] = &[(&[1, 3], 0), (&[0, 4], 1), (&[2], 2)];
+        assert_eq!(count(shuffled, 2), Some(0));
+        assert_eq!(count(shuffled, 3), Some(1));
+        // "jumps fox red" for "red fox jumps"
+        let reversed: &[(&[u64], u64)] = &[(&[2], 0), (&[1], 1), (&[0], 2)];
+        assert_eq!(count(reversed, 3), Some(0));
+        assert_eq!(count(reversed, 4), Some(1));
+        // "fox red jumps red fox" and "red x x x x x fox jumps" for "red fox"~5
+        assert_eq!(count(&[(&[1, 3], 0), (&[0, 4], 1)], 5), Some(2));
+        assert_eq!(count(&[(&[0], 0), (&[6], 1)], 5), Some(1));
+    }
 
     #[test]
     fn row_lengths_merge_adjacent_rows_and_preserve_gaps() {
