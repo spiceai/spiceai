@@ -60,6 +60,14 @@ const MEMBER_MAX_ROWS: usize = 8_192;
 /// The most bytes one append may bring to a group, as written ([`measure_append`]).
 const MEMBER_MAX_BYTES: usize = 8 * 1024 * 1024;
 
+/// The most rows of an append whose keys are encoded at once, so that encoding
+/// them allocates little past what is left of its share of a group.
+const KEY_CHUNK_ROWS: usize = 1_024;
+
+/// What the queue keeps for each key of an append beside its bytes: its
+/// pointer and length, and the set's control byte.
+const KEY_OVERHEAD: usize = std::mem::size_of::<Box<[u8]>>() + 1;
+
 /// The most rows one group writes. A group always takes the append at the head
 /// of the queue, so no append waits on this bound behind more than the groups
 /// ahead of it.
@@ -446,8 +454,12 @@ pub(crate) fn measure_append(
         bytes = bytes.saturating_add(size);
         written.push(batch);
     }
-    let keys = member_keys(grouping, &written).unwrap_or(RowKeys::Alone);
-    MeasuredAppend { keys, bytes }
+    let (keys, key_bytes) = member_keys(grouping, &written, MEMBER_MAX_BYTES.saturating_sub(bytes))
+        .unwrap_or((RowKeys::Alone, 0));
+    MeasuredAppend {
+        keys,
+        bytes: bytes.saturating_add(key_bytes),
+    }
 }
 
 /// The encoded value of `grouping.key` in each row of `data`, to keep appends
@@ -459,14 +471,21 @@ pub(crate) fn measure_append(
 /// `grouping.non_null` is missing or holds a null, which the accelerator
 /// refuses; the partition key fails on a row ([`computes_partition_key`]); or a
 /// key column is dictionary-encoded, whose values encoding the key copies once
-/// per row, past what [`column_bytes`] counts. The keys are read from the rows
-/// as written.
-fn member_keys(grouping: &AppendGrouping, data: &[RecordBatch]) -> Option<RowKeys> {
+/// per row, past what [`column_bytes`] counts; or its keys pass `budget`. The
+/// keys are read from the rows as written, with the bytes the queue keeps for
+/// them. They are encoded [`KEY_CHUNK_ROWS`] rows at a time, each chunk and the
+/// keys kept from it counted against `budget` as they are made, so encoding the
+/// keys of an append written alone for its keys allocates little past it.
+fn member_keys(
+    grouping: &AppendGrouping,
+    data: &[RecordBatch],
+    budget: usize,
+) -> Option<(RowKeys, usize)> {
     let Some(schema) = data.first().map(RecordBatch::schema) else {
         return Some(if grouping.key.is_empty() {
-            RowKeys::Unkeyed
+            (RowKeys::Unkeyed, 0)
         } else {
-            RowKeys::Keyed(HashSet::new())
+            (RowKeys::Keyed(HashSet::new()), 0)
         });
     };
     let schema = &schema;
@@ -489,7 +508,7 @@ fn member_keys(grouping: &AppendGrouping, data: &[RecordBatch]) -> Option<RowKey
         return None;
     }
     if grouping.key.is_empty() {
-        return Some(RowKeys::Unkeyed);
+        return Some((RowKeys::Unkeyed, 0));
     }
     let indices = grouping
         .key
@@ -511,19 +530,34 @@ fn member_keys(grouping: &AppendGrouping, data: &[RecordBatch]) -> Option<RowKey
             .collect(),
     )
     .ok()?;
+    let mut left = budget;
     let mut keys = HashSet::with_capacity(data.iter().map(RecordBatch::num_rows).sum());
     for batch in data {
-        let columns: Vec<ArrayRef> = indices
-            .iter()
-            .map(|&index| Arc::clone(batch.column(index)))
-            .collect();
-        if columns.iter().any(|column| column.null_count() > 0) {
-            return None;
+        let mut start = 0;
+        while start < batch.num_rows() {
+            let len = KEY_CHUNK_ROWS.min(batch.num_rows() - start);
+            let columns: Vec<ArrayRef> = indices
+                .iter()
+                .map(|&index| batch.column(index).slice(start, len))
+                .collect();
+            if columns.iter().any(|column| column.null_count() > 0) {
+                return None;
+            }
+            let rows = converter.convert_columns(&columns).ok()?;
+            if rows.size() > left {
+                return None;
+            }
+            for row in &rows {
+                let key = Box::<[u8]>::from(row.as_ref());
+                let kept = key.len().saturating_add(KEY_OVERHEAD);
+                if keys.insert(key) {
+                    left = left.checked_sub(kept)?;
+                }
+            }
+            start += len;
         }
-        let rows = converter.convert_columns(&columns).ok()?;
-        keys.extend(rows.iter().map(|row| Box::<[u8]>::from(row.as_ref())));
     }
-    Some(RowKeys::Keyed(keys))
+    Some((RowKeys::Keyed(keys), budget.saturating_sub(left)))
 }
 
 /// The bytes a column brings to a group, as the accelerator writes them: its
@@ -744,6 +778,13 @@ fn as_written(table: &Schema, batch: &RecordBatch, budget: usize) -> Option<(Rec
             ) {
             let bytes = column_bytes(column, left)?;
             spend(&mut left, bytes)?;
+            // A string or binary column the write lays out anew takes new
+            // offsets or views beside the values already counted.
+            if same_layout_family(column.data_type(), field.data_type())
+                && column.data_type() != field.data_type()
+            {
+                spend(&mut left, null_column_bytes(field.data_type(), rows))?;
+            }
             Arc::clone(column)
         } else if let (Some(_), Some(width)) = (
             column.data_type().primitive_width(),
@@ -888,8 +929,7 @@ mod tests {
     use datafusion::error::DataFusionError;
 
     use super::{
-        AppendQueue, FreeTurn, InsertFailure, InsertStage, QueuedAppend, RowKeys,
-        measure_append,
+        AppendQueue, FreeTurn, InsertFailure, InsertStage, QueuedAppend, RowKeys, measure_append,
     };
     use crate::accelerated::AppendGrouping;
 
@@ -1251,6 +1291,104 @@ mod tests {
             ],
             ["unkeyed", "alone", "alone"],
             "as stored it fits; widened to 64 bits, or with 199 columns of nulls written for it, it does not"
+        );
+    }
+
+    /// A string column the write lays out anew counts its new offsets or views
+    /// as well: empty strings that fit a member's share as they come pass it
+    /// once given a view each, so the append is written alone into a table of
+    /// views and joins a group in one of offsets.
+    #[test]
+    fn an_append_counts_the_layout_its_strings_are_written_in() {
+        const ROWS: usize = 4_096;
+        const COLUMNS: usize = 400;
+        let names: Vec<String> = (0..COLUMNS).map(|column| format!("s{column}")).collect();
+        let table_of = |data_type: &DataType| -> SchemaRef {
+            Arc::new(Schema::new(
+                names
+                    .iter()
+                    .map(|name| Field::new(name, data_type.clone(), true))
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        let strings = vec![
+            RecordBatch::try_new(
+                table_of(&DataType::Utf8),
+                names
+                    .iter()
+                    .map(|_| {
+                        Arc::new(arrow::array::StringArray::from(vec![""; ROWS]))
+                            as arrow::array::ArrayRef
+                    })
+                    .collect(),
+            )
+            .expect("batch"),
+        ];
+        assert!(
+            strings
+                .iter()
+                .map(RecordBatch::get_array_memory_size)
+                .sum::<usize>()
+                < super::MEMBER_MAX_BYTES,
+            "premise: the append's buffers are within its share of a group"
+        );
+        assert_eq!(
+            [
+                kind_of_keys(&[], &table_of(&DataType::Utf8), &strings),
+                kind_of_keys(&[], &table_of(&DataType::Utf8View), &strings),
+            ],
+            ["unkeyed", "alone"],
+            "written with offsets it fits; given a view each it does not"
+        );
+    }
+
+    /// An append's keys count within its share of a group, as the queue keeps
+    /// them: rows whose wide composite key encodes past that share, though
+    /// their columns are small, are written alone, and the same rows keyed by
+    /// a narrow key join a group, keyed.
+    #[test]
+    fn an_append_whose_keys_pass_its_share_is_written_alone() {
+        const ROWS: usize = 8_192;
+        const COLUMNS: usize = 1_024;
+        // Distinct rows: the first 13 columns spell out each row's number.
+        const SPELLED: usize = 13;
+        let names: Vec<String> = (0..COLUMNS).map(|column| format!("b{column}")).collect();
+        let table: SchemaRef = Arc::new(Schema::new(
+            names
+                .iter()
+                .map(|name| Field::new(name, DataType::Boolean, false))
+                .collect::<Vec<_>>(),
+        ));
+        let data = vec![
+            RecordBatch::try_new(
+                Arc::clone(&table),
+                (0..COLUMNS)
+                    .map(|column| {
+                        Arc::new(arrow::array::BooleanArray::from(
+                            (0..ROWS)
+                                .map(|row| (row >> (column % SPELLED)) & 1 == 1)
+                                .collect::<Vec<_>>(),
+                        )) as arrow::array::ArrayRef
+                    })
+                    .collect(),
+            )
+            .expect("batch"),
+        ];
+        assert!(
+            data.iter()
+                .map(RecordBatch::get_array_memory_size)
+                .sum::<usize>()
+                < super::MEMBER_MAX_BYTES,
+            "premise: the append's buffers are within its share of a group"
+        );
+        let wide: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(
+            [
+                kind_of_keys(&wide[..SPELLED], &table, &data),
+                kind_of_keys(&wide, &table, &data),
+            ],
+            ["keyed", "alone"],
+            "a narrow key fits its share; one encoding two bytes for each of 1,024 columns in every row does not"
         );
     }
 
