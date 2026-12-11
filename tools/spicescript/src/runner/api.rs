@@ -410,9 +410,9 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
     // The step with its assertions' values substituted, as its response and a
     // background response are checked against it.
     let step = &HttpStep {
+        expect_headers,
         body_contains,
         json,
-        expect_headers,
         ..step.clone()
     };
     if let Some(id) = &step.background {

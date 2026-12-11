@@ -1105,18 +1105,23 @@ impl CayenneTableProvider {
                 .fail(),
             );
         }
-        let stats = match self
-            .hold_staged_batch(
-                &write_key,
-                &files,
-                rows,
-                ndv_sketches.as_deref(),
-                partition_spec,
-                staged_here,
-                sizes,
-            )
-            .await
-        {
+        // Its tags are checked once it is known not to have committed, so a
+        // resend of a committed batch is answered as one.
+        let held = match self.check_partition_tags(partition_spec, &files, rows) {
+            Ok(()) => {
+                self.hold_staged_batch(
+                    &write_key,
+                    &files,
+                    rows,
+                    ndv_sketches.as_deref(),
+                    staged_here,
+                    sizes,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        let stats = match held {
             Ok(stats) => stats,
             Err(error) => {
                 if staged_here {
@@ -1696,7 +1701,6 @@ impl CayenneTableProvider {
         files: &[StagedFile],
         rows: u64,
         ndv_sketches: Option<&[u8]>,
-        partition_spec: &[PartitionSpecField],
         staged_here: bool,
         sizes: Option<&ArrivalSizes>,
     ) -> Result<Arc<ColumnStatsAccumulator>> {
@@ -1746,7 +1750,6 @@ impl CayenneTableProvider {
                 "its files hold {declared_rows} row(s), not the {rows} it declares"
             )));
         }
-        self.check_partition_tags(partition_spec, files, rows)?;
         let schema = self.table_schema();
         // Statistics recorded for another schema mean the dataset's schema
         // changed after the batch was staged: staged again, its rows may fit.
