@@ -217,10 +217,14 @@ YAML
     fi
   }
   cleanup() {
+    local status=$?
     if spiced_running; then
       stop_spiced || return 0
     fi
-    if [[ "$OWN_WORK_DIR" == 1 && "${KEEP:-0}" != 1 ]]; then rm -rf "$WORK_DIR"; fi
+    # A failed run keeps the work directory its errors name, as KEEP=1 does.
+    if [[ "$OWN_WORK_DIR" == 1 ]]; then
+      if (( status == 0 )) && [[ "${KEEP:-0}" != 1 ]]; then rm -rf "$WORK_DIR"; else echo "kept $WORK_DIR" >&2; fi
+    fi
   }
   trap cleanup EXIT
   http_addr_ok "$HTTP_ADDR" || { echo "HTTP_ADDR must be one IPv4 address and port, such as 127.0.0.1:18493, not $HTTP_ADDR"; exit 2; }
@@ -235,7 +239,8 @@ YAML
   URL="http://$HTTP_ADDR"
   echo "binary: $("$SPICED" --version 2>/dev/null | head -1)"
   echo "binary_path: $SPICED"
-  echo "binary_sha256: $(sha256sum "$SPICED" | awk '{print $1}')"
+  # macOS has shasum, and sha256sum only in recent releases.
+  echo "binary_sha256: $( { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$SPICED"; else shasum -a 256 "$SPICED"; fi; } | awk '{print $1}')"
   echo "git_head: $(git rev-parse HEAD 2>/dev/null || true)"
   ready=0
   deadline=$((SECONDS + 90))
@@ -291,6 +296,10 @@ sql_case() {
       verdict=" | FAIL expected count=$want_n ids=$want"
       FAILED=1
     fi
+  elif [[ "$n" == error:* || "$ids" == error:* ]]; then
+    # A query printed without expected ids must still answer.
+    verdict=" | FAIL"
+    FAILED=1
   fi
   printf 'sql | %s | count=%s | ids=%s%s\n' "$label" "$n" "$ids" "$verdict"
   LAST_IDS="$ids"

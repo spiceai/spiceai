@@ -7,8 +7,8 @@ SPICED=${SPICED:-spiced}
 PY=${PY:-python3}                      # needs pyarrow
 HP=${HP:-18190}; FP=${FP:-50161}
 MODES=${MODES:-"memory file"}          # Cayenne acceleration modes to cover
-# ENGINES named accelerators this script no longer runs; a caller who sets it expects a
-# matrix MODES does not give, so refuse it instead of running both modes.
+# ENGINES selects accelerators, which this script does not run: refuse it, so a caller
+# expecting that matrix is not given the MODES matrix instead.
 [ -z "${ENGINES+set}" ] || { echo "ENGINES is not read: set MODES to the Cayenne modes to cover (memory, file; default \"memory file\")"; exit 2; }
 # A non-UTC zone, so a read of an offset-free string in the host zone shows up.
 SPICED_TZ=${SPICED_TZ:-Asia/Tokyo}
@@ -53,7 +53,7 @@ running() {
 owns_listener() {
   local pid="$1" addr="$2"
   if [ -d /proc/self ]; then
-    "$PY" - "$pid" "${addr%:*}" "${addr##*:}" <<'PY'
+    $PY - "$pid" "${addr%:*}" "${addr##*:}" <<'PY'
 import os, socket, sys
 pid, ip, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 # /proc/net/tcp prints the local address as a host-order u32 and the port, in hex.
@@ -91,7 +91,8 @@ stop() {
   running && kill -KILL "$PID" 2>/dev/null
   wait "$PID" 2>/dev/null; PID=
 }
-cleanup() { stop; [ "${KEEP:-0}" = 1 ] && echo "kept $W" || rm -rf "$W"; }
+# A failed run keeps the workdir its errors name, as KEEP=1 does.
+cleanup() { local status=$?; stop; if [ "${KEEP:-0}" = 1 ] || [ "$status" != 0 ]; then echo "kept $W"; else rm -rf "$W"; fi; }
 trap cleanup EXIT
 pod() { mkdir -p "$W/$1"; sed "s#__DATA__#$DATA#g" > "$W/$1/spicepod.yaml"; } # $1 = name; spicepod on stdin
 # Starts spiced on pod $1 and returns 0 once it is ready, within 60s. Only the spiced

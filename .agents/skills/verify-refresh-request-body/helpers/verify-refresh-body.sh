@@ -105,10 +105,14 @@ YAML
     fi
   }
   cleanup() {
+    local status=$?
     if spiced_running; then
       stop_spiced || return 0
     fi
-    if [[ "$OWN_WORK_DIR" == 1 && "${KEEP:-0}" != 1 ]]; then rm -rf "$WORK_DIR"; fi
+    # A failed run keeps the work directory its errors name, as KEEP=1 does.
+    if [[ "$OWN_WORK_DIR" == 1 ]]; then
+      if (( status == 0 )) && [[ "${KEEP:-0}" != 1 ]]; then rm -rf "$WORK_DIR"; else echo "kept $WORK_DIR" >&2; fi
+    fi
   }
   trap cleanup EXIT
   # Refuse to start if something already answers on HTTP_ADDR: the results would come

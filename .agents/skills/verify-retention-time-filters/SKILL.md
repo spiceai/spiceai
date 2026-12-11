@@ -61,7 +61,7 @@ SPICED=/path/to/spiced .agents/skills/verify-retention-time-filters/run.sh
 | `HP` / `FP` | `18190` / `50161` | HTTP / Flight ports (metrics at `HP+1000`) |
 | `MODES` | `memory file` | Cayenne acceleration modes to cover (`ENGINES`, which named accelerators, is refused with exit 2) |
 | `SPICED_TZ` | `Asia/Tokyo` | `TZ` for `spiced` |
-| `KEEP` | `0` | `1` keeps the workdir with each `spiced.log` |
+| `KEEP` | `0` | `1` keeps the workdir with each `spiced.log`; a run that fails keeps it too |
 
 Each check prints `PASS` or `FAIL`. The script ends with `ALL PASS` (exit 0) or
 `SOME CHECKS FAILED` (exit 1).

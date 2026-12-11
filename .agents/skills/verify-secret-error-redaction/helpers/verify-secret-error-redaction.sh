@@ -620,6 +620,9 @@ drive_status() {
   mkdir -p "$EVIDENCE"
   local ev="${EVIDENCE}/${LABEL}"
   mkdir -p "$ev"
+  # Nothing from an earlier drive of this label may sit beside this one's files.
+  rm -f "${EVIDENCE}/${LABEL}-datasets.json" "${EVIDENCE}/${LABEL}-summary.txt" \
+    "${EVIDENCE}/${LABEL}-log-grep.txt" "${EVIDENCE}/${LABEL}-spiced.log"
   require_launched_listener "before reading the dataset status"
   DRIVE_IDENTITY="$LAUNCHED_IDENTITY"
   curl -q --noproxy '*' -sS --max-time 10 "http://${HTTP_ADDR}/v1/datasets?status=true" \
@@ -652,6 +655,24 @@ PY
 CLEANUP_KILLED=0
 # The spiced this shell launched: check and compare read its exit status after cleanup.
 LAUNCHED_PID=""
+# The pid cleanup saw exit, so check and compare can tell it stopped the one launched here.
+CLEANUP_PID=""
+# Stops the spiced this shell launched, from the launch's own record, when cleanup did not
+# (its spiced.pid went missing or names another pid): TERM, then KILL 30 s later, each
+# only while bash still lists it as this shell's unreaped child.
+stop_launched_child() {
+  local deadline
+  own_unreaped_child "$LAUNCHED_PID" || return 0
+  kill -TERM "$LAUNCHED_PID" 2>/dev/null || true
+  deadline=$((SECONDS + 30))
+  while (( SECONDS < deadline )) && own_unreaped_child "$LAUNCHED_PID"; do sleep 0.1; done
+  own_unreaped_child "$LAUNCHED_PID" || return 0
+  kill -KILL "$LAUNCHED_PID" 2>/dev/null || true
+  deadline=$((SECONDS + 5))
+  while (( SECONDS < deadline )) && own_unreaped_child "$LAUNCHED_PID"; do sleep 0.1; done
+  ! own_unreaped_child "$LAUNCHED_PID" || \
+    die "spiced pid ${LAUNCHED_PID} still runs after TERM and KILL; check it with ps -p ${LAUNCHED_PID}"
+}
 # check and compare read the log as complete only once spiced has exited 0, as it does
 # when TERM shuts it down: a crash, or the KILL cleanup sends 30 s after TERM, can end
 # the log before a line spiced was writing. spiced is this shell's child, so wait reads
@@ -659,6 +680,11 @@ LAUNCHED_PID=""
 require_clean_exit() {
   local status=0
   [[ -n "$LAUNCHED_PID" ]] || die "no spiced was launched, so there is no log to read"
+  if [[ "$CLEANUP_PID" != "$LAUNCHED_PID" ]]; then
+    stop_launched_child
+    die "cleanup did not find spiced pid ${LAUNCHED_PID} in $(pidfile), so this run stopped it from its own launch record; a run whose record changed under it is not evidence"
+  fi
+  # cleanup saw it exit, so wait returns at once.
   wait "$LAUNCHED_PID" 2>/dev/null || status=$?
   (( status != 0 )) || return 0
   [[ "$CLEANUP_KILLED" != 1 ]] || \
@@ -735,6 +761,7 @@ cmd_cleanup() {
       die "${pf} names no pid, so cleanup cannot tell whether a spiced from the launch still runs; its run files stay in ${WORK}. Such a spiced holds $(logfile) open: find it with lsof $(logfile), stop it, and remove ${pf}"
     if process_is_stopped "$pid"; then
       rm -f "$pf" "$identf"
+      CLEANUP_PID="$pid"
       echo "pid ${pid} is already gone"
     else
       [[ -f "$identf" ]] || die "no process identity at ${identf}; refusing to signal pid ${pid}"
@@ -777,6 +804,7 @@ cmd_cleanup() {
         fi
       fi
       rm -f "$pf" "$identf"
+      CLEANUP_PID="$pid"
       echo "stopped pid ${pid}"
     fi
   else

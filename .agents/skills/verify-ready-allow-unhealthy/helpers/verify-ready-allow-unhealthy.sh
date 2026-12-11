@@ -796,7 +796,7 @@ cmd_poll() {
   local dest="$EVIDENCE/$LABEL"
   dest="$(cd "$dest" && pwd)"
   # Nothing from an earlier poll of this label may sit beside this one's samples.
-  rm -f "$dest/summary.txt" "$dest/poll.csv" "$dest/poll.rejected.csv" "$dest/spiced.log" "$dest/spiced.log.start"
+  rm -f "$dest/summary.txt" "$dest/poll.csv" "$dest/poll.rejected.csv" "$dest/spiced.log" "$dest/spiced.log.start" "$dest/source.log"
   cp "$WORK/spicepod.yaml" "$dest/spicepod.yaml"
   mkdir -p "$dest/data"
   cp "$WORK/data/"* "$dest/data/"
@@ -990,9 +990,10 @@ run_one_side() {
       # The nested subshell does not inherit this trap, so it sets its own to release the
       # lock. A side whose processes cleanup could not stop fails.
       ( trap release_on_exit EXIT; cmd_cleanup --work "$SIDE_WORK" ) || { (( status != 0 )) || status=1; }
-      # A passing compare removes the work dir, so the evidence keeps both logs as they
-      # stand once their processes have exited.
-      if [[ -d "$SIDE_DEST" ]]; then
+      # A passing compare removes the work dir, so a side that passed keeps both logs in
+      # its evidence, as they stand once their processes have exited. A failed side keeps
+      # them in its work dir and writes nothing beside an earlier run's evidence.
+      if (( status == 0 )) && [[ -d "$SIDE_DEST" ]]; then
         local f
         for f in spiced.log source.log; do
           [[ ! -f "$SIDE_WORK/$f" ]] || cp "$SIDE_WORK/$f" "$SIDE_DEST/$f" || { (( status != 0 )) || status=1; }

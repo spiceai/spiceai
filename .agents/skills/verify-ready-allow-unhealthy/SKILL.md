@@ -86,7 +86,7 @@ Each label writes:
 - `spicepod.yaml` and `data/nation.csv`
 - `poll.csv` — one row per second: unix time, plain code, allow_unhealthy code, nation status, missing status. A request whose answer did not arrive whole within 2 s is recorded as `curl_exit_N` (its dataset statuses as `unreadable`), counted in `plain_failed` or `allow_unhealthy_failed`, and skipped when counting flips.
 - `summary.txt` — `helper_git_head` (the helper checkout, not the binary), `binary_version` and `binary_allocator` (from the running `spiced`'s own startup line, recorded at launch; the allocator is `default` when the line names none), duration, flip counts, status timeline. A new poll of a label first removes the files an earlier poll of it left.
-- `spiced.log` and `source.log` — each copied once its process has exited
+- `spiced.log` and `source.log` — for a `compare` side that passed, copied once their processes have exited (a failed side keeps them in its work dir)
 
 Expected after the sticky-failure fix:
 
@@ -108,7 +108,7 @@ Baseline vs candidate in one shot (builds are the caller's job; the baseline is 
   --seconds 330
 ```
 
-Each side runs in a subshell with its own work dir and ports. An `EXIT` trap installed before launch always runs `cleanup` for that side. `poll` copies the side's spicepod and data into the evidence, and the side's `EXIT` trap copies `spiced.log` and `source.log` once cleanup has stopped their processes, so when both sides pass with nothing left running, `compare` removes their work dirs (`/tmp/spice-ready-allow-unhealthy-<label>-*`) at exit; after any failure, or with `KEEP=1`, it keeps both and prints their paths.
+Each side runs in a subshell with its own work dir and ports. An `EXIT` trap installed before launch always runs `cleanup` for that side. `poll` copies the side's spicepod and data into the evidence, and a side that passed has its `EXIT` trap copy `spiced.log` and `source.log` once cleanup has stopped their processes, so when both sides pass with nothing left running, `compare` removes their work dirs (`/tmp/spice-ready-allow-unhealthy-<label>-*`) at exit; after any failure, or with `KEEP=1`, it keeps both and prints their paths.
 
 ### 5. Cleanup
 
