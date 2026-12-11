@@ -21,6 +21,7 @@ mod generator;
 mod harvest;
 mod metrics;
 mod s3_proxy;
+mod scenario;
 mod scorecard;
 mod workload;
 
@@ -74,6 +75,8 @@ enum Commands {
         #[command(subcommand)]
         command: CorpusCommands,
     },
+    /// Drive an external Spice runtime with adaptive ramp/soak corpus replay, concurrent SQL queries, freshness probes, and OTLP metrics export.
+    Scenario(Box<scenario::ScenarioArgs>),
 }
 
 #[derive(Subcommand)]
@@ -382,6 +385,12 @@ async fn main() -> Result<()> {
             std::fs::write(&out_path, serde_json::to_vec_pretty(&result)?)?;
             println!("\n{}", scorecard::render_single(&result, use_color));
             println!("Saved {}", out_path.display());
+        }
+        Commands::Scenario(args) => {
+            let cancelled = scenario::run_scenario(&args).await?;
+            if cancelled {
+                std::process::exit(130);
+            }
         }
     }
 

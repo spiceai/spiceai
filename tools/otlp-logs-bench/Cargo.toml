@@ -10,7 +10,7 @@ publish = false
 [features]
 default = []
 # Enables direct read-only harvesting from object-native Cayenne vNext state locations (`--sources cayenne-vnext`).
-cayenne = ["dep:arrow", "dep:cayenne", "dep:datafusion", "dep:object_store", "dep:url"]
+cayenne = ["dep:arrow", "dep:cayenne", "dep:datafusion"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -25,8 +25,8 @@ datafusion = { workspace = true, optional = true }
 futures = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
-object_store = { workspace = true, optional = true }
-opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic", "logs"] }
+object_store = { workspace = true }
+opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic", "logs", "metrics"] }
 prost = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
@@ -37,7 +37,7 @@ sha2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tonic = { workspace = true }
-url = { workspace = true, optional = true }
+url = { workspace = true }
 zip = { version = "9.1", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 
