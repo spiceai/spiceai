@@ -36,7 +36,7 @@ use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::{
     Expr as LogicalExpr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder,
 };
-use datafusion::logical_expr::{JoinType, Operator, binary_expr, col, lit};
+use datafusion::logical_expr::{Expr, JoinType, Operator, binary_expr, ident, lit};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::{SessionContext, coalesce};
 use futures::StreamExt;
@@ -452,7 +452,7 @@ async fn reciprocal_rank_fusion_plan(
 
         // Build: SELECT *, ROW_NUMBER() OVER (ORDER BY score DESC) AS rank FROM table
         let window_expr = row_number()
-            .order_by(vec![col(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])
+            .order_by(vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])
             .build()?
             .alias("rank");
 
@@ -477,7 +477,7 @@ async fn reciprocal_rank_fusion_plan(
         let on_exprs = primary_key.iter().map(|pk| {
             let mut left_key_parts = joined_table_names
                 .iter()
-                .map(|joined_table| col(pk.clone().with_relation(joined_table.clone())))
+                .map(|joined_table| Expr::Column(pk.clone().with_relation(joined_table.clone())))
                 .collect::<Vec<_>>();
             let left_key = if left_key_parts.len() == 1 {
                 left_key_parts.swap_remove(0)
@@ -485,7 +485,7 @@ async fn reciprocal_rank_fusion_plan(
                 coalesce(left_key_parts)
             };
 
-            left_key.eq(col(pk.clone().with_relation(table_name.clone())))
+            left_key.eq(Expr::Column(pk.clone().with_relation(table_name.clone())))
         });
 
         builder = builder.join_on(plan.clone(), JoinType::Full, on_exprs)?;
@@ -496,7 +496,7 @@ async fn reciprocal_rank_fusion_plan(
     let rrf_score = ranked_plans
         .iter()
         .map(|(table_name, _)| {
-            let rank_col = col(Column::new(Some(table_name.clone()), "rank"));
+            let rank_col = Expr::Column(Column::new(Some(table_name.clone()), "rank"));
             let k_lit = lit(k);
             let score = binary_expr(
                 lit(1.0),
@@ -517,7 +517,7 @@ async fn reciprocal_rank_fusion_plan(
         .iter()
         .enumerate()
         .map(|(i, (table_name, _))| {
-            col(Column::new(
+            Expr::Column(Column::new(
                 Some(table_name.clone()),
                 SEARCH_VALUE_COLUMN_NAME,
             ))
@@ -532,7 +532,9 @@ async fn reciprocal_rank_fusion_plan(
         .map(|col_name| {
             let col_refs: Vec<LogicalExpr> = ranked_plans
                 .iter()
-                .map(|(table_name, _)| col(col_name.clone().with_relation(table_name.clone())))
+                .map(|(table_name, _)| {
+                    Expr::Column(col_name.clone().with_relation(table_name.clone()))
+                })
                 .collect();
             coalesce(col_refs).alias(col_name.to_string())
         })
@@ -544,11 +546,11 @@ async fn reciprocal_rank_fusion_plan(
     builder = builder.project(projection)?;
 
     // 8) Sort by score descending, then by primary key ascending for deterministic ordering on ties
-    let mut sort_exprs = vec![col(SEARCH_SCORE_COLUMN_NAME).sort(false, false)];
+    let mut sort_exprs = vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)];
     sort_exprs.extend(
         primary_key
             .iter()
-            .map(|pk| col(pk.clone()).sort(true, true)),
+            .map(|pk| Expr::Column(pk.clone()).sort(true, true)),
     );
     builder = builder.sort(sort_exprs)?.limit(0, Some(limit))?;
 
