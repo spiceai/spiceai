@@ -25,6 +25,7 @@ use futures::StreamExt;
 use itertools::Itertools;
 use search::aggregation::AggregationResult;
 use search::collect_batches;
+use search::ordered_object::OrderedJsonObject;
 use search::{SEARCH_SCORE_COLUMN_NAME, aggregation::Error as SearchError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,15 +40,22 @@ pub type VectorSearchResult = HashMap<TableReference, AggregationResult>;
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Match {
     /// The matches for this result
-    matches: HashMap<String, Vec<Value>>,
+    // Written in the dataset's column order, each column's values in the order of the searches
+    // that found them, the same for every row and every call.
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, Vec<Value>>))]
+    matches: OrderedJsonObject<Vec<Value>>,
 
     /// Addditional data from the `dataset` requested by the user.
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
-    data: HashMap<String, Value>,
+    // Written in the order the request lists the columns.
+    #[serde(skip_serializing_if = "OrderedJsonObject::is_empty")]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, Value>))]
+    data: OrderedJsonObject,
 
     /// Primary key(s) identifying the matched item in the dataset
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
-    primary_key: HashMap<String, Value>,
+    // Written in primary-key column order, the same for every row and every call.
+    #[serde(skip_serializing_if = "OrderedJsonObject::is_empty")]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, Value>))]
+    primary_key: OrderedJsonObject,
 
     /// The similarity of the match to the query
     #[serde(rename = "_score")]
@@ -72,7 +80,7 @@ impl Match {
     }
 
     #[must_use]
-    pub fn primary_key(&self) -> &HashMap<String, serde_json::Value> {
+    pub fn primary_key(&self) -> &OrderedJsonObject {
         &self.primary_key
     }
 
@@ -130,9 +138,9 @@ pub async fn to_matches_sorted(result: VectorSearchResult, limit: usize) -> Resu
 
 fn sort_matches(matches: Vec<Match>, limit: usize) -> Vec<Match> {
     // Sort by score descending, then by dataset + primary key ascending for deterministic ordering on ties.
-    // Serialize each primary key once (via BTreeMap, so the JSON key order is
-    // deterministic despite HashMap hash randomization) rather than re-serializing
-    // both operands on every comparison the sort makes.
+    // Serialize each primary key once, with its keys sorted by name (via BTreeMap), rather
+    // than re-serializing both operands on every comparison the sort makes. Sorting by name
+    // keeps the tie order the same as when the primary key was a hash map.
     let mut decorated: Vec<(String, Match)> = matches
         .into_iter()
         .map(|m| {
@@ -175,7 +183,8 @@ pub async fn to_matches(
         let data = result.data_json(&rb)?;
         let primary_key = result.primary_key_json(&rb)?;
 
-        // Collect the highlights for each column. Value of map is a vector rows, each of which contains the highlights for that row.
+        // Collect the highlights for each column, in the order of `result.matches`. Each column's
+        // rows hold that row's highlights, in the order of the columns they derive from.
         let matches = result
             .matches
             .iter()
@@ -187,7 +196,7 @@ pub async fn to_matches(
                     .collect::<Vec<_>>();
                 Ok((underlying.clone(), z))
             })
-            .collect::<std::result::Result<HashMap<String, Vec<Vec<Value>>>, SearchError>>()?;
+            .collect::<std::result::Result<Vec<(String, Vec<Vec<Value>>)>, SearchError>>()?;
 
         let matches = transpose_and_convert(matches);
 
@@ -212,19 +221,19 @@ pub async fn to_matches(
     Ok(output)
 }
 
-/// Convert a map of {column name -> column values}, to a per-row representation.
+/// Convert a list of (column name, column values) to a per-row representation, each row's
+/// columns in the order of the list.
 fn transpose_and_convert(
-    column_format: HashMap<String, Vec<Vec<Value>>>,
-) -> Vec<HashMap<String, Vec<Value>>> {
+    column_format: Vec<(String, Vec<Vec<Value>>)>,
+) -> Vec<OrderedJsonObject<Vec<Value>>> {
     let max_rows = column_format
-        .values()
-        .map(std::vec::Vec::len)
+        .iter()
+        .map(|(_, rows)| rows.len())
         .max()
         .unwrap_or(0);
 
-    let key_count = column_format.len();
-    let mut rows: Vec<_> = (0..max_rows)
-        .map(|_| HashMap::with_capacity(key_count))
+    let mut rows: Vec<OrderedJsonObject<Vec<Value>>> = (0..max_rows)
+        .map(|_| OrderedJsonObject::default())
         .collect();
 
     for (key, vv) in column_format {
@@ -245,75 +254,70 @@ mod tests {
     use serde_json::Value;
     use std::collections::HashMap;
 
-    fn sort_result(v: Vec<HashMap<String, Vec<Value>>>) -> Vec<Vec<(String, Vec<Value>)>> {
+    /// Each row's members, in the order the row holds them.
+    fn members(v: Vec<OrderedJsonObject<Vec<Value>>>) -> Vec<Vec<(String, Vec<Value>)>> {
         v.into_iter()
-            .map(|x| {
-                x.into_iter()
-                    .sorted_by_key(|(a, _)| a.clone())
-                    .collect::<Vec<(String, Vec<Value>)>>()
-            })
+            .map(|x| x.into_iter().collect::<Vec<(String, Vec<Value>)>>())
             .collect::<Vec<_>>()
     }
 
     #[test]
     fn test_transpose_and_convert_single_column() {
-        let mut column_format = HashMap::new();
-        column_format.insert(
+        let column_format = vec![(
             "key1".to_string(),
             vec![
                 vec![Value::String("A".into())],
                 vec![Value::String("B".into())],
                 vec![],
             ],
-        );
+        )];
 
-        assert_json_snapshot!(sort_result(transpose_and_convert(column_format)));
+        assert_json_snapshot!(members(transpose_and_convert(column_format)));
     }
 
     #[test]
     fn test_transpose_and_convert_multiple_columns() {
-        let mut column_format = HashMap::new();
-        column_format.insert(
-            "key1".to_string(),
-            vec![
-                vec![Value::String("A".into())],
-                vec![Value::String("B".into())],
-                vec![],
-            ],
-        );
-        column_format.insert(
-            "key2".to_string(),
-            vec![
-                vec![],
-                vec![Value::String("C".into())],
-                vec![Value::String("D".into())],
-            ],
-        );
+        let column_format = vec![
+            (
+                "key1".to_string(),
+                vec![
+                    vec![Value::String("A".into())],
+                    vec![Value::String("B".into())],
+                    vec![],
+                ],
+            ),
+            (
+                "key2".to_string(),
+                vec![
+                    vec![],
+                    vec![Value::String("C".into())],
+                    vec![Value::String("D".into())],
+                ],
+            ),
+        ];
 
-        assert_json_snapshot!(sort_result(transpose_and_convert(column_format)));
+        assert_json_snapshot!(members(transpose_and_convert(column_format)));
     }
 
     #[test]
     fn test_transpose_and_convert_all_rows_empty() {
-        let mut column_format = HashMap::new();
-        column_format.insert("key1".to_string(), vec![vec![], vec![], vec![]]);
+        let column_format = vec![("key1".to_string(), vec![vec![], vec![], vec![]])];
 
-        assert_json_snapshot!(sort_result(transpose_and_convert(column_format)));
+        assert_json_snapshot!(members(transpose_and_convert(column_format)));
     }
 
     #[test]
     fn test_transpose_and_convert_mixed_empty_and_non_empty_rows() {
-        let mut column_format = HashMap::new();
-        column_format.insert(
+        let column_format = vec![(
             "key1".to_string(),
             vec![
                 vec![Value::String("A".into())],
                 vec![],
                 vec![Value::String("B".into())],
             ],
-        );
+        )];
 
-        assert_json_snapshot!(sort_result(transpose_and_convert(column_format)));
+        assert_json_snapshot!(members(transpose_and_convert(column_format)));
     }
 
     #[test]
@@ -321,9 +325,9 @@ mod tests {
         let make_match = |score: f64, dataset: &str| Match {
             score,
             dataset: dataset.to_string(),
-            primary_key: HashMap::new(),
-            matches: HashMap::new(),
-            data: HashMap::new(),
+            primary_key: OrderedJsonObject::default(),
+            matches: OrderedJsonObject::default(),
+            data: OrderedJsonObject::default(),
             metadata: HashMap::new(),
         };
         let matches = vec![
@@ -350,6 +354,70 @@ mod tests {
         );
     }
 
+    /// `/v1/search` writes each match's `primary_key` in primary-key column order: not in the
+    /// result's column order, not sorted by name, and not in the order a per-row hash map happens
+    /// to iterate. The key (question, id) is in neither of the first two orders, and each of the
+    /// 64 rows gets its own map, so an unordered map passes by chance with odds of 2^-64.
+    #[tokio::test]
+    async fn primary_key_follows_primary_key_column_order() {
+        use arrow::array::{Float64Array, Int64Array, RecordBatch, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use std::sync::Arc;
+
+        const ROWS: u32 = 64;
+        // `id` precedes `question` in the result and by name; the primary key is (question, id).
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("question", DataType::Utf8, false),
+            Field::new("subject", DataType::Utf8, false),
+            Field::new("answer", DataType::Utf8, false),
+            Field::new(SEARCH_SCORE_COLUMN_NAME, DataType::Float64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values((0..ROWS).map(i64::from))),
+                Arc::new(StringArray::from_iter_values(
+                    (0..ROWS).map(|i| format!("q{i}")),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    (0..ROWS).map(|i| format!("s{i}")),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    (0..ROWS).map(|i| format!("a{i}")),
+                )),
+                Arc::new(Float64Array::from_iter_values(
+                    (0..ROWS).map(|i| 1.0 / (f64::from(i) + 1.0)),
+                )),
+            ],
+        )
+        .expect("the test batch matches its schema");
+        let result = AggregationResult {
+            data: Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                futures::stream::iter(vec![Ok(batch)]),
+            )),
+            primary_key: vec!["question".to_string(), "id".to_string()],
+            data_columns: vec!["subject".to_string()],
+            matches: vec![("answer".to_string(), vec!["answer".to_string()])],
+        };
+
+        let matches = to_matches(&TableReference::bare("qs"), result)
+            .await
+            .expect("the aggregation result converts to matches");
+
+        assert_eq!(matches.len(), 64);
+        for (i, m) in matches.iter().enumerate() {
+            let json = serde_json::to_string(m).expect("a match serializes");
+            let expected = format!(r#""primary_key":{{"question":"q{i}","id":{i}}}"#);
+            assert!(
+                json.contains(&expected),
+                "row {i}: expected {expected} in {json}"
+            );
+        }
+    }
+
     /// Regression test: sorting matches with composite primary keys must produce
     /// deterministic ordering regardless of `HashMap` iteration order.
     #[test]
@@ -358,8 +426,8 @@ mod tests {
             score,
             dataset: dataset.to_string(),
             primary_key: pk.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
-            matches: HashMap::new(),
-            data: HashMap::new(),
+            matches: OrderedJsonObject::default(),
+            data: OrderedJsonObject::default(),
             metadata: HashMap::new(),
         };
 
