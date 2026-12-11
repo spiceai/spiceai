@@ -19,11 +19,12 @@ limitations under the License.
 //!
 //! The Tantivy side parses as the Tantivy-backed `text_search` does: strict
 //! grammar, lenient parse for pure-negative queries, bag of words for other
-//! rejected input, then the `AND NOT` rewrite. Scores are not compared because
+//! rejected input, then the `AND NOT` rewrite. Unlike `text_search`, regexes
+//! are enabled. Scores are not compared because
 //! Cayenne normalizes BM25 by UTF-8 bytes, not tokens.
 //!
-//! Every query that both accept must match the same rows. The snapshot lists
-//! the queries that Cayenne rejects, which are the remaining syntax gaps.
+//! Every query that both accept must match the same rows. Cayenne rejects
+//! only clauses that name another column; the snapshot lists those queries.
 //!
 //! Regenerate `differential/data.rs` from a Tantivy source checkout with:
 //! `python3 extract_queries.py <tantivy-src> vendor/tantivy-query-grammar > q.json`
@@ -85,7 +86,10 @@ impl Reference {
             writer.add_document(doc).expect("add Tantivy document");
         }
         writer.commit().expect("commit Tantivy index");
-        let parser = QueryParser::new(index.schema(), vec![body], index.tokenizers().clone());
+        let mut parser = QueryParser::new(index.schema(), vec![body], index.tokenizers().clone());
+        // `text_search` leaves regexes disabled, so it searches `/.*b/` as the
+        // word `b`. Cayenne evaluates regexes, so compare with Tantivy's.
+        parser.allow_regexes();
         Self { index, parser }
     }
 
@@ -308,6 +312,17 @@ async fn tantivy_test_queries_match_tantivy() {
             (Ok(want), Ok(got)) if want == got => {}
             (Err(_), Err(_)) => {}
             (Ok(_), Err(error)) => {
+                // Cayenne rejects only clauses on other columns, by design.
+                if !matches!(
+                    error.as_str(),
+                    "Unsupported full-text query syntax: references to other columns"
+                ) {
+                    writeln!(
+                        mismatches,
+                        "{query:?} [{source}]: Cayenne rejects ({error})"
+                    )
+                    .expect("format");
+                }
                 writeln!(rejected, "{query:?} => {error}").expect("format");
             }
             (Ok(want), Ok(got)) => writeln!(

@@ -3,489 +3,1896 @@
 // Regenerate with extract_queries.py and gen_differential_data.py in this directory.
 pub const QUERIES: &[(&str, &str)] = &[
     (r#"cooking"#, r#"tantivy-0.26.1/examples/warmer.rs:157"#),
-    (r#"sycamore spring"#, r#"tantivy-0.26.1/examples/snippet.rs:51"#),
-    (r#"target:submit-button"#, r#"tantivy-0.26.1/examples/json_field.rs:61"#),
-    (r#"target:submit"#, r#"tantivy-0.26.1/examples/json_field.rs:66"#),
-    (r#"cart.product_id:103"#, r#"tantivy-0.26.1/examples/json_field.rs:71"#),
-    (r#"click AND cart.product_id:133"#, r#"tantivy-0.26.1/examples/json_field.rs:76"#),
-    (r#"click AND 133"#, r#"tantivy-0.26.1/examples/json_field.rs:83"#),
-    (r#"event_type:holiday-sale"#, r#"tantivy-0.26.1/examples/json_field.rs:89"#),
-    (r#"event_type:click"#, r#"tantivy-0.26.1/examples/json_field.rs:96"#),
-    (r#"attributes.event_type:holiday-sale"#, r#"tantivy-0.26.1/examples/json_field.rs:102"#),
-    (r#"sea whale"#, r#"tantivy-0.26.1/examples/basic_search.rs:195"#),
-    (r#"title:sea^20 body:whale^70"#, r#"tantivy-0.26.1/examples/basic_search.rs:226"#),
-    (r#"ip:[192.168.0.80 TO 192.168.0.100]"#, r#"tantivy-0.26.1/examples/ip_field.rs:71"#),
-    (r#"ip:{192.168.0.80 TO 192.168.1.100]"#, r#"tantivy-0.26.1/examples/ip_field.rs:77"#),
-    (r#"ip:[* TO 192.168.1.100]"#, r#"tantivy-0.26.1/examples/ip_field.rs:83"#),
-    (r#"ip:[* TO 192.168.1.100}"#, r#"tantivy-0.26.1/examples/ip_field.rs:89"#),
-    (r#"ip:192.168.0.80"#, r#"tantivy-0.26.1/examples/ip_field.rs:97"#),
-    (r#"ip:"2001:0db8:85a3:0000:0000:8a2e:0370:7334""#, r#"tantivy-0.26.1/examples/ip_field.rs:104"#),
-    (r#"broom"#, r#"tantivy-0.26.1/examples/custom_collector.rs:176"#),
-    (r#"ken"#, r#"tantivy-0.26.1/examples/custom_tokenizer.rs:101"#),
-    (r#"title:"the Frankenstein""#, r#"tantivy-0.26.1/examples/stop_words.rs:104"#),
-    (r#""in the su"*"#, r#"tantivy-0.26.1/examples/phrase_prefix_search.rs:64"#),
-    (r#"occurred_at:"2022-06-22T12:53:50.53Z""#, r#"tantivy-0.26.1/examples/date_time_field.rs:52"#),
-    (r#"occurred_at:[2022-06-22T12:58:00Z TO 2022-06-23T00:00:00Z}"#, r#"tantivy-0.26.1/examples/date_time_field.rs:59"#),
+    (
+        r#"sycamore spring"#,
+        r#"tantivy-0.26.1/examples/snippet.rs:51"#,
+    ),
+    (
+        r#"target:submit-button"#,
+        r#"tantivy-0.26.1/examples/json_field.rs:61"#,
+    ),
+    (
+        r#"target:submit"#,
+        r#"tantivy-0.26.1/examples/json_field.rs:66"#,
+    ),
+    (
+        r#"cart.product_id:103"#,
+        r#"tantivy-0.26.1/examples/json_field.rs:71"#,
+    ),
+    (
+        r#"click AND cart.product_id:133"#,
+        r#"tantivy-0.26.1/examples/json_field.rs:76"#,
+    ),
+    (
+        r#"click AND 133"#,
+        r#"tantivy-0.26.1/examples/json_field.rs:83"#,
+    ),
+    (
+        r#"event_type:holiday-sale"#,
+        r#"tantivy-0.26.1/examples/json_field.rs:89"#,
+    ),
+    (
+        r#"event_type:click"#,
+        r#"tantivy-0.26.1/examples/json_field.rs:96"#,
+    ),
+    (
+        r#"attributes.event_type:holiday-sale"#,
+        r#"tantivy-0.26.1/examples/json_field.rs:102"#,
+    ),
+    (
+        r#"sea whale"#,
+        r#"tantivy-0.26.1/examples/basic_search.rs:195"#,
+    ),
+    (
+        r#"title:sea^20 body:whale^70"#,
+        r#"tantivy-0.26.1/examples/basic_search.rs:226"#,
+    ),
+    (
+        r#"ip:[192.168.0.80 TO 192.168.0.100]"#,
+        r#"tantivy-0.26.1/examples/ip_field.rs:71"#,
+    ),
+    (
+        r#"ip:{192.168.0.80 TO 192.168.1.100]"#,
+        r#"tantivy-0.26.1/examples/ip_field.rs:77"#,
+    ),
+    (
+        r#"ip:[* TO 192.168.1.100]"#,
+        r#"tantivy-0.26.1/examples/ip_field.rs:83"#,
+    ),
+    (
+        r#"ip:[* TO 192.168.1.100}"#,
+        r#"tantivy-0.26.1/examples/ip_field.rs:89"#,
+    ),
+    (
+        r#"ip:192.168.0.80"#,
+        r#"tantivy-0.26.1/examples/ip_field.rs:97"#,
+    ),
+    (
+        r#"ip:"2001:0db8:85a3:0000:0000:8a2e:0370:7334""#,
+        r#"tantivy-0.26.1/examples/ip_field.rs:104"#,
+    ),
+    (
+        r#"broom"#,
+        r#"tantivy-0.26.1/examples/custom_collector.rs:176"#,
+    ),
+    (
+        r#"ken"#,
+        r#"tantivy-0.26.1/examples/custom_tokenizer.rs:101"#,
+    ),
+    (
+        r#"title:"the Frankenstein""#,
+        r#"tantivy-0.26.1/examples/stop_words.rs:104"#,
+    ),
+    (
+        r#""in the su"*"#,
+        r#"tantivy-0.26.1/examples/phrase_prefix_search.rs:64"#,
+    ),
+    (
+        r#"occurred_at:"2022-06-22T12:53:50.53Z""#,
+        r#"tantivy-0.26.1/examples/date_time_field.rs:52"#,
+    ),
+    (
+        r#"occurred_at:[2022-06-22T12:58:00Z TO 2022-06-23T00:00:00Z}"#,
+        r#"tantivy-0.26.1/examples/date_time_field.rs:59"#,
+    ),
     (r#"dateformat"#, r#"tantivy-0.26.1/src/compat_tests.rs:69"#),
     (r#"number.key:1"#, r#"tantivy-0.26.1/src/lib.rs:1266"#),
     (r#"number.key:1.0"#, r#"tantivy-0.26.1/src/lib.rs:1272"#),
-    (r#"diary"#, r#"tantivy-0.26.1/src/collector/multi_collector.rs:158"#),
-    (r#"droopy tax"#, r#"tantivy-0.26.1/src/collector/top_score_collector.rs:841"#),
-    (r#"facet:/A/B"#, r#"tantivy-0.26.1/src/collector/facet_collector.rs:710"#),
-    (r#"facet:/A"#, r#"tantivy-0.26.1/src/collector/facet_collector.rs:714"#),
-    (r#"haleurs flamands"#, r#"tantivy-0.26.1/src/snippet/mod.rs:40"#),
+    (
+        r#"diary"#,
+        r#"tantivy-0.26.1/src/collector/multi_collector.rs:158"#,
+    ),
+    (
+        r#"droopy tax"#,
+        r#"tantivy-0.26.1/src/collector/top_score_collector.rs:841"#,
+    ),
+    (
+        r#"facet:/A/B"#,
+        r#"tantivy-0.26.1/src/collector/facet_collector.rs:710"#,
+    ),
+    (
+        r#"facet:/A"#,
+        r#"tantivy-0.26.1/src/collector/facet_collector.rs:714"#,
+    ),
+    (
+        r#"haleurs flamands"#,
+        r#"tantivy-0.26.1/src/snippet/mod.rs:40"#,
+    ),
     (r#"e"#, r#"tantivy-0.26.1/src/snippet/mod.rs:699"#),
     (r#"a"#, r#"tantivy-0.26.1/src/snippet/mod.rs:704"#),
     (r#"a b"#, r#"tantivy-0.26.1/src/snippet/mod.rs:712"#),
     (r#"a b c"#, r#"tantivy-0.26.1/src/snippet/mod.rs:720"#),
     (r#"rust design"#, r#"tantivy-0.26.1/src/snippet/mod.rs:752"#),
-    (r#"field: IN [val1 val2]"#, r#"tantivy-0.26.1/src/query/set_query.rs:258"#),
+    (
+        r#"field: IN [val1 val2]"#,
+        r#"tantivy-0.26.1/src/query/set_query.rs:258"#,
+    ),
     (r#""a b""#, r#"tantivy-0.26.1/src/query/mod.rs:173"#),
     (r#"a a a a a"#, r#"tantivy-0.26.1/src/query/mod.rs:179"#),
     (r#"a -b"#, r#"tantivy-0.26.1/src/query/mod.rs:185"#),
-    (r#"+text:hello +text:"happy tax""#, r#"tantivy-0.26.1/src/query/intersection.rs:442"#),
-    (r#"my_field:a"#, r#"tantivy-0.26.1/src/indexer/segment_writer.rs:517"#),
-    (r#"my_field:b"#, r#"tantivy-0.26.1/src/indexer/segment_writer.rs:526"#),
-    (r#"json.k8s\.container\.name:prometheus"#, r#"tantivy-0.26.1/src/indexer/mod.rs:108"#),
-    (r#"json.k8s.container.name:prometheus"#, r#"tantivy-0.26.1/src/indexer/mod.rs:115"#),
-    (r#"json.somekey:1"#, r#"tantivy-0.26.1/src/indexer/mod.rs:145"#),
-    (r#"Prometheus"#, r#"tantivy-0.26.1/src/indexer/index_writer.rs:515"#),
-    (r#"(+a +b) d"#, r#"tantivy-0.26.1/src/query/boolean_query/mod.rs:47"#),
-    (r#"+a"#, r#"tantivy-0.26.1/src/query/boolean_query/mod.rs:57"#),
-    (r#"+a +b +c"#, r#"tantivy-0.26.1/src/query/boolean_query/mod.rs:71"#),
-    (r#"+a +(b c)"#, r#"tantivy-0.26.1/src/query/boolean_query/mod.rs:77"#),
-    (r#"+a b"#, r#"tantivy-0.26.1/src/query/boolean_query/mod.rs:91"#),
-    (r#"facet:/root/branch/leaf"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1212"#),
-    (r#"text:hello"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1225"#),
-    (r#"title:[A TO B]"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1234"#),
-    (r#"text:hello^2"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1248"#),
-    (r#"nottokenized:"wordone wordtwo""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1288"#),
-    (r#""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1297"#),
-    (r#" "#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1298"#),
-    (r#"signed:2324"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1308"#),
-    (r#"signed:"22""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1309"#),
-    (r#"signed:"-2234""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1310"#),
-    (r#"signed:"-9999999999999""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1312"#),
-    (r#"signed:"a""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1314"#),
-    (r#"signed:"2a""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1315"#),
-    (r#"signed:"18446744073709551615""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1317"#),
-    (r#"unsigned:"2""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1319"#),
-    (r#"unsigned:"-2""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1320"#),
-    (r#"unsigned:"18446744073709551615""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1322"#),
-    (r#"float:"3.1""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1324"#),
-    (r#"float:"-2.4""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1325"#),
-    (r#"float:"2.1.2""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1326"#),
-    (r#"float:"2.1a""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1327"#),
-    (r#"float:"18446744073709551615.0""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1329"#),
-    (r#"unsigned:2324"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1331"#),
-    (r#"signed:-2324"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1337"#),
-    (r#"float:2.5"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1346"#),
-    (r#"bytes:YnVidQ=="#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1358"#),
-    (r#"bool:true"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1367"#),
-    (r#"bytes_not_indexed:aaa"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1379"#),
-    (r#"json.titi:hello"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1385"#),
-    (r#"json.titi:5"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1418"#),
-    (r#"json.titi:-5"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1423"#),
-    (r#"json.titi:10000000000000000000"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1428"#),
-    (r#"json.titi:-5.2"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1433"#),
-    (r#"json.date:"2019-10-12T07:20:50.52Z""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1442"#),
-    (r#"json.titi:true"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1451"#),
-    (r#"json_not_indexed.titi:hello"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1460"#),
-    (r#"bytes:"YnVidQ==""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1512"#),
-    (r#"bytes:aa"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1522"#),
-    (r#"(+title:a +title:b) title:c"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1528"#),
-    (r#"title:toto"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1542"#),
-    (r#"+title:toto"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1547"#),
-    (r#"+title:toto -titi"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1552"#),
-    (r#"-title:toto"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1562"#),
-    (r#"title:a b"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1569"#),
-    (r#"title:"a b""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1574"#),
-    (r#"*"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1582"#),
-    (r#"[A TO B]"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1588"#),
-    (r#"title:[a TO b]"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1597"#),
-    (r#"title:{titi TO toto}"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1602"#),
-    (r#"title:{* TO toto}"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1607"#),
-    (r#"title:{titi TO *}"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1612"#),
-    (r#"signed:{-5 TO 3}"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1617"#),
-    (r#"float:{-1.5 TO 1.5}"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1622"#),
-    (r#"u64_ff:[7 TO 77]"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1627"#),
-    (r#"boujou:"18446744073709551615""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1639"#),
-    (r#"notindexed_text:"18446744073709551615""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1649"#),
-    (r#"title:"happy tax payer""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1668"#),
-    (r#"title:"happy tax""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1688"#),
-    (r#"unsigned:18a"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1697"#),
-    (r#"unsigned:"18""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1700"#),
-    (r#"signed:18b"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1702"#),
-    (r#"float:"1.8""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1705"#),
-    (r#"float:1.8a"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1707"#),
-    (r#"bool:brie"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1716"#),
-    (r#"bool:"true""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1719"#),
-    (r#"bool:"false""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1720"#),
-    (r#"date:18a"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1727"#),
-    (r#"date:"2010-11-21T09:55:06.000000000+02:00""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1730"#),
-    (r#"date:"1985-04-12T23:20:50.52Z""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1735"#),
-    (r#"facet:INVALID"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1745"#),
-    (r#"facet:"/foo/bar""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1752"#),
-    (r#" !, "#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1758"#),
-    (r#"with_stop_words:the"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1759"#),
-    (r#"title:b -title:a"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1805"#),
-    (r#"title:b -(-title:a -title:c)"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1811"#),
-    (r#"title:www-form-encoded"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1820"#),
-    (r#"title:a AND title:b"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1830"#),
-    (r#"title:a OR title:b"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1841"#),
-    (r#"title: a"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1851"#),
-    (r#"a\.b:hello"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1864"#),
-    (r#""a b"~0"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1906"#),
-    (r#""a b"~2"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1911"#),
-    (r#"title:"a b~4"~2"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1916"#),
-    (r#""big bad wo"*"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1925"#),
-    (r#""wo"*"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1947"#),
-    (r#"""*"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1956"#),
-    (r#"title: IN [a b cd]"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1968"#),
-    (r#"bytes: IN [AA== ABA= ABCD]"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1973"#),
-    (r#"signed: IN [1 2 -3]"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1978"#),
-    (r#"float: IN [1.1 2.2 -3.3]"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1984"#),
-    (r#"abc"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2001"#),
-    (r#"2324"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2032"#),
-    (r#"title:/.*b/"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2066"#),
-    (r#"title:(/.*b/ OR /.*a/)"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2072"#),
-    (r#"float:/.*b/"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2083"#),
-    (r#"/.*b/"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2090"#),
-    (r#"title.subpath:/.*b/"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2097"#),
-    (r#"title:/[A-Z*b/"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2104"#),
-    (r#"left:left2 left:left1"#, r#"tantivy-0.26.1/src/query/term_query/mod.rs:121"#),
-    (r#"hemoglobin AND year:[1970 TO 1990]"#, r#"tantivy-0.26.1/src/query/range_query/range_query.rs:498"#),
-    (r#"glow"#, r#"tantivy-0.26.1/src/collector/sort_key/mod.rs:282"#),
+    (
+        r#"+text:hello +text:"happy tax""#,
+        r#"tantivy-0.26.1/src/query/intersection.rs:442"#,
+    ),
+    (
+        r#"my_field:a"#,
+        r#"tantivy-0.26.1/src/indexer/segment_writer.rs:517"#,
+    ),
+    (
+        r#"my_field:b"#,
+        r#"tantivy-0.26.1/src/indexer/segment_writer.rs:526"#,
+    ),
+    (
+        r#"json.k8s\.container\.name:prometheus"#,
+        r#"tantivy-0.26.1/src/indexer/mod.rs:108"#,
+    ),
+    (
+        r#"json.k8s.container.name:prometheus"#,
+        r#"tantivy-0.26.1/src/indexer/mod.rs:115"#,
+    ),
+    (
+        r#"json.somekey:1"#,
+        r#"tantivy-0.26.1/src/indexer/mod.rs:145"#,
+    ),
+    (
+        r#"Prometheus"#,
+        r#"tantivy-0.26.1/src/indexer/index_writer.rs:515"#,
+    ),
+    (
+        r#"(+a +b) d"#,
+        r#"tantivy-0.26.1/src/query/boolean_query/mod.rs:47"#,
+    ),
+    (
+        r#"+a"#,
+        r#"tantivy-0.26.1/src/query/boolean_query/mod.rs:57"#,
+    ),
+    (
+        r#"+a +b +c"#,
+        r#"tantivy-0.26.1/src/query/boolean_query/mod.rs:71"#,
+    ),
+    (
+        r#"+a +(b c)"#,
+        r#"tantivy-0.26.1/src/query/boolean_query/mod.rs:77"#,
+    ),
+    (
+        r#"+a b"#,
+        r#"tantivy-0.26.1/src/query/boolean_query/mod.rs:91"#,
+    ),
+    (
+        r#"facet:/root/branch/leaf"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1212"#,
+    ),
+    (
+        r#"text:hello"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1225"#,
+    ),
+    (
+        r#"title:[A TO B]"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1234"#,
+    ),
+    (
+        r#"text:hello^2"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1248"#,
+    ),
+    (
+        r#"nottokenized:"wordone wordtwo""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1288"#,
+    ),
+    (
+        r#""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1297"#,
+    ),
+    (
+        r#" "#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1298"#,
+    ),
+    (
+        r#"signed:2324"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1308"#,
+    ),
+    (
+        r#"signed:"22""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1309"#,
+    ),
+    (
+        r#"signed:"-2234""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1310"#,
+    ),
+    (
+        r#"signed:"-9999999999999""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1312"#,
+    ),
+    (
+        r#"signed:"a""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1314"#,
+    ),
+    (
+        r#"signed:"2a""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1315"#,
+    ),
+    (
+        r#"signed:"18446744073709551615""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1317"#,
+    ),
+    (
+        r#"unsigned:"2""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1319"#,
+    ),
+    (
+        r#"unsigned:"-2""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1320"#,
+    ),
+    (
+        r#"unsigned:"18446744073709551615""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1322"#,
+    ),
+    (
+        r#"float:"3.1""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1324"#,
+    ),
+    (
+        r#"float:"-2.4""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1325"#,
+    ),
+    (
+        r#"float:"2.1.2""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1326"#,
+    ),
+    (
+        r#"float:"2.1a""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1327"#,
+    ),
+    (
+        r#"float:"18446744073709551615.0""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1329"#,
+    ),
+    (
+        r#"unsigned:2324"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1331"#,
+    ),
+    (
+        r#"signed:-2324"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1337"#,
+    ),
+    (
+        r#"float:2.5"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1346"#,
+    ),
+    (
+        r#"bytes:YnVidQ=="#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1358"#,
+    ),
+    (
+        r#"bool:true"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1367"#,
+    ),
+    (
+        r#"bytes_not_indexed:aaa"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1379"#,
+    ),
+    (
+        r#"json.titi:hello"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1385"#,
+    ),
+    (
+        r#"json.titi:5"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1418"#,
+    ),
+    (
+        r#"json.titi:-5"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1423"#,
+    ),
+    (
+        r#"json.titi:10000000000000000000"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1428"#,
+    ),
+    (
+        r#"json.titi:-5.2"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1433"#,
+    ),
+    (
+        r#"json.date:"2019-10-12T07:20:50.52Z""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1442"#,
+    ),
+    (
+        r#"json.titi:true"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1451"#,
+    ),
+    (
+        r#"json_not_indexed.titi:hello"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1460"#,
+    ),
+    (
+        r#"bytes:"YnVidQ==""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1512"#,
+    ),
+    (
+        r#"bytes:aa"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1522"#,
+    ),
+    (
+        r#"(+title:a +title:b) title:c"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1528"#,
+    ),
+    (
+        r#"title:toto"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1542"#,
+    ),
+    (
+        r#"+title:toto"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1547"#,
+    ),
+    (
+        r#"+title:toto -titi"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1552"#,
+    ),
+    (
+        r#"-title:toto"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1562"#,
+    ),
+    (
+        r#"title:a b"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1569"#,
+    ),
+    (
+        r#"title:"a b""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1574"#,
+    ),
+    (
+        r#"*"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1582"#,
+    ),
+    (
+        r#"[A TO B]"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1588"#,
+    ),
+    (
+        r#"title:[a TO b]"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1597"#,
+    ),
+    (
+        r#"title:{titi TO toto}"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1602"#,
+    ),
+    (
+        r#"title:{* TO toto}"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1607"#,
+    ),
+    (
+        r#"title:{titi TO *}"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1612"#,
+    ),
+    (
+        r#"signed:{-5 TO 3}"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1617"#,
+    ),
+    (
+        r#"float:{-1.5 TO 1.5}"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1622"#,
+    ),
+    (
+        r#"u64_ff:[7 TO 77]"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1627"#,
+    ),
+    (
+        r#"boujou:"18446744073709551615""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1639"#,
+    ),
+    (
+        r#"notindexed_text:"18446744073709551615""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1649"#,
+    ),
+    (
+        r#"title:"happy tax payer""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1668"#,
+    ),
+    (
+        r#"title:"happy tax""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1688"#,
+    ),
+    (
+        r#"unsigned:18a"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1697"#,
+    ),
+    (
+        r#"unsigned:"18""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1700"#,
+    ),
+    (
+        r#"signed:18b"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1702"#,
+    ),
+    (
+        r#"float:"1.8""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1705"#,
+    ),
+    (
+        r#"float:1.8a"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1707"#,
+    ),
+    (
+        r#"bool:brie"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1716"#,
+    ),
+    (
+        r#"bool:"true""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1719"#,
+    ),
+    (
+        r#"bool:"false""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1720"#,
+    ),
+    (
+        r#"date:18a"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1727"#,
+    ),
+    (
+        r#"date:"2010-11-21T09:55:06.000000000+02:00""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1730"#,
+    ),
+    (
+        r#"date:"1985-04-12T23:20:50.52Z""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1735"#,
+    ),
+    (
+        r#"facet:INVALID"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1745"#,
+    ),
+    (
+        r#"facet:"/foo/bar""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1752"#,
+    ),
+    (
+        r#" !, "#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1758"#,
+    ),
+    (
+        r#"with_stop_words:the"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1759"#,
+    ),
+    (
+        r#"title:b -title:a"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1805"#,
+    ),
+    (
+        r#"title:b -(-title:a -title:c)"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1811"#,
+    ),
+    (
+        r#"title:www-form-encoded"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1820"#,
+    ),
+    (
+        r#"title:a AND title:b"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1830"#,
+    ),
+    (
+        r#"title:a OR title:b"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1841"#,
+    ),
+    (
+        r#"title: a"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1851"#,
+    ),
+    (
+        r#"a\.b:hello"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1864"#,
+    ),
+    (
+        r#""a b"~0"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1906"#,
+    ),
+    (
+        r#""a b"~2"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1911"#,
+    ),
+    (
+        r#"title:"a b~4"~2"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1916"#,
+    ),
+    (
+        r#""big bad wo"*"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1925"#,
+    ),
+    (
+        r#""wo"*"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1947"#,
+    ),
+    (
+        r#"""*"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1956"#,
+    ),
+    (
+        r#"title: IN [a b cd]"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1968"#,
+    ),
+    (
+        r#"bytes: IN [AA== ABA= ABCD]"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1973"#,
+    ),
+    (
+        r#"signed: IN [1 2 -3]"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1978"#,
+    ),
+    (
+        r#"float: IN [1.1 2.2 -3.3]"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1984"#,
+    ),
+    (
+        r#"abc"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2001"#,
+    ),
+    (
+        r#"2324"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2032"#,
+    ),
+    (
+        r#"title:/.*b/"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2066"#,
+    ),
+    (
+        r#"title:(/.*b/ OR /.*a/)"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2072"#,
+    ),
+    (
+        r#"float:/.*b/"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2083"#,
+    ),
+    (
+        r#"/.*b/"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2090"#,
+    ),
+    (
+        r#"title.subpath:/.*b/"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2097"#,
+    ),
+    (
+        r#"title:/[A-Z*b/"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2104"#,
+    ),
+    (
+        r#"left:left2 left:left1"#,
+        r#"tantivy-0.26.1/src/query/term_query/mod.rs:121"#,
+    ),
+    (
+        r#"hemoglobin AND year:[1970 TO 1990]"#,
+        r#"tantivy-0.26.1/src/query/range_query/range_query.rs:498"#,
+    ),
+    (
+        r#"glow"#,
+        r#"tantivy-0.26.1/src/collector/sort_key/mod.rs:282"#,
+    ),
     (r#"a a"#, r#"vendor/tantivy-query-grammar/src/lib.rs:38"#),
-    (r#"title:hello OR title:x"#, r#"vendor/tantivy-query-grammar/src/lib.rs:48"#),
+    (
+        r#"title:hello OR title:x"#,
+        r#"vendor/tantivy-query-grammar/src/lib.rs:48"#,
+    ),
     (r#"title:"#, r#"vendor/tantivy-query-grammar/src/lib.rs:58"#),
-    (r#""www-form-encoded""#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1292"#),
-    (r#"'www-form-encoded'"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1293"#),
-    (r#"www-form-encoded"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1294"#),
-    (r#"mr james bo?d"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1296"#),
-    (r#"mr james bo*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1297"#),
-    (r#"mr james b*d"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1298"#),
-    (r#""www-form-encoded"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1303"#),
-    (r#"'www-form-encoded"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1306"#),
-    (r#"NOT"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1311"#),
-    (r#"NOTa"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1312"#),
-    (r#"NOT a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1313"#),
-    (r#"a^2^3"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1318"#),
-    (r#"a^2^"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1319"#),
-    (r#"a^3"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1320"#),
-    (r#"a^3 b^2"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1321"#),
-    (r#"a^1"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1322"#),
-    (r#"a AND b"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1327"#),
-    (r#"a
-AND b"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1328"#),
-    (r#"a OR b"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1329"#),
-    (r#"a OR b AND c"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1330"#),
-    (r#"a AND b         AND c"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1331"#),
-    (r#"a OR b aaa"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1332"#),
-    (r#"a AND b aaa"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1333"#),
-    (r#"aaa a OR b "#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1334"#),
-    (r#"aaa ccc a OR b "#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1335"#),
-    (r#"aaa a AND b "#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1336"#),
-    (r#"aaa ccc a AND b "#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1337"#),
-    (r#"+a OR +b"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1342"#),
-    (r#"a AND -b"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1344"#),
-    (r#"-a AND b"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1345"#),
-    (r#"a AND NOT b"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1346"#),
-    (r#"NOT a AND b"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1347"#),
-    (r#"a AND NOT b AND c"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1349"#),
-    (r#"a AND -b AND c"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1350"#),
-    (r#"a OR -b"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1352"#),
-    (r#"-a OR b"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1353"#),
-    (r#"a OR NOT b"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1354"#),
-    (r#"NOT a OR b"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1355"#),
-    (r#"a OR NOT b OR c"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1357"#),
-    (r#"a OR -b OR c"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1358"#),
-    (r#"a OR b +aaa"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1360"#),
-    (r#"a AND b -aaa"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1361"#),
-    (r#"+a OR +b aaa"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1362"#),
-    (r#"-a AND -b aaa"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1363"#),
-    (r#"-aaa +ccc -a OR b "#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1364"#),
-    (r#"title: >a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1369"#),
-    (r#"title:>=a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1370"#),
-    (r#"title: <a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1371"#),
-    (r#"title:<=a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1372"#),
-    (r#"title:<=bsd"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1373"#),
-    (r#"weight: >70"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1375"#),
-    (r#"weight:>=70"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1376"#),
-    (r#"weight: <70"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1377"#),
-    (r#"weight:<=70"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1378"#),
-    (r#"weight: >60.7"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1379"#),
-    (r#"weight: <= 70"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1381"#),
-    (r#"weight: <= 70.5"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1383"#),
-    (r#">a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1385"#),
-    (r#">=a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1386"#),
-    (r#"<a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1387"#),
-    (r#"<=a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1388"#),
-    (r#"<=bsd"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1389"#),
-    (r#"(<=42)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1391"#),
-    (r#"(<=42 )"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1392"#),
-    (r#"(age:>5)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1393"#),
-    (r#"(title:bar AND age:>12)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1394"#),
-    (r#"   abc"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1659"#),
-    (r#"abc "#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1660"#),
-    (r#"(  a OR abc)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1661"#),
-    (r#"(a  OR abc)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1662"#),
-    (r#"(a OR  abc)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1663"#),
-    (r#"a OR abc "#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1664"#),
-    (r#"(a OR abc )"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1665"#),
-    (r#"(a OR  abc) "#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1666"#),
-    (r#"(a OR  abc "#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1667"#),
-    (r#"field:(abc)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1710"#),
-    (r#"field:(+a -"b c")"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1711"#),
-    (r#"field:(a AND "b c")"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1712"#),
-    (r#"field:(a OR "b c")"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1713"#),
-    (r#"field:(a OR (b AND c))"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1714"#),
-    (r#"field:(a [b TO c])"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1718"#),
-    (r#"field:(+a -"b c""#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1723"#),
-    (r#"field:(abc AND b:cde)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1728"#),
-    (r#"+(a b)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1743"#),
-    (r#"+d"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1748"#),
-    (r#"abc:toto"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1753"#),
-    (r#"abc:"happy tax payer""#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1758"#),
-    (r#"abc:'happy tax payer'"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1759"#),
-    (r#"abc:1.1"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1764"#),
-    (r#"a.b.c:1.1"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1765"#),
-    (r#"a\ b\ c:1.1"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1766"#),
-    (r#"(+a +b)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1771"#),
-    (r#"+(a b) +d"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1776"#),
-    (r#"abc: IN [a b c]"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1781"#),
-    (r#"abc: IN [1]"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1782"#),
-    (r#"abc: IN []"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1783"#),
-    (r#"IN [1 2]"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1784"#),
-    (r#"IN [1 2"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1785"#),
-    (r#"IN (1 2"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1788"#),
-    (r#"IN {1 2"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1789"#),
-    (r#"+abc:toto"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1795"#),
-    (r#"+a\+b\+c:toto"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1796"#),
-    (r#"(+abc:toto -titi)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1797"#),
-    (r#"-abc:toto"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1798"#),
-    (r#"--abc:toto"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1800"#),
-    (r#"abc:a b"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1801"#),
-    (r#"abc:"a b""#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1802"#),
-    (r#"foo:[1 TO 5]"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1803"#),
-    (r#"foo:(*A)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1806"#),
-    (r#"*A"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1807"#),
-    (r#"(*A)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1808"#),
-    (r#"foo:(A OR B)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1809"#),
-    (r#"foo:(A* OR B*)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1810"#),
-    (r#"foo:(*A OR *B)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1811"#),
-    (r#"foo:(/A.*/)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1814"#),
-    (r#"foo:(/A.*/ OR /B.*/)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1815"#),
-    (r#"(*)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1821"#),
-    (r#"(* )"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1822"#),
-    (r#"[1 TO 5]"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1827"#),
-    (r#"foo:{a TO z}"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1828"#),
-    (r#"foo:[1 TO toto}"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1829"#),
-    (r#"foo:[* TO toto}"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1830"#),
-    (r#"foo:[1 TO *}"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1831"#),
-    (r#"1.2.foo.bar:[1.1 TO *}"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1832"#),
-    (r#"abc +    "#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1836"#),
-    (r#""a b"~"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1841"#),
-    (r#"foo:"a b"~"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1842"#),
-    (r#""a b"~a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1843"#),
-    (r#""a b"~100000000000000000"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1844"#),
-    (r#""a b"^2 ~4"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1848"#),
-    (r#""a b"~4^2"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1849"#),
-    (r#""~Document""#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1850"#),
-    (r#"~Document"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1851"#),
-    (r#"a~2"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1852"#),
-    (r#""a b"~1"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1854"#),
-    (r#""a b"~3"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1855"#),
-    (r#"foo:"a b"~300"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1856"#),
-    (r#""a b"~300^2"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1857"#),
-    (r#""a b"*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1862"#),
-    (r#""a"*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1863"#),
-    (r#"foo:"a b"*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1865"#),
-    (r#"foo:"a"*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1866"#),
-    (r#"foo:""*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1867"#),
-    (r#"a:*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1872"#),
-    (r#"a: *"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1873"#),
-    (r#"(hello AND toto:*) OR happy"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1875"#),
-    (r#"(a:*)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1879"#),
-    (r#"a:b*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1882"#),
-    (r#"a:*b"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1883"#),
-    (r#"a:*def*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1884"#),
-    (r#"tata -toto"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1906"#),
-    (r#"tata NOT toto"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1907"#),
-    (r#"myfield:"hello\"happy\'tax""#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1912"#),
-    (r#"myfield:'hello\"happy\'tax'"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1916"#),
-    (r#"abc\*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1921"#),
-    (r#""abc:def""#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1926"#),
-    (r#"'abc:def'"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1927"#),
-    (r#"abc\:def"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1928"#),
-    (r#""abc\:def""#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1929"#),
-    (r#"'abc\:def'"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1930"#),
-    (r#"!bc:def"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1935"#),
-    (r#"field : a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1997"#),
-    (r#"field:    a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1998"#),
-    (r#"field         :a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1999"#),
-    (r#"field : 'happy tax payer' AND other_field  : 1"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:2000"#),
-    (r#"body:submit-button"#, r#"tantivy-0.26.1/examples/json_field.rs:61 (fields renamed to body)"#),
-    (r#"body:submit"#, r#"tantivy-0.26.1/examples/json_field.rs:66 (fields renamed to body)"#),
-    (r#"body:103"#, r#"tantivy-0.26.1/examples/json_field.rs:71 (fields renamed to body)"#),
-    (r#"click AND body:133"#, r#"tantivy-0.26.1/examples/json_field.rs:76 (fields renamed to body)"#),
-    (r#"body:holiday-sale"#, r#"tantivy-0.26.1/examples/json_field.rs:89 (fields renamed to body)"#),
-    (r#"body:click"#, r#"tantivy-0.26.1/examples/json_field.rs:96 (fields renamed to body)"#),
-    (r#"body:sea^20 body:whale^70"#, r#"tantivy-0.26.1/examples/basic_search.rs:226 (fields renamed to body)"#),
-    (r#"body:[192.168.0.80 TO 192.168.0.100]"#, r#"tantivy-0.26.1/examples/ip_field.rs:71 (fields renamed to body)"#),
-    (r#"body:{192.168.0.80 TO 192.168.1.100]"#, r#"tantivy-0.26.1/examples/ip_field.rs:77 (fields renamed to body)"#),
-    (r#"body:[* TO 192.168.1.100]"#, r#"tantivy-0.26.1/examples/ip_field.rs:83 (fields renamed to body)"#),
-    (r#"body:[* TO 192.168.1.100}"#, r#"tantivy-0.26.1/examples/ip_field.rs:89 (fields renamed to body)"#),
-    (r#"body:192.168.0.80"#, r#"tantivy-0.26.1/examples/ip_field.rs:97 (fields renamed to body)"#),
-    (r#"body:"2001:0db8:85a3:0000:0000:8a2e:0370:7334""#, r#"tantivy-0.26.1/examples/ip_field.rs:104 (fields renamed to body)"#),
-    (r#"body:"the Frankenstein""#, r#"tantivy-0.26.1/examples/stop_words.rs:104 (fields renamed to body)"#),
-    (r#"body:"2022-06-22T12:53:50.53Z""#, r#"tantivy-0.26.1/examples/date_time_field.rs:52 (fields renamed to body)"#),
-    (r#"body:[2022-06-22T12:58:00Z TO 2022-06-23T00:00:00Z}"#, r#"tantivy-0.26.1/examples/date_time_field.rs:59 (fields renamed to body)"#),
-    (r#"body:1"#, r#"tantivy-0.26.1/src/lib.rs:1266 (fields renamed to body)"#),
-    (r#"body:1.0"#, r#"tantivy-0.26.1/src/lib.rs:1272 (fields renamed to body)"#),
-    (r#"body:/A/B"#, r#"tantivy-0.26.1/src/collector/facet_collector.rs:710 (fields renamed to body)"#),
-    (r#"body:/A"#, r#"tantivy-0.26.1/src/collector/facet_collector.rs:714 (fields renamed to body)"#),
-    (r#"body: IN [val1 val2]"#, r#"tantivy-0.26.1/src/query/set_query.rs:258 (fields renamed to body)"#),
-    (r#"+body:hello +body:"happy tax""#, r#"tantivy-0.26.1/src/query/intersection.rs:442 (fields renamed to body)"#),
-    (r#"body:a"#, r#"tantivy-0.26.1/src/indexer/segment_writer.rs:517 (fields renamed to body)"#),
-    (r#"body:b"#, r#"tantivy-0.26.1/src/indexer/segment_writer.rs:526 (fields renamed to body)"#),
-    (r#"body:prometheus"#, r#"tantivy-0.26.1/src/indexer/mod.rs:108 (fields renamed to body)"#),
-    (r#"body:/root/branch/leaf"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1212 (fields renamed to body)"#),
-    (r#"body:hello"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1225 (fields renamed to body)"#),
-    (r#"body:[A TO B]"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1234 (fields renamed to body)"#),
-    (r#"body:hello^2"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1248 (fields renamed to body)"#),
-    (r#"body:"wordone wordtwo""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1288 (fields renamed to body)"#),
-    (r#"body:2324"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1308 (fields renamed to body)"#),
-    (r#"body:"22""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1309 (fields renamed to body)"#),
-    (r#"body:"-2234""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1310 (fields renamed to body)"#),
-    (r#"body:"-9999999999999""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1312 (fields renamed to body)"#),
-    (r#"body:"a""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1314 (fields renamed to body)"#),
-    (r#"body:"2a""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1315 (fields renamed to body)"#),
-    (r#"body:"18446744073709551615""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1317 (fields renamed to body)"#),
-    (r#"body:"2""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1319 (fields renamed to body)"#),
-    (r#"body:"-2""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1320 (fields renamed to body)"#),
-    (r#"body:"3.1""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1324 (fields renamed to body)"#),
-    (r#"body:"-2.4""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1325 (fields renamed to body)"#),
-    (r#"body:"2.1.2""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1326 (fields renamed to body)"#),
-    (r#"body:"2.1a""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1327 (fields renamed to body)"#),
-    (r#"body:"18446744073709551615.0""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1329 (fields renamed to body)"#),
-    (r#"body:-2324"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1337 (fields renamed to body)"#),
-    (r#"body:2.5"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1346 (fields renamed to body)"#),
-    (r#"body:YnVidQ=="#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1358 (fields renamed to body)"#),
-    (r#"body:true"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1367 (fields renamed to body)"#),
-    (r#"body:aaa"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1379 (fields renamed to body)"#),
-    (r#"body:5"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1418 (fields renamed to body)"#),
-    (r#"body:-5"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1423 (fields renamed to body)"#),
-    (r#"body:10000000000000000000"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1428 (fields renamed to body)"#),
-    (r#"body:-5.2"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1433 (fields renamed to body)"#),
-    (r#"body:"2019-10-12T07:20:50.52Z""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1442 (fields renamed to body)"#),
-    (r#"body:"YnVidQ==""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1512 (fields renamed to body)"#),
-    (r#"body:aa"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1522 (fields renamed to body)"#),
-    (r#"(+body:a +body:b) body:c"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1528 (fields renamed to body)"#),
-    (r#"body:toto"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1542 (fields renamed to body)"#),
-    (r#"+body:toto"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1547 (fields renamed to body)"#),
-    (r#"+body:toto -titi"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1552 (fields renamed to body)"#),
-    (r#"-body:toto"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1562 (fields renamed to body)"#),
-    (r#"body:a b"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1569 (fields renamed to body)"#),
-    (r#"body:"a b""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1574 (fields renamed to body)"#),
-    (r#"body:[a TO b]"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1597 (fields renamed to body)"#),
-    (r#"body:{titi TO toto}"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1602 (fields renamed to body)"#),
-    (r#"body:{* TO toto}"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1607 (fields renamed to body)"#),
-    (r#"body:{titi TO *}"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1612 (fields renamed to body)"#),
-    (r#"body:{-5 TO 3}"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1617 (fields renamed to body)"#),
-    (r#"body:{-1.5 TO 1.5}"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1622 (fields renamed to body)"#),
-    (r#"body:[7 TO 77]"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1627 (fields renamed to body)"#),
-    (r#"body:"happy tax payer""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1668 (fields renamed to body)"#),
-    (r#"body:"happy tax""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1688 (fields renamed to body)"#),
-    (r#"body:18a"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1697 (fields renamed to body)"#),
-    (r#"body:"18""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1700 (fields renamed to body)"#),
-    (r#"body:18b"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1702 (fields renamed to body)"#),
-    (r#"body:"1.8""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1705 (fields renamed to body)"#),
-    (r#"body:1.8a"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1707 (fields renamed to body)"#),
-    (r#"body:brie"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1716 (fields renamed to body)"#),
-    (r#"body:"true""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1719 (fields renamed to body)"#),
-    (r#"body:"false""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1720 (fields renamed to body)"#),
-    (r#"body:"2010-11-21T09:55:06.000000000+02:00""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1730 (fields renamed to body)"#),
-    (r#"body:"1985-04-12T23:20:50.52Z""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1735 (fields renamed to body)"#),
-    (r#"body:INVALID"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1745 (fields renamed to body)"#),
-    (r#"body:"/foo/bar""#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1752 (fields renamed to body)"#),
-    (r#"body:the"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1759 (fields renamed to body)"#),
-    (r#"body:b -body:a"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1805 (fields renamed to body)"#),
-    (r#"body:b -(-body:a -body:c)"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1811 (fields renamed to body)"#),
-    (r#"body:www-form-encoded"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1820 (fields renamed to body)"#),
-    (r#"body:a AND body:b"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1830 (fields renamed to body)"#),
-    (r#"body:a OR body:b"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1841 (fields renamed to body)"#),
-    (r#"body: a"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1851 (fields renamed to body)"#),
-    (r#"body:"a b~4"~2"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1916 (fields renamed to body)"#),
-    (r#"body: IN [a b cd]"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1968 (fields renamed to body)"#),
-    (r#"body: IN [AA== ABA= ABCD]"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1973 (fields renamed to body)"#),
-    (r#"body: IN [1 2 -3]"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1978 (fields renamed to body)"#),
-    (r#"body: IN [1.1 2.2 -3.3]"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1984 (fields renamed to body)"#),
-    (r#"body:/.*b/"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2066 (fields renamed to body)"#),
-    (r#"body:(/.*b/ OR /.*a/)"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2072 (fields renamed to body)"#),
-    (r#"body:/[A-Z*b/"#, r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2104 (fields renamed to body)"#),
-    (r#"body:left2 body:left1"#, r#"tantivy-0.26.1/src/query/term_query/mod.rs:121 (fields renamed to body)"#),
-    (r#"hemoglobin AND body:[1970 TO 1990]"#, r#"tantivy-0.26.1/src/query/range_query/range_query.rs:498 (fields renamed to body)"#),
-    (r#"body:hello OR body:x"#, r#"vendor/tantivy-query-grammar/src/lib.rs:48 (fields renamed to body)"#),
-    (r#"body:"#, r#"vendor/tantivy-query-grammar/src/lib.rs:58 (fields renamed to body)"#),
-    (r#"body: >a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1369 (fields renamed to body)"#),
-    (r#"body:>=a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1370 (fields renamed to body)"#),
-    (r#"body: <a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1371 (fields renamed to body)"#),
-    (r#"body:<=a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1372 (fields renamed to body)"#),
-    (r#"body:<=bsd"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1373 (fields renamed to body)"#),
-    (r#"body: >70"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1375 (fields renamed to body)"#),
-    (r#"body:>=70"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1376 (fields renamed to body)"#),
-    (r#"body: <70"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1377 (fields renamed to body)"#),
-    (r#"body:<=70"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1378 (fields renamed to body)"#),
-    (r#"body: >60.7"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1379 (fields renamed to body)"#),
-    (r#"body: <= 70"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1381 (fields renamed to body)"#),
-    (r#"body: <= 70.5"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1383 (fields renamed to body)"#),
-    (r#"(body:>5)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1393 (fields renamed to body)"#),
-    (r#"(body:bar AND body:>12)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1394 (fields renamed to body)"#),
-    (r#"body:(abc)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1710 (fields renamed to body)"#),
-    (r#"body:(+a -"b c")"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1711 (fields renamed to body)"#),
-    (r#"body:(a AND "b c")"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1712 (fields renamed to body)"#),
-    (r#"body:(a OR "b c")"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1713 (fields renamed to body)"#),
-    (r#"body:(a OR (b AND c))"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1714 (fields renamed to body)"#),
-    (r#"body:(a [b TO c])"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1718 (fields renamed to body)"#),
-    (r#"body:(+a -"b c""#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1723 (fields renamed to body)"#),
-    (r#"body:(abc AND body:cde)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1728 (fields renamed to body)"#),
-    (r#"body:'happy tax payer'"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1759 (fields renamed to body)"#),
-    (r#"body:1.1"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1764 (fields renamed to body)"#),
-    (r#"a\ b\ body:1.1"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1766 (fields renamed to body)"#),
-    (r#"body: IN [a b c]"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1781 (fields renamed to body)"#),
-    (r#"body: IN [1]"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1782 (fields renamed to body)"#),
-    (r#"body: IN []"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1783 (fields renamed to body)"#),
-    (r#"+a\+b\+body:toto"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1796 (fields renamed to body)"#),
-    (r#"(+body:toto -titi)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1797 (fields renamed to body)"#),
-    (r#"--body:toto"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1800 (fields renamed to body)"#),
-    (r#"body:[1 TO 5]"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1803 (fields renamed to body)"#),
-    (r#"body:(*A)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1806 (fields renamed to body)"#),
-    (r#"body:(A OR B)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1809 (fields renamed to body)"#),
-    (r#"body:(A* OR B*)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1810 (fields renamed to body)"#),
-    (r#"body:(*A OR *B)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1811 (fields renamed to body)"#),
-    (r#"body:(/A.*/)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1814 (fields renamed to body)"#),
-    (r#"body:(/A.*/ OR /B.*/)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1815 (fields renamed to body)"#),
-    (r#"body:{a TO z}"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1828 (fields renamed to body)"#),
-    (r#"body:[1 TO toto}"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1829 (fields renamed to body)"#),
-    (r#"body:[* TO toto}"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1830 (fields renamed to body)"#),
-    (r#"body:[1 TO *}"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1831 (fields renamed to body)"#),
-    (r#"body:"a b"~"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1842 (fields renamed to body)"#),
-    (r#"body:"a b"~300"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1856 (fields renamed to body)"#),
-    (r#"body:"a b"*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1865 (fields renamed to body)"#),
-    (r#"body:"a"*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1866 (fields renamed to body)"#),
-    (r#"body:""*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1867 (fields renamed to body)"#),
-    (r#"body:*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1872 (fields renamed to body)"#),
-    (r#"body: *"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1873 (fields renamed to body)"#),
-    (r#"(hello AND body:*) OR happy"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1875 (fields renamed to body)"#),
-    (r#"(body:*)"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1879 (fields renamed to body)"#),
-    (r#"body:b*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1882 (fields renamed to body)"#),
-    (r#"body:*b"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1883 (fields renamed to body)"#),
-    (r#"body:*def*"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1884 (fields renamed to body)"#),
-    (r#"body:"hello\"happy\'tax""#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1912 (fields renamed to body)"#),
-    (r#"body:'hello\"happy\'tax'"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1916 (fields renamed to body)"#),
-    (r#"body:def"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1928 (fields renamed to body)"#),
-    (r#"body:    a"#, r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1998 (fields renamed to body)"#),
+    (
+        r#""www-form-encoded""#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1292"#,
+    ),
+    (
+        r#"'www-form-encoded'"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1293"#,
+    ),
+    (
+        r#"www-form-encoded"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1294"#,
+    ),
+    (
+        r#"mr james bo?d"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1296"#,
+    ),
+    (
+        r#"mr james bo*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1297"#,
+    ),
+    (
+        r#"mr james b*d"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1298"#,
+    ),
+    (
+        r#""www-form-encoded"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1303"#,
+    ),
+    (
+        r#"'www-form-encoded"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1306"#,
+    ),
+    (
+        r#"NOT"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1311"#,
+    ),
+    (
+        r#"NOTa"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1312"#,
+    ),
+    (
+        r#"NOT a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1313"#,
+    ),
+    (
+        r#"a^2^3"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1318"#,
+    ),
+    (
+        r#"a^2^"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1319"#,
+    ),
+    (
+        r#"a^3"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1320"#,
+    ),
+    (
+        r#"a^3 b^2"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1321"#,
+    ),
+    (
+        r#"a^1"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1322"#,
+    ),
+    (
+        r#"a AND b"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1327"#,
+    ),
+    (
+        r#"a
+AND b"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1328"#,
+    ),
+    (
+        r#"a OR b"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1329"#,
+    ),
+    (
+        r#"a OR b AND c"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1330"#,
+    ),
+    (
+        r#"a AND b         AND c"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1331"#,
+    ),
+    (
+        r#"a OR b aaa"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1332"#,
+    ),
+    (
+        r#"a AND b aaa"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1333"#,
+    ),
+    (
+        r#"aaa a OR b "#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1334"#,
+    ),
+    (
+        r#"aaa ccc a OR b "#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1335"#,
+    ),
+    (
+        r#"aaa a AND b "#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1336"#,
+    ),
+    (
+        r#"aaa ccc a AND b "#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1337"#,
+    ),
+    (
+        r#"+a OR +b"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1342"#,
+    ),
+    (
+        r#"a AND -b"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1344"#,
+    ),
+    (
+        r#"-a AND b"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1345"#,
+    ),
+    (
+        r#"a AND NOT b"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1346"#,
+    ),
+    (
+        r#"NOT a AND b"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1347"#,
+    ),
+    (
+        r#"a AND NOT b AND c"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1349"#,
+    ),
+    (
+        r#"a AND -b AND c"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1350"#,
+    ),
+    (
+        r#"a OR -b"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1352"#,
+    ),
+    (
+        r#"-a OR b"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1353"#,
+    ),
+    (
+        r#"a OR NOT b"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1354"#,
+    ),
+    (
+        r#"NOT a OR b"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1355"#,
+    ),
+    (
+        r#"a OR NOT b OR c"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1357"#,
+    ),
+    (
+        r#"a OR -b OR c"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1358"#,
+    ),
+    (
+        r#"a OR b +aaa"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1360"#,
+    ),
+    (
+        r#"a AND b -aaa"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1361"#,
+    ),
+    (
+        r#"+a OR +b aaa"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1362"#,
+    ),
+    (
+        r#"-a AND -b aaa"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1363"#,
+    ),
+    (
+        r#"-aaa +ccc -a OR b "#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1364"#,
+    ),
+    (
+        r#"title: >a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1369"#,
+    ),
+    (
+        r#"title:>=a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1370"#,
+    ),
+    (
+        r#"title: <a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1371"#,
+    ),
+    (
+        r#"title:<=a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1372"#,
+    ),
+    (
+        r#"title:<=bsd"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1373"#,
+    ),
+    (
+        r#"weight: >70"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1375"#,
+    ),
+    (
+        r#"weight:>=70"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1376"#,
+    ),
+    (
+        r#"weight: <70"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1377"#,
+    ),
+    (
+        r#"weight:<=70"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1378"#,
+    ),
+    (
+        r#"weight: >60.7"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1379"#,
+    ),
+    (
+        r#"weight: <= 70"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1381"#,
+    ),
+    (
+        r#"weight: <= 70.5"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1383"#,
+    ),
+    (
+        r#">a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1385"#,
+    ),
+    (
+        r#">=a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1386"#,
+    ),
+    (
+        r#"<a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1387"#,
+    ),
+    (
+        r#"<=a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1388"#,
+    ),
+    (
+        r#"<=bsd"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1389"#,
+    ),
+    (
+        r#"(<=42)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1391"#,
+    ),
+    (
+        r#"(<=42 )"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1392"#,
+    ),
+    (
+        r#"(age:>5)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1393"#,
+    ),
+    (
+        r#"(title:bar AND age:>12)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1394"#,
+    ),
+    (
+        r#"   abc"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1659"#,
+    ),
+    (
+        r#"abc "#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1660"#,
+    ),
+    (
+        r#"(  a OR abc)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1661"#,
+    ),
+    (
+        r#"(a  OR abc)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1662"#,
+    ),
+    (
+        r#"(a OR  abc)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1663"#,
+    ),
+    (
+        r#"a OR abc "#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1664"#,
+    ),
+    (
+        r#"(a OR abc )"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1665"#,
+    ),
+    (
+        r#"(a OR  abc) "#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1666"#,
+    ),
+    (
+        r#"(a OR  abc "#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1667"#,
+    ),
+    (
+        r#"field:(abc)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1710"#,
+    ),
+    (
+        r#"field:(+a -"b c")"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1711"#,
+    ),
+    (
+        r#"field:(a AND "b c")"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1712"#,
+    ),
+    (
+        r#"field:(a OR "b c")"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1713"#,
+    ),
+    (
+        r#"field:(a OR (b AND c))"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1714"#,
+    ),
+    (
+        r#"field:(a [b TO c])"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1718"#,
+    ),
+    (
+        r#"field:(+a -"b c""#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1723"#,
+    ),
+    (
+        r#"field:(abc AND b:cde)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1728"#,
+    ),
+    (
+        r#"+(a b)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1743"#,
+    ),
+    (
+        r#"+d"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1748"#,
+    ),
+    (
+        r#"abc:toto"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1753"#,
+    ),
+    (
+        r#"abc:"happy tax payer""#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1758"#,
+    ),
+    (
+        r#"abc:'happy tax payer'"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1759"#,
+    ),
+    (
+        r#"abc:1.1"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1764"#,
+    ),
+    (
+        r#"a.b.c:1.1"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1765"#,
+    ),
+    (
+        r#"a\ b\ c:1.1"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1766"#,
+    ),
+    (
+        r#"(+a +b)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1771"#,
+    ),
+    (
+        r#"+(a b) +d"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1776"#,
+    ),
+    (
+        r#"abc: IN [a b c]"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1781"#,
+    ),
+    (
+        r#"abc: IN [1]"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1782"#,
+    ),
+    (
+        r#"abc: IN []"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1783"#,
+    ),
+    (
+        r#"IN [1 2]"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1784"#,
+    ),
+    (
+        r#"IN [1 2"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1785"#,
+    ),
+    (
+        r#"IN (1 2"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1788"#,
+    ),
+    (
+        r#"IN {1 2"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1789"#,
+    ),
+    (
+        r#"+abc:toto"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1795"#,
+    ),
+    (
+        r#"+a\+b\+c:toto"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1796"#,
+    ),
+    (
+        r#"(+abc:toto -titi)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1797"#,
+    ),
+    (
+        r#"-abc:toto"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1798"#,
+    ),
+    (
+        r#"--abc:toto"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1800"#,
+    ),
+    (
+        r#"abc:a b"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1801"#,
+    ),
+    (
+        r#"abc:"a b""#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1802"#,
+    ),
+    (
+        r#"foo:[1 TO 5]"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1803"#,
+    ),
+    (
+        r#"foo:(*A)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1806"#,
+    ),
+    (
+        r#"*A"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1807"#,
+    ),
+    (
+        r#"(*A)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1808"#,
+    ),
+    (
+        r#"foo:(A OR B)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1809"#,
+    ),
+    (
+        r#"foo:(A* OR B*)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1810"#,
+    ),
+    (
+        r#"foo:(*A OR *B)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1811"#,
+    ),
+    (
+        r#"foo:(/A.*/)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1814"#,
+    ),
+    (
+        r#"foo:(/A.*/ OR /B.*/)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1815"#,
+    ),
+    (
+        r#"(*)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1821"#,
+    ),
+    (
+        r#"(* )"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1822"#,
+    ),
+    (
+        r#"[1 TO 5]"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1827"#,
+    ),
+    (
+        r#"foo:{a TO z}"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1828"#,
+    ),
+    (
+        r#"foo:[1 TO toto}"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1829"#,
+    ),
+    (
+        r#"foo:[* TO toto}"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1830"#,
+    ),
+    (
+        r#"foo:[1 TO *}"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1831"#,
+    ),
+    (
+        r#"1.2.foo.bar:[1.1 TO *}"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1832"#,
+    ),
+    (
+        r#"abc +    "#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1836"#,
+    ),
+    (
+        r#""a b"~"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1841"#,
+    ),
+    (
+        r#"foo:"a b"~"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1842"#,
+    ),
+    (
+        r#""a b"~a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1843"#,
+    ),
+    (
+        r#""a b"~100000000000000000"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1844"#,
+    ),
+    (
+        r#""a b"^2 ~4"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1848"#,
+    ),
+    (
+        r#""a b"~4^2"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1849"#,
+    ),
+    (
+        r#""~Document""#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1850"#,
+    ),
+    (
+        r#"~Document"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1851"#,
+    ),
+    (
+        r#"a~2"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1852"#,
+    ),
+    (
+        r#""a b"~1"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1854"#,
+    ),
+    (
+        r#""a b"~3"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1855"#,
+    ),
+    (
+        r#"foo:"a b"~300"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1856"#,
+    ),
+    (
+        r#""a b"~300^2"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1857"#,
+    ),
+    (
+        r#""a b"*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1862"#,
+    ),
+    (
+        r#""a"*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1863"#,
+    ),
+    (
+        r#"foo:"a b"*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1865"#,
+    ),
+    (
+        r#"foo:"a"*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1866"#,
+    ),
+    (
+        r#"foo:""*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1867"#,
+    ),
+    (
+        r#"a:*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1872"#,
+    ),
+    (
+        r#"a: *"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1873"#,
+    ),
+    (
+        r#"(hello AND toto:*) OR happy"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1875"#,
+    ),
+    (
+        r#"(a:*)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1879"#,
+    ),
+    (
+        r#"a:b*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1882"#,
+    ),
+    (
+        r#"a:*b"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1883"#,
+    ),
+    (
+        r#"a:*def*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1884"#,
+    ),
+    (
+        r#"tata -toto"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1906"#,
+    ),
+    (
+        r#"tata NOT toto"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1907"#,
+    ),
+    (
+        r#"myfield:"hello\"happy\'tax""#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1912"#,
+    ),
+    (
+        r#"myfield:'hello\"happy\'tax'"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1916"#,
+    ),
+    (
+        r#"abc\*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1921"#,
+    ),
+    (
+        r#""abc:def""#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1926"#,
+    ),
+    (
+        r#"'abc:def'"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1927"#,
+    ),
+    (
+        r#"abc\:def"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1928"#,
+    ),
+    (
+        r#""abc\:def""#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1929"#,
+    ),
+    (
+        r#"'abc\:def'"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1930"#,
+    ),
+    (
+        r#"!bc:def"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1935"#,
+    ),
+    (
+        r#"field : a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1997"#,
+    ),
+    (
+        r#"field:    a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1998"#,
+    ),
+    (
+        r#"field         :a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1999"#,
+    ),
+    (
+        r#"field : 'happy tax payer' AND other_field  : 1"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:2000"#,
+    ),
+    (
+        r#"body:submit-button"#,
+        r#"tantivy-0.26.1/examples/json_field.rs:61 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:submit"#,
+        r#"tantivy-0.26.1/examples/json_field.rs:66 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:103"#,
+        r#"tantivy-0.26.1/examples/json_field.rs:71 (fields renamed to body)"#,
+    ),
+    (
+        r#"click AND body:133"#,
+        r#"tantivy-0.26.1/examples/json_field.rs:76 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:holiday-sale"#,
+        r#"tantivy-0.26.1/examples/json_field.rs:89 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:click"#,
+        r#"tantivy-0.26.1/examples/json_field.rs:96 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:sea^20 body:whale^70"#,
+        r#"tantivy-0.26.1/examples/basic_search.rs:226 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:[192.168.0.80 TO 192.168.0.100]"#,
+        r#"tantivy-0.26.1/examples/ip_field.rs:71 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:{192.168.0.80 TO 192.168.1.100]"#,
+        r#"tantivy-0.26.1/examples/ip_field.rs:77 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:[* TO 192.168.1.100]"#,
+        r#"tantivy-0.26.1/examples/ip_field.rs:83 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:[* TO 192.168.1.100}"#,
+        r#"tantivy-0.26.1/examples/ip_field.rs:89 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:192.168.0.80"#,
+        r#"tantivy-0.26.1/examples/ip_field.rs:97 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"2001:0db8:85a3:0000:0000:8a2e:0370:7334""#,
+        r#"tantivy-0.26.1/examples/ip_field.rs:104 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"the Frankenstein""#,
+        r#"tantivy-0.26.1/examples/stop_words.rs:104 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"2022-06-22T12:53:50.53Z""#,
+        r#"tantivy-0.26.1/examples/date_time_field.rs:52 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:[2022-06-22T12:58:00Z TO 2022-06-23T00:00:00Z}"#,
+        r#"tantivy-0.26.1/examples/date_time_field.rs:59 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:1"#,
+        r#"tantivy-0.26.1/src/lib.rs:1266 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:1.0"#,
+        r#"tantivy-0.26.1/src/lib.rs:1272 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:/A/B"#,
+        r#"tantivy-0.26.1/src/collector/facet_collector.rs:710 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:/A"#,
+        r#"tantivy-0.26.1/src/collector/facet_collector.rs:714 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: IN [val1 val2]"#,
+        r#"tantivy-0.26.1/src/query/set_query.rs:258 (fields renamed to body)"#,
+    ),
+    (
+        r#"+body:hello +body:"happy tax""#,
+        r#"tantivy-0.26.1/src/query/intersection.rs:442 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:a"#,
+        r#"tantivy-0.26.1/src/indexer/segment_writer.rs:517 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:b"#,
+        r#"tantivy-0.26.1/src/indexer/segment_writer.rs:526 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:prometheus"#,
+        r#"tantivy-0.26.1/src/indexer/mod.rs:108 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:/root/branch/leaf"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1212 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:hello"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1225 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:[A TO B]"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1234 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:hello^2"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1248 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"wordone wordtwo""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1288 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:2324"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1308 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"22""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1309 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"-2234""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1310 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"-9999999999999""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1312 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"a""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1314 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"2a""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1315 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"18446744073709551615""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1317 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"2""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1319 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"-2""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1320 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"3.1""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1324 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"-2.4""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1325 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"2.1.2""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1326 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"2.1a""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1327 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"18446744073709551615.0""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1329 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:-2324"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1337 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:2.5"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1346 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:YnVidQ=="#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1358 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:true"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1367 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:aaa"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1379 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:5"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1418 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:-5"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1423 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:10000000000000000000"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1428 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:-5.2"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1433 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"2019-10-12T07:20:50.52Z""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1442 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"YnVidQ==""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1512 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:aa"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1522 (fields renamed to body)"#,
+    ),
+    (
+        r#"(+body:a +body:b) body:c"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1528 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:toto"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1542 (fields renamed to body)"#,
+    ),
+    (
+        r#"+body:toto"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1547 (fields renamed to body)"#,
+    ),
+    (
+        r#"+body:toto -titi"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1552 (fields renamed to body)"#,
+    ),
+    (
+        r#"-body:toto"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1562 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:a b"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1569 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"a b""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1574 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:[a TO b]"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1597 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:{titi TO toto}"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1602 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:{* TO toto}"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1607 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:{titi TO *}"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1612 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:{-5 TO 3}"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1617 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:{-1.5 TO 1.5}"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1622 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:[7 TO 77]"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1627 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"happy tax payer""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1668 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"happy tax""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1688 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:18a"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1697 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"18""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1700 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:18b"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1702 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"1.8""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1705 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:1.8a"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1707 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:brie"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1716 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"true""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1719 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"false""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1720 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"2010-11-21T09:55:06.000000000+02:00""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1730 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"1985-04-12T23:20:50.52Z""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1735 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:INVALID"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1745 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"/foo/bar""#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1752 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:the"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1759 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:b -body:a"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1805 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:b -(-body:a -body:c)"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1811 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:www-form-encoded"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1820 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:a AND body:b"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1830 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:a OR body:b"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1841 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: a"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1851 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"a b~4"~2"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1916 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: IN [a b cd]"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1968 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: IN [AA== ABA= ABCD]"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1973 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: IN [1 2 -3]"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1978 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: IN [1.1 2.2 -3.3]"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1984 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:/.*b/"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2066 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:(/.*b/ OR /.*a/)"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2072 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:/[A-Z*b/"#,
+        r#"tantivy-0.26.1/src/query/query_parser/query_parser.rs:2104 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:left2 body:left1"#,
+        r#"tantivy-0.26.1/src/query/term_query/mod.rs:121 (fields renamed to body)"#,
+    ),
+    (
+        r#"hemoglobin AND body:[1970 TO 1990]"#,
+        r#"tantivy-0.26.1/src/query/range_query/range_query.rs:498 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:hello OR body:x"#,
+        r#"vendor/tantivy-query-grammar/src/lib.rs:48 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"#,
+        r#"vendor/tantivy-query-grammar/src/lib.rs:58 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: >a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1369 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:>=a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1370 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: <a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1371 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:<=a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1372 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:<=bsd"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1373 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: >70"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1375 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:>=70"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1376 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: <70"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1377 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:<=70"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1378 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: >60.7"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1379 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: <= 70"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1381 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: <= 70.5"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1383 (fields renamed to body)"#,
+    ),
+    (
+        r#"(body:>5)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1393 (fields renamed to body)"#,
+    ),
+    (
+        r#"(body:bar AND body:>12)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1394 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:(abc)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1710 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:(+a -"b c")"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1711 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:(a AND "b c")"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1712 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:(a OR "b c")"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1713 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:(a OR (b AND c))"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1714 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:(a [b TO c])"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1718 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:(+a -"b c""#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1723 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:(abc AND body:cde)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1728 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:'happy tax payer'"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1759 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:1.1"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1764 (fields renamed to body)"#,
+    ),
+    (
+        r#"a\ b\ body:1.1"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1766 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: IN [a b c]"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1781 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: IN [1]"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1782 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: IN []"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1783 (fields renamed to body)"#,
+    ),
+    (
+        r#"+a\+b\+body:toto"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1796 (fields renamed to body)"#,
+    ),
+    (
+        r#"(+body:toto -titi)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1797 (fields renamed to body)"#,
+    ),
+    (
+        r#"--body:toto"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1800 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:[1 TO 5]"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1803 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:(*A)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1806 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:(A OR B)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1809 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:(A* OR B*)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1810 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:(*A OR *B)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1811 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:(/A.*/)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1814 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:(/A.*/ OR /B.*/)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1815 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:{a TO z}"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1828 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:[1 TO toto}"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1829 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:[* TO toto}"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1830 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:[1 TO *}"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1831 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"a b"~"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1842 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"a b"~300"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1856 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"a b"*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1865 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"a"*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1866 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:""*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1867 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1872 (fields renamed to body)"#,
+    ),
+    (
+        r#"body: *"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1873 (fields renamed to body)"#,
+    ),
+    (
+        r#"(hello AND body:*) OR happy"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1875 (fields renamed to body)"#,
+    ),
+    (
+        r#"(body:*)"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1879 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:b*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1882 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:*b"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1883 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:*def*"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1884 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:"hello\"happy\'tax""#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1912 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:'hello\"happy\'tax'"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1916 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:def"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1928 (fields renamed to body)"#,
+    ),
+    (
+        r#"body:    a"#,
+        r#"vendor/tantivy-query-grammar/src/query_grammar.rs:1998 (fields renamed to body)"#,
+    ),
 ];
 pub const CORPUS: &[&str] = &[
     r#"cooking"#,
