@@ -98,6 +98,35 @@ jobs:
           fi
           cargo test --test integration_models -p runtime --features models,metal,s3_vectors,kafka,duckdb,extended_tests -- search
 
+      # GitHub can refuse this token's push of the snapshot branch when the run is on a release
+      # branch ("Unable to determine if workflow can be created or updated due to timeout"), and
+      # the snapshots would then be lost with the runner. Keep the changed ones with the run.
+      - name: Collect the changed snapshots
+        if: ${{ always() && (github.event.inputs.update_snapshots == 'always' || github.event_name == 'schedule') }}
+        run: |
+          out="${RUNNER_TEMP}/changed-snapshots"
+          mkdir -p "$out"
+          # NUL-separated, so no name is quoted or split. A deleted snapshot has nothing to
+          # keep, and must not stop the copy of the others. A symbolic link is skipped, so
+          # the artifact holds only files in the checkout, as the snapshot commit would.
+          { git diff -z --name-only --diff-filter=ACMRT HEAD -- '*.snap'
+            git ls-files -z --others --exclude-standard -- '*.snap'; } \
+            | while IFS= read -r -d '' path; do
+                [ -f "$path" ] && [ ! -L "$path" ] || continue
+                mkdir -p -- "$out/$(dirname -- "$path")"
+                cp -- "$path" "$out/$path"
+              done
+          echo "Changed snapshots: $(find "$out" -name '*.snap' | wc -l | tr -d ' ')"
+
+      - name: Upload the changed snapshots
+        if: ${{ always() && (github.event.inputs.update_snapshots == 'always' || github.event_name == 'schedule') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: changed-snapshots
+          path: ${{ runner.temp }}/changed-snapshots
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Push snapshots to branch
         # `cargo test` will fail if snapshot changes are needed. Always attempt
         #  to make PR if 'always' update snapshots.

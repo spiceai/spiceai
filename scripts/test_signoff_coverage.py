@@ -36,7 +36,7 @@ class SignoffCoverageTest(unittest.TestCase):
         self.run_ok("git", "init", "-q", "-b", "trunk")
         self.run_ok("git", "config", "user.name", "signoff test")
         self.run_ok("git", "config", "user.email", "signoff@example.invalid")
-        self.write(".gitignore", "target/\nstatus\nrefresh\nprobe.sh\n")
+        self.write(".gitignore", "target/\nstatus\ndescription\nrefresh\nprobe.sh\npulls.json\n")
         self.write("crates/probe/src/expected.snap", "expected\n")
         self.write("crates/probe/src/lib.rs", '''#[test]
 fn snapshot_matches() {
@@ -81,7 +81,7 @@ verify-cli:
         commit = self.run_ok(*args, stdin="fixture\n")
         self.run_ok("git", "update-ref", "HEAD", commit)
 
-    def signoff(self, env=None):
+    def signoff(self, env=None, args=()):
         # Keep the check runner and Make recipes intact. Replace only GitHub
         # transport and the pushed-branch precondition; nothing leaves this fixture.
         script = '''source "$1"
@@ -89,11 +89,19 @@ VCS=git
 require_tools() { :; }
 ensure_clean_and_pushed() { :; }
 repo_slug() { echo audit/fixture; }
-post_commit_status() { printf '%s\\n' "$3" > status; }
+gh() {
+    # The pull request lookup reads pulls.json, and fails without it.
+    if [[ "$1 $2 $3" == "api repos/audit/fixture/commits/$(git rev-parse HEAD)/pulls --jq" ]]; then
+        [[ -f pulls.json ]] && jq -r "$4" pulls.json
+        return
+    fi
+    command gh "$@"
+}
+post_commit_status() { printf '%s\\n' "$3" > status; printf '%s\\n' "$4" > description; }
 refresh_attestation_check() { printf '%s\\n' "$*" > refresh; }
-cmd_signoff
+cmd_signoff "${@:2}"
 '''
-        return self.run_command("bash", "-c", script, "test", str(SUBJECT), env=env)
+        return self.run_command("bash", "-c", script, "test", str(SUBJECT), *args, env=env)
 
     def assert_rejected(self, result):
         self.assertEqual(result.returncode, 1, result.stdout)
@@ -150,7 +158,7 @@ fn certificate_matches() {
                                      "trunk", "HEAD"), "removed.txt")
         script = '''source "$1"
 VCS=jj
-resolve_local_trunk_ref() { echo trunk; }
+resolve_local_base_ref() { echo trunk; }
 jj() {
     local from="" to=""
     while [[ $# -gt 0 ]]; do
@@ -162,7 +170,7 @@ jj() {
     done
     git diff --name-only --find-renames "$from" "$to"
 }
-changed_files_vs_trunk HEAD
+changed_files_vs_base HEAD
 run_checks HEAD
 '''
         result = self.run_command("bash", "-c", script, "test", str(SUBJECT))
@@ -275,8 +283,248 @@ inherits = "dev"
         result = self.signoff()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual((self.root / "status").read_text().strip(), "success")
-        self.assertIn("no Rust changes (lint/test skipped)", result.stdout)
+        # The status names the base it compared against, which Attestation checks
+        # against the pull request's base (pr.yml, `Inspect developer sign-off`).
+        self.assertRegex(
+            (self.root / "description").read_text().strip(),
+            r"^Signed off by .+ — no Rust changes vs trunk \(lint/test skipped\) in \d+s$",
+        )
         self.assertFalse((self.root / "target").exists())
+
+    def test_release_base_still_runs_rust_checks_changed_against_trunk(self):
+        # A docs-only change on a release branch has no Rust change against the
+        # release branch, but its pull request still brings the release branch's
+        # own Rust changes, which a retarget to trunk would carry there under the
+        # same `signoff` status. So the skip also needs a clean diff against trunk.
+        self.run_ok("git", "checkout", "-q", "trunk")
+        self.run_ok("git", "checkout", "-q", "-b", "release/1.0")
+        self.write("crates/probe/src/lib.rs", "#[test] fn release_only() { assert_eq!(2, 1); }\n")
+        self.commit()
+        self.run_ok("git", "checkout", "-q", "-B", "change")
+        self.write("docs/example.md", "Documentation only.\n")
+        self.commit()
+        head = self.run_ok("git", "rev-parse", "HEAD")
+        self.write("pulls.json", json.dumps([{
+            "state": "open", "head": {"sha": head},
+            "base": {"ref": "release/1.0", "repo": {"full_name": "audit/fixture"}},
+        }]))
+        result = self.signoff()
+        self.assert_rejected(result)
+        self.assertIn("The pull request's base branch is 'release/1.0'", result.stdout)
+        self.assertIn("release_only ... FAILED", result.stdout)
+
+    def test_release_base_skips_rust_when_trunk_agrees(self):
+        self.run_ok("git", "checkout", "-q", "trunk")
+        self.run_ok("git", "checkout", "-q", "-b", "release/1.0")
+        self.write("docs/release.md", "Release notes.\n")
+        self.commit()
+        self.run_ok("git", "checkout", "-q", "-B", "change")
+        self.write("docs/example.md", "Documentation only.\n")
+        self.commit()
+        head = self.run_ok("git", "rev-parse", "HEAD")
+        self.write("pulls.json", json.dumps([{
+            "state": "open", "head": {"sha": head},
+            "base": {"ref": "release/1.0", "repo": {"full_name": "audit/fixture"}},
+        }]))
+        result = self.signoff()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.root / "status").read_text().strip(), "success")
+        self.assertIn("No Rust-affecting files changed vs trunk or release/1.0", result.stdout)
+        self.assertRegex(
+            (self.root / "description").read_text().strip(),
+            r"^Signed off by .+ — no Rust changes vs trunk or release/1\.0 \(lint/test skipped\) in \d+s$",
+        )
+        self.assertFalse((self.root / "target").exists())
+
+    # The skip summary as pr.yml's `Inspect developer sign-off` step reads it,
+    # from what GitHub keeps of the description: its first 140 characters.
+    ATTESTATION_SKIP = re.compile(r"no Rust changes vs (\S+(?: or \S+)*) \(lint/test skipped\)")
+
+    def pull_request_into(self, base, base_change=("docs/release.md", "Release notes.\n")):
+        """A docs-only change on `change`, in an open pull request into `base`."""
+        self.run_ok("git", "checkout", "-q", "trunk")
+        self.run_ok("git", "checkout", "-q", "-b", base)
+        self.write(*base_change)
+        self.commit()
+        self.run_ok("git", "checkout", "-q", "-B", "change")
+        self.write("docs/example.md", "Documentation only.\n")
+        self.commit()
+        head = self.run_ok("git", "rev-parse", "HEAD")
+        self.write("pulls.json", json.dumps([{
+            "state": "open", "head": {"sha": head},
+            "base": {"ref": base, "repo": {"full_name": "audit/fixture"}},
+        }]))
+        return head
+
+    def test_base_too_long_to_name_runs_the_rust_checks(self):
+        # A skip whose summary alone passes the cap cannot be read by Attestation
+        # at all, so the sign-off runs the checks rather than post it.
+        base = "release/" + "long-lived-maintenance-" * 4 + "branch"
+        self.assertGreater(len(f"no Rust changes vs trunk or {base} (lint/test skipped)"), 140)
+        self.pull_request_into(base)
+        result = self.signoff()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("would not fit GitHub's 140-character description", result.stdout)
+        self.assertRegex((self.root / "description").read_text().strip(),
+                         r"^Signed off by audit — lint\+test passed in \d+s$")
+        self.assertTrue((self.root / "target/probe").exists(), result.stdout)
+
+    def test_missing_target_on_a_release_base_names_the_backport(self):
+        # The gate's targets come from trunk's sign-off script: merging a release
+        # branch that lacks one does not bring it in.
+        self.pull_request_into("release/1.0")
+        self.write("Makefile", (self.root / "Makefile").read_text()
+                   .replace(".PHONY: lint-rust nextest verify-cli\n", ".PHONY: lint-rust nextest\n")
+                   .replace("verify-cli:\n\t@echo fixture verification completed\n", ""))
+        self.write("crates/probe/src/lib.rs", "#[test] fn right_rows() { assert_eq!(1, 1); }\n")
+        self.commit()
+        head = self.run_ok("git", "rev-parse", "HEAD")
+        self.write("pulls.json", json.dumps([{
+            "state": "open", "head": {"sha": head},
+            "base": {"ref": "release/1.0", "repo": {"full_name": "audit/fixture"}},
+        }]))
+        result = self.signoff()
+        self.assert_rejected(result)
+        self.assertIn("This branch's Makefile has no rule for: verify-cli", result.stdout)
+        self.assertIn("Merge release/1.0 into the branch to pick the target up, or, if release/1.0 lacks it "
+                      "too, backport it there from trunk first, then sign off again.", result.stdout)
+        self.assertIn("merge release/1.0 in, or backport the target to it from trunk and sign off again",
+                      result.stdout)
+        # The status names the merge alone; the backport clause does not fit its
+        # 140 characters with the longest login.
+        self.assertRegex((self.root / "description").read_text().strip(),
+                         r"^Gate make target missing after \d+s — checks did not run, merge release/1\.0 in "
+                         r"\(triggered by audit\)$")
+
+    # The base an unverified sign-off was signed for, as pr.yml's `Inspect
+    # developer sign-off` step reads it from the first 140 characters: the mark
+    # right after the attribution, before any note.
+    ATTESTATION_NOT_RUN = re.compile(r"^(?:Signed off by [^—()]+ )?\(checks not run, base (\S+)\)(?: — |$)")
+
+    def test_unverified_sign_off_names_trunk_without_a_pull_request(self):
+        result = self.signoff(args=("-f", "--no-verify"))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.root / "status").read_text().strip(), "success")
+        self.assertEqual((self.root / "description").read_text().strip(),
+                         "Signed off by audit (checks not run, base trunk)")
+        self.assertFalse((self.root / "target").exists(), "an unverified sign-off ran the checks")
+
+    def test_unverified_sign_off_names_the_pull_requests_base(self):
+        self.pull_request_into("release/1.0")
+        result = self.signoff(args=("-f", "--no-verify"))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.root / "status").read_text().strip(), "success")
+        self.assertEqual((self.root / "description").read_text().strip(),
+                         "Signed off by audit (checks not run, base release/1.0)")
+
+    def test_unverified_sign_off_drops_the_login_before_the_base(self):
+        base = "release/" + "long-lived-maintenance-" * 4 + "branch"
+        self.pull_request_into(base)
+        result = self.signoff(env={"SIGNOFF_ACTOR": "a" * 39}, args=("-f", "--no-verify"))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        description = (self.root / "description").read_text().rstrip("\n")
+        # The mark is never cut: the attribution gives way to it.
+        self.assertEqual(description, f"(checks not run, base {base})")
+        self.assertLessEqual(len(description), 140, description)
+
+    def test_unverified_sign_off_keeps_marks_out_of_the_signer_name(self):
+        # A VCS user name is free text. An em dash in it would end the attribution,
+        # and a parenthesis could pass for a mark, so Attestation would read the
+        # wrong base.
+        result = self.signoff(env={"SIGNOFF_ACTOR": "Pat — Lee (checks not run, base release/1.0)"},
+                              args=("-f", "--no-verify"))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        description = (self.root / "description").read_text().strip()
+        self.assertEqual(description,
+                         "Signed off by Pat - Lee [checks not run, base release/1.0] "
+                         "(checks not run, base trunk)")
+        self.assertEqual(self.ATTESTATION_NOT_RUN.search(description[:140]).group(1), "trunk")
+
+    def test_skipped_sign_off_keeps_marks_out_of_the_signer_name(self):
+        self.write("docs/example.md", "Documentation only.\n")
+        self.commit()
+        result = self.signoff(env={"SIGNOFF_ACTOR": "Eve (checks not run, base release/1.0)"})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        description = (self.root / "description").read_text().strip()
+        self.assertRegex(description, r"^Signed off by Eve \[checks not run, base release/1\.0\] — "
+                                      r"no Rust changes vs trunk \(lint/test skipped\) in \d+s$")
+        self.assertIsNone(self.ATTESTATION_NOT_RUN.search(description[:140]), description)
+
+    def test_unverified_sign_off_refuses_a_base_too_long_to_name(self):
+        base = "release/" + "long-lived-maintenance-" * 5 + "branch"
+        self.assertGreater(len(f"(checks not run, base {base})"), 140)
+        self.pull_request_into(base)
+        result = self.signoff(args=("-f", "--no-verify"))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f"the base branch '{base}' is too long to name", result.stdout)
+        self.assertFalse((self.root / "status").exists(), result.stdout)
+
+    def test_targeted_steps_diff_against_the_pull_request_base(self):
+        # A release branch takes commits trunk never sees (backports), so a pull
+        # request into it, diffed against trunk, also names every crate those
+        # commits touched. The base comes from the open pull request whose head
+        # is the signed-off commit, and counts only when Attestation runs for it.
+        self.run_ok("git", "checkout", "-q", "trunk")
+        self.write("Cargo.toml",
+                   '[workspace]\nresolver = "2"\nmembers = ["crates/alpha", "crates/beta"]\n')
+        for name in ("alpha", "beta"):
+            self.write(f"crates/{name}/Cargo.toml",
+                       f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n')
+            self.write(f"crates/{name}/src/lib.rs", "pub fn one() -> u8 { 1 }\n")
+        self.commit()
+        self.run_ok("git", "checkout", "-q", "-b", "release/1.0")
+        self.write("crates/alpha/src/lib.rs", "pub fn one() -> u8 { 2 - 1 }\n")
+        self.commit()
+        # The other base branches Attestation runs for, at the same commit.
+        for name in ("release-1.0", "feature-x"):
+            self.run_ok("git", "branch", name)
+        self.run_ok("git", "checkout", "-q", "-B", "change")
+        self.write("crates/beta/src/lib.rs", "pub fn one() -> u8 { 3 - 2 }\n")
+        self.commit()
+        head = self.run_ok("git", "rev-parse", "HEAD")
+        # Replace only the GitHub transport: the lookup's jq filter is the shipped one.
+        script = '''source "$1"
+VCS=git
+repo_slug() { echo audit/fixture; }
+gh() {
+    [[ "$1 $2 $3" == "api repos/audit/fixture/commits/$(git rev-parse HEAD)/pulls --jq" ]] || return 1
+    [[ -f pulls.json ]] || return 1
+    jq -r "$4" pulls.json
+}
+resolve_lint_base_branch HEAD
+packages=$(changed_workspace_packages HEAD)
+printf 'base=%s\\npackages=%s\\n' "$LINT_BASE_BRANCH" "$packages"
+'''
+
+        def pull(base, sha=head, state="open", repo="audit/fixture"):
+            return {"state": state, "head": {"sha": sha},
+                    "base": {"ref": base, "repo": {"full_name": repo}}}
+
+        both = ["alpha", "beta"]
+        cases = (
+            ("release base", [pull("release/1.0")], "release/1.0", ["beta"]),
+            ("release- base", [pull("release-1.0")], "release-1.0", ["beta"]),
+            ("feature- base", [pull("feature-x")], "feature-x", ["beta"]),
+            ("trunk base", [pull("trunk")], "trunk", both),
+            ("no pull request", [], "trunk", both),
+            ("lookup fails", None, "trunk", both),
+            ("stacked base", [pull("feature/parent")], "trunk", both),
+            ("bases disagree", [pull("release/1.0"), pull("trunk")], "trunk", both),
+            ("older head", [pull("release/1.0", sha="0" * 40)], "trunk", both),
+            ("closed pull request", [pull("release/1.0", state="closed")], "trunk", both),
+            ("another repository", [pull("release/1.0", repo="other/fork")], "trunk", both),
+        )
+        for name, pulls, base, packages in cases:
+            with self.subTest(name):
+                (self.root / "pulls.json").unlink(missing_ok=True)
+                if pulls is not None:
+                    self.write("pulls.json", json.dumps(pulls))
+                result = self.run_command("bash", "-c", script, "test", str(SUBJECT))
+                self.assertEqual(result.returncode, 0, result.stdout)
+                selected = dict(line.split("=", 1) for line in result.stdout.splitlines()
+                                if line.split("=", 1)[0] in ("base", "packages"))
+                self.assertEqual(selected.get("base"), base, result.stdout)
+                self.assertEqual(selected.get("packages", "").split(), packages, result.stdout)
 
     def test_gate_features_match(self):
         result = subprocess.run(
