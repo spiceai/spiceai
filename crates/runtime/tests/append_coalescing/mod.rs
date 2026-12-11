@@ -466,6 +466,87 @@ async fn a_failed_shared_write_fails_every_append_in_it_and_stores_none() {
     rt.shutdown().await;
 }
 
+/// A backlog the size of a data file, written as one group, fails as one:
+/// every append in it is told of the failure, and none of its rows is stored.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_failed_group_the_size_of_a_data_file_fails_every_append_in_it() {
+    const APPENDS: i64 = 33;
+    const ROWS_EACH: i64 = 8_000;
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    register_test_connectors().await;
+    // Every write goes to a Vortex file, so it needs the data directory.
+    let rt = start_runtime(vec![make_dataset(
+        "failing_large",
+        dir.path(),
+        false,
+        &[("cayenne_inline_max_rows", "0")],
+    )])
+    .await;
+    let table = TableReference::bare("failing_large");
+    let seed = rows_of(1..=10, 0);
+    append(&rt, &table, &seed).await.expect("seed");
+    let data_dir = dir.path().join("failing_large").join("data");
+    assert!(
+        data_dir.is_dir(),
+        "{} holds the dataset",
+        data_dir.display()
+    );
+
+    // 264,000 rows in all: past the 262,144 from which a backlog is written
+    // as one group.
+    let appends: Vec<Rows> = (0..APPENDS)
+        .map(|append| {
+            rows_of(
+                (1_000 + append * ROWS_EACH + 1)..=(1_000 + (append + 1) * ROWS_EACH),
+                append,
+            )
+        })
+        .collect();
+    let (turn, handles) = queue_appends(&rt, &table, appends).await;
+    // A file where the data directory was: the shared write cannot create the
+    // directory its new files go in, whoever runs the test.
+    let aside = dir.path().join("failing_large").join("data_aside");
+    std::fs::rename(&data_dir, &aside).expect("move the data directory aside");
+    std::fs::write(&data_dir, b"not a directory").expect("block the data directory");
+    let results = release(turn, handles).await;
+    std::fs::remove_file(&data_dir).expect("unblock the data directory");
+    std::fs::rename(&aside, &data_dir).expect("restore the data directory");
+
+    let (_, groups, members) = rt.datafusion().append_queue_counts(&table);
+    assert_eq!(
+        (groups, members),
+        (1, 33),
+        "the 33 appends were written as one group"
+    );
+    let errors: Vec<String> = results
+        .into_iter()
+        .map(|result| {
+            result
+                .expect_err("no append of a failed write is told it succeeded")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(errors.len(), 33, "every append is answered");
+    assert!(
+        errors.iter().all(|error| *error == errors[0]),
+        "every append reports the shared write's error: {errors:?}"
+    );
+    assert!(
+        !errors[0].contains("stopped before reporting"),
+        "the shared write reported its own failure: {}",
+        errors[0]
+    );
+    assert_eq!(
+        stored_rows(&rt, "failing_large").await,
+        seed,
+        "the failed write stored none of its rows"
+    );
+
+    rt.shutdown().await;
+}
+
 /// An append too large to share a write still waits behind the appends queued
 /// before it, so its copy of a key they share is the one kept, as when the two
 /// are written one after another.
@@ -963,6 +1044,77 @@ async fn an_update_computes_a_string_partition_key_over_the_stored_rows() {
         vec![(2, "us".to_string()), (10, "eu".to_string())],
         "the updated row is stored with its new id"
     );
+    rt.shutdown().await;
+}
+
+/// Appends that queue past what the accelerator stores inline for one write are
+/// written in groups it does store inline until the backlog is the size of a
+/// data file, and as one group from then on. Either way they store what the
+/// same appends store written one after another. Whether the accelerator keeps
+/// a write inline or writes data files is its own admission, which its own
+/// tests judge.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn only_a_backlog_the_size_of_a_data_file_is_written_as_one_group() {
+    const ROWS_EACH: i64 = 8_000;
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    register_test_connectors().await;
+    let rt = start_runtime_with(
+        Some(object_native_runtime(&dir.path().join("state"))),
+        vec![
+            make_dataset("backlog", dir.path(), false, &[]),
+            make_partitioned_dataset("backlog_tagged", dir.path(), false, "value"),
+        ],
+    )
+    .await;
+    // The appends numbered `appends`, 8,000 rows each, of ids no other holds.
+    let appends_of = |appends: std::ops::Range<i64>| -> Vec<Rows> {
+        appends
+            .map(|append| {
+                rows_of(
+                    (append * ROWS_EACH + 1)..=((append + 1) * ROWS_EACH),
+                    append % 3,
+                )
+            })
+            .collect()
+    };
+    // 48,000 rows: past the 32,768 one inline write admits, short of the
+    // 262,144 of a data file.
+    let small = appends_of(0..6);
+    // 264,000 rows: a data file.
+    let large = appends_of(6..39);
+    // A sink dataset's table is made by its first append.
+    let seed = vec![(0, 0)];
+    let mut expected: Rows = [seed.clone(), small.concat(), large.concat()].concat();
+    expected.sort_unstable();
+    for name in ["backlog", "backlog_tagged"] {
+        let table = TableReference::bare(name);
+        append(&rt, &table, &seed).await.expect("seed");
+        let (turn, handles) = queue_appends(&rt, &table, small.clone()).await;
+        for result in release(turn, handles).await {
+            result.expect("queued append");
+        }
+        assert_eq!(
+            rt.datafusion().append_queue_counts(&table),
+            (0, 2, 6),
+            "{name}: six appends short of a data file were written as two groups"
+        );
+        let (turn, handles) = queue_appends(&rt, &table, large.clone()).await;
+        for result in release(turn, handles).await {
+            result.expect("queued append");
+        }
+        assert_eq!(
+            rt.datafusion().append_queue_counts(&table),
+            (0, 3, 39),
+            "{name}: 33 appends the size of a data file were written as one group"
+        );
+        assert_eq!(
+            stored_rows(&rt, name).await,
+            expected,
+            "{name}: every row of every append is stored once"
+        );
+    }
     rt.shutdown().await;
 }
 

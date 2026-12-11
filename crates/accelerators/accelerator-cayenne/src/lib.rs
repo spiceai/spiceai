@@ -1279,10 +1279,12 @@ const SMALL_WRITE_INLINE_MAX_BUFFER_BYTES: usize =
 /// The connector whose datasets have no source: rows arrive only through writes.
 const SINK_CONNECTOR: &str = "sink";
 /// Per-write inline admission caps of a [`RefreshWriteProfile::StreamAppend`] table:
-/// the most rows and bytes the runtime writes to one dataset as a single group of
-/// concurrent appends (`GROUP_MAX_ROWS` and `GROUP_MAX_BYTES` in the runtime's append
-/// coalescer), so a group is inlined whole. What a scan reads from the inline tier is
-/// bounded by the flush caps, not these.
+/// the most rows and bytes of a small group of concurrent appends the runtime writes
+/// to one dataset (`SMALL_GROUP_MAX_ROWS` and `SMALL_GROUP_MAX_BYTES` in the runtime's
+/// append coalescer), so a small group is inlined whole. The runtime writes a larger
+/// group only for a backlog the size of a data file, and that group is written as
+/// data files: its rows skip the inline tier and its flush. What a scan reads from
+/// the inline tier is bounded by the flush caps, not these.
 const STREAM_APPEND_INLINE_MAX_ROWS: usize = 32_768;
 const STREAM_APPEND_INLINE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Longest `refresh_check_interval` at which a scheduled `append` still counts as
@@ -1558,7 +1560,8 @@ pub(crate) enum RefreshWriteProfile {
     /// so the appends are the whole load: each one that fits the admission caps is
     /// inlined into the metastore and the inline tier is flushed to Vortex in large
     /// files, instead of every append writing a Vortex file of its own. The caps admit
-    /// a whole group of appends the runtime writes together. Durability stays `file`:
+    /// a whole group of appends the runtime writes together, short of a backlog the
+    /// size of a data file, which is written as one. Durability stays `file`:
     /// there is no source to replay an acknowledged write from, so the in-memory CDC
     /// tier does not apply.
     StreamAppend,
@@ -1707,7 +1710,8 @@ fn apply_refresh_mode_defaults(
                 SMALL_WRITE_COMPACTION_BACKGROUND_INTERVAL_MS;
             // The per-write inline admission caps are fixed per profile, not sized
             // from the host: a small write admits one CDC delta, and a stream append
-            // a whole group of appends the runtime writes together. Inlined entries
+            // a whole group of appends the runtime writes together (a backlog the
+            // size of a data file is written as files instead). Inlined entries
             // are re-read on every scan with no zone-map pruning, so how much a scan
             // reads from the inline tier is bounded by the flush caps below.
             (

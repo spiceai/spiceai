@@ -68,13 +68,61 @@ const KEY_CHUNK_ROWS: usize = 1_024;
 /// pointer and length, and the set's control byte.
 const KEY_OVERHEAD: usize = std::mem::size_of::<Box<[u8]>>() + 1;
 
-/// The most rows one group writes. A group always takes the append at the head
-/// of the queue, so no append waits on this bound behind more than the groups
-/// ahead of it.
-const GROUP_MAX_ROWS: usize = 32_768;
+/// The most rows one small group writes. A group always takes the append at
+/// the head of the queue, so no append waits on a bound behind more than the
+/// groups ahead of it.
+///
+/// A small group is what the accelerator of a dataset whose rows arrive only as
+/// appends keeps inline for one write, to move into data files later, many
+/// writes to a file. Every group of a keyed dataset is small: forming a group
+/// looks up every key of each append in the keys the group already holds, and
+/// adds them, while the queue is locked, and a small group keeps that to a few
+/// milliseconds.
+const SMALL_GROUP_MAX_ROWS: usize = 32_768;
 
-/// The most bytes one group writes, as written ([`measure_append`]).
-const GROUP_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// The most bytes one small group writes, as written ([`measure_append`]). A
+/// keyed group's keys are counted in them.
+const SMALL_GROUP_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// The queued rows from which a dataset with no key writes a large group.
+///
+/// A dataset writes one group at a time. While appends queue faster than small
+/// groups store them, the backlog grows; from this size it is written as one
+/// group, which is the size of a data file and is stored as data files, so the
+/// write's fixed cost (its commit, and for a store over a network its upload)
+/// is paid once for all of it. A smaller backlog is still written in small
+/// groups: stored as data files, it would leave a small file for each group,
+/// and one for each partition key of each group, for compaction to merge.
+const LARGE_GROUP_MIN_ROWS: usize = 262_144;
+
+/// The queued bytes, as written, from which a dataset with no key writes a
+/// large group ([`LARGE_GROUP_MIN_ROWS`]).
+const LARGE_GROUP_MIN_BYTES: usize = 32 * 1024 * 1024;
+
+/// The most rows one large group writes. Its bytes
+/// ([`large_group_max_bytes`]) bound what one write holds in memory; this only
+/// keeps a group of narrow rows from taking far more rows than a group of wide
+/// ones.
+const LARGE_GROUP_MAX_ROWS: usize = 1_048_576;
+
+/// The most bytes one large group writes, as written, on a host with
+/// `total_memory` bytes (its container's limit, where it has one): 1/64 of
+/// them, between 64 MiB and 256 MiB.
+///
+/// It is what one write of a dataset holds in memory at once, beside its
+/// encoded files, and every dataset with a backlog holds its own. A host of
+/// 4 GiB or less keeps the bytes of a small group.
+fn large_group_max_bytes(total_memory: u64) -> usize {
+    const MEMORY_SHARE: u64 = 64;
+    const CEILING: usize = 256 * 1024 * 1024;
+    usize::try_from(total_memory / MEMORY_SHARE)
+        .unwrap_or(CEILING)
+        .clamp(SMALL_GROUP_MAX_BYTES, CEILING)
+}
+
+/// This host's memory ([`crate::resource_monitor::get_total_memory`]), read once.
+static HOST_TOTAL_MEMORY: std::sync::LazyLock<u64> =
+    std::sync::LazyLock::new(crate::resource_monitor::get_total_memory);
 
 /// Which step of an insert failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,7 +191,6 @@ pub(crate) enum FreeTurn {
 }
 
 /// The appends waiting for one dataset's turn to write.
-#[derive(Default)]
 pub(crate) struct AppendQueue {
     /// Held by the append to this dataset being written through this queue,
     /// alone or as a group, until its write returns.
@@ -156,6 +203,14 @@ pub(crate) struct AppendQueue {
     /// Notified when a queued append is measured or withdrawn, for a turn
     /// waiting on an append at the head that is still being measured.
     changed: tokio::sync::Notify,
+    /// The most bytes one large group writes ([`large_group_max_bytes`]).
+    large_group_max_bytes: usize,
+}
+
+impl Default for AppendQueue {
+    fn default() -> Self {
+        Self::for_host_memory(*HOST_TOTAL_MEMORY)
+    }
 }
 
 #[derive(Default)]
@@ -358,7 +413,10 @@ impl AppendQueue {
     ///
     /// The group takes appends from the head while they go to the head's
     /// provider with the head's schema, share no key value with an append already
-    /// taken, and fit the group's bounds. It always takes the head, and it may
+    /// taken, and fit the group's bounds. Those are a large group's when the
+    /// head has no key and the appends it could take are a backlog the size of
+    /// a data file ([`LARGE_GROUP_MIN_ROWS`]), and a small group's otherwise.
+    /// It always takes the head, and it may
     /// stop before `queued`, which then waits for a later group. It takes
     /// nothing while the head is still being measured, and stops before a
     /// member that is, so appends are written in the order they were queued:
@@ -381,13 +439,43 @@ impl AppendQueue {
             let mut rows = head.rows;
             let provider = Arc::clone(&head.provider);
             let schema = Arc::clone(&head.schema);
+            // Whether the appends this group could take are a backlog the size
+            // of a data file. The count stops once they are.
+            let file_sized = |rows: usize, bytes: usize| {
+                rows >= LARGE_GROUP_MIN_ROWS || bytes >= LARGE_GROUP_MIN_BYTES
+            };
+            let large = matches!(group_keys, RowKeys::Unkeyed) && {
+                let (mut backlog_rows, mut backlog_bytes) = (rows, bytes);
+                for next in &pending.appends {
+                    if file_sized(backlog_rows, backlog_bytes) {
+                        break;
+                    }
+                    let Some(next_measured) = next.measured.as_ref() else {
+                        break;
+                    };
+                    let joins = matches!(next_measured.keys, RowKeys::Unkeyed)
+                        && same_provider(&provider, &next.provider)
+                        && (Arc::ptr_eq(&schema, &next.schema) || schema == next.schema);
+                    if !joins {
+                        break;
+                    }
+                    backlog_rows = backlog_rows.saturating_add(next.rows);
+                    backlog_bytes = backlog_bytes.saturating_add(next_measured.bytes);
+                }
+                file_sized(backlog_rows, backlog_bytes)
+            };
+            let (max_rows, max_bytes) = if large {
+                (LARGE_GROUP_MAX_ROWS, self.large_group_max_bytes)
+            } else {
+                (SMALL_GROUP_MAX_ROWS, SMALL_GROUP_MAX_BYTES)
+            };
             let mut taken = vec![head];
             while let Some(next) = pending.appends.front() {
                 let Some(next_measured) = next.measured.as_ref() else {
                     break;
                 };
-                let fits = rows.saturating_add(next.rows) <= GROUP_MAX_ROWS
-                    && bytes.saturating_add(next_measured.bytes) <= GROUP_MAX_BYTES;
+                let fits = rows.saturating_add(next.rows) <= max_rows
+                    && bytes.saturating_add(next_measured.bytes) <= max_bytes;
                 let same_table = same_provider(&provider, &next.provider)
                     && (Arc::ptr_eq(&schema, &next.schema) || schema == next.schema);
                 let disjoint = match (&group_keys, &next_measured.keys) {
@@ -452,6 +540,19 @@ impl AppendQueue {
             rebind_guards,
             completion: GroupCompletion { outcomes },
         })
+    }
+
+    /// A queue on a host with `total_memory` bytes, which sizes its large
+    /// groups ([`large_group_max_bytes`]).
+    fn for_host_memory(total_memory: u64) -> Self {
+        Self {
+            turn: Arc::default(),
+            pending: ParkingMutex::default(),
+            groups: AtomicU64::new(0),
+            members: AtomicU64::new(0),
+            changed: tokio::sync::Notify::new(),
+            large_group_max_bytes: large_group_max_bytes(total_memory),
+        }
     }
 
     /// How many appends wait, measured, to be claimed. One still being measured
@@ -991,7 +1092,8 @@ mod tests {
     use datafusion::error::DataFusionError;
 
     use super::{
-        AppendQueue, FreeTurn, InsertFailure, InsertStage, QueuedAppend, RowKeys, measure_append,
+        AppendQueue, FreeTurn, InsertFailure, InsertStage, MeasuredAppend, QueuedAppend, RowKeys,
+        large_group_max_bytes, measure_append,
     };
     use crate::accelerated::AppendGrouping;
 
@@ -1553,6 +1655,274 @@ mod tests {
         );
         queue.fill(&queued, measured);
         queued
+    }
+
+    /// A large group's bytes are 1/64 of the host's memory, between the bytes of
+    /// a small group and 256 MiB.
+    #[test]
+    fn a_large_group_is_sized_from_the_hosts_memory() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for (total_memory, expected, why) in [
+            (0, 64 * MIB, "no memory reported"),
+            (
+                GIB,
+                64 * MIB,
+                "a small host keeps the bytes of a small group",
+            ),
+            (4 * GIB, 64 * MIB, "the largest host at the floor"),
+            (4 * GIB + GIB / 16, 65 * MIB, "1/64 of the memory past it"),
+            (8 * GIB, 128 * MIB, "1/64 of the memory"),
+            (16 * GIB, 256 * MIB, "the smallest host at the ceiling"),
+            (512 * GIB, 256 * MIB, "a large host stays at the ceiling"),
+            (u64::MAX, 256 * MIB, "more memory than a size can hold"),
+        ] {
+            assert_eq!(large_group_max_bytes(total_memory), expected, "{why}");
+        }
+    }
+
+    /// A dataset's queue takes its large groups' bytes from this host's memory,
+    /// as the process read it once.
+    #[test]
+    fn a_queue_is_sized_from_this_hosts_memory() {
+        assert_eq!(
+            AppendQueue::default().large_group_max_bytes,
+            large_group_max_bytes(*super::HOST_TOTAL_MEMORY)
+        );
+    }
+
+    /// Queue `members` appends of `rows` rows and `bytes` bytes each, with no
+    /// key, and return the rows and appends of each group claimed until none
+    /// is left.
+    async fn groups_of(
+        queue: &Arc<AppendQueue>,
+        members: usize,
+        rows: usize,
+        bytes: usize,
+    ) -> Vec<(usize, usize)> {
+        let table = provider();
+        let member_rows: Vec<(Option<i64>, i64)> = (0..rows).map(|_| (None, 1)).collect();
+        let data = Arc::new(vec![batch(&member_rows)]);
+        let mut queued = Vec::with_capacity(members);
+        for _ in 0..members {
+            let append = queue.reserve(
+                TableReference::bare("t"),
+                Arc::clone(&table),
+                schema(),
+                Arc::clone(&data),
+                Arc::new(tokio::sync::RwLock::new(())).read_owned().await,
+            );
+            queue.fill(
+                &append,
+                MeasuredAppend {
+                    keys: RowKeys::Unkeyed,
+                    bytes,
+                },
+            );
+            queued.push(append);
+        }
+        let last = queued.last().expect("the last append");
+        let mut groups = Vec::new();
+        while let Some(group) = queue.claim(last) {
+            groups.push((group.rows, group.members.len()));
+        }
+        groups
+    }
+
+    /// A backlog smaller than a data file is written in small groups, which the
+    /// accelerator keeps inline: written as one, it would be stored as a small
+    /// data file. From the size of a data file, in rows or in bytes, it is
+    /// written as one group.
+    #[tokio::test]
+    async fn only_a_backlog_the_size_of_a_data_file_is_written_as_a_large_group() {
+        const MEMBER_ROWS: usize = 8_192;
+        const MIB: usize = 1024 * 1024;
+        const SIXTEEN_GIB: u64 = 16 * 1024 * 1024 * 1024;
+        for (members, bytes, expected, why) in [
+            (
+                6,
+                1,
+                vec![(32_768, 4), (16_384, 2)],
+                "49,152 rows: more than a small group, fewer than a data file",
+            ),
+            (
+                31,
+                1,
+                vec![
+                    (32_768, 4),
+                    (32_768, 4),
+                    (32_768, 4),
+                    (32_768, 4),
+                    (32_768, 4),
+                    (32_768, 4),
+                    (32_768, 4),
+                    (24_576, 3),
+                ],
+                "253,952 rows: one append short of a data file",
+            ),
+            (32, 1, vec![(262_144, 32)], "262,144 rows: a data file"),
+            (
+                5,
+                6 * MIB,
+                vec![(32_768, 4), (8_192, 1)],
+                "30 MiB: fewer bytes than a data file",
+            ),
+            (5, 8 * MIB, vec![(40_960, 5)], "40 MiB: a data file"),
+        ] {
+            let queue = Arc::new(AppendQueue::for_host_memory(SIXTEEN_GIB));
+            assert_eq!(
+                groups_of(&queue, members, MEMBER_ROWS, bytes).await,
+                expected,
+                "{why}"
+            );
+        }
+    }
+
+    /// A group takes queued appends up to 1,048,576 rows, and no row more: the
+    /// append that would pass it starts the next group.
+    #[tokio::test]
+    async fn a_group_takes_appends_up_to_its_row_bound() {
+        const MEMBER_ROWS: usize = 8_192;
+        const MEMBERS_IN_A_FULL_GROUP: usize = 1_048_576 / MEMBER_ROWS;
+        let queue = Arc::new(AppendQueue::default());
+        let table = provider();
+        let rows: Vec<(Option<i64>, i64)> = (0..MEMBER_ROWS).map(|_| (None, 1)).collect();
+        let data = Arc::new(vec![batch(&rows)]);
+        let mut queued = Vec::with_capacity(MEMBERS_IN_A_FULL_GROUP + 1);
+        for _ in 0..=MEMBERS_IN_A_FULL_GROUP {
+            let append = queue.reserve(
+                TableReference::bare("t"),
+                Arc::clone(&table),
+                schema(),
+                Arc::clone(&data),
+                Arc::new(tokio::sync::RwLock::new(())).read_owned().await,
+            );
+            queue.fill(
+                &append,
+                MeasuredAppend {
+                    keys: RowKeys::Unkeyed,
+                    bytes: 1,
+                },
+            );
+            queued.push(append);
+        }
+        let last = queued.last().expect("the last append");
+        let group = queue.claim(last).expect("the last append is queued");
+        assert_eq!(
+            (group.rows, group.members.len()),
+            (1_048_576, MEMBERS_IN_A_FULL_GROUP),
+            "a group holds as many appends as fit its row bound"
+        );
+        let group = queue.claim(last).expect("the last append is still queued");
+        assert_eq!(
+            (group.rows, group.members.len()),
+            (MEMBER_ROWS, 1),
+            "the append past the bound is written next"
+        );
+    }
+
+    /// A group of a keyed dataset takes queued appends up to 32,768 rows: every
+    /// key of a member is looked up in the group's keys while the queue is
+    /// locked, so a keyed group stays at the size that takes a few milliseconds.
+    #[tokio::test]
+    async fn a_keyed_group_takes_appends_up_to_its_own_row_bound() {
+        const MEMBER_ROWS: i64 = 8_192;
+        let queue = Arc::new(AppendQueue::default());
+        let table = provider();
+        let mut queued = Vec::with_capacity(5);
+        for member in 0..5_i64 {
+            let rows: Vec<(Option<i64>, i64)> = (0..MEMBER_ROWS)
+                .map(|row| (Some(member * MEMBER_ROWS + row), member))
+                .collect();
+            queued.push(enqueue(&queue, &table, &rows).await);
+        }
+        let last = queued.last().expect("the last append");
+        let group = queue.claim(last).expect("the last append is queued");
+        assert_eq!(
+            (group.rows, group.members.len()),
+            (32_768, 4),
+            "a keyed group holds as many appends as fit 32,768 rows"
+        );
+        let group = queue.claim(last).expect("the last append is still queued");
+        assert_eq!(
+            (group.rows, group.members.len()),
+            (8_192, 1),
+            "the append past the bound is written next"
+        );
+    }
+
+    /// A group of a keyed dataset takes queued appends up to 64 MiB as written:
+    /// its keys are counted in those bytes, and hashed while the queue is locked.
+    #[tokio::test]
+    async fn a_keyed_group_takes_appends_up_to_its_own_byte_bound() {
+        const MEMBER_BYTES: usize = 8 * 1024 * 1024;
+        let queue = Arc::new(AppendQueue::default());
+        let table = provider();
+        let mut queued = Vec::with_capacity(9);
+        for member in 0..9_i64 {
+            let data = Arc::new(vec![batch(&[(Some(member), member)])]);
+            let append = queue.reserve(
+                TableReference::bare("t"),
+                Arc::clone(&table),
+                schema(),
+                data,
+                Arc::new(tokio::sync::RwLock::new(())).read_owned().await,
+            );
+            let key: Box<[u8]> = member.to_be_bytes().into();
+            queue.fill(
+                &append,
+                MeasuredAppend {
+                    keys: RowKeys::Keyed(std::iter::once(key).collect()),
+                    bytes: MEMBER_BYTES,
+                },
+            );
+            queued.push(append);
+        }
+        let last = queued.last().expect("the last append");
+        let group = queue.claim(last).expect("the last append is queued");
+        assert_eq!(
+            group.members.len(),
+            8,
+            "a keyed group holds as many 8 MiB appends as fit 64 MiB"
+        );
+        let group = queue.claim(last).expect("the last append is still queued");
+        assert_eq!(
+            group.members.len(),
+            1,
+            "the append past the bound is written next"
+        );
+    }
+
+    /// A large group takes queued appends up to the bytes its queue's host
+    /// allows, and no byte more: the append that would pass them starts the
+    /// next group.
+    #[tokio::test]
+    async fn a_group_takes_appends_up_to_its_hosts_byte_bound() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for (total_memory, first, second, why) in [
+            (
+                16 * GIB,
+                32,
+                1,
+                "256 MiB of 8 MiB appends, then the one left",
+            ),
+            (8 * GIB, 16, 16, "128 MiB, twice"),
+            (4 * GIB, 8, 8, "64 MiB, twice"),
+        ] {
+            let queue = Arc::new(AppendQueue::for_host_memory(total_memory));
+            let groups = groups_of(&queue, 33, 1, 8 * MIB).await;
+            assert_eq!(
+                (groups[0].1, groups[1].1),
+                (first, second),
+                "{why}: {groups:?}"
+            );
+            assert_eq!(
+                groups.iter().map(|group| group.1).sum::<usize>(),
+                33,
+                "every append is in one group: {groups:?}"
+            );
+        }
     }
 
     #[tokio::test]
