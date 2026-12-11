@@ -284,6 +284,118 @@ pub struct Tuning {
     pub budget_check_interval: Duration,
     /// `None`: the free space [`volume_floor_bytes`] names for the config.
     pub volume_reserve: Option<Reserve>,
+    /// `None`: a quarter of the budget, at most 256 MiB.
+    #[cfg(feature = "test-util")]
+    pub slab_bytes: Option<u64>,
+    /// Uploads through the wrapper are copied into the cache.
+    #[cfg(feature = "test-util")]
+    pub write_through: bool,
+    /// A read waits on another read's fetch of the same block instead of
+    /// fetching it again.
+    #[cfg(feature = "test-util")]
+    pub single_flight: bool,
+    #[cfg(feature = "test-util")]
+    pub eviction: Eviction,
+    /// Run before each blocking read of the slab store.
+    #[cfg(all(unix, feature = "test-util"))]
+    pub read_hook: Option<crate::block_store::slab::ReadHook>,
+}
+
+/// Which slab a reclaim takes first.
+#[cfg(feature = "test-util")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Eviction {
+    /// The least worth per byte by the read-frequency sketch (shipped).
+    #[default]
+    ValuePerByte,
+    /// The slab whose most recently read live block was read longest ago.
+    LeastRecentlyRead,
+}
+
+/// Per block, the read clock of its latest read, in a fixed array indexed by
+/// digest bits like the frequency sketch: no lock, no growth, so nothing to
+/// prune on eviction. Blocks sharing a slot share the latest clock, which can
+/// only make a block look more recently read than it is.
+#[cfg(feature = "test-util")]
+#[derive(Debug)]
+struct Recency {
+    clock: std::sync::atomic::AtomicU32,
+    slots: Box<[std::sync::atomic::AtomicU32]>,
+    mask: usize,
+}
+
+#[cfg(feature = "test-util")]
+impl Recency {
+    /// Four slots per block of the budget, a power of two from 1,024 to 2^24.
+    fn new(blocks: u64) -> Self {
+        let width = usize::try_from(blocks.saturating_mul(4))
+            .unwrap_or(1 << 24)
+            .clamp(1 << 10, 1 << 24)
+            .next_power_of_two();
+        Self {
+            clock: std::sync::atomic::AtomicU32::new(0),
+            slots: (0..width)
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
+            mask: width - 1,
+        }
+    }
+
+    fn slot(&self, d: &Digest) -> &std::sync::atomic::AtomicU32 {
+        let word = u64::from_le_bytes([
+            d.0[8], d.0[9], d.0[10], d.0[11], d.0[12], d.0[13], d.0[14], d.0[15],
+        ]);
+        #[expect(clippy::cast_possible_truncation, reason = "masked to the slot count")]
+        let i = word as usize & self.mask;
+        &self.slots[i]
+    }
+
+    fn record(&self, digests: &[Digest]) {
+        let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        for d in digests {
+            self.slot(d).fetch_max(now, Ordering::Relaxed);
+        }
+    }
+
+    fn last(&self, d: &Digest) -> u32 {
+        self.slot(d).load(Ordering::Relaxed)
+    }
+}
+
+/// The test-only knobs, as shipped when the `test-util` feature is off.
+impl Tuning {
+    #[cfg_attr(
+        not(feature = "test-util"),
+        expect(clippy::unused_self, reason = "reads the knob only with `test-util`")
+    )]
+    fn slab_override(&self) -> Option<u64> {
+        #[cfg(feature = "test-util")]
+        return self.slab_bytes;
+        #[cfg(not(feature = "test-util"))]
+        None
+    }
+
+    #[cfg_attr(
+        not(feature = "test-util"),
+        expect(clippy::unused_self, reason = "reads the knob only with `test-util`")
+    )]
+    fn writes_through(&self) -> bool {
+        #[cfg(feature = "test-util")]
+        return self.write_through;
+        #[cfg(not(feature = "test-util"))]
+        true
+    }
+
+    #[cfg_attr(
+        not(feature = "test-util"),
+        expect(clippy::unused_self, reason = "reads the knob only with `test-util`")
+    )]
+    fn single_flight_on(&self) -> bool {
+        #[cfg(feature = "test-util")]
+        return self.single_flight;
+        #[cfg(not(feature = "test-util"))]
+        true
+    }
 }
 
 impl Default for Tuning {
@@ -299,6 +411,16 @@ impl Default for Tuning {
             write_through_backlog_bytes: WRITE_THROUGH_BACKLOG_BYTES,
             budget_check_interval: BUDGET_CHECK_INTERVAL,
             volume_reserve: None,
+            #[cfg(feature = "test-util")]
+            slab_bytes: None,
+            #[cfg(feature = "test-util")]
+            write_through: true,
+            #[cfg(feature = "test-util")]
+            single_flight: true,
+            #[cfg(feature = "test-util")]
+            eviction: Eviction::ValuePerByte,
+            #[cfg(all(unix, feature = "test-util"))]
+            read_hook: None,
         }
     }
 }
@@ -461,6 +583,82 @@ struct Counters {
 
 fn add(counter: &AtomicU64, n: u64) {
     counter.fetch_add(n, Ordering::Relaxed);
+}
+
+/// Where bytes counted as [`DroppedReason::QueueFull`] were dropped.
+#[derive(Debug, Clone, Copy)]
+enum QueueFull {
+    /// A read's fetched blocks: the fill queue had no room.
+    FillQueue,
+    /// Uploaded bytes: the write-through backlog had no room.
+    Backlog,
+    /// Uploaded bytes of a block a backlog gap cut short.
+    AfterGap,
+}
+
+/// The write path's internals for the benchmark (the `test-util` feature
+/// only; no metric or log carries them): queue-full drops by where they
+/// happened, the write-through backlog's peak, waits for the upload lane, and
+/// how long after an upload's commit its last block was inserted.
+#[cfg(feature = "test-util")]
+#[derive(Debug, Default)]
+struct WriteDiagnostics {
+    dropped: [AtomicU64; 3],
+    backlog_peak: AtomicU64,
+    lane_waits: AtomicU64,
+    lane_wait_us: AtomicU64,
+    commit_to_insert_us: Mutex<Vec<u64>>,
+}
+
+/// What [`take_write_path`] returns. Drop and wait counts run from the
+/// cache's open; the backlog peak and the commit samples run from the
+/// previous take.
+#[cfg(feature = "test-util")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WritePath {
+    /// Fetched blocks dropped because the fill queue was full.
+    pub dropped_fill_queue_bytes: u64,
+    /// Uploaded bytes dropped because the write-through backlog was full.
+    pub dropped_backlog_full_bytes: u64,
+    /// Uploaded bytes dropped because a backlog gap cut their block short.
+    pub dropped_partial_after_gap_bytes: u64,
+    /// Bytes held in the write-through backlog now.
+    pub backlog_held_bytes: u64,
+    /// The most bytes the backlog held since the previous take.
+    pub backlog_peak_bytes: u64,
+    /// Upload blocks that found the upload lane full and waited for room
+    /// (counted when the wait starts), and the µs of the waits that ended.
+    pub upload_lane_waits: u64,
+    pub upload_lane_wait_us: u64,
+    /// Per upload whose last block was inserted since the previous take: µs
+    /// from the store's answer to that insert.
+    pub commit_to_insert_us: Vec<u64>,
+}
+
+/// The write path's diagnostics; see [`WritePath`].
+#[cfg(feature = "test-util")]
+#[must_use]
+pub fn take_write_path(cache: &NodeCache) -> WritePath {
+    let core = &cache.core;
+    let d = &core.diag;
+    let held = core.write_through_backlog.load(Ordering::Acquire);
+    let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    WritePath {
+        dropped_fill_queue_bytes: load(&d.dropped[0]),
+        dropped_backlog_full_bytes: load(&d.dropped[1]),
+        dropped_partial_after_gap_bytes: load(&d.dropped[2]),
+        backlog_held_bytes: held,
+        backlog_peak_bytes: d.backlog_peak.swap(held, Ordering::AcqRel).max(held),
+        upload_lane_waits: load(&d.lane_waits),
+        upload_lane_wait_us: load(&d.lane_wait_us),
+        commit_to_insert_us: std::mem::take(&mut *d.commit_to_insert_us.lock()),
+    }
+}
+
+/// Elapsed µs since `t`, saturated.
+#[cfg(feature = "test-util")]
+fn micros_since(t: Instant) -> u64 {
+    u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// The state of one block being fetched.
@@ -765,6 +963,9 @@ struct Core {
     fill_queue: Mutex<()>,
     idle: Notify,
     sketch: Arc<FrequencySketch>,
+    /// Read recency for [`Eviction::LeastRecentlyRead`]; `None` otherwise.
+    #[cfg(feature = "test-util")]
+    recency: Option<Arc<Recency>>,
     limits: Mutex<Limits>,
     /// Bytes of entry writes admitted under the budget and not yet finished.
     admitted: Mutex<u64>,
@@ -783,6 +984,8 @@ struct Core {
     turned_off: Notify,
     /// Uploaded bytes held for write-through and not yet copied into blocks.
     write_through_backlog: AtomicU64,
+    #[cfg(feature = "test-util")]
+    diag: WriteDiagnostics,
     /// Set once the discard marker is durable.
     discard_marked: AtomicBool,
     /// Cancelled when the cache is closed or dropped: queued entry writes are
@@ -999,6 +1202,9 @@ struct WriteJob {
     /// The read's claim on the block; uploads take none.
     _slot: Option<SlotGuard>,
     _pending: Pending,
+    /// An upload's last block: when the store answered the upload.
+    #[cfg(feature = "test-util")]
+    committed: Option<Instant>,
 }
 
 /// Where an entry write's bytes came from.
@@ -1344,8 +1550,15 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
         })
         .await
         .context(JoinSnafu)??;
-        let slab_bytes = slab_bytes(config.budget_bytes, tuning.block_bytes);
+        let slab_bytes = tuning
+            .slab_override()
+            .unwrap_or_else(|| slab_bytes(config.budget_bytes, tuning.block_bytes));
         let store = SlabStore::open(&config.dir, slab_bytes).await?;
+        #[cfg(feature = "test-util")]
+        {
+            store.set_read_hook(tuning.read_hook.clone());
+            store.set_least_recently_read(tuning.eviction == Eviction::LeastRecentlyRead);
+        }
         let unindexed = (
             store.counters().unindexed_slabs,
             store.unindexed_cause().map(str::to_string),
@@ -1458,6 +1671,9 @@ impl NodeCache {
         let sketch = Arc::new(FrequencySketch::new(
             config.budget_bytes / tuning.block_bytes,
         ));
+        #[cfg(feature = "test-util")]
+        let recency = (tuning.eviction == Eviction::LeastRecentlyRead)
+            .then(|| Arc::new(Recency::new(cap / tuning.block_bytes)));
         let core = Arc::new(Core {
             config,
             tuning,
@@ -1469,6 +1685,8 @@ impl NodeCache {
             idle: Notify::new(),
             fill_queue: Mutex::new(()),
             sketch,
+            #[cfg(feature = "test-util")]
+            recency,
             limits: Mutex::new(Limits {
                 marks: watermarks(cap, LOW_WATERMARK_PERMILLE, 0, None, reserve),
                 at: None,
@@ -1483,6 +1701,8 @@ impl NodeCache {
             last_error: Mutex::new(None),
             turned_off: Notify::new(),
             write_through_backlog: AtomicU64::new(0),
+            #[cfg(feature = "test-util")]
+            diag: WriteDiagnostics::default(),
             discard_marked: AtomicBool::new(false),
             closed: CancellationToken::new(),
             _dir_lock: lock,
@@ -2339,6 +2559,8 @@ impl FillPart {
                 cause: WriteCause::Fetch,
                 _slot: Some(slot),
                 _pending: Pending::new(core),
+                #[cfg(feature = "test-util")]
+                committed: None,
             });
             out.push((j, block));
         }
@@ -2359,6 +2581,7 @@ impl FillPart {
         if queued == Err(mpsc::error::TrySendError::Full(())) {
             let dropped = jobs.iter().map(|job| job.bytes.len() as u64).sum();
             core.count_dropped(DroppedReason::QueueFull, dropped);
+            core.diagnose_queue_full(QueueFull::FillQueue, dropped);
         }
         drop(jobs);
         Ok((out, meta))
@@ -2378,6 +2601,18 @@ impl Core {
             DroppedReason::Changed => &self.counters.dropped_changed,
         };
         add(counter, bytes);
+    }
+
+    /// Records where queue-full `bytes` were dropped (`test-util` only).
+    #[cfg_attr(
+        not(feature = "test-util"),
+        expect(clippy::unused_self, reason = "records only with `test-util`")
+    )]
+    fn diagnose_queue_full(&self, site: QueueFull, bytes: u64) {
+        #[cfg(feature = "test-util")]
+        add(&self.diag.dropped[site as usize], bytes);
+        #[cfg(not(feature = "test-util"))]
+        let _ = (site, bytes);
     }
 
     /// The namespace's state, created if this is its first use.
@@ -2459,11 +2694,18 @@ impl Core {
     /// when it has no room for them.
     fn reserve_backlog(self: &Arc<Self>, len: u64) -> Option<Backlog> {
         let limit = self.tuning.write_through_backlog_bytes;
-        self.write_through_backlog
+        let held = self
+            .write_through_backlog
             .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                 held.checked_add(len).filter(|total| *total <= limit)
             })
             .ok()?;
+        #[cfg(feature = "test-util")]
+        self.diag
+            .backlog_peak
+            .fetch_max(held + len, Ordering::AcqRel);
+        #[cfg(not(feature = "test-util"))]
+        let _ = held;
         Some(Backlog {
             core: Arc::clone(self),
             bytes: len,
@@ -2477,6 +2719,10 @@ impl Core {
         let mut due = false;
         for d in digests {
             due |= self.sketch.record(d);
+        }
+        #[cfg(feature = "test-util")]
+        if let Some(recency) = &self.recency {
+            recency.record(digests);
         }
         if due {
             let sketch = Arc::clone(&self.sketch);
@@ -2502,7 +2748,9 @@ impl Core {
         let mut inflight = self.inflight.lock();
         for (j, digest) in digests.into_iter().enumerate() {
             let key = (digest, generation);
-            if let Some((_, rx)) = inflight.map.get(&key) {
+            if self.tuning.single_flight_on()
+                && let Some((_, rx)) = inflight.map.get(&key)
+            {
                 wait.push((j, rx.clone()));
                 continue;
             }
@@ -2734,6 +2982,8 @@ impl Core {
             cause,
             _slot: slot,
             _pending: pending,
+            #[cfg(feature = "test-util")]
+            committed,
         } = job;
         // Declared in this order so the claim is released before the write
         // stops counting as running: once `wait_idle` returns, no block of a
@@ -2759,6 +3009,10 @@ impl Core {
                 add(&self.counters.fill_bytes, len);
                 if matches!(cause, WriteCause::Upload) {
                     add(&self.counters.written_through, len);
+                    #[cfg(feature = "test-util")]
+                    if let Some(at) = committed {
+                        self.diag.commit_to_insert_us.lock().push(micros_since(at));
+                    }
                 } else {
                     add(&self.counters.read_fill_bytes, len);
                 }
@@ -2903,6 +3157,14 @@ impl Core {
     async fn reclaim_while(&self, over: impl Fn(&Self) -> bool + Send + Sync) -> u64 {
         let sketch = Arc::clone(&self.sketch);
         let heat: BlockHeat = Arc::new(move |d: &Digest| sketch.estimate(d));
+        #[cfg(feature = "test-util")]
+        let heat: BlockHeat = match &self.recency {
+            Some(recency) => {
+                let recency = Arc::clone(recency);
+                Arc::new(move |d: &Digest| recency.last(d))
+            }
+            None => heat,
+        };
         let reclaimed = self.store.reclaim(heat, &|| over(self)).await;
         add(&self.counters.evicted_size, reclaimed.evicted_bytes);
         if let Some(e) = reclaimed.error {
@@ -3066,6 +3328,8 @@ enum Feed {
     Last {
         meta: Arc<StoredMeta>,
         _pending: Pending,
+        #[cfg(feature = "test-util")]
+        committed: Instant,
     },
 }
 
@@ -3098,6 +3362,8 @@ async fn feed_upload(
         cause: WriteCause::Upload,
         _slot: None,
         _pending: Pending::new(&core),
+        #[cfg(feature = "test-util")]
+        committed: None,
     };
     let none = Arc::new(StoredMeta::NONE);
     while let Some(item) = fed.recv().await {
@@ -3112,16 +3378,15 @@ async fn feed_upload(
                         if at < skip_to {
                             let n = to_usize(skip_to - at).min(rest.len());
                             core.count_dropped(DroppedReason::QueueFull, n as u64);
+                            core.diagnose_queue_full(QueueFull::AfterGap, n as u64);
                             at += n as u64;
                             rest = &rest[n..];
                             continue;
                         }
                         if carry.len() as u64 == b {
                             let block = std::mem::take(&mut carry).freeze();
-                            if lane
-                                .send(emit(carry_index, block, Arc::clone(&none)))
+                            if !to_lane(&core, &lane, emit(carry_index, block, Arc::clone(&none)))
                                 .await
-                                .is_err()
                             {
                                 return;
                             }
@@ -3140,28 +3405,57 @@ async fn feed_upload(
                 // A whole block before the gap is kept; a part of one is not.
                 if carry.len() as u64 == b {
                     let block = std::mem::take(&mut carry).freeze();
-                    if lane
-                        .send(emit(carry_index, block, Arc::clone(&none)))
-                        .await
-                        .is_err()
-                    {
+                    if !to_lane(&core, &lane, emit(carry_index, block, Arc::clone(&none))).await {
                         return;
                     }
                 }
                 core.count_dropped(DroppedReason::QueueFull, carry.len() as u64);
+                core.diagnose_queue_full(QueueFull::AfterGap, carry.len() as u64);
                 carry.clear();
                 skip_to = offset.saturating_add(len).div_ceil(b).saturating_mul(b);
             }
-            Feed::Last { meta, .. } => {
+            Feed::Last {
+                meta,
+                #[cfg(feature = "test-util")]
+                committed,
+                ..
+            } => {
                 let end = carry_index * b + carry.len() as u64;
                 if !carry.is_empty() && meta.size == Some(end) {
                     let block = std::mem::take(&mut carry).freeze();
-                    let _ = lane.send(emit(carry_index, block, meta)).await;
+                    #[cfg_attr(
+                        not(feature = "test-util"),
+                        expect(unused_mut, reason = "stamped only with `test-util`")
+                    )]
+                    let mut job = emit(carry_index, block, meta);
+                    #[cfg(feature = "test-util")]
+                    {
+                        job.committed = Some(committed);
+                    }
+                    to_lane(&core, &lane, job).await;
                 }
                 return;
             }
         }
     }
+}
+
+/// Hands an upload's block to the upload lane, waiting while the lane is
+/// full; `false` once the writer is gone. With `test-util`, a wait is
+/// counted and timed.
+async fn to_lane(core: &Core, lane: &mpsc::Sender<WriteJob>, job: WriteJob) -> bool {
+    #[cfg(feature = "test-util")]
+    if lane.capacity() == 0 {
+        // Counted when the wait starts, so a wait still running shows.
+        add(&core.diag.lane_waits, 1);
+        let at = Instant::now();
+        let sent = lane.send(job).await.is_ok();
+        add(&core.diag.lane_wait_us, micros_since(at));
+        return sent;
+    }
+    #[cfg(not(feature = "test-util"))]
+    let _ = core;
+    lane.send(job).await.is_ok()
 }
 
 /// Whether `gate` admits an entry write under `ticket`: the object was not
@@ -3217,7 +3511,11 @@ impl Upload {
         let offset = self.fed;
         let len = payload.content_length() as u64;
         self.fed = self.fed.saturating_add(len);
-        let Some(feed) = &self.feed else {
+        let Some(feed) = self
+            .feed
+            .as_ref()
+            .filter(|_| self.core.tuning.writes_through())
+        else {
             return;
         };
         if len == 0 {
@@ -3233,6 +3531,7 @@ impl Upload {
             }
         } else {
             self.core.count_dropped(DroppedReason::QueueFull, len);
+            self.core.diagnose_queue_full(QueueFull::Backlog, len);
             Feed::Gap {
                 offset,
                 len,
@@ -3265,6 +3564,8 @@ impl Upload {
             let _ = feed.send(Feed::Last {
                 meta: Arc::new(meta),
                 _pending: Pending::new(&self.core),
+                #[cfg(feature = "test-util")]
+                committed: Instant::now(),
             });
         }
         self.hold = None;
@@ -3385,6 +3686,18 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
                 "the largest GET ({} bytes) must hold at least one block ({} bytes)",
                 tuning.max_get_bytes, tuning.block_bytes
             ),
+        }
+    );
+    ensure!(
+        tuning.slab_override().is_none_or(|s| {
+            s >= entry_len(tuning.block_bytes)
+                && s <= config.budget_bytes / 2
+                && s % HEADER_LEN as u64 == 0
+        }),
+        InvalidConfigSnafu {
+            reason: "a slab must hold one entry, be at most half the budget (a reclaim \
+                     frees a whole slab), and be a multiple of 4 KiB"
+                .to_string(),
         }
     );
     ensure!(

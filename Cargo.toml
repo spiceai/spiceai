@@ -142,6 +142,7 @@ members = [
     "tools/flightsubscriber/",
     "tools/flight-cookie-server/",
     "tools/cayenne-flightsql/",
+    "tools/cache-bench",
     "tools/otelpublisher/",
     "tools/otlp-logs-bench",
     "tools/spicepodschema/",

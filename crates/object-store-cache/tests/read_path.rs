@@ -1140,6 +1140,16 @@ async fn read_fill_bytes_exclude_dropped_bytes() {
     let stats = cache.stats();
     assert_eq!(stats.fetched_bytes_query, 8 * MIB, "{stats:?}");
     assert_eq!(stats.dropped_bytes_queue_full, 7 * MIB, "{stats:?}");
+    let diag = testing::take_write_path(&cache);
+    assert_eq!(
+        (
+            diag.dropped_fill_queue_bytes,
+            diag.dropped_backlog_full_bytes,
+            diag.dropped_partial_after_gap_bytes,
+        ),
+        (7 * MIB, 0, 0),
+        "the drops are the fill queue's: {diag:?}"
+    );
     assert_eq!(stats.dropped_bytes_no_room, 0, "{stats:?}");
     assert_eq!(stats.dropped_bytes_changed, 0, "{stats:?}");
     assert_eq!(stats.read_fill_bytes, stats.entries * MIB, "{stats:?}");
