@@ -281,10 +281,11 @@ same_exe() {
   [[ -n "$1" && -n "$2" ]] && { [[ "$1" == "$2" ]] || [[ "$1" -ef "$2" ]]; }
 }
 
+# Records PID as the spiced launched from EXE. Right after the fork PID may still be
+# the shell that is about to exec EXE, so the record names EXE, not what PID runs now;
+# the start time is the fork's and does not change at exec.
 write_identity() {
-  local pid="$1"
-  local exe starttime
-  exe="$(process_exe "$pid")"
+  local pid="$1" exe="$2" starttime
   starttime="$(process_stat_field "$pid" 19)"
   [[ -n "$exe" && -n "$starttime" ]] || die "could not record identity for pid $pid"
   printf 'pid=%s\nexe=%s\nstarttime=%s\n' "$pid" "$exe" "$starttime" > "$(identityfile)"
@@ -379,31 +380,48 @@ cmd_launch() {
   start_failing_source
   write_spicepod "http://127.0.0.1:${SOURCE_PORT}/nation.csv"
 
+  local log
+  log="$(logfile)"
   (cd "$WORK" && exec "$SPICED" --telemetry-enabled=false \
     --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" . \
-    > "$(logfile)" 2>&1) &
+    > "$log" 2>&1) &
   local pid=$!
+  # The identity first: a pid file always has a record to check it against.
+  write_identity "$pid" "$SPICED"
   echo "$pid" > "$(pidfile)"
-  write_identity "$pid"
   echo "$SPICED" > "$WORK/spiced.binary"
 
   local deadline=$((SECONDS + 90))
   local health=""
   while (( SECONDS < deadline )); do
     if ! kill -0 "$pid" 2>/dev/null; then
-      tail -n 40 "$(logfile)" >&2
+      tail -n 40 "$log" >&2
       die "spiced exited during launch"
     fi
     health="$(http_code "http://${HTTP_ADDR}/health")"
     if [[ "$health" == "200" ]]; then
+      # By now the child has exec'd: it must run the binary asked for.
+      identity_matches "$pid" || \
+        abort_launch "$pid" "pid $pid answers /health but runs $(process_exe "$pid"), not $SPICED"
       echo "launched pid=$pid health=200 http=$HTTP_ADDR"
       unlock_work
       return 0
     fi
     sleep 0.5
   done
-  tail -n 40 "$(logfile)" >&2
-  die "GET /health never answered 200 (last=$health)"
+  tail -n 40 "$log" >&2
+  abort_launch "$pid" "GET /health never answered 200 (last=$health)"
+}
+
+# Stops the child this launch started, while its start time still names it (it is
+# this shell's own child, but may not run the binary asked for), then dies.
+abort_launch() {
+  local pid="$1" message="$2" start
+  start="$(awk -F= '/^starttime=/{print $2}' "$(identityfile)" 2>/dev/null || true)"
+  if [[ -n "$start" && "$(process_stat_field "$pid" 19)" == "$start" ]]; then
+    kill "$pid" 2>/dev/null || true
+  fi
+  die "$message"
 }
 
 cmd_doctor() {
@@ -568,16 +586,24 @@ run_one_side() {
   local flight="$6"
   local metrics="$7"
   local work
-  work="$(mktemp -d "/tmp/spice-ready-allow-unhealthy-${label}-XXXX")"
-  # Replaces main's EXIT trap, so it releases a lock a failed launch still holds.
-  cleanup_side() { unlock_work; cmd_cleanup --work "$work" || true; }
-  trap cleanup_side EXIT
-  cmd_seed --work "$work"
-  cmd_launch --spiced "$spiced" --work "$work" --http "$http" --flight "$flight" --metrics "$metrics"
-  cmd_doctor --work "$work" --http "$http" --spiced "$spiced"
-  cmd_poll --work "$work" --http "$http" --evidence "$evidence" --label "$label" --seconds "$seconds"
-  cleanup_side
-  trap - EXIT
+  work="$(mktemp -d "/tmp/spice-ready-allow-unhealthy-${label}-XXXXXX")"
+  # One subshell per side. Its EXIT trap reads only SIDE_WORK, a variable of the
+  # subshell: on a set -e exit, bash 5 runs the trap after leaving this function, when
+  # its locals are gone. The trap keeps the side's exit status.
+  (
+    SIDE_WORK="$work"
+    side_exit() {
+      local status=$?
+      unlock_work
+      ( cmd_cleanup --work "$SIDE_WORK" ) || true
+      exit "$status"
+    }
+    trap side_exit EXIT
+    cmd_seed --work "$work"
+    cmd_launch --spiced "$spiced" --work "$work" --http "$http" --flight "$flight" --metrics "$metrics"
+    cmd_doctor --work "$work" --http "$http" --spiced "$spiced"
+    cmd_poll --work "$work" --http "$http" --evidence "$evidence" --label "$label" --seconds "$seconds"
+  )
 }
 
 cmd_compare() {

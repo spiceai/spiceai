@@ -17,15 +17,17 @@ $PY "$HERE/gen.py" "$W/data" >/dev/null || { echo "gen.py failed (pip install py
 DATA=$W/data/events.parquet
 # gen.py: 2880 rows 1/min over 48h back from now, 151 rows at 1/s around now-24h,
 # 3 future rows, 4 NULL-time rows; every string column encodes the same instant as `ts`.
-# Rows of a query as CSV without the header. Returns non-zero, without rows, when the
-# request fails, takes over 60s, or is not a complete 2xx transfer, or when the spiced
-# started here was not running before and after it: while that spiced runs it holds
-# the port, so the answer came from it.
+# Rows of a query as CSV without the header. Returns non-zero, without rows, unless
+# the response is HTTP 200 and complete within 60s, and the spiced started here was
+# running before and after it: while that spiced runs it holds the port, so the
+# answer came from it.
 q() {
-  local body
+  local out code body
   running || { echo "query failed: spiced (pid ${PID:-none}) is not running" >&2; return 1; }
-  body=$(curl -sS --max-time 60 --fail-with-body -XPOST 127.0.0.1:$HP/v1/sql -H 'Content-Type: text/plain' -H 'Accept: text/csv' --data "$1" 2>&1) \
-    || { echo "query failed: $1: ${body:0:300}" >&2; return 1; }
+  out=$(curl -sS --max-time 60 -w '\n%{http_code}' -XPOST 127.0.0.1:$HP/v1/sql -H 'Content-Type: text/plain' -H 'Accept: text/csv' --data "$1" 2>&1) \
+    || { echo "query failed: $1: ${out:0:300}" >&2; return 1; }
+  code=${out##*$'\n'}; body=${out%$'\n'*}
+  [ "$code" = 200 ] || { echo "query failed (HTTP $code): $1: ${body:0:300}" >&2; return 1; }
   running || { echo "query failed: spiced (pid $PID) exited during: $1" >&2; return 1; }
   printf '%s\n' "$body" | grep -v '^$' | tail -n +2
 }
@@ -56,7 +58,7 @@ pod() { mkdir -p "$W/$1"; sed "s#__DATA__#$DATA#g" > "$W/$1/spicepod.yaml"; } # 
 # started here counts: the HTTP port must be free beforehand, and spiced must still be
 # running, have logged that it bound the port (runtime-http logs it at info after the
 # bind succeeds; a SPICED_LOG from the caller gets `runtime::http=info` appended), and
-# answer /v1/ready with 200. Otherwise it stops spiced and returns 1, so no check
+# answer /v1/ready with a complete 200. Otherwise it stops spiced and returns 1, so no check
 # reads another process.
 run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
   stop; local dir=$W/$1 rc code deadline=$((SECONDS + 60))
@@ -68,7 +70,8 @@ run_pod() { # $1 = name; not in a pipeline, so PID stays in this shell
   while [ $SECONDS -lt $deadline ]; do
     running || { echo "(spiced exited during startup: $dir/spiced.log)"; tail -5 "$dir/spiced.log"; stop; return 1; }
     if grep -qE "HTTP listening on 127\.0\.0\.1:$HP([^0-9]|\$)" "$dir/spiced.log"; then
-      code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 127.0.0.1:$HP/v1/ready)
+      # A 200 counts only when the whole response arrived (curl exits 0).
+      code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 127.0.0.1:$HP/v1/ready) || code="incomplete ($code)"
       [ "$code" = 200 ] && running && return 0
     fi
     sleep 1

@@ -45,7 +45,7 @@ The seeded spicepod has:
 
 Bind HTTP/Flight/metrics to ephemeral localhost ports when running two binaries at once. Capture stdout/stderr to `$WORK_DIR/spiced.log`. Record the pid.
 
-Never `pkill -f`. Ready is not an open port: launch succeeds when `GET /health` answers. Plain `/v1/ready` is expected to stay `503` for this spicepod.
+Never `pkill -f`. Ready is not an open port: launch succeeds when `GET /health` answers and the launched pid runs the binary given as `--spiced`. Pass the `spiced` binary itself (a symlink or hard link to it works), not a wrapper script: launch stops a process running anything else and fails. Plain `/v1/ready` is expected to stay `503` for this spicepod.
 
 ### 2. Doctor
 
