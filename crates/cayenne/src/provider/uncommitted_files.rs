@@ -609,6 +609,7 @@ impl UncommittedFilesObserver {
                 &self.schema.schema,
             )?),
             schema,
+            dictionary_columns: Some(crate::json_shred::dictionary_columns(footer)),
         })
     }
 }
@@ -641,6 +642,7 @@ impl VortexWriteObserver for UncommittedFilesObserver {
         size: u64,
         footer: &Footer,
         partition: Option<&[ScalarValue]>,
+        _digest: Option<u128>,
     ) {
         if let Some(name) = file_path.filename() {
             let record = WrittenFileRecord {

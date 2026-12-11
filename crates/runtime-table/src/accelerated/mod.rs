@@ -2966,6 +2966,26 @@ impl AcceleratedTable {
     }
 }
 
+/// A scan of an accelerated table reads its acceleration in its place while the
+/// acceleration has loaded, is not a cache, and answers an empty result itself;
+/// while it reads the source (before the first load, on a scheduler) or may fall
+/// back to it, it does not.
+impl data_accelerator_api::AccelerationRead for AcceleratedTable {
+    fn acceleration_read_in_place(&self) -> Option<&Arc<dyn TableProvider>> {
+        if self.refresh_mode == RefreshMode::Caching
+            || !matches!(self.zero_results_action, ZeroResultsAction::ReturnEmpty)
+            || self.scan_readiness() != ScanReadiness::Accelerated
+        {
+            return None;
+        }
+        Some(&self.accelerator)
+    }
+
+    fn scan_output_schema(&self, projection: &[usize]) -> SchemaRef {
+        AcceleratedTable::scan_output_schema(self, Some(&projection.to_vec()))
+    }
+}
+
 impl AcceleratedTable {
     /// Hold `accelerator_write_mutex` for the whole of a direct user write, so
     /// it serializes against acceleration snapshot creation the way refresh,

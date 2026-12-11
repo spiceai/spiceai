@@ -1015,6 +1015,7 @@ mod tests {
             _is_engine_table: Arc<
                 dyn Fn(&dyn datafusion::catalog::TableProvider) -> bool + Send + Sync,
             >,
+            _acceleration_read: data_accelerator_api::AccelerationReadLookup,
         ) {
         }
         fn install_physical_rules(
@@ -1035,6 +1036,7 @@ mod tests {
                 &accelerator_cayenne::CayenneAccelerator::default(),
             )
         }
+        fn prepare_append(&self, _batches: &[arrow::array::RecordBatch]) {}
         fn begin_transaction(&self) -> Arc<dyn data_accelerator_api::EngineTransaction> {
             data_accelerator_api::DataAccelerator::begin_transaction(
                 &accelerator_cayenne::CayenneAccelerator::default(),
@@ -1092,9 +1094,6 @@ mod tests {
             self.inner.configure(config);
         }
         fn install_budgets(&self, _: &data_accelerator_api::EngineBudgets) {}
-        fn inline_buffer_defaults(&self) -> (u64, u64) {
-            (0, 0)
-        }
         fn set_compaction_runtime(
             &self,
             _: tokio::runtime::Handle,

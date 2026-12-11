@@ -2380,6 +2380,19 @@ pub struct SnapshotFileStatistics {
     pub statistics_blob: Vec<u8>,
 }
 
+/// A top-level column a data file stores as dictionaries in every chunk, and
+/// the most values any one of those dictionaries holds, as its footer lists
+/// them. The count is kept rather than whether it is small
+/// enough for a scan to return the column as a dictionary, so changing that
+/// limit leaves no answer a table holds stale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictionaryColumn {
+    /// The column's name in the file.
+    pub name: String,
+    /// The most values any one of the column's dictionaries in the file holds.
+    pub max_values: u64,
+}
+
 /// One row of the authoritative per-snapshot data-file manifest
 /// (`cayenne_snapshot_file`). Unlike [`SnapshotFileStatistics`] (a best-effort
 /// pruning cache), the manifest is the COMPLETE file set for a snapshot — every
@@ -2435,6 +2448,11 @@ pub struct RecordedFileStatistics {
     /// decode by the scan's column types, and a decimal's unscaled bounds would
     /// decode at another scale.
     pub schema: u64,
+    /// The top-level columns the file stores as dictionaries in every chunk,
+    /// read from the footer the writer wrote, so a planner knows them without
+    /// the footer. `None` when the writer did not record them: a planner then
+    /// learns them from the footer once a scan has read it.
+    pub dictionary_columns: Option<Vec<DictionaryColumn>>,
 }
 
 /// One row of the cold-tier object-store manifest (`cayenne_cold_tier_file`).

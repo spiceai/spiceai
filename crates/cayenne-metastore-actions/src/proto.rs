@@ -125,6 +125,29 @@ pub struct RecordedStats {
     /// The identity of that schema; a scan of another schema does not use them.
     #[prost(fixed64, tag = "2")]
     pub schema: u64,
+    /// The columns the file stores as dictionaries in every chunk, read from
+    /// the footer the writer wrote. Absent when the writer did not record them,
+    /// which a reader of an older record gets too; present and empty when the
+    /// file stores none.
+    #[prost(message, optional, tag = "3")]
+    pub dictionary_columns: Option<DictionaryColumns>,
+}
+
+/// The top-level columns a data file stores as dictionaries in every chunk.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct DictionaryColumns {
+    #[prost(message, repeated, tag = "1")]
+    pub columns: Vec<DictionaryColumn>,
+}
+
+/// A column a data file stores as dictionaries in every chunk, and the most
+/// values any one of those dictionaries holds.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct DictionaryColumn {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(uint64, tag = "2")]
+    pub max_values: u64,
 }
 
 /// One deletion vector (`cayenne_delete_file`).
@@ -897,5 +920,74 @@ impl Action {
                 Kind::ForgetSnapshots(_) => "ForgetSnapshots",
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::{DictionaryColumn, DictionaryColumns, RecordedStats};
+
+    /// [`RecordedStats`] as a build that predates its dictionary columns reads it.
+    #[derive(Clone, PartialEq, Eq, prost::Message)]
+    struct RecordedStatsWithoutDictionaryColumns {
+        #[prost(bytes = "bytes", tag = "1")]
+        blob: prost::bytes::Bytes,
+        #[prost(fixed64, tag = "2")]
+        schema: u64,
+    }
+
+    /// A file's dictionary columns survive encoding, and a recorded empty list
+    /// stays apart from none recorded. A build that predates the field reads a
+    /// record carrying it, and a record without it reads as none recorded.
+    #[test]
+    fn recorded_stats_dictionary_columns_survive_the_wire() {
+        let blob = prost::bytes::Bytes::from_static(b"stats");
+        let older = RecordedStatsWithoutDictionaryColumns {
+            blob: blob.clone(),
+            schema: 7,
+        };
+        for dictionary_columns in [
+            None,
+            Some(DictionaryColumns::default()),
+            Some(DictionaryColumns {
+                columns: vec![
+                    DictionaryColumn {
+                        name: "service".into(),
+                        max_values: 8,
+                    },
+                    DictionaryColumn {
+                        name: "url.path".into(),
+                        max_values: u64::MAX,
+                    },
+                ],
+            }),
+        ] {
+            let written = RecordedStats {
+                blob: blob.clone(),
+                schema: 7,
+                dictionary_columns,
+            };
+            let bytes = written.encode_to_vec();
+            assert_eq!(
+                RecordedStats::decode(bytes.as_slice()).expect("decode the record"),
+                written
+            );
+            assert_eq!(
+                RecordedStatsWithoutDictionaryColumns::decode(bytes.as_slice())
+                    .expect("an older build decodes the record"),
+                older
+            );
+        }
+        assert_eq!(
+            RecordedStats::decode(older.encode_to_vec().as_slice())
+                .expect("decode an older record"),
+            RecordedStats {
+                blob,
+                schema: 7,
+                dictionary_columns: None,
+            }
+        );
     }
 }

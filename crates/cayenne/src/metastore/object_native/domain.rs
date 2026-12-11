@@ -1351,9 +1351,16 @@ impl Domain {
         drop_statistics: bool,
     ) -> CatalogResult<()> {
         let mut inner = self.inner.take().await;
-        if !inner.reader.state.tables.contains_key(table_id) {
+        let Some(name) = inner
+            .reader
+            .state
+            .tables
+            .get(table_id)
+            .map(|t| t.name.clone())
+        else {
             return Ok(());
-        }
+        };
+        refuse_stored_column_name(&inner.reader.get_table(&name).await?, schema)?;
         let schema = crate::cayenne_catalog::serialize_schema_ipc_base64(schema.as_ref())?;
         let reference = inner.blob(schema.as_bytes()).await?;
         let mut batch = vec![Action::new(Kind::SetSchema(proto::SetSchema {
@@ -1370,6 +1377,32 @@ impl Domain {
         inner.commit(batch).await
     }
 }
+
+/// Refuses `evolved` as the schema of `stored` when it adds a column named like
+/// the JSON key columns the table's data files store
+/// ([`crate::json_shred::added_stored_column_name`]): the files written before
+/// it would read their stored values for it instead of NULL. Every schema this
+/// metastore commits for an existing table passes here, whichever path widened
+/// it.
+fn refuse_stored_column_name(
+    stored: &crate::metadata::TableMetadata,
+    evolved: &arrow_schema::Schema,
+) -> CatalogResult<()> {
+    if !crate::metastore_layout::is_object_native_data_path(&stored.path) {
+        return Ok(());
+    }
+    match crate::json_shred::added_stored_column_name(&stored.schema, evolved) {
+        Some(column) => Err(CatalogError::InvalidOperationNoSource {
+            message: format!(
+                "Cannot evolve the schema of table '{}' in place: {}",
+                stored.table_name,
+                crate::json_shred::stored_column_name_refusal(column)
+            ),
+        }),
+        None => Ok(()),
+    }
+}
+
 impl Inner {
     /// Reopen an existing table under `options`, then check its live snapshots'
     /// data files on disk, as the SQLite catalog does.
@@ -1520,6 +1553,7 @@ impl Inner {
                 classify(&stored.schema, &options.schema, &context)
                 && options.vortex_config.schema_evolution.allows(&plan)
             {
+                refuse_stored_column_name(&stored, &plan.evolved_schema)?;
                 let schema = crate::cayenne_catalog::serialize_schema_ipc_base64(
                     plan.evolved_schema.as_ref(),
                 )?;

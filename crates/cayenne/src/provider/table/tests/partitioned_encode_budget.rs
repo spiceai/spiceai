@@ -148,6 +148,7 @@ impl VortexWriteObserver for OpenFiles {
         _size: u64,
         _footer: &vortex::file::Footer,
         partition: Option<&[datafusion::scalar::ScalarValue]>,
+        _digest: Option<u128>,
     ) {
         assert!(
             partition.is_some(),

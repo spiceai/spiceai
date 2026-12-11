@@ -286,6 +286,11 @@ pub struct CayenneAccelerationExec {
     /// The point-lookup index decision made while planning this scan. This is
     /// stable plan metadata for `EXPLAIN`; execution does not consult it.
     lookup_index: Option<LookupIndexExplain>,
+    /// The table's per-file aggregate cache, set only on a scan whose file rows
+    /// no key deletion, protected snapshot or cold tier can change, so a partial
+    /// aggregate above it may answer whole files from the cache (see
+    /// [`super::file_aggregate_cache`]). `None` everywhere else.
+    file_aggregate_cache: Option<Arc<super::file_aggregate_cache::FileAggregateCache>>,
 }
 
 impl CayenneAccelerationExec {
@@ -303,6 +308,7 @@ impl CayenneAccelerationExec {
             optimizer_column_overlay: None,
             table_name: None,
             lookup_index: None,
+            file_aggregate_cache: None,
         }
     }
 
@@ -321,6 +327,7 @@ impl CayenneAccelerationExec {
             optimizer_column_overlay: None,
             table_name: None,
             lookup_index: None,
+            file_aggregate_cache: None,
         }
     }
 
@@ -343,6 +350,7 @@ impl CayenneAccelerationExec {
             optimizer_column_overlay: None,
             table_name: None,
             lookup_index: None,
+            file_aggregate_cache: None,
         }
     }
 
@@ -368,6 +376,7 @@ impl CayenneAccelerationExec {
             optimizer_column_overlay: None,
             table_name: None,
             lookup_index: None,
+            file_aggregate_cache: None,
         }
     }
 
@@ -409,6 +418,25 @@ impl CayenneAccelerationExec {
     pub(crate) fn with_lookup_index(mut self, lookup_index: Option<LookupIndexExplain>) -> Self {
         self.lookup_index = lookup_index;
         self
+    }
+
+    /// Lets a partial aggregate above this scan answer whole files from
+    /// `cache`. Only for a scan whose file rows are exactly what its files and
+    /// their position deletes hold.
+    #[must_use]
+    pub(crate) fn with_file_aggregate_cache(
+        mut self,
+        cache: Option<Arc<super::file_aggregate_cache::FileAggregateCache>>,
+    ) -> Self {
+        self.file_aggregate_cache = cache;
+        self
+    }
+
+    /// The per-file aggregate cache a partial aggregate above this scan may use.
+    pub(crate) fn file_aggregate_cache(
+        &self,
+    ) -> Option<&Arc<super::file_aggregate_cache::FileAggregateCache>> {
+        self.file_aggregate_cache.as_ref()
     }
 
     /// Returns the maintained aggregate registry and scan epoch captured for
@@ -470,8 +498,10 @@ impl CayenneAccelerationExec {
     }
 
     fn wrap_rewritten_child(&self, inner: Arc<dyn ExecutionPlan>) -> Self {
-        // The output schema is stable across child rewrites (projection/limit
-        // pushdown), so the optimizer column overlay stays aligned and valid.
+        // A rewrite that keeps the output schema (children, limit, sort, dynamic
+        // filters) keeps the optimizer column overlay aligned with it. A
+        // projection changes the columns, and `try_swapping_with_projection`
+        // projects the overlay with them.
         Self {
             inner,
             scan_identity: OnceLock::new(),
@@ -483,6 +513,7 @@ impl CayenneAccelerationExec {
             optimizer_column_overlay: self.optimizer_column_overlay.clone(),
             table_name: self.table_name.clone(),
             lookup_index: self.lookup_index.clone(),
+            file_aggregate_cache: self.file_aggregate_cache.clone(),
         }
     }
 
@@ -663,6 +694,29 @@ fn restore_absent_column_statistics(mut child: Statistics, overlay: &Statistics)
         }
     }
     child
+}
+
+/// The optimizer column overlay of a scan whose output `projection` takes, from
+/// `overlay`, the overlay of the scan beneath it: the statistics `DataFusion`'s
+/// own projection derives for each expression (a column keeps its own, a cast
+/// that only changes the encoding keeps the values' distinct count, anything
+/// it cannot reason about is unknown), so the scan reports what the projection
+/// above it would have. `None` when `overlay` is not aligned with the
+/// projection's input, or the projection cannot be applied to it, which leaves
+/// the projected scan without an overlay rather than with misattributed
+/// statistics.
+fn projected_column_overlay(
+    overlay: &Statistics,
+    projection: &ProjectionExec,
+) -> Option<Statistics> {
+    let input_schema = projection.input().schema();
+    if overlay.column_statistics.len() != input_schema.fields().len() {
+        return None;
+    }
+    projection
+        .projection_expr()
+        .project_statistics_with_input_schema(overlay.clone(), &input_schema, &projection.schema())
+        .ok()
 }
 
 /// Clamp an NDV (`distinct_count`) to a row count — a column cannot have more
@@ -1497,9 +1551,18 @@ impl ExecutionPlan for CayenneAccelerationExec {
                 &context,
                 fan_out,
             );
-            return Ok(Box::pin(accounted));
+            return Ok(Box::pin(super::time_slice::TimeSliced::new(Box::pin(
+                accounted,
+            ))));
         }
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, mapped)))
+        let stream: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(schema, mapped));
+        // The outermost wrapper gives the query runtime's worker back to other
+        // queries every time slice; the inner per-snapshot wrappers feed it.
+        if self.scan_guard.is_some() {
+            return Ok(Box::pin(super::time_slice::TimeSliced::new(stream)));
+        }
+        Ok(stream)
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -1567,11 +1630,16 @@ impl ExecutionPlan for CayenneAccelerationExec {
             Arc::clone(&self.inner),
             projection.schema().as_ref(),
         )?;
-        self.inner
-            .try_swapping_with_projection(&projection)
-            .map(|plan| {
-                plan.map(|plan| Arc::new(self.wrap_rewritten_child(plan)) as Arc<dyn ExecutionPlan>)
-            })
+        let Some(plan) = self.inner.try_swapping_with_projection(&projection)? else {
+            return Ok(None);
+        };
+        let mut swapped = self.wrap_rewritten_child(plan);
+        swapped.optimizer_column_overlay = self
+            .optimizer_column_overlay
+            .as_ref()
+            .and_then(|overlay| projected_column_overlay(overlay, &projection))
+            .map(Arc::new);
+        Ok(Some(Arc::new(swapped)))
     }
 
     fn gather_filters_for_pushdown(
@@ -2798,6 +2866,72 @@ mod tests {
             "{rendered}"
         );
         assert_eq!(rendered.matches("ProjectionExec").count(), 1, "{rendered}");
+    }
+
+    /// A projection pushed into the wrapper changes its columns, so the optimizer
+    /// column overlay must follow them: each selected column keeps its own NDV,
+    /// in the projection's order, and nothing describes a column it no longer
+    /// outputs.
+    #[test]
+    fn a_projection_pushed_into_the_wrapper_projects_its_column_overlay() {
+        use datafusion_common::ColumnStatistics;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1_i64, 2, 3, 4])),
+                Arc::new(Int64Array::from(vec![5_i64, 6, 7, 8])),
+                Arc::new(Int64Array::from(vec![9_i64, 10, 11, 12])),
+            ],
+        )
+        .expect("test batch should be valid");
+        let scan = MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)
+            .expect("memory exec should be created");
+        let ndv = |distinct: usize| ColumnStatistics {
+            distinct_count: Precision::Inexact(distinct),
+            ..ColumnStatistics::new_unknown()
+        };
+        let overlay = Arc::new(Statistics {
+            num_rows: Precision::Inexact(4),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![ndv(1), ndv(2), ndv(3)],
+        });
+        let exec: Arc<dyn ExecutionPlan> = Arc::new(
+            CayenneAccelerationExec::new(scan).with_optimizer_column_overlay(Some(overlay)),
+        );
+        let projection = ProjectionExec::try_new(
+            vec![
+                (col("c", &schema).expect("c column"), "c".to_string()),
+                (col("a", &schema).expect("a column"), "a".to_string()),
+            ],
+            Arc::clone(&exec),
+        )
+        .expect("projection exec should be created");
+
+        let swapped = exec
+            .try_swapping_with_projection(&projection)
+            .expect("projection swap should be attempted")
+            .expect("the memory scan should take the projection");
+        assert!(swapped.is::<CayenneAccelerationExec>());
+        assert_eq!(swapped.schema(), projection.schema());
+        let stats = StatisticsContext::new()
+            .compute(swapped.as_ref(), &StatisticsArgs::new())
+            .expect("statistics should be available");
+        let distinct: Vec<_> = stats
+            .column_statistics
+            .iter()
+            .map(|column| column.distinct_count)
+            .collect();
+        assert_eq!(
+            distinct,
+            vec![Precision::Inexact(3), Precision::Inexact(1)],
+            "the NDVs of `c` then `a`, in the projection's order"
+        );
     }
 
     #[test]

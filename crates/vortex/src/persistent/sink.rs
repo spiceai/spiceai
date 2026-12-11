@@ -496,7 +496,14 @@ struct StagedFile {
     path: Path,
     summary: WriteSummary,
     write: StagedObjectWrite,
+    /// The XXH3-128 digest of the file's bytes, hashed as they were written.
+    digest: Option<u128>,
 }
+
+/// A published output file: its path, its summary, and the XXH3-128 digest of
+/// its bytes (`hash_index::hash_key_128`), hashed as the writer wrote them;
+/// `None` when the writer could not vouch for it.
+type PublishedFile = (Path, WriteSummary, Option<u128>);
 
 /// Abort every staged upload so a failed write publishes nothing, at most
 /// [`PUBLISH_CONCURRENCY`] at once.
@@ -535,7 +542,7 @@ async fn publish_staged_files(
     object_store: &Arc<dyn ObjectStore>,
     files: Vec<StagedFile>,
     destination: Option<&Path>,
-) -> DFResult<Vec<(Path, WriteSummary)>> {
+) -> DFResult<Vec<PublishedFile>> {
     let (last, files): (Vec<StagedFile>, Vec<StagedFile>) = files
         .into_iter()
         .partition(|file| destination.is_some_and(|destination| &file.path == destination));
@@ -564,11 +571,8 @@ async fn publish_staged_files(
 }
 
 /// Delete files a write published before a sibling failed to.
-async fn delete_published(
-    object_store: &Arc<dyn ObjectStore>,
-    published: Vec<(Path, WriteSummary)>,
-) {
-    for (path, _) in published {
+async fn delete_published(object_store: &Arc<dyn ObjectStore>, published: Vec<PublishedFile>) {
+    for (path, _, _) in published {
         match object_store.delete(&path).await {
             Ok(()) | Err(ObjectStoreError::NotFound { .. }) => {}
             Err(e) => {
@@ -591,16 +595,17 @@ async fn publish_concurrently(
     object_store: &Arc<dyn ObjectStore>,
     files: Vec<StagedFile>,
     clean_failed: bool,
-) -> DFResult<Vec<(Path, WriteSummary)>> {
-    let results: Vec<(Path, WriteSummary, std::io::Result<()>)> =
+) -> DFResult<Vec<PublishedFile>> {
+    let results: Vec<(PublishedFile, std::io::Result<()>)> =
         futures::stream::iter(files.into_iter().map(|file| async move {
             let StagedFile {
                 path,
                 summary,
                 write,
+                digest,
             } = file;
             let result = write.publish().await;
-            (path, summary, result)
+            ((path, summary, digest), result)
         }))
         .buffer_unordered(PUBLISH_CONCURRENCY)
         .collect()
@@ -609,17 +614,18 @@ async fn publish_concurrently(
     let mut published = Vec::with_capacity(results.len());
     let mut failed = Vec::new();
     let mut first_err = None;
-    for (path, summary, result) in results {
+    for (file, result) in results {
         match result {
-            Ok(()) => published.push((path, summary)),
+            Ok(()) => published.push(file),
             Err(e) => {
                 if first_err.is_none() {
                     first_err = Some(exec_datafusion_err!(
-                        "Failed to publish Vortex file '{path}': {e}"
+                        "Failed to publish Vortex file '{}': {e}",
+                        file.0
                     ));
                 }
                 if clean_failed {
-                    failed.push((path, summary));
+                    failed.push(file);
                 }
             }
         }
@@ -914,6 +920,7 @@ impl DataSink for VortexSink {
             path,
             summary,
             partition,
+            digest,
         } in summaries
         {
             row_count = row_count.checked_add(summary.row_count()).ok_or_else(|| {
@@ -934,6 +941,7 @@ impl DataSink for VortexSink {
                     summary.size(),
                     summary.footer(),
                     partition.as_deref(),
+                    digest,
                 );
             }
             cache_footer(
@@ -958,6 +966,10 @@ struct WrittenFile {
     /// split by partition, and for a file whose key is too large to report
     /// ([`MAX_REPORTED_PARTITION_KEY_BYTES`]).
     partition: Option<Arc<[ScalarValue]>>,
+    /// The XXH3-128 digest of the file's bytes (`hash_index::hash_key_128`),
+    /// hashed as the writer wrote them; `None` when the writer could not vouch
+    /// for it.
+    digest: Option<u128>,
 }
 
 /// Write batches from a single input stream to one or more output files,
@@ -1247,10 +1259,11 @@ async fn write_record_batch_stream_to_files(
     let published = publish_staged_files(&object_store, results, destination).await?;
     Ok(published
         .into_iter()
-        .map(|(path, summary)| WrittenFile {
+        .map(|(path, summary, digest)| WrittenFile {
             path,
             summary,
             partition: None,
+            digest,
         })
         .collect())
 }
@@ -1616,7 +1629,7 @@ async fn write_partitioned_files(
     .await?;
     Ok(published
         .into_iter()
-        .map(|(path, summary)| {
+        .map(|(path, summary, digest)| {
             // Every published path is one this write staged; a file reported
             // without a key is read as one that may hold rows of any key.
             let partition = keys.remove(&path).flatten();
@@ -1624,6 +1637,7 @@ async fn write_partitioned_files(
                 path,
                 summary,
                 partition,
+                digest,
             }
         })
         .collect())
@@ -2718,10 +2732,12 @@ fn start_file_writer(
             .map_err(|e| {
                 exec_datafusion_err!("Failed to stage Vortex file '{}': {e}", path_for_task)
             })?;
+        let digest = object_writer.digest(summary.size());
         Ok(StagedFile {
             path: path_for_task,
             summary,
             write: object_writer,
+            digest,
         })
     });
 
@@ -2933,6 +2949,7 @@ mod tests {
     use crate::persistent::sink::RunSorter;
     use crate::persistent::sink::ShardSpec;
     use crate::persistent::sink::WriteOutputOptions;
+    use crate::persistent::sink::WrittenFile;
     use crate::persistent::sink::finish_file_writer;
     use crate::persistent::sink::get_record_batch_memory_size;
     use crate::persistent::sink::range_partition;
@@ -4511,6 +4528,14 @@ mod tests {
             FileUpload::Multipart,
         )
         .await
+        .map(without_digests)
+    }
+
+    fn without_digests(files: Vec<WrittenFile>) -> Vec<(Path, WriteSummary)> {
+        files
+            .into_iter()
+            .map(|file| (file.path, file.summary))
+            .collect()
     }
 
     async fn run_sharded_write_uploading(
@@ -4521,7 +4546,7 @@ mod tests {
         shard_spec: ShardSpec,
         memory_pool: &Arc<dyn MemoryPool>,
         upload: FileUpload,
-    ) -> datafusion_common::Result<Vec<(Path, WriteSummary)>> {
+    ) -> datafusion_common::Result<Vec<WrittenFile>> {
         let session = VortexSession::default();
         let dtype = super::writer_dtype(&session, &schema)?;
         let base = ListingTableUrl::parse("file:///table/")
@@ -4550,12 +4575,6 @@ mod tests {
             },
         )
         .await
-        .map(|files| {
-            files
-                .into_iter()
-                .map(|file| (file.path, file.summary))
-                .collect()
-        })
     }
 
     /// An [`object_store::ObjectStore`] that delegates to `inner` but fails
@@ -5980,6 +5999,71 @@ mod tests {
         Ok(())
     }
 
+    /// Each written file reports the XXH3-128 digest of the bytes stored for
+    /// it, hashed as they were written: for a file sent as one PUT, one sent
+    /// as a multipart upload, and one that outgrew its PUT buffer and turned
+    /// into a multipart upload mid-write.
+    #[tokio::test]
+    async fn a_written_file_reports_the_digest_of_its_stored_bytes() -> anyhow::Result<()> {
+        use object_store::ObjectStoreExt as _;
+
+        let schema = one_col_schema();
+        // Values that do not compress away, so the large files exceed a part.
+        let batch = |seed: i64, rows: i64| {
+            one_col_batch(
+                &schema,
+                (0..rows)
+                    .map(|i| (seed * 1_000_003 + i).wrapping_mul(0x5851_F42D_4C95_7F2D))
+                    .collect(),
+            )
+        };
+        for (upload, rows, shards) in [
+            (FileUpload::SinglePutWhenSmall, 64_i64, 4),
+            (FileUpload::Multipart, 64, 2),
+            (FileUpload::SinglePutWhenSmall, 40_000, 1),
+            (FileUpload::Multipart, 40_000, 1),
+        ] {
+            let store = Arc::new(object_store::memory::InMemory::new());
+            let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+            let batches: Vec<RecordBatch> = (0..8).map(|seed| batch(seed, rows)).collect();
+            let results = run_sharded_write_uploading(
+                Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+                Arc::clone(&schema),
+                batches_to_stream(Arc::clone(&schema), batches),
+                None,
+                ShardSpec::RoundRobin(shards),
+                &pool,
+                upload,
+            )
+            .await?;
+            assert_eq!(results.len(), shards, "one file per shard");
+            let mut largest = 0;
+            for super::WrittenFile {
+                path,
+                summary,
+                digest,
+                ..
+            } in &results
+            {
+                let bytes = store.get(path).await?.bytes().await?;
+                assert_eq!(bytes.len() as u64, summary.size(), "{path}");
+                assert_eq!(
+                    *digest,
+                    Some(hash_index::hash_key_128(&bytes)),
+                    "{path} ({rows} rows per batch)"
+                );
+                largest = largest.max(bytes.len());
+            }
+            if rows == 40_000 {
+                assert!(
+                    largest > crate::persistent::upload::PART_SIZE,
+                    "the file must outgrow one part ({largest} bytes)"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// With single-PUT uploads, each small file of a sharded write is one PUT
     /// and no multipart request, and the files hold every row written.
     #[tokio::test]
@@ -6005,7 +6089,7 @@ mod tests {
         .await?;
 
         assert_eq!(results.len(), 4, "one file per shard");
-        for (path, _) in &results {
+        for super::WrittenFile { path, .. } in &results {
             let requests = store.requests_for(path.as_ref());
             assert!(
                 matches!(requests.as_slice(), [put] if put.starts_with("put ")),
@@ -6245,6 +6329,7 @@ mod tests {
             _size: u64,
             footer: &vortex::file::Footer,
             partition: Option<&[ScalarValue]>,
+            _digest: Option<u128>,
         ) {
             self.files.lock().push((
                 file_path.to_string(),
@@ -6889,6 +6974,7 @@ mod tests {
             _size: u64,
             _footer: &vortex::file::Footer,
             _partition: Option<&[ScalarValue]>,
+            _digest: Option<u128>,
         ) {
         }
     }
@@ -8933,12 +9019,7 @@ mod tests {
             },
         )
         .await
-        .map(|files| {
-            files
-                .into_iter()
-                .map(|file| (file.path, file.summary))
-                .collect()
-        })
+        .map(without_digests)
     }
 
     /// `good` batches of 16 rows each, then an injected upstream error.

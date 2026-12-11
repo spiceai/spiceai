@@ -607,6 +607,44 @@ async fn an_append_cancelled_after_its_rows_were_claimed_is_still_broadcast() {
     rt.shutdown().await;
 }
 
+/// A query answered from the cache before a shared write is answered afresh
+/// after it: the write's one cache invalidation covers every member's rows.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_shared_write_is_not_answered_from_a_cache_filled_before_it() {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    register_test_connectors().await;
+    let rt = start_runtime(vec![make_dataset("cached_group", dir.path(), true, &[])]).await;
+    let table = TableReference::bare("cached_group");
+    let seed = rows_of(1000..=1001, 0);
+    append(&rt, &table, &seed).await.expect("seed");
+    // The same statement twice, so the second answer can come from the cache.
+    assert_eq!(stored_rows(&rt, "cached_group").await, seed);
+    assert_eq!(stored_rows(&rt, "cached_group").await, seed);
+
+    let first = rows_of(1..=10, 1);
+    let second = rows_of(11..=20, 2);
+    let (turn, handles) = queue_appends(&rt, &table, vec![first.clone(), second.clone()]).await;
+    for result in release(turn, handles).await {
+        result.expect("append");
+    }
+    let (_, groups, members) = rt.datafusion().append_queue_counts(&table);
+    assert_eq!(
+        (groups, members),
+        (1, 2),
+        "both appends were written together"
+    );
+
+    assert_eq!(
+        stored_rows(&rt, "cached_group").await,
+        last_copy_of_each_key([&seed, &first, &second]),
+        "the statement cached before the shared write was answered from the cache"
+    );
+
+    rt.shutdown().await;
+}
+
 /// An append whose caller goes away while it is queued is never written.
 #[cfg(not(windows))]
 #[tokio::test]
