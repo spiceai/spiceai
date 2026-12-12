@@ -843,6 +843,10 @@ impl RuntimeBuilder {
             http_api: self.http_api,
             snapshot_sources: Arc::default(),
             state_location_check: state_location_check.clone(),
+            cayenne_vnext: spicepod_rt
+                .params
+                .get(CAYENNE_VNEXT_PARAM)
+                .is_some_and(|value| value == "enabled"),
         };
 
         if let (Some(state), Some(check)) = (spicepod_rt.state.clone(), state_location_check) {

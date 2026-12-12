@@ -1,0 +1,208 @@
+name: object-native-staged-batch-publisher-killed
+duration: 45s
+tags: []
+description: >
+  Two instances share one state location in a RustFS bucket, as in
+  object-native-staged-batches.yaml: A writes (publishes) a keyless dataset,
+  and B stages batches of rows and sends them to A over A's internal
+  `PublisherService`. A is killed (SIGKILL) while it commits batch 2 of
+  B's slice, held there by a test fault: before its record is published
+  (`before_publish`), or after its record is published and before it answers
+  (`before_reply`). B's send has an unknown outcome. B sends the same batch
+  again until it gets a definite answer: once B takes the dataset over, the
+  batch commits there (`before_publish`), or is already committed, as the
+  log's slice position says (`before_reply`). Each batch's rows are then in
+  the dataset exactly once, on B and on A restarted as a replica.
+
+matrix:
+  # Where A holds its commit of batch 2 until it is killed.
+  point: [before_publish, before_reply]
+
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs }
+
+variants:
+  # A holds its commit of batch 2 for up to 300 s; it is killed well before.
+  # The pause acts only where the staged-ingest test hook is enabled too.
+  a:
+    env:
+      SPICE_TEST_STAGED_BATCH_PAUSE: '${matrix.point}:2:300'
+      SPICE_TEST_STAGED_INGEST_HOOK: enabled
+  # B serves the test hook that stages a batch and sends it.
+  b: { env: { SPICE_TEST_STAGED_INGEST_HOOK: enabled } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-staged-batch-publisher-killed
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.ev
+      name: ev
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+
+defaults:
+  # `PublisherService` without mTLS, for a test, on a loopback internal port
+  # of each instance's own.
+  spiced-args: [--allow-insecure-connections, --node-bind-address, '127.0.0.1:${instance.port}']
+  run-variants: side-by-side
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE ev (id bigint, v bigint);
+        INSERT INTO ev VALUES (1, 10), (2, 20);
+    only: a
+  - start: {}
+    only: a
+  - &source_rows
+    query: SELECT id, v FROM ev ORDER BY id
+    expect: { rows: [['1', '10'], ['2', '20']] }
+    eventually: 60s
+    only: a
+  - start: {}
+    only: b
+  - <<: *source_rows
+    only: b
+  - assert-status: { dataset: ev, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: a
+  - assert-status: { dataset: ev, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: b
+
+  # Batch 1 commits on A as usual: A holds only batch 2.
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "ev", "slice": "s", "number": 1, "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(10 AS BIGINT), CAST(100 AS BIGINT)), (11, 110), (12, 120))"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /outcomes/0, equals: { outcome: committed, rows: 3 } }
+    only: b
+  - &after_batch_1
+    query: SELECT id, v FROM ev ORDER BY id
+    expect: { rows: [['1', '10'], ['2', '20'], ['10', '100'], ['11', '110'], ['12', '120']] }
+    eventually: 30s
+    only: a
+  - <<: *after_batch_1
+    only: b
+
+  # Batch 2: B sends it, and A holds the commit at the point. B's first send
+  # has an unknown outcome once A dies; B then sends the same batch again
+  # until an instance answers it definitely: B itself, once it writes the
+  # dataset.
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "ev", "slice": "s", "number": 2, "resend_until_definite_secs": 240, "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(20 AS BIGINT), CAST(200 AS BIGINT)), (21, 210))"}'
+      background: send-2
+    expect:
+      status: 200
+      json:
+        - { pointer: /outcomes, length: 1 }
+        - { pointer: /outcomes/0/outcome, equals: outcome_unknown }
+        # A died with the batch sent. A's instance ID ends in its index.
+        - { pointer: /outcomes/0/cause, matches: "^its writer '[^']+-0' answered: " }
+        # Not committed before A died: it commits now, on B.
+        - { pointer: /final, equals: { outcome: committed, rows: 2 } }
+    when: { point: before_publish }
+    only: b
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "ev", "slice": "s", "number": 2, "resend_until_definite_secs": 240, "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(20 AS BIGINT), CAST(200 AS BIGINT)), (21, 210))"}'
+      background: send-2
+    expect:
+      status: 200
+      json:
+        - { pointer: /outcomes, length: 1 }
+        - { pointer: /outcomes/0/outcome, equals: outcome_unknown }
+        - { pointer: /outcomes/0/cause, matches: "^its writer '[^']+-0' answered: " }
+        # Committed before A died: the log's position says so.
+        - { pointer: /final, equals: { outcome: already_committed, position: 2 } }
+    when: { point: before_reply }
+    only: b
+  # A holds the commit; kill it there.
+  - assert-log:
+      contains: "Holding the commit of batch 2 of staged slice 's' to dataset 'ev' at before_publish for 300s, for a test"
+    eventually: 60s
+    when: { point: before_publish }
+    only: a
+  - assert-log:
+      contains: "Holding the commit of batch 2 of staged slice 's' to dataset 'ev' at before_reply for 300s, for a test"
+    eventually: 60s
+    when: { point: before_reply }
+    only: a
+  - kill-spiced: {}
+    only: a
+  - stop-background: send-2
+    only: b
+  - assert-status: { dataset: ev, fields: { writer: '${instances.b.id}' } }
+    only: b
+
+  # Each batch's rows exactly once, before anything else is sent: an answer
+  # that acknowledged batch 2 means its rows are here.
+  - &after_batch_2
+    query: SELECT id, v FROM ev ORDER BY id
+    expect: { rows: [['1', '10'], ['2', '20'], ['10', '100'], ['11', '110'], ['12', '120'], ['20', '200'], ['21', '210']] }
+    eventually: 30s
+    only: b
+
+  # The slice's position is batch 2, in both cases: batch 2 again adds
+  # nothing, and batch 3 commits next.
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "ev", "slice": "s", "number": 2, "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(20 AS BIGINT), CAST(200 AS BIGINT)), (21, 210))"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /outcomes/0, equals: { outcome: already_committed, position: 2 } }
+    only: b
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "ev", "slice": "s", "number": 3, "sql": "SELECT CAST(30 AS BIGINT) AS id, CAST(300 AS BIGINT) AS v"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /outcomes/0, equals: { outcome: committed, rows: 1 } }
+    only: b
+  - &after_batch_3
+    query: SELECT id, v FROM ev ORDER BY id
+    expect: { rows: [['1', '10'], ['2', '20'], ['10', '100'], ['11', '110'], ['12', '120'], ['20', '200'], ['21', '210'], ['30', '300']] }
+    eventually: 30s
+    only: b
+
+  # A, restarted, reads the dataset B writes: the same rows.
+  - start: {}
+    only: a
+  - assert-status: { dataset: ev, fields: { writer: '${instances.b.id}' } }
+    eventually: 60s
+    only: a
+  - <<: *after_batch_3
+    only: a

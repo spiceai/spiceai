@@ -81,6 +81,7 @@ pub fn next_generation(previous: u64) -> u64 {
 pub struct Holder {
     identity: Arc<str>,
     process: Arc<str>,
+    endpoint: Option<Arc<str>>,
 }
 
 impl Holder {
@@ -89,7 +90,21 @@ impl Holder {
         Self {
             identity: identity.into(),
             process: process.into(),
+            endpoint: None,
         }
+    }
+
+    /// The same holder, naming `endpoint` in the leases it writes: where other
+    /// instances reach it while it holds them.
+    #[must_use]
+    pub fn with_endpoint(self, endpoint: Option<Arc<str>>) -> Self {
+        Self { endpoint, ..self }
+    }
+
+    /// Where other instances reach this holder, when it names one.
+    #[must_use]
+    pub fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
     }
 
     /// The instance identity, stable across restarts.
@@ -122,6 +137,12 @@ pub struct LeaseRecord {
     /// duration as usual. Absent from a lease nobody was handed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_to: Option<String>,
+    /// Where other instances reach the holder while it holds the lease (its
+    /// internal address), so they can send it what only it may commit. Absent
+    /// when the holder names none, and from a released or handed-over lease;
+    /// readers that predate it ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_endpoint: Option<String>,
 }
 
 impl LeaseRecord {
@@ -272,6 +293,9 @@ pub enum Plan {
     /// Another instance holds a live lease.
     Standby {
         holder: Option<String>,
+        /// Where `holder` is reached, as its lease names it: `None` for a
+        /// lease handed to an instance that has not taken it over yet.
+        holder_endpoint: Option<String>,
         lease_duration: Duration,
     },
 }
@@ -376,6 +400,10 @@ pub fn plan_as(
         // A lease handed to another instance is that instance's to take.
         Plan::Standby {
             holder: handed_to.map(str::to_string).or(previous_holder),
+            holder_endpoint: match handed_to {
+                Some(_) => None,
+                None => record.and_then(|record| record.holder_endpoint.clone()),
+            },
             lease_duration,
         }
     }
@@ -389,6 +417,8 @@ pub enum Role {
     /// Another instance holds a live lease.
     Standby {
         holder: Option<String>,
+        /// Where `holder` is reached; see [`Plan::Standby`].
+        holder_endpoint: Option<String>,
         lease_duration: Duration,
     },
     /// The store cannot write conditionally, so no lease can be held.
@@ -693,10 +723,12 @@ impl Lease {
             ) {
                 Plan::Standby {
                     holder,
+                    holder_endpoint,
                     lease_duration,
                 } => {
                     return Ok(Attempt::Done(Role::Standby {
                         holder,
+                        holder_endpoint,
                         lease_duration,
                     }));
                 }
@@ -778,6 +810,7 @@ impl Lease {
             // Every write met a conflicting one. Stand by and look again later.
             Err(RetryOnConflictError::ConflictsExhausted { .. }) => Ok(Role::Standby {
                 holder: None,
+                holder_endpoint: None,
                 lease_duration: self.duration,
             }),
             Err(RetryOnConflictError::Failed(err)) => Err(err),
@@ -853,15 +886,19 @@ impl Lease {
             return Ok(false);
         };
         let released = match to {
+            // A released or handed-over lease names no endpoint: its holder
+            // commits nothing under it any more.
             None => LeaseRecord {
                 lease_duration_ms: 0,
                 renew_time_ms: self.next_renew_time_ms(),
                 handoff_to: None,
+                holder_endpoint: None,
                 ..record
             },
             Some(to) => LeaseRecord {
                 renew_time_ms: self.next_renew_time_ms(),
                 handoff_to: Some(to.to_string()),
+                holder_endpoint: None,
                 ..record
             },
         };
@@ -967,6 +1004,7 @@ impl Lease {
             acquire_time_ms,
             renew_time_ms,
             handoff_to: None,
+            holder_endpoint: self.holder.endpoint().map(str::to_string),
         }
     }
 
@@ -1169,6 +1207,7 @@ mod tests {
             acquire_time_ms: 1_000,
             renew_time_ms: 2_000,
             handoff_to: None,
+            holder_endpoint: None,
         }
     }
 
@@ -1223,6 +1262,7 @@ mod tests {
             ),
             Plan::Standby {
                 holder: Some("a".to_string()),
+                holder_endpoint: None,
                 lease_duration: Duration::from_secs(30),
             }
         );
@@ -1336,6 +1376,7 @@ mod tests {
             ),
             Plan::Standby {
                 holder: Some("b".to_string()),
+                holder_endpoint: None,
                 lease_duration: Duration::from_mins(2),
             }
         );
@@ -1405,6 +1446,7 @@ mod tests {
             ),
             Plan::Standby {
                 holder: None,
+                holder_endpoint: None,
                 lease_duration: duration,
             }
         );
@@ -1451,6 +1493,7 @@ mod tests {
                 ),
                 Plan::Standby {
                     holder: Some("b".to_string()),
+                    holder_endpoint: None,
                     lease_duration: Duration::from_secs(30),
                 },
                 "{other}"
@@ -1538,6 +1581,105 @@ mod tests {
         assert_eq!(stored(&store).await.handoff_to, None);
     }
 
+    /// A holder that names an endpoint writes it into every lease it holds,
+    /// and an instance standing by learns where the holder is reached from
+    /// it; a released or handed-over lease names none, since its holder
+    /// commits nothing under it any more.
+    #[tokio::test]
+    async fn a_lease_names_where_its_holder_is_reached_while_it_holds_it() {
+        let store = memory();
+        let a = Lease::new(
+            holder("a").with_endpoint(Some(Arc::from("http://10.0.0.5:50051"))),
+            Duration::from_secs(30),
+        );
+        let b = Lease::new(holder("b"), Duration::from_secs(30));
+        acquire(&a, &store).await;
+        assert_eq!(
+            stored(&store).await.holder_endpoint.as_deref(),
+            Some("http://10.0.0.5:50051")
+        );
+        assert_eq!(
+            acquire(&b, &store).await,
+            Role::Standby {
+                holder: Some("a".to_string()),
+                holder_endpoint: Some("http://10.0.0.5:50051".to_string()),
+                lease_duration: Duration::from_secs(30),
+            }
+        );
+        // Renewed, it still names the endpoint.
+        assert!(matches!(acquire(&a, &store).await, Role::Holder { .. }));
+        assert_eq!(
+            stored(&store).await.holder_endpoint.as_deref(),
+            Some("http://10.0.0.5:50051")
+        );
+        // Handed to b, it names none: b has not taken it over yet.
+        assert!(
+            a.release_to(store.as_ref(), &path(), Some("b"))
+                .await
+                .expect("hand the lease to b")
+        );
+        assert_eq!(stored(&store).await.holder_endpoint, None);
+        let c = Lease::new(holder("c"), Duration::from_secs(30));
+        assert_eq!(
+            acquire(&c, &store).await,
+            Role::Standby {
+                holder: Some("b".to_string()),
+                holder_endpoint: None,
+                lease_duration: Duration::from_secs(30),
+            }
+        );
+        // A holder that names no endpoint writes none.
+        assert!(matches!(acquire(&b, &store).await, Role::Holder { .. }));
+        assert_eq!(stored(&store).await.holder_endpoint, None);
+        assert!(
+            b.release(store.as_ref(), &path())
+                .await
+                .expect("release the lease")
+        );
+        assert_eq!(stored(&store).await.holder_endpoint, None);
+    }
+
+    /// A lease handed to another instance never sends anyone to its previous
+    /// holder, even when the record still names that holder's endpoint.
+    #[test]
+    fn a_handed_lease_names_no_endpoint() {
+        let handed = LeaseRecord {
+            handoff_to: Some("b".to_string()),
+            holder_endpoint: Some("http://a:50051".to_string()),
+            ..record("a", 4, Duration::from_secs(30))
+        };
+        assert_eq!(
+            plan(
+                Some(&observed(Some(handed))),
+                &holder("c"),
+                Duration::from_secs(30),
+                Duration::ZERO
+            ),
+            Plan::Standby {
+                holder: Some("b".to_string()),
+                holder_endpoint: None,
+                lease_duration: Duration::from_secs(30),
+            }
+        );
+        let live = LeaseRecord {
+            holder_endpoint: Some("http://a:50051".to_string()),
+            ..record("a", 4, Duration::from_secs(30))
+        };
+        assert_eq!(
+            plan(
+                Some(&observed(Some(live))),
+                &holder("c"),
+                Duration::from_secs(30),
+                Duration::ZERO
+            ),
+            Plan::Standby {
+                holder: Some("a".to_string()),
+                holder_endpoint: Some("http://a:50051".to_string()),
+                lease_duration: Duration::from_secs(30),
+            }
+        );
+    }
+
     #[test]
     fn a_record_of_another_format_version_is_unreadable() {
         let other = LeaseRecord {
@@ -1609,6 +1751,7 @@ mod tests {
             acquire(&b, &store).await,
             Role::Standby {
                 holder: Some("a".to_string()),
+                holder_endpoint: None,
                 lease_duration: Duration::from_secs(30),
             }
         );

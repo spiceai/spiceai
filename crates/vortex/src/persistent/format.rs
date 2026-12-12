@@ -82,6 +82,7 @@ use super::access_plan::VortexAccessPlanProvider;
 use super::access_plan::VortexRuntimeAccessPlanProvider;
 use super::cache::CachedVortexMetadata;
 use super::cache::cache_footer;
+use super::encode_lease::EncodeLease;
 use super::segment_cache;
 use super::segment_cache::SharedSegmentCache;
 use super::sink::{FileWriterConfig, ShardSpec, VortexSink};
@@ -343,6 +344,7 @@ pub struct VortexFormat {
     sorted_files: Option<SortedFileOrder>,
     write_strategy: Option<Arc<dyn LayoutStrategy>>,
     file_upload: FileUpload,
+    encode_lease: Option<EncodeLease>,
 }
 
 impl Debug for VortexFormat {
@@ -370,6 +372,7 @@ impl Debug for VortexFormat {
                 &self.write_strategy.as_ref().map(|_| "configured"),
             )
             .field("file_upload", &self.file_upload)
+            .field("encode_lease", &self.encode_lease)
             .finish_non_exhaustive()
     }
 }
@@ -558,6 +561,7 @@ impl VortexFormat {
             sorted_files: None,
             write_strategy: None,
             file_upload: FileUpload::default(),
+            encode_lease: None,
         }
     }
 
@@ -842,6 +846,18 @@ impl VortexFormat {
     pub fn with_file_upload(&self, upload: FileUpload) -> Self {
         Self {
             file_upload: upload,
+            ..self.clone()
+        }
+    }
+
+    /// Returns a format whose writes hold `lease` only while they encode: a
+    /// write releases it once every one of its encode shards has encoded its
+    /// last file, before that file's last upload step (see [`EncodeLease`]).
+    /// Meant for a format built for one write, as Cayenne builds each.
+    #[must_use]
+    pub fn with_encode_lease(&self, lease: EncodeLease) -> Self {
+        Self {
+            encode_lease: Some(lease),
             ..self.clone()
         }
     }
@@ -1296,6 +1312,7 @@ impl FileFormat for VortexFormat {
             target_file_size,
             shard_spec,
             self.write_observer.clone(),
+            self.encode_lease.clone(),
         ));
 
         Ok(Arc::new(DataSinkExec::new(input, sink, order_requirements)) as _)

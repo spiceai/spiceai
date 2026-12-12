@@ -968,8 +968,10 @@ enum CommitScope {
 
 tokio::task_local! {
     static DEFERRED_COMMITS: CommitScope;
-    static AFTER_COMMIT: Arc<AfterCommit>;
     static SCOPE_CHANGES: Arc<ScopeChanges>;
+    static AFTER_COMMIT: Arc<AfterCommit>;
+    static READS_BUFFERED: ();
+    static GROUPED_INLINE: Arc<GroupedInline>;
 }
 
 /// A check a commit makes of a snapshot, inside the transaction or state
@@ -1009,18 +1011,36 @@ pub(crate) async fn run_after_snapshot_check_hook(check: SnapshotCheck) {
     }
 }
 
-/// What a catalog that buffers changes tells the deferred scope it buffered
-/// them for ([`with_deferred_commits`], [`with_same_record_commits`]): that it
-/// dropped some of them without committing them. A scope's buffered changes
-/// commit with any change to the same table made outside a scope, and a
-/// commit that does not land drops them all once the catalog reads its state
-/// back. The scope's later changes and its acknowledgement points are then
-/// refused with the error of that commit, so it never acknowledges what
-/// depends on the dropped changes, nor commits the rest of its changes
-/// without them. A scope nested in another shares the outer scope's.
+/// The changes a deferred scope buffered, as the catalogs that buffered them
+/// report on them ([`with_deferred_commits`], [`with_same_record_commits`]).
+///
+/// - Each change a log buffered for the scope and has not yet seen
+///   committed, under the log that buffered it, named by that log's outcome
+///   notifier. A flush in the scope waits for them as well as for what is
+///   buffered when it starts: a change the log dropped before the flush
+///   began, say by reopening from what committed, is then answered with its
+///   recorded failure, never taken as committed because nothing is left to
+///   wait for.
+/// - Whether a catalog dropped some of them without committing them. A
+///   scope's buffered changes commit with any change to the same table made
+///   outside a scope, and a commit that does not land drops them all once the
+///   catalog reads its state back. The scope's later changes and its
+///   acknowledgement points are then refused with the error of that commit,
+///   so it never acknowledges what depends on the dropped changes, nor
+///   commits the rest of its changes without them.
+///
+/// A scope nested in another shares the outer scope's.
 #[derive(Debug, Default)]
-pub(crate) struct ScopeChanges {
+pub struct ScopeChanges {
+    changes: parking_lot::Mutex<Vec<ScopeChange>>,
     dropped: std::sync::OnceLock<String>,
+}
+
+#[derive(Debug)]
+struct ScopeChange {
+    log: Arc<tokio::sync::Notify>,
+    id: u64,
+    tables: std::collections::BTreeSet<String>,
 }
 
 impl ScopeChanges {
@@ -1040,11 +1060,173 @@ impl ScopeChanges {
             None => Ok(()),
         }
     }
+
+    /// Take over `other`'s changes and whether they were dropped, when a
+    /// scope's steps join another's ([`AfterCommit::extend`]).
+    fn absorb(&self, other: &Self) {
+        let mut changes = std::mem::take(&mut *other.changes.lock());
+        self.changes.lock().append(&mut changes);
+        if let Some(message) = other.dropped.get() {
+            self.dropped_by(message);
+        }
+    }
 }
 
 /// The changes of the deferred scope the current task is in, if any.
 pub(crate) fn scope_changes() -> Option<Arc<ScopeChanges>> {
     SCOPE_CHANGES.try_with(Arc::clone).ok()
+}
+
+/// Note, in the current deferred scope, that the log named by `log` buffered
+/// change `id` for `tables`. Nothing outside a deferred scope.
+pub(crate) fn note_scope_change(
+    log: &Arc<tokio::sync::Notify>,
+    id: u64,
+    tables: &std::collections::BTreeSet<String>,
+) {
+    let _not_in_scope = SCOPE_CHANGES.try_with(|changes| {
+        changes.changes.lock().push(ScopeChange {
+            log: Arc::clone(log),
+            id,
+            tables: tables.clone(),
+        });
+    });
+}
+
+/// The ids of the current scope's changes on the log named by `log` that a
+/// flush for `table` commits (every one when `None`): each of the table's,
+/// and each no table owns.
+pub(crate) fn scope_changes_due(log: &Arc<tokio::sync::Notify>, table: Option<&str>) -> Vec<u64> {
+    SCOPE_CHANGES
+        .try_with(|changes| {
+            changes
+                .changes
+                .lock()
+                .iter()
+                .filter(|change| Arc::ptr_eq(&change.log, log))
+                .filter(|change| {
+                    table.is_none_or(|table| {
+                        change.tables.contains(table) || change.tables.contains("")
+                    })
+                })
+                .map(|change| change.id)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Forget the current scope's changes `ids` on the log named by `log`, once
+/// a flush saw them committed.
+pub(crate) fn forget_scope_changes(
+    log: &Arc<tokio::sync::Notify>,
+    ids: &std::collections::BTreeSet<u64>,
+) {
+    let _not_in_scope = SCOPE_CHANGES.try_with(|changes| {
+        changes
+            .changes
+            .lock()
+            .retain(|change| !(Arc::ptr_eq(&change.log, log) && ids.contains(&change.id)));
+    });
+}
+
+/// The current task's [`ScopeChanges`], or a new one when it has none: a
+/// nested scope's changes are its enclosing scope's too.
+fn current_scope_changes() -> Arc<ScopeChanges> {
+    SCOPE_CHANGES.try_with(Arc::clone).unwrap_or_default()
+}
+
+/// `work` inside the current task's [`ScopeChanges`], or a new one.
+async fn with_scope_changes<F: std::future::Future>(work: F) -> F::Output {
+    CommitReceipts::default().within(work).await
+}
+
+/// The changes deferred scopes run [`within`](Self::within) these receipts
+/// buffered, for a commit run within them to answer for: one the catalog
+/// dropped before that commit began fails it, though nothing of the scopes is
+/// left to commit. For a deferred scope ([`with_deferred_commits`]) whose
+/// commit runs after the scope returns. A new value joins the current task's
+/// receipts, when it has any.
+#[derive(Clone)]
+pub struct CommitReceipts(Arc<ScopeChanges>);
+
+impl Default for CommitReceipts {
+    fn default() -> Self {
+        Self(current_scope_changes())
+    }
+}
+
+impl CommitReceipts {
+    /// Run `work` within these receipts.
+    pub async fn within<F: std::future::Future>(&self, work: F) -> F::Output {
+        SCOPE_CHANGES.scope(Arc::clone(&self.0), work).await
+    }
+}
+
+/// Run `work`, which defers changes ([`with_deferred_commits`]) and commits
+/// them after the deferred scope returns, within one [`CommitReceipts`].
+pub async fn with_commit_receipts<F: std::future::Future>(work: F) -> F::Output {
+    with_scope_changes(work).await
+}
+
+/// Run `work` with its catalog reads served from the writer's buffered state,
+/// which holds changes not yet committed, instead of the committed state
+/// readers see. Only a write's own view of the rows it rewrites reads it: a
+/// cache readers share must never be built inside `work`.
+pub(crate) async fn read_buffered<F: std::future::Future>(work: F) -> F::Output {
+    READS_BUFFERED.scope((), work).await
+}
+
+/// Whether the current task reads the buffered state: inside
+/// [`read_buffered`], or inside a scope whose changes are buffered for its
+/// owner to commit ([`with_deferred_commits`], [`with_same_record_commits`]).
+/// A later write of such a scope decides what it writes from what the
+/// scope's earlier writes changed, which only the buffered state holds: an
+/// upsert that read the committed state would not find the row an earlier
+/// write of its batch stored for the same key, and store a second one.
+pub(crate) fn reads_buffered() -> bool {
+    READS_BUFFERED.try_with(|()| ()).is_ok() || commits_deferred()
+}
+
+/// What an inline write inside [`with_grouped_inline`] left for its caller:
+/// its changes are buffered, and the caller commits them, then publishes them.
+#[derive(Default)]
+pub(crate) struct GroupedInline {
+    after_commit: parking_lot::Mutex<Option<AfterCommit>>,
+}
+
+impl GroupedInline {
+    /// The steps left by the inline write, if it buffered one.
+    pub(crate) fn take(&self) -> Option<AfterCommit> {
+        self.after_commit.lock().take()
+    }
+
+    pub(crate) fn leave(&self, after_commit: AfterCommit) {
+        let mut slot = self.after_commit.lock();
+        match slot.as_ref() {
+            Some(earlier) => earlier.extend(after_commit),
+            None => *slot = Some(after_commit),
+        }
+    }
+}
+
+/// Run `work`, a write that may go inline, so an inline write inside it
+/// buffers its catalog change rather than committing it under the table's
+/// write lock, and leaves its publish in `grouped` for the caller to run after
+/// committing. Writes that do not go inline commit as they would outside it.
+pub(crate) async fn with_grouped_inline<F: std::future::Future>(
+    grouped: Arc<GroupedInline>,
+    work: F,
+) -> F::Output {
+    GROUPED_INLINE.scope(grouped, work).await
+}
+
+/// The [`with_grouped_inline`] an inline write is inside, unless it is in a
+/// deferred scope already, whose owner commits.
+pub(crate) fn grouped_inline() -> Option<Arc<GroupedInline>> {
+    if commits_deferred() {
+        return None;
+    }
+    GROUPED_INLINE.try_with(Arc::clone).ok()
 }
 
 /// One step a write inside [`with_same_record_commits`] left for the scope's
@@ -1089,7 +1271,7 @@ impl Default for AfterCommit {
     fn default() -> Self {
         Self::in_scope(
             NEXT_SAME_RECORD_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            scope_changes().unwrap_or_default(),
+            current_scope_changes(),
         )
     }
 }
@@ -1113,6 +1295,29 @@ impl AfterCommit {
             publishes: parking_lot::Mutex::new(Vec::new()),
             deletes: parking_lot::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Commit the changes pending for `table_id` on `catalog`, as
+    /// [`MetadataCatalog::commit_pending_for`] does, answering for every
+    /// change this scope buffered: one the catalog dropped before this commit
+    /// began fails it, though nothing of the scope is left to commit. The
+    /// owner of a [`with_same_record_commits`] scope commits through this.
+    ///
+    /// # Errors
+    ///
+    /// The catalog's error when the commit is not accepted, or when a change
+    /// of this scope will never commit.
+    pub async fn commit_pending_for(
+        &self,
+        catalog: &dyn MetadataCatalog,
+        table_id: &str,
+    ) -> CatalogResult<()> {
+        SCOPE_CHANGES
+            .scope(
+                Arc::clone(&self.changes),
+                catalog.commit_pending_for(table_id),
+            )
+            .await
     }
 
     /// Publish the writes' rows, in the order the writes left them, then send
@@ -1146,6 +1351,9 @@ impl AfterCommit {
         self.publishes.lock().append(&mut publishes);
         let mut deletes = std::mem::take(&mut *other.deletes.lock());
         self.deletes.lock().append(&mut deletes);
+        if !Arc::ptr_eq(&self.changes, &other.changes) {
+            self.changes.absorb(&other.changes);
+        }
         // Empty now, so dropping it abandons nothing.
         drop(other);
     }
@@ -1165,25 +1373,9 @@ impl AfterCommit {
         .await
     }
 
-    /// Commit `table_id`'s pending changes, as the acknowledgement point of
-    /// this scope: part of it, so a catalog that dropped a change it buffered
-    /// for the scope refuses the commit rather than commit the scope's other
-    /// changes without it ([`ScopeChanges`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns the catalog's error when the commit is not accepted.
-    pub async fn commit_pending_for(
-        &self,
-        catalog: &dyn MetadataCatalog,
-        table_id: &str,
-    ) -> CatalogResult<()> {
-        SCOPE_CHANGES
-            .scope(
-                Arc::clone(&self.changes),
-                catalog.commit_pending_for(table_id),
-            )
-            .await
+    /// The scope's id, as the tables it writes know it.
+    pub(crate) fn scope(&self) -> u64 {
+        self.scope
     }
 
     fn take(&self) -> Self {
@@ -1263,9 +1455,8 @@ pub(crate) fn commit_left_to_scope_owner() -> bool {
 /// instead of one commit per change. The caller must call `commit_pending`
 /// before acknowledging anything that depends on them.
 pub async fn with_deferred_commits<F: std::future::Future>(work: F) -> F::Output {
-    let changes = scope_changes().unwrap_or_default();
     DEFERRED_COMMITS
-        .scope(CommitScope::Deferred, SCOPE_CHANGES.scope(changes, work))
+        .scope(CommitScope::Deferred, with_scope_changes(work))
         .await
 }
 

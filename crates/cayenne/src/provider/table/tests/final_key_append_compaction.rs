@@ -2381,7 +2381,8 @@ async fn a_mem_tier_checkpoint_cancelled_before_its_publish_refuses_queries_unti
 #[derive(Clone, Copy, Debug)]
 enum LostAt {
     /// The commit of the checkpoint's record with the source position it
-    /// acknowledges, made after the checkpoint publishes its snapshot.
+    /// acknowledges, made before the checkpoint publishes its snapshot, since
+    /// readers see only what committed.
     SourcePosition,
     /// The checkpoint's own record, before it publishes its snapshot. Its
     /// commit writes the head itself only when the catalog commits each change
@@ -2389,9 +2390,9 @@ enum LostAt {
     Record,
 }
 
-/// A checkpoint of the in-memory tier buffers its record, publishes the
-/// snapshot it names, then commits the record with the source position it
-/// acknowledges. When the head write at `lost_at` lands but its response is
+/// A checkpoint of the in-memory tier buffers its record, commits it with the
+/// source position it acknowledges, then publishes the snapshot it names.
+/// When the head write at `lost_at` lands but its response is
 /// lost, the table refuses queries and checkpoints until it reloads, and
 /// acknowledges nothing; reopened, it serves every row once, and its catalog
 /// holds the position exactly when the commit that saved it landed. On the
@@ -2463,10 +2464,9 @@ async fn assert_a_mem_tier_checkpoint_whose_response_is_lost_refuses_queries_unt
     let checkpointed = provider.checkpoint_mem_tier().await;
     *provider.test_mem_tier_step_hook.lock() = None;
     let steps = steps.lock().expect("the steps reached").clone();
-    let lost_where_intended = match lost_at {
-        LostAt::SourcePosition => steps.contains(&("CkPublish", false)),
-        LostAt::Record => !steps.iter().any(|(step, _)| *step == "CkStage"),
-    };
+    // Either commit comes before the checkpoint publishes its snapshot, so a
+    // lost response stops it before `CkStage`.
+    let lost_where_intended = !steps.iter().any(|(step, _)| *step == "CkStage");
     assert!(
         catalog_store.tripped.load(Ordering::Acquire) && lost_where_intended,
         "premise: the response lost is the {lost_at:?} commit's (steps reached after arming, with whether the store had tripped: {steps:?})"
@@ -2928,15 +2928,17 @@ async fn memory_cdc_table_with_config_in(
     (provider, native)
 }
 
-/// A checkpoint of the in-memory tier buffers its record, publishes the
-/// snapshot it names in memory, and then commits the record with the source
-/// position it acknowledges. A commit to the same table made meanwhile, outside
-/// the checkpoint, publishes the buffered record with its own change; when that
-/// publish does not land, the catalog reads its state back without the record.
+/// A checkpoint of the in-memory tier buffers its record, commits it, and only
+/// then publishes the snapshot it names in memory and acknowledges its source.
+/// A commit to the same table made between the buffering and the checkpoint's
+/// commit, outside the checkpoint, publishes the buffered record with its own
+/// change; when that publish does not land, the catalog reads its state back
+/// without the record.
 /// The checkpoint must not then commit its position alone and acknowledge its
 /// source past rows its catalog lacks, which a restart never replays: it
-/// acknowledges nothing and saves no position, and the table refuses queries
-/// and checkpoints until it reloads from what committed.
+/// acknowledges nothing and saves no position. Its rows never left the
+/// in-memory tier, so the table goes on serving them, and a later checkpoint
+/// commits them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_mem_tier_checkpoint_whose_record_another_commit_lost_acknowledges_nothing() {
     const NAME: &str = "mem_tier_record_lost_by_another_commit";
@@ -2991,8 +2993,8 @@ async fn a_mem_tier_checkpoint_whose_record_another_commit_lost_acknowledges_not
         .flush_pending_maintenance()
         .await
         .expect("finish the write's maintenance");
-    // Once the checkpoint has published its snapshot in memory, and before it
-    // commits: another task, outside the checkpoint's deferred scope, commits
+    // Once the checkpoint has buffered its record, and before it commits:
+    // another task, outside the checkpoint's deferred scope, commits
     // to the same table while the location drops head writes, and the catalog
     // reads its state back before the checkpoint goes on.
     let catalog = Arc::clone(provider.catalog());
@@ -3000,12 +3002,9 @@ async fn a_mem_tier_checkpoint_whose_record_another_commit_lost_acknowledges_not
     let store = Arc::clone(&catalog_store);
     let other = Arc::new(std::sync::Mutex::new(None::<String>));
     let other_result = Arc::clone(&other);
-    *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
-        let competing = (step == "CkPublish").then(|| {
-            let catalog = Arc::clone(&catalog);
-            let table_id = table_id.clone();
-            let store = Arc::clone(&store);
-            tokio::spawn(async move {
+    *provider.test_checkpoint_buffered_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let competing = tokio::spawn(async move {
                 store.armed.store(true, Ordering::Release);
                 let committed = catalog.clear_table_statistics(&table_id).await;
                 store.armed.store(false, Ordering::Release);
@@ -3017,18 +3016,20 @@ async fn a_mem_tier_checkpoint_whose_record_another_commit_lost_acknowledges_not
                 .await
                 .is_ok();
                 format!("{committed:?}; read back: {read_back}")
-            })
-        });
-        let other_result = Arc::clone(&other_result);
-        Box::pin(async move {
-            if let Some(competing) = competing {
-                let outcome = competing.await.expect("the competing commit's task");
-                *other_result.lock().expect("the competing commit's result") = Some(outcome);
-            }
+            });
+            let outcome = competing.await.expect("the competing commit's task");
+            *other_result.lock().expect("the competing commit's result") = Some(outcome);
         })
     }));
     let checkpointed = provider.checkpoint_mem_tier().await;
-    *provider.test_mem_tier_step_hook.lock() = None;
+    assert!(
+        provider
+            .test_checkpoint_buffered_hook
+            .lock()
+            .take()
+            .is_none(),
+        "premise: the checkpoint reached the window between buffering and committing its record"
+    );
     let other = other.lock().expect("the competing commit's result").clone();
     assert!(
         catalog_store.tripped.load(Ordering::Acquire)
@@ -3064,14 +3065,25 @@ async fn a_mem_tier_checkpoint_whose_record_another_commit_lost_acknowledges_not
         checkpointed.is_err(),
         "the checkpoint reports that it did not commit: {checkpointed:?}"
     );
-    assert_queries_are_refused_until_reload(&provider, "once the checkpoint's record is lost")
-        .await;
+    // The checkpoint commits its record before its rows leave the in-memory
+    // tier, so the lost record took no row from the table: it goes on serving
+    // every row from the tier, and a following checkpoint commits them.
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (0..200).collect();
+    assert_eq!(
+        ids_served(&provider).await,
+        Ok(expected.clone()),
+        "once the checkpoint's record is lost, the table serves its rows from the in-memory tier"
+    );
     let again = provider.checkpoint_mem_tier().await;
     assert!(
-        again
-            .as_ref()
-            .is_err_and(|refusal| refusal.to_string().contains(REFUSED_UNTIL_RELOAD)),
-        "a following checkpoint is refused until the table reloads: {again:?}"
+        again.is_ok(),
+        "a following checkpoint commits the rows: {again:?}"
+    );
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        expected,
+        "a reopen after the following checkpoint holds every row"
     );
 }
 

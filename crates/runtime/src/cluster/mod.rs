@@ -674,7 +674,11 @@ pub use runtime_cluster::{ExecutorRegistry, FederatedPartitionProvider, TablePar
 pub use runtime_cluster::{metrics_collector, pki};
 pub use scheduler_registry::start_scheduler_registry;
 pub use scheduler_registry::{SchedulerPeers, remote_scheduler_addresses};
-pub use servers::{start_executor_flight_server, start_internal_cluster_server};
+#[cfg(test)]
+pub(crate) use servers::serve_publisher;
+pub use servers::{
+    start_executor_flight_server, start_internal_cluster_server, start_internal_publisher_server,
+};
 pub(crate) use service::discover_cayenne_tables;
 pub use service::{ClusterServiceImpl, ExecutorControlStreamRegistry};
 

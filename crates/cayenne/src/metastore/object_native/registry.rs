@@ -947,6 +947,18 @@ impl ObjectNativeCatalog {
             .await
     }
 
+    /// The counter `name` kept under `key` by [`Self::advance_sidecar_counters`],
+    /// read by its name alone, whatever else `key` keeps; `None` when none was
+    /// kept, or for the empty name.
+    /// # Errors
+    /// Returns an error when the catalog must be reopened.
+    pub async fn sidecar_counter(&self, key: &str, name: &str) -> CatalogResult<Option<i64>> {
+        self.for_key_followed(key)
+            .await?
+            .sidecar_counter(key, name)
+            .await
+    }
+
     /// Move each named counter under `key` up to its given value, keeping the
     /// larger of the stored and given values, in one commit (or in the enclosing
     /// deferred record). Names must not be empty: the empty name is the value of
@@ -960,6 +972,73 @@ impl ObjectNativeCatalog {
     ) -> CatalogResult<()> {
         self.for_key(key)
             .set_sidecar_value_and_counters(key, ValueChange::Keep, counters)
+            .await
+    }
+
+    /// Remove the counters `names` kept under `key` by
+    /// [`Self::advance_sidecar_counters`], in one commit (or in the enclosing
+    /// deferred record); a name with no counter is skipped.
+    /// # Errors
+    /// Returns an error when the commit is not accepted.
+    pub async fn clear_sidecar_counters(&self, key: &str, names: &[String]) -> CatalogResult<()> {
+        self.for_key(key).clear_sidecar_counters(key, names).await
+    }
+
+    /// Record `files`, all of one table and none of them named by it yet, in
+    /// their snapshots' manifests and advance the counters under `key` as
+    /// [`Self::advance_sidecar_counters`] does, in one commit: neither commits
+    /// without the other. `key` must name the files' dataset
+    /// (`<store>/<dataset>`), so both are in its log.
+    ///
+    /// Returns the path of a file the table already names, in any snapshot's
+    /// manifest or retired, when there is one; nothing commits then.
+    /// # Errors
+    /// Returns an error when the files are of several tables or of none, `key`
+    /// names another dataset, a counter name is empty, or the commit is not
+    /// accepted.
+    pub async fn add_new_snapshot_files_and_advance_counters(
+        &self,
+        files: &[crate::metadata::SnapshotFile],
+        key: &str,
+        counters: &[(String, i64)],
+    ) -> CatalogResult<Option<String>> {
+        self.add_new_snapshot_files_and_advance_counters_under(files, &[(key, counters)])
+            .await
+    }
+
+    /// [`Self::add_new_snapshot_files_and_advance_counters`] with counters
+    /// under several keys, `(key, counters)`, each of which must name the
+    /// files' dataset: the files and every counter commit together, or none.
+    /// # Errors
+    /// As [`Self::add_new_snapshot_files_and_advance_counters`], for any key.
+    pub async fn add_new_snapshot_files_and_advance_counters_under(
+        &self,
+        files: &[crate::metadata::SnapshotFile],
+        groups: &[(&str, &[(String, i64)])],
+    ) -> CatalogResult<Option<String>> {
+        let Some(first) = files.first() else {
+            return Err(invalid(format!(
+                "the counters under '{}' must commit with a table's files, and none were given",
+                groups.first().map_or("", |(key, _)| key)
+            )));
+        };
+        if files.iter().any(|file| file.table_id != first.table_id) {
+            return Err(invalid(format!(
+                "the counters under '{}' commit with the files of one table, and these are of several",
+                groups.first().map_or("", |(key, _)| key)
+            )));
+        }
+        let domain = self.for_table(&first.table_id);
+        for (key, _) in groups {
+            if !Arc::ptr_eq(&domain, &self.for_key(key)) {
+                return Err(invalid(format!(
+                    "the counters under '{key}' are not kept in the log of table '{}', so they cannot commit with its files",
+                    first.table_id
+                )));
+            }
+        }
+        domain
+            .add_new_snapshot_files_and_advance_counters(&first.table_id, files, groups)
             .await
     }
 
@@ -1400,6 +1479,12 @@ impl ObjectNativeCatalog {
     /// view with one built from the state. Waits for the log to read its state
     /// back first, so the reopened table sees the outcome.
     ///
+    /// Every change of the table that is buffered or in flight settles first,
+    /// committed or failed: a write cancelled while its commit was in flight
+    /// leaves that commit running, and it can still land. A table reopened
+    /// before it lands would not hold its rows, and a source replaying the
+    /// rows it never acknowledged would then store them twice.
+    ///
     /// # Errors
     ///
     /// Returns the read's error while the log still cannot serve reads, and
@@ -1409,6 +1494,15 @@ impl ObjectNativeCatalog {
         table_id: &str,
     ) -> crate::catalog::CatalogResult<()> {
         let domain = self.for_table(table_id);
+        // Its outcome does not matter here: a change that failed will never
+        // commit, and a log stopped by an unknown outcome is read back below.
+        if let Err(error) = domain.group_flush(Some(table_id)).await {
+            tracing::debug!(
+                table_id,
+                %error,
+                "a table's pending changes settled without committing before it was reopened"
+            );
+        }
         domain.read().await?;
         domain
             .reopens

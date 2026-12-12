@@ -614,6 +614,8 @@ async fn an_append_a_replacement_left_unable_to_follow_conflicts() {
             "_staging/following",
             &source,
             "replaced",
+            None,
+            None,
             StagingWalTargetKind::CurrentSnapshot,
         )
         .await;
@@ -622,6 +624,8 @@ async fn an_append_a_replacement_left_unable_to_follow_conflicts() {
             "_staging/pinned",
             &source,
             "replaced",
+            None,
+            None,
             StagingWalTargetKind::CurrentSnapshot,
         )
         .await;

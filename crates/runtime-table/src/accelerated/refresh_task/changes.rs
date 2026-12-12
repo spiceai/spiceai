@@ -3328,7 +3328,6 @@ mod tests {
         use crate::accelerated::refresh_task::RefreshTaskBuilder;
         use crate::federated::FederatedTable;
         use tokio::runtime::Handle;
-        use tokio::sync::Mutex;
 
         let federated = Arc::new(FederatedTable::new_unchecked(Arc::clone(&accelerator)));
         RefreshTaskBuilder::new(
@@ -3338,7 +3337,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build()
     }
@@ -3351,7 +3350,6 @@ mod tests {
         use crate::accelerated::refresh_task::RefreshTaskBuilder;
         use crate::federated::FederatedTable;
         use tokio::runtime::Handle;
-        use tokio::sync::Mutex;
 
         let federated = Arc::new(FederatedTable::new_unchecked(federated));
         RefreshTaskBuilder::new(
@@ -3361,7 +3359,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build()
     }
@@ -3413,7 +3411,6 @@ mod tests {
         use crate::accelerated::refresh_task::RefreshTaskBuilder;
         use crate::federated::FederatedTable;
         use tokio::runtime::Handle;
-        use tokio::sync::Mutex;
 
         let federated = Arc::new(FederatedTable::new_unchecked(Arc::clone(&accelerator)));
         RefreshTaskBuilder::new(
@@ -3423,7 +3420,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_cdc_param_overrides(Some(Arc::new(cdc_params)))
         .build()
@@ -3486,7 +3483,7 @@ mod tests {
                 None,
                 accelerator,
                 tokio::runtime::Handle::current(),
-                Arc::new(tokio::sync::Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             )
             .with_engine_type_rewrites(rules)
             .build()

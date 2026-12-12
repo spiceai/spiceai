@@ -18,8 +18,8 @@ use crate::cluster::LocalCluster;
 use crate::corpus;
 use crate::generator::{LogBatchGenerator, PreBuiltBatchRing, hex_encode, single_probe_request};
 use crate::metrics::{
-    CorrectnessMetrics, FreshnessMetrics, IngestMetrics, LatencySummary, NodeCorrectness,
-    QueryMetric,
+    CorrectnessMetrics, ExportSample, FreshnessMetrics, IngestMetrics, LatencySummary,
+    NodeCorrectness, QueryMetric,
 };
 use crate::s3_proxy::{S3OpCounters, S3OpSnapshot};
 use anyhow::{Context, Result};
@@ -132,8 +132,26 @@ pub struct WorkloadConfig {
     pub needle_token: String,
     pub write_mode: WriteMode,
     pub post_query_runs: usize,
+    /// HTTP/2 PING interval on every OTLP gRPC connection; `None` sends none.
+    pub grpc_keepalive: Option<Duration>,
     pub corpus_dir: Option<std::path::PathBuf>,
     pub corpus_max_date: Option<String>,
+}
+
+/// How long a connection may leave an HTTP/2 PING unanswered before its exports
+/// fail. A PING goes out every keepalive interval, so a stall fails its exports
+/// within the interval plus this.
+const GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn grpc_endpoint(url: String, keepalive: Option<Duration>) -> Result<Endpoint> {
+    let endpoint = Endpoint::from_shared(url)?;
+    Ok(match keepalive {
+        Some(interval) => endpoint
+            .http2_keep_alive_interval(interval)
+            .keep_alive_timeout(GRPC_KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true),
+        None => endpoint,
+    })
 }
 
 pub struct WorkloadOutput {
@@ -184,7 +202,7 @@ pub async fn run_workload(
         LogBatchGenerator::new(cfg.seed, 9999, cfg.services, cfg.needle_token.clone());
     let warmup_batch = warmup_gen.next_batch(cfg.batch_size.min(100));
     let mut warmup_client = LogsServiceClient::new(
-        Endpoint::from_shared(writer_flight_url.clone())?
+        grpc_endpoint(writer_flight_url.clone(), cfg.grpc_keepalive)?
             .connect()
             .await
             .context("Failed to connect OTLP gRPC client for warmup")?,
@@ -245,15 +263,17 @@ pub async fn run_workload(
     let failed_exports = Arc::new(AtomicU64::new(0));
     let acked_rows = Arc::new(AtomicU64::new(0));
     let raw_bytes = Arc::new(AtomicU64::new(0));
-    let export_latencies: Arc<Mutex<Vec<Duration>>> =
+    let export_latencies: Arc<Mutex<Vec<ExportSample>>> =
         Arc::new(Mutex::new(Vec::with_capacity(8192)));
+    let failed_export_latencies: Arc<Mutex<Vec<ExportSample>>> = Arc::new(Mutex::new(Vec::new()));
 
     let start = Instant::now();
 
     // Spawn concurrent OTLP gRPC writers pulling pre-encoded payloads from the ring buffer.
     let mut writer_tasks = Vec::with_capacity(cfg.writers);
     for w in 0..cfg.writers {
-        let endpoint_url = target_flight_urls[w % target_flight_urls.len()].clone();
+        let node = w % target_flight_urls.len();
+        let endpoint_url = target_flight_urls[node].clone();
         let ring = Arc::clone(&ring);
         let next_slot = Arc::clone(&next_slot);
         let stop = Arc::clone(&stop);
@@ -262,9 +282,11 @@ pub async fn run_workload(
         let acked_rows = Arc::clone(&acked_rows);
         let raw_bytes = Arc::clone(&raw_bytes);
         let export_latencies = Arc::clone(&export_latencies);
+        let failed_export_latencies = Arc::clone(&failed_export_latencies);
+        let keepalive = cfg.grpc_keepalive;
 
         writer_tasks.push(tokio::spawn(async move {
-            let Ok(ep) = Endpoint::from_shared(endpoint_url) else {
+            let Ok(ep) = grpc_endpoint(endpoint_url, keepalive) else {
                 return;
             };
             let Ok(channel) = ep.connect().await else {
@@ -272,24 +294,31 @@ pub async fn run_workload(
             };
             let mut grpc = Grpc::new(channel);
             let mut local_lats = Vec::with_capacity(512);
+            let mut local_failed = Vec::new();
 
             while !stop.load(Ordering::Relaxed) {
                 let slot = next_slot.fetch_add(1, Ordering::Relaxed);
                 let batch = ring.get(slot);
                 let t0 = Instant::now();
-                match send_pre_encoded_export(&mut grpc, batch.payload.clone()).await {
-                    Ok(()) => {
-                        local_lats.push(t0.elapsed());
-                        acked_exports.fetch_add(1, Ordering::Relaxed);
-                        acked_rows.fetch_add(batch.rows, Ordering::Relaxed);
-                        raw_bytes.fetch_add(batch.raw_bytes, Ordering::Relaxed);
-                    }
-                    Err(_) => {
-                        failed_exports.fetch_add(1, Ordering::Relaxed);
-                    }
+                let sent = send_pre_encoded_export(&mut grpc, batch.payload.clone()).await;
+                let sample = ExportSample {
+                    sent_at_secs: t0.duration_since(start).as_secs_f64(),
+                    latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    node,
+                    rows: batch.rows,
+                };
+                if sent.is_ok() {
+                    local_lats.push(sample);
+                    acked_exports.fetch_add(1, Ordering::Relaxed);
+                    acked_rows.fetch_add(batch.rows, Ordering::Relaxed);
+                    raw_bytes.fetch_add(batch.raw_bytes, Ordering::Relaxed);
+                } else {
+                    local_failed.push(sample);
+                    failed_exports.fetch_add(1, Ordering::Relaxed);
                 }
             }
             export_latencies.lock().await.extend(local_lats);
+            failed_export_latencies.lock().await.extend(local_failed);
         }));
     }
 
@@ -306,9 +335,10 @@ pub async fn run_workload(
         let query_url = query_http_url.clone();
         let http = http.clone();
         let needle = cfg.needle_token.clone();
+        let keepalive = cfg.grpc_keepalive;
 
         tokio::spawn(async move {
-            let Ok(ep) = Endpoint::from_shared(writer_url) else {
+            let Ok(ep) = grpc_endpoint(writer_url, keepalive) else {
                 return;
             };
             let Ok(channel) = ep.connect().await else {
@@ -408,7 +438,8 @@ pub async fn run_workload(
     let total_acked_rows = acked_rows.load(Ordering::Relaxed);
     let total_probe_rows = probe_rows.load(Ordering::Relaxed);
     let total_raw_bytes = raw_bytes.load(Ordering::Relaxed);
-    let export_samples = export_latencies.lock().await.clone();
+    let export_samples = std::mem::take(&mut *export_latencies.lock().await);
+    let failed_export_samples = std::mem::take(&mut *failed_export_latencies.lock().await);
 
     let total_attempts = total_acked_exports + total_failed_exports;
     #[expect(clippy::cast_precision_loss, reason = "counts fit comfortably in f64")]
@@ -433,7 +464,14 @@ pub async fn run_workload(
         sustained_rows_per_sec,
         sustained_raw_mib_per_sec,
         error_rate_pct,
-        export_latency: LatencySummary::from_durations(&export_samples),
+        export_latency: LatencySummary::from_millis(
+            &export_samples
+                .iter()
+                .map(|sample| sample.latency_ms)
+                .collect::<Vec<_>>(),
+        ),
+        export_samples,
+        failed_export_samples,
     };
 
     let freshness = FreshnessMetrics {

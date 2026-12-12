@@ -3545,7 +3545,7 @@ mod tests {
             &checkpointer,
             None,
             &schema(),
-            &Arc::new(tokio::sync::Mutex::new(())),
+            &Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             &TableReference::bare("trips"),
             &Arc::new(std::sync::atomic::AtomicI64::new(0)),
             ForceCreate(false),

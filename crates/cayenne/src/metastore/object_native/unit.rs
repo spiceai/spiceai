@@ -257,7 +257,10 @@ impl Units {
         if let Some(unit) = by_key.get(&key).and_then(Weak::upgrade) {
             return unit;
         }
-        let holder = Holder::new(Arc::clone(&self.identity), self.process.to_string());
+        // Every lease this instance takes names where other instances reach
+        // it, so they can send it what only the writer commits.
+        let holder = Holder::new(Arc::clone(&self.identity), self.process.to_string())
+            .with_endpoint(util::instance_id::instance_endpoint().map(Arc::from));
         let request = request_path(&path);
         let unit = Arc::new(UnitLease {
             units: Arc::downgrade(self),
@@ -885,7 +888,12 @@ impl UnitLease {
                 };
                 (generation, true)
             }
-            Role::Standby { holder, .. } => {
+            Role::Standby {
+                holder,
+                holder_endpoint,
+                ..
+            } => {
+                note_holder_endpoint(holder.as_deref(), holder_endpoint.as_deref());
                 held.generation = 0;
                 *self.deadline.lock() = None;
                 return Ok(Found::Standby { holder });
@@ -1045,7 +1053,14 @@ impl UnitLease {
             })?;
         Ok(match role {
             Role::Holder { .. } => None,
-            Role::Standby { holder, .. } => Some(holder),
+            Role::Standby {
+                holder,
+                holder_endpoint,
+                ..
+            } => {
+                note_holder_endpoint(holder.as_deref(), holder_endpoint.as_deref());
+                Some(holder)
+            }
             Role::Unsupported => Some(None),
         })
     }
@@ -1794,9 +1809,37 @@ fn holder_deadline_boot_ns(started_boot_ns: u64, duration: std::time::Duration) 
     started_boot_ns.saturating_add(held_ns).min(u64::MAX - 1)
 }
 
+/// Remember where the instance `holder` holding a lease is reached, for
+/// sending it what only it may commit. A lease that names no endpoint for its
+/// holder forgets the one recorded: the holder restarted without one, and the
+/// address it named before may reach another instance or none.
+fn note_holder_endpoint(holder: Option<&str>, endpoint: Option<&str>) {
+    match (holder, endpoint) {
+        (Some(holder), Some(endpoint)) => {
+            util::instance_id::record_instance_endpoint(holder, endpoint);
+        }
+        (Some(holder), None) => util::instance_id::forget_instance_endpoint(holder),
+        (None, _) => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::HandoffRequest;
+
+    /// A writer that restarts without an internal endpoint is not sent
+    /// batches at the endpoint its earlier lease named.
+    #[test]
+    fn a_lease_naming_no_endpoint_forgets_its_holders_earlier_one() {
+        let holder = "note-holder-endpoint-test-instance";
+        super::note_holder_endpoint(Some(holder), Some("http://10.0.0.7:50052"));
+        assert_eq!(
+            util::instance_id::endpoint_of(holder).as_deref(),
+            Some("http://10.0.0.7:50052")
+        );
+        super::note_holder_endpoint(Some(holder), None);
+        assert_eq!(util::instance_id::endpoint_of(holder), None);
+    }
 
     /// A failure to reach the writer lease says what this instance cannot do meanwhile, by
     /// whether it holds the lease, without calling it an invalid operation.

@@ -21,7 +21,7 @@ use std::sync::{
 
 use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
-use tokio::sync::{Mutex, OwnedRwLockWriteGuard};
+use tokio::sync::OwnedRwLockWriteGuard;
 
 use crate::accelerated::AcceleratedTable;
 use crate::accelerated::caching::{
@@ -43,7 +43,7 @@ pub struct SynchronizedTable {
     parent_cache_children_closed: Arc<AtomicBool>,
     /// Reference to parent's accelerator (for initializing child from existing data)
     parent_accelerator: Arc<dyn TableProvider>,
-    parent_write_mutex: Arc<Mutex<()>>,
+    parent_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     parent_change_sink: Option<runtime_acceleration::change_sink::ChangeSink>,
 }
 

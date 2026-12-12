@@ -78,6 +78,9 @@ use vortex_utils::aliases::hash_set::HashSet;
 use crate::persistent::cache::CachedVortexMetadata;
 use crate::persistent::cache::cache_footer;
 use crate::persistent::cache::synthetic_object_meta;
+use crate::persistent::encode_lease::EncodeLease;
+use crate::persistent::encode_lease::ShardEncoding;
+use crate::persistent::encode_lease::ShardsEncoding;
 use crate::persistent::upload::FileUpload;
 use crate::persistent::upload::StagedObjectWrite;
 use crate::persistent::upload::StagingBudget;
@@ -405,6 +408,9 @@ struct WriteOutputOptions<'a> {
     /// Charged for the rows a range shard buffers to sort.
     memory_pool: &'a Arc<dyn MemoryPool>,
     write_observer: Option<&'a Arc<dyn VortexWriteObserver>>,
+    /// Released once every shard has encoded its last file (see
+    /// [`EncodeLease`]).
+    encode_lease: Option<&'a EncodeLease>,
 }
 
 /// Length of the Vortex file header magic written before any data segment.
@@ -513,6 +519,9 @@ struct ActiveFileWriter {
     bytes_written: Arc<std::sync::atomic::AtomicU64>,
     buffered_bytes: vortex::layout::BufferedBytesTracker,
     task: JoinHandle<DFResult<StagedFile>>,
+    /// Fires once the file is encoded, before its last upload step; dropped
+    /// unfired when the task ends without encoding it.
+    encoded: futures::channel::oneshot::Receiver<()>,
 }
 
 impl ActiveFileWriter {
@@ -716,6 +725,7 @@ pub struct VortexSink {
     target_file_size: Option<u64>,
     shard_spec: ShardSpec,
     write_observer: Option<Arc<dyn VortexWriteObserver>>,
+    encode_lease: Option<EncodeLease>,
 }
 
 impl VortexSink {
@@ -726,6 +736,7 @@ impl VortexSink {
         target_file_size: Option<u64>,
         shard_spec: ShardSpec,
         write_observer: Option<Arc<dyn VortexWriteObserver>>,
+        encode_lease: Option<EncodeLease>,
     ) -> Self {
         Self {
             config,
@@ -734,6 +745,7 @@ impl VortexSink {
             target_file_size,
             shard_spec,
             write_observer,
+            encode_lease,
         }
     }
 
@@ -927,6 +939,7 @@ impl DataSink for VortexSink {
                 shard_spec: &self.shard_spec,
                 memory_pool: context.memory_pool(),
                 write_observer: self.write_observer.as_ref(),
+                encode_lease: self.encode_lease.as_ref(),
             },
         )
         .await?;
@@ -1079,6 +1092,13 @@ async fn write_record_batch_stream_to_files(
         } => (!exprs.is_empty()).then(|| (exprs.clone(), *bytes)),
         _ => None,
     };
+    // Each shard spends its token once it has encoded its last file, and the
+    // last one releases the write's lease, before those files' last upload.
+    let mut encoding_tokens = output_options
+        .encode_lease
+        .map(|lease| ShardsEncoding::tokens(num_shards, lease.clone()))
+        .unwrap_or_default()
+        .into_iter();
     let run_sort = run_sort_key.filter(|(_, bytes)| {
         num_shards > 1
             && *bytes > 0
@@ -1113,6 +1133,7 @@ async fn write_record_batch_stream_to_files(
                         .register(output_options.memory_pool),
                 )
             }),
+            encoding_tokens.next(),
         )));
     }
 
@@ -2363,6 +2384,7 @@ async fn run_shard_writer(
     num_shards: usize,
     write_observer: Option<Arc<dyn VortexWriteObserver>>,
     mut run_sort: Option<RunSorter>,
+    mut encoding: Option<ShardEncoding>,
 ) -> DFResult<Vec<StagedFile>> {
     let mut results: Vec<StagedFile> = Vec::new();
     let mut active_writer: Option<ActiveFileWriter> = None;
@@ -2480,8 +2502,13 @@ async fn run_shard_writer(
             }
         }
 
+        // The shard's last file: once it is encoded the shard is done
+        // encoding, so it spends its token before the file's last upload step
+        // (a rolled file above uploads while the shard still encodes).
         if let Some(writer) = active_writer.take() {
-            results.push(finish_file_writer(writer).await?);
+            results.push(finish_last_file_writer(writer, encoding.take()).await?);
+        } else if let Some(encoding) = encoding.take() {
+            encoding.encoded();
         }
 
         Ok(())
@@ -2526,6 +2553,7 @@ fn start_file_writer(
     let (sender, receiver) = futures::channel::mpsc::channel::<RecordBatch>(1);
     let writer = writer.clone();
     let path_for_task = path.clone();
+    let (encoded_tx, encoded) = futures::channel::oneshot::channel::<()>();
     let bytes_written = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let bytes_written_for_task = Arc::clone(&bytes_written);
     let write_options = writer.write_options();
@@ -2568,6 +2596,10 @@ fn start_file_writer(
             .map_err(|e| {
                 exec_datafusion_err!("Failed to write Vortex file '{}': {e}", path_for_task)
             })?;
+        // Encoded: what is left is the upload's last step (the one PUT of a
+        // small file, or a multipart upload's remaining parts and completion).
+        // The receiver may be gone; the write is then not waiting on it.
+        let _ = encoded_tx.send(());
 
         // Stage, but do not publish: the file stays invisible until the whole
         // write succeeds (see `publish_staged_files`).
@@ -2589,6 +2621,7 @@ fn start_file_writer(
         bytes_written,
         buffered_bytes,
         task,
+        encoded,
     }
 }
 
@@ -2641,6 +2674,22 @@ async fn failed_send_error(writer: ActiveFileWriter) -> datafusion_common::DataF
         }
         Err(real) => real,
     }
+}
+
+/// [`finish_file_writer`] for a shard's last file: `encoding`, if any, is spent
+/// once the file is encoded, before its last upload step, or once the task ends
+/// without encoding it (it failed; the write fails with it).
+async fn finish_last_file_writer(
+    mut writer: ActiveFileWriter,
+    encoding: Option<ShardEncoding>,
+) -> DFResult<StagedFile> {
+    if let Some(encoding) = encoding {
+        writer.sender.close_channel();
+        // `Err` means the task dropped the sender without encoding the file.
+        let _ = (&mut writer.encoded).await;
+        encoding.encoded();
+    }
+    finish_file_writer(writer).await
 }
 
 async fn finish_file_writer(mut writer: ActiveFileWriter) -> DFResult<StagedFile> {
@@ -3390,6 +3439,7 @@ mod tests {
                     "synthetic writer failure after completion gate"
                 ))
             }),
+            encoded: futures::channel::oneshot::channel().1,
         };
 
         let mut finish_fut = Box::pin(finish_file_writer(writer));
@@ -4413,6 +4463,7 @@ mod tests {
                 shard_spec: &shard_spec,
                 memory_pool,
                 write_observer: None,
+                encode_lease: None,
             },
         )
         .await
@@ -6212,6 +6263,7 @@ mod tests {
                 },
                 memory_pool: pool,
                 write_observer: observer.as_ref(),
+                encode_lease: None,
             },
         )
         .await
@@ -7774,6 +7826,7 @@ mod tests {
                 },
                 memory_pool: &pool,
                 write_observer: None,
+                encode_lease: None,
             },
         )
         .await;
@@ -8014,6 +8067,7 @@ mod tests {
                 shard_spec: &shard_spec,
                 memory_pool: &pool,
                 write_observer: None,
+                encode_lease: None,
             },
         )
         .await

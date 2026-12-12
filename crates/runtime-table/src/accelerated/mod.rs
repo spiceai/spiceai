@@ -65,7 +65,7 @@ use snafu::prelude::*;
 use spicepod::metric::Metrics;
 use synchronized_table::SynchronizedTable;
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
+use tokio::sync::{RwLock, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use util::tracers::SpacedTracer;
 use util::warn_spaced;
@@ -422,7 +422,7 @@ pub struct AcceleratedTable {
     cache_stale_if_error: StaleIfError,
     io_runtime: Handle,
     /// Mutex to protect concurrent access to the accelerator during cache/snapshot operations
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     /// Tracks in-flight revalidation requests to avoid duplicate upstream requests during SWR window
     in_flight_revalidations: caching::InFlightRevalidations,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -444,6 +444,8 @@ pub struct AcceleratedTable {
     node_local: bool,
     /// See [`Builder::groups_appends_by`].
     append_grouping: Option<Arc<AppendGrouping>>,
+    /// See [`Builder::orders_concurrent_direct_writes`].
+    concurrent_direct_writes: bool,
 }
 
 /// How concurrent appends to an accelerated table may be written together (see
@@ -838,7 +840,7 @@ pub struct Builder {
     /// see [`SharedAcceleration`].
     shared: Option<SharedAcceleration>,
     user_facing_schema: Option<SchemaRef>,
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     /// Per-dataset `cdc_*` overrides drawn from `dataset.acceleration.params`.
     /// Layered over the process-global CDC config.
     cdc_param_overrides: Option<Arc<HashMap<String, String>>>,
@@ -847,6 +849,7 @@ pub struct Builder {
     append_cursor_store: Option<refresh_task::append_cursor::AppendCursorStore>,
     node_local: bool,
     append_grouping: Option<Arc<AppendGrouping>>,
+    concurrent_direct_writes: bool,
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<runtime_acceleration::dataupdate::DataUpdatePublisher>,
@@ -908,7 +911,9 @@ impl Builder {
             engine_type_rewrites: &[],
             cluster_role: None,
             shared: None,
-            accelerator_write_mutex: Arc::new(Mutex::new(())), // can be overridden
+            accelerator_write_mutex: Arc::new(
+                runtime_acceleration::write_lock::AcceleratorWriteLock::new(),
+            ), // can be overridden
             user_facing_schema: None,
             cdc_param_overrides: None,
             data_update_publisher: None,
@@ -916,6 +921,7 @@ impl Builder {
             append_cursor_store: None,
             node_local: false,
             append_grouping: None,
+            concurrent_direct_writes: false,
         }
     }
 
@@ -1060,6 +1066,16 @@ impl Builder {
     /// would store one after another, and counts the same superseded rows.
     pub fn groups_appends_by(&mut self, grouping: AppendGrouping) -> &mut Self {
         self.append_grouping = Some(Arc::new(grouping));
+        self
+    }
+
+    /// Let direct writes (`INSERT`, `UPDATE`, `DELETE`) run alongside each
+    /// other, holding the accelerator write lock shared rather than one at a
+    /// time; refresh, CDC, the cache writer and snapshots still exclude them.
+    /// Only for an accelerator that orders concurrent writes to one table
+    /// itself, as it would if they ran one after another.
+    pub fn orders_concurrent_direct_writes(&mut self) -> &mut Self {
+        self.concurrent_direct_writes = true;
         self
     }
 
@@ -1309,7 +1325,7 @@ impl Builder {
     /// Shared with `DataConnector`, `Refresher` and `CachingAccelerationScanExec`.
     pub fn accelerator_write_mutex(
         &mut self,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> &mut Self {
         self.accelerator_write_mutex = accelerator_write_mutex;
         self
@@ -1967,6 +1983,7 @@ impl Builder {
             fallback_retention_keep,
             node_local: self.node_local,
             append_grouping: self.append_grouping,
+            concurrent_direct_writes: self.concurrent_direct_writes,
         };
         if let Some(prepared_child) = prepared_child {
             let rows = prepared_child.publish().map_err(|source| {
@@ -2346,7 +2363,9 @@ impl AcceleratedTable {
     /// behind it; not a stable API.
     #[doc(hidden)]
     #[must_use]
-    pub fn accelerator_write_lock(&self) -> Arc<Mutex<()>> {
+    pub fn accelerator_write_lock(
+        &self,
+    ) -> Arc<runtime_acceleration::write_lock::AcceleratorWriteLock> {
         Arc::clone(&self.accelerator_write_mutex)
     }
 
@@ -2569,7 +2588,8 @@ impl AcceleratedTable {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        last_updated_at.store(now_ms, Ordering::Release);
+        // Concurrent direct writes stamp it too, so it only moves forward.
+        last_updated_at.fetch_max(now_ms, Ordering::AcqRel);
     }
 }
 
@@ -2994,6 +3014,7 @@ impl AcceleratedTable {
         Arc::new(write::lock::AcceleratorWriteLockExec::new(
             plan,
             Arc::clone(&self.accelerator_write_mutex),
+            self.concurrent_direct_writes,
             last_updated_at,
             superseded,
             self.dataset_name.clone(),
@@ -4387,7 +4408,11 @@ mod tests {
     /// does beside it.
     async fn table_with_write_lock(
         write_mode: WriteMode,
-    ) -> (AcceleratedTable, Arc<dyn TableProvider>, Arc<Mutex<()>>) {
+    ) -> (
+        AcceleratedTable,
+        Arc<dyn TableProvider>,
+        Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    ) {
         let schema = write_lock_test_schema();
         let source = Arc::new(
             data_components::arrow::write::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
@@ -4398,7 +4423,7 @@ mod tests {
                 .expect("accelerator table builds"),
         ) as Arc<dyn TableProvider>;
 
-        let write_mutex = Arc::new(Mutex::new(()));
+        let write_mutex = Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new());
 
         let mut builder = Builder::new(
             status::RuntimeStatus::new(),

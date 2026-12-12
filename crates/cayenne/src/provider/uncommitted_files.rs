@@ -358,6 +358,13 @@ impl UncommittedFiles {
             })
     }
 
+    /// How many writes that put their files at their final keys have begun
+    /// and not yet ended.
+    #[cfg(test)]
+    pub(crate) fn final_key_writes_open(&self) -> usize {
+        self.final_key_writes.lock().len()
+    }
+
     /// Whether any write that puts its files at their final keys in
     /// `directory`'s directory has begun and not yet ended, pinned or not.
     #[cfg(test)]

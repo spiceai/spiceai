@@ -45,6 +45,18 @@ service ClusterService {
     rpc GetDdlCatchup(GetDdlCatchupRequest) returns (GetDdlCatchupResponse);
 }
 
+// Internal service of the instance that publishes (writes) a dataset whose
+// acceleration several instances share: it commits batches other instances
+// staged for the dataset. Served only on the internal port
+// (`--node-bind-address`), never on a public one.
+service PublisherService {
+    // Commit a change another instance prepared for a dataset this instance
+    // publishes. Sent by any instance sharing the dataset's acceleration to
+    // the instance its writer lease names, at the internal address that lease
+    // names.
+    rpc Publish(PublishRequest) returns (PublishReply);
+}
+
 // Request message for GetAppDefinition RPC.
 message GetAppDefinitionRequest {
     string executor_id = 1;
@@ -525,4 +537,88 @@ message RrfTextSearchQuery {
 message RrfVectorSearchQuery {
     VectorSearchArgs args = 1;
     optional double rank_weight = 2;
+}
+
+// Internal: a change one instance prepared for a dataset in a shared
+// acceleration's location, sent to the instance that publishes (writes) the
+// dataset for it to commit, in the `PublisherService.Publish` RPC.
+message PublishRequest {
+    // The wire format of this request and its reply; this build writes and
+    // reads 1.
+    uint32 format = 1;
+    // The dataset the change is for.
+    string dataset = 2;
+    // The change. A publisher that does not know the variant a request
+    // carries refuses it before committing, so a variant can be added
+    // without a new format.
+    oneof change {
+        // An append of data files staged in the dataset's location, as the
+        // dataset's engine encodes their declaration (its own versioned
+        // record: files, sizes, statistics, partition keys, slice and batch
+        // number).
+        bytes staged_files = 3;
+    }
+    // Kept for a variant of `change` that carries a small batch's rows
+    // inline (Arrow IPC), for the publisher to coalesce with other stagers'
+    // rows into one record.
+    reserved 4;
+    reserved "inline_rows";
+    // Kept for a variant of `change` that replaces data files with others (a
+    // compaction's result), which the publisher resolves against the changes
+    // committed since the files were read.
+    reserved 5;
+    reserved "replace_files";
+}
+
+// What the publisher did with a change. Each outcome is definite; a failure
+// whose outcome is unknown is an error status instead.
+message PublishReply {
+    uint32 format = 1;
+    oneof outcome {
+        // The change committed now.
+        PublishCommitted committed = 2;
+        // The dataset already holds the change; nothing was added.
+        PublishAlreadyCommitted already_committed = 3;
+        // The change was not committed, and never will be as sent.
+        PublishRefused refused = 4;
+        // The instance asked does not write the dataset and committed nothing.
+        PublishNotPublisher not_publisher = 5;
+        // The change was not committed, as its slice has not committed the
+        // change before it; sent again once that one has, it commits.
+        PublishOutOfOrder out_of_order = 6;
+        // The change was not committed, as it conflicts with a change the
+        // dataset committed after the sender prepared it. Prepared again
+        // against the dataset as it is now, it may commit.
+        PublishConflict conflict = 7;
+    }
+}
+
+message PublishCommitted {
+    // The rows the change added.
+    uint64 rows = 1;
+}
+
+message PublishAlreadyCommitted {
+    // The number of the change's slice's last committed change.
+    uint64 position = 1;
+}
+
+message PublishRefused {
+    string reason = 1;
+}
+
+message PublishOutOfOrder {
+    // The number of the change's slice's last committed change.
+    uint64 position = 1;
+    string reason = 2;
+}
+
+message PublishNotPublisher {
+    // The instance ID of the instance the one asked knows writes the dataset;
+    // empty when it knows none.
+    string publisher = 1;
+}
+
+message PublishConflict {
+    string reason = 1;
 }

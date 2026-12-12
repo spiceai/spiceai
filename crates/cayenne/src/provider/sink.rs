@@ -167,19 +167,24 @@ impl DataSink for CayenneDataSink {
             .table
             .admit_write()
             .map_err(datafusion_common::DataFusionError::from)?;
+        let mut committed = false;
         match permit
-            .within(self.write_all_admitted(data, context))
+            .within(self.write_all_admitted(data, context, &mut committed))
             .await?
         {
             AdmittedWrite::Written(rows) => {
-                // A write that returns has been acknowledged to its caller, so
-                // every metastore change it made must be committed first.
-                crate::catalog::commit_at_acknowledgement_for(
-                    self.table.catalog().as_ref(),
-                    self.table.table_id(),
-                )
-                .await
-                .map_err(|source| datafusion_common::DataFusionError::External(Box::new(source)))?;
+                if !committed {
+                    // A write that returns has been acknowledged to its caller,
+                    // so every metastore change it made must be committed first.
+                    crate::catalog::commit_at_acknowledgement_for(
+                        self.table.catalog().as_ref(),
+                        self.table.table_id(),
+                    )
+                    .await
+                    .map_err(|source| {
+                        datafusion_common::DataFusionError::External(Box::new(source))
+                    })?;
+                }
                 drop(permit);
                 Ok(rows)
             }
@@ -206,12 +211,15 @@ enum AdmittedWrite {
 }
 
 impl CayenneDataSink {
-    /// The body of [`DataSink::write_all`], run within its admission. Commits
-    /// nothing at acknowledgement: the caller does, still admitted.
+    /// The body of [`DataSink::write_all`], run within its admission. Sets
+    /// `committed` when the write committed its own changes
+    /// ([`Self::write_all_append_grouped`]); otherwise the caller commits them
+    /// at acknowledgement, still admitted.
     async fn write_all_admitted(
         &self,
         data: SendableRecordBatchStream,
         context: &Arc<TaskContext>,
+        committed: &mut bool,
     ) -> DFResult<AdmittedWrite> {
         // Normalize incoming batches to the table schema (e.g. CDC nullability mismatches)
         // causing Vortex assertion failures. An error from the input stream is the source
@@ -427,6 +435,11 @@ impl CayenneDataSink {
                 stream: normalized,
                 interval,
             })
+        } else if !crate::catalog::commits_deferred() && !super::write_lock_held::is_held() {
+            *committed = true;
+            self.write_all_append_grouped(normalized, context)
+                .await
+                .map(AdmittedWrite::Written)
         } else {
             // Append path: `write_all_append` uses the existing-staging helpers
             // that assume the caller already holds the write lock. When
@@ -443,6 +456,53 @@ impl CayenneDataSink {
 }
 
 impl CayenneDataSink {
+    /// The append path, committing in a group with other writes when it goes
+    /// inline: the inline write buffers its catalog change under the write
+    /// lock, and this waits for the commit that carries it only after the
+    /// lock is released, so writes to one table share commits instead of each
+    /// committing alone under the lock. Its rows become visible only once that
+    /// commit lands. A write that does not go inline commits under the lock,
+    /// as before.
+    async fn write_all_append_grouped(
+        &self,
+        data: SendableRecordBatchStream,
+        context: &Arc<TaskContext>,
+    ) -> DFResult<u64> {
+        let grouped = Arc::new(crate::catalog::GroupedInline::default());
+        let rows = crate::catalog::with_grouped_inline(Arc::clone(&grouped), async {
+            let write_guard =
+                super::write_lock_held::acquire_or_share(&self.table.write_lock_arc()).await;
+            self.write_all_append(data, context, write_guard).await
+        })
+        .await;
+        let Some(after_commit) = grouped.take() else {
+            // Nothing went inline: the write committed as it went, and only
+            // its acknowledgement commit is left.
+            let rows = rows?;
+            crate::catalog::commit_at_acknowledgement_for(
+                self.table.catalog().as_ref(),
+                self.table.table_id(),
+            )
+            .await
+            .map_err(|source| datafusion_common::DataFusionError::External(Box::new(source)))?;
+            return Ok(rows);
+        };
+        self.table.seal_unpublished(after_commit.scope());
+        // A write that failed part way commits what it already handed to the
+        // catalog too, as it would have outside the group, so nothing applied
+        // there is left unpublished.
+        let committed = after_commit
+            .commit_pending_for(self.table.catalog().as_ref(), self.table.table_id())
+            .await;
+        if committed.is_ok() {
+            after_commit.run().await;
+        }
+        let rows = rows.map_err(datafusion_common::DataFusionError::from)?;
+        committed
+            .map_err(|source| datafusion_common::DataFusionError::External(Box::new(source)))?;
+        Ok(rows)
+    }
+
     /// Resolve the transaction active on this write's request
     /// context, if any.
     ///

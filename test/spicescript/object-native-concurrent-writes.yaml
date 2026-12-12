@@ -1,0 +1,68 @@
+name: object-native-concurrent-writes
+duration: 25s
+tags: []
+description: >
+  Concurrent INSERT statements into one object-native Cayenne table: appends
+  of new keys alongside upserts that keep rewriting a few hot keys, while
+  queries read the table. No query ever sees a key twice. Once the writes
+  stop, every acknowledged insert is in the table exactly once, with the
+  value it wrote, and each hot key holds one of the values written to it.
+  All of it holds again after a restart.
+
+sources:
+  src: { kind: postgres }
+  state: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-concurrent-writes
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: postgres:public.ev
+      name: ev
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        primary_key: id
+        on_conflict: { id: upsert }
+
+steps:
+  - source-exec: { src: "CREATE TABLE ev (id bigint PRIMARY KEY, v text)" }
+  - start: {}
+  # Appends: each round writes a key no other round writes. Upserts: rounds
+  # share 16 keys (-1 to -16), so concurrent statements replace each other's
+  # rows, inline and, once the inline rows are flushed, in files.
+  - background: { id: appends, concurrency: 16, query: "INSERT INTO ev VALUES (${round}, 'v${round}')" }
+  - background: { id: upserts, concurrency: 16, query: "INSERT INTO ev VALUES (-1 - ${round} % 16, 'h${round}')" }
+  - background: { id: readers, concurrency: 2, query: "SELECT count(*) - count(DISTINCT id) AS dups FROM ev", expect: { dups: '0' } }
+  - sleep: 20s
+  # A stop waits for the statements in flight, so every round ran to its
+  # acknowledgement, and fails on any error.
+  - stop-background: appends
+  - stop-background: upserts
+  - stop-background: readers
+  - &appends
+    query: SELECT count(*) = max(id) AS all_rounds, count(DISTINCT id) = count(*) AS once, min(id) AS first FROM ev WHERE id > 0
+    expect: { rows: [['true', 'true', '1']] }
+  - &append_values
+    query: SELECT count(*) AS wrong FROM ev WHERE id > 0 AND v <> concat('v', CAST(id AS VARCHAR))
+    expect: { rows: [['0']] }
+  - &hot_keys
+    query: SELECT count(*) AS n, count(DISTINCT id) AS keys, min(id) AS lo, max(id) AS hi FROM ev WHERE id < 0
+    expect: { rows: [['16', '16', '-16', '-1']] }
+  - &hot_values
+    query: SELECT count(*) AS wrong FROM ev WHERE id < 0 AND CAST(substr(v, 2) AS BIGINT) % 16 <> -1 - id
+    expect: { rows: [['0']] }
+  - restart: {}
+  - *appends
+  - *append_values
+  - *hot_keys
+  - *hot_values

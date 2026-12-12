@@ -1,0 +1,2383 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! A keyless append split into staging and commit, so one instance can write
+//! the data files and the table's single publisher can commit them.
+//!
+//! [`CayenneTableProvider::stage_append_files`] writes the rows once, at their
+//! final keys in the current snapshot's directory, as a plain append on a
+//! table that writes at final keys does, and returns the [`StagedBatch`] that
+//! declares its files. It takes no lock, draws no sequence and validates
+//! nothing: a table without a primary key has no key to check.
+//!
+//! [`CayenneTableProvider::commit_staged_files`] commits a declared batch under
+//! the table's write lock. Other stagers write into the same directory, so no
+//! listing can tell this batch's files from theirs: the commit reads each
+//! declared file's size from the store by name, and refuses the batch unless
+//! every one is there at its declared size (a sweep or a partial upload leaves
+//! the batch incomplete). The sizes are read when the batch arrives, before it
+//! queues for the write lock, and trusted under the lock only while no request
+//! of this process that removes objects has been sent or ended since; otherwise
+//! they are read again under the lock (`ArrivalSizes`). It then draws one
+//! sequence and names the files in
+//! the manifest of the snapshot current at the commit, each tagged
+//! `[sequence, sequence]`, in one commit, as a final-key append commits
+//! ([`CayenneTableProvider::commit_final_key_write`]), with the same read-back
+//! when the commit reports a failure. Batches are therefore ordered by when
+//! they commit, not by when they were staged.
+//!
+//! A table in the object-native location is flat: every snapshot's files are
+//! directly under the table's directory, and a snapshot carries a file by
+//! naming it. So a batch does not depend on the snapshot current when it was
+//! staged: a compaction or an overwrite that replaces the current snapshot
+//! before the batch commits leaves its files where they are, and the commit
+//! names them in whichever snapshot is current then, as an append made after
+//! that replacement.
+//!
+//! The stager holds a batch's files as its own uncommitted files, so its
+//! orphan sweep keeps them, only until it hands the batch off: when the batch
+//! is encoded for the publisher ([`StagedBatch::encode`]), passed to another
+//! table's commit, or dropped uncommitted. From then on the publisher holds
+//! them while it commits, and a batch that never commits is left to the
+//! orphan sweep. A batch crosses the wire as its declaration alone: its files
+//! with their sizes and recorded footer statistics, and the rows' serialized
+//! NDV sketches. The publisher rebuilds the batch's column statistics from
+//! those, so a batch decoded from bytes commits exactly as one handed over in
+//! process.
+//!
+//! Each batch commits exactly once. A stager numbers the batches of each of
+//! its slices (a source partition or key range) 1, 2, ..., and the commit
+//! records the batch's number as its slice's position, an
+//! `AdvanceSourcePosition` counter in the dataset's log, in the same record
+//! that names its files. Under the write lock, before it checks or names
+//! anything, the commit reads the slice's committed position from the log: a
+//! batch at or below it is already committed and adds nothing
+//! ([`StagedCommit::AlreadyCommitted`]); a batch more than one past it is
+//! refused until its predecessors commit ([`Error::StagedBatchOutOfOrder`]).
+//! The positions are read from the log, so a publisher that takes over, or
+//! restarts, knows every batch committed before it, as the
+//! `cayenne-metastore-model` `publisher` family requires (its
+//! `no-dedup-read` and `position-apart` controls lose or duplicate rows).
+//!
+//! Slices are ephemeral (a stager names a new one per process, per failure,
+//! and after half an hour idle), so the writer retires them rather than keep
+//! a position per slice the dataset ever saw. With each batch with files it
+//! records, in the same commit as the batch's position, its slice's file
+//! time: when the store wrote the batch's newest file (the time on the read
+//! that checks its files' sizes). Every few minutes after a round it retires
+//! the slices it has not committed for an hour by its own monotonic clock:
+//! it drops their positions and file times and raises the dataset's mark
+//! past the newest of those file times, in one record
+//! ([`CayenneTableProvider::retire_idle_staged_slices`]). A batch with a file
+//! written before the mark is refused, before its position is trusted: its
+//! slice may be retired, so the position cannot tell whether it committed.
+//! Every committed batch of a retired slice was written before the mark, so a
+//! late copy never commits twice, as the `cayenne-metastore-model`
+//! `publisher-retirement` family requires (its `expire-without-mark` and
+//! `mark-apart` controls commit a batch twice; its `no-roll` control, a
+//! stager that keeps an idle slice, leaves a batch unanswered).
+//!
+//! Idleness is timed by one process, the writer, so neither another
+//! instance's clock nor a jump of the wall clock shortens it; a writer that
+//! takes over counts a slice's idleness from its own first look. Store times
+//! are compared only with store times. A slice whose file time is ahead of
+//! the store's time on the writer's own latest commit (the time on its log's
+//! head) is kept until the store's time passes it, so the mark does not pass
+//! the store's present; a slice whose files carry times far ahead keeps its
+//! position that much longer. A batch is refused by the mark only if its
+//! files are older than the newest file of a slice idle for an hour, which a
+//! stager that stages and sends a batch within its deadlines does not send.
+//!
+//! Limit: where the store's times come from the writer's own clock (local
+//! files, whose times are the host's), that clock stepping back after the
+//! writer retired slices under it leaves the mark ahead of the store's
+//! present, and every new batch is refused, as retryable, until the store's
+//! time passes the mark again: for as long as the step back. A late copy is
+//! still never committed twice.
+//!
+//! Batches commit in groups. A batch queues for the write lock, and whichever
+//! commit takes the lock next records every batch queued by then in one record
+//! of the dataset's log, one conditional write of its head, so batches sent
+//! while a commit is in flight share the next commit instead of each taking
+//! one. Each batch of a group is checked against the log and against the
+//! batches recorded ahead of it in the same record (a slice's next batch
+//! commits behind its predecessor; a resent batch is already committed by its
+//! first copy), as the `cayenne-metastore-model` `publisher-conflicts` family
+//! requires (its `no-buffered-check` control, which checks a batch against the
+//! committed log alone, commits a batch over a change one ahead of it in the
+//! same record made). Each answer is sent only once the record's outcome is
+//! known: when it does not commit, no batch in it is answered as committed
+//! unless reading it back finds its files committed. A second copy of a batch
+//! is answered as already committed only when its first copy committed, and
+//! a batch that is not recorded (refused when the record is built, as naming
+//! a file a batch ahead of it names) stops its slice in that record: the
+//! slice's later batches are left out of it, so a slice's position never
+//! passes a batch that did not commit.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use datafusion::execution::SendableRecordBatchStream;
+use futures::StreamExt;
+use object_store::ObjectStoreExt;
+use prost::Message;
+use snafu::ensure;
+
+use super::column_stats::ColumnStatsAccumulator;
+use super::delta_encoding::WritePolicy;
+use super::table::{CayenneTableProvider, record_cayenne_write_phase};
+use super::uncommitted_files::UncommittedFiles;
+use super::{
+    Error, Result, StagedAppendUnsupportedSnafu, StagedBatchConflictSnafu,
+    StagedBatchNotPublisherSnafu, StagedBatchOutOfOrderSnafu, StagedBatchRefusedSnafu,
+    StagedCommitStoppedSnafu,
+};
+use crate::metadata::{PartitionSpecField, RecordedFileStatistics};
+use crate::metastore::object_native::ObjectNativeCatalog;
+
+/// The bookkeeping key, before `/<dataset>`, under which a dataset's log keeps
+/// each stager slice's position: the number of the slice's last committed
+/// batch, one counter per slice.
+const STAGED_BATCHES_KEY: &str = "spice_sys_staged_batches";
+
+/// The bookkeeping key, before `/<dataset>`, under which a dataset's log keeps
+/// each stager slice's file time: when the store wrote the newest file of its
+/// last batch with files (milliseconds since the epoch), one counter per
+/// slice, committed with that batch.
+const STAGED_SLICE_ACTIVITY_KEY: &str = "spice_sys_staged_slice_activity";
+
+/// The bookkeeping key, before `/<dataset>`, under which a dataset's log keeps
+/// its retirement mark ([`RETIRED_BEFORE`]).
+const STAGED_SLICES_RETIRED_KEY: &str = "spice_sys_staged_slices_retired";
+
+/// The counter, under [`STAGED_SLICES_RETIRED_KEY`], holding the mark: a
+/// store time (milliseconds since the epoch) past the newest file of every
+/// retired slice. A batch with a file the store wrote before it is refused.
+const RETIRED_BEFORE: &str = "before";
+
+/// How long, by the writer's own clock, a stager slice goes without a commit
+/// before its writer retires it, dropping its position. Longer than a stager
+/// keeps an idle slice before it opens a new one plus the longest it stages
+/// and sends a batch (45 minutes in all), so no batch of a slice is still
+/// sent once it is retired.
+const SLICE_RETIREMENT_DELAY: std::time::Duration = std::time::Duration::from_hours(1);
+
+/// For end-to-end tests that kill the publisher in the middle of a commit:
+/// `<point>:<number>:<secs>` holds the commit of every staged batch numbered
+/// `<number>` for `<secs>` seconds at `<point>`, `before_publish` (its files
+/// checked and held, its record not yet published) or `before_reply` (its
+/// record published, its outcome not yet returned), still holding the write
+/// lock. Not a setting: it acts only with [`TEST_HOOK_ENV`] `enabled` too;
+/// unset, or not of that form, nothing is held.
+const TEST_PAUSE_ENV: &str = "SPICE_TEST_STAGED_BATCH_PAUSE";
+
+/// The switch of the staged-ingest test hook, which [`TEST_PAUSE_ENV`] needs
+/// as well, so that a pause set by mistake on a process that is not under
+/// test holds nothing.
+const TEST_HOOK_ENV: &str = "SPICE_TEST_STAGED_INGEST_HOOK";
+
+/// [`TEST_PAUSE_ENV`], read once; logs once when it is set but ignored.
+static TEST_PAUSE: std::sync::LazyLock<Option<(TestPausePoint, u64, std::time::Duration)>> =
+    std::sync::LazyLock::new(|| {
+        let value = std::env::var(TEST_PAUSE_ENV).ok()?;
+        if !std::env::var(TEST_HOOK_ENV).is_ok_and(|hook| hook == "enabled") {
+            tracing::warn!(
+                "Ignoring `{TEST_PAUSE_ENV}`, so no staged commit is held: it is for tests only and acts only with `{TEST_HOOK_ENV}=enabled`. Unset `{TEST_PAUSE_ENV}`."
+            );
+            return None;
+        }
+        parse_test_pause(&value)
+    });
+
+/// Reads the test-only settings of staged commits now, at startup, so one set
+/// but ignored is logged before any commit.
+pub fn check_test_settings() {
+    std::sync::LazyLock::force(&TEST_PAUSE);
+}
+
+/// Where [`TEST_PAUSE_ENV`] holds a commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestPausePoint {
+    BeforePublish,
+    BeforeReply,
+}
+
+impl TestPausePoint {
+    fn name(self) -> &'static str {
+        match self {
+            Self::BeforePublish => "before_publish",
+            Self::BeforeReply => "before_reply",
+        }
+    }
+}
+
+/// [`TEST_PAUSE_ENV`], parsed: the point, the batch number and how long.
+fn parse_test_pause(value: &str) -> Option<(TestPausePoint, u64, std::time::Duration)> {
+    let mut parts = value.split(':');
+    let point = match parts.next()? {
+        "before_publish" => TestPausePoint::BeforePublish,
+        "before_reply" => TestPausePoint::BeforeReply,
+        _ => return None,
+    };
+    let number = parts.next()?.parse().ok()?;
+    let secs = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((point, number, std::time::Duration::from_secs(secs)))
+}
+
+/// Hold the commit of batch `id` of `table` at `point` when
+/// [`TEST_PAUSE_ENV`] asks for it; return at once otherwise.
+async fn test_pause(point: TestPausePoint, table: &str, id: &StagedBatchId) {
+    let Some((at, number, hold)) = *TEST_PAUSE else {
+        return;
+    };
+    if at != point || number != id.number {
+        return;
+    }
+    tracing::warn!(
+        "Holding the commit of batch {} of staged slice '{}' to dataset '{table}' at {} for {}s, for a test ({TEST_PAUSE_ENV})",
+        id.number,
+        id.slice,
+        point.name(),
+        hold.as_secs()
+    );
+    tokio::time::sleep(hold).await;
+}
+
+/// Which batch a [`StagedBatch`] is: its stager's slice and its number in
+/// that slice, from 1. A slice's batches commit in number order, each once.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StagedBatchId {
+    /// The stager's slice, unique among the dataset's stagers; not empty.
+    pub slice: String,
+    /// The batch's number in its slice, from 1.
+    pub number: u64,
+}
+
+/// What [`CayenneTableProvider::commit_staged_files`] did with a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedCommit {
+    /// The batch committed now.
+    Committed {
+        /// The rows it added.
+        rows: u64,
+    },
+    /// The dataset already holds the batch: its slice's position is
+    /// `position`, at or past the batch's number. Nothing was added, and the
+    /// batch's files are left as they are: a resent batch names the files of
+    /// the commit that holds it.
+    AlreadyCommitted {
+        /// The number of the slice's last committed batch.
+        position: u64,
+    },
+}
+
+/// A slice's position, advanced in the record that names its batch's files.
+pub(crate) struct SlicePosition<'a> {
+    key: String,
+    slice: &'a str,
+    number: i64,
+    /// The rows of the batch, for its refusal.
+    rows: u64,
+    /// When the store wrote the batch's newest file, recorded as its slice's
+    /// file time in the same commit; `None` for a batch of no files.
+    written_ms: Option<i64>,
+}
+
+/// One data file of a [`StagedBatch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedFile {
+    /// The file's name in the batch's directory.
+    pub name: String,
+    /// The file's size in bytes, as its writer closed it.
+    pub size: u64,
+    /// The footer statistics its writer computed, recorded with the file so no
+    /// scan reads its footer to learn them. A batch commits only when every
+    /// file has them.
+    pub statistics: Option<RecordedFileStatistics>,
+    /// The partition key of the file's rows, one encoded value per field of
+    /// [`StagedBatch::partition_spec`], as its writer recorded it. `None` for
+    /// an untagged file, which every scan reads whatever its filter.
+    pub partition_values: Option<Vec<String>>,
+}
+
+/// The data files of a keyless append, written and not yet committed. Only
+/// [`CayenneTableProvider::commit_staged_files`] makes its rows part of the
+/// table.
+pub struct StagedBatch {
+    /// Which batch of which slice this is.
+    pub id: StagedBatchId,
+    /// The key the files are held under until they commit, unique to the batch.
+    pub write_key: String,
+    /// Every file of the batch, sorted by name.
+    pub files: Vec<StagedFile>,
+    /// The rows the files hold.
+    pub rows: u64,
+    /// The rows' NDV sketches, serialized as
+    /// [`crate::hll::NdvSketches::serialize`] writes them; `None` when no
+    /// column has one.
+    pub ndv_sketches: Option<bytes::Bytes>,
+    /// The partition key the files' values were computed under; empty for an
+    /// unpartitioned table. A batch whose files are tagged commits only into a
+    /// table with the same key, so no scan skips a file by a tag computed
+    /// another way.
+    pub partition_spec: Vec<PartitionSpecField>,
+    /// The stager's hold on the files, until the batch is handed off.
+    hold: Option<StagedHold>,
+}
+
+impl std::fmt::Debug for StagedBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedBatch")
+            .field("id", &self.id)
+            .field("write_key", &self.write_key)
+            .field("files", &self.files.len())
+            .field("rows", &self.rows)
+            .field("held", &self.hold.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The stager's hold on a staged batch's files: while it lasts the stager's
+/// orphan sweep keeps them. Dropping it ends the hold without deleting
+/// anything.
+struct StagedHold {
+    /// The stager's uncommitted files; `None` once a commit of the stager's
+    /// own table has taken the hold over.
+    files: Option<Arc<UncommittedFiles>>,
+    write_key: String,
+}
+
+impl StagedHold {
+    /// Hand the batch to the commit, under `write_key`, of the table whose
+    /// uncommitted files are `publisher`: when that is the stager's own table
+    /// and its own key, the table keeps holding the files under the commit,
+    /// which ends the hold itself; otherwise the stager's hold ends now, as
+    /// the commit holds the files under another key or in another process.
+    fn hand_to(mut self, publisher: &Arc<UncommittedFiles>, write_key: &str) {
+        if self.write_key == write_key
+            && self
+                .files
+                .as_ref()
+                .is_some_and(|files| Arc::ptr_eq(files, publisher))
+        {
+            self.files = None;
+        }
+    }
+}
+
+/// The publisher's hold on a batch's files under its write key, from the
+/// moment its commit takes them over: dropped when the commit ends, however
+/// it ends (committed, refused, failed, or its task panicked), it ends the
+/// hold and deletes nothing, so a resend of the batch finds the key free and
+/// files never named by a commit are left to the orphan sweep.
+struct CommitHold {
+    files: Arc<UncommittedFiles>,
+    write_key: String,
+}
+
+impl Drop for CommitHold {
+    fn drop(&mut self) {
+        self.files.end_final_key_write(&self.write_key);
+    }
+}
+
+/// Where a batch's answer is sent once its commit ends.
+type Reply = tokio::sync::oneshot::Sender<Result<StagedCommit>>;
+
+/// Staged batches waiting for their table's write lock: the commit that takes
+/// it next carries every batch queued by then in one record
+/// ([`CayenneTableProvider::commit_staged_files`]).
+pub(crate) struct StagedCommitQueue {
+    waiting: parking_lot::Mutex<Vec<QueuedBatch>>,
+    retirement: SliceRetirement,
+}
+
+impl Default for StagedCommitQueue {
+    fn default() -> Self {
+        Self {
+            waiting: parking_lot::Mutex::default(),
+            retirement: SliceRetirement::new(SLICE_RETIREMENT_DELAY),
+        }
+    }
+}
+
+/// What a dataset's writer keeps in its memory to retire idle stager slices
+/// ([`CayenneTableProvider::retire_idle_staged_slices`]).
+///
+/// Idleness is timed by this process's monotonic clock: one process times
+/// every slice, so no other instance's clock, and no jump of the wall clock,
+/// shortens it. A slice this writer has not committed since it began writing
+/// counts from the writer's first look, so a writer that takes over retires
+/// nothing until the delay has passed on its own clock. The store's time is
+/// used only to compare the store's times: the mark and the files' times.
+struct SliceRetirement {
+    /// How long a slice goes without a commit before it is retired.
+    delay: parking_lot::Mutex<std::time::Duration>,
+    /// When this writer last committed a batch of each slice, or first saw
+    /// its position, for the slices whose position the log holds.
+    touched: parking_lot::Mutex<std::collections::HashMap<String, Instant>>,
+    /// When idle slices were last looked for.
+    looked: parking_lot::Mutex<Option<Instant>>,
+    /// How far this writer's clock is ahead of the process's, in
+    /// milliseconds: moved only by tests, `0` otherwise.
+    ahead_ms: std::sync::atomic::AtomicU64,
+}
+
+impl SliceRetirement {
+    fn new(delay: std::time::Duration) -> Self {
+        Self {
+            delay: parking_lot::Mutex::new(delay),
+            touched: parking_lot::Mutex::default(),
+            looked: parking_lot::Mutex::default(),
+            ahead_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+            + std::time::Duration::from_millis(
+                self.ahead_ms.load(std::sync::atomic::Ordering::Relaxed),
+            )
+    }
+
+    fn delay(&self) -> std::time::Duration {
+        *self.delay.lock()
+    }
+
+    /// The batches of `slices` committed now.
+    fn committed<'a>(&self, slices: impl IntoIterator<Item = &'a str>) {
+        let now = self.now();
+        let mut touched = self.touched.lock();
+        for slice in slices {
+            touched.insert(slice.to_string(), now);
+        }
+    }
+
+    /// Whether it is time to look for idle slices again (a twelfth of the
+    /// delay since the last look), recording the look.
+    fn due(&self) -> bool {
+        let now = self.now();
+        let mut looked = self.looked.lock();
+        if looked.is_some_and(|last| now.duration_since(last) < self.delay() / 12) {
+            return false;
+        }
+        *looked = Some(now);
+        true
+    }
+
+    /// Of `slices`, every slice whose position the log holds, those this
+    /// writer has not committed for the delay. A slice it has not seen is
+    /// noted as seen now; one no longer in `slices` is forgotten.
+    fn idle(&self, slices: &[String]) -> Vec<String> {
+        let now = self.now();
+        let delay = self.delay();
+        let mut touched = self.touched.lock();
+        touched.retain(|slice, _| slices.contains(slice));
+        slices
+            .iter()
+            .filter(|slice| {
+                let last = *touched.entry((*slice).clone()).or_insert(now);
+                now.duration_since(last) >= delay
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// `slices` were retired.
+    fn forget(&self, slices: &[String]) {
+        let mut touched = self.touched.lock();
+        for slice in slices {
+            touched.remove(slice);
+        }
+    }
+}
+
+impl StagedCommitQueue {
+    /// For tests: retire a slice after `delay` without a commit, instead of
+    /// [`SLICE_RETIREMENT_DELAY`].
+    #[cfg(test)]
+    pub(crate) fn set_slice_retirement_delay(&self, delay: std::time::Duration) {
+        *self.retirement.delay.lock() = delay;
+    }
+
+    /// For tests: move this writer's clock `by` ahead.
+    #[cfg(test)]
+    pub(crate) fn advance_slice_retirement_clock(&self, by: std::time::Duration) {
+        self.retirement.ahead_ms.fetch_add(
+            u64::try_from(by.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    fn push(&self, batch: QueuedBatch) {
+        self.waiting.lock().push(batch);
+    }
+
+    fn take(&self) -> Vec<QueuedBatch> {
+        std::mem::take(&mut *self.waiting.lock())
+    }
+}
+
+/// A batch waiting for its commit, with where its answer goes.
+struct QueuedBatch {
+    id: StagedBatchId,
+    number: u64,
+    write_key: String,
+    files: Vec<StagedFile>,
+    rows: u64,
+    ndv_sketches: Option<bytes::Bytes>,
+    partition_spec: Vec<PartitionSpecField>,
+    hold: Option<StagedHold>,
+    staged_here: bool,
+    /// Its files' sizes as read when it arrived, outside the write lock
+    /// ([`CayenneTableProvider::read_arrival_sizes`]).
+    sizes: Option<ArrivalSizes>,
+    reply: Reply,
+}
+
+/// How many of one batch's file sizes are read at once.
+const SIZE_READS_IN_FLIGHT: usize = 16;
+
+/// The sizes of a batch's files as the store held them when the batch
+/// arrived, read before it queued for the write lock, so its round does not
+/// wait on them: `None` for a file the store did not hold. A file whose read
+/// failed is absent, and its round reads it again.
+///
+/// The round trusts them only while the dataset's
+/// [`crate::dataset_storage::DatasetStorage::removal_generation`] still reads
+/// `generation`, taken before the first read was sent: no request of this
+/// process that can remove or replace an object of the dataset was sent or
+/// ended since, so none of this process's discards of a refused or failed
+/// batch's files, orphan or retirement sweeps, or any other delete removed a
+/// file after it was seen. Otherwise the round reads the sizes again, under
+/// the lock, as it always did.
+///
+/// Nothing else changes a size once read. A data file is created once, under
+/// a name no other write uses (each staged write mints a fresh write key), and
+/// is never rewritten in place; a resend declares the same files and uploads
+/// nothing. A stager never deletes a file once it hands its batch off (its
+/// hold ends without a delete); an instance that does not write the dataset
+/// deletes nothing (its store refuses); and an instance's sweeps delete only
+/// files a commit retired, which the record refuses to name while they are
+/// retired. What another process deletes outside those rules (an operator, a
+/// bucket lifecycle rule, a former writer's delete still in flight) is no
+/// more caught than before, when it landed between the read under the lock
+/// and the record; the read is now earlier, so that gap is the batch's wait
+/// for its round as well.
+struct ArrivalSizes {
+    generation: u64,
+    sizes: std::collections::HashMap<String, Option<StoredFile>>,
+}
+
+/// A data file as the store holds it: its size, and when the store wrote it
+/// (`Last-Modified`, in milliseconds since the epoch), by the store's clock,
+/// which every instance shares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoredFile {
+    size: u64,
+    written_ms: i64,
+}
+
+/// When a batch's files were written, by the store's clock: the oldest and
+/// the newest, in milliseconds since the epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WrittenSpan {
+    oldest_ms: i64,
+    newest_ms: i64,
+}
+
+/// What checking one batch of a round found.
+enum Checked {
+    /// Its answer, known before anything is recorded.
+    Answered(Result<StagedCommit>),
+    /// A copy of it accepted ahead of it in the round commits it, through
+    /// `position`, when that copy commits.
+    InRound { position: u64 },
+    /// It commits in the round's record.
+    Accepted(AcceptedBatch),
+}
+
+/// A batch whose files are held for its commit in the round's record.
+struct AcceptedBatch {
+    id: StagedBatchId,
+    /// The slice's position the log held when the batch was checked.
+    committed_position: u64,
+    position_number: i64,
+    write_key: String,
+    /// Its files, `(name, size)`, sorted.
+    files: Vec<(String, u64)>,
+    rows: u64,
+    stats: Arc<ColumnStatsAccumulator>,
+    /// When the store wrote its files; `None` for a batch of no files.
+    written: Option<WrittenSpan>,
+    staged_here: bool,
+    _commit_hold: CommitHold,
+}
+
+/// What recording a round's batches did.
+#[derive(Default)]
+struct RecordedRound {
+    /// The batches that committed, with their rows.
+    committed: Vec<(Reply, StagedBatchId, u64)>,
+    /// The other accepted batches' answers.
+    answers: Vec<(Reply, Result<StagedCommit>)>,
+    /// The error of the round's record when it did not commit.
+    failed: Option<String>,
+    /// When the record's commit returned, for the `staged_round_publish`
+    /// phase; `None` when nothing was sent to commit.
+    answer_started: Option<Instant>,
+}
+
+/// A commit's catalog error, for each batch it answers.
+fn catalog_error(message: &str) -> Error {
+    Error::Catalog {
+        source: crate::catalog::CatalogError::InvalidOperationNoSource {
+            message: message.to_string(),
+        },
+    }
+}
+
+impl Drop for StagedHold {
+    fn drop(&mut self) {
+        if let Some(files) = self.files.take() {
+            files.end_final_key_write(&self.write_key);
+        }
+    }
+}
+
+/// The publisher's hold on the files a batch staged elsewhere declares, while
+/// it checks them: dropped before [`Self::keep`], it ends the hold and
+/// deletes nothing, as the publisher did not write the files.
+struct DeclaredHold<'a> {
+    files: &'a UncommittedFiles,
+    write_key: &'a str,
+    kept: bool,
+}
+
+impl<'a> DeclaredHold<'a> {
+    fn begin(files: &'a UncommittedFiles, write_key: &'a str, directory: &str) -> Self {
+        // The commit names the current snapshot itself, so the hold never asks
+        // to follow a rewrite: it keeps no lineage.
+        files.begin_final_key_write(write_key, directory, None);
+        Self {
+            files,
+            write_key,
+            kept: false,
+        }
+    }
+
+    /// Keep holding the files for the commit, which ends the hold itself.
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for DeclaredHold<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.files.end_final_key_write(self.write_key);
+        }
+    }
+}
+
+/// The format of an encoded [`StagedBatch`] this build writes and reads.
+const STAGED_BATCH_FORMAT: u32 = 1;
+
+/// A [`StagedBatch`] on the wire. Numbered fields are a contract between
+/// instances of a cluster. Tag 2 once named the snapshot the batch was staged
+/// into; a commit no longer depends on it, so a record that carries it still
+/// decodes, and the tag is never reused. Tags 7 and 8 carry the batch's
+/// [`StagedBatchId`]; a record without them decodes with no id, which a
+/// commit refuses. Tag 9, and a file's tag 4, carry the partition key its
+/// files are tagged under: a record without them commits its files untagged,
+/// which every scan reads.
+#[derive(Clone, PartialEq, Message)]
+struct StagedBatchRecord {
+    #[prost(uint32, tag = "1")]
+    format: u32,
+    #[prost(string, tag = "3")]
+    write_key: String,
+    #[prost(message, repeated, tag = "4")]
+    files: Vec<StagedFileRecord>,
+    #[prost(uint64, tag = "5")]
+    rows: u64,
+    #[prost(bytes = "bytes", optional, tag = "6")]
+    ndv_sketches: Option<bytes::Bytes>,
+    #[prost(string, tag = "7")]
+    slice: String,
+    #[prost(uint64, tag = "8")]
+    number: u64,
+    #[prost(message, repeated, tag = "9")]
+    partition_spec: Vec<PartitionSpecFieldRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct PartitionSpecFieldRecord {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(string, tag = "2")]
+    expression: String,
+    #[prost(string, tag = "3")]
+    column: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct PartitionValuesRecord {
+    #[prost(string, repeated, tag = "1")]
+    values: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct StagedFileRecord {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(uint64, tag = "2")]
+    size: u64,
+    #[prost(message, optional, tag = "3")]
+    statistics: Option<RecordedStatisticsRecord>,
+    #[prost(message, optional, tag = "4")]
+    partition_values: Option<PartitionValuesRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct RecordedStatisticsRecord {
+    #[prost(int64, tag = "1")]
+    rows: i64,
+    #[prost(bytes = "bytes", tag = "2")]
+    blob: bytes::Bytes,
+    #[prost(uint64, tag = "3")]
+    schema: u64,
+}
+
+impl StagedBatch {
+    /// The batch as bytes for the publisher, which reads it back with
+    /// [`Self::decode`]. Encoding hands the batch off: the stager no longer
+    /// holds its files.
+    #[must_use]
+    pub fn encode(self) -> Vec<u8> {
+        let Self {
+            id,
+            write_key,
+            files,
+            rows,
+            ndv_sketches,
+            partition_spec,
+            hold,
+        } = self;
+        drop(hold);
+        StagedBatchRecord {
+            format: STAGED_BATCH_FORMAT,
+            write_key,
+            files: files
+                .into_iter()
+                .map(|file| StagedFileRecord {
+                    name: file.name,
+                    size: file.size,
+                    statistics: file.statistics.map(|statistics| RecordedStatisticsRecord {
+                        rows: statistics.rows,
+                        blob: statistics.blob,
+                        schema: statistics.schema,
+                    }),
+                    partition_values: file
+                        .partition_values
+                        .map(|values| PartitionValuesRecord { values }),
+                })
+                .collect(),
+            rows,
+            ndv_sketches,
+            slice: id.slice,
+            number: id.number,
+            partition_spec: partition_spec
+                .into_iter()
+                .map(|field| PartitionSpecFieldRecord {
+                    name: field.name,
+                    expression: field.expression,
+                    column: field.column,
+                })
+                .collect(),
+        }
+        .encode_to_vec()
+    }
+
+    /// Read a batch [`Self::encode`] wrote, for this instance to commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StagedBatchUndecodable`] for bytes that are not an encoded
+    /// batch, or one of a format this build cannot read.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let record =
+            StagedBatchRecord::decode(bytes).map_err(|error| Error::StagedBatchUndecodable {
+                reason: format!("it is not an encoded batch: {error}"),
+            })?;
+        ensure!(
+            record.format == STAGED_BATCH_FORMAT,
+            super::StagedBatchUndecodableSnafu {
+                reason: format!(
+                    "it has format {}, which this version of Spice cannot read",
+                    record.format
+                ),
+            }
+        );
+        Ok(Self {
+            id: StagedBatchId {
+                slice: record.slice,
+                number: record.number,
+            },
+            write_key: record.write_key,
+            files: record
+                .files
+                .into_iter()
+                .map(|file| StagedFile {
+                    name: file.name,
+                    size: file.size,
+                    statistics: file.statistics.map(|statistics| RecordedFileStatistics {
+                        rows: statistics.rows,
+                        blob: statistics.blob,
+                        schema: statistics.schema,
+                    }),
+                    partition_values: file.partition_values.map(|record| record.values),
+                })
+                .collect(),
+            rows: record.rows,
+            ndv_sketches: record.ndv_sketches,
+            partition_spec: record
+                .partition_spec
+                .into_iter()
+                .map(|field| PartitionSpecField {
+                    name: field.name,
+                    expression: field.expression,
+                    column: field.column,
+                })
+                .collect(),
+            hold: None,
+        })
+    }
+}
+
+impl CayenneTableProvider {
+    /// Write `data` at its final keys in the table's directory, for
+    /// [`Self::commit_staged_files`] to commit. Nothing is visible until then.
+    ///
+    /// Takes no lock and draws no sequence, so any number of batches stage at
+    /// once. `target_partitions` caps the files written in parallel. `id`
+    /// names the batch for its exactly-once commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StagedAppendUnsupported`] for a table outside the object-native
+    /// location or not in a store, whose metastore cannot record a batch's
+    /// position with its files, with a primary key, or with a partition
+    /// column; the write's error otherwise, after the files written
+    /// so far are deleted.
+    pub async fn stage_append_files(
+        &self,
+        data: SendableRecordBatchStream,
+        target_partitions: usize,
+        id: StagedBatchId,
+    ) -> Result<StagedBatch> {
+        self.ensure_stages_files()?;
+        let write_key = Self::new_staging_snapshot_id();
+        // Any snapshot's directory is the table's own (the table is flat): the
+        // current one is where its appends write.
+        // The batch commits into the snapshot current at its commit, so its
+        // write follows rewrites rather than holding compaction off.
+        let (_, write) = self
+            .begin_append_into_current_snapshot(
+                &write_key,
+                super::uncommitted_files::FinalKeyTarget::FollowsRewrites,
+            )
+            .await;
+        let Some(write) = write else {
+            return StagedAppendUnsupportedSnafu {
+                table: self.table_name(),
+                reason: "it does not write its appends at their final keys",
+            }
+            .fail();
+        };
+        // The guard ends the write on every path until the batch's hold owns
+        // it, so a stage cancelled before then leaves no write behind (its
+        // files are the orphan sweep's). A failure or an empty batch also
+        // deletes its files (`discard_staged_files`).
+        let written = self
+            .write_to_snapshot(
+                data,
+                self.target_file_size_bytes(),
+                &write_key,
+                target_partitions.max(1),
+                None,
+                WritePolicy::DELTA,
+            )
+            .await;
+        let (rows, _, stats) = match written {
+            Ok(written) => written,
+            Err(error) => {
+                self.discard_staged_files(&write_key).await;
+                return Err(error);
+            }
+        };
+        if rows == 0 {
+            // A batch of no rows declares no files: its commit advances its
+            // slice's position alone. The empty file the write closed is not
+            // part of it.
+            self.discard_staged_files(&write_key).await;
+            return Ok(StagedBatch {
+                hold: None,
+                id,
+                write_key,
+                files: Vec::new(),
+                rows: 0,
+                ndv_sketches: None,
+                partition_spec: Vec::new(),
+            });
+        }
+        // The write's observer recorded each file it closed, with its size and
+        // footer statistics, under the write's key.
+        let files = self
+            .uncommitted_files()
+            .files(&write_key)
+            .into_iter()
+            .map(|(name, size)| {
+                let record = self.uncommitted_files().written_record(&name);
+                let (statistics, partition_values) = record
+                    .map(|record| (record.statistics, record.partition_values))
+                    .unwrap_or_default();
+                StagedFile {
+                    name,
+                    size,
+                    statistics,
+                    partition_values,
+                }
+            })
+            .collect();
+        let ndv_sketches = stats.to_ndv_sketches().serialize().map(bytes::Bytes::from);
+        // The batch's hold ends the write from here.
+        write.disarm();
+        Ok(StagedBatch {
+            hold: Some(StagedHold {
+                files: Some(self.uncommitted_files_shared()),
+                write_key: write_key.clone(),
+            }),
+            id,
+            write_key,
+            files,
+            rows,
+            ndv_sketches,
+            partition_spec: self
+                .partition_key()
+                .map(super::partition_key::PartitionKey::spec)
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Commit `batch`, staged by [`Self::stage_append_files`], at a sequence
+    /// drawn now, in the snapshot current now, with its slice's position in
+    /// the same record, unless the dataset already holds it.
+    ///
+    /// A batch whose number is at or below its slice's committed position is
+    /// [`StagedCommit::AlreadyCommitted`]: nothing is added and nothing is
+    /// deleted. A batch more than one past it is refused, its files left as
+    /// they are for the stager to send it again after its predecessors.
+    ///
+    /// Refuses a batch that names anything but plain data files of the
+    /// table's directory, whose files the store does not hold exactly as
+    /// declared, that declares other files than this process wrote for it,
+    /// whose files the table already names (committed, in any snapshot, or
+    /// retired), or whose files' recorded statistics are missing, not for the
+    /// table's schema or not of the batch's rows; the table's rows are then
+    /// unchanged. A refused batch's files are deleted only when this table
+    /// staged it, as this process wrote them; a declaration from elsewhere
+    /// names files this process did not write, which may be another batch's,
+    /// so they are left to the orphan sweep.
+    /// The table's statistics take the batch's from its files' recorded
+    /// statistics and its NDV sketches.
+    ///
+    /// The stager's hold on the files ends here, unless this table staged the
+    /// batch under the write key it declares: then this commit takes the hold
+    /// over. Once queued, the commit runs to its end, delete of a refused
+    /// batch's files included, even when its caller stops waiting; its own
+    /// hold on the files ends with it, even when its task panics
+    /// ([`Error::StagedCommitStopped`]), so a resend of the batch resolves.
+    ///
+    /// Batches sent while another commit holds the write lock wait for it
+    /// together, and the next commit records all of them in one record of
+    /// the dataset's log, each checked against the batches ahead of it in that
+    /// record as well as the log: a slice's next batch queued behind its
+    /// predecessor commits in the same record. Each answer is sent only once
+    /// the record's outcome is known; when it does not commit, every batch in
+    /// it is answered with its error (never as committed), unless reading the
+    /// batch back finds it committed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StagedAppendUnsupported`] for a table that cannot stage
+    /// appends ([`Self::stage_append_files`]),
+    /// [`Error::StagedBatchRefused`] for an incomplete or inconsistent batch,
+    /// or one without a valid [`StagedBatchId`],
+    /// [`Error::StagedBatchOutOfOrder`] for a batch whose slice predecessor
+    /// has not committed, [`Error::StagedBatchConflict`], with nothing
+    /// committed, for a batch whose files' statistics are for another schema
+    /// or whose files are tagged under another partition key than the
+    /// dataset's (checked after a batch already committed is answered as
+    /// such), and the commit's error otherwise.
+    pub async fn commit_staged_files(&self, batch: StagedBatch) -> Result<StagedCommit> {
+        let StagedBatch {
+            id,
+            write_key,
+            files,
+            rows,
+            ndv_sketches,
+            partition_spec,
+            hold,
+        } = batch;
+        // Until the batch is checked, a stager's hold ends whenever this
+        // returns or is cancelled, leaving the files to the orphan sweep.
+        self.ensure_stages_files()?;
+        let number = self.staged_batch_number(&id, rows)?;
+        // Staged by this table, under the key it declares, and still held by
+        // its stager: the files are the ones this process wrote for it. Bound
+        // to the hold's own key, so a declaration naming another write's key
+        // takes none of that write's files.
+        let staged_here = hold.as_ref().is_some_and(|hold| {
+            hold.write_key == write_key
+                && hold
+                    .files
+                    .as_ref()
+                    .is_some_and(|files| Arc::ptr_eq(files, &self.uncommitted_files_shared()))
+        });
+        // Only this table's own write lock: a caller holding another table's
+        // excludes none of this table's commits.
+        let held = if super::write_lock_held::holds(&self.write_lock_arc()) {
+            super::write_lock_held::held_guard()
+        } else {
+            None
+        };
+        // Read before the batch queues, outside the write lock, so the round
+        // that commits it does not wait on the store for it. Not when the
+        // caller holds the lock: the batch then commits alone, under it.
+        let sizes = if held.is_none() {
+            self.read_arrival_sizes(&files).await
+        } else {
+            None
+        };
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let queued = QueuedBatch {
+            id,
+            number,
+            write_key,
+            files,
+            rows,
+            ndv_sketches,
+            partition_spec,
+            hold,
+            staged_here,
+            sizes,
+            reply,
+        };
+        // The commit runs to its end in a task of its own, holding the write
+        // lock, even when the caller stops waiting: a refusal that deletes the
+        // files this process wrote finishes the delete before another commit
+        // can name them, and a commit whose outcome is unknown must still read
+        // it back.
+        let table = self.clone_for_write();
+        if let Some(held) = held {
+            // The caller holds the write lock, so no other commit takes it
+            // before the caller is done: the batch commits alone, under the
+            // caller's hold.
+            tokio::spawn(async move {
+                let _held = held;
+                table.commit_staged_round(vec![queued]).await;
+            });
+        } else {
+            // Queued first, then the lock: whichever commit takes the lock
+            // next carries every batch queued by then in one record, this one
+            // included, so batches sent while a commit is in flight share the
+            // next commit instead of each taking one.
+            self.staged_commits.push(queued);
+            let write_lock = self.write_lock_arc();
+            tokio::spawn(async move {
+                let waited = Instant::now();
+                let _write_guard = write_lock.lock_owned().await;
+                let round = table.staged_commits.take();
+                if !round.is_empty() {
+                    // The wait of the task that carries the round: how long
+                    // it queued behind earlier rounds and other writes.
+                    record_cayenne_write_phase(
+                        table.table_name(),
+                        "staged_round_lock_wait",
+                        waited,
+                    );
+                    table.commit_staged_round(round).await;
+                }
+            });
+        }
+        answer.await.map_err(|_| {
+            StagedCommitStoppedSnafu {
+                table: self.table_name(),
+            }
+            .build()
+        })?
+    }
+
+    /// Commit `round`, batches queued for the write lock this task holds, in
+    /// one record, and answer each batch: its checks run one batch at a time,
+    /// in slice and number order, against the positions the log has committed
+    /// and the batches accepted ahead of it in the round, which commit in the
+    /// same record; every accepted batch is then recorded in that one record,
+    /// and each answer is sent only once its outcome is known. An answer that
+    /// rests on a batch ahead of it in the round (already committed by it, or
+    /// refused for naming its files) becomes the record's error when the
+    /// record does not commit; a second copy of a batch is answered as already
+    /// committed only when its first copy committed.
+    async fn commit_staged_round(&self, mut round: Vec<QueuedBatch>) {
+        let round_started = Instant::now();
+        let batches = round.len();
+        round.sort_by(|a, b| (a.id.slice.as_str(), a.number).cmp(&(b.id.slice.as_str(), b.number)));
+        let mut answers: Vec<(Reply, Result<StagedCommit>)> = Vec::with_capacity(round.len());
+        let mut accepted: Vec<(Reply, AcceptedBatch)> = Vec::new();
+        let mut in_round: Vec<(Reply, StagedBatchId, u64)> = Vec::new();
+        let mut round_positions: BTreeMap<String, u64> = BTreeMap::new();
+        let check_started = Instant::now();
+        for queued in round {
+            let reply = queued.reply;
+            let id = queued.id.clone();
+            let batch_started = Instant::now();
+            let checked = self
+                .check_staged_batch(
+                    &mut round_positions,
+                    queued.id,
+                    queued.number,
+                    queued.write_key,
+                    queued.files,
+                    queued.rows,
+                    queued.ndv_sketches,
+                    &queued.partition_spec,
+                    queued.hold,
+                    queued.staged_here,
+                    queued.sizes.as_ref(),
+                )
+                .await;
+            record_cayenne_write_phase(self.table_name(), "staged_batch_check", batch_started);
+            match checked {
+                Checked::Answered(answer) => answers.push((reply, answer)),
+                Checked::InRound { position } => in_round.push((reply, id, position)),
+                Checked::Accepted(batch) => accepted.push((reply, batch)),
+            }
+        }
+        record_cayenne_write_phase(self.table_name(), "staged_round_check", check_started);
+        let accepted_batches = accepted.len();
+        for (_, batch) in &accepted {
+            test_pause(TestPausePoint::BeforePublish, self.table_name(), &batch.id).await;
+        }
+        let mut recorded = self.record_staged_round(accepted).await;
+        let answer_started = recorded.answer_started.take();
+        for (_, id, _) in &recorded.committed {
+            test_pause(TestPausePoint::BeforeReply, self.table_name(), id).await;
+        }
+        // A copy is already committed only when the copy accepted ahead of
+        // it, the same batch of the same slice, committed: whatever else of
+        // the round did.
+        let committed: std::collections::HashSet<StagedBatchId> = recorded
+            .committed
+            .iter()
+            .map(|(_, id, _)| id.clone())
+            .collect();
+        for (reply, _, rows) in recorded.committed {
+            let _ = reply.send(Ok(StagedCommit::Committed { rows }));
+        }
+        for (reply, answer) in recorded.answers {
+            let _ = reply.send(answer);
+        }
+        for (reply, id, position) in in_round {
+            let _ = reply.send(if committed.contains(&id) {
+                Ok(StagedCommit::AlreadyCommitted { position })
+            } else {
+                Err(catalog_error(&recorded.failed.clone().unwrap_or_else(|| {
+                    format!(
+                        "batch {} of staged slice '{}' to dataset '{}' was not committed, as the copy of it sent with it did not commit. Send the batch again",
+                        id.number,
+                        id.slice,
+                        self.table_name()
+                    )
+                })))
+            });
+        }
+        for (reply, answer) in answers {
+            let _ = reply.send(answer);
+        }
+        if let Some(started) = answer_started {
+            record_cayenne_write_phase(self.table_name(), "staged_round_publish", started);
+        }
+        // After the answers, still under the write lock.
+        self.retire_idle_staged_slices().await;
+        record_cayenne_write_phase(self.table_name(), "staged_round", round_started);
+        tracing::debug!(
+            table = self.table_name(),
+            batches,
+            accepted = accepted_batches,
+            duration_ms = round_started.elapsed().as_millis(),
+            "Cayenne staged commit round completed"
+        );
+    }
+
+    /// Check one batch of a round under the write lock, before anything of it
+    /// is recorded: [`Checked::Answered`] when its answer is known now,
+    /// [`Checked::InRound`] when a batch ahead of it in the round commits it,
+    /// [`Checked::Accepted`] with its files held for its commit otherwise.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one batch's declaration, its stager's hold and its ownership, passed through from its caller"
+    )]
+    async fn check_staged_batch(
+        &self,
+        round_positions: &mut BTreeMap<String, u64>,
+        id: StagedBatchId,
+        number: u64,
+        write_key: String,
+        files: Vec<StagedFile>,
+        rows: u64,
+        ndv_sketches: Option<bytes::Bytes>,
+        partition_spec: &[PartitionSpecField],
+        hold: Option<StagedHold>,
+        staged_here: bool,
+        sizes: Option<&ArrivalSizes>,
+    ) -> Checked {
+        // Before anything is read or checked: a table that does not write the
+        // dataset commits nothing, and its sender looks for the one that does.
+        if !self.writes_dataset() {
+            return Checked::Answered(
+                StagedBatchNotPublisherSnafu {
+                    table: self.table_name(),
+                }
+                .fail(),
+            );
+        }
+        if let Err(error) = self.ensure_no_incomplete_write().await {
+            return Checked::Answered(Err(error));
+        }
+        // Under the write lock, which every staged commit holds through its
+        // record's commit, so no other commit of the slice lands between this
+        // read and that record. Before any check that could delete the
+        // batch's files: a resent batch names the files already committed.
+        let committed = match self.staged_slice_position(&id.slice).await {
+            Ok(position) => position,
+            Err(error) => return Checked::Answered(Err(error)),
+        };
+        if number <= committed {
+            return Checked::Answered(Ok(StagedCommit::AlreadyCommitted {
+                position: committed,
+            }));
+        }
+        let position = round_positions
+            .get(&id.slice)
+            .copied()
+            .map_or(committed, |ahead| ahead.max(committed));
+        if number <= position {
+            return Checked::InRound { position };
+        }
+        if number != position + 1 {
+            // Out of order whether or not the batches ahead of it in the round
+            // commit: it is more than one past either position.
+            return Checked::Answered(
+                StagedBatchOutOfOrderSnafu {
+                    table: self.table_name(),
+                    slice: id.slice,
+                    number,
+                    position: committed,
+                }
+                .fail(),
+            );
+        }
+        // Its tags are checked once it is known not to have committed, so a
+        // resend of a committed batch is answered as one.
+        let checked = match self.check_partition_tags(partition_spec, &files, rows) {
+            Ok(()) => match self.staged_slices_retired_before().await {
+                Ok(retired_before) => {
+                    self.hold_staged_batch(
+                        &write_key,
+                        &files,
+                        rows,
+                        ndv_sketches.as_deref(),
+                        staged_here,
+                        sizes,
+                        retired_before,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        let (stats, written) = match checked {
+            Ok(result) => result,
+            Err(error) => {
+                if staged_here {
+                    // Under the write lock, before the stager's hold ends:
+                    // the files this process wrote for the batch.
+                    self.discard_staged_files(&write_key).await;
+                }
+                drop(hold);
+                return Checked::Answered(Err(error));
+            }
+        };
+        let mut declared: Vec<(String, u64)> = files
+            .into_iter()
+            .map(|file| (file.name, file.size))
+            .collect();
+        declared.sort_unstable();
+        // This table now holds the files under the batch's key: from here
+        // the batch's commit ends that hold, however it ends, even when its
+        // task panics.
+        let commit_hold = CommitHold {
+            files: self.uncommitted_files_shared(),
+            write_key: write_key.clone(),
+        };
+        if let Some(hold) = hold {
+            hold.hand_to(&self.uncommitted_files_shared(), &write_key);
+        }
+        // The commit names the files held under the batch's key, so it
+        // refuses unless they are exactly those, rather than commit fewer
+        // rows than it reports.
+        if rows > 0 && self.uncommitted_files().files(&write_key) != declared {
+            return Checked::Answered(
+                StagedBatchRefusedSnafu {
+                    table: self.table_name(),
+                    rows,
+                    reason: "its files are no longer held for its commit",
+                }
+                .fail(),
+            );
+        }
+        let Ok(position_number) = i64::try_from(number) else {
+            return Checked::Answered(
+                StagedBatchRefusedSnafu {
+                    table: self.table_name(),
+                    rows,
+                    reason: format!("its batch number {number} is out of range"),
+                }
+                .fail(),
+            );
+        };
+        round_positions.insert(id.slice.clone(), number);
+        Checked::Accepted(AcceptedBatch {
+            id,
+            position_number,
+            write_key,
+            files: declared,
+            rows,
+            stats,
+            written,
+            committed_position: committed,
+            staged_here,
+            _commit_hold: commit_hold,
+        })
+    }
+
+    /// Record every batch of `accepted`, in order, in one record of the
+    /// dataset's log: each batch's files in the manifest of the snapshot
+    /// current now at a sequence of its own, drawn now, with its slice's
+    /// position advanced in the same record, then commit that record and make
+    /// the rows of the batches it holds visible. Runs under the write lock.
+    ///
+    /// Each batch is checked against the state with the batches ahead of it
+    /// recorded, so a batch naming a file one of them names is refused. A
+    /// batch that is not recorded stops its slice: the slice's later batches
+    /// are left out of the record ([`Self::answer_skipped`]). When
+    /// the record's commit fails, each batch with rows reads back whether its
+    /// files committed ([`Self::final_key_write_landed`]); one that did is
+    /// published as committed, so the table's rows never miss a commit its
+    /// catalog holds.
+    async fn record_staged_round(&self, accepted: Vec<(Reply, AcceptedBatch)>) -> RecordedRound {
+        let mut recorded = RecordedRound::default();
+        if accepted.is_empty() {
+            return recorded;
+        }
+        let record_started = Instant::now();
+        let key = self.staged_batches_key();
+        let _visibility = self.visibility_lock_arc().lock_owned().await;
+        let _fence = self.lock_listing_fence_write_owned().await;
+        // Drawn before anything is recorded, and outside the deferred scope:
+        // a block reserved for the round commits now if it must, so no
+        // sequence is handed out that the log has not reserved.
+        let with_rows = accepted.iter().filter(|(_, batch)| batch.rows > 0).count();
+        let mut next_sequence = if with_rows == 0 {
+            0
+        } else {
+            let count = u32::try_from(with_rows).unwrap_or(u32::MAX);
+            match self.reserve_sequences_local(count).await {
+                Ok(first) => first,
+                Err(source) => {
+                    let message = source.to_string();
+                    for (reply, batch) in accepted {
+                        if batch.staged_here && batch.rows > 0 {
+                            self.discard_staged_files(&batch.write_key).await;
+                        }
+                        recorded.answers.push((reply, Err(catalog_error(&message))));
+                    }
+                    return recorded;
+                }
+            }
+        };
+        // Read under the write lock and the listing fence, so the snapshot
+        // named here stays current until this record is published: an
+        // overwrite or a reload replaces it under the write lock, and a
+        // compaction commits its replacement under the fence, only if no
+        // append was published since it began. The batches' files are in this
+        // snapshot's directory as in every other's: the table is flat.
+        let current = self.get_current_snapshot_id();
+        let mut buffered: Vec<(
+            Reply,
+            AcceptedBatch,
+            super::maintenance::OutstandingLiveRowsDelta,
+        )> = Vec::new();
+        // Answers that rest on a batch buffered ahead of them in the record.
+        let mut behind_buffered: Vec<(Reply, Error)> = Vec::new();
+        // The slices one of whose batches was not buffered, and whether it
+        // was refused, which adds nothing to the record: a slice's later
+        // batches follow it in number order, so none of them is recorded, or
+        // the slice's position would pass a batch that did not commit.
+        let mut stopped: BTreeMap<String, bool> = BTreeMap::new();
+        // Those later batches, answered once the record's outcome is known.
+        let mut skipped: Vec<(Reply, AcceptedBatch, bool)> = Vec::new();
+        // The round's commit, below, answers for every change its deferred
+        // scope buffered.
+        let receipts = crate::catalog::CommitReceipts::default();
+        receipts
+            .within(crate::catalog::with_deferred_commits(async {
+                for (reply, batch) in accepted {
+                    if let Some(refused) = stopped.get(&batch.id.slice) {
+                        skipped.push((reply, batch, *refused));
+                        continue;
+                    }
+                    let position = SlicePosition {
+                        key: key.clone(),
+                        slice: &batch.id.slice,
+                        number: batch.position_number,
+                        rows: batch.rows,
+                        written_ms: batch.written.map(|written| written.newest_ms),
+                    };
+                    let reserved_delta = self.reserve_live_rows_delta();
+                    let batch_started = Instant::now();
+                    let added = if batch.rows == 0 {
+                        match self.native_catalog() {
+                            Ok(catalog) => catalog
+                                .advance_sidecar_counters(
+                                    &position.key,
+                                    &[(position.slice.to_string(), position.number)],
+                                )
+                                .await
+                                .map_err(|source| Error::Catalog { source }),
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        let sequence = next_sequence;
+                        next_sequence += 1;
+                        self.commit_files_at_slice_position(
+                            &current,
+                            &batch.files,
+                            Some(sequence),
+                            &position,
+                        )
+                        .await
+                    };
+                    record_cayenne_write_phase(
+                        self.table_name(),
+                        "staged_batch_record",
+                        batch_started,
+                    );
+                    match added {
+                        Ok(()) => buffered.push((reply, batch, reserved_delta)),
+                        Err(error) => {
+                            let refused = matches!(error, Error::StagedBatchRefused { .. });
+                            stopped.insert(batch.id.slice.clone(), refused);
+                            if refused && !buffered.is_empty() {
+                                behind_buffered.push((reply, error));
+                            } else {
+                                recorded.answers.push((reply, Err(error)));
+                            }
+                        }
+                    }
+                }
+            }))
+            .await;
+        if buffered.is_empty() {
+            for (reply, error) in behind_buffered {
+                recorded.answers.push((reply, Err(error)));
+            }
+            self.answer_skipped(skipped, &[], None, &mut recorded);
+            return recorded;
+        }
+        record_cayenne_write_phase(self.table_name(), "staged_round_record", record_started);
+        let commit_started = Instant::now();
+        let flushed = receipts
+            .within(self.catalog().commit_pending_for(self.table_id()))
+            .await;
+        record_cayenne_write_phase(self.table_name(), "staged_round_commit", commit_started);
+        recorded.answer_started = Some(Instant::now());
+        let mut published = Vec::new();
+        for (reply, batch, reserved_delta) in buffered {
+            let landed = match &flushed {
+                Ok(()) => Ok(()),
+                Err(error) => self.staged_batch_landed(&current, &batch, error).await,
+            };
+            match landed {
+                Ok(()) => {
+                    self.uncommitted_files()
+                        .mark_final_key_write_committed(&batch.write_key);
+                    self.uncommitted_files()
+                        .end_final_key_write(&batch.write_key);
+                    self.record_current_snapshot_files_added(batch.files.len());
+                    published.push((reply, batch, reserved_delta));
+                }
+                Err(error) => recorded.answers.push((reply, Err(error))),
+            }
+        }
+        match &flushed {
+            Ok(()) => {
+                for (reply, error) in behind_buffered {
+                    recorded.answers.push((reply, Err(error)));
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                for (reply, _) in behind_buffered {
+                    recorded.answers.push((reply, Err(catalog_error(&message))));
+                }
+                recorded.failed = Some(message);
+            }
+        }
+        let landed: Vec<&StagedBatchId> = published.iter().map(|(_, batch, _)| &batch.id).collect();
+        let failed = recorded.failed.clone();
+        self.answer_skipped(skipped, &landed, failed.as_deref(), &mut recorded);
+        self.staged_commits.retirement.committed(
+            published
+                .iter()
+                .map(|(_, batch, _)| batch.id.slice.as_str()),
+        );
+        if published.iter().any(|(_, batch, _)| batch.rows > 0) {
+            self.publish_current_snapshot_files_changed_under_held_fence();
+            self.mark_maintained_aggregates_stale();
+        }
+        let retention = self.has_retention_delete_filters();
+        for (reply, batch, reserved_delta) in published {
+            if batch.rows > 0 {
+                let published = reserved_delta.published(self.statistics_epoch());
+                self.schedule_post_write_maintenance(
+                    Some(Arc::clone(&batch.stats)),
+                    false,
+                    retention,
+                    i64::try_from(batch.rows).unwrap_or(i64::MAX),
+                    published,
+                );
+            }
+            recorded.committed.push((reply, batch.id, batch.rows));
+        }
+        if retention {
+            self.clear_cached_pk_keyset();
+        }
+        recorded
+    }
+
+    /// Answer each batch of `skipped`, left out of the round's record because
+    /// a batch of its slice ahead of it was not recorded (`true` when that
+    /// one was refused), once the record's outcome is known: `landed` are the
+    /// batches the record committed, and `failed` its error when its commit
+    /// failed. None of them committed: one behind a refused batch is out of
+    /// order, at the slice's position with the record's batches; one behind
+    /// a batch whose recording failed otherwise is answered with an error
+    /// whose outcome its sender resolves by sending it again.
+    fn answer_skipped(
+        &self,
+        skipped: Vec<(Reply, AcceptedBatch, bool)>,
+        landed: &[&StagedBatchId],
+        failed: Option<&str>,
+        recorded: &mut RecordedRound,
+    ) {
+        for (reply, batch, behind_refused) in skipped {
+            let answer = if behind_refused && failed.is_none() {
+                let position = landed
+                    .iter()
+                    .filter(|id| id.slice == batch.id.slice)
+                    .map(|id| id.number)
+                    .fold(batch.committed_position, u64::max);
+                StagedBatchOutOfOrderSnafu {
+                    table: self.table_name(),
+                    slice: batch.id.slice,
+                    number: batch.id.number,
+                    position,
+                }
+                .fail()
+            } else {
+                Err(catalog_error(&failed.map_or_else(
+                    || {
+                        format!(
+                            "batch {} of staged slice '{}' to dataset '{}' was not committed, as the batch before it sent with it did not commit. Send the slice's batches again from the first not acknowledged",
+                            batch.id.number,
+                            batch.id.slice,
+                            self.table_name()
+                        )
+                    },
+                    str::to_string,
+                )))
+            };
+            recorded.answers.push((reply, answer));
+        }
+    }
+
+    /// Whether `batch`, recorded in a record whose commit failed with
+    /// `error`, committed: read back for a batch with rows, as a final-key
+    /// append reads its commit back. `Ok` when it did; the error to answer
+    /// otherwise, which leaves the batch's outcome to a resend.
+    async fn staged_batch_landed(
+        &self,
+        current: &str,
+        batch: &AcceptedBatch,
+        error: &crate::catalog::CatalogError,
+    ) -> Result<()> {
+        if batch.rows == 0 {
+            return Err(catalog_error(&error.to_string()));
+        }
+        match self
+            .manifest_names_every_file(current, batch.files.iter().map(|(name, _)| name.as_str()))
+            .await
+        {
+            Ok(true) => {
+                tracing::warn!(
+                    "Dataset '{}': the metastore reported that a write failed to commit, but it did commit, so it is published. Cause: {error}",
+                    self.table_name()
+                );
+                Ok(())
+            }
+            Ok(false) => Err(catalog_error(&error.to_string())),
+            Err(read_error) => {
+                self.mark_publication_outcome_unknown();
+                Err(super::table::unresolved_commit_error(
+                    self.table_name().to_string(),
+                    "a write",
+                    error,
+                    &read_error,
+                    true,
+                ))
+            }
+        }
+    }
+
+    /// Record `files` of `snapshot_id`'s directory in its manifest, tagged as
+    /// [`Self::record_files_in_manifest`] tags them, and advance `position`'s
+    /// slice to its number, in one commit: a slice's position never commits
+    /// without the rows of its batch, nor the rows without the position.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StagedBatchRefused`], with nothing committed, when the table
+    /// already names one of the files: in a snapshot's manifest, as a
+    /// committed batch's are, or retired, as a compaction's inputs and the
+    /// orphan sweep's finds are. The commit's error otherwise.
+    pub(crate) async fn commit_files_at_slice_position(
+        &self,
+        snapshot_id: &str,
+        files: &[(String, u64)],
+        sequence: Option<i64>,
+        position: &SlicePosition<'_>,
+    ) -> Result<()> {
+        // The slice's file time commits with its files, so a retirement that
+        // drops the slice raises the mark past them.
+        let Some(written_ms) = position.written_ms else {
+            return StagedBatchRefusedSnafu {
+                table: self.table_name(),
+                rows: position.rows,
+                reason: "the store reported no time for its files",
+            }
+            .fail();
+        };
+        let activity_key = self.staged_slice_activity_key();
+        let written = [(position.slice.to_string(), written_ms)];
+        let rows = self
+            .snapshot_file_rows(snapshot_id, files, sequence)
+            .await?;
+        let named = self
+            .native_catalog()?
+            .add_new_snapshot_files_and_advance_counters_under(
+                &rows,
+                &[
+                    (
+                        position.key.as_str(),
+                        &[(position.slice.to_string(), position.number)],
+                    ),
+                    (activity_key.as_str(), written.as_slice()),
+                ],
+            )
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        match named {
+            None => Ok(()),
+            Some(name) => StagedBatchRefusedSnafu {
+                table: self.table_name(),
+                rows: position.rows,
+                reason: format!("its file '{name}' is already part of the dataset"),
+            }
+            .fail(),
+        }
+    }
+
+    /// The key under which the dataset's log keeps its slices' positions.
+    fn staged_batches_key(&self) -> String {
+        format!("{STAGED_BATCHES_KEY}/{}", self.table_name())
+    }
+
+    /// The key under which the dataset's log keeps when the store wrote the
+    /// newest file of each slice's last batch with files.
+    fn staged_slice_activity_key(&self) -> String {
+        format!("{STAGED_SLICE_ACTIVITY_KEY}/{}", self.table_name())
+    }
+
+    /// The key under which the dataset's log keeps its retirement mark.
+    fn staged_slices_retired_key(&self) -> String {
+        format!("{STAGED_SLICES_RETIRED_KEY}/{}", self.table_name())
+    }
+
+    /// The dataset's retirement mark, in milliseconds of store time: `0`
+    /// before any slice was retired.
+    async fn staged_slices_retired_before(&self) -> Result<i64> {
+        Ok(self
+            .native_catalog()?
+            .sidecar_counter(&self.staged_slices_retired_key(), RETIRED_BEFORE)
+            .await
+            .map_err(|source| Error::Catalog { source })?
+            .unwrap_or(0))
+    }
+
+    /// Refuse a batch, through `refused`, when the store wrote one of its
+    /// files (`written`) before `retired_before`, the dataset's retirement
+    /// mark: its slice may have been retired, its position dropped, so the
+    /// position cannot tell whether it committed. Its stager, if it still
+    /// waits, stages its rows again in a new slice. A batch of no files is not
+    /// refused: it adds no rows, so committing it again changes nothing read.
+    fn check_written_after_retirement(
+        written: Option<WrittenSpan>,
+        retired_before: i64,
+        refused: &impl Fn(String) -> Error,
+    ) -> Result<()> {
+        let Some(written) = written else {
+            return Ok(());
+        };
+        if written.oldest_ms < retired_before {
+            return Err(refused(
+                "its files are older than the newest file of a staged slice the dataset retired, so whether it committed is no longer known; stage its rows again in a new slice".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Retire the slices this writer has not committed for the retirement
+    /// delay, by its own clock, when it is time to look again: drop each
+    /// one's position and file time, and raise the dataset's mark past the
+    /// latest file time among them, in one record, so a late copy of any
+    /// batch they committed, whose files were all written before the mark, is
+    /// refused instead of committing again. A slice whose file time is ahead
+    /// of the store's time on this writer's latest commit is kept until the
+    /// store's time passes it, so the mark does not pass the store's present
+    /// (see the module documentation for a clock that steps back).
+    /// Runs under the write lock, after a round; a failure is tried again at
+    /// the next look.
+    async fn retire_idle_staged_slices(&self) {
+        if !self.staged_commits.retirement.due() {
+            return;
+        }
+        if let Err(error) = self.retire_staged_slices().await {
+            tracing::debug!(
+                table = self.table_name(),
+                %error,
+                "Failed to retire idle staged slices; tried again later"
+            );
+        }
+    }
+
+    /// [`Self::retire_idle_staged_slices`], once it is time to look.
+    async fn retire_staged_slices(&self) -> Result<()> {
+        let retirement = &self.staged_commits.retirement;
+        let catalog = self.native_catalog()?;
+        let positions_key = self.staged_batches_key();
+        let activity_key = self.staged_slice_activity_key();
+        let retired_key = self.staged_slices_retired_key();
+        let catalog_error = |source| Error::Catalog { source };
+        let slices: Vec<String> = catalog
+            .sidecar_counters(&positions_key)
+            .await
+            .map_err(catalog_error)?
+            .into_iter()
+            .map(|(slice, _)| slice)
+            .collect();
+        let idle = retirement.idle(&slices);
+        if idle.is_empty() {
+            return Ok(());
+        }
+        let written: std::collections::HashMap<String, i64> = catalog
+            .sidecar_counters(&activity_key)
+            .await
+            .map_err(catalog_error)?
+            .into_iter()
+            .collect();
+        // The store's time on this writer's latest commit (its log's head):
+        // a time the store itself showed, which no stager's clock moves.
+        let store_now = catalog
+            .head_store_time(self.table_id())
+            .await
+            .map_err(catalog_error)?
+            .timestamp_millis();
+        let retired: Vec<String> = idle
+            .into_iter()
+            .filter(|slice| written.get(slice).is_none_or(|time| *time <= store_now))
+            .collect();
+        if retired.is_empty() {
+            return Ok(());
+        }
+        // Past the newest file any retired slice committed; a slice of only
+        // empty batches committed no file to refuse.
+        let mark = retired
+            .iter()
+            .filter_map(|slice| written.get(slice))
+            .max()
+            .map(|time| time.saturating_add(1));
+        let receipts = crate::catalog::CommitReceipts::default();
+        let recorded: Result<()> = receipts
+            .within(crate::catalog::with_deferred_commits(async {
+                // The mark first, so whatever prefix of these changes the
+                // record holds, no position is dropped without the mark
+                // passing its slice's files.
+                if let Some(mark) = mark {
+                    catalog
+                        .advance_sidecar_counters(
+                            &retired_key,
+                            &[(RETIRED_BEFORE.to_string(), mark)],
+                        )
+                        .await
+                        .map_err(catalog_error)?;
+                }
+                catalog
+                    .clear_sidecar_counters(&positions_key, &retired)
+                    .await
+                    .map_err(catalog_error)?;
+                catalog
+                    .clear_sidecar_counters(&activity_key, &retired)
+                    .await
+                    .map_err(catalog_error)?;
+                Ok(())
+            }))
+            .await;
+        // Committed whatever the scope buffered, even after an error in it:
+        // the mark comes first, so any prefix of it is safe to commit.
+        let flushed = receipts
+            .within(self.catalog().commit_pending_for(self.table_id()))
+            .await
+            .map_err(catalog_error);
+        recorded?;
+        flushed?;
+        retirement.forget(&retired);
+        tracing::debug!(
+            table = self.table_name(),
+            retired = retired.len(),
+            ?mark,
+            "Retired idle staged slices"
+        );
+        Ok(())
+    }
+
+    /// The object-native catalog that keeps the dataset's log.
+    fn native_catalog(&self) -> Result<&ObjectNativeCatalog> {
+        self.catalog()
+            .as_any()
+            .downcast_ref::<ObjectNativeCatalog>()
+            .ok_or_else(|| {
+                StagedAppendUnsupportedSnafu {
+                    table: self.table_name(),
+                    reason: "its metastore cannot record a batch's position with its files",
+                }
+                .build()
+            })
+    }
+
+    /// The number of the last batch of `slice` the dataset committed, `0`
+    /// for none, as its log holds it. Read by the slice's name alone, so its
+    /// cost does not grow with the slices the dataset has seen.
+    async fn staged_slice_position(&self, slice: &str) -> Result<u64> {
+        let stored = self
+            .native_catalog()?
+            .sidecar_counter(&self.staged_batches_key(), slice)
+            .await
+            .map_err(|source| Error::Catalog { source })?
+            .unwrap_or(0);
+        // A slice's position is a batch number, which is never negative.
+        Ok(u64::try_from(stored).unwrap_or(0))
+    }
+
+    /// Check a batch's partition tags before it queues: tagged files commit
+    /// with their tags only under `spec`, and only when `spec` is the table's
+    /// own key, so a scan never skips a file by a tag computed another way.
+    /// Untagged files need no key: every scan reads them.
+    ///
+    /// A tag's values are the stager's, as are the footer statistics it
+    /// declares: the writer checks their shape against the key, not that the
+    /// file's rows hold them, which would read every file at commit. Stagers
+    /// are instances of the same cluster (over cluster mTLS, its members only)
+    /// that tag each file from the rows they wrote.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StagedBatchConflict`] when `spec` is not the table's key (the
+    /// table was rebuilt with another key after the batch was staged), and
+    /// [`Error::StagedBatchRefused`] for a tagged file without a key to read
+    /// it by, or with a value count other than the key's field count.
+    fn check_partition_tags(
+        &self,
+        spec: &[PartitionSpecField],
+        files: &[StagedFile],
+        rows: u64,
+    ) -> Result<()> {
+        let table = self.table_name();
+        let mut tagged = files
+            .iter()
+            .filter_map(|file| Some((file, file.partition_values.as_ref()?)));
+        if spec.is_empty() {
+            if let Some((file, _)) = tagged.next() {
+                return StagedBatchRefusedSnafu {
+                    table,
+                    rows,
+                    reason: format!(
+                        "its file '{}' is tagged with a partition key, and the batch names none",
+                        file.name
+                    ),
+                }
+                .fail();
+            }
+            return Ok(());
+        }
+        let matches = self
+            .partition_key()
+            .is_some_and(|key| key.matches_spec(spec));
+        ensure!(
+            matches,
+            StagedBatchConflictSnafu {
+                table,
+                rows,
+                reason: "its files are tagged under a partition key other than the dataset's",
+            }
+        );
+        if let Some((file, values)) = tagged.find(|(_, values)| values.len() != spec.len()) {
+            return StagedBatchRefusedSnafu {
+                table,
+                rows,
+                reason: format!(
+                    "its file '{}' is tagged with {} partition value(s), not one per key field ({})",
+                    file.name,
+                    values.len(),
+                    spec.len()
+                ),
+            }
+            .fail();
+        }
+        Ok(())
+    }
+
+    /// `id`'s number, once `id` names a slice and a number this dataset can
+    /// record as its position.
+    fn staged_batch_number(&self, id: &StagedBatchId, rows: u64) -> Result<u64> {
+        let refused = |reason: String| {
+            StagedBatchRefusedSnafu {
+                table: self.table_name(),
+                rows,
+                reason,
+            }
+            .build()
+        };
+        if id.slice.is_empty() {
+            return Err(refused("it names no slice".to_string()));
+        }
+        if id.number == 0 || i64::try_from(id.number).is_err() {
+            return Err(refused(format!(
+                "its batch number {} is not between 1 and {}",
+                id.number,
+                i64::MAX
+            )));
+        }
+        Ok(id.number)
+    }
+
+    /// Deletes the files of the staged batch `write_key` that never committed.
+    async fn discard_staged_files(&self, write_key: &str) {
+        if let Err(error) = self.clear_staging_snapshot_dir(write_key).await {
+            tracing::debug!(
+                table = self.table_name(),
+                %error,
+                "Failed to delete the files of a staged batch that did not commit; the orphan sweep reclaims them"
+            );
+        }
+    }
+
+    /// Refuse a table whose appends cannot be staged on one instance and
+    /// committed on another: only a keyless table in the object-native
+    /// location names its files from its writers' declarations, and only a
+    /// keyless append needs no validation against the table's rows.
+    fn ensure_stages_files(&self) -> Result<()> {
+        let table = self.table_name();
+        ensure!(
+            self.data_in_object_native_location(),
+            StagedAppendUnsupportedSnafu {
+                table,
+                reason: "its data is not in the object-native location",
+            }
+        );
+        ensure!(
+            self.data_in_store(),
+            StagedAppendUnsupportedSnafu {
+                table,
+                reason: "its data files are not in a store other instances can read",
+            }
+        );
+        ensure!(
+            self.metadata().primary_key.is_empty(),
+            StagedAppendUnsupportedSnafu {
+                table,
+                reason: "it has a primary key, so each append is checked against its rows",
+            }
+        );
+        ensure!(
+            self.metadata().partition_column.is_none(),
+            StagedAppendUnsupportedSnafu {
+                table,
+                reason: "it has a partition column",
+            }
+        );
+        self.native_catalog()?;
+        Ok(())
+    }
+
+    /// Hold `files`, declared for the batch `write_key`, as this process's
+    /// uncommitted files, once they are plain data files of the table's
+    /// directory, carry statistics for the table's schema that account for
+    /// `rows`, are exactly the batch's files this process holds when it staged
+    /// the batch (`staged_here`), and are exactly what the store holds under
+    /// their names. Returns the batch's column statistics, rebuilt from its
+    /// files' and `ndv_sketches`, and when the store wrote its files (`None`
+    /// for a batch of no files). A batch with a file the store wrote before
+    /// `retired_before`, the dataset's retirement mark, is refused
+    /// ([`Self::retire_idle_staged_slices`]).
+    ///
+    /// A refusal deletes nothing. A batch staged elsewhere is held from the
+    /// declaration only after every check that needs no read, and a refusal
+    /// after that ends the hold, leaving the files as they are.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one batch's declaration, its ownership, its arrival sizes and the dataset's mark, passed through from its caller"
+    )]
+    async fn hold_staged_batch(
+        &self,
+        write_key: &str,
+        files: &[StagedFile],
+        rows: u64,
+        ndv_sketches: Option<&[u8]>,
+        staged_here: bool,
+        sizes: Option<&ArrivalSizes>,
+        retired_before: i64,
+    ) -> Result<(Arc<ColumnStatsAccumulator>, Option<WrittenSpan>)> {
+        let table = self.table_name();
+        let refused = |reason: String| {
+            StagedBatchRefusedSnafu {
+                table,
+                rows,
+                reason,
+            }
+            .build()
+        };
+        if let Some(file) = files.iter().find(|file| !is_data_file_name(&file.name)) {
+            return Err(refused(format!(
+                "its file '{}' is not a data file of the dataset's directory",
+                file.name
+            )));
+        }
+        let declared: BTreeMap<&str, u64> = files
+            .iter()
+            .map(|file| (file.name.as_str(), file.size))
+            .collect();
+        if declared.len() != files.len() {
+            return Err(refused("it declares a file twice".to_string()));
+        }
+        if (rows == 0) != files.is_empty() {
+            return Err(refused(format!(
+                "it declares {} file(s) for {rows} row(s)",
+                files.len()
+            )));
+        }
+        let mut recorded = Vec::with_capacity(files.len());
+        for file in files {
+            let Some(statistics) = &file.statistics else {
+                return Err(refused(format!(
+                    "its file '{}' carries no statistics",
+                    file.name
+                )));
+            };
+            recorded.push(statistics);
+        }
+        let declared_rows = recorded.iter().fold(0_i64, |total, statistics| {
+            total.saturating_add(statistics.rows)
+        });
+        if u64::try_from(declared_rows).ok() != Some(rows) {
+            return Err(refused(format!(
+                "its files hold {declared_rows} row(s), not the {rows} it declares"
+            )));
+        }
+        let schema = self.table_schema();
+        // Statistics recorded for another schema mean the dataset's schema
+        // changed after the batch was staged: staged again, its rows may fit.
+        if crate::stats::schema_identity(&schema)
+            .is_some_and(|identity| recorded.iter().any(|file| file.schema != identity))
+        {
+            return Err(StagedBatchConflictSnafu {
+                table,
+                rows,
+                reason: "its files' statistics are not for the dataset's current schema",
+            }
+            .build());
+        }
+        let Some(stats) =
+            ColumnStatsAccumulator::from_recorded_files(&schema, recorded, ndv_sketches)
+        else {
+            return Err(refused(
+                "its files' statistics cannot be read for the dataset's schema".to_string(),
+            ));
+        };
+        let uncommitted = self.uncommitted_files();
+        if staged_here {
+            // The files its write closed are the batch.
+            let held = uncommitted.files(write_key);
+            if held.len() != declared.len()
+                || held
+                    .iter()
+                    .any(|(name, size)| declared.get(name.as_str()) != Some(size))
+            {
+                return Err(refused(
+                    "its declared files differ from the files written for it".to_string(),
+                ));
+            }
+            let written = self
+                .check_staged_file_sizes(&declared, sizes, &refused)
+                .await?;
+            Self::check_written_after_retirement(written, retired_before, &refused)?;
+            return Ok((Arc::new(stats), written));
+        }
+        // Staged elsewhere. A write of this process that holds the key holds
+        // its own files under it: they are not this declaration's to take.
+        if uncommitted.final_key_directory(write_key).is_some() {
+            return Err(refused(
+                "its write key is held by another write of this instance".to_string(),
+            ));
+        }
+        // From now on this process holds its files, in the table's directory,
+        // so this process's orphan sweep keeps them while they commit. The
+        // hold ends if the check refuses the batch or fails, so a resend of
+        // the batch finds the key free.
+        let hold = DeclaredHold::begin(uncommitted, write_key, &self.get_current_snapshot_id());
+        for file in files {
+            uncommitted.note(
+                write_key,
+                &file.name,
+                file.size,
+                super::uncommitted_files::WrittenFileRecord {
+                    statistics: file.statistics.clone(),
+                    partition_values: file.partition_values.clone(),
+                },
+            );
+        }
+        let written = self
+            .check_staged_file_sizes(&declared, sizes, &refused)
+            .await?;
+        Self::check_written_after_retirement(written, retired_before, &refused)?;
+        hold.keep();
+        Ok((Arc::new(stats), written))
+    }
+
+    /// Read the sizes of `files`, a batch's declaration, as the store holds
+    /// them now, concurrently, before the batch queues for the write lock
+    /// ([`ArrivalSizes`]). `None` when there is nothing to read early: a table
+    /// whose data is not in a store (its files are read under the lock, as
+    /// a local removal is not counted), no files, or a file the round refuses
+    /// by its name alone, before any read.
+    async fn read_arrival_sizes(&self, files: &[StagedFile]) -> Option<ArrivalSizes> {
+        if !self.data_in_store()
+            || files.is_empty()
+            || files.iter().any(|file| !is_data_file_name(&file.name))
+        {
+            return None;
+        }
+        let started = Instant::now();
+        // Taken before any read is sent: a removal sent or ended after this
+        // moves it, and the round then reads again.
+        let generation = self.dataset_storage()?.removal_generation();
+        let mut names: Vec<String> = files.iter().map(|file| file.name.clone()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let sizes = self
+            .staged_file_sizes(names)
+            .await
+            .into_iter()
+            .filter_map(|(name, size)| Some((name, size.ok()?)))
+            .collect();
+        record_cayenne_write_phase(self.table_name(), "staged_batch_arrival_sizes", started);
+        Some(ArrivalSizes { generation, sizes })
+    }
+
+    /// Refuse, through `refused`, unless the store holds every file of
+    /// `declared` (name to size) at its declared size: as read when the batch
+    /// arrived (`arrival`), when no removal could have changed that since
+    /// ([`ArrivalSizes`]), and read now otherwise, concurrently. A file is
+    /// judged in name order either way, so a batch is answered as when its
+    /// sizes were read one by one under the lock.
+    async fn check_staged_file_sizes(
+        &self,
+        declared: &BTreeMap<&str, u64>,
+        arrival: Option<&ArrivalSizes>,
+        refused: &impl Fn(String) -> Error,
+    ) -> Result<Option<WrittenSpan>> {
+        let started = Instant::now();
+        let checked = self
+            .check_staged_file_sizes_inner(declared, arrival, refused)
+            .await;
+        record_cayenne_write_phase(self.table_name(), "staged_batch_check_sizes", started);
+        checked
+    }
+
+    /// [`Self::check_staged_file_sizes`], untimed.
+    async fn check_staged_file_sizes_inner(
+        &self,
+        declared: &BTreeMap<&str, u64>,
+        arrival: Option<&ArrivalSizes>,
+        refused: &impl Fn(String) -> Error,
+    ) -> Result<Option<WrittenSpan>> {
+        // Read now, after the batch's hold began: from then on no sweep of
+        // this process retires its files, and a removal since the arrival
+        // read moved the generation.
+        let generation = self
+            .dataset_storage()
+            .map(|storage| storage.removal_generation());
+        let arrival = arrival.filter(|arrival| Some(arrival.generation) == generation);
+        let known = |name: &str| arrival.and_then(|arrival| arrival.sizes.get(name).copied());
+        let unknown: Vec<String> = declared
+            .keys()
+            .filter(|name| known(name).is_none())
+            .map(|name| (*name).to_string())
+            .collect();
+        let mut read: BTreeMap<String, Result<Option<StoredFile>>> =
+            self.staged_file_sizes(unknown).await.into_iter().collect();
+        let mut span: Option<WrittenSpan> = None;
+        for (name, size) in declared {
+            let stored = match known(name) {
+                Some(stored) => stored,
+                None => match read.remove(*name) {
+                    Some(stored) => stored?,
+                    None => self.staged_file_size(name).await?,
+                },
+            };
+            match stored {
+                Some(stored) if stored.size == *size => {
+                    span = Some(span.map_or(
+                        WrittenSpan {
+                            oldest_ms: stored.written_ms,
+                            newest_ms: stored.written_ms,
+                        },
+                        |span| WrittenSpan {
+                            oldest_ms: span.oldest_ms.min(stored.written_ms),
+                            newest_ms: span.newest_ms.max(stored.written_ms),
+                        },
+                    ));
+                }
+                Some(stored) => {
+                    return Err(refused(format!(
+                        "its file '{name}' is {} bytes in storage, not the {size} declared",
+                        stored.size
+                    )));
+                }
+                None => {
+                    return Err(refused(format!("its file '{name}' is not in storage")));
+                }
+            }
+        }
+        Ok(span)
+    }
+
+    /// The size of each data file of `names` in storage, as
+    /// [`Self::staged_file_size`] reads it, [`SIZE_READS_IN_FLIGHT`] at a
+    /// time, in the order of `names`.
+    async fn staged_file_sizes(
+        &self,
+        names: Vec<String>,
+    ) -> Vec<(String, Result<Option<StoredFile>>)> {
+        futures::stream::iter(names)
+            .map(|name| self.named_staged_file_size(name))
+            .buffered(SIZE_READS_IN_FLIGHT)
+            .collect()
+            .await
+    }
+
+    /// [`Self::staged_file_size`] of `name`, with `name`.
+    async fn named_staged_file_size(&self, name: String) -> (String, Result<Option<StoredFile>>) {
+        let size = self.staged_file_size(&name).await;
+        (name, size)
+    }
+
+    /// The size of the data file `name` in storage and when the store wrote
+    /// it, or `None` when there is no such file. Only a table whose data is
+    /// in a store stages files ([`Self::ensure_stages_files`]).
+    async fn staged_file_size(&self, name: &str) -> Result<Option<StoredFile>> {
+        let directory = self.get_current_snapshot_id();
+        let Some(prefix) = self.data_files_prefix(&directory)? else {
+            return StagedAppendUnsupportedSnafu {
+                table: self.table_name(),
+                reason: "its data files are not in a store other instances can read",
+            }
+            .fail();
+        };
+        let config = self.require_object_store()?;
+        match config.store.head(&crate::object_child(&prefix, name)).await {
+            Ok(meta) => Ok(Some(StoredFile {
+                size: meta.size,
+                written_ms: meta.last_modified.timestamp_millis(),
+            })),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(source) => Err(Error::ObjectStore {
+                operation: "read the size of a staged data file",
+                table: self.table_name().to_string(),
+                source,
+            }),
+        }
+    }
+}
+
+/// Whether `name` is a plain data file directly in the table's directory, as
+/// a staged write closes it: one path segment, not hidden or reserved (`.` or
+/// `_` first), a `.vortex` file. Nothing else may be named by a staged batch:
+/// a staging log, another directory's object, or a path outside the table.
+fn is_data_file_name(name: &str) -> bool {
+    matches!(
+        super::orphan_sweep::placement(name),
+        super::orphan_sweep::Placement::Flat { .. }
+    ) && std::path::Path::new(name)
+        .extension()
+        .is_some_and(|extension| extension == "vortex")
+}

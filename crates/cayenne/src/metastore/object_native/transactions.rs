@@ -747,11 +747,15 @@ async fn delete_dropped_folder(
         .iter()
         .map(|meta| (meta.location.clone(), meta.size))
         .collect();
+    // The data store is no dataset's own, so its deletes count for every
+    // dataset (a staged commit then reads its files' sizes again).
+    let removal = crate::dataset_storage::note_unscoped_removal();
     let data_deleted = crate::dataset_storage::delete_in_batches(
         data_store,
         data_objects.into_iter().map(|meta| meta.location).collect(),
     )
     .await;
+    drop(removal);
     let log_deleted = crate::dataset_storage::delete_in_batches(
         store,
         log_objects.into_iter().map(|meta| meta.location).collect(),

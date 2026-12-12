@@ -7,6 +7,7 @@ mod cache;
 mod write_observer;
 pub use cache::synthetic_object_meta;
 mod deferred_projection;
+mod encode_lease;
 mod format;
 mod key_blocks;
 pub mod metrics;
@@ -25,6 +26,7 @@ pub use access_plan::{
     VortexAccessPlan, VortexAccessPlanProvider, VortexRuntimeAccessPlanProvider, exclude_by_index,
     include_by_index,
 };
+pub use encode_lease::EncodeLease;
 pub use format::DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES;
 pub use format::ProjectionPushdown;
 pub use format::ScanConcurrency;

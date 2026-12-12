@@ -555,6 +555,8 @@ struct Operation {
     task: tokio::task::JoinHandle<()>,
     arrived: mpsc::UnboundedReceiver<&'static str>,
     release: Arc<Semaphore>,
+    /// Whether a full rewrite committed, once it has ended.
+    rewrote: Arc<parking_lot::Mutex<Option<bool>>>,
 }
 impl Drop for Operation {
     fn drop(&mut self) {
@@ -575,6 +577,8 @@ impl Operation {
             })
         }));
         let action = action.to_string();
+        let rewrote = Arc::new(parking_lot::Mutex::new(None));
+        let ended = Arc::clone(&rewrote);
         let task = tokio::spawn(async move {
             match action.as_str() {
                 "SealCapture" => {
@@ -584,13 +588,11 @@ impl Operation {
                     table.checkpoint_mem_tier().await.expect("checkpoint");
                 }
                 "FullRewriteCapture" => {
-                    assert!(
-                        table
-                            .rewrite_current_snapshot_holding_bounded(None, true)
-                            .await
-                            .expect("full rewrite"),
-                        "model FullRewrite must commit"
-                    );
+                    let committed = table
+                        .rewrite_current_snapshot_holding_bounded(None, true)
+                        .await
+                        .expect("full rewrite");
+                    *ended.lock() = Some(committed);
                 }
                 _ => panic!("unknown operation {action}"),
             }
@@ -599,6 +601,7 @@ impl Operation {
             task,
             arrived,
             release,
+            rewrote,
         }
     }
     async fn at(&mut self, action: &str) {
@@ -614,6 +617,13 @@ impl Operation {
             result.is_err_and(|e| e.is_cancelled()),
             "cancel parked task"
         );
+    }
+    /// Wait for the operation to end without releasing another step.
+    async fn join(mut self) {
+        tokio::time::timeout(Duration::from_secs(30), &mut self.task)
+            .await
+            .expect("operation end timed out")
+            .expect("operation task");
     }
     async fn finish(mut self) {
         self.release.add_permits(1);
@@ -637,11 +647,33 @@ struct Counts {
     bakes_committed: usize,
     bakes_declined: usize,
 }
+/// Where a `Cancel` that directly follows a `FullRewrite` lands in the
+/// engine's rewrite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LateCancel {
+    /// Each step runs to its end before the next starts.
+    None,
+    /// The cancel lands after the rewrite found every outcome known and
+    /// before its catalog commit; the rewrite then commits.
+    AfterOutcomeCheck,
+    /// As [`Self::AfterOutcomeCheck`], and the replacement table is opened
+    /// on the catalog while the old rewrite is still paused there.
+    AfterOutcomeCheckReplacementWhilePaused,
+}
 async fn replay(
     backend: Backend,
     run: &str,
     actions: &[String],
     counts: &mut Counts,
+) -> Vec<String> {
+    replay_with(backend, run, actions, counts, LateCancel::None).await
+}
+async fn replay_with(
+    backend: Backend,
+    run: &str,
+    actions: &[String],
+    counts: &mut Counts,
+    late_cancel: LateCancel,
 ) -> Vec<String> {
     let mut failures = Vec::new();
     let mut model_actions = Vec::new();
@@ -659,6 +691,10 @@ async fn replay(
     let mut rewrite: Option<Operation> = None;
     let mut source = vec![];
     let mut redelivery = None;
+    // The cancel already ran within the rewrite before it, and the
+    // replacement it opened while the rewrite was paused, if any.
+    let mut cancelled_early = false;
+    let mut replacement: Option<Arc<CayenneTableProvider>> = None;
     for (index, action) in actions.iter().enumerate() {
         model_actions.push(action.clone());
         let expected = cayenne_metastore_model::mem_tier_steps(run, &model_actions)
@@ -712,8 +748,68 @@ async fn replay(
             "SealEnd" | "CkEnd" => {
                 operation.take().expect("operation").finish().await;
             }
+            "FullRewrite"
+                if late_cancel != LateCancel::None
+                    && actions.get(index + 1).map(String::as_str) == Some("Cancel") =>
+            {
+                // The model's `FullRewrite` then `Cancel`, as the engine can
+                // interleave them: the cancel lands between the rewrite's
+                // outcome check and its catalog commit.
+                let task = rewrite.take().expect("rewrite");
+                let old = Arc::clone(table.as_ref().expect("table"));
+                let (checked, at_check) = tokio::sync::oneshot::channel::<()>();
+                let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
+                *old.test_post_rewrite_outcome_check_hook.lock() = Some(Box::new(move || {
+                    Box::pin(async move {
+                        checked.send(()).expect("driver alive");
+                        resumed.await.expect("driver resumes the rewrite");
+                    })
+                }));
+                task.release.add_permits(1);
+                tokio::time::timeout(Duration::from_secs(30), at_check)
+                    .await
+                    .expect("the rewrite reaches its outcome check")
+                    .expect("the rewrite passed its outcome check");
+                operation
+                    .take()
+                    .expect("a seal or checkpoint in progress")
+                    .cancel()
+                    .await;
+                assert!(
+                    old.refuses_work_until_reload(),
+                    "{label}: the cancel left the old table's outcome known"
+                );
+                cancelled_early = true;
+                if late_cancel == LateCancel::AfterOutcomeCheckReplacementWhilePaused {
+                    let opened = open(&disk, Arc::clone(catalog.as_ref().expect("catalog"))).await;
+                    replacement = Some(opened);
+                }
+                resume.send(()).expect("rewrite alive");
+                let committed = Arc::clone(&task.rewrote);
+                task.join().await;
+                assert_eq!(
+                    *committed.lock(),
+                    Some(true),
+                    "{label}: a rewrite past its outcome check commits"
+                );
+                if let Some(opened) = &replacement {
+                    // The replacement loaded the snapshot the rewrite replaced.
+                    assert_ne!(
+                        opened.get_current_snapshot_id(),
+                        old.get_current_snapshot_id(),
+                        "{label}: the replacement opened after the old rewrite committed"
+                    );
+                }
+            }
             "FullRewrite" => {
-                rewrite.take().expect("rewrite").finish().await;
+                let task = rewrite.take().expect("rewrite");
+                let committed = Arc::clone(&task.rewrote);
+                task.finish().await;
+                assert_eq!(
+                    *committed.lock(),
+                    Some(true),
+                    "{label}: model FullRewrite must commit"
+                );
             }
             "Flush" => {
                 let t = table.as_ref().expect("table");
@@ -745,6 +841,10 @@ async fn replay(
                 }
             }
             "Crash" => {
+                // A crash stops every task at once: the reopen a cancelled
+                // operation would ask for, which commits what the table
+                // buffered, never runs.
+                table.as_ref().expect("table").test_hold_reopen_requests();
                 if let Some(task) = operation.take() {
                     task.cancel().await;
                 }
@@ -755,6 +855,51 @@ async fn replay(
                 table.take();
                 catalog.take();
                 ack.epochs.lock().clear();
+            }
+            "Cancel" => {
+                // The seal or checkpoint stops while the process runs on. Its
+                // outcome is unknown, so the table asks to be reopened, which
+                // commits what it buffered; the runtime then reloads the
+                // dataset on the same catalog, and the source replays from its
+                // last acknowledged position.
+                if cancelled_early {
+                    cancelled_early = false;
+                } else {
+                    operation
+                        .take()
+                        .expect("a seal or checkpoint in progress")
+                        .cancel()
+                        .await;
+                }
+                let old = table.take().expect("table");
+                tokio::time::timeout(Duration::from_secs(30), old.test_wait_for_reopen_request())
+                    .await
+                    .expect("the reopen request ends");
+                assert!(
+                    old.refuses_work_until_reload(),
+                    "{label}: the cancelled operation left the table's outcome known, so it asks for no reload"
+                );
+                // A full rewrite in flight on the old table ends without
+                // committing: the cancel left the old table's outcome unknown.
+                if let Some(task) = rewrite.take() {
+                    let committed = Arc::clone(&task.rewrote);
+                    task.finish().await;
+                    assert_eq!(
+                        *committed.lock(),
+                        Some(false),
+                        "{label}: the old table's full rewrite committed after the cancel"
+                    );
+                }
+                old.quiesce().await;
+                drop(old);
+                ack.epochs.lock().clear();
+                let reopened = match replacement.take() {
+                    Some(opened) => opened,
+                    None => open(&disk, Arc::clone(catalog.as_ref().expect("catalog"))).await,
+                };
+                reopened.install_slot_advancer(Arc::clone(&ack) as Arc<dyn SlotAdvancer>);
+                table = Some(reopened);
+                redelivery = (ack.position() < source.len()).then_some(ack.position());
             }
             "Recover" => {
                 catalog = Some(disk.catalog(false).await);
@@ -784,7 +929,10 @@ async fn replay(
         model_high = expected.sequence_high_water;
         // available also excludes incomplete source redelivery; live_rows is still
         // defined there, so check every prefix except an outstanding Crash.
-        if let Some(table) = &table {
+        if cancelled_early {
+            // The cancel already landed: the old table refuses queries until
+            // it reloads, and the next step reads its replacement.
+        } else if let Some(table) = &table {
             counts.live += 1;
             compare(
                 &mut failures,
@@ -995,6 +1143,19 @@ async fn mem_tier_model_replay_control_capture_reservation() {
     .await;
 }
 
+/// A seal or checkpoint is cancelled after it staged its changes, and the table
+/// reloads. Unless the reload first commits what the table buffered, a later
+/// commit carries the cancelled changes into a catalog the reloaded table did
+/// not read, and the source is acknowledged past rows a restart cannot
+/// recover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mem_tier_model_replay_control_cancel_flush() {
+    control_witness(include_str!(
+        "../../../../tests/traces/mem-tier-cancel-no-flush.jsonl"
+    ))
+    .await;
+}
+
 /// A bake prunes a key's delete from the in-memory index while its delete vector
 /// stays in the catalog; the key is upserted again with no delete of its own, and
 /// a second bake folds that row. The second bake's tag must stay at or above the
@@ -1064,6 +1225,115 @@ async fn mem_tier_model_replay_bake_after_two_seals() {
         assert!(
             failures.is_empty(),
             "{backend:?}: {} divergences (traces printed above)",
+            failures.len()
+        );
+    }
+}
+
+/// A checkpoint cancelled at its stage step while a full rewrite of the same
+/// table is between its capture and its commit: the table reloads, and the
+/// old table's rewrite ends without committing, so it cannot fold away what
+/// the reloaded table and the replayed source wrote. The engine and the
+/// model must agree on every read along the trace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mem_tier_model_replay_cancel_during_full_rewrite() {
+    let actions: Vec<String> = [
+        "FullRewriteCapture",
+        "Upsert(0, 10)",
+        "Upsert(1, 11)",
+        "CkCapture",
+        "CkPrecompute",
+        "CkStage",
+        "Cancel",
+        "Upsert(0, 10)",
+        "Upsert(1, 11)",
+        "Flush",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let model = cayenne_metastore_model::mem_tier_steps("mem-tier-seal-delete-only", &actions)
+        .expect("enabled model trace");
+    let last = model.last().expect("step");
+    assert_eq!(
+        last.live_rows,
+        vec![(0, 10), (1, 11)],
+        "the model reads the source's rows"
+    );
+    let mut counts = Counts::default();
+    let failures = replay(
+        Backend::Object,
+        "mem-tier-seal-delete-only",
+        &actions,
+        &mut counts,
+    )
+    .await;
+    eprintln!("cancel during a full rewrite {counts:?}");
+    assert_eq!(counts.live, actions.len(), "every step read the live table");
+    assert!(
+        failures.is_empty(),
+        "{} divergences (traces printed above)",
+        failures.len()
+    );
+}
+
+/// A checkpoint cancelled at its stage step after a full rewrite of the same
+/// table found every outcome known and before the rewrite's catalog commit:
+/// the rewrite commits, which is the model's `FullRewrite` then `Cancel`.
+/// Also with the replacement table opened while the old rewrite is paused
+/// there. The engine and the model must agree on every live read and on the
+/// recovered rows and catalog along the trace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mem_tier_model_replay_cancel_after_the_rewrites_outcome_check() {
+    let actions: Vec<String> = [
+        "FullRewriteCapture",
+        "Upsert(0, 10)",
+        "Upsert(1, 11)",
+        "CkCapture",
+        "CkPrecompute",
+        "CkStage",
+        "FullRewrite",
+        "Cancel",
+        "Upsert(0, 10)",
+        "Upsert(1, 11)",
+        "Flush",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let model = cayenne_metastore_model::mem_tier_steps("mem-tier-seal-delete-only", &actions)
+        .expect("enabled model trace");
+    assert_eq!(
+        model.last().expect("step").live_rows,
+        vec![(0, 10), (1, 11)],
+        "the model reads the source's rows"
+    );
+    for late_cancel in [
+        LateCancel::None,
+        LateCancel::AfterOutcomeCheck,
+        LateCancel::AfterOutcomeCheckReplacementWhilePaused,
+    ] {
+        let mut counts = Counts::default();
+        let failures = replay_with(
+            Backend::Object,
+            "mem-tier-seal-delete-only",
+            &actions,
+            &mut counts,
+            late_cancel,
+        )
+        .await;
+        eprintln!("cancel after the rewrite's outcome check {late_cancel:?} {counts:?}");
+        // Under a late cancel the old table refuses the read between the
+        // rewrite and the cancel.
+        let refused = usize::from(late_cancel != LateCancel::None);
+        assert_eq!(
+            counts.live,
+            actions.len() - refused,
+            "{late_cancel:?}: every other step read the live table"
+        );
+        assert!(
+            failures.is_empty(),
+            "{late_cancel:?}: {} divergences (traces printed above)",
             failures.len()
         );
     }

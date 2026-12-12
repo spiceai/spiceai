@@ -30,6 +30,7 @@ use ballista_core::serde::protobuf::scheduler_grpc_server::SchedulerGrpcServer;
 use governor::RateLimiter;
 use runtime_auth::layer::flight::BasicAuthLayer;
 use runtime_proto::cluster_service_server::ClusterServiceServer;
+use runtime_proto::publisher_service_server::PublisherServiceServer;
 use runtime_tls::flight_incoming::tls_incoming;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -230,6 +231,97 @@ pub async fn start_internal_cluster_server(
     tracing::debug!("Spice Runtime internal cluster server stopped");
 
     Ok(())
+}
+
+/// Serves `PublisherService` on the internal port (`--node-bind-address`): the
+/// staged batches other instances send the datasets this instance publishes.
+/// A server with `runtime.params.cayenne_vnext: enabled` that shares
+/// `runtime.state.location` serves it over cluster mTLS, or in plaintext
+/// under `--allow-insecure-connections` without it
+/// ([`crate::staged_ingest::serves_publisher`]); it refuses to start
+/// otherwise. Never served on a public port.
+pub async fn start_internal_publisher_server(
+    rt: Arc<Runtime>,
+    shutdown_signal: CancellationToken,
+) -> ClusterServerResult<()> {
+    let cluster = &rt.df.cluster_config;
+    if !rt.serves_publisher() {
+        return Err(Error::InsecureConfiguration {
+            message: "the internal publisher port is served only by a server with `runtime.params.cayenne_vnext: enabled` that shares `runtime.state.location`, run with cluster mTLS or --allow-insecure-connections".to_string(),
+        });
+    }
+    let bind_address = cluster.node_bind_address();
+    let listener = bind_cluster_listener(bind_address).await?;
+    if cluster.tls_enabled() {
+        tracing::info!(
+            "Serving staged batches from other instances over cluster mTLS on internal port {bind_address}"
+        );
+        if rt.publisher_endpoint().is_none() {
+            tracing::warn!(
+                "{}",
+                crate::staged_ingest::unnamed_publisher_message(
+                    bind_address,
+                    cluster.node_advertise_address()
+                )
+            );
+        }
+    } else {
+        tracing::warn!(
+            "Serving staged batches from other instances in plaintext on internal port {bind_address}, because `--allow-insecure-connections` is set. Use it only on a trusted network, and do not expose this port publicly."
+        );
+    }
+    serve_publisher(Arc::clone(&rt.df), listener, shutdown_signal).await?;
+    tracing::debug!("Spice Runtime internal publisher server stopped");
+    Ok(())
+}
+
+/// Serves `PublisherService` on `listener` until `shutdown_signal`: over
+/// cluster mTLS when `df`'s cluster configuration has it (a client must
+/// present a certificate the cluster CA signed), else in plaintext, behind
+/// [`ClusterConnectionGate`], which admits a request only under
+/// `--allow-insecure-connections`.
+pub(crate) async fn serve_publisher(
+    df: Arc<crate::datafusion::DataFusion>,
+    listener: TcpListener,
+    shutdown_signal: CancellationToken,
+) -> ClusterServerResult<()> {
+    let address = listener
+        .local_addr()
+        .map(|address| address.to_string())
+        .unwrap_or_default();
+    let server_config = df.cluster_config.cluster_server_config();
+    let server = internal_cluster_server(
+        server_config.is_some(),
+        df.cluster_config.allow_insecure_connections(),
+    )
+    .add_service(
+        PublisherServiceServer::new(crate::staged_ingest::Publisher::new(Arc::clone(&df)))
+            .max_decoding_message_size(crate::staged_ingest::PUBLISHER_MAX_DECODING_MESSAGE_SIZE),
+    );
+    let result = match server_config {
+        Some(server_config) => {
+            server
+                .serve_with_incoming_shutdown(
+                    tls_incoming(listener, server_config),
+                    shutdown_signal.cancelled(),
+                )
+                .await
+        }
+        None => {
+            server
+                .serve_with_incoming_shutdown(
+                    tokio_stream::wrappers::TcpListenerStream::new(listener),
+                    shutdown_signal.cancelled(),
+                )
+                .await
+        }
+    };
+    result.map_err(|e| {
+        if is_address_in_use_error(&e) {
+            return Error::AddressAlreadyInUse { addr: address };
+        }
+        Error::UnableToStartClusterServer { source: e }
+    })
 }
 
 /// The largest message the scheduler's cluster port accepts. Executors send the

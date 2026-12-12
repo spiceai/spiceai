@@ -395,6 +395,7 @@ impl SnapshotManager {
             Role::Standby {
                 holder,
                 lease_duration,
+                ..
             } => match previous {
                 Some(RoleKind::Holder) => {
                     tracing::warn!(

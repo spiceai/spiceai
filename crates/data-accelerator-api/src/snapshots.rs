@@ -346,9 +346,9 @@ pub async fn snapshot_before_recreate(
         Arc::clone(&schema)
     };
 
-    // Create a mutex just for this one-off snapshot; no other operations are concurrent at init time.
-    let mutex = Arc::new(tokio::sync::Mutex::new(()));
-    let lock_guard = mutex.lock_owned().await;
+    // A lock just for this one-off snapshot; no other operations are concurrent at init time.
+    let lock = Arc::new(tokio::sync::RwLock::new(()));
+    let lock_guard = lock.write_owned().await;
 
     match manager
         .create_snapshot(&snapshot_schema, lock_guard, None, None, ForceCreate(true))

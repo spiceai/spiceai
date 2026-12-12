@@ -51,7 +51,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::OwnedRwLockWriteGuard;
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
@@ -1039,7 +1039,7 @@ pub struct ForceCreate(pub bool);
 /// What a snapshot holds until the acceleration is copied or archived: the
 /// accelerator write lock, and optionally an engine guard such as a Cayenne pin.
 pub struct SnapshotLockGuard {
-    _write: OwnedMutexGuard<()>,
+    _write: Box<dyn Send>,
     _engine: Option<Box<dyn Send>>,
 }
 
@@ -1054,10 +1054,19 @@ impl SnapshotLockGuard {
     }
 }
 
-impl From<OwnedMutexGuard<()>> for SnapshotLockGuard {
-    fn from(write: OwnedMutexGuard<()>) -> Self {
+impl From<OwnedRwLockWriteGuard<()>> for SnapshotLockGuard {
+    fn from(write: OwnedRwLockWriteGuard<()>) -> Self {
         Self {
-            _write: write,
+            _write: Box::new(write),
+            _engine: None,
+        }
+    }
+}
+
+impl From<tokio::sync::OwnedMutexGuard<()>> for SnapshotLockGuard {
+    fn from(write: tokio::sync::OwnedMutexGuard<()>) -> Self {
+        Self {
+            _write: Box::new(write),
             _engine: None,
         }
     }
