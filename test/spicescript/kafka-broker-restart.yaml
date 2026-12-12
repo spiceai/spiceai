@@ -1,0 +1,94 @@
+name: kafka-broker-restart
+duration: 55s
+description: >
+  A Kafka append dataset survives its broker being down or restarting: a
+  dataset whose broker refuses connections when spiced starts loads once the
+  broker is back, without a restart of spiced, and messages produced while the
+  broker restarts twice under a steady writer are each appended exactly once,
+  with no gap, after the consumer reconnects.
+
+sources:
+  src: { kind: kafka }
+  ref: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: kafka-broker-restart
+  datasets:
+    - from: '${sources.src.from_prefix}t${sources.src.from_suffix}'
+      name: t
+      params: ${sources.src.table_params}
+      # No primary key: a message read twice shows as a duplicate row.
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+defaults:
+  expect: { oracle: ref }
+
+steps:
+  - generate:
+      src:
+        table: t
+        rows: 1000
+        seed: 3
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: v, int: [0, 1000000] }
+    mirror: ref
+
+  # The broker refuses connections when spiced starts. The dataset must wait
+  # for it, not fail its load.
+  - stop-source: src
+  - start: { wait: false }
+  - sleep: 5s
+  - start-source: src
+  - wait-ready: { timeout: 60s }
+  - query: SELECT * FROM t
+    eventually: 60s
+
+  # A writer produces one keyed message per round. Its id is one more than the
+  # number of messages on the topic (the 1000 above count), so a round that
+  # fails while the broker is down leaves no gap and a round never repeats an
+  # id, whether or not the round before it saw its acknowledgement.
+  - background:
+      id: writer
+      every: 200ms
+      source-exec:
+        src: >-
+          set -e;
+          n=$(rpk topic describe ${sources.src.namespace}_t -p
+          | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "HIGH-WATERMARK") c = i; next } { s += $c } END { if (!c) exit 1; print s }');
+          printf '%s\t{"id": %s, "v": %s}\n' $((n + 1)) $((n + 1)) $((n + 1))
+          | rpk topic produce ${sources.src.namespace}_t -f '%k\t%v\n' --delivery-timeout 30s
+  - sleep: 3s
+  - stop-source: src
+  - sleep: 3s
+  - start-source: src
+  - sleep: 3s
+  - stop-source: src
+  - sleep: 3s
+  - start-source: src
+  - sleep: 3s
+  - stop-background: { id: writer, allow: ['.'] }
+  # One more message on each partition, after every writer round: once all
+  # three are read, every message before them on their partitions is too.
+  - source-exec:
+      src: >-
+        for p in 0 1 2; do
+          echo "{\"id\": $((999000 + p)), \"v\": 0}" | rpk topic produce ${sources.src.namespace}_t -p $p -k $((999000 + p));
+        done
+
+  # spiced is not restarted: the running consumer must deliver every message.
+  - query: SELECT count(*) AS n FROM t WHERE id >= 999000
+    expect: { rows: [['3']] }
+    eventually: 60s
+  - query: SELECT * FROM t WHERE id <= 1000
+  - query: SELECT count(*) - count(DISTINCT id) AS duplicates FROM t
+    expect: { rows: [['0']] }
+  # Writer ids are 1001..1000+R; a dropped message leaves a gap below the
+  # largest id.
+  - query: SELECT max(id) - 1000 - count(*) AS missing FROM t WHERE id > 1000 AND id < 999000
+    expect: { rows: [['0']] }
+  - query: SELECT count(*) >= 20 AS enough_written FROM t WHERE id > 1000 AND id < 999000
+    expect: { rows: [['true']] }
