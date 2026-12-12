@@ -255,16 +255,29 @@ async fn merge_and_observe(
 
 /// While releases wait, exactly one task drains them: the queue says so, and
 /// a later retirement queues behind that task instead of starting another.
-fn assert_one_task_drains(provider: &CayenneTableProvider) {
-    let releases = provider.retired_releases.lock();
-    assert!(
-        !releases.waiting.is_empty(),
-        "precondition: a release is waiting"
-    );
-    assert!(
-        releases.draining,
-        "a task drains the queue while releases wait in it"
-    );
+///
+/// Waits for the release to be queued first: the merge's own sweep may have
+/// observed the retirement on another thread, and it queues the release just
+/// after it starts the files' timers.
+async fn assert_one_task_drains(provider: &CayenneTableProvider) {
+    let deadline = Instant::now() + RELEASE_DEADLINE;
+    loop {
+        {
+            let releases = provider.retired_releases.lock();
+            if !releases.waiting.is_empty() {
+                assert!(
+                    releases.draining,
+                    "a task drains the queue while releases wait in it"
+                );
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "precondition: a release is queued within {RELEASE_DEADLINE:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn cached_for(paths: &HashSet<ObjectStorePath>) -> usize {
@@ -330,7 +343,7 @@ async fn a_running_scan_holds_the_release_of_files_it_may_read() {
     );
 
     let retired = merge_and_observe(&provider, &root).await;
-    assert_one_task_drains(&provider);
+    assert_one_task_drains(&provider).await;
     let before = cached_for(&retired).await;
     assert!(
         before > 0,
@@ -368,7 +381,7 @@ async fn a_cached_scan_view_holds_the_release_of_files_it_lists() {
     );
 
     let retired = merge_and_observe(&provider, &root).await;
-    assert_one_task_drains(&provider);
+    assert_one_task_drains(&provider).await;
     let before = cached_for(&retired).await;
     assert!(
         before > 0,
@@ -463,5 +476,69 @@ async fn a_release_is_made_at_its_deadline_when_the_fence_is_never_free() {
         provider.stale_scans_running(),
         "precondition: the view cached before the merge holds every release whose boundary is fixed"
     );
+    let before = cached_for(&retired).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        cached_for(&retired).await,
+        before,
+        "nothing is released before the deadline"
+    );
     wait_for_release(&retired, "after the deadline, with the fence never free").await;
+}
+
+/// Holds the listing fence shared without a gap, the way overlapping scan
+/// captures do: each new guard is taken before the previous one is let go,
+/// so `try_write` never finds the fence free. A writer waiting for the fence
+/// makes the next `try_read` fail, and then the guard is let go, so a waiting
+/// writer gets its turn, as it would between real captures.
+fn hold_fence_with_overlapping_reads(
+    fence: Arc<tokio::sync::RwLock<()>>,
+    stop: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut held = Arc::clone(&fence).read_owned().await;
+        while !stop.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if let Ok(next) = Arc::clone(&fence).try_read_owned() {
+                held = next;
+            } else {
+                drop(held);
+                held = Arc::clone(&fence).read_owned().await;
+            }
+        }
+    })
+}
+
+/// While scan captures overlap so the listing fence is never free to try,
+/// the queue waits for it, fixes the release's pin boundary, and releases the
+/// files once nothing pins a retired snapshot: long before the deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_waits_for_the_fence_while_captures_overlap() {
+    let provider = create("fence_wait").await;
+    let root = write_and_warm(&provider).await;
+    // No pin is left to hold the release once its boundary is fixed.
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let stop = Arc::new(AtomicBool::new(false));
+    let captures =
+        hold_fence_with_overlapping_reads(Arc::clone(&provider.listing_fence), Arc::clone(&stop));
+    let retired = merge_and_observe(&provider, &root).await;
+    let before = cached_for(&retired).await;
+    assert!(
+        before > 0,
+        "precondition: the retired files have cached segments"
+    );
+    assert!(
+        !provider.stale_scans_running(),
+        "precondition: no pin holds the release"
+    );
+    // Trying alone never gets the fence while the captures overlap.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        cached_for(&retired).await,
+        before,
+        "precondition: the queue has not taken the fence by trying"
+    );
+    wait_for_release(&retired, "with captures overlapping").await;
+    stop.store(true, Ordering::Release);
+    captures.await.expect("the overlapping captures end");
 }

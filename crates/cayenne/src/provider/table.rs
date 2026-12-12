@@ -4849,6 +4849,11 @@ struct IndexRunCovers {
 struct RetiredReleases {
     waiting: Vec<RetiredRelease>,
     draining: bool,
+    /// When the queue's check may next wait for the listing fence, and how
+    /// long it backs off after a wait that timed out: see
+    /// [`CayenneTableProvider::pin_boundary_wanted`].
+    next_fence_wait: Option<Instant>,
+    fence_wait_backoff: Duration,
 }
 
 /// Owned by the task draining [`RetiredReleases`]: clears `draining` if the
@@ -13274,6 +13279,9 @@ impl CayenneTableProvider {
     const PIN_BOUNDARY_TRY_FOR: Duration = Duration::from_secs(10);
     /// The longest the queue's check waits for the listing fence.
     const PIN_BOUNDARY_FENCE_WAIT: Duration = Duration::from_millis(100);
+    /// The longest the queue's check backs off between waits for the listing
+    /// fence that time out.
+    const PIN_BOUNDARY_WAIT_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
     /// Whether a live scan pin names a snapshot that is neither current nor
     /// protected now (see [`Self::oldest_stale_scan_pin`]).
@@ -13394,12 +13402,16 @@ impl CayenneTableProvider {
                 let fence = match table.pin_boundary_wanted() {
                     None => None,
                     Some(PinBoundaryWait::Try) => table.listing_fence.try_write().ok(),
-                    Some(PinBoundaryWait::Wait) => tokio::time::timeout(
-                        Self::PIN_BOUNDARY_FENCE_WAIT,
-                        table.listing_fence.write(),
-                    )
-                    .await
-                    .ok(),
+                    Some(PinBoundaryWait::Wait) => {
+                        let fence = tokio::time::timeout(
+                            Self::PIN_BOUNDARY_FENCE_WAIT,
+                            table.listing_fence.write(),
+                        )
+                        .await
+                        .ok();
+                        table.fence_wait_finished(fence.is_some());
+                        fence
+                    }
                 };
                 let due = table.take_due_releases(fence.is_some());
                 drop(fence);
@@ -13500,25 +13512,44 @@ impl CayenneTableProvider {
     /// listing fence for it: try it, or, once a release has waited
     /// [`Self::PIN_BOUNDARY_TRY_FOR`] for a turn that continuous scan captures
     /// keep taking, wait for it up to [`Self::PIN_BOUNDARY_FENCE_WAIT`], as a
-    /// compaction's publish waits for it.
+    /// compaction's publish waits for it. A waiting writer holds back scans
+    /// that would start capturing meanwhile, so after a wait that timed out
+    /// the check only tries again, until a backoff that doubles with each
+    /// timeout, up to [`Self::PIN_BOUNDARY_WAIT_BACKOFF_MAX`], has passed.
     fn pin_boundary_wanted(&self) -> Option<PinBoundaryWait> {
         let releases = self.retired_releases.lock();
         let now = Instant::now();
+        let may_wait = releases.next_fence_wait.is_none_or(|at| now >= at);
         let mut wanted = None;
         for waiting in releases
             .waiting
             .iter()
             .filter(|waiting| waiting.first_later_pin.is_none())
         {
-            let waited = now.duration_since(waiting.queued_at);
-            if waited >= Self::PIN_BOUNDARY_TRY_FOR {
+            let queued_for = now.duration_since(waiting.queued_at);
+            if may_wait && queued_for >= Self::PIN_BOUNDARY_TRY_FOR {
                 return Some(PinBoundaryWait::Wait);
             }
-            if waited >= Self::OLD_SCAN_POLL {
+            if queued_for >= Self::OLD_SCAN_POLL {
                 wanted = Some(PinBoundaryWait::Try);
             }
         }
         wanted
+    }
+
+    /// Record how a wait for the listing fence ended: a timeout doubles the
+    /// backoff before the next wait, and taking the fence resets it.
+    fn fence_wait_finished(&self, took_fence: bool) {
+        let mut releases = self.retired_releases.lock();
+        if took_fence {
+            releases.next_fence_wait = None;
+            releases.fence_wait_backoff = Duration::ZERO;
+        } else {
+            let backoff = (releases.fence_wait_backoff * 2)
+                .clamp(Self::OLD_SCAN_POLL, Self::PIN_BOUNDARY_WAIT_BACKOFF_MAX);
+            releases.fence_wait_backoff = backoff;
+            releases.next_fence_wait = Some(Instant::now() + backoff);
+        }
     }
 
     /// The place the next scan pin will take, and the place of the oldest
