@@ -178,8 +178,57 @@ pub fn register_segment_cache_metrics() {
     // them registers OpenTelemetry callbacks that outlive the returned handles,
     // so constructing a second set and then discarding it would leave duplicate
     // callbacks emitting the same series.
-    PROCESS_METRICS
-        .get_or_init(|| SegmentCacheMetrics::register(&global::meter("cayenne_segment_cache")));
+    PROCESS_METRICS.get_or_init(|| {
+        spawn_housekeeping();
+        SegmentCacheMetrics::register(&global::meter("cayenne_segment_cache"))
+    });
+}
+
+/// How often every live cache applies the inserts, reads and removals it has
+/// buffered.
+const HOUSEKEEPING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Apply each live cache's buffered work every [`HOUSEKEEPING_INTERVAL`].
+///
+/// The cache updates its entry count and weight only when a later operation on
+/// it applies its buffered work or a retirement forces it. A cache that goes
+/// quiet after a burst of inserts or removals would otherwise report the counts
+/// it had before the burst for as long as it stays quiet, which can be
+/// indefinitely. Only the metrics read those counts, so this starts when they
+/// are registered, on the runtime registering them, and ends with that
+/// runtime; without metrics nothing reads them.
+fn spawn_housekeeping() {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async {
+        let mut ticks = tokio::time::interval(HOUSEKEEPING_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            for cache in live_caches() {
+                cache.run_pending_tasks().await;
+            }
+        }
+    });
+}
+
+/// How many segments every live cache holds for paths `matches` accepts,
+/// after applying each cache's buffered work. For tests that check when a
+/// table releases a file's segments; it walks every cache, so nothing on a
+/// query path calls it.
+#[doc(hidden)]
+pub async fn cached_segment_count(matches: impl Fn(&Path) -> bool) -> usize {
+    let mut count = 0;
+    for cache in live_caches() {
+        cache.run_pending_tasks().await;
+        count += cache
+            .cache
+            .iter()
+            .filter(|(key, _)| matches(key.1.as_ref()))
+            .count();
+    }
+    count
 }
 
 /// The installed process-wide cache, if one is installed.
@@ -488,10 +537,11 @@ impl SharedSegmentCache {
         // A [`RetirementGuard`] owns the registrations, so a retirement tracks a
         // path only while it is retiring it however this call ends. Every
         // `await` below is a cancellation point, and the entry a drop at one of
-        // them would otherwise strand is permanent in practice: the path was
-        // just retired and unlinked, so nothing reopens it to replace the
-        // expired weak. Making cache residency follow logical reachability
-        // instead is spiceai/spiceai#12962.
+        // them would otherwise strand can be permanent: a retired path may
+        // never be opened again to replace the expired weak (a scan that
+        // started before the retirement can still open it, and that opener
+        // gets a fresh state of its own). Making cache residency follow
+        // logical reachability instead is spiceai/spiceai#12962.
         let mut retiring: Vec<&Path> = Vec::new();
         let mut states: Vec<Arc<PathCacheState>> = Vec::new();
         for path in &paths {
@@ -513,7 +563,8 @@ impl SharedSegmentCache {
             // that inserts into a retired path removes its own entry once the
             // insert lands (see `put`), so a straggler leaves nothing behind
             // even when it finishes after the enumeration below. Reads are
-            // unaffected either way — every caller has already deleted the file.
+            // unaffected either way: no snapshot a new scan plans from reads
+            // the file, and a cache entry only ever holds the file's bytes.
             let stalled: Vec<&Path> = retiring
                 .iter()
                 .zip(&registrations.states)
@@ -605,8 +656,8 @@ impl SharedSegmentCache {
         // the two arms on the one exit the success path takes. An opener that
         // dropped while this call held its state could not unregister it —
         // `PathSegmentCache::drop` saw the extra strong reference — so the
-        // cleanup has to run whichever way this ends, the paths here being
-        // unique per snapshot and so never revisited.
+        // cleanup has to run whichever way this ends, since a retired path may
+        // never be opened again to replace the expired weak.
         if !keys.is_empty() {
             for key in &keys {
                 self.cache.invalidate(key).await;
@@ -705,9 +756,9 @@ fn drain_gave_up_warning(stalled: &[&Path]) -> String {
         "Gave up after {timeout_secs}s waiting for in-flight cache writes on {stalled_paths} \
          retiring file(s) of the Cayenne-accelerated data — {paths} — so their segments stay \
          cached past the retirement: a write that finishes clears its own entry, but one cancelled \
-         after inserting leaves the segment until capacity eviction. Queries are unaffected because \
-         those files are already deleted. Writes this slow mean the host cannot keep up with the \
-         work already queued on it. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+         after inserting leaves the segment until capacity eviction. Query results are unaffected \
+         because the table no longer reads those files. Writes this slow mean the host cannot keep \
+         up with the work already queued on it. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
         timeout_secs = ACTIVE_PUT_DRAIN_TIMEOUT.as_secs(),
         stalled_paths = stalled.len(),
         paths = describe_paths(stalled),
@@ -961,6 +1012,14 @@ mod tests {
         assert!(
             warning.contains("https://spiceai.org/docs/"),
             "an operator reading this needs somewhere to go: {warning}"
+        );
+        // Cayenne releases a file's segments when it retires the file, while
+        // the retention still keeps the file for scans already running, so
+        // the warning must not tell the operator those files are gone.
+        assert!(
+            warning.contains("the table no longer reads those files")
+                && !warning.contains("deleted"),
+            "the retiring files may still exist: {warning}"
         );
         assert_eq!(
             warning.lines().count(),
@@ -2199,8 +2258,8 @@ mod tests {
     ///
     /// Every `await` between registering the states and releasing them is a
     /// cancellation point, and the entry a drop strands is permanent in
-    /// practice: the path has just been unlinked, so nothing reopens it to
-    /// replace the expired weak, and compaction retires in batches.
+    /// practice: a retired path may never be opened again to replace the
+    /// expired weak, and compaction retires in batches.
     ///
     /// The subject is a path nothing has ever opened. Its only registration is
     /// the one this retirement makes, so its removal cannot be attributed to an

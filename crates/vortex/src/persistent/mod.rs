@@ -38,7 +38,7 @@ pub use format::file_with_footer_bounds_for_pruning;
 pub use format::footer_statistics;
 pub use format::singleton_distinct_count;
 pub use segment_cache::{
-    install_process_segment_cache, process_segment_cache_capacity_bytes,
+    cached_segment_count, install_process_segment_cache, process_segment_cache_capacity_bytes,
     register_segment_cache_metrics,
 };
 pub use sink::MAX_REPORTED_PARTITION_KEY_BYTES;

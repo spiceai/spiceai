@@ -283,10 +283,12 @@ impl Writer {
             if_none_match: self.state.version.e_tag.clone(),
             ..object_store::GetOptions::default()
         };
-        let result = match self
-            .store
-            .get_opts(&self.prefix.clone().join("head"), options)
-            .await
+        let result = match crate::immutable::get_durable_opts(
+            self.store.as_ref(),
+            &self.prefix.clone().join("head"),
+            options,
+        )
+        .await
         {
             Ok(result) => result,
             Err(object_store::Error::NotModified { .. }) => return Ok(None),
@@ -913,12 +915,12 @@ pub async fn head_generation(store: &dyn ObjectStore, prefix: &Path) -> Result<O
     }
 }
 async fn read_head(store: &dyn ObjectStore, prefix: &Path) -> Result<HeadState> {
-    let result = store.get(&prefix.clone().join("head")).await?;
+    let result = crate::immutable::get_durable(store, &prefix.clone().join("head")).await?;
     decode_head(result).await
 }
 /// The head and its store time (`LastModified`, Unix milliseconds).
 async fn read_head_at(store: &dyn ObjectStore, prefix: &Path) -> Result<(HeadState, u64)> {
-    let result = store.get(&prefix.clone().join("head")).await?;
+    let result = crate::immutable::get_durable(store, &prefix.clone().join("head")).await?;
     let modified = u64::try_from(result.meta.last_modified.timestamp_millis()).unwrap_or_default();
     Ok((decode_head(result).await?, modified))
 }
@@ -933,22 +935,12 @@ async fn decode_head(result: object_store::GetResult) -> Result<HeadState> {
     Ok(HeadState { head, version })
 }
 async fn immutable(store: &dyn ObjectStore, path: &Path, bytes: Bytes) -> Result<()> {
-    match conditional_put(store, path, bytes.clone().into(), &Expected::Absent).await {
-        Ok(_) => Ok(()),
-        Err(error) => {
-            // Even a transport error may mean the create landed.
-            match store.get(path).await {
-                Ok(result) => {
-                    if result.bytes().await? == bytes {
-                        Ok(())
-                    } else {
-                        invalid("immutable object already exists with different bytes")
-                    }
-                }
-                Err(object_store::Error::NotFound { .. }) => Err(error.into()),
-                Err(error) => Err(error.into()),
-            }
+    match crate::put_immutable(store, path, bytes).await {
+        Ok(()) => Ok(()),
+        Err(object_store::Error::AlreadyExists { .. }) => {
+            invalid("immutable object already exists with different bytes")
         }
+        Err(error) => Err(error.into()),
     }
 }
 async fn load_checkpoint(

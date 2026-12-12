@@ -1474,14 +1474,16 @@ fn configured_changes_scan_view_lag() -> Option<Duration> {
     *CONFIGURED
 }
 
-/// `WithinLag` for **read-only** `refresh_mode: changes`: the configured
-/// `CAYENNE_SCAN_VIEW_FRESHNESS_MS`, else [`DEFAULT_CHANGES_SCAN_VIEW_LAG_MS`],
-/// tightened to [`FRESHNESS_GOAL_SCAN_VIEW_SHARE`] of the freshness goal the
-/// closed-loop tuner runs toward (`runtime.params.target_freshness`) when one
-/// is set. A query reads rows only as fresh as its reused view, so a fixed
-/// one-second lag spends half of a two-second goal before the data is even
-/// applied. Writable `changes` datasets (write-back) do not use this lag — see
-/// [`scan_view_reuse_for`].
+/// `WithinLag` for **read-only** `refresh_mode: changes`, and the view lag of
+/// every dataset an instance follows rather than writes (a replica): the
+/// configured `CAYENNE_SCAN_VIEW_FRESHNESS_MS`, else
+/// [`DEFAULT_CHANGES_SCAN_VIEW_LAG_MS`], tightened to
+/// [`FRESHNESS_GOAL_SCAN_VIEW_SHARE`] of the freshness goal the closed-loop
+/// tuner runs toward (`runtime.params.target_freshness`) when one is set. A
+/// query reads rows only as fresh as its reused view, so a fixed one-second lag
+/// spends half of a two-second goal before the data is even applied. The
+/// writer of a writable `changes` dataset (write-back) does not use this lag —
+/// see [`scan_view_reuse_for`].
 fn changes_scan_view_lag(freshness_goal_secs: Option<f64>) -> Duration {
     if let Some(configured) = configured_changes_scan_view_lag() {
         return configured;
@@ -3914,10 +3916,8 @@ impl CayenneAccelerator {
             .acceleration()
             .is_some_and(Acceleration::resolves_to_durable_write_back);
 
-        let scan_view_reuse = scan_view_reuse_for(
-            source,
-            tuner_freshness_goal_secs(&table_options.vortex_config),
-        );
+        let freshness_goal_secs = tuner_freshness_goal_secs(&table_options.vortex_config);
+        let scan_view_reuse = scan_view_reuse_for(source, freshness_goal_secs);
 
         // Create CayenneTableProvider with object store for S3 Express One Zone
         let mut builder = CayenneTableProviderBuilder::new(catalog, runtime_env)
@@ -3926,6 +3926,7 @@ impl CayenneAccelerator {
             .with_maintained_aggregates(maintained_aggregate_specs)
             .with_durable_write_back(durable_write_back)
             .with_scan_view_reuse(scan_view_reuse)
+            .with_replica_view_lag(changes_scan_view_lag(freshness_goal_secs))
             .with_secondary_indexes(secondary_index_columns(source))
             .with_schema_indexes(&schema);
         if layout == PartitionLayout::FileTags {
@@ -6001,6 +6002,7 @@ impl DataAccelerator for CayenneAccelerator {
                 .with_background_compaction(Arc::clone(&self.compaction_semaphore))
                 .with_direct_partition_writes()
                 .with_scan_view_reuse(scan_view_reuse_for(source, freshness_goal_secs))
+                .with_replica_view_lag(changes_scan_view_lag(freshness_goal_secs))
                 .with_secondary_indexes(secondary_index_columns(source)),
             );
 

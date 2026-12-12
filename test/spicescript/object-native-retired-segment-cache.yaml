@@ -1,0 +1,161 @@
+name: object-native-retired-segment-cache
+duration: 40s
+description: >
+  The decoded Vortex segments of a Cayenne data file that compaction retired
+  leave a replica's shared segment cache when the replica follows the head
+  that retired them, not an hour later, and with the node disk cache off. A
+  replica neither compacts nor deletes files, so following the head is how it
+  learns of the retirement. A replica scan that planned its read before a
+  compaction and opens the compacted files after it holds their release
+  back; their segments leave once that scan ends. Every expected row was
+  computed independently of Spice.
+
+sources:
+  # The dataset's source; its rows are written to Spice.
+  src: { kind: postgres, shared: true }
+  # Its shared bucket holds the state location both instances use.
+  lake: { kind: rustfs }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-retired-segment-cache
+  runtime:
+    params: { cayenne_vnext: enabled }
+    task_history: { enabled: false }
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    # Two write units. B joins and asks for its share, one unit, by the name
+    # that sorts first: this one. A keeps writing `events`, which B serves.
+    - from: postgres:public.aa_decoy
+      name: aa_decoy
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        params:
+          cayenne_compaction_trigger_files: '4'
+          cayenne_compaction_max_files_per_pick: '4'
+    # Federated views that answer after 20 and 5 seconds: a scalar subquery
+    # over one holds a query until then, after it planned its scan.
+    - from: postgres:public.slow
+      name: slow
+      params: ${sources.src.params}
+    - from: postgres:public.slower_insert
+      name: slower_insert
+      params: ${sources.src.params}
+
+defaults:
+  # The instances work together over one state location.
+  run-variants: side-by-side
+  compare-variants: false
+
+# A starts first and writes both datasets until B takes `aa_decoy`.
+# Each write is 3,000 rows, over the 1,024-row inline limit, so each is a file.
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE aa_decoy (id bigint);
+        CREATE TABLE events (id bigint, v bigint);
+        CREATE FUNCTION slow_k() RETURNS integer LANGUAGE sql AS 'SELECT pg_sleep(20); SELECT 1';
+        CREATE VIEW slow AS SELECT slow_k() AS k;
+        CREATE FUNCTION slower_insert_k() RETURNS integer LANGUAGE sql AS 'SELECT pg_sleep(5); SELECT 1';
+        CREATE VIEW slower_insert AS SELECT slower_insert_k() AS k;
+    only: a
+  - start: {}
+    only: a
+  - start: {}
+    only: b
+  - spice-exec: "INSERT INTO events SELECT CAST((${i} - 1) * 3000 + value AS BIGINT) AS id, CAST(value % 97 AS BIGINT) AS v FROM generate_series(1, 3000)"
+    times: 3
+    only: a
+
+  # B follows the three files and reads them, caching their segments.
+  - query: SELECT count(*) AS n, sum(id * v) AS p FROM events WHERE v < 50
+    expect: { rows: [['4647', '511295400']] }
+    eventually: 60s
+    only: b
+  - query: SELECT id, v FROM events WHERE v = 13 ORDER BY id LIMIT 3
+    expect: { rows: [['13', '13'], ['110', '13'], ['207', '13']] }
+    only: b
+  - wait-metric: { name: cayenne_segment_cache_entries, labels: { cache: shared }, above: 0, timeout: 10s }
+    only: b
+
+  # A's fourth file makes A compact all four and retire them. A releases their
+  # segments once its scans of older snapshots end; B, once it has followed the
+  # head that retired them and its own such scans have ended.
+  - spice-exec: "INSERT INTO events SELECT CAST(9000 + value AS BIGINT) AS id, CAST(value % 97 AS BIGINT) AS v FROM generate_series(1, 3000)"
+    only: a
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: events, outcome: committed }
+      above: 0
+      timeout: 60s
+    only: a
+  # B follows the head with a count, which reads no segment, and then releases
+  # them; nothing on B reads the merged file until the end.
+  - query: SELECT count(*) AS n FROM events
+    expect: { rows: [['12000']] }
+    eventually: 60s
+    only: b
+  - wait-metric: { name: cayenne_segment_cache_entries, labels: { cache: shared }, below: 1, timeout: 60s }
+
+  # Three more files. B plans a scan of them, then waits 20 seconds for `slow` before it
+  # reads a row. Meanwhile a fourth file, written 5 seconds in, makes A
+  # compact and retire the files B's scan is about to read; B follows that
+  # head, but its scan still pins the older snapshot, so B releases those files
+  # only once the scan has read them and ended. Nothing on B reads the merged
+  # file, so once the scan has ended B's cache is empty again.
+  - spice-exec: "INSERT INTO events SELECT CAST((${i} + 3) * 3000 + value AS BIGINT) AS id, CAST(value % 97 AS BIGINT) AS v FROM generate_series(1, 3000)"
+    times: 3
+    only: a
+  - query: SELECT count(*) AS n FROM events
+    expect: { rows: [['21000']] }
+    eventually: 60s
+    only: b
+  - mark-metrics: before-late-scan
+  - background:
+      id: fourth
+      query: "INSERT INTO events SELECT CAST(21000 + value AS BIGINT) AS id, CAST(value % 97 AS BIGINT) AS v FROM generate_series(1, 3000) WHERE value > (SELECT max(k) - 1 FROM slower_insert) - 1"
+      every: 30s
+    only: a
+  - query: SELECT count(*) AS n, sum(id) AS s FROM events WHERE id > 12000 AND v = 13 + (SELECT max(k) - 1 FROM slow)
+    expect: { rows: [['93', '1531524']] }
+    only: b
+  - stop-background: { id: fourth }
+    only: a
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: events, outcome: committed }, increased-by: 1, since: before-late-scan, timeout: 10s }
+    only: a
+  # The cache counts its entries at most a second late.
+  - sleep: 2s
+    only: b
+  - wait-metric: { name: cayenne_segment_cache_entries, labels: { cache: shared }, below: 1, timeout: 30s }
+    only: b
+  - query: SELECT count(*) AS n, sum(v) AS s FROM events
+    expect: { rows: [['24000', '1150200']] }
+    eventually: 60s
+    only: b
+  - query: SELECT count(*) AS n, sum(id * v) AS p FROM events WHERE v < 50
+    expect: { rows: [['12392', '3641954400']] }
+    only: b

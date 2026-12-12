@@ -104,7 +104,10 @@ The design needs two conditional primitives, which `object_store` and
   spilled records) and for transaction decisions: S3 `If-None-Match: *`, GCS
   `ifGenerationMatch=0`, and locally a staged file, then `link`. A create that
   fails, even with a transport error, reads the object back and accepts equal
-  bytes.
+  bytes. The head log uses `put_immutable` for these exclusively immutable
+  keys. Locally this bypasses mutable publication locks; an equal-byte retry
+  establishes file and directory durability before it succeeds. Ordinary
+  `PutMode::Create` remains on the guarded mutable path.
 - **Compare-and-swap on a version** for the head and leases. At open,
   `probe_conditional_writes` refuses a store that accepts conditions but ignores
   them.
@@ -162,7 +165,8 @@ Internal constants, not head fields and not user settings:
 | Checkpoint cadence | Batches above the floor before the writer checkpoints | 1 |
 | Log retention | How long log objects stay after the floor passes them | 10 minutes |
 | T | Retention of data files and deletion vectors | 1 hour |
-| S | Staleness bound for a head confirmation | 10 s, counted from the GET's send |
+| S | Replica view lag: a replica query serves every commit acknowledged at least S before it started | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
+| G | Head-read deadline: how long a query waits for its confirming GET's response | 10 s, counted from the GET's send |
 | Evidence horizon | Retention of attempt ids in checkpoints, measured on the store time of the batch each checkpoint ends at | 1 hour |
 | Lease duration | How long a writer lease lasts without renewal; renewed every third of it | 30 s |
 
@@ -209,13 +213,29 @@ retry, so a dataset completes about one head replacement per round trip.
 **Local directories: each durable write does its own full flush.** A local
 directory is the local and on-prem path, for development, testing and getting
 started. Its state survives a process crash or kill, with no promise for an OS
-crash or a power loss. A local create or CAS syncs its staged file, links or
-renames it into place, then syncs the directory, both with `sync_all`, which
-Rust's standard library implements with `F_FULLFSYNC` on macOS: two full
-flushes per write (`LocalConditionalPut`). A head is written only after every
-object it references has returned. A `file://` location uses the same writes,
-and so do local data files ([Storage](#storage-one-store-per-dataset)). A
-prototype's durable local CAS measured P99 14.4 ms and P99.9 19.3 ms
+crash or a power loss. An explicit immutable create syncs its staged file,
+links it into place, then syncs the directory. A mutable put or CAS also
+persists the timestamp floor that protects native inode/time/size ETags from
+reuse; its floor and staged-file syncs run concurrently before publication.
+Cold floor names and directory ancestry require additional synchronization.
+All use `sync_all`, which Rust's standard library implements with
+`F_FULLFSYNC` on macOS. These syncs run outside publication locks. A short
+reservation precedes them; the final per-object lock protects the version
+recheck and rename/link. Contended acquisition is rescheduled and bounded,
+but this does not revoke a frozen holder or bound filesystem I/O. See
+[`object_store_occ` concurrency control](../../crates/object_store_occ/README.md#concurrency-control)
+for compatibility and stable-directory requirements.
+These barriers implement the local backend's conditional-write contract; they
+do not extend Cayenne's deployment guarantee to OS crashes or power loss.
+
+A head is written only after every object it references has returned. Local
+reads used to resolve commit evidence sync the returned file descriptor and
+its directory ancestry before accepting a visible head after an uncertain
+write. These backend rules implement the store contract below; the head CAS,
+lease fencing, and log recovery protocol remain the same. A `file://` location
+uses the same store, as do local data files
+([Storage](#storage-one-store-per-dataset)). An earlier two-flush prototype's
+durable local CAS measured P99 14.4 ms and P99.9 19.3 ms
 (n = 10,000), less than an S3 PUT, so Cayenne has to perform well at
 object-store latency anyway. The cost is cut by committing less often, not by a
 faster flush.
@@ -377,7 +397,8 @@ checked at replay, and the old writer's unacknowledged buffer is discarded.
   keeps counting through a host suspend, cannot have lapsed; the gate closes a
   twelfth of the lease duration early to cover clock-rate differences
   (direction document, decision G1). Past the gate, writes are refused with
-  an error naming the writer.
+  an error naming the writer. The runtime is told this instance stopped
+  writing only if no renewal lands within one more lease duration.
 - **With several writers,** the head's `lease` stays the
   ingest writer's generation. Each other unit, a maintenance unit or a source
   partition, has its own lease and its generation in the dataset state; a
@@ -475,18 +496,28 @@ same way; see
 
 ## Readers
 
-- **A replica confirms the head when a query needs it.** By default every query
-  serves at least each commit acknowledged before it started: it waits for the
-  first scan view whose head read was sent after the query arrived, and shares
-  that read with the queries around it. A confirmation is a conditional GET
+- **A replica confirms the head when a query needs it.** Every query serves at
+  least each commit acknowledged S (the view lag) before it started: it reuses
+  a scan view whose head read was sent at most S before the query arrived, or
+  else waits for the first view whose head read was sent after it arrived, and
+  shares that read with the queries around it. S is the lag a read-only
+  `changes` dataset's writer reuses a view for, and it applies to every
+  dataset a replica follows, whatever its refresh mode. While queries use the
+  table, a background refresh confirms the head every S/2, so a queried table
+  costs a replica about two head reads per S whatever its query rate. With
+  S = 0 every query waits for a read sent after it arrived, and a write
+  statement's reads always do, so a write never reads a view older than a
+  commit acknowledged before it started. A replica reuses a view only at its
+  own current state, so an instance whose writer lease lapsed still serves its
+  own acknowledged writes. A confirmation is a conditional GET
   (`If-None-Match`); a 304 means nothing changed, and a 200 carries the window. A
   node further behind fetches the listed batches it needs, in parallel. The
   writer never polls its own datasets.
 - **Freshness counts from when the GET was sent,** not when the response arrived,
   so a stalled response cannot make an old head look fresh. A query whose
-  confirming read has not returned within S of its send fails rather than answer
+  confirming read has not returned within G of its send fails rather than answer
   from a state it could not confirm (`HEAD_CONFIRM_DEADLINE`). Model:
-  `reads-bounded`, `reads-linearizable`; counting from the response fails:
+  `reads-bounded` (S = 1), `reads-linearizable` (S = 0); counting from the response fails:
   `reads-response-time`, and with S = 0 so does serving a GET sent before the
   query started: `reads-tick-only`.
 - **A replica's query stops at its read deadline:** T after the confirming
@@ -955,7 +986,7 @@ in front of the location is
   store and credentials (`runtime.state.params`). Datasets are kept apart by
   prefix.
 
-**Evidence: the interface costs nothing; the flush tier and the layout do.** A
+**Historical prototype evidence, before the timestamp-floor durability barrier.** A
 microbenchmark wrote one 1 MiB data file per operation under each design,
 arms interleaved, n = 10,000 per arm, on a macOS APFS SSD:
 
@@ -1250,10 +1281,12 @@ listing of what is live.
 
 ### What a query is guaranteed
 
-A query starts from a state confirmed current within S, **counted from when the
-confirming GET was sent**. Every data file that state references was live at
-the confirmation, so the sweep deletes it no earlier than T after a later
-removal, and the query can read for at least T − S. After that it gets its rows
+A query starts from a state confirmed current within max(S, G), **counted from
+when the confirming GET was sent**: a reused view's GET was sent at most S
+before the query arrived, and a query that waits for a GET is answered within
+G of its send. Every data file that state references was live at the
+confirmation, so the sweep deletes it no earlier than T after a later removal,
+and the query can read for at least T − max(S, G). After that it gets its rows
 or an error, never other rows ([Readers](#readers)). A query that outlives the
 retention may fail with an error saying to rerun it, on every node alike.
 Compaction is never blocked; the retention only delays deleting its inputs.
