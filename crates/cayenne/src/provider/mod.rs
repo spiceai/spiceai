@@ -182,7 +182,8 @@ pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedSt
 pub use table::{
     CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder, FileDeletionHold,
     IndexPersistence, LastSmallFileCompactPath, LookupIndexSnapshotHold,
-    PreparedAppendSnapshotPublish, ScanViewReuse, SnapshotDirPins, replica_lags,
+    PreparedAppendSnapshotPublish, ScanViewReuse, SnapshotDirPins, record_cayenne_write_phase,
+    replica_lags,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{

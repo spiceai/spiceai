@@ -304,12 +304,15 @@ impl CayenneChangeSinkBackend {
         let mut write = write?;
         let catalog = Arc::clone(self.table.catalog());
         let table_id = self.table.table_id().to_string();
+        let table_name = self.table.table_name().to_string();
         // A write kept in the in-memory tier is not durable yet; its checkpoint
         // records the position instead.
         let durable = write.durability == StorageDurability::Durable;
         let finalizer = write.finalizer.take();
         write.finalizer = Some(Box::pin(async move {
             let _permit = permit;
+            let total_start = Instant::now();
+            let scope_table = table_name.clone();
             // The write's data goes into the record first, then the positions,
             // so a position never commits without the rows it covers.
             // Part of the burst's scope, so the finalizer's write reads the
@@ -317,12 +320,25 @@ impl CayenneChangeSinkBackend {
             let (finished, finalize_after_commit) = after_commit
                 .continue_scope(async move {
                     if let Some(finalizer) = finalizer {
-                        finalizer.await?;
+                        let start = Instant::now();
+                        let finished = finalizer.await;
+                        cayenne::provider::record_cayenne_write_phase(
+                            &scope_table,
+                            "finalizer_write_finish",
+                            start,
+                        );
+                        finished?;
                     }
                     if durable {
+                        let start = Instant::now();
                         for position in positions {
                             position.await.map_err(DataFusionError::External)?;
                         }
+                        cayenne::provider::record_cayenne_write_phase(
+                            &scope_table,
+                            "finalizer_positions",
+                            start,
+                        );
                     }
                     Ok::<(), DataFusionError>(())
                 })
@@ -334,14 +350,23 @@ impl CayenneChangeSinkBackend {
             // Part of the burst's scope, so a catalog that dropped a change the
             // burst buffered refuses the commit rather than commit the rest,
             // positions among it, without that change.
-            after_commit
+            let start = Instant::now();
+            let committed = after_commit
                 .commit_pending_for(catalog.as_ref(), &table_id)
-                .await
-                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                .await;
+            cayenne::provider::record_cayenne_write_phase(&table_name, "record_commit", start);
+            committed.map_err(|error| DataFusionError::External(Box::new(error)))?;
             // Only now that the record has committed do the rows become visible,
             // and do the staging objects the write no longer needs go. The
             // source is acknowledged after this returns.
+            let start = Instant::now();
             after_commit.run().await;
+            cayenne::provider::record_cayenne_write_phase(&table_name, "record_publish", start);
+            cayenne::provider::record_cayenne_write_phase(
+                &table_name,
+                "finalizer_total",
+                total_start,
+            );
             Ok(())
         }));
         Ok(write)
