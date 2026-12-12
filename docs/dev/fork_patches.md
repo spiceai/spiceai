@@ -137,7 +137,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
 | [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
 | [tokio-rusqlite](#rusqlite-and-tokio-rusqlite) | `b10df82e3bbc4f4700562a14a3a00714cbc2f0c7` | `spiceai` |
-| [vortex](#vortex) | `491635cee3caa01baa04d16652911ec5afaab01a` | `phillip/weak-reader-caches-and-shared-sparse-take` (TEMPORARY: spiceai/vortex#111) |
+| [vortex](#vortex) | `e4fe6fa07db90d09f02aaa52df146c68ad808513` | `spiceai-55` |
 
 `spiceai/spice-rs` and `spiceai/spicebench` are also pinned as git dependencies but
 are not forks — they are Spice repositories with no upstream, so nothing can drop a
