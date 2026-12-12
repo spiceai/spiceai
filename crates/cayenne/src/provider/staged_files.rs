@@ -95,11 +95,18 @@ limitations under the License.
 //! takes over counts a slice's idleness from its own first look. Store times
 //! are compared only with store times. A slice whose file time is ahead of
 //! the store's time on the writer's own latest commit (the time on its log's
-//! head) is kept until the store's time passes it, so the mark never passes
-//! the present; a slice whose files carry times far ahead keeps its position
-//! that much longer. A batch is refused by the mark only if its files are
-//! older than the newest file of a slice idle for an hour, which a stager
-//! that stages and sends a batch within its deadlines does not send.
+//! head) is kept until the store's time passes it, so the mark does not pass
+//! the store's present; a slice whose files carry times far ahead keeps its
+//! position that much longer. A batch is refused by the mark only if its
+//! files are older than the newest file of a slice idle for an hour, which a
+//! stager that stages and sends a batch within its deadlines does not send.
+//!
+//! Limit: where the store's times come from the writer's own clock (local
+//! files, whose times are the host's), that clock stepping back after the
+//! writer retired slices under it leaves the mark ahead of the store's
+//! present, and every new batch is refused, as retryable, until the store's
+//! time passes the mark again: for as long as the step back. A late copy is
+//! still never committed twice.
 //!
 //! Batches commit in groups. A batch queues for the write lock, and whichever
 //! commit takes the lock next records every batch queued by then in one record
@@ -1786,7 +1793,8 @@ impl CayenneTableProvider {
     /// batch they committed, whose files were all written before the mark, is
     /// refused instead of committing again. A slice whose file time is ahead
     /// of the store's time on this writer's latest commit is kept until the
-    /// store's time passes it, so the mark never passes the present.
+    /// store's time passes it, so the mark does not pass the store's present
+    /// (see the module documentation for a clock that steps back).
     /// Runs under the write lock, after a round; a failure is tried again at
     /// the next look.
     async fn retire_idle_staged_slices(&self) {
