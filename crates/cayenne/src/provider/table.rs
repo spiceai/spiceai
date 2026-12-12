@@ -54975,12 +54975,12 @@ impl CayenneTableProvider {
         // only those keys at commit. A scan without a bounded full-PK predicate
         // marks the footprint incomplete, forcing the commit to fall back to the
         // conservative per-table OCC check.
-        if let Some(txn) = active_transaction(state, self.table_id()) {
+        let in_transaction = active_transaction(state, self.table_id()).inspect(|txn| {
             match self.footprint_digest_for(filters) {
                 Some(digest) => txn.record_read_keys(self.table_id(), [digest]),
                 None => txn.mark_footprint_incomplete(self.table_id()),
             }
-        }
+        });
 
         // End-to-end data-file integrity: when enabled, verify each manifest
         // file's stored digest once before serving reads from it. A mismatch
@@ -54989,7 +54989,10 @@ impl CayenneTableProvider {
         // or once every file has been verified this process.
         self.verify_data_file_integrity().await?;
 
-        let current = state.config().get_extension::<CurrentScanView>().is_some();
+        // A transaction decides its writes from what it reads, so its reads are
+        // as of now, never a replica's lagged view.
+        let current = state.config().get_extension::<CurrentScanView>().is_some()
+            || in_transaction.is_some();
         let follows = self.serves_from_writer();
         let reuse = if follows {
             // No write of this instance invalidates a replica's view: it is

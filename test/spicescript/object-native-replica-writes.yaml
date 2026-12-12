@@ -253,3 +253,18 @@ steps:
   - query: SELECT k, v FROM zz WHERE k = 102
     expect: { rows: [['102', '1020']] }
     only: a
+  # A transaction on A decides from `aa1` as B last committed it: B's update
+  # just before fails A's gate, though A served a view of `aa1` a moment earlier.
+  - query: SELECT k, v FROM aa1 WHERE k = 50
+    oracle-sql: SELECT k, v FROM aa1_model WHERE k = 50
+    only: a
+  - source-exec: { src: "UPDATE aa1_model SET v = 0 WHERE k = 50" }
+    only: a
+  - spice-exec: UPDATE aa1 SET v = 0 WHERE k = 50
+    only: b
+  - spice-exec: 'BEGIN; SELECT assert((SELECT v FROM aa1 WHERE k = 50) > 0); INSERT INTO zz VALUES (103, 1030); COMMIT;'
+    expect-error: gate expression was false or NULL
+    only: a
+  - query: SELECT count(*) AS n FROM zz WHERE k = 103
+    expect: { rows: [['0']] }
+    only: a
