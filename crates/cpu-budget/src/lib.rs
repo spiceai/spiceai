@@ -1403,8 +1403,8 @@ impl CpuBudget {
     /// than queued behind its tasks.
     #[must_use]
     pub const fn interactive_query_worker_threads(&self) -> usize {
-        let threads = self.cores / 5;
-        if threads < 2 { 2 } else { threads }
+        // A/B for spiceai/spiceai#15507: one interactive worker per core.
+        if self.cores < 2 { 2 } else { self.cores }
     }
 
     /// PostgreSQL initial-snapshot connections: one per `pages_per_reader`
