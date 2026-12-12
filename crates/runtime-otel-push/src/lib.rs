@@ -1467,6 +1467,12 @@ mod tests {
             ),
             (
                 "http://otel-collector:4318/",
+                Logs,
+                "http://otel-collector:4318/v1/logs",
+                Http,
+            ),
+            (
+                "http://otel-collector:4318/",
                 Metrics,
                 "http://otel-collector:4318/v1/metrics",
                 Http,
