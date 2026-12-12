@@ -1939,7 +1939,7 @@ impl Query {
                                 cache_manager.cache_status = CacheStatus::CacheDisabled;
                                 point_lookup = super::point_lookup::is_point_lookup(&plan);
                                 Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
-                                super::point_lookup::create_physical_plan(&mut session, &plan, point_lookup).await
+                                super::point_lookup::create_physical_plan(&mut session, &plan, point_lookup, engine).await
                             } else {
                                 Err(original)
                             }
@@ -1978,6 +1978,7 @@ impl Query {
                             &mut adaptive_session,
                             &plan,
                             point_lookup,
+                            engine,
                         )
                         .await
                         {
@@ -2000,10 +2001,6 @@ impl Query {
                     };
 
                     Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
-
-                    if let Err(error) = super::check_scanned_schemas(&plan, engine) {
-                        handle_error!(tracker, &request_context, ErrorCode::QueryPlanningError, error, UnableToExecuteQuery)
-                    }
 
                     let stream = match execute_stream_preserving_output_order(
                         Arc::clone(&physical_plan),
@@ -4727,6 +4724,169 @@ mod tests {
                 .expect("same schema, different provider"),
         );
         assert!(!fresh_scan_matches(&fresh, &foreign, Some(&marker)));
+    }
+
+    /// The table widens, and takes a row only the wider type can hold, after a query's
+    /// scan captured its rows. The query answers with the rows and types it captured.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_column_widened_after_planning_does_not_fail_the_read() {
+        use arrow::array::{Float64Array, Int32Array};
+        use arrow_tools::schema_evolution::{
+            EvolutionContext, SchemaEvolution, WideningPlan, classify,
+        };
+        use cayenne::{
+            CayenneCatalog, CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog,
+            metadata::CreateTableOptions,
+        };
+        use datafusion::catalog::{Session, TableProvider};
+        use datafusion::datasource::TableType;
+        use datafusion::logical_expr::dml::InsertOp;
+        use futures::TryStreamExt;
+
+        async fn insert(storage: &CayenneTableProvider, values: ArrayRef) {
+            let ctx = SessionContext::new();
+            let batch = RecordBatch::try_new(storage.schema(), vec![values]).expect("rows");
+            let rows = ctx
+                .read_batch(batch)
+                .expect("read rows")
+                .create_physical_plan()
+                .await
+                .expect("plan rows");
+            let write = storage
+                .insert_into(&ctx.state(), rows, InsertOp::Append)
+                .await
+                .expect("plan insert");
+            datafusion::physical_plan::collect(write, ctx.task_ctx())
+                .await
+                .expect("insert rows");
+        }
+
+        async fn read(df: &Arc<DataFusion>) -> RecordBatch {
+            let query = QueryBuilder::new("SELECT k FROM w ORDER BY k", Arc::clone(df))
+                .build()
+                .run()
+                .await
+                .expect("read across the widening");
+            let schema = query.data.schema();
+            let batches: Vec<RecordBatch> = query.data.try_collect().await.expect("rows");
+            arrow::compute::concat_batches(&schema, &batches).expect("one batch")
+        }
+
+        /// Widens once, right after planning has compared the schema of the scan it
+        /// built with the one the query was bound to.
+        #[derive(Debug)]
+        struct WidensOncePlanned {
+            storage: Arc<CayenneTableProvider>,
+            before_scan: parking_lot::Mutex<Option<WideningPlan>>,
+            after_scan: parking_lot::Mutex<Option<WideningPlan>>,
+        }
+        #[async_trait::async_trait]
+        impl TableProvider for WidensOncePlanned {
+            fn schema(&self) -> arrow::datatypes::SchemaRef {
+                let schema = self.storage.schema();
+                let widening = self.after_scan.lock().take();
+                if let Some(widening) = widening {
+                    tokio::task::block_in_place(|| {
+                        Handle::current().block_on(async {
+                            self.storage
+                                .evolve_schema_live(&widening)
+                                .await
+                                .expect("widen the column");
+                            insert(
+                                &self.storage,
+                                Arc::new(Float64Array::from(vec![1.5])) as ArrayRef,
+                            )
+                            .await;
+                        });
+                    });
+                }
+                schema
+            }
+            fn table_type(&self) -> TableType {
+                TableType::Base
+            }
+            async fn scan(
+                &self,
+                state: &dyn Session,
+                projection: Option<&Vec<usize>>,
+                filters: &[datafusion::logical_expr::Expr],
+                limit: Option<usize>,
+            ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+                let plan = self.storage.scan(state, projection, filters, limit).await?;
+                let widening = self.before_scan.lock().take();
+                if widening.is_some() {
+                    *self.after_scan.lock() = widening;
+                }
+                Ok(plan)
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("local catalog");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!("sqlite://{}/cayenne.db", tmp.path().display()))
+                .expect("catalog"),
+        );
+        catalog.init().await.expect("initialize catalog");
+        let narrow = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
+        let wide = Arc::new(Schema::new(vec![Field::new("k", DataType::Float64, true)]));
+        let SchemaEvolution::Widening(widening) = classify(
+            &narrow,
+            &wide,
+            &EvolutionContext {
+                constraint_columns: &[],
+            },
+        ) else {
+            panic!("legal widening")
+        };
+        let storage = Arc::new(
+            CayenneTableProviderBuilder::new(catalog, SessionContext::new().runtime_env())
+                .create(CreateTableOptions {
+                    table_name: "w".to_string(),
+                    schema: narrow,
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: tmp.path().join("data").to_string_lossy().into_owned(),
+                    partition_column: None,
+                    vortex_config: cayenne::metadata::VortexConfig::default(),
+                })
+                .await
+                .expect("native storage"),
+        );
+        storage.init_scan_view_cache();
+        insert(&storage, Arc::new(Int32Array::from(vec![10])) as ArrayRef).await;
+
+        let df = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                Handle::current(),
+            )
+            .accelerator_engine(Some(Arc::new(
+                accelerator_cayenne::CayenneAccelerator::default(),
+            )))
+            .build(),
+        );
+        df.ctx
+            .register_table(
+                "w",
+                Arc::new(WidensOncePlanned {
+                    storage,
+                    before_scan: parking_lot::Mutex::new(Some(widening)),
+                    after_scan: parking_lot::Mutex::new(None),
+                }),
+            )
+            .expect("register table");
+
+        let captured = read(&df).await;
+        assert_eq!(
+            captured.column(0).as_ref(),
+            &Int32Array::from(vec![10]) as &dyn arrow::array::Array
+        );
+        let widened = read(&df).await;
+        assert_eq!(
+            widened.column(0).as_ref(),
+            &Float64Array::from(vec![1.5, 10.0]) as &dyn arrow::array::Array
+        );
     }
 
     #[tokio::test]
