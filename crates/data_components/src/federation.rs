@@ -1254,16 +1254,11 @@ mod tests {
 
     /// Sorted rows as text, with `None` for NULL, so two engines' answers compare
     /// as multisets.
-    #[cfg(feature = "sqlite")]
     type Rows = Vec<Vec<Option<String>>>;
 
     /// What `DataFusion` returns for `plan`: the oracle the unparsed SQL is held
     /// to. Executing a plan shares no code with unparsing it.
-    #[cfg(feature = "sqlite")]
     async fn datafusion_rows(plan: &LogicalPlan) -> Rows {
-        use datafusion::arrow::array::{Array, AsArray};
-        use datafusion::arrow::compute::cast;
-
         let batches = SessionContext::new()
             .execute_logical_plan(plan.clone())
             .await
@@ -1271,6 +1266,14 @@ mod tests {
             .collect()
             .await
             .expect("execute the oracle");
+        rows_of(&batches)
+    }
+
+    /// `batches` as sorted text rows.
+    fn rows_of(batches: &[datafusion::arrow::array::RecordBatch]) -> Rows {
+        use datafusion::arrow::array::{Array, AsArray};
+        use datafusion::arrow::compute::cast;
+
         let mut rows = Rows::new();
         for batch in batches {
             let columns = batch
@@ -1294,10 +1297,21 @@ mod tests {
         rows
     }
 
-    /// What `SQLite` returns for `sql` over `tables`, each `name(id TEXT)`.
+    /// What `SQLite` returns for `sql` over `tables`, each `name(id TEXT)`. A
+    /// `schema.table` name is created in an attached database of that name.
     #[cfg(feature = "sqlite")]
     fn sqlite_rows(tables: &[(&str, &[&str])], sql: &str) -> Rows {
         let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        let mut schemas: Vec<&str> = tables
+            .iter()
+            .filter_map(|(name, _)| name.split_once('.').map(|(schema, _)| schema))
+            .collect();
+        schemas.sort_unstable();
+        schemas.dedup();
+        for schema in schemas {
+            conn.execute(&format!("ATTACH DATABASE ':memory:' AS {schema}"), [])
+                .expect("attach a schema");
+        }
         for (name, ids) in tables {
             conn.execute(&format!("CREATE TABLE {name} (id TEXT NOT NULL)"), [])
                 .expect("create a table");
@@ -1470,6 +1484,426 @@ mod tests {
                  of its own: {sql}"
             );
         }
+    }
+
+    /// A `SessionContext` holding `tables`, each `name(id TEXT)`; a
+    /// `schema.table` name is created in a schema of that name.
+    async fn id_session(tables: &[(&str, &[&str])]) -> SessionContext {
+        use datafusion::arrow::array::{RecordBatch, StringArray};
+        use datafusion::datasource::MemTable;
+
+        let ctx = SessionContext::new();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        for (name, ids) in tables {
+            if let Some((schema_name, _)) = name.split_once('.') {
+                ctx.sql(&format!("CREATE SCHEMA IF NOT EXISTS {schema_name}"))
+                    .await
+                    .expect("create a schema");
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(StringArray::from(ids.to_vec()))],
+            )
+            .expect("build the id batch");
+            let table = MemTable::try_new(Arc::clone(&schema), vec![vec![batch]])
+                .expect("build the id table");
+            ctx.register_table(*name, Arc::new(table))
+                .expect("register a table");
+        }
+        ctx
+    }
+
+    /// A plan `SessionContext` builds from `sql` over `tables`, each
+    /// `name(id TEXT)`, analyzed but not optimized: the shape the SQL spells.
+    async fn sql_plan(tables: &[(&str, &[&str])], sql: &str) -> LogicalPlan {
+        id_session(tables)
+            .await
+            .sql(sql)
+            .await
+            .expect("plan the SQL")
+            .logical_plan()
+            .clone()
+    }
+
+    /// Unparses `plan` and runs the SQL on `DataFusion`, and with `--features
+    /// sqlite` on `SQLite` too, over `tables`, demanding the rows `DataFusion`
+    /// returns for the plan itself. The `DataFusion` run needs no feature, so the
+    /// guard holds in a plain scoped test of this crate.
+    async fn assert_unparsed_sql_returns_the_plans_rows(
+        shape: &str,
+        plan: &LogicalPlan,
+        tables: &[(&str, &[&str])],
+    ) {
+        let expected = datafusion_rows(plan).await;
+        assert!(
+            expected.len() > 1,
+            "{shape}: the plan returns {} row(s), too few for a wrong scope to change",
+            expected.len()
+        );
+        let sql = unparse_with("default", &DefaultDialect {}, plan);
+        let batches = id_session(tables)
+            .await
+            .sql(&sql)
+            .await
+            .unwrap_or_else(|error| panic!("{shape}: DataFusion refused {sql}: {error}"))
+            .collect()
+            .await
+            .unwrap_or_else(|error| panic!("{shape}: DataFusion could not run {sql}: {error}"));
+        assert_eq!(
+            rows_of(&batches),
+            expected,
+            "{shape}: DataFusion returned other rows than the plan for: {sql}"
+        );
+        #[cfg(feature = "sqlite")]
+        assert_sqlite_returns_the_plans_rows(shape, plan, tables).await;
+    }
+
+    /// Regression test for #17396: unparsing is top-down, and each row limit was
+    /// written over the one already on the query, so `LIMIT 3 OFFSET 2` over
+    /// `LIMIT 5` came out as `LIMIT 5 OFFSET 2` and returned five rows. Stacked
+    /// limits are merged, and a limit that runs before another clause is refused.
+    /// Guards the fork's row-limit fix (spiceai/datafusion#331).
+    #[tokio::test]
+    async fn stacked_row_limits_return_the_plans_rows() {
+        let a: &[&str] = &["1", "2", "3", "4", "5", "6", "7", "8"];
+        let sorted = || {
+            LogicalPlanBuilder::from(id_table("a", a))
+                .sort(vec![col("a.id").sort(true, false)])
+                .expect("sort")
+        };
+        let shapes = [
+            (
+                "LIMIT 3 OFFSET 2 over LIMIT 5",
+                sorted()
+                    .limit(0, Some(5))
+                    .expect("inner limit")
+                    .limit(2, Some(3))
+                    .expect("outer limit")
+                    .build()
+                    .expect("build"),
+            ),
+            (
+                "LIMIT 2 over ORDER BY id DESC over ORDER BY id ASC",
+                sorted()
+                    .sort(vec![col("a.id").sort(false, false)])
+                    .expect("outer sort")
+                    .limit(0, Some(2))
+                    .expect("limit")
+                    .build()
+                    .expect("build"),
+            ),
+            (
+                "UNION ALL of (a LIMIT 1) and b",
+                LogicalPlanBuilder::from(
+                    sorted()
+                        .limit(0, Some(1))
+                        .expect("limit")
+                        .build()
+                        .expect("build"),
+                )
+                .union(id_table("b", &["x", "y"]))
+                .expect("union")
+                .build()
+                .expect("build"),
+            ),
+        ];
+        let tables = [("a", a), ("b", &["x", "y"][..])];
+        for (shape, plan) in &shapes {
+            assert_unparsed_sql_returns_the_plans_rows(shape, plan, &tables).await;
+        }
+
+        // A sort over a limit runs after it, which one `SELECT` cannot state:
+        // its `ORDER BY` would decide which rows the `LIMIT` keeps.
+        let sort_over_limit = sorted()
+            .limit(0, Some(3))
+            .expect("limit")
+            .sort(vec![col("a.id").sort(false, false)])
+            .expect("outer sort")
+            .build()
+            .expect("build");
+        let error = Unparser::new(&DefaultDialect {})
+            .plan_to_sql(&sort_over_limit)
+            .expect_err("a sort over a limit has no single-SELECT spelling");
+        assert!(
+            error
+                .to_string()
+                .contains("Unparsing a row limit below another row limit or sort"),
+            "refused for another reason: {error}"
+        );
+    }
+
+    /// Regression test for #17399: a join input that projects a filtered scan
+    /// was emitted as a derived table, which hides the scan's name from the
+    /// join's `ON` (`no such column: a.id`). Guards the fork's join-input fix
+    /// (spiceai/datafusion#331).
+    #[tokio::test]
+    async fn a_join_input_projecting_a_filtered_scan_keeps_its_name() {
+        let a: &[&str] = &["1", "2", "3"];
+        let b: &[&str] = &["2", "3", "4"];
+        let input = LogicalPlanBuilder::from(id_table("a", a))
+            .filter(col("a.id").gt(lit("1")))
+            .expect("filter")
+            .project(vec![col("a.id")])
+            .expect("projection")
+            .build()
+            .expect("build input");
+        let plan = LogicalPlanBuilder::from(input)
+            .join(
+                id_table("b", b),
+                JoinType::Inner,
+                (vec!["a.id"], vec!["b.id"]),
+                None,
+            )
+            .expect("join")
+            .project(vec![col("a.id"), col("b.id")])
+            .expect("projection")
+            .build()
+            .expect("build");
+        assert_unparsed_sql_returns_the_plans_rows(
+            "(a WHERE id > '1') JOIN b",
+            &plan,
+            &[("a", a), ("b", b)],
+        )
+        .await;
+    }
+
+    /// Regression test for #17402: a derived table wrote a window column as its
+    /// bare expression, while the enclosing query reads it by the plan's name
+    /// for it, which the source then cannot resolve. A limit, a sort or a
+    /// `DISTINCT` in the subquery makes the derived table as well. Guards the
+    /// fork's window naming fix (spiceai/datafusion#331).
+    #[tokio::test]
+    async fn a_window_column_read_through_a_derived_table_is_named() {
+        let tables = [("a", &["1", "2", "3"][..])];
+        for (shape, subquery) in [
+            (
+                "projection",
+                "SELECT id, row_number() OVER (ORDER BY id) FROM a",
+            ),
+            (
+                "limit",
+                "SELECT id, row_number() OVER (ORDER BY id) FROM a LIMIT 5",
+            ),
+            (
+                "sort",
+                "SELECT id, row_number() OVER (ORDER BY id) FROM a ORDER BY id DESC",
+            ),
+            (
+                "sort with fetch",
+                "SELECT id, row_number() OVER (ORDER BY id) FROM a ORDER BY id LIMIT 2",
+            ),
+            (
+                "distinct",
+                "SELECT DISTINCT id, row_number() OVER (ORDER BY id) FROM a",
+            ),
+        ] {
+            let plan = sql_plan(
+                &tables,
+                &format!(
+                    r#"SELECT id, CAST("row_number() ORDER BY [a.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" + count(*) OVER () AS VARCHAR) AS x FROM ({subquery})"#
+                ),
+            )
+            .await;
+            // `DataFusion` names the window column as the plan does, so only the
+            // name in the SQL tells a derived table that leaves it unnamed apart.
+            let sql = unparse_with("default", &DefaultDialect {}, &plan);
+            assert!(
+                sql.contains(") AS \"row_number() ORDER BY"),
+                "{shape}: the derived table leaves its window column unnamed: {sql}"
+            );
+            assert_unparsed_sql_returns_the_plans_rows(shape, &plan, &tables).await;
+        }
+    }
+
+    /// A join input that is a sort with a fetch selects that input's top rows.
+    /// Written on the enclosing query, its `ORDER BY` and `LIMIT` would order and
+    /// bound the join's output instead, and return one row. Guards the fork's
+    /// join-input sort fix (spiceai/datafusion#331).
+    #[tokio::test]
+    async fn a_join_input_keeps_its_own_top_rows() {
+        let ids: &[&str] = &["1", "2", "3"];
+        let top_c = || {
+            LogicalPlanBuilder::from(id_table("c", ids))
+                .sort_with_limit(vec![col("c.id").sort(false, false)], Some(1))
+                .expect("sort")
+                .build()
+                .expect("build")
+        };
+        for (shape, join_type) in [("FULL JOIN", JoinType::Full), ("LEFT JOIN", JoinType::Left)] {
+            let plan = LogicalPlanBuilder::from(id_table("b", ids))
+                .join(top_c(), join_type, (vec!["b.id"], vec!["c.id"]), None)
+                .expect("join")
+                .build()
+                .expect("build");
+            assert_unparsed_sql_returns_the_plans_rows(
+                &format!("b {shape} (top row of c)"),
+                &plan,
+                &[("b", ids), ("c", ids)],
+            )
+            .await;
+        }
+    }
+
+    /// Under `SELECT *`, a join input's projection decides which of its columns
+    /// the query returns, so it stays a derived table rather than being read as
+    /// the table it projects. Guards the fork's join-input projection fix
+    /// (spiceai/datafusion#331).
+    #[tokio::test]
+    async fn a_join_input_projection_is_kept_under_a_wildcard() {
+        use datafusion::arrow::array::{RecordBatch, StringArray};
+        use datafusion::datasource::{MemTable, provider_as_source};
+
+        let ctx = SessionContext::new();
+        let source = |name: &str, columns: &[&str]| {
+            let schema = Arc::new(Schema::new(
+                columns
+                    .iter()
+                    .map(|column| Field::new(*column, DataType::Utf8, false))
+                    .collect::<Vec<_>>(),
+            ));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                columns
+                    .iter()
+                    .map(|column| {
+                        Arc::new(StringArray::from(vec![
+                            format!("{column}1"),
+                            format!("{column}2"),
+                        ])) as datafusion::arrow::array::ArrayRef
+                    })
+                    .collect(),
+            )
+            .expect("build a batch");
+            let table =
+                Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("build a table"));
+            ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+                .expect("register a table");
+            LogicalPlanBuilder::scan(name, provider_as_source(table), None).expect("scan")
+        };
+        let a = source("a", &["id"]).build().expect("build");
+        let b = source("b", &["x", "y", "z"])
+            .project(vec![col("b.y"), col("b.x")])
+            .expect("projection")
+            .build()
+            .expect("build");
+        let plan = LogicalPlanBuilder::from(a)
+            .cross_join(b)
+            .expect("cross join")
+            .alias("q")
+            .expect("alias")
+            .build()
+            .expect("build");
+
+        let expected = rows_of(
+            &ctx.execute_logical_plan(plan.clone())
+                .await
+                .expect("plan the oracle")
+                .collect()
+                .await
+                .expect("execute the oracle"),
+        );
+        let sql = unparse_with("default", &DefaultDialect {}, &plan);
+        let actual = rows_of(
+            &ctx.sql(&sql)
+                .await
+                .unwrap_or_else(|error| panic!("DataFusion refused {sql}: {error}"))
+                .collect()
+                .await
+                .unwrap_or_else(|error| panic!("DataFusion could not run {sql}: {error}")),
+        );
+        assert_eq!(expected.len(), 4, "the plan's rows: {expected:?}");
+        assert_eq!(
+            actual, expected,
+            "DataFusion returned other rows than the plan for: {sql}"
+        );
+    }
+
+    /// The clauses between a projection and the UNNEST it reads are written
+    /// once, and a dialect that could only place a limit over the UNNEST's
+    /// input, bounding the source rows rather than the unnested ones, refuses
+    /// the plan. Guards the fork's UNNEST fix (spiceai/datafusion#331).
+    #[test]
+    fn unnest_clauses_are_written_once() {
+        use datafusion::sql::unparser::dialect::SnowflakeDialect;
+
+        let schema = Schema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))),
+            true,
+        )]);
+        let unnest = || {
+            datafusion::logical_expr::table_scan(Some("source"), &schema, None)
+                .expect("scan")
+                .project(vec![col("items").alias("__unnest_placeholder(items)")])
+                .expect("projection")
+                .unnest_column("__unnest_placeholder(items)")
+                .expect("unnest")
+        };
+        let over_filter = unnest()
+            .filter(col("__unnest_placeholder(items)").is_not_null())
+            .expect("filter")
+            .limit(1, Some(2))
+            .expect("limit")
+            .project(vec![col("__unnest_placeholder(items)").alias("item")])
+            .expect("projection")
+            .build()
+            .expect("build");
+        for (name, dialect) in [
+            (
+                "snowflake",
+                Arc::new(SnowflakeDialect::new()) as Arc<dyn Dialect>,
+            ),
+            ("bigquery", Arc::new(BigQueryDialect::new())),
+        ] {
+            let sql = unparse_with(name, dialect.as_ref(), &over_filter);
+            assert_eq!(sql.matches("LIMIT 2 OFFSET 1").count(), 1, "{name}: {sql}");
+        }
+
+        let direct = unnest()
+            .limit(1, Some(2))
+            .expect("limit")
+            .project(vec![col("__unnest_placeholder(items)")])
+            .expect("projection")
+            .build()
+            .expect("build");
+        let error = Unparser::new(&DefaultDialect {})
+            .plan_to_sql(&direct)
+            .expect_err("a limit between a projection and its UNNEST is refused");
+        assert!(
+            error.to_string().contains(
+                "Unparsing a row limit or sort between a projection and the UNNEST it reads is not supported"
+            ),
+            "refused for another reason: {error}"
+        );
+    }
+
+    /// Regression test for #17399 on 2.4: a join of two schema-qualified tables
+    /// sharing a column name lost the column qualifiers, which named no relation
+    /// in the `FROM` by the table's full name, and sent an ambiguous
+    /// `SELECT id, id`. Guards the fork's dangling-qualifier fix
+    /// (spiceai/datafusion#246).
+    #[tokio::test]
+    async fn a_join_of_schema_qualified_tables_keeps_its_qualifiers() {
+        let a: &[&str] = &["1", "2", "3"];
+        let b: &[&str] = &["2", "3"];
+        let plan = LogicalPlanBuilder::from(id_table("s.a", a))
+            .join(
+                id_table("s.b", b),
+                JoinType::Inner,
+                (vec!["s.a.id"], vec!["s.b.id"]),
+                None,
+            )
+            .expect("join")
+            .project(vec![col("s.a.id"), col("s.b.id")])
+            .expect("projection")
+            .build()
+            .expect("build");
+        assert_unparsed_sql_returns_the_plans_rows(
+            "s.a JOIN s.b",
+            &plan,
+            &[("s.a", a), ("s.b", b)],
+        )
+        .await;
     }
 
     fn federation_dialects() -> Vec<(&'static str, Arc<dyn Dialect>)> {

@@ -194,7 +194,7 @@ async fn sidecar_substrait_connector_roundtrip() -> anyhow::Result<()> {
         let credentials = Credentials::new("", SecretString::from(API_KEY));
         let client = FlightClient::try_new(endpoint.into(), credentials, None, None).await?;
         #[expect(clippy::disallowed_methods, reason = "the test connects to a real Spice runtime")]
-        let factory = FlightFactory::new("spice.ai", client, Arc::new(DefaultDialect {})).with_substrait(true);
+        let factory = FlightFactory::new("spice.ai", client, Arc::new(DefaultDialect {})).with_substrait(runtime_datafusion::analyzer_rule::coercion_rules().into());
         let provider = factory.table_provider(TableReference::bare("remote_orders")).await
             .map_err(anyhow::Error::from_boxed)?;
         let fallback = SessionContext::new();
@@ -342,6 +342,434 @@ async fn a_lossy_float_literal_selects_the_row_its_spelling_names() -> anyhow::R
             Ok(())
         })
         .await
+}
+
+/// Where a sidecar query's window functions and aggregates are evaluated.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Evaluated {
+    /// The whole query is one Substrait plan the upstream evaluates.
+    Upstream,
+    /// A window the Substrait encoding cannot carry stays in the sidecar.
+    SidecarWindow,
+    /// An aggregate the Substrait encoding cannot carry stays in the sidecar.
+    SidecarAggregate,
+}
+
+/// A sidecar sends the upstream the plan its federation check accepted: coerced
+/// to the types the upstream derives for the same query, and not optimized, so
+/// no join the Substrait consumer cannot rebuild and no constant folded with
+/// wrapping arithmetic reaches the upstream. A window whose clauses or frame
+/// the encoding would drop stays in the sidecar. Regression test for #17362,
+/// #17397, #17400, #17401, #17402 and #17403.
+#[tokio::test]
+async fn sidecar_sends_coerced_plans_and_keeps_unencodable_windows() -> anyhow::Result<()> {
+    test_request_context()
+        .scope(async {
+            let auth = Arc::new(ApiKeyAuth::new(vec![ApiKey::parse_str(API_KEY)]))
+                as Arc<dyn FlightBasicAuth + Send + Sync>;
+            let (_channel, upstream, metrics_port) =
+                start_spice_test_app_with_metrics_port(Some(auth), None, None, None).await?;
+            let endpoint = format!("http://127.0.0.1:{}", metrics_port - 1);
+            let t = RecordBatch::try_from_iter(vec![
+                ("id", Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6])) as arrow::array::ArrayRef),
+                (
+                    "i",
+                    Arc::new(Int64Array::from(vec![Some(5), Some(-3), None, Some(0), Some(7), Some(1)])),
+                ),
+                (
+                    "k",
+                    Arc::new(arrow::array::Int32Array::from(vec![
+                        Some(1), Some(1), None, Some(10), None, Some(20),
+                    ])),
+                ),
+                ("grp", Arc::new(StringArray::from(vec!["a", "a", "a", "b", "b", "b"]))),
+            ])?;
+            let u = RecordBatch::try_from_iter(vec![
+                ("t_id", Arc::new(Int64Array::from(vec![1, 2, 2, 5])) as arrow::array::ArrayRef),
+                ("label", Arc::new(StringArray::from(vec![Some("red"), Some("blue"), Some("red"), None]))),
+            ])?;
+            upstream.ctx.register_batch("remote_t", t.clone())?;
+            upstream.ctx.register_batch("remote_u", u.clone())?;
+            let oracle = SessionContext::new();
+            oracle.register_batch("t", t)?;
+            oracle.register_batch("u", u)?;
+
+            let mut app = AppBuilder::new("sidecar_coerced_plans");
+            for (remote, name) in [("remote_t", "t"), ("remote_u", "u")] {
+                let mut dataset = Dataset::new(format!("spice.ai:{remote}"), name.to_string());
+                dataset.params = Some(Params::from_string_map(HashMap::from([
+                    ("spiceai_endpoint".to_string(), endpoint.clone()),
+                    ("spiceai_api_key".to_string(), API_KEY.to_string()),
+                ])));
+                app = app.with_dataset(dataset);
+            }
+            let sidecar = Arc::new(
+                Runtime::builder()
+                    .with_app(app.build())
+                    .with_runtime_config(Config {
+                        cluster: ClusterConfig::default().with_role(Role::Sidecar),
+                        ..Config::default()
+                    })
+                    .build()
+                    .await,
+            );
+            tokio::time::timeout(Duration::from_secs(30), Arc::clone(&sidecar).load_components())
+                .await?;
+
+            // An aggregate registered on the sidecar alone.
+            let user_sum = datafusion::logical_expr::create_udaf(
+                "sidecar_user_sum",
+                vec![arrow::datatypes::DataType::Int64],
+                Arc::new(arrow::datatypes::DataType::Int64),
+                datafusion::logical_expr::Volatility::Immutable,
+                Arc::new(|_| Ok(Box::new(user_sum::Accumulator::default()))),
+                Arc::new(vec![arrow::datatypes::DataType::Int64]),
+            );
+            runtime_udfs_api::add_user_function("sidecar_user_sum");
+            sidecar.datafusion().ctx.register_udaf(user_sum.clone());
+            oracle.register_udaf(user_sum);
+
+            let mut failures = Vec::new();
+            for (sql, evaluated) in [
+                // #17400: optimized, these became joins the upstream could not decode.
+                ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.label = 'red') ORDER BY id", Evaluated::Upstream),
+                ("SELECT id FROM t WHERE id = ANY (SELECT t_id FROM u) ORDER BY id", Evaluated::Upstream),
+                ("SELECT id FROM t WHERE id > ALL (SELECT t_id FROM u WHERE t_id < 3) ORDER BY id", Evaluated::Upstream),
+                // #17402: the sidecar expected `Decimal(20, 0)`, the upstream sent `Decimal(21, 0)`,
+                // which is what DataFusion computes once the plan is coerced.
+                ("SELECT id, rank() OVER (ORDER BY id) + 1 AS x FROM t ORDER BY id", Evaluated::Upstream),
+                // #17403: the sidecar's optimizer narrowed an uncoerced CASE to `Int32`.
+                ("SELECT CASE WHEN c IS NULL THEN c ELSE m END AS x FROM (SELECT count(*) AS c, min(t_id) AS m FROM u INTERSECT SELECT count(*), min(t_id) FROM u) s", Evaluated::Upstream),
+                // #17362: a ROWS offset decodes as the `UInt64` it is.
+                ("SELECT id, sum(k) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING) AS w FROM t ORDER BY id", Evaluated::Upstream),
+                // #17362: a zero offset is refused by the upstream's decoder.
+                ("SELECT id, sum(k) OVER (ORDER BY id ROWS BETWEEN 0 PRECEDING AND 1 FOLLOWING) AS w FROM t ORDER BY id", Evaluated::SidecarWindow),
+                // #17362: a RANGE offset decodes as a `UInt64` and the upstream's frame covers
+                // the whole partition, counting 6 where the query counts 2 or 1.
+                ("SELECT id, count(*) OVER (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS w FROM t ORDER BY id", Evaluated::SidecarWindow),
+                // #17362: clauses the encoding drops.
+                ("SELECT id, sum(k) FILTER (WHERE k > 1) OVER (PARTITION BY grp) AS w FROM t ORDER BY id", Evaluated::SidecarWindow),
+                ("SELECT id, count(DISTINCT k) OVER (PARTITION BY grp) AS w FROM t ORDER BY id", Evaluated::SidecarWindow),
+                ("SELECT id, last_value(k) IGNORE NULLS OVER (ORDER BY id) AS w FROM t ORDER BY id", Evaluated::SidecarWindow),
+                ("SELECT id, count(*) OVER (ORDER BY CAST(k AS DOUBLE) RANGE BETWEEN 2.5 PRECEDING AND CURRENT ROW) AS w FROM t ORDER BY id", Evaluated::SidecarWindow),
+                // #17401: the upstream names both windows `row_number() ORDER BY [t.id …]`.
+                ("SELECT id, r1, row_number() OVER (ORDER BY id) AS r2 FROM (SELECT id, row_number() OVER (ORDER BY id) AS r1 FROM t) s ORDER BY id", Evaluated::SidecarWindow),
+                // #17401 through a subquery with no alias.
+                ("SELECT id, r1, row_number() OVER (ORDER BY id) AS r2 FROM (SELECT id, row_number() OVER (ORDER BY id) AS r1 FROM t) ORDER BY id", Evaluated::SidecarWindow),
+                // Substrait has no GROUPS frame, so the producer refuses one.
+                ("SELECT id, count(*) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) AS w FROM t ORDER BY id", Evaluated::SidecarWindow),
+                // A Substrait measure has no null treatment: `last_value` over `grp = 'a'`
+                // is NULL respecting nulls and 1 ignoring them.
+                ("SELECT grp, last_value(k ORDER BY id) IGNORE NULLS AS v FROM t GROUP BY grp ORDER BY grp", Evaluated::SidecarAggregate),
+                // A user-registered aggregate exists only in the sidecar.
+                ("SELECT grp, sidecar_user_sum(id) AS v FROM t GROUP BY grp ORDER BY grp", Evaluated::SidecarAggregate),
+            ] {
+                // The oracle's result batches, not its unanalyzed `DataFrame::schema`,
+                // which predates coercion (`Decimal(20, 0)` for `rank() + 1`).
+                let expected = oracle.sql(sql).await?.collect().await?;
+                let expected_schema = expected
+                    .first()
+                    .map(|batch| batch.schema().as_ref().clone())
+                    .expect("every query here returns rows");
+                let actual = match rows(&sidecar, sql).await {
+                    Ok(actual) => actual,
+                    Err(error) => {
+                        failures.push(format!("{sql}: {error}"));
+                        continue;
+                    }
+                };
+                if pretty_format_batches(&actual)?.to_string()
+                    != pretty_format_batches(&expected)?.to_string()
+                {
+                    failures.push(format!(
+                        "{sql}: rows\n{}\nexpected\n{}",
+                        pretty_format_batches(&actual)?,
+                        pretty_format_batches(&expected)?
+                    ));
+                }
+                if let Some(batch) = actual.first()
+                    && batch.schema().as_ref() != &expected_schema
+                {
+                    failures.push(format!(
+                        "{sql}: schema {:?}, expected {:?}",
+                        batch.schema(),
+                        expected_schema
+                    ));
+                }
+                let explain =
+                    pretty_format_batches(&rows(&sidecar, &format!("EXPLAIN {sql}")).await?)?
+                        .to_string();
+                let physical = explain
+                    .split("physical_plan")
+                    .nth(1)
+                    .unwrap_or_default();
+                if !physical.contains("SubstraitExec") {
+                    failures.push(format!("{sql}: nothing federated\n{explain}"));
+                }
+                let in_sidecar = match evaluated {
+                    Evaluated::Upstream => {
+                        !physical.contains("WindowAggExec") && !physical.contains("AggregateExec")
+                    }
+                    Evaluated::SidecarWindow => physical.contains("WindowAggExec"),
+                    Evaluated::SidecarAggregate => physical.contains("AggregateExec"),
+                };
+                if !in_sidecar {
+                    failures.push(format!("{sql}: not evaluated as {evaluated:?}\n{explain}"));
+                }
+            }
+
+            // #17397: folded in the sidecar, `9223372036854775807 + 1` wrapped to
+            // `i64::MIN` and the filter kept every row. The upstream checks it.
+            let overflow = "SELECT id FROM t WHERE i > 9223372036854775807 + 1";
+            match rows(&sidecar, overflow).await {
+                Ok(batches) => failures.push(format!(
+                    "{overflow}: answered\n{}",
+                    pretty_format_batches(&batches)?
+                )),
+                Err(error) if !error.to_string().contains("Overflow") => {
+                    failures.push(format!("{overflow}: {error}"));
+                }
+                Err(_) => {}
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+
+            sidecar.shutdown().await;
+            Ok(())
+        })
+        .await
+}
+
+/// A `spice.ai` dataset read by a runtime outside a sidecar federates SQL to
+/// the runtime it reads. The SQL it writes drops an aggregate's `ORDER BY`,
+/// so an ordered `array_agg`, `string_agg` or `first_value` is evaluated
+/// locally rather than answered in the upstream's scan order. Regression test
+/// for #17398.
+#[tokio::test]
+async fn a_spiceai_dataset_keeps_ordered_aggregates_local() -> anyhow::Result<()> {
+    test_request_context()
+        .scope(async {
+            let auth = Arc::new(ApiKeyAuth::new(vec![ApiKey::parse_str(API_KEY)]))
+                as Arc<dyn FlightBasicAuth + Send + Sync>;
+            let (_channel, upstream, metrics_port) =
+                start_spice_test_app_with_metrics_port(Some(auth), None, None, None).await?;
+            let endpoint = format!("http://127.0.0.1:{}", metrics_port - 1);
+            // Rows out of `i` order, so an aggregate that loses its `ORDER BY`
+            // answers in scan order and differs from the oracle.
+            let t = RecordBatch::try_from_iter(vec![
+                (
+                    "id",
+                    Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as arrow::array::ArrayRef,
+                ),
+                ("i", Arc::new(Int64Array::from(vec![30, 10, 20, 60]))),
+                ("s", Arc::new(StringArray::from(vec!["c", "a", "b", "d"]))),
+            ])?;
+            upstream.ctx.register_batch("remote_t", t.clone())?;
+            let oracle = SessionContext::new();
+            oracle.register_batch("t", t)?;
+
+            let mut dataset = Dataset::new("spice.ai:remote_t", "t".to_string());
+            dataset.params = Some(Params::from_string_map(HashMap::from([
+                ("spiceai_endpoint".to_string(), endpoint),
+                ("spiceai_api_key".to_string(), API_KEY.to_string()),
+            ])));
+            let reader = Arc::new(
+                Runtime::builder()
+                    .with_app(
+                        AppBuilder::new("spiceai_ordered_aggregates")
+                            .with_dataset(dataset)
+                            .build(),
+                    )
+                    .build()
+                    .await,
+            );
+            assert_ne!(reader.role(), Role::Sidecar);
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                Arc::clone(&reader).load_components(),
+            )
+            .await?;
+            // A function registered on the reader alone, which the runtime it
+            // reads does not have.
+            let reader_function = datafusion::logical_expr::create_udf(
+                "spiceai_reader_only_identity",
+                vec![arrow::datatypes::DataType::Int64],
+                arrow::datatypes::DataType::Int64,
+                datafusion::logical_expr::Volatility::Immutable,
+                Arc::new(|arguments| Ok(arguments[0].clone())),
+            );
+            runtime_udfs_api::add_user_function("spiceai_reader_only_identity");
+            reader
+                .datafusion()
+                .ctx
+                .register_udf(reader_function.clone());
+            oracle.register_udf(reader_function);
+            // `embed` and asynchronous functions call the reader's own models.
+            // These stand-ins exist on the reader alone, so a pushed call fails
+            // on the runtime it reads.
+            let reader_embed = datafusion::logical_expr::create_udf(
+                "embed",
+                vec![arrow::datatypes::DataType::Int64],
+                arrow::datatypes::DataType::Int64,
+                datafusion::logical_expr::Volatility::Immutable,
+                Arc::new(|arguments| Ok(arguments[0].clone())),
+            );
+            reader.datafusion().ctx.register_udf(reader_embed.clone());
+            oracle.register_udf(reader_embed);
+            let reader_async = datafusion::logical_expr::async_udf::AsyncScalarUDF::new(Arc::new(
+                reader_async::Identity::default(),
+            ))
+            .into_scalar_udf();
+            reader.datafusion().ctx.register_udf(reader_async.clone());
+            oracle.register_udf(reader_async);
+
+            let mut failures = Vec::new();
+            for (sql, local_aggregate) in [
+                ("SELECT array_agg(i ORDER BY i) AS a FROM t", true),
+                ("SELECT string_agg(s, '|' ORDER BY i) AS a FROM t", true),
+                ("SELECT first_value(s ORDER BY i DESC) AS a FROM t", true),
+                // Control: an aggregate with nothing to lose is still pushed down.
+                ("SELECT sum(i) AS a FROM t", false),
+                // The reader's own function is evaluated by the reader, in
+                // the select list and in a filter.
+                (
+                    "SELECT sum(spiceai_reader_only_identity(i)) AS a FROM t",
+                    true,
+                ),
+                (
+                    "SELECT sum(i) AS a FROM t WHERE spiceai_reader_only_identity(i) > 15",
+                    true,
+                ),
+                // A plan introspection function describes the reader's plan.
+                (
+                    "SELECT sum(i) AS a FROM t WHERE arrow_typeof(i) = 'Int64'",
+                    true,
+                ),
+                // Model functions call the reader's models.
+                ("SELECT sum(embed(i)) AS a FROM t", true),
+                ("SELECT sum(i) AS a FROM t WHERE embed(i) > 15", true),
+                (
+                    "SELECT sum(spiceai_reader_async_identity(i)) AS a FROM t",
+                    true,
+                ),
+            ] {
+                let expected = oracle.sql(sql).await?.collect().await?;
+                match rows(&reader, sql).await {
+                    Ok(actual) => {
+                        if pretty_format_batches(&actual)?.to_string()
+                            != pretty_format_batches(&expected)?.to_string()
+                        {
+                            failures.push(format!(
+                                "{sql}: rows\n{}\nexpected\n{}",
+                                pretty_format_batches(&actual)?,
+                                pretty_format_batches(&expected)?
+                            ));
+                        }
+                    }
+                    Err(error) => failures.push(format!("{sql}: {error}")),
+                }
+                let explain =
+                    pretty_format_batches(&rows(&reader, &format!("EXPLAIN {sql}")).await?)?
+                        .to_string();
+                let physical = explain.split("physical_plan").nth(1).unwrap_or_default();
+                if physical.contains("AggregateExec") != local_aggregate {
+                    failures.push(format!(
+                        "{sql}: aggregate evaluated {} the reader\n{explain}",
+                        if local_aggregate { "outside" } else { "in" }
+                    ));
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+
+            reader.shutdown().await;
+            Ok(())
+        })
+        .await
+}
+
+/// A sum registered as a user aggregate, which no other runtime has.
+mod user_sum {
+    use arrow::array::{ArrayRef, Int64Array};
+    use datafusion::{common::Result, scalar::ScalarValue};
+
+    #[derive(Debug, Default)]
+    pub(super) struct Accumulator(i64);
+
+    impl datafusion::logical_expr::Accumulator for Accumulator {
+        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+            if let Some(array) = values[0].as_any().downcast_ref::<Int64Array>() {
+                self.0 += arrow::compute::sum(array).unwrap_or(0);
+            }
+            Ok(())
+        }
+
+        fn evaluate(&mut self) -> Result<ScalarValue> {
+            Ok(ScalarValue::Int64(Some(self.0)))
+        }
+
+        fn size(&self) -> usize {
+            size_of_val(self)
+        }
+
+        fn state(&mut self) -> Result<Vec<ScalarValue>> {
+            Ok(vec![ScalarValue::Int64(Some(self.0))])
+        }
+
+        fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+            self.update_batch(states)
+        }
+    }
+}
+
+/// An asynchronous function registered on a reader alone, standing in for the
+/// model functions (`ai`, `ai_if`, …) that call the reader's own models.
+mod reader_async {
+    use arrow::datatypes::DataType;
+    use async_trait::async_trait;
+    use datafusion::{
+        common::{Result, exec_err},
+        logical_expr::{
+            ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+            async_udf::AsyncScalarUDFImpl,
+        },
+    };
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub(super) struct Identity {
+        signature: Signature,
+    }
+
+    impl Default for Identity {
+        fn default() -> Self {
+            Self {
+                signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+            }
+        }
+    }
+
+    impl ScalarUDFImpl for Identity {
+        fn name(&self) -> &'static str {
+            "spiceai_reader_async_identity"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Int64)
+        }
+
+        fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            exec_err!("spiceai_reader_async_identity is evaluated asynchronously")
+        }
+    }
+
+    #[async_trait]
+    impl AsyncScalarUDFImpl for Identity {
+        async fn invoke_async_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            Ok(args.args[0].clone())
+        }
+    }
 }
 
 /// A Flight proxy in front of an upstream Spice runtime that counts the
@@ -928,7 +1356,9 @@ async fn a_template_is_never_shared_between_upstreams() -> anyhow::Result<()> {
                     )]
                     let factory =
                         FlightFactory::new("spice.ai", client, Arc::new(DefaultDialect {}))
-                            .with_substrait(true);
+                            .with_substrait(
+                                runtime_datafusion::analyzer_rule::coercion_rules().into(),
+                            );
                     let provider = factory
                         .table_provider(TableReference::bare("remote_lookups"))
                         .await

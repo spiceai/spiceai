@@ -459,14 +459,18 @@ impl DataConnectorFactory for SpiceAIFactory {
 
             #[expect(
                 clippy::disallowed_methods,
-                reason = "the remote is a Spice runtime, which has the built-in Spice functions (`json_get_str` and the rest), so pushing them lets the remote evaluate them; a user-registered UDF exists only on the runtime that registered it and is the known exception (#14224)"
+                reason = "the deny-list installed below is `spice_runtime_function_support`: the remote is a Spice runtime, which has the built-in Spice functions (`json_get_str` and the rest), so it denies only what belongs to this runtime: user-registered UDFs (#14224), plan introspection, and functions that call this runtime's models"
             )]
-            let flight_factory = FlightFactory::new(
+            let mut flight_factory = FlightFactory::new(
                 "spice.ai",
                 flight_client,
                 Arc::new(SpiceCloudPlatformDialect {}),
             )
-            .with_substrait(context.role() == Role::Sidecar);
+            .with_function_support(runtime_udfs_api::spice_runtime_function_support());
+            if context.role() == Role::Sidecar {
+                flight_factory = flight_factory
+                    .with_substrait(runtime_datafusion::analyzer_rule::coercion_rules().into());
+            }
             let reload_memory_pool = Arc::clone(
                 &context
                     .datafusion_session_context()
