@@ -377,13 +377,13 @@ fn frame_table(payload: &[u8]) -> Result<(usize, FrameTable<'_>), ArrowError> {
 /// The error for an entry whose recorded encoding this build does not know.
 fn unrecognized(value: i32) -> ArrowError {
     ArrowError::IpcError(format!(
-        "The inline entry's stored rows use encoding {value}, which this version of Spice does not read: a later version wrote them. Upgrade Spice to that version, and do not delete the acceleration data"
+        "A write-buffer entry's stored rows use encoding {value}, which this version of Spice does not read: a later version wrote them. Upgrade Spice to that version. Do not delete the acceleration data: a `sink` dataset cannot reload its rows. See: https://spiceai.org/docs/components/data-accelerators"
     ))
 }
 
 fn corrupt(what: &str) -> ArrowError {
     ArrowError::IpcError(format!(
-        "The inline entry's stored rows are corrupt: {what}. Reload the dataset from its source to rewrite them"
+        "A write-buffer entry's stored rows are corrupt: {what}. Reload the dataset from its source to rewrite them. A `sink` dataset cannot reload its rows. See: https://spiceai.org/docs/components/data-accelerators"
     ))
 }
 
@@ -640,7 +640,7 @@ mod tests {
             .expect_err("a raw stream recorded as compressed")
             .to_string();
         assert!(
-            error.starts_with("Ipc error: The inline entry's stored rows are corrupt: "),
+            error.starts_with("Ipc error: A write-buffer entry's stored rows are corrupt: "),
             "{error}"
         );
     }
@@ -669,7 +669,7 @@ mod tests {
                 .to_string();
             assert_eq!(
                 error,
-                "Ipc error: The inline entry's stored rows use encoding 7, which this version of Spice does not read: a later version wrote them. Upgrade Spice to that version, and do not delete the acceleration data"
+                "Ipc error: A write-buffer entry's stored rows use encoding 7, which this version of Spice does not read: a later version wrote them. Upgrade Spice to that version. Do not delete the acceleration data: a `sink` dataset cannot reload its rows. See: https://spiceai.org/docs/components/data-accelerators"
             );
         }
     }
@@ -690,7 +690,10 @@ mod tests {
                 .to_string()
         };
 
-        assert!(message(&[]).contains("its header is truncated"));
+        assert_eq!(
+            message(&[]),
+            "Ipc error: A write-buffer entry's stored rows are corrupt: its header is truncated. Reload the dataset from its source to rewrite them. A `sink` dataset cannot reload its rows. See: https://spiceai.org/docs/components/data-accelerators"
+        );
         assert!(message(&stored[..HEADER_BYTES - 1]).contains("its header is truncated"));
         assert!(message(&stored[..HEADER_BYTES + 3]).contains("its frame table is truncated"));
         assert!(message(&stored[..stored.len() - 1]).contains("a frame is truncated"));
