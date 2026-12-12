@@ -441,3 +441,27 @@ async fn a_scan_planned_after_a_retirement_does_not_hold_its_release() {
     drop(after_merge);
     assert_eq!(scan_sum(&provider).await, expected_sum());
 }
+
+/// A release whose pin boundary the queue cannot fix, because scan captures
+/// hold the listing fence at every check, is still made at its deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_is_made_at_its_deadline_when_the_fence_is_never_free() {
+    let provider = create("deadline_without_fence").await;
+    let root = write_and_warm(&provider).await;
+    let retired = merge_and_observe(&provider, &root).await;
+    assert!(
+        cached_for(&retired).await > 0,
+        "precondition: the retired files have cached segments"
+    );
+    // Held shared for the rest of the test, as overlapping captures would.
+    let _captures = provider.listing_fence.read().await;
+    {
+        let _retention = crate::metastore_layout::test_retention::set(Duration::from_secs(2));
+        provider.release_after_stale_scans(retired.clone(), None);
+    }
+    assert!(
+        provider.stale_scans_running(),
+        "precondition: the view cached before the merge holds every release whose boundary is fixed"
+    );
+    wait_for_release(&retired, "after the deadline, with the fence never free").await;
+}
