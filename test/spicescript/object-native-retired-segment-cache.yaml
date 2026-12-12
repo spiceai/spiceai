@@ -6,9 +6,9 @@ description: >
   that retired them, not an hour later, and with the node disk cache off. A
   replica neither compacts nor deletes files, so following the head is how it
   learns of the retirement. A replica scan that planned its read before a
-  compaction and opens the compacted files after it caches their segments
-  again; they leave once that scan ends. Every expected row was computed
-  independently of Spice.
+  compaction and opens the compacted files after it holds their release
+  back; their segments leave once that scan ends. Every expected row was
+  computed independently of Spice.
 
 sources:
   # The dataset's source; its rows are written to Spice.
@@ -103,7 +103,8 @@ steps:
     only: b
 
   # A's fourth file makes A compact all four and retire them. A releases their
-  # segments as it retires them; B, as it follows the head that retired them.
+  # segments once its scans of older snapshots end; B, once it has followed the
+  # head that retired them and its own such scans have ended.
   - spice-exec: "INSERT INTO events SELECT CAST(9000 + value AS BIGINT) AS id, CAST(value % 97 AS BIGINT) AS v FROM generate_series(1, 3000)"
     only: a
   - wait-metric:
@@ -112,7 +113,7 @@ steps:
       above: 0
       timeout: 60s
     only: a
-  # B follows the head with a count, which reads no segment, and releases
+  # B follows the head with a count, which reads no segment, and then releases
   # them; nothing on B reads the merged file until the end.
   - query: SELECT count(*) AS n FROM events
     expect: { rows: [['12000']] }
@@ -123,9 +124,9 @@ steps:
   # Three more files. B plans a scan of them, then waits 20 seconds for `slow` before it
   # reads a row. Meanwhile a fourth file, written 5 seconds in, makes A
   # compact and retire the files B's scan is about to read; B follows that
-  # head and releases them, so its scan then reads retired files and caches
-  # their segments again. Nothing on B reads the merged file, so once the scan
-  # has ended B's cache is empty again.
+  # head, but its scan still pins the older snapshot, so B releases those files
+  # only once the scan has read them and ended. Nothing on B reads the merged
+  # file, so once the scan has ended B's cache is empty again.
   - spice-exec: "INSERT INTO events SELECT CAST((${i} + 3) * 3000 + value AS BIGINT) AS id, CAST(value % 97 AS BIGINT) AS v FROM generate_series(1, 3000)"
     times: 3
     only: a

@@ -213,6 +213,24 @@ fn spawn_housekeeping() {
     });
 }
 
+/// How many segments every live cache holds for paths `matches` accepts,
+/// after applying each cache's buffered work. For tests that check when a
+/// table releases a file's segments; it walks every cache, so nothing on a
+/// query path calls it.
+#[doc(hidden)]
+pub async fn cached_segment_count(matches: impl Fn(&Path) -> bool) -> usize {
+    let mut count = 0;
+    for cache in live_caches() {
+        cache.run_pending_tasks().await;
+        count += cache
+            .cache
+            .iter()
+            .filter(|(key, _)| matches(key.1.as_ref()))
+            .count();
+    }
+    count
+}
+
 /// The installed process-wide cache, if one is installed.
 pub(crate) fn process_segment_cache() -> Option<&'static Arc<SharedSegmentCache>> {
     PROCESS_CACHE.get()?.as_ref()
