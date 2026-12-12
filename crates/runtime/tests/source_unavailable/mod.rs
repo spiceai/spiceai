@@ -1209,8 +1209,7 @@ mod served_from_acceleration {
             "the fallback must fail within the connection timeout, took {elapsed:?}"
         );
         assert!(
-            error.contains("on_zero_results: use_source")
-                && error.contains("127.0.0.1:5432"),
+            error.contains("on_zero_results: use_source") && error.contains("127.0.0.1:5432"),
             "the error must say the fallback could not reach the source and why: {error}"
         );
 

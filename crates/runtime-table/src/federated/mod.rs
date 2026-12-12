@@ -81,6 +81,7 @@ impl UnavailableTableProvider {
     /// has not been reached: the scan fails with `cause` at once instead of waiting for
     /// the connection to come back.
     fn fallback_source_unavailable(schema: SchemaRef, dataset_name: &str, cause: &str) -> Self {
+        let cause = cause.trim_end_matches('.');
         Self {
             schema,
             message: format!(
@@ -757,11 +758,10 @@ impl FederatedTable {
                         Err(cause) => {
                             failed_attempts_tx.send_modify(|attempts| {
                                 attempts.count += 1;
-                                attempts.last = Some((Instant::now(), util::single_line(&cause).into_owned()));
+                                attempts.last =
+                                    Some((Instant::now(), util::single_line(&cause).into_owned()));
                             });
-                            let delay = backoff
-                                .next_backoff()
-                                .unwrap_or(Duration::from_secs(300));
+                            let delay = backoff.next_backoff().unwrap_or(Duration::from_secs(300));
                             tokio::select! {
                                 () = tokio::time::sleep(delay) => {}
                                 () = task_retry_now.notified() => {}
@@ -970,7 +970,8 @@ mod tests {
             .expect("scanning an unreachable source must fail");
         assert!(
             error.contains("on_zero_results: use_source")
-                && error.contains("Cannot connect to the dataset deferred_ds (postgres) on db:5432."),
+                && error
+                    .contains("Cannot connect to the dataset deferred_ds (postgres) on db:5432."),
             "the error must say the fallback could not reach the source and why: {error}"
         );
     }
@@ -982,9 +983,10 @@ mod tests {
         let (table, _tx, task) = deferred_with_attempts();
         task.fail("connection refused");
 
-        let provider = tokio::time::timeout(Duration::from_millis(500), table.fallback_table_provider())
-            .await
-            .expect("a recent failure must answer without waiting");
+        let provider =
+            tokio::time::timeout(Duration::from_millis(500), table.fallback_table_provider())
+                .await
+                .expect("a recent failure must answer without waiting");
         let error = scan_error(&provider).await.expect("the scan must fail");
         assert!(error.contains("connection refused"), "{error}");
         assert!(
@@ -1014,7 +1016,11 @@ mod tests {
             .await
             .expect("the fallback must answer once the source is reached")
             .expect("the fallback must not panic");
-        assert_eq!(scan_error(&provider).await, None, "the source's provider must scan");
+        assert_eq!(
+            scan_error(&provider).await,
+            None,
+            "the source's provider must scan"
+        );
         assert!(
             table.try_table_provider_sync().is_some(),
             "the provider the fallback received is kept for later queries"
@@ -1041,6 +1047,9 @@ mod tests {
     #[tokio::test]
     async fn an_immediate_table_falls_back_to_its_provider() {
         let table = FederatedTable::new_unchecked(provider());
-        assert_eq!(scan_error(&table.fallback_table_provider().await).await, None);
+        assert_eq!(
+            scan_error(&table.fallback_table_provider().await).await,
+            None
+        );
     }
 }
