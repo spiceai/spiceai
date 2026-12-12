@@ -11,15 +11,22 @@ SPICED=${SPICED:-spiced}
 # name is looked up on PATH, and a relative path, given or from a relative PATH entry, is
 # taken from the caller's directory.
 spiced_given=$SPICED
-# type -P finds only a file on PATH, never a shell function or builtin of that name, and cd -P
-# follows each symlink before a .. after it, as the kernel does.
+# A bare name is looked up in PATH as execvp looks it up (an empty entry is the current
+# directory), never through a shell function of that name or bash's table of remembered
+# commands. A relative path is made absolute with cd -P, which follows each symlink before a
+# .. after it, as the kernel does; the ./ keeps cd from reading a directory named - as OLDPWD.
 case "$SPICED" in
   */*) ;;
-  *) SPICED=$(type -P -- "$SPICED" 2>/dev/null) || SPICED= ;;
+  *) sp_rest="$PATH:" sp_found=
+     while [ -n "$sp_rest" ]; do
+       sp_dir="${sp_rest%%:*}"; sp_rest="${sp_rest#*:}"
+       if [ -f "${sp_dir:-.}/$SPICED" ] && [ -x "${sp_dir:-.}/$SPICED" ]; then sp_found="${sp_dir:-.}/$SPICED"; break; fi
+     done
+     SPICED=$sp_found ;;
 esac
 case "$SPICED" in
   /* | "") ;;
-  *) d=$(cd -P -- "$(dirname -- "$SPICED")" 2>/dev/null && pwd -P) && SPICED="$d/$(basename -- "$SPICED")" || SPICED= ;;
+  *) d=$(cd -P -- "./$(dirname -- "$SPICED")" 2>/dev/null && pwd -P) && SPICED="$d/$(basename -- "$SPICED")" || SPICED= ;;
 esac
 [ -n "$SPICED" ] && [ -f "$SPICED" ] && [ -x "$SPICED" ] || { echo "SPICED '$spiced_given' is not an executable file; set SPICED to the spiced binary"; exit 2; }
 PY=${PY:-python3}                      # needs pyarrow
@@ -101,9 +108,10 @@ trap 'on_signal 143' TERM; trap 'on_signal 130' INT
 # sent to the whole process group: killed after making the directory and before printing its
 # name, it would leave a directory no one removes.
 HOLD=1
-W=$(trap '' TERM INT; mktemp -d /tmp/verify-retention-XXXX) && [ -n "$W" ] || { HOLD=; echo "cannot create a work directory in /tmp (mktemp failed); check that /tmp is writable"; exit 2; }
+W=$(trap '' TERM INT; mktemp -d /tmp/verify-retention-XXXX) || W=
 HOLD=
 [ -z "$HELD" ] || on_signal "$HELD"
+[ -n "$W" ] || { echo "cannot create a work directory in /tmp (mktemp failed); check that /tmp is writable"; exit 2; }
 FAIL=0
 pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; FAIL=1; }
@@ -217,8 +225,12 @@ Y
 # Every load starts after this, so a row older than the window at this moment was
 # outside it at every load. A row that ages out after its load can stay until the
 # next hourly retention check, so the expired count is taken against this moment,
-# not the time of the query.
-LOAD_START=$(date -u +%s)
+# not the time of the query. The clocks are read here as around each query, so a step
+# of the wall clock between here and a query, which moves spiced's loads and scans against
+# this moment, makes that query's counts unchecked.
+read -r LOAD_W LOAD_M <<<"$(clocks)"
+[ -n "${LOAD_M:-}" ] || { echo "could not read the clocks with $PY"; exit 2; }
+LOAD_START=${LOAD_W%.*}
 # A fixed timestamp literal taken from LOAD_START, not now().
 EXPIRED_BEFORE=$($PY -c "import datetime as d, sys; print((d.datetime.fromtimestamp(int(sys.argv[1]), d.timezone.utc) - d.timedelta(hours=24, seconds=5)).strftime('%Y-%m-%d %H:%M:%S'))" "$LOAD_START")
 start_pod iso
@@ -241,16 +253,20 @@ for m in $MODES; do for c in ts_iso ts_iso_off ts_iso_naive; do
   read -r w1 m1 <<<"$(clocks)"
   # The cutoff's moment is q_start + LIVE_MARGIN, which is w0 + LIVE_MARGIN - (w0 - q_start).
   why=$($PY -c 'import math, sys
-w0, m0, w1, m1, margin = map(float, sys.argv[1:6])
+w0, m0, w1, m1, margin, wl, ml = map(float, sys.argv[1:8])
 ran, moved = m1 - m0, (w1 - w0) - (m1 - m0)
+# Since the loads began; besides a step, NTP slews the wall clock by at most 0.5 ms a second.
+since = (w1 - wl) - (m1 - ml)
 if abs(moved) > 0.5:
     print("the clock was set %+.0f s while the query ran; run it again" % moved)
+elif abs(since) > 0.5 + 0.001 * (m1 - ml):
+    print("the clock was set %+.0f s after the datasets began loading; run it again" % since)
 # A smaller step forward moves the cutoff spiced scans with forward too: it counts as time run.
 elif ran + max(moved, 0) + (w0 - math.floor(w0)) > margin:
-    print("the query may have run %.1f s past its live cutoff, %.0f s after its start; run it on a less loaded host" % (ran + max(moved, 0) + (w0 - math.floor(w0)) - margin, margin))' "$w0" "$m0" "$w1" "$m1" "$LIVE_MARGIN") \
+    print("the query may have run %.1f s past its live cutoff, %.0f s after its start; run it on a less loaded host" % (ran + max(moved, 0) + (w0 - math.floor(w0)) - margin, margin))' "$w0" "$m0" "$w1" "$m1" "$LIVE_MARGIN" "$LOAD_W" "$LOAD_M") \
     || { fail "$t: could not read the clocks"; continue; }
   if [ -n "$why" ]; then
-    fail "$t: its live count cannot be checked: $why"
+    fail "$t: its counts cannot be checked: $why"
     continue
   fi
   # Exactly one row of three counts; anything else is not an answer to this query.
@@ -307,10 +323,20 @@ Y
 # partition filter that loads only rows since the load's own UTC midnight drops every
 # required row dated before that day, so at least one such row (WITNESS) must exist, or
 # the run proves nothing about the partition filter and is reported as inconclusive.
-WIN_START=$(date -u +%s)
+# The clocks are read around the load as around each query above: a step of the wall clock
+# while the window loads moves its cut out of this range, so its rows are then unchecked.
+read -r WS_W WS_M <<<"$(clocks)"
 start_pod window
-WIN_END=$(( $(date -u +%s) + 1 ))
+read -r WE_W WE_M <<<"$(clocks)"
+WIN_WHY=$($PY -c 'import sys
+ws, ms, we, me = map(float, sys.argv[1:5])
+moved = (we - ws) - (me - ms)
+if abs(moved) > 0.5:
+    print("the clock was set %+.0f s while it loaded; run it again" % moved)' "$WS_W" "$WS_M" "$WE_W" "$WE_M" 2>/dev/null) || WIN_WHY="could not read the clocks with $PY"
+WIN_START=${WS_W%.*}
+WIN_END=$(( ${WE_W%.*} + 1 ))
 for m in $MODES; do
+  [ -z "$WIN_WHY" ] || { fail "w_$m: its rows cannot be checked: $WIN_WHY"; continue; }
   nulls=$(q "select count(*) from w_$m where ts is null") || { fail "w_$m: query failed"; continue; }
   q "select id, cast(arrow_cast(ts, 'Timestamp(Microsecond, None)') as bigint) from w_$m where ts is not null order by id" > "$W/got_$m" \
     || { fail "w_$m: query failed"; continue; }

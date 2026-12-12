@@ -255,15 +255,17 @@ else
   }
   trap 'on_signal 143' TERM; trap 'on_signal 130' INT
   # The work directory is made once the traps are in place, so a failure from here on removes
-  # it; a signal while mktemp runs is held until OWN_WORK_DIR records whose it is. mktemp
-  # itself ignores one sent to the whole process group: killed after making the directory and
-  # before printing its name, it would leave a directory no one removes.
+  # it; a signal while mktemp runs is held until OWN_WORK_DIR records whose it is, and acted
+  # on before a failed mktemp is reported. mktemp itself ignores one sent to the whole process
+  # group: killed after making the directory and before printing its name, it would leave a
+  # directory no one removes.
   if [[ -z "${WORK_DIR:-}" ]]; then
     HOLD=1
-    WORK_DIR="$(trap '' TERM INT; mktemp -d /tmp/verify-fts-and-not-XXXX)"
-    OWN_WORK_DIR=1
+    WORK_DIR="$(trap '' TERM INT; mktemp -d /tmp/verify-fts-and-not-XXXX)" || WORK_DIR=""
+    [[ -z "$WORK_DIR" ]] || OWN_WORK_DIR=1
     HOLD=""
     [[ -z "$HELD" ]] || on_signal "$HELD"
+    [[ -n "$WORK_DIR" ]] || { echo "cannot create a work directory in /tmp (mktemp failed); check that /tmp is writable"; exit 2; }
   elif [[ -e "$WORK_DIR" && -n "$(ls -A "$WORK_DIR" 2>/dev/null)" ]]; then
     echo "WORK_DIR $WORK_DIR is not empty; pass an empty or new directory"; exit 2
   fi
