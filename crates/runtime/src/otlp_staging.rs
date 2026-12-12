@@ -14,17 +14,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! OTLP log exports stored through staged batches ([`crate::staged_ingest`])
-//! instead of a direct write, so an instance that does not write the logs
-//! dataset can still take exports.
+//! OTLP log exports stored through staged batches ([`crate::staged_ingest`]),
+//! so every instance takes exports the same way, whether or not it writes
+//! the logs dataset.
 //!
-//! On with `runtime.params.cayenne_vnext: enabled`, for an instance that
-//! takes part in staged ingest ([`Runtime::serves_publisher`](crate::Runtime)):
-//! an instance that does not write a logs dataset stages that dataset's
-//! exports and sends them to the instance that does, which writes its own
-//! directly. Otherwise the direct write is as it is. For tests only,
-//! [`MODE_ENV`] overrides that: `always` stages the writer's own exports too,
-//! and `off` stages none.
+//! Every export to a logs dataset whose acceleration takes staged batches (a
+//! keyless, unpartitioned Cayenne file table in the object-native location,
+//! with `runtime.params.cayenne_vnext: enabled`) is staged: an instance that
+//! writes the dataset commits its own batches, and one that does not sends
+//! them to the instance that does. Any other logs dataset, such as one
+//! without `cayenne_vnext`, is written directly.
 //!
 //! Each dataset has up to [`MAX_LANES`] lanes, and its exports wait in one
 //! queue. A lane is a slice of its own (named for this process, so a
@@ -96,11 +95,6 @@ use crate::datafusion::DataFusion;
 use crate::opentelemetry_logs::LOGS_STORE_SCHEMA;
 use crate::staged_ingest::{self, Sent};
 
-/// For tests only: `always` (the writer stages its own exports too) or `off`
-/// (no export is staged), overriding what `runtime.params.cayenne_vnext`
-/// decides. Not a setting.
-const MODE_ENV: &str = "SPICE_TEST_OTLP_STAGING";
-
 /// The most lanes a logs dataset opens. Lanes past the first stage only
 /// batches at least half full, so more of them stage more rows at once
 /// without making batches small: with eight lanes that each took whatever was waiting,
@@ -171,23 +165,6 @@ const _: () = assert!(
 /// it an export waits to be queued.
 const KEPT_EXPORTS: usize = 2048;
 
-/// Where exports go: see the module documentation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode {
-    Off,
-    NonPublisher,
-    Always,
-}
-
-fn parse_mode(value: &str) -> Option<Mode> {
-    match value {
-        "off" => Some(Mode::Off),
-        "non_publisher" => Some(Mode::NonPublisher),
-        "always" => Some(Mode::Always),
-        _ => None,
-    }
-}
-
 fn parse_hold_send(value: &str) -> Option<(u64, Duration)> {
     let (number, millis) = value.split_once(':')?;
     Some((
@@ -195,21 +172,6 @@ fn parse_hold_send(value: &str) -> Option<(u64, Duration)> {
         Duration::from_millis(millis.parse().ok()?),
     ))
 }
-
-/// The test override of the mode ([`MODE_ENV`]), when one is set.
-static MODE_OVERRIDE: LazyLock<Option<Mode>> = LazyLock::new(|| {
-    let value = std::env::var(MODE_ENV).ok()?;
-    let Some(mode) = parse_mode(&value) else {
-        tracing::warn!(
-            "Ignoring `{MODE_ENV}={value}`: it takes `off`, `non_publisher` or `always`, and is for tests only."
-        );
-        return None;
-    };
-    tracing::warn!(
-        "OTLP log exports are staged as `{MODE_ENV}={value}` says, for a test; this is not a setting."
-    );
-    Some(mode)
-});
 
 static HOLD_SEND: LazyLock<Option<(u64, Duration)>> = LazyLock::new(|| {
     let value = std::env::var(HOLD_SEND_ENV).ok()?;
@@ -229,29 +191,14 @@ static STAGERS: LazyLock<parking_lot::Mutex<HashMap<String, Arc<Stager>>>> =
 
 /// Reads the test settings now, so they are logged at startup.
 pub(crate) fn check_settings() {
-    LazyLock::force(&MODE_OVERRIDE);
     LazyLock::force(&HOLD_SEND);
 }
 
-/// Where this instance's exports go: `takes_part` is whether it takes part
-/// in staged ingest ([`Runtime::serves_publisher`](crate::Runtime)), unless
-/// the test override says otherwise.
-pub(crate) fn mode(takes_part: bool) -> Mode {
-    MODE_OVERRIDE.unwrap_or(if takes_part {
-        Mode::NonPublisher
-    } else {
-        Mode::Off
-    })
-}
-
-/// Whether this instance, in `mode`, stores `table`'s exports through
-/// staged batches.
-pub(crate) fn stages(mode: Mode, df: &DataFusion, table: &TableReference) -> bool {
-    match mode {
-        Mode::Off => false,
-        Mode::Always => true,
-        Mode::NonPublisher => !staged_ingest::writes_here(df, &table.to_string()),
-    }
+/// Whether this instance stores `table`'s exports through staged batches:
+/// whenever its acceleration commits them
+/// ([`staged_ingest::commits_staged_batches`]).
+pub(crate) async fn stages(df: &DataFusion, table: &TableReference) -> bool {
+    staged_ingest::commits_staged_batches(df, &table.to_string()).await
 }
 
 /// One export waiting for a lane.

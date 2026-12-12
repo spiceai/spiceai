@@ -2031,6 +2031,13 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Whether the table takes staged batches
+    /// ([`Self::stage_append_files`]): see [`Self::ensure_stages_files`].
+    #[must_use]
+    pub fn stages_files(&self) -> bool {
+        self.ensure_stages_files().is_ok()
+    }
+
     /// Refuse a table whose appends cannot be staged on one instance and
     /// committed on another: only a keyless table in the object-native
     /// location names its files from its writers' declarations, and only a

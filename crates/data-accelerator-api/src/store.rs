@@ -107,6 +107,11 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
         target_partitions: usize,
     ) -> datafusion::error::Result<Box<dyn StagedAppend>>;
 
+    /// Whether the table takes [`Self::stage_batch`] and
+    /// [`Self::publish_staged_batch`]; a table that does not is written
+    /// directly. No default, so every implementation answers for itself.
+    fn stages_batches(&self) -> bool;
+
     /// Writes `data` as data files in the dataset's location for its
     /// publisher to commit, as batch `number` (from 1) of the stager's
     /// `slice`, and returns the batch, encoded for

@@ -660,22 +660,16 @@ impl LogsService for LogsIngestService {
             )));
         }
         let stored = records - rejected;
-        // An instance that takes part in staged ingest stores the exports of a
-        // dataset another instance writes through staged batches (see
-        // `otlp_staging`); otherwise the staging mode is never asked for the
-        // engine.
-        let staging = self
+        // Every export to a dataset whose acceleration commits staged batches goes
+        // through them (see `otlp_staging`); any other is written directly.
+        let staging_df = self
             .runtime
             .as_ref()
             .and_then(Weak::upgrade)
-            .and_then(|runtime| {
-                let mode = crate::otlp_staging::mode(runtime.serves_publisher());
-                (mode != crate::otlp_staging::Mode::Off).then(|| (mode, runtime.datafusion()))
-            });
+            .map(|runtime| runtime.datafusion());
         for table in &tables {
-            if let Some((_, df)) = staging
-                .as_ref()
-                .filter(|(mode, df)| crate::otlp_staging::stages(*mode, df, table))
+            if let Some(df) = staging_df.as_ref()
+                && crate::otlp_staging::stages(df, table).await
             {
                 // Answered once the batch carrying the export is committed.
                 if let Err(status) =

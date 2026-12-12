@@ -47,6 +47,7 @@ limitations under the License.
 use std::sync::Arc;
 use std::time::Duration;
 
+use cache::Caching;
 use data_accelerator_api::{AcceleratedStore, PublishOutcome};
 use datafusion::common::TableReference;
 use runtime_proto::{
@@ -150,6 +151,37 @@ async fn staging_store(
         _ => Err(StoreLookup::Unsupported(format!(
             "dataset '{dataset}' is not accelerated by a table that commits staged batches"
         ))),
+    }
+}
+
+/// Forgets the query results and plans cached from `dataset` once a staged
+/// batch of it commits here, as a direct write does, so a query after the
+/// commit sees its rows. A batch answered as already committed forgets them
+/// too: its first commit may still be forgetting them when the resend is
+/// answered.
+async fn forget_cached_reads(df: &DataFusion, dataset: &str) {
+    let table = TableReference::parse_str(dataset);
+    forget_cached_reads_in(&df.caching(), table).await;
+}
+
+async fn forget_cached_reads_in(caching: &Arc<Caching>, table: TableReference) {
+    if let Err(error) = caching.invalidate_for_table(table.clone()).await {
+        tracing::warn!(
+            "Failed to forget the query results cached from dataset '{table}' after a staged batch of it committed, so a repeated query may answer without the batch's rows until its cached result expires. Cause: {error}"
+        );
+    }
+}
+
+/// Whether `dataset`'s acceleration takes staged batches
+/// ([`AcceleratedStore::stages_batches`]), so its writes can go through
+/// [`stage`] and [`send`]. A dataset not loaded here yet counts as one that
+/// does: staging it then fails as retryable until it loads, rather than its
+/// write going another way meanwhile.
+pub(crate) async fn commits_staged_batches(df: &DataFusion, dataset: &str) -> bool {
+    match staging_store(df, dataset).await {
+        Ok(store) => store.stages_batches(),
+        Err(StoreLookup::NotLoaded(_)) => true,
+        Err(StoreLookup::Unsupported(_)) => false,
     }
 }
 
@@ -281,10 +313,20 @@ pub(crate) async fn handle_commit(
         async move {
             let _permit = permit;
             match staging_store(&df, &dataset).await {
-                Ok(store) => store
-                    .publish_staged_batch(&batch)
-                    .await
-                    .map_err(|error| Status::internal(error.to_string())),
+                Ok(store) => {
+                    let outcome = store
+                        .publish_staged_batch(&batch)
+                        .await
+                        .map_err(|error| Status::internal(error.to_string()));
+                    if matches!(
+                        outcome,
+                        Ok(PublishOutcome::Committed { .. }
+                            | PublishOutcome::AlreadyCommitted { .. })
+                    ) {
+                        forget_cached_reads(&df, &dataset).await;
+                    }
+                    outcome
+                }
                 Err(StoreLookup::NotLoaded(cause)) => Err(Status::unavailable(cause)),
                 Err(StoreLookup::Unsupported(reason)) => Ok(PublishOutcome::Refused { reason }),
             }
@@ -369,11 +411,6 @@ fn known_writer(df: &DataFusion, dataset: &str) -> Option<String> {
         }
         runtime_status::WriterKnown::Unknown => None,
     }
-}
-
-/// Whether this instance is the one known to write `dataset`.
-pub(crate) fn writes_here(df: &DataFusion, dataset: &str) -> bool {
-    known_writer(df, dataset).is_some_and(|id| id == util::instance_id::instance_id())
 }
 
 /// Where a batch of a dataset goes.
@@ -499,9 +536,18 @@ async fn commit_here(df: &DataFusion, dataset: &str, batch: &[u8]) -> Result<Sen
     })?;
     let commit = {
         let batch = batch.to_vec();
+        let caching = df.caching();
+        let table = TableReference::parse_str(dataset);
         async move {
             let _permit = permit;
-            store.publish_staged_batch(&batch).await
+            let outcome = store.publish_staged_batch(&batch).await;
+            if matches!(
+                outcome,
+                Ok(PublishOutcome::Committed { .. } | PublishOutcome::AlreadyCommitted { .. })
+            ) {
+                forget_cached_reads_in(&caching, table).await;
+            }
+            outcome
         }
     };
     let query_runtime = df.cpu_runtime().unwrap_or(&df.io_runtime);

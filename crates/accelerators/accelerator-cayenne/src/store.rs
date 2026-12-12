@@ -82,6 +82,10 @@ impl AcceleratedStore for CayenneStore {
         Ok(Box::new(CayenneStaged(staged)))
     }
 
+    fn stages_batches(&self) -> bool {
+        self.0.stages_files()
+    }
+
     async fn stage_batch(
         &self,
         data: SendableRecordBatchStream,

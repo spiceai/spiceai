@@ -1092,12 +1092,12 @@ impl Runtime {
         Arc::clone(&self.accelerator_engine_registry)
     }
 
-    /// Whether this instance takes part in staged ingest: it serves
-    /// `PublisherService` on its internal port for the datasets it writes, and
-    /// stages writes to the datasets another instance writes. Only with
-    /// `runtime.params.cayenne_vnext: enabled`, then see
+    /// Whether this instance serves `PublisherService` on its internal port,
+    /// so other instances can send it staged batches of the datasets it
+    /// writes. Only with `runtime.params.cayenne_vnext: enabled`, then see
     /// [`staged_ingest::serves_publisher`]: only an instance that shares
-    /// state through `runtime.state.location` has staged batches to commit.
+    /// state through `runtime.state.location` is sent batches. Staging and
+    /// committing its own batches does not depend on it.
     pub(crate) fn serves_publisher(&self) -> bool {
         self.cayenne_vnext
             && staged_ingest::serves_publisher(
