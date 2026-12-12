@@ -208,6 +208,10 @@ struct Inner {
     since_floor: Vec<(u64, Vec<Record>)>,
     /// The commit of the last checkpoint staged; its floor publishes with the next commit.
     staged_checkpoint: u64,
+    /// Encodes each checkpoint's pages from the pages of the last one, so only
+    /// the content that changed is encoded and uploaded again; reset whenever
+    /// an upload fails or the floor state is replaced.
+    page_encoder: Arc<parking_lot::Mutex<cayenne_metastore_actions::PageEncoder>>,
     /// The checkpoint uploading beside the commits, and its commit. Its floor
     /// is recorded at the first commit after the upload finishes. A commit
     /// waits for the upload only once the head lists as many batches above its

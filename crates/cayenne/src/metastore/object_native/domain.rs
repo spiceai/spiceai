@@ -705,6 +705,18 @@ fn carried_landed(
     }
 }
 
+/// The size a checkpoint page is cut at on average.
+const PAGE_TARGET_BYTES: u64 = 16 * 1024;
+
+/// An encoder that knows no earlier pages. A catalog replaces its encoder
+/// rather than reset it, so an upload still encoding with the old one never
+/// holds up the caller, and what it encodes is never reused.
+fn new_page_encoder() -> Arc<parking_lot::Mutex<cayenne_metastore_actions::PageEncoder>> {
+    Arc::new(parking_lot::Mutex::new(
+        cayenne_metastore_actions::PageEncoder::new(PAGE_TARGET_BYTES),
+    ))
+}
+
 pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
     let mut state = DatasetState::default();
     if let Some(root) = opened.checkpoint_root {
@@ -793,12 +805,44 @@ impl Inner {
                 }
             }
         }
-        let root = cayenne_metastore_actions::state_as_root(&self.floor_state).encode_to_vec();
-        let upload = tokio::spawn(
-            self.writer_mut()?
-                .stage_checkpoint(at, root.into())
-                .map_err(invalid)?,
-        );
+        // The floor state shares its structure with this copy, so the copy is
+        // cheap. The encoding runs on a blocking thread inside the upload, and
+        // re-encodes only the pages whose content changed since the last one.
+        let state = self.floor_state.clone();
+        let encoder = Arc::clone(&self.page_encoder);
+        let staged = self
+            .writer_mut()?
+            .stage_paged_checkpoint(at, move || {
+                encoder
+                    .lock()
+                    .encode(&state)
+                    .into_iter()
+                    .map(|page| match page.bytes {
+                        Some(bytes) => object_store_occ::headlog::PageOut::new(bytes.into()),
+                        None => object_store_occ::headlog::PageOut::listed(page.digest, page.len),
+                    })
+                    .collect()
+            })
+            .map_err(invalid)?;
+        let dataset = Arc::clone(&self.dataset);
+        let upload = tokio::spawn(async move {
+            let upload = staged.await?;
+            tracing::debug!(
+                dataset = %dataset,
+                at,
+                pages = upload.pages,
+                bytes = upload.bytes,
+                uploaded_pages = upload.uploaded_pages,
+                uploaded_bytes = upload.uploaded_bytes,
+                checkpoint_bytes = upload.checkpoint_bytes,
+                encode_us = upload.encode_us,
+                floor_us = upload.floor_us,
+                pages_us = upload.pages_us,
+                root_us = upload.root_us,
+                "checkpoint uploaded"
+            );
+            Ok(())
+        });
         // A head with no room for further batches above its floor records the
         // checkpoint before the next commit, as if it were uploaded in line.
         if self.batches_above_floor() >= self.upload_backlog_bound() {
@@ -815,8 +859,22 @@ impl Inner {
         at: u64,
         upload: tokio::task::JoinHandle<object_store_occ::headlog::Result<()>>,
     ) -> CatalogResult<()> {
-        upload.await.map_err(invalid)?.map_err(invalid)?;
-        self.writer_mut()?.record_checkpoint(at).map_err(invalid)?;
+        let uploaded = upload
+            .await
+            .map_err(invalid)
+            .and_then(|r| r.map_err(invalid));
+        if let Err(error) = uploaded {
+            // The encoder's pages may not all have landed: the next checkpoint
+            // writes every page again.
+            self.page_encoder = new_page_encoder();
+            return Err(error);
+        }
+        if let Err(error) = self.writer_mut()?.record_checkpoint(at) {
+            // The encoder's pages are not the floor's: the next checkpoint
+            // writes every page again.
+            self.page_encoder = new_page_encoder();
+            return Err(invalid(error));
+        }
         self.staged_checkpoint = at;
         self.collect();
         Ok(())
@@ -995,6 +1053,21 @@ impl Inner {
         }
         let mut actions = actions;
         self.stamp(&mut actions);
+        // The record applies to this state next, so its files may be named by
+        // the snapshots it holds. A transaction's `Prepare` applies later, to
+        // a state not known yet, and is not carried. Buffered records publish
+        // joined into one, whose own steps (restoring a replaced snapshot made
+        // current, rebasing deltas) run once around all of them, so a later
+        // record could resolve its source otherwise on replay than here: only
+        // a record that publishes first for its tables is carried.
+        let tables = self.tables_of(&actions);
+        if self
+            .pending
+            .iter()
+            .all(|buffer| buffer.tables.is_disjoint(&tables))
+        {
+            self.reader.state.carry_files(&mut actions);
+        }
         let record = Record {
             committed_unix_ms: 0,
             actions,
@@ -2057,6 +2130,7 @@ impl Inner {
                 floor_state,
                 since_floor,
                 staged_checkpoint: 0,
+                page_encoder: new_page_encoder(),
                 checkpoint_upload: None,
                 pending: Vec::new(),
                 immediate,
@@ -2238,6 +2312,7 @@ impl Inner {
         self.since_floor = replayed.since_floor;
         // An upload staged from the replaced floor state is not recorded.
         self.checkpoint_upload = None;
+        self.page_encoder = new_page_encoder();
         self.head = Head::Replica(Box::new(reader));
         Ok(landed)
     }
@@ -2270,7 +2345,10 @@ fn replica_error(dataset: &str) -> CatalogError {
 mod tests {
     use super::super::unit::Units;
     use super::super::{LeaseSettings, WriteUnits};
-    use super::{Access, Arc, DatasetStateReader, Domain, NativeCatalogConfig};
+    use super::{
+        Access, Arc, DatasetState, DatasetStateReader, Domain, NativeCatalogConfig, Reader,
+        replay_state,
+    };
     use object_store::{ObjectStore, memory::InMemory, path::Path};
     use parking_lot::Mutex;
 
@@ -2390,6 +2468,111 @@ mod tests {
             .expect("a leased log has a unit")
             .keep()
             .await;
+    }
+
+    /// Buffered commits publish joined into one record, whose steps run once
+    /// around it: a later commit carried against the state an earlier one left
+    /// could replay otherwise than the writer applied it. Here the first
+    /// record revives a replaced snapshot, the second replaces it again, and
+    /// the third names files the revived snapshot holds. The carried snapshot
+    /// and the current one must replay as the writer applied them.
+    #[tokio::test]
+    async fn buffered_commits_replay_as_the_writer_applied_them() {
+        use crate::catalog::MetadataCatalog;
+        use cayenne_metastore_actions::{Action, Kind, proto};
+
+        const TABLE: &str = "t";
+        let entry = |path: String, seq: i64| proto::FileEntry {
+            path: path.clone(),
+            rows: 1,
+            size: 10,
+            min_seq: seq,
+            max_seq: seq,
+            digest: Some(format!("d-{path}")),
+            ..proto::FileEntry::default()
+        };
+        let files = |seq: i64| (0..32).map(|i| entry(format!("f{i}"), seq)).collect();
+        let add = |snapshot: &str, files: Vec<proto::FileEntry>, upsert: bool| {
+            Action::new(Kind::AddFiles(proto::AddFiles {
+                table_id: TABLE.into(),
+                snapshot_id: snapshot.into(),
+                files,
+                upsert,
+            }))
+        };
+        let set_current = |snapshot: &str| {
+            Action::new(Kind::SetCurrentSnapshot(proto::SetCurrentSnapshot {
+                table_id: TABLE.into(),
+                snapshot_id: snapshot.into(),
+                expected_previous: None,
+            }))
+        };
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = Path::from("catalog");
+        let domain = Domain::create_with_config(
+            Arc::clone(&store),
+            prefix.clone(),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "",
+            None,
+        )
+        .await
+        .expect("create the log");
+        domain
+            .commit_actions(vec![
+                Action::new(Kind::CreateTable(proto::CreateTable {
+                    table_id: TABLE.into(),
+                    name: TABLE.into(),
+                    path: "data".into(),
+                    current_snapshot_id: "s0".into(),
+                    ..proto::CreateTable::default()
+                })),
+                add("s1", files(1), false),
+                set_current("s1"),
+            ])
+            .await
+            .expect("create the table");
+        domain
+            .commit_actions(vec![add("s2", files(1), false), set_current("s2")])
+            .await
+            .expect("replace s1");
+        crate::catalog::with_deferred_commits(async {
+            for actions in [
+                vec![set_current("s1")],
+                vec![add("s2", vec![entry("f0".into(), 2)], true)],
+                vec![add("s3", files(1), false), set_current("s3")],
+            ] {
+                domain
+                    .commit_actions(actions)
+                    .await
+                    .expect("buffer a commit");
+            }
+            domain.commit_pending().await.expect("publish the buffers");
+        })
+        .await;
+
+        let written = domain.read().await.expect("the writer's state");
+        let (_, opened) = Reader::open(Arc::clone(&store), prefix)
+            .await
+            .expect("open the log from storage");
+        let replayed = replay_state(opened).expect("replay the log").state;
+        let s3 = |state: &DatasetState| {
+            state.tables[TABLE]
+                .snapshot_manifest("s3")
+                .expect("s3 is listed")
+        };
+        assert_eq!(s3(&replayed), s3(&written.state), "s3 replays as written");
+        let current = |state: &DatasetState| {
+            let table = &state.tables[TABLE];
+            (
+                table.current_snapshot_id.clone(),
+                table.snapshot_manifest(&table.current_snapshot_id),
+            )
+        };
+        assert_eq!(current(&replayed), current(&written.state));
     }
 
     #[tokio::test]

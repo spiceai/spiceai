@@ -296,6 +296,77 @@ fn selects(select_kind: Select, ids: &[String], id: &str) -> bool {
 }
 
 impl DatasetState {
+    /// Restate, as `AddFilesFrom`, each `AddFiles` of `actions` that shares
+    /// files with its table's current snapshot, when that is smaller: the
+    /// shared files are named by the current snapshot rather than repeated.
+    /// `actions` must be the next record this state applies. Each is encoded
+    /// against the actions before it applied in order to a copy, and checked
+    /// to resolve to exactly its files there. A record applies with steps of
+    /// its own around its actions (it restores the rows of a replaced snapshot
+    /// it writes before any action), so the restated record is then applied
+    /// as a record beside the one as written, and kept only if every table it
+    /// carries in ends exactly the same; otherwise `actions` is unchanged.
+    pub fn carry_files(&self, actions: &mut [Action]) {
+        let mut restated = actions.to_vec();
+        let mut working = self.clone();
+        let mut tables = BTreeSet::new();
+        for action in &mut restated {
+            if let Some(Kind::AddFiles(add)) = &action.kind
+                && let Some(carried) = working.carried(add)
+            {
+                tables.insert(add.table_id.clone());
+                // Applied as written, which is how the copy carries on.
+                let written = std::mem::replace(action, Action::new(Kind::AddFilesFrom(carried)));
+                if working.apply_action(&written).is_err() {
+                    return;
+                }
+                continue;
+            }
+            if working.apply_action(action).is_err() {
+                return;
+            }
+        }
+        if tables.is_empty() {
+            return;
+        }
+        let (mut written, mut carried) = (self.clone(), self.clone());
+        if written.apply_actions(actions).is_err() || carried.apply_actions(&restated).is_err() {
+            return;
+        }
+        if tables
+            .iter()
+            .all(|table| written.tables.get(table) == carried.tables.get(table))
+        {
+            actions.clone_from_slice(&restated);
+        }
+    }
+
+    fn carried(&self, add: &crate::proto::AddFiles) -> Option<crate::proto::SnapshotDelta> {
+        if add.upsert || add.files.len() < 2 {
+            return None;
+        }
+        let table = self.tables.get(&add.table_id)?;
+        let source = table.current_snapshot_id.as_str();
+        if source.is_empty() || source == add.snapshot_id {
+            return None;
+        }
+        let from = table.snapshot_manifest(source)?;
+        let files: crate::snapshots::Manifest = add
+            .files
+            .iter()
+            .map(|file| (Arc::from(file.path.as_str()), Arc::new(file.clone())))
+            .collect();
+        if files.len() != add.files.len() {
+            return None;
+        }
+        let delta = crate::snapshots::SnapshotDelta::between(&files, &from, Arc::from(source), 0);
+        if delta.resolve(&from) != files {
+            return None;
+        }
+        let carried = delta.to_proto(&add.table_id, &add.snapshot_id);
+        (carried.encoded_len() < add.encoded_len()).then_some(carried)
+    }
+
     fn table(&mut self, action: &'static str, table_id: &str) -> Result<&mut TableState> {
         self.tables
             .get_mut(table_id)
@@ -378,9 +449,10 @@ impl DatasetState {
     ///
     /// # Errors
     ///
-    /// Returns [`ApplyError`] when a guard fails. The state then holds the
-    /// actions before the failing one and no longer matches any committed
-    /// state: the caller must discard it and rebuild from the log.
+    /// Returns [`ApplyError`] when a guard fails. The state then holds some of
+    /// the actions before the failing one (a run of `RetireFiles` applies as
+    /// one) and no longer matches any committed state: the caller must
+    /// discard it and rebuild from the log.
     pub fn apply_in_place(&mut self, record: &Record) -> Result<()> {
         self.apply_actions(&record.actions)
     }
@@ -395,8 +467,37 @@ impl DatasetState {
         let restored = self.restore_changed_rows(actions, &resolved)?;
         let stats_written = Self::stats_written(actions, &resolved);
         let snapshots_before = self.snapshots_before(actions, &resolved);
-        for action in actions {
+        let mut rest = actions;
+        while let Some((action, after)) = rest.split_first() {
+            // A run of `RetireFiles` for one table applies as one: retiring a
+            // key changes no live set, so each key is checked against the same
+            // one, built once. A paged root states each retired key apart.
+            if let Some(Kind::RetireFiles(first)) = &action.kind {
+                let run = after
+                    .iter()
+                    .take_while(|next| {
+                        matches!(&next.kind, Some(Kind::RetireFiles(k)) if k.table_id == first.table_id)
+                    })
+                    .count();
+                if run > 0 {
+                    let keys = std::iter::once(action)
+                        .chain(&after[..run])
+                        .filter_map(|a| match &a.kind {
+                            Some(Kind::RetireFiles(k)) => Some(k.keys.iter().cloned()),
+                            _ => None,
+                        })
+                        .flatten()
+                        .collect();
+                    self.apply_action(&Action::new(Kind::RetireFiles(crate::proto::FileKeys {
+                        table_id: first.table_id.clone(),
+                        keys,
+                    })))?;
+                    rest = &after[run..];
+                    continue;
+                }
+            }
             self.apply_action(action)?;
+            rest = after;
         }
         let none = BTreeMap::new();
         for (table_id, (files, replaced, live)) in snapshots_before {
@@ -534,6 +635,9 @@ impl DatasetState {
         for action in actions.iter().chain(resolved) {
             let (table_id, snapshots): (&str, Vec<Arc<str>>) = match &action.kind {
                 Some(Kind::AddFiles(a)) => (&a.table_id, vec![Arc::from(a.snapshot_id.as_str())]),
+                Some(Kind::AddFilesFrom(d)) => {
+                    (&d.table_id, vec![Arc::from(d.snapshot_id.as_str())])
+                }
                 Some(Kind::RemoveFiles(a)) if select(a.select) == Select::Listed => (
                     &a.table_id,
                     a.snapshot_ids
@@ -636,6 +740,7 @@ impl DatasetState {
                         | Kind::SetGroup(_)
                         | Kind::RemoveGroups(_)
                         | Kind::AddFiles(_)
+                        | Kind::AddFilesFrom(_)
                         | Kind::RemoveFiles(_)
                 )
             );
@@ -796,6 +901,36 @@ impl DatasetState {
                     }
                     table.files.insert(key, Arc::new(file.clone()));
                 }
+            }
+            Kind::AddFilesFrom(d) => {
+                // The files are the delta resolved against its source's
+                // manifest as it stands now; then exactly `AddFiles`.
+                let table = self.table(name, &d.table_id)?;
+                let guard = |guard: String| ApplyError::Guard {
+                    action: name,
+                    table_id: d.table_id.clone(),
+                    guard,
+                };
+                let source = table.snapshot_manifest(&d.successor).ok_or_else(|| {
+                    guard(format!(
+                        "source snapshot {} of {} resolves",
+                        d.successor, d.snapshot_id
+                    ))
+                })?;
+                let delta = crate::snapshots::SnapshotDelta::from_proto(d).ok_or_else(|| {
+                    guard(format!("the files of snapshot {} decode", d.snapshot_id))
+                })?;
+                let files = delta
+                    .resolve(&source)
+                    .into_values()
+                    .map(|file| (*file).clone())
+                    .collect();
+                self.apply_action(&Action::new(Kind::AddFiles(crate::proto::AddFiles {
+                    table_id: d.table_id.clone(),
+                    snapshot_id: d.snapshot_id.clone(),
+                    files,
+                    upsert: false,
+                })))?;
             }
             Kind::RemoveFiles(a) => {
                 let table = self.table(name, &a.table_id)?;
@@ -1175,9 +1310,10 @@ impl DatasetState {
                         ),
                     }
                 })?;
-                table
-                    .replaced
-                    .insert(Arc::from(a.snapshot_id.as_str()), Arc::new(delta));
+                table.replaced.insert(
+                    Arc::from(a.snapshot_id.as_str()),
+                    Arc::new(delta.without_own_stats()),
+                );
             }
             Kind::ForgetSnapshots(a) => {
                 let table = self.table(name, &a.table_id)?;

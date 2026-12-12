@@ -106,7 +106,7 @@ impl Inner {
     /// The tables `actions` change: each action's table, and for a source
     /// position the table of the dataset its key names (`<store>/<dataset>`).
     /// `""` stands for a change no table owns.
-    fn tables_of(&self, actions: &[Action]) -> std::collections::BTreeSet<String> {
+    pub(super) fn tables_of(&self, actions: &[Action]) -> std::collections::BTreeSet<String> {
         actions
             .iter()
             .map(|action| match action.kind.as_ref() {

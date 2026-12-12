@@ -10,7 +10,7 @@ use prost::Message;
 
 use super::{
     Batch, Error, Head, HeadState, PreparedAttempt, Result, decode_head, decode_record, invalid,
-    load_checkpoint, numbered, read_head_at, spilled_path,
+    load_checkpoint_root, numbered, read_head_at, spilled_path,
 };
 
 /// Default bound on a reader's concurrent GETs (batches and spilled payloads).
@@ -247,7 +247,7 @@ async fn load(
         if head.floor == 0 {
             Ok(None)
         } else {
-            load_checkpoint(store, prefix, head)
+            load_checkpoint_root(store, prefix, head, concurrency)
                 .await
                 .map(|c| Some((c.root, c.attempts)))
         }
