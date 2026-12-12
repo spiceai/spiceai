@@ -7,12 +7,17 @@ set -u
 unset CDPATH
 HERE=$(cd "$(dirname "$0")" && pwd)
 SPICED=${SPICED:-spiced}
-# spiced starts from each dataset's own directory, so SPICED is made absolute here: a path
-# from the caller's directory, a bare name from PATH.
+# spiced starts from each dataset's own directory, so SPICED is made absolute here: a bare
+# name is looked up on PATH, and a relative path, given or from a relative PATH entry, is
+# taken from the caller's directory.
 spiced_given=$SPICED
 case "$SPICED" in
-  */*) d=$(cd "$(dirname -- "$SPICED")" 2>/dev/null && pwd -P) && SPICED="$d/$(basename -- "$SPICED")" || SPICED= ;;
+  */*) ;;
   *) SPICED=$(command -v -- "$SPICED" 2>/dev/null) || SPICED= ;;
+esac
+case "$SPICED" in
+  /* | "") ;;
+  *) d=$(cd "$(dirname -- "$SPICED")" 2>/dev/null && pwd -P) && SPICED="$d/$(basename -- "$SPICED")" || SPICED= ;;
 esac
 [ -n "$SPICED" ] && [ -f "$SPICED" ] && [ -x "$SPICED" ] || { echo "SPICED '$spiced_given' is not an executable file; set SPICED to the spiced binary"; exit 2; }
 PY=${PY:-python3}                      # needs pyarrow
@@ -20,8 +25,10 @@ HP=${HP:-18190}; FP=${FP:-50161}
 MODES=${MODES:-"memory file"}          # Cayenne acceleration modes to cover
 # Seconds past a query's start at which its live cutoff falls; see check 1.
 LIVE_MARGIN=30
-# The wall clock and a monotonic one, read together: "WALL MONOTONIC", in seconds.
-clocks() { $PY -c 'import time; print("%.6f %.6f" % (time.time(), time.monotonic()))'; }
+# The wall clock and the system's monotonic clock, read together: "WALL MONOTONIC", in
+# seconds. CLOCK_MONOTONIC, not time.monotonic(), which some Pythons (Apple's 3.9) count from
+# each process's own start, so two processes' readings cannot be compared.
+clocks() { $PY -c 'import time; print("%.6f %.6f" % (time.time(), time.clock_gettime(time.CLOCK_MONOTONIC)))'; }
 # ENGINES selects accelerators, which this script does not run: refuse it, so a caller
 # expecting that matrix is not given the MODES matrix instead.
 [ -z "${ENGINES+set}" ] || { echo "ENGINES is not read: set MODES to the Cayenne modes to cover (memory, file; default \"memory file\")"; exit 2; }

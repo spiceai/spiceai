@@ -101,27 +101,6 @@ else
   METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:19391}"
   # Only a work directory this script created is removed; a WORK_DIR you pass is yours.
   OWN_WORK_DIR=0
-  if [[ -z "${WORK_DIR:-}" ]]; then
-    WORK_DIR="$(mktemp -d /tmp/verify-refresh-body-XXXX)"
-    OWN_WORK_DIR=1
-  elif [[ -e "$WORK_DIR" && -n "$(ls -A "$WORK_DIR" 2>/dev/null)" ]]; then
-    # The helper writes data/ and spicepod.yaml; never overwrite a caller's files.
-    echo "WORK_DIR $WORK_DIR is not empty; pass an empty or new directory"; exit 2
-  fi
-  mkdir -p "$WORK_DIR/data"
-  # Absolute, so the CSV path in the Spicepod and the log redirect work after `cd`.
-  WORK_DIR="$(cd "$WORK_DIR" && pwd)"
-  printf 'id,name\n1,a\n2,b\n' > "$WORK_DIR/data/events.csv"
-  cat > "$WORK_DIR/spicepod.yaml" <<YAML
-version: v1
-kind: Spicepod
-name: verify-refresh-body
-datasets:
-  - from: file:$WORK_DIR/data/events.csv
-    name: $DATASET
-    params: {file_format: csv}
-    acceleration: {enabled: true, engine: cayenne, refresh_mode: full}
-YAML
   # TERM, then KILL 10 s later if it still runs, each only while spiced_running. Once that
   # is false bash has reaped it, so nothing is left to wait for.
   stop_spiced() {
@@ -180,6 +159,32 @@ YAML
     exit "$1"
   }
   trap 'on_signal 143' TERM; trap 'on_signal 130' INT
+  # The work directory is made once the traps are in place, so a failure from here on removes
+  # it; a signal while mktemp runs is held until OWN_WORK_DIR records whose it is.
+  if [[ -z "${WORK_DIR:-}" ]]; then
+    HOLD=1
+    WORK_DIR="$(mktemp -d /tmp/verify-refresh-body-XXXX)"
+    OWN_WORK_DIR=1
+    HOLD=""
+    [[ -z "$HELD" ]] || on_signal "$HELD"
+  elif [[ -e "$WORK_DIR" && -n "$(ls -A "$WORK_DIR" 2>/dev/null)" ]]; then
+    # The helper writes data/ and spicepod.yaml; never overwrite a caller's files.
+    echo "WORK_DIR $WORK_DIR is not empty; pass an empty or new directory"; exit 2
+  fi
+  mkdir -p "$WORK_DIR/data"
+  # Absolute, so the CSV path in the Spicepod and the log redirect work after `cd`.
+  WORK_DIR="$(cd "$WORK_DIR" && pwd)"
+  printf 'id,name\n1,a\n2,b\n' > "$WORK_DIR/data/events.csv"
+  cat > "$WORK_DIR/spicepod.yaml" <<YAML
+version: v1
+kind: Spicepod
+name: verify-refresh-body
+datasets:
+  - from: file:$WORK_DIR/data/events.csv
+    name: $DATASET
+    params: {file_format: csv}
+    acceleration: {enabled: true, engine: cayenne, refresh_mode: full}
+YAML
   # Refuse to start if something already answers on HTTP_ADDR: the results would come
   # from that process, not from the binary under test.
   http_addr_ok "$HTTP_ADDR" || { echo "HTTP_ADDR must be one IPv4 address and port, such as 127.0.0.1:18391, not $HTTP_ADDR"; exit 2; }
@@ -217,9 +222,11 @@ EP="$URL/v1/datasets/$DATASET/acceleration/refresh"
 NO_RESPONSE=0
 # The cases whose status differs from SKILL.md's table, one line each.
 MISMATCH=""
-run() { # $1 = label, $2 = the expected status (or statuses, as 422|400), then curl's arguments
+# $1 = label, $2 = the statuses SKILL.md expects, then curl's arguments. Statuses are
+# separated by |, and one written 400:TEXT counts only when the response body contains TEXT.
+run() {
   local label="$1" want="$2"; shift 2
-  local out rc=0 code
+  local out rc=0 code body alt ok="" expected
   out="$(curl -q --noproxy '*' -sS --max-time 30 -X POST "$EP" "$@" -w $'\n%{http_code}')" || rc=$?
   if (( rc != 0 )); then
     # A transport failure has no status to report: name it, run the rest, and fail at
@@ -229,8 +236,13 @@ run() { # $1 = label, $2 = the expected status (or statuses, as 422|400), then c
     return 0
   fi
   code="${out##*$'\n'}"
-  printf '%-58s | HTTP %s | %s\n' "$label" "$code" "${out%$'\n'*}"
-  [[ "|$want|" == *"|$code|"* ]] || MISMATCH+="  ${label}: HTTP ${code}, expected ${want//|/ or }"$'\n'
+  body="${out%$'\n'*}"
+  printf '%-58s | HTTP %s | %s\n' "$label" "$code" "$body"
+  for alt in ${want//|/ }; do
+    if [[ "$code" == "${alt%%:*}" ]] && { [[ "$alt" != *:* ]] || [[ "$body" == *"${alt#*:}"* ]]; }; then ok=1; fi
+  done
+  expected="${want//|/ or }"
+  [[ -n "$ok" ]] || MISMATCH+="  ${label}: HTTP ${code}, expected ${expected//:/ naming }"$'\n'
 }
 
 run "no body, no Content-Type" 201
@@ -242,7 +254,7 @@ run "{\"refresh_mode\":\"full\"} with application/json" 201 -H 'Content-Type: ap
 run "{\"refresh_mode\":\"bogus\"} via curl -d (form Content-Type)" 415 -d '{"refresh_mode":"bogus"}'
 run "{\"refresh_mode\":\"bogus\"} with no Content-Type" 201 -H 'Content-Type:' --data-binary '{"refresh_mode":"bogus"}'
 run "malformed {not json, application/json" 400 -H 'Content-Type: application/json' -d '{not json'
-run "{\"refresh_mode\":\"bogus\"} with application/json" '422|400' -H 'Content-Type: application/json' -d '{"refresh_mode":"bogus"}'
+run "{\"refresh_mode\":\"bogus\"} with application/json" '422|400:refresh_mode' -H 'Content-Type: application/json' -d '{"refresh_mode":"bogus"}'
 if [[ -n "$PID" ]] && ! { spiced_running && owns_listener "$PID" "$HTTP_ADDR"; }; then
   echo "error: spiced pid $PID exited or released $HTTP_ADDR during the run, so the rows above may not be its own"
   exit 1

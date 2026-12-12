@@ -196,47 +196,6 @@ else
   FLIGHT_ADDR="${FLIGHT_ADDR:-127.0.0.1:15493}"
   METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:19493}"
   OWN_WORK_DIR=0
-  if [[ -z "${WORK_DIR:-}" ]]; then
-    WORK_DIR="$(mktemp -d /tmp/verify-fts-and-not-XXXX)"
-    OWN_WORK_DIR=1
-  elif [[ -e "$WORK_DIR" && -n "$(ls -A "$WORK_DIR" 2>/dev/null)" ]]; then
-    echo "WORK_DIR $WORK_DIR is not empty; pass an empty or new directory"; exit 2
-  fi
-  mkdir -p "$WORK_DIR"
-  WORK_DIR="$(cd "$WORK_DIR" && pwd)"
-  cat > "$WORK_DIR/docs.csv" <<'CSV'
-id,title,comment
-1,spice runtime,dolphins play
-2,spice draft,dolphins furiously
-3,runtime notes,pearls and dolphins
-4,draft only,pearls furiously
-5,other,only pearls
-6,spice,furiously alone
-CSV
-  cat > "$WORK_DIR/spicepod.yaml" <<'YAML'
-version: v1
-kind: Spicepod
-name: verify-fts-and-not
-datasets:
-  - from: file:docs.csv
-    name: docs
-    params:
-      file_format: csv
-    acceleration:
-      enabled: true
-      engine: cayenne
-      mode: memory
-      refresh_mode: full
-    columns:
-      - name: title
-        full_text_search:
-          enabled: true
-          row_id: [id]
-      - name: comment
-        full_text_search:
-          enabled: true
-          row_id: [id]
-YAML
   # TERM, then KILL 10 s later if it still runs, each only while spiced_running. Once that
   # is false bash has reaped it, so nothing is left to wait for.
   stop_spiced() {
@@ -295,6 +254,52 @@ YAML
     exit "$1"
   }
   trap 'on_signal 143' TERM; trap 'on_signal 130' INT
+  # The work directory is made once the traps are in place, so a failure from here on removes
+  # it; a signal while mktemp runs is held until OWN_WORK_DIR records whose it is.
+  if [[ -z "${WORK_DIR:-}" ]]; then
+    HOLD=1
+    WORK_DIR="$(mktemp -d /tmp/verify-fts-and-not-XXXX)"
+    OWN_WORK_DIR=1
+    HOLD=""
+    [[ -z "$HELD" ]] || on_signal "$HELD"
+  elif [[ -e "$WORK_DIR" && -n "$(ls -A "$WORK_DIR" 2>/dev/null)" ]]; then
+    echo "WORK_DIR $WORK_DIR is not empty; pass an empty or new directory"; exit 2
+  fi
+  mkdir -p "$WORK_DIR"
+  WORK_DIR="$(cd "$WORK_DIR" && pwd)"
+  cat > "$WORK_DIR/docs.csv" <<'CSV'
+id,title,comment
+1,spice runtime,dolphins play
+2,spice draft,dolphins furiously
+3,runtime notes,pearls and dolphins
+4,draft only,pearls furiously
+5,other,only pearls
+6,spice,furiously alone
+CSV
+  cat > "$WORK_DIR/spicepod.yaml" <<'YAML'
+version: v1
+kind: Spicepod
+name: verify-fts-and-not
+datasets:
+  - from: file:docs.csv
+    name: docs
+    params:
+      file_format: csv
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: memory
+      refresh_mode: full
+    columns:
+      - name: title
+        full_text_search:
+          enabled: true
+          row_id: [id]
+      - name: comment
+        full_text_search:
+          enabled: true
+          row_id: [id]
+YAML
   http_addr_ok "$HTTP_ADDR" || { echo "HTTP_ADDR must be one IPv4 address and port, such as 127.0.0.1:18493, not $HTTP_ADDR"; exit 2; }
   [[ -d /proc/self ]] || command -v lsof >/dev/null 2>&1 || { echo "missing command: lsof (needed without /proc to check which process holds HTTP_ADDR)"; exit 2; }
   if curl -q --noproxy '*' -s -o /dev/null --max-time 2 "http://$HTTP_ADDR/v1/ready"; then
