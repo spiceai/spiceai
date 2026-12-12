@@ -1831,6 +1831,17 @@ impl Query {
                     };
 
                     Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
+                    // An EXECUTEd write reads each table as it is now; the DataFrame owns a
+                    // copy of the session state, so the session's own state stays unmarked.
+                    let dataframe = if plan_writes(dataframe.logical_plan()) {
+                        let (mut state, logical) = dataframe.into_parts();
+                        state
+                            .config_mut()
+                            .set_extension(Arc::new(util::session_state::CurrentScanView));
+                        datafusion::dataframe::DataFrame::new(state, logical)
+                    } else {
+                        dataframe
+                    };
                     // Create a physical plan from the dataframe and execute it with our own TaskContext
                     // that includes the request context. This ensures BytesProcessedExec has access to it.
                     let df_plan = match dataframe.create_physical_plan().await {
@@ -1873,7 +1884,7 @@ impl Query {
                     Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
                     // A write statement reads each table as it is now, so it never
                     // writes from a view older than a commit acknowledged before it.
-                    if extract_dml_target_table(&plan).is_some() {
+                    if plan_writes(&plan) {
                         session
                             .config_mut()
                             .set_extension(Arc::new(util::session_state::CurrentScanView));
@@ -3970,6 +3981,23 @@ fn extract_dml_target_table(plan: &LogicalPlan) -> Option<TableReference> {
         }
         _ => None,
     }
+}
+
+/// Whether any node of `plan` writes: DML, a CTAS, or a DDL/DML extension node.
+fn plan_writes(plan: &LogicalPlan) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+    use datafusion::logical_expr::DdlStatement;
+    plan.exists(|node| {
+        Ok(match node {
+            LogicalPlan::Dml(_) | LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(_)) => true,
+            LogicalPlan::Extension(ext) => {
+                ::cache::WRITE_CAPABLE_EXTENSION_NAMES.contains(&ext.node.name())
+            }
+            _ => false,
+        })
+    })
+    // A plan that cannot be walked is treated as a write: a strict read is never wrong.
+    .unwrap_or(true)
 }
 
 /// `plan` cut to its first `fetch` rows when it is a query, or `plan` itself when `fetch` is
@@ -7973,5 +8001,41 @@ mod placeholder_type_inference {
         );
         // A bound parameter may be NULL whatever the column says.
         assert!(field.is_nullable());
+    }
+}
+
+#[cfg(test)]
+mod plan_writes_tests {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::MemTable;
+    use datafusion::prelude::SessionContext;
+
+    use super::plan_writes;
+
+    async fn writes(sql: &str) -> bool {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let ctx = SessionContext::new();
+        for name in ["s", "t"] {
+            let table = MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                .expect("memtable should build");
+            ctx.register_table(name, Arc::new(table))
+                .expect("table should register");
+        }
+        let plan = ctx
+            .state()
+            .create_logical_plan(sql)
+            .await
+            .expect("statement should plan");
+        plan_writes(&plan)
+    }
+
+    #[tokio::test]
+    async fn marks_only_statements_that_write() {
+        assert!(writes("INSERT INTO t SELECT * FROM s").await);
+        assert!(writes("CREATE TABLE u AS SELECT * FROM s").await);
+        assert!(!writes("SELECT * FROM s").await);
+        assert!(!writes("EXPLAIN SELECT * FROM s").await);
     }
 }
