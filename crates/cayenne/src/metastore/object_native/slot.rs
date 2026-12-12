@@ -19,8 +19,27 @@ limitations under the License.
 use super::{super::state_reader::DatasetStateReader, Domain, Head, Inner, Stop, subject};
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
+use std::panic::Location;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::Notify;
+
+/// Diagnostic: phase label `<kind>@<file>:<line>` interned so it is `&'static str`.
+fn caller_phase(kind: &str, loc: &Location<'static>) -> &'static str {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+    static LABELS: LazyLock<Mutex<HashMap<String, &'static str>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let file = loc.file().rsplit('/').next().unwrap_or("?");
+    let label = format!("{kind}@{file}:{}", loc.line());
+    let mut labels = LABELS.lock();
+    if let Some(found) = labels.get(&label) {
+        return found;
+    }
+    let leaked: &'static str = Box::leak(label.clone().into_boxed_str());
+    labels.insert(label, leaked);
+    leaked
+}
 
 // The slot transfers ownership, so storage I/O never holds a mutex guard.
 // A cancelled operation returns its state, including any uncertainty marker.
@@ -67,19 +86,29 @@ pub(super) type SlotHook = Box<dyn FnOnce(&StateSlot) + Send>;
 pub(super) struct StateLease<'a> {
     slot: &'a Arc<StateSlot>,
     inner: Option<Inner>,
+    loc: &'static Location<'static>,
+    acquired: Instant,
 }
 impl StateSlot {
-    pub(super) async fn take(self: &Arc<Self>) -> StateLease<'_> {
-        self.take_as(false).await
+    #[track_caller]
+    pub(super) fn take(self: &Arc<Self>) -> impl Future<Output = StateLease<'_>> {
+        self.take_as(false, Location::caller())
     }
 
     /// The state for the transaction holding the reservation.
-    pub(super) async fn take_reserved(self: &Arc<Self>) -> StateLease<'_> {
-        self.take_as(true).await
+    #[track_caller]
+    pub(super) fn take_reserved(self: &Arc<Self>) -> impl Future<Output = StateLease<'_>> {
+        self.take_as(true, Location::caller())
     }
 
-    async fn take_as(self: &Arc<Self>, holder: bool) -> StateLease<'_> {
+    async fn take_as(
+        self: &Arc<Self>,
+        holder: bool,
+        loc: &'static Location<'static>,
+    ) -> StateLease<'_> {
         use std::sync::atomic::Ordering;
+        let wait_start = Instant::now();
+        let mut saw_reserved = false;
         loop {
             let notified = self.available.notified();
             tokio::pin!(notified);
@@ -87,12 +116,27 @@ impl StateSlot {
             let inner = if holder || !self.reserved.load(Ordering::Acquire) {
                 self.inner.lock().take()
             } else {
+                saw_reserved = true;
                 None
             };
             if let Some(inner) = inner {
+                crate::provider::record_cayenne_write_phase(
+                    &inner.dataset,
+                    caller_phase("lease_wait", loc),
+                    wait_start,
+                );
+                if saw_reserved {
+                    crate::provider::record_cayenne_write_phase(
+                        &inner.dataset,
+                        caller_phase("reservation_wait", loc),
+                        wait_start,
+                    );
+                }
                 return StateLease {
                     slot: self,
                     inner: Some(inner),
+                    loc,
+                    acquired: Instant::now(),
                 };
             }
             notified.await;
@@ -186,12 +230,22 @@ impl StateSlot {
     }
 
     /// Wait for the reservation and hold it until the returned guard drops.
-    pub(super) async fn reserve(self: &Arc<Self>) -> Reservation<'_> {
-        use std::sync::atomic::Ordering;
-        let lease = self.take().await;
-        self.reserved.store(true, Ordering::Release);
-        drop(lease);
-        Reservation { slot: self }
+    #[track_caller]
+    pub(super) fn reserve(self: &Arc<Self>) -> impl Future<Output = Reservation<'_>> {
+        let loc = Location::caller();
+        async move {
+            use std::sync::atomic::Ordering;
+            let lease = self.take_as(false, loc).await;
+            let dataset = lease.dataset.to_string();
+            self.reserved.store(true, Ordering::Release);
+            drop(lease);
+            Reservation {
+                slot: self,
+                dataset,
+                loc,
+                since: Instant::now(),
+            }
+        }
     }
 
     fn release(&self) {
@@ -202,23 +256,52 @@ impl StateSlot {
 }
 pub(super) struct Reservation<'a> {
     slot: &'a StateSlot,
+    dataset: String,
+    loc: &'static Location<'static>,
+    since: Instant,
 }
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
+        crate::provider::record_cayenne_write_phase(
+            &self.dataset,
+            caller_phase("reservation_hold", self.loc),
+            self.since,
+        );
         self.slot.release();
     }
 }
 /// A domain's reservation held through its `Arc`, so a transaction whose
 /// outcome is not yet recorded keeps it after its coordinator returns.
-pub(super) struct HeldReservation(pub(super) Arc<Domain>);
+pub(super) struct HeldReservation(
+    pub(super) Arc<Domain>,
+    String,
+    &'static Location<'static>,
+    Instant,
+);
 impl HeldReservation {
-    pub(super) async fn take(domain: &Arc<Domain>) -> Self {
-        std::mem::forget(domain.inner.reserve().await);
-        Self(Arc::clone(domain))
+    #[track_caller]
+    pub(super) fn take(domain: &Arc<Domain>) -> impl Future<Output = Self> {
+        let reserve = domain.inner.reserve();
+        async move {
+            let reservation = reserve.await;
+            let held = Self(
+                Arc::clone(domain),
+                reservation.dataset.clone(),
+                reservation.loc,
+                reservation.since,
+            );
+            std::mem::forget(reservation);
+            held
+        }
     }
 }
 impl Drop for HeldReservation {
     fn drop(&mut self) {
+        crate::provider::record_cayenne_write_phase(
+            &self.1,
+            caller_phase("reservation_hold", self.2),
+            self.3,
+        );
         self.0.inner.release();
     }
 }
@@ -244,6 +327,11 @@ impl Drop for StateLease<'_> {
         // A commit that did not finish, including one whose caller was cancelled,
         // leaves the log stopped; a background task brings it back.
         if let Some(inner) = self.inner.as_mut() {
+            crate::provider::record_cayenne_write_phase(
+                &inner.dataset,
+                caller_phase("lease_hold", self.loc),
+                self.acquired,
+            );
             self.slot.publish(inner);
             if inner.needs_recovery()
                 && let Ok(runtime) = tokio::runtime::Handle::try_current()

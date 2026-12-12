@@ -661,9 +661,38 @@ struct SharedPositionCommitter {
     recorder: Option<PositionRecorder>,
 }
 
+/// Diagnostic: position write step durations, by dataset, step and call site.
+fn record_position_step(
+    histogram: &'static LazyLock<opentelemetry::metrics::Histogram<f64>>,
+    dataset: &str,
+    site: &'static str,
+    start: Instant,
+) {
+    histogram.record(
+        start.elapsed().as_secs_f64() * 1000.0,
+        &[
+            opentelemetry::KeyValue::new("name", dataset.to_string()),
+            opentelemetry::KeyValue::new("site", site),
+        ],
+    );
+}
+
+static POSITION_LOCK_WAIT_MS: LazyLock<opentelemetry::metrics::Histogram<f64>> =
+    LazyLock::new(|| {
+        opentelemetry::global::meter("mysql_replication")
+            .f64_histogram("dataset_mysql_replication_position_lock_wait_ms")
+            .build()
+    });
+static POSITION_SAVE_MS: LazyLock<opentelemetry::metrics::Histogram<f64>> = LazyLock::new(|| {
+    opentelemetry::global::meter("mysql_replication")
+        .f64_histogram("dataset_mysql_replication_position_save_ms")
+        .build()
+});
+
 /// A member's position store and its write serialization.
 #[derive(Clone)]
 struct PositionRecorder {
+    dataset: String,
     store: Arc<dyn PositionStore>,
     writes: Arc<tokio::sync::Mutex<()>>,
     schema_json: Option<String>,
@@ -673,6 +702,7 @@ struct PositionRecorder {
 impl PositionRecorder {
     fn for_member(member: &MemberHandle) -> Self {
         Self {
+            dataset: member.dataset_name.clone(),
             store: Arc::clone(&member.position_store),
             writes: Arc::clone(&member.position_writes),
             schema_json: member.checkpoint_schema_json.clone(),
@@ -737,7 +767,14 @@ impl CommitChange for SharedPositionCommitter {
         let slot = Arc::clone(&self.slot);
         let position = self.flush_to.clone();
         Some(Box::pin(async move {
+            let lock_start = Instant::now();
             let _serialized = recorder.writes.lock().await;
+            record_position_step(
+                &POSITION_LOCK_WAIT_MS,
+                &recorder.dataset,
+                "record_position",
+                lock_start,
+            );
             let gtid_set = (recorder.cursor_type == CursorType::Gtid)
                 .then(|| slot.gtid_set_through(&position));
             let covered = match &gtid_set {
@@ -751,7 +788,8 @@ impl CommitChange for SharedPositionCommitter {
             if covered {
                 return Ok(());
             }
-            recorder
+            let save_start = Instant::now();
+            let saved = recorder
                 .store
                 .save(&PersistedPosition {
                     position: position.clone(),
@@ -759,8 +797,14 @@ impl CommitChange for SharedPositionCommitter {
                     gtid_set: gtid_set.as_ref().map(ToString::to_string),
                     cursor_type: recorder.cursor_type,
                 })
-                .await
-                .map_err(|source| CommitError::UnableToCommitChange { source })?;
+                .await;
+            record_position_step(
+                &POSITION_SAVE_MS,
+                &recorder.dataset,
+                "record_position",
+                save_start,
+            );
+            saved.map_err(|source| CommitError::UnableToCommitChange { source })?;
             slot.note_recorded(&position);
             if let Some(set) = gtid_set {
                 slot.note_recorded_gtid(set);
@@ -2919,7 +2963,14 @@ async fn persist_all(source: &Arc<SharedSource>, last: &mut HashMap<MemberKey, P
         if slot.has(SNAPSHOTTING) {
             continue;
         }
+        let lock_start = Instant::now();
         let _serialized = member.position_writes.lock().await;
+        record_position_step(
+            &POSITION_LOCK_WAIT_MS,
+            &member.dataset_name,
+            "persist_all",
+            lock_start,
+        );
         let persisted = persisted_for(&member, &slot);
         let identity: PersistIdentity = (persisted.position.clone(), persisted.gtid_set.clone());
         if last.get(&key) == Some(&identity) {
@@ -2938,7 +2989,15 @@ async fn persist_all(source: &Arc<SharedSource>, last: &mut HashMap<MemberKey, P
         if covered {
             continue;
         }
-        match member.position_store.save(&persisted).await {
+        let save_start = Instant::now();
+        let saved = member.position_store.save(&persisted).await;
+        record_position_step(
+            &POSITION_SAVE_MS,
+            &member.dataset_name,
+            "persist_all",
+            save_start,
+        );
+        match saved {
             Ok(()) => {
                 member.metrics.inc_checkpoint_persist();
                 let committed = &persisted.position;
