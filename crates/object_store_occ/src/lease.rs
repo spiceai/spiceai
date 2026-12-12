@@ -1300,6 +1300,7 @@ mod tests {
             plan_seen(&observed_theirs, &next_run, Sight::Again),
             Plan::Standby {
                 holder: Some("a".to_string()),
+                holder_endpoint: None,
                 lease_duration: Duration::from_secs(30),
             }
         );
@@ -1311,6 +1312,7 @@ mod tests {
             plan_seen(&handed, &next_run, Sight::FirstInProcess),
             Plan::Standby {
                 holder: Some("b".to_string()),
+                holder_endpoint: None,
                 lease_duration: Duration::from_secs(30),
             }
         );
@@ -1318,6 +1320,7 @@ mod tests {
             plan_seen(&observed_theirs, &holder("b"), Sight::FirstInProcess),
             Plan::Standby {
                 holder: Some("a".to_string()),
+                holder_endpoint: None,
                 lease_duration: Duration::from_secs(30),
             }
         );
