@@ -34,11 +34,11 @@ use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use data_components::pk_filter_expr::balanced_binary;
-use datafusion::common::{Column, Constraint, ScalarValue};
+use datafusion::common::{Constraint, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::memory_pool::MemoryConsumer;
-use datafusion::logical_expr::{Expr, col, lit};
+use datafusion::logical_expr::{Expr, ident, lit};
 use futures::StreamExt;
 
 use super::refusal::{before_mutation, member_refusal};
@@ -464,7 +464,7 @@ async fn probe_keys(
                 .into_iter()
                 .map(|value| lit(value.clone()))
                 .collect();
-            col(Column::from_name(name)).in_list(values, false)
+            ident(name).in_list(values, false)
         })
         .collect();
     let Some(predicate) = balanced_binary(per_column, Expr::and) else {
@@ -490,11 +490,7 @@ async fn probe_keys(
     let mut stream = ctx
         .read_table(Arc::clone(&context.table))?
         .filter(predicate)?
-        .select(
-            projection
-                .into_iter()
-                .map(|name| col(Column::from_name(name))),
-        )?
+        .select(projection.into_iter().map(ident))?
         .execute_stream()
         .await?;
     while let Some(batch) = stream.next().await {

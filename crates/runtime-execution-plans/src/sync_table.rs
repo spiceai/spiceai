@@ -39,6 +39,7 @@ use std::sync::Arc;
 use data_components::iceberg::provider::IcebergSchemaProvider;
 use datafusion::catalog::{SchemaProvider, TableProvider};
 use runtime_datafusion::schema_provider::SpiceSchemaProvider;
+use runtime_datafusion::url_table::DynamicUrlSchemaProvider;
 
 /// A [`SchemaProvider`] whose tables are cached and can therefore be resolved
 /// synchronously (no async, no catalog I/O).
@@ -59,6 +60,14 @@ impl SyncTableProvider for IcebergSchemaProvider {
     }
 }
 
+/// A schema that also resolves URLs as tables resolves its registered tables
+/// through the schema it wraps; a URL's table is not cached.
+impl SyncTableProvider for DynamicUrlSchemaProvider {
+    fn sync_table(&self, name: &str) -> Option<Arc<dyn TableProvider>> {
+        resolve_table_sync(self.inner().as_ref(), name)
+    }
+}
+
 /// Views a `dyn SchemaProvider` as a [`SyncTableProvider`] when its concrete
 /// type supports synchronous resolution. One entry per supporting type — this
 /// list is the single extension point for adding a catalog's synchronous tables.
@@ -73,6 +82,10 @@ const SYNC_CASTS: &[SyncCast] = &[
     },
     |s| {
         s.downcast_ref::<IcebergSchemaProvider>()
+            .map(|p| p as &dyn SyncTableProvider)
+    },
+    |s| {
+        s.downcast_ref::<DynamicUrlSchemaProvider>()
             .map(|p| p as &dyn SyncTableProvider)
     },
 ];
@@ -90,4 +103,35 @@ pub fn resolve_table_sync(
         .iter()
         .find_map(|cast| cast(schema_provider))
         .and_then(|sync| sync.sync_table(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_table_sync;
+    use datafusion::{
+        arrow::datatypes::{DataType, Field, Schema},
+        catalog::{SchemaProvider, TableProvider},
+        datasource::MemTable,
+    };
+    use runtime_datafusion::{
+        schema_provider::SpiceSchemaProvider,
+        url_table::{DynamicUrlSchemaProvider, SpiceUrlTableFactory},
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn a_schema_resolving_urls_resolves_the_tables_registered_in_the_schema_it_wraps() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let table: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(schema, vec![vec![]]).expect("table"));
+        let inner = Arc::new(SpiceSchemaProvider::new());
+        inner
+            .register_table("items".to_string(), Arc::clone(&table))
+            .expect("register");
+        let urls = DynamicUrlSchemaProvider::new(inner, Arc::new(SpiceUrlTableFactory::new()));
+
+        let resolved = resolve_table_sync(&urls, "items").expect("resolved");
+        assert!(Arc::ptr_eq(&resolved, &table));
+        assert!(resolve_table_sync(&urls, "missing").is_none());
+    }
 }

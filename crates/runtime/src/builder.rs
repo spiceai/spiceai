@@ -190,6 +190,7 @@ pub struct RuntimeBuilder {
     runtime_config: Arc<Config>,
     resolved_cluster_config: Option<ResolvedClusterConfig>,
     telemetry_config: Option<Arc<tokio::sync::SetOnce<TelemetryConfig>>>,
+    http_api: Option<Arc<dyn crate::http_server::HttpApi>>,
 }
 
 /// Whether SQL results-cache warmup should be armed for this config.
@@ -227,6 +228,7 @@ impl RuntimeBuilder {
             runtime_config: Arc::new(Config::default()),
             resolved_cluster_config: None,
             telemetry_config: None,
+            http_api: None,
         }
     }
 
@@ -328,6 +330,14 @@ impl RuntimeBuilder {
         telemetry_config: Arc<tokio::sync::SetOnce<TelemetryConfig>>,
     ) -> Self {
         self.telemetry_config = Some(telemetry_config);
+        self
+    }
+
+    /// Sets the HTTP API that [`crate::Runtime::start_servers`] serves. Without one,
+    /// `start_servers` fails, except on a cluster executor, which serves only `/health`.
+    #[must_use]
+    pub fn with_http_api(mut self, http_api: Arc<dyn crate::http_server::HttpApi>) -> Self {
+        self.http_api = Some(http_api);
         self
     }
 
@@ -830,6 +840,7 @@ impl RuntimeBuilder {
             search_primary_keys: runtime_search::search_engine::ExplicitPrimaryKeys::default(),
             view_loads: Arc::default(),
             telemetry_config: self.telemetry_config,
+            http_api: self.http_api,
             snapshot_sources: Arc::default(),
             state_location_check: state_location_check.clone(),
         };
@@ -1245,6 +1256,23 @@ pub fn streams_cdc_changes(app: Option<&Arc<app::App>>) -> bool {
             })
         })
     })
+}
+
+/// Whether any dataset in `app` ingests OpenTelemetry logs (`otlp_logs: all`).
+#[must_use]
+pub fn ingests_otlp_logs(app: Option<&Arc<app::App>>) -> bool {
+    app.is_some_and(|app| {
+        app.datasets
+            .iter()
+            .any(crate::opentelemetry_logs::is_logs_dataset)
+    })
+}
+
+/// Initialize the global `rayon` thread pool on the calling thread so worker
+/// threads inherit its OS scheduling priority rather than a lowered priority
+/// from an analytical query runtime.
+pub fn warm_global_rayon_pool() {
+    let _ = rayon::current_num_threads();
 }
 
 /// Classify the Cayenne accelerations `app` configures (see [`CayenneWorkload`]).
@@ -2464,6 +2492,37 @@ mod test {
         assert!(!streams_cdc_changes(Some(&catalog_test_app(test_catalog(
             None
         )))));
+    }
+
+    #[test]
+    fn ingests_otlp_logs_detects_logs_datasets() {
+        use spicepod::param::Params;
+
+        assert!(!ingests_otlp_logs(None));
+        assert!(!ingests_otlp_logs(Some(&cayenne_test_app(vec![], vec![]))));
+
+        let plain = cayenne_test_dataset_from(
+            "sink:otel_logs",
+            "otel_logs",
+            cayenne_test_accel("cayenne", true),
+        );
+        assert!(!ingests_otlp_logs(Some(&cayenne_test_app(
+            vec![plain],
+            vec![]
+        ))));
+
+        let mut logs_ds = cayenne_test_dataset_from(
+            "sink:otel_logs",
+            "otel_logs",
+            cayenne_test_accel("cayenne", true),
+        );
+        logs_ds.params = Some(Params::from_string_map(std::collections::HashMap::from([
+            ("otlp_logs".to_string(), "all".to_string()),
+        ])));
+        assert!(ingests_otlp_logs(Some(&cayenne_test_app(
+            vec![logs_ds],
+            vec![]
+        ))));
     }
 
     /// One accelerated dataset for [`cayenne_budget_app`], as

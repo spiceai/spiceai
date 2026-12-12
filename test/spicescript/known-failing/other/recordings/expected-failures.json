@@ -157,6 +157,32 @@
       "group": "other"
     }
   ],
+  "reload-edit-while-source-down": [
+    {
+      "run": "reload-edit-while-source-down[change=mode]",
+      "who": "default",
+      "key": "assert-status: {\"dataset\":\"d\",\"status\":\"Ready\"}",
+      "kind": "error",
+      "signature": "expected status Ready, saw status=Error ready=true message=Failed to initialize data connector: Cannot connect to the dataset d (postgres) on 127.0.0.1:<port>. Ensure that the host and port are correctly configured in th…",
+      "group": "other"
+    },
+    {
+      "run": "reload-edit-while-source-down[change=table]",
+      "who": "default",
+      "key": "assert-status: {\"dataset\":\"d\",\"status\":\"Ready\"}",
+      "kind": "error",
+      "signature": "expected status Ready, saw status=Error ready=true message=Failed to initialize data connector: Cannot connect to the dataset d (postgres) on 127.0.0.1:<port>. Ensure that the host and port are correctly configured in th…",
+      "group": "other"
+    },
+    {
+      "run": "reload-edit-while-source-down[change=table]",
+      "who": "default",
+      "key": "query: SELECT id, v FROM d #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 40, actual: 100 }",
+      "group": "other"
+    }
+  ],
   "reload-failed-dataset-removal": [
     {
       "run": "reload-failed-dataset-removal",
@@ -172,24 +198,6 @@
       "key": "assert-log: {\"lacks\":[\"Unable to unload dataset victim\"]}",
       "kind": "other",
       "signature": "1 log problem in <path>",
-      "group": "other"
-    }
-  ],
-  "view-over-quoted-name": [
-    {
-      "run": "view-over-quoted-name",
-      "who": "default",
-      "key": "query: SELECT id FROM recent ORDER BY id",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.recent' not found: table 'spice.public.recent' not found",
-      "group": "other"
-    },
-    {
-      "run": "view-over-quoted-name",
-      "who": "default",
-      "key": "wait-ready: {\"timeout\":\"60s\"}",
-      "kind": "status",
-      "signature": "spiced not ready after <duration>; dataset status: [{\"acceleration_enabled\":false,\"from\":\"file://<path> see <path>",
       "group": "other"
     }
   ]

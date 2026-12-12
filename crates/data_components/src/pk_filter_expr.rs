@@ -31,7 +31,7 @@ use std::sync::Arc;
 use arrow::array::{Array, RecordBatch};
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::ScalarValue;
-use datafusion::logical_expr::{Expr, col, lit};
+use datafusion::logical_expr::{Expr, ident, lit};
 use snafu::prelude::*;
 
 /// Build `pk_col IN (v1, v2, ...)` from a list of `ScalarValue` literals.
@@ -43,7 +43,7 @@ pub fn build_pk_in_list(pk_name: &str, values: Vec<ScalarValue>) -> Option<Expr>
         return None;
     }
     let literals: Vec<Expr> = values.into_iter().map(|v| Expr::Literal(v, None)).collect();
-    Some(col(pk_name).in_list(literals, false))
+    Some(ident(pk_name).in_list(literals, false))
 }
 
 /// Build a balanced OR tree of AND-equality conjunctions for composite PKs.
@@ -62,7 +62,7 @@ pub fn build_composite_pk_filter(rows: &[Vec<(&str, ScalarValue)>]) -> Option<Ex
     for row in rows {
         let eq_exprs: Vec<Expr> = row
             .iter()
-            .map(|(col_name, val)| col(*col_name).eq(Expr::Literal(val.clone(), None)))
+            .map(|(col_name, val)| ident(*col_name).eq(Expr::Literal(val.clone(), None)))
             .collect();
         // Return None if any row produces no equalities (empty row).
         row_conditions.push(balanced_binary(eq_exprs, Expr::and)?);
@@ -211,7 +211,7 @@ pub fn build_pk_in_list_from_batch(
         .map(|&row| pk_value_at_row(data, row, primary_key))
         .collect::<Result<Vec<_>>>()?;
 
-    Ok(col(primary_key).in_list(values, false))
+    Ok(ident(primary_key).in_list(values, false))
 }
 
 /// Builds equality expressions for composite primary key deletes at a given row.
@@ -226,7 +226,7 @@ pub fn get_delete_where_expr_from_batch(
 
     for primary_key in primary_keys {
         let expr_val = pk_value_at_row(data, row, &primary_key)?;
-        delete_where_exprs.push(col(primary_key).eq(expr_val));
+        delete_where_exprs.push(ident(primary_key).eq(expr_val));
     }
 
     Ok(delete_where_exprs)
@@ -239,6 +239,7 @@ mod tests {
         ArrayRef, Date32Array, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
     };
     use arrow::datatypes::{Field, Schema, TimeUnit};
+    use datafusion::common::Column;
     use std::sync::Arc;
 
     fn make_int64_batch(values: &[i64]) -> RecordBatch {
@@ -366,5 +367,61 @@ mod tests {
         for expr in &exprs {
             assert!(matches!(expr, Expr::BinaryExpr(_)));
         }
+    }
+
+    /// The delete filter must name the key column exactly as the table does; a
+    /// lowercased `id` fails with "No field named id" and the delete is lost.
+    #[test]
+    fn test_key_columns_keep_uppercase_names() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("Sid", DataType::Int64, false),
+            Field::new("Id", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![2])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+            ],
+        )
+        .expect("batch");
+
+        let expr = build_pk_in_list_from_batch(&[0], "Id", &batch).expect("in list");
+        let Expr::InList(in_list) = &expr else {
+            panic!("expected InList, got {expr:?}");
+        };
+        assert_eq!(*in_list.expr, Expr::Column(Column::from_name("Id")));
+
+        let exprs =
+            get_delete_where_expr_from_batch(&batch, 0, vec!["Sid".to_string(), "Id".to_string()])
+                .expect("composite");
+        let columns: Vec<Expr> = exprs
+            .iter()
+            .map(|expr| {
+                let Expr::BinaryExpr(binary) = expr else {
+                    panic!("expected BinaryExpr, got {expr:?}");
+                };
+                (*binary.left).clone()
+            })
+            .collect();
+        assert_eq!(
+            columns,
+            vec![
+                Expr::Column(Column::from_name("Sid")),
+                Expr::Column(Column::from_name("Id")),
+            ]
+        );
+
+        let filter = build_composite_pk_filter(&[vec![
+            ("Sid", ScalarValue::Int64(Some(2))),
+            ("Id", ScalarValue::Int64(Some(1))),
+        ]])
+        .expect("composite filter");
+        assert_eq!(
+            filter,
+            Expr::Column(Column::from_name("Sid"))
+                .eq(lit(2_i64))
+                .and(Expr::Column(Column::from_name("Id")).eq(lit(1_i64)))
+        );
     }
 }

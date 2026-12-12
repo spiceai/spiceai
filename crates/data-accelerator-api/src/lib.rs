@@ -612,6 +612,11 @@ pub struct EngineConfig<'a> {
 /// A `DataAccelerator` knows how to read, write and create new tables.
 #[async_trait]
 pub trait DataAccelerator: Send + Sync {
+    /// Whether this exact provider is native storage whose read-only physical
+    /// scan preparation can be repeated before execution. The caller must also
+    /// establish that the whole plan consists of one such scan and pure operations.
+    fn supports_scan_replanning(&self, provider: &dyn TableProvider) -> bool;
+
     // Lifecycle. The engine's maintenance, budgets and metastore settings are
     // process-global: each call below applies to every engine table in the
     // process, whichever runtime makes it.
@@ -1094,6 +1099,15 @@ pub trait DataAccelerator: Send + Sync {
     /// `None` when this instance always writes the acceleration (it is the
     /// only one that can). No default, so every engine states which it is.
     async fn writer_role(&self, source: &dyn AccelerationSource) -> Option<WriterRole>;
+
+    /// Whether `source` started with `mode: file_create` while this instance
+    /// waited to write its shared acceleration, so [`Self::init`] kept the
+    /// committed state instead of dropping it. The runtime then serves the
+    /// dataset as a replica, keeps the state the drop would clear, and once
+    /// this instance writes the dataset loads it through [`Self::init`] again,
+    /// which drops it then. No default, so every engine states which it is;
+    /// a wrapper forwards it.
+    fn recreate_awaits_writer(&self, source: &dyn AccelerationSource) -> bool;
 
     /// The identity of the location through which `source`'s acceleration is
     /// shared with other instances, when it is: the same for every instance on

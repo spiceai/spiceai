@@ -80,6 +80,7 @@ impl Dialect for DatabricksDialect {
     ) -> datafusion::error::Result<Option<ast::Expr>> {
         match func_name {
             "array_has" | "list_has" => array_has_to_array_contains(unparser, args),
+            "strpos" => function_call(unparser, "instr", args).map(Some),
             _ => Ok(None),
         }
     }
@@ -111,6 +112,15 @@ fn array_has_to_array_contains(
         }
     }
 
+    function_call(unparser, "array_contains", args).map(Some)
+}
+
+/// A call of the Spark SQL function `name` with `args` in the order given.
+fn function_call(
+    unparser: &Unparser<'_>,
+    name: &str,
+    args: &[Expr],
+) -> datafusion::error::Result<ast::Expr> {
     let ast_args: Vec<FunctionArg> = args
         .iter()
         .map(|arg| {
@@ -120,10 +130,8 @@ fn array_has_to_array_contains(
         })
         .collect::<datafusion::error::Result<Vec<_>>>()?;
 
-    let ast_fn = ast::Expr::Function(Function {
-        name: ObjectName(vec![ast::ObjectNamePart::Identifier(Ident::new(
-            "array_contains",
-        ))]),
+    Ok(ast::Expr::Function(Function {
+        name: ObjectName(vec![ast::ObjectNamePart::Identifier(Ident::new(name))]),
         args: ast::FunctionArguments::List(ast::FunctionArgumentList {
             duplicate_treatment: None,
             args: ast_args,
@@ -135,9 +143,7 @@ fn array_has_to_array_contains(
         within_group: vec![],
         parameters: ast::FunctionArguments::None,
         uses_odbc_syntax: false,
-    });
-
-    Ok(Some(ast_fn))
+    }))
 }
 
 #[cfg(test)]
@@ -389,6 +395,17 @@ mod tests {
             result_str.contains("`array col`"),
             "Expected backtick quoting, got: {result_str}"
         );
+    }
+
+    #[test]
+    fn strpos_is_sent_as_instr() {
+        let dialect = create_dialect();
+        let expr = datafusion::prelude::strpos(datafusion::prelude::col("a"), lit("x"));
+        let sql = Unparser::new(&dialect)
+            .expr_to_sql(&expr)
+            .expect("unparse")
+            .to_string();
+        assert_eq!(sql, "instr(`a`, 'x')");
     }
 
     #[test]

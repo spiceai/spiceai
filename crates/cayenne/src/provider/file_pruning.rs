@@ -32,7 +32,7 @@ use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{DFSchema, Result, Statistics};
 use datafusion_datasource::PartitionedFile;
 use datafusion_expr::utils::conjunction;
-use datafusion_expr::{Expr, col, lit};
+use datafusion_expr::{Expr, ident, lit};
 
 use super::delete::{InsertRecordHandling, is_pk_visible_i64};
 use super::deletion_index::DeletionIndex;
@@ -179,7 +179,7 @@ pub(crate) fn tombstone_exclusion_filter(
         .map(|pk| lit(ScalarValue::Int64(Some(pk))))
         .collect();
     Some(Expr::InList(datafusion_expr::expr::InList::new(
-        Box::new(col(pk_column_name)),
+        Box::new(ident(pk_column_name)),
         literals,
         true,
     )))

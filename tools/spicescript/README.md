@@ -375,7 +375,7 @@ the connection fail, as it would posting to `spiced` directly.
 | `spice-exec: <sql>` | Run a statement through `/v1/sql` (accepts `BEGIN; …; COMMIT;`); `expect-error`. `times: n` runs it n times in a row, `${i}` in it the run's number from 1, and prints the [latency](#latency). |
 | `flight-put: { dataset, rows \| from-source }` | Write rows with Flight `DoPut`; `times: n` repeats it. |
 | `flight-exec: <sql>` | Flight SQL `ExecuteUpdate`; `count: n` affected rows. `times: n` as for `spice-exec`, with `count` checked on each run. |
-| `http: { path, method, query, headers, body, api-key }` | One request; `query:` maps URL parameters, which are encoded and appended to `path`. `expect: { status, headers, lacks-headers, body-contains, body-matches, body-lacks, json }`; `json` checks the body as JSON (see [JSON responses](#json-responses)). `expect: { refused: true }` requires that nothing accepts the connection. `capture: { <name>: <JSON Pointer> }` keeps one value of the JSON body, once the expectations hold, for later steps to use as `${captured.<name>}` in a path, query, header or body: `capture: { id: /queries/0/query_id }`, then `path: '/v1/queries/${captured.id}/cancel'`. |
+| `http: { path, method, query, headers, body, api-key }` | One request; `query:` maps URL parameters, which are encoded and appended to `path`. `expect: { status, headers, headers-match, lacks-headers, body-contains, body-matches, body-lacks, json }`; an expected header holds when a value of it contains the text given (placeholders expanded), so `''` requires only that it is sent; `headers-match: { <name>: <pattern> }` requires a value matching the pattern (`'^1$'` for an exact value); `json` checks the body as JSON (see [JSON responses](#json-responses)). `expect: { refused: true }` requires that nothing accepts the connection. `capture: { <name>: <JSON Pointer> }` keeps one value of the JSON body, once the expectations hold, for later steps to use as `${captured.<name>}` in a path, query, header or body: `capture: { id: /queries/0/query_id }`, then `path: '/v1/queries/${captured.id}/cancel'`. |
 | `spice: [args…]` | Run the `spice` CLI against the instance, in the instance's directory (so `spice dataset configure` edits its `spicepod.yaml`); `input` is written to its standard input, for an interactive command's prompts; `output-contains`, `expect-error`. A spicepod the command changes becomes that of the tier the step reaches (the upstream's, or the sidecar's on `on: sidecar`), so a later `start` or `restart` keeps the change. |
 | `refresh: <dataset>` | Trigger a refresh and wait for it to finish; `expect-error`; `wait: false` only triggers it. `times: n` refreshes n times in a row and prints the [latency](#latency) of each, from the trigger until it is seen finished (polled every 10 ms); `drive: { <source>: <sql> }` beside it runs a statement on the source before each, untimed, `${i}` in it the refresh's number, so each refresh has new rows to load. |
 | `explain: <sql>` | `EXPLAIN` (`analyze: true`), requiring `contains:` fragments or the absence of `omits:` ones. |
@@ -383,7 +383,7 @@ the connection fail, as it would posting to `spiced` directly.
 | `assert-log: { contains, lacks, count, clean, allow }` | Check the instance's `spiced.log` with regular expressions; `count: { <pattern>: N \| '>=N' }`. |
 | `assert-files: { contains, lacks, lacks-dirs, unchanged-since }` | Check files under the instance's directory, by path relative to it (files only, not empty directories); `lacks-dirs` checks directories, empty ones included, as `<path>/`; `unchanged-since: <id>` requires every file a `mark-files: <id>` recorded to still be there with the same contents (files added since are allowed). |
 | `wipe-instance-dir: { keep }` | Delete everything `spiced` wrote in the instance's directory (`.spice/`, data and metastore files), as if the instance had lost its disk, keeping the spicepod, `spiced.log` and the `keep` paths (relative to the directory, such as a local state location). Refused while `spiced` or an executor runs; put `stop` or `kill-spiced` before it. |
-| `assert-objects: { source, prefix, contains, min, max }` | Require objects under a prefix of an object store or files source; `contains` counts only keys containing that text. `min` defaults to 1, or to 0 when `max` is given (`max: 0` requires none). |
+| `assert-objects: { source, prefix, contains, min, max, last-max-bytes }` | Require objects under a prefix of an object store or files source; `contains` counts only keys containing that text. `min` defaults to 1, or to 0 when `max` is given (`max: 0` requires none). `last-max-bytes` also requires the last matching key in key order to be at most that many bytes: the newest of objects named by a zero-padded number, such as a Cayenne log's `checkpoints/<commit>`. |
 | `sample-objects: { source, prefix, contains, every, for, max-objects, max-bytes }` | Sample the count and total bytes of the objects under a prefix every `every` for `for` (at least six samples), as a series printed with the step. Fails when a sample is over `max-objects` or `max-bytes`, or when the series trends upward: the peak of its last third is more than a quarter (and at least one) above the peak of its middle third. Pair it with a `background` writer for a fixed-rate run. |
 | `mark-metrics: <id>` | Keep a `/metrics` scrape for a later `wait-metric … since:`. `spiced` allows 100 scrapes a minute, and `wait-metric` scrapes every 50 ms, so one that waits more than about 5 s uses them up. A scrape `spiced` refuses (`429`) waits out `Retry-After` and scrapes again, for up to 90 s, even past a shorter `timeout:`; any other failure status fails the step rather than reading as a scrape with no series. |
 | `mark-files: <id>` or `{ id, matching }` | Record the size and contents of every file under the instance's directory (but `spicepod.yaml` and `spiced.log`), or of those whose relative path matches a `matching` pattern, for a later `assert-files: { unchanged-since: <id> }`. Fails when it records nothing. |
@@ -858,7 +858,7 @@ top-level `ORDER BY … LIMIT`, with ties at the cutoff allowed and floats withi
   `corpus`, `eventually` is one limit for all its queries, counted from the
   first: each retries until then, and one reached after it gets one attempt.
 - **Empty answers.** `expect-empty: true` is required for an empty answer.
-- **Errors.** `expect-error: true` or `"<text>"` expects a rejection. Placeholders (`${instances.b.id}`, …) in the text are expanded as in the SQL, as they are in an `http` step's `body-contains`.
+- **Errors.** `expect-error: true` or `"<text>"` expects a rejection. Placeholders (`${instances.b.id}`, …) in the text are expanded as in the SQL, as they are in an `http` step's `body-contains` and expected `headers`.
 - **Prepared statements.** `parameters: [...]` (including `{binary: "00ff"}` for bytes in hexadecimal) runs the query as a Flight SQL
   prepared statement; `flight-session: <name>` keeps a Flight SQL session.
 
@@ -983,15 +983,18 @@ Spice's own readers. For example:
       table: orders
       rows: 2000000
       seed: 7
-      primary-key: o_id
+      primary-key: OrderId
       columns:                                     # a list: the table keeps this order
-        - { name: o_id,   sequence: 1 }
+        - { name: OrderId, sequence: 1 }
         - { name: cust,   int: [1, 50000] }
         - { name: status, choice: [O, F, P] }
         - { name: total,  decimal: { range: [0, 10000], scale: 2 }, nulls: 0.01 }
         - { name: placed, timestamp: ['2024-01-01', '2025-01-01'] }
         - { name: note,   text: [5, 40], nulls: 0.1 }
 ```
+
+The generator quotes column names in each source's dialect (double quotes,
+backticks for MySQL and ClickHouse), so `OrderId` keeps its case.
 
 Kinds: `sequence`, `int`, `bigint`, `float`, `decimal`, `choice`, `text`,
 `bool` (probability of true), `date`, `timestamp`; any column takes `nulls`.
@@ -1006,6 +1009,9 @@ runner loads them in bulk (`COPY` on PostgreSQL, multi-row `INSERT` elsewhere).
 - Name what the script shows in `description`, as a sentence a reader can
   check against the steps.
 - Prefer an oracle to literal rows, and a corpus to many `query` steps.
+- Give key, time, partition, and searched columns mixed-case names, quoted in
+  each source's dialect, with `oracle-sql:` where the oracle quotes differently
+  (MySQL's backticks); see *Mixed-case names* in `docs/dev/testing.md`.
 - Show that the path under test ran: an `explain` fragment, a `wait-metric`, an
   `assert-log`, or `expect-empty: false` where the feature might fall back.
 - Wait on conditions (`eventually`, `wait-metric`, `drive`), never on `sleep`,

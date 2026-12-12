@@ -224,8 +224,11 @@ async fn register_user_functions(runtime: &crate::Runtime, ctx: &SessionContext)
     }
 
     let enabled_functions = resolve_function_params(runtime.secrets(), &enabled_functions).await;
-    let (built, errors) =
-        runtime_datafusion_udfs::user_functions::build_all(&enabled_functions).await;
+    let (built, errors) = runtime_datafusion_udfs::user_functions::build_all(
+        &enabled_functions,
+        &runtime_datafusion::session_config::get_df_default_config(),
+    )
+    .await;
     for err in &errors {
         tracing::error!("{err}");
     }
@@ -435,7 +438,8 @@ async fn resolve_function_params(
     resolved
 }
 
-pub(crate) fn effective_user_function_volatility(decl: &Function) -> &'static str {
+#[must_use]
+pub fn effective_user_function_volatility(decl: &Function) -> &'static str {
     match decl.volatility {
         Volatility::Immutable if decl.executes_code() => "stable",
         Volatility::Immutable => "immutable",
@@ -452,11 +456,12 @@ pub(crate) fn effective_user_function_volatility(decl: &Function) -> &'static st
 /// readers is wider than the operator who wrote the Spicepod: a read-only API key, a
 /// log pipeline, a model provider. So the URL is reported the way `/v1/datasets`
 /// reports a dataset's `from`, through
-/// [`redact_source_credentials`](crate::http::v1::redact_source_credentials): the
+/// [`redact_source_credentials`](redact::redact_source_credentials): the
 /// userinfo removed and secret query values replaced, everything else as written. The
 /// request still goes to the URL as written.
-pub(crate) fn user_function_display_from(decl: &Function) -> String {
-    crate::http::v1::redact_source_credentials(&decl.from)
+#[must_use]
+pub fn user_function_display_from(decl: &Function) -> String {
+    redact::redact_source_credentials(&decl.from)
 }
 
 fn info_from_decl(decl: &Function) -> UserFunctionInfo {
@@ -576,8 +581,11 @@ async fn apply_function_diff_inner(
     let functions_to_register = refuse_sidecar_code_functions(runtime, functions_to_register);
     let functions_to_register =
         resolve_function_params(runtime.secrets(), &functions_to_register).await;
-    let (built, errors) =
-        runtime_datafusion_udfs::user_functions::build_all(&functions_to_register).await;
+    let (built, errors) = runtime_datafusion_udfs::user_functions::build_all(
+        &functions_to_register,
+        &runtime_datafusion::session_config::get_df_default_config(),
+    )
+    .await;
     for err in &errors {
         tracing::error!("{err}");
     }

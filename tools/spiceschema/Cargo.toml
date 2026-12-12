@@ -15,6 +15,11 @@ runtime = { path = "../../crates/runtime", features = [
     "models",
     "mcp",
 ] }
+runtime-http = { path = "../../crates/runtime-http", features = [
+    "openapi",
+    "models",
+    "mcp",
+] }
 serde_json.workspace = true
 yaml = { path = "../../crates/yaml" }
 

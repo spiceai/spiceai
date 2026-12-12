@@ -4,7 +4,7 @@ Spice is a Rust SQL query, search, and LLM-inference engine for data apps and ag
 
 ## Data correctness — absolute top priority
 
-Query results must never be wrong; correctness beats performance, DX, and velocity. Verify transformations preserve row counts and key values. Test NULLs, empty sets, boundaries, coercions, and overflow. When unsure, return a structured error, never possibly-wrong data. Never corrupt data or drop errors silently.
+Query results must never be wrong; correctness beats performance, DX, and velocity. Verify transformations preserve row counts and key values. Test NULLs, empty sets, boundaries, coercions, overflow, and mixed-case column names. When unsure, return a structured error, never possibly-wrong data. Never corrupt data or drop errors silently.
 
 ## Simplicity at scale — product and architecture direction
 
@@ -117,6 +117,7 @@ make test-integration   # needs credentials (.env or `spice login`)
 - **Layout** (`crates/`): `runtime` (orchestration), `data_components` (`TableProvider`s), `app` (Spicepod), `runtime-datafusion*` and `datafusion-*` (DataFusion extensions), `llms`, `search`, `cayenne`, `accelerators/accelerator-*`, and `runtime-acceleration` (acceleration; Arrow in `runtime/src/dataaccelerator/`), `data-connectors/connector-*`, `runtime-*`. The root `Cargo.toml` `members` list is the full map.
 - **Crate layering (CI-enforced)**: tiers, low to high, are `foundation` → `shared-utility` → `accelerator`, `connector` (siblings) → `model-engine` → `runtime` → `extension-utility` → `extension` → `binary`. Normal dependencies point down only, and `runtime` must not depend on connectors, accelerators, or model engines (`layers.toml`, checked by `scripts/check_crate_layers.py`). New crate → add it to `layers.toml`, and name it for the subsystem that satisfies the contract (`data-*`, `runtime-*`, `-api` for interface crates; foundation utils unprefixed). When a lower tier needs something from a higher one, push the type or trait down. See `docs/dev/crate_layering.md`.
 - **A capability is a crate, not a `[feature]`.** `cfg(feature)` and `dep:` gates belong only in `spiced` and `spice`. Don't add capability features to library crates (the ones in `runtime` and `data_components` are legacy).
+- **Cayenne's metastore and data path follow the object-native design.** Before changing how Cayenne commits, stores, finds, reads, maintains, or reclaims its state or data files (in `crates/cayenne`: the metastore, catalog, writes, scans, compaction, orphan sweep, and disk cache; and `object_store_occ`, `object-store-cache`, `cayenne-metastore-actions`, `cayenne-metastore-model`), read `docs/design/object-native-metastore.md` (direction and decisions) and `docs/design/object-native-metastore-technical.md` (objects and rules), plus `docs/design/object-native-disk-cache-technical.md` for the cache. A change to the commit, lease, recovery, or GC protocol updates the design and the protocol model in the same PR, and the design cites the model runs that check it (`cayenne-metastore-model cite-check` checks in CI that cited runs exist).
 - Extension points: `docs/EXTENSIBILITY.md`. Acceleration wraps `AcceleratedTable` → `FederatedTable` → connector `TableProvider`.
 - Update `docs/cayenne/cayenne.md` in separate documentation-only PRs, batching changes as needed to avoid merge conflicts with functionality PRs.
 
@@ -235,7 +236,7 @@ Model it on `crates/data-connectors/connector-dynamodb`.
 
    Document the connector in README.md.
 
-For any feature: get the signed-off Enhancement first if it touches surface, check whether it needs a new extension point, test NULLs, empty sets, boundaries, coercions, and large datasets, and update the user docs.
+For any feature: get the signed-off Enhancement first if it touches surface, check whether it needs a new extension point, test NULLs, empty sets, boundaries, coercions, mixed-case column names, and large datasets, and update the user docs.
 
 ## Setup & references
 

@@ -33,7 +33,7 @@ runtime-proto = { path = "../../runtime-proto" }
 prost.workspace = true
 data-accelerator-api = { path = "../../data-accelerator-api" }
 app = { path = "../../app" }
-cayenne = { path = "../../cayenne", features = ["partition-table-provider"] }
+cayenne = { path = "../../cayenne" }
 object-store-cache = { path = "../../object-store-cache" }
 data_components = { path = "../../data_components" }
 runtime-acceleration = { path = "../../runtime-acceleration" }
@@ -75,6 +75,8 @@ datafusion-datasource.workspace = true
 datafusion-expr.workspace = true
 fundu.workspace = true
 object_store.workspace = true
+# Names the state-location problem a failed conditional-write probe reports.
+object_store_occ = { path = "../../object_store_occ" }
 object_store_spawn = { path = "../../object_store_spawn" }
 search = { path = "../../search" }
 telemetry = { path = "../../telemetry" }
@@ -101,8 +103,6 @@ tempfile.workspace = true
 runtime-acceleration = { path = "../../runtime-acceleration", features = ["test-support"] }
 datafusion-table-providers = { workspace = true, features = ["sqlite"] }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
-# Reads the object-native metastore's head log in tests.
-object_store_occ = { path = "../../object_store_occ" }
 # Injects store faults in the checkpoint crash tests.
 object_store_sim = { path = "../../object_store_sim" }
 cayenne-metastore-actions = { path = "../../cayenne-metastore-actions" }

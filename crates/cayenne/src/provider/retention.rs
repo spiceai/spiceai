@@ -125,7 +125,7 @@ impl TimeRetentionFilterBuilder {
         let cutoff_nanos = self.cutoff_nanos();
         self.converter
             .convert(cutoff_nanos, Operator::GtEq)
-            .or(datafusion::logical_expr::col(&self.column_name).is_null())
+            .or(datafusion::logical_expr::ident(&self.column_name).is_null())
     }
 
     /// Compute the cutoff timestamp in nanoseconds: `now() - retention_seconds`.

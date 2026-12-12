@@ -282,7 +282,9 @@ impl CayenneAccelerator {
     /// refused unless `mode: file_create` reloads it into SQLite.
     ///
     /// Every dataset of a cluster scheduler or executor stays on SQLite under the
-    /// flag; outside a cluster a partitioned dataset is refused under it.
+    /// flag. A partitioned dataset in the object-native metastore keeps its
+    /// partitions in its one table, tagging each data file with its key; on SQLite
+    /// it keeps a child table per key.
     pub(super) async fn metastore_type_for(
         &self,
         source: &dyn AccelerationSource,
@@ -293,7 +295,6 @@ impl CayenneAccelerator {
             return Ok(Metastore::Sqlite);
         }
         let requested = Self::vnext_enabled(source)?;
-        self.ensure_partition_by_supported(source)?;
         // A cluster scheduler or executor keeps SQLite under the flag. The
         // executors of a cluster share `runtime.state.location`, while the
         // object-native metastore allows one writer per dataset log, so each
@@ -304,9 +305,6 @@ impl CayenneAccelerator {
             .acceleration()
             .is_some_and(|acceleration| acceleration.mode == Mode::FileCreate);
         let table_name = source.name().to_string();
-        let partitioned = source
-            .acceleration()
-            .is_some_and(|acceleration| !acceleration.partition_by.is_empty());
         if vnext {
             ensure_setting_supported(&table_name, object_native_data_unsupported(source))?;
             ensure_state_location_is_shared(source).await?;
@@ -389,18 +387,6 @@ impl CayenneAccelerator {
                 }
             );
         }
-        // The object-native metastore does not hold partitioned tables yet. One that
-        // gained `partition_by` while in it (outside a cluster it is refused above
-        // with the flag on) is refused rather than moved to a new, empty SQLite table
-        // that would strand its rows.
-        ensure!(
-            !partitioned,
-            InvalidConfigurationSnafu {
-                detail: Arc::from(format!(
-                    "Dataset '{table_name}' is in the object-native Cayenne metastore, which does not support `partition_by` yet. Remove `partition_by` to keep serving it, or delete its acceleration so it rebuilds on SQLite."
-                )),
-            }
-        );
         // `cayenne_file_path` places only a SQLite copy: one kept on SQLite above still
         // uses it, so only a dataset in the object-native metastore is told it is ignored.
         if vnext {
@@ -487,6 +473,13 @@ impl CayenneAccelerator {
         let catalog = self
             .get_or_create_catalog(metadata_dir, metastore_type, source)
             .await?;
+        if let Some(native) = &catalog.native {
+            return native
+                .contains_table_for_initialization(table_name)
+                .await
+                .boxed()
+                .context(AccelerationInitializationFailedSnafu);
+        }
         Ok(catalog
             .catalog
             .list_table_names()
@@ -687,8 +680,7 @@ impl CayenneAccelerator {
                         groups,
                     )
                     .await
-                    .boxed()
-                    .context(AccelerationInitializationFailedSnafu)?;
+                    .map_err(|error| open_failure(&location.location, instance_local, error))?;
                 let native = native.with_data_store(data_store);
                 // The node disk cache reads data files through the meter, so the
                 // data requests measured are the cache's misses.
@@ -702,8 +694,7 @@ impl CayenneAccelerator {
                 let catalog = Arc::new(native);
                 cayenne::MetadataCatalog::init(catalog.as_ref())
                     .await
-                    .boxed()
-                    .context(AccelerationInitializationFailedSnafu)?;
+                    .map_err(|error| open_failure(&location.location, instance_local, error))?;
                 Ok::<_, Error>(catalog)
             })
             .await
@@ -1038,9 +1029,11 @@ impl CayenneAccelerator {
                 Ok(_) => {}
                 Err(object_store::Error::NotFound { .. }) => return Ok(false),
                 Err(error) => {
-                    return Err(error)
-                        .boxed()
-                        .context(AccelerationInitializationFailedSnafu);
+                    return Err(open_failure(
+                        &location.location,
+                        caches_locally(source),
+                        error,
+                    ));
                 }
             }
         }
@@ -1185,6 +1178,217 @@ pub(super) fn object_native_location(source: &dyn AccelerationSource) -> Result<
     })
 }
 
+/// The error of a failure to open the object-native catalog at `location`: one that names
+/// the `runtime.state` setting to fix when [`state_location_problem`] finds one, and
+/// [`Error::AccelerationInitializationFailed`] otherwise. An `instance_local` catalog is in
+/// this instance's own directory, not in `runtime.state.location`.
+fn open_failure(
+    location: &str,
+    instance_local: bool,
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> Error {
+    let source: Box<dyn std::error::Error + Send + Sync> = error.into();
+    let problem = if instance_local {
+        None
+    } else {
+        state_location_problem(source.as_ref(), location)
+    };
+    match problem {
+        Some((problem, cause)) => Error::StateLocationUnusable {
+            message: state_location_unusable_message(location, problem, &cause),
+            source,
+        },
+        None => Error::AccelerationInitializationFailed { source },
+    }
+}
+
+/// A problem with `runtime.state` that keeps Cayenne from opening its catalog there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StateLocationProblem {
+    /// The location's bucket (or container) does not exist.
+    MissingBucket,
+    /// The location rejected the credentials `runtime.state.params` give: a wrong or
+    /// expired key, or a bad signature.
+    RejectedCredentials,
+    /// The location accepted the credentials but denied the identity access to it, as a
+    /// bucket policy, IAM policy or KMS key can.
+    AccessDenied,
+    /// The location refused the request, and its answer does not say why: it may have
+    /// rejected the credentials, denied the identity, or hidden a missing bucket (an S3
+    /// `HEAD` answers 403 without a body).
+    RefusedRequest,
+}
+
+/// The error codes an object store answers when the bucket or container a request names
+/// does not exist: S3 and S3-compatible stores (`NoSuchBucket`), and Azure
+/// (`ContainerNotFound`).
+const MISSING_BUCKET_CODES: &[&str] = &["NoSuchBucket", "ContainerNotFound"];
+
+/// The error codes an object store answers when it rejects the credentials themselves
+/// rather than what they may reach: S3 and S3-compatible stores, and Azure.
+const REJECTED_CREDENTIALS_CODES: &[&str] = &[
+    "SignatureDoesNotMatch",
+    "InvalidAccessKeyId",
+    "ExpiredToken",
+    "InvalidToken",
+    "AuthenticationFailed",
+];
+
+/// The error codes an object store answers when it denies an identity access.
+const ACCESS_DENIED_CODES: &[&str] = &["AccessDenied", "AuthorizationPermissionMismatch"];
+
+/// The problem `text`, an object store's answer, names, if any. Only the error code in the
+/// answer's XML body (`<Code>NoSuchBucket</Code>`, as S3, S3-compatible stores and Azure
+/// answer) counts: the text also holds the request's path, which may contain any of these
+/// words.
+fn problem_named_in(text: &str) -> Option<StateLocationProblem> {
+    let names = |codes: &[&str]| {
+        codes
+            .iter()
+            .any(|code| text.contains(&format!("<Code>{code}</Code>")))
+    };
+    if names(MISSING_BUCKET_CODES) {
+        Some(StateLocationProblem::MissingBucket)
+    } else if names(REJECTED_CREDENTIALS_CODES) {
+        Some(StateLocationProblem::RejectedCredentials)
+    } else if names(ACCESS_DENIED_CODES) {
+        Some(StateLocationProblem::AccessDenied)
+    } else {
+        None
+    }
+}
+
+/// The problem with `runtime.state` that `error` (or an error it was caused by) shows, with
+/// the store's own words for it, or `None` when it shows none. An error's text also names
+/// the object it was about, under `location`'s path, which a user chose and which may hold
+/// any text, so only the store's answer is read: an object store error's source, or the
+/// probe's text with the object's name left out.
+fn state_location_problem(
+    error: &(dyn std::error::Error + 'static),
+    location: &str,
+) -> Option<(StateLocationProblem, String)> {
+    let location_path = location_object_path(location);
+    // The probe's text names an object in the phrases an object store error prints it in
+    // ("at location state/…", "for path state/…"), which a store's answer never holds.
+    let answer_in = |text: &str| match location_path.as_deref() {
+        Some(path) => text
+            .replace(&format!("at location {path}"), "at location ")
+            .replace(&format!("for path {path}"), "for path "),
+        None => text.to_string(),
+    };
+    std::iter::successors(Some(error), |error| error.source()).find_map(|error| {
+        if let Some(store_error) = error.downcast_ref::<object_store::Error>() {
+            let text = store_error.to_string();
+            let answer = std::error::Error::source(store_error)
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            let problem = match store_error {
+                object_store::Error::Unauthenticated { .. } => {
+                    Some(StateLocationProblem::RejectedCredentials)
+                }
+                // A store answers 403 both for credentials it rejects and for an identity
+                // it denies; its answer tells which, when it has a body.
+                object_store::Error::PermissionDenied { .. } => {
+                    Some(problem_named_in(&answer).unwrap_or(StateLocationProblem::RefusedRequest))
+                }
+                _ => problem_named_in(&answer)
+                    .filter(|problem| *problem == StateLocationProblem::MissingBucket),
+            };
+            return problem.map(|problem| (problem, text));
+        }
+        // The probe that checks the store keeps the store's answer only as text.
+        if let Some(object_store_occ::headlog::Error::UnsuitableStore { reason }) =
+            error.downcast_ref::<object_store_occ::headlog::Error>()
+        {
+            return problem_named_in(&answer_in(reason)).map(|problem| (problem, reason.clone()));
+        }
+        None
+    })
+}
+
+/// The path of `location` in its store, as an object store error names the objects under
+/// it (`state/` for `s3://bucket/state/`); `None` when it has none.
+fn location_object_path(location: &str) -> Option<String> {
+    let url = url::Url::parse(location).ok()?;
+    let path = object_store::path::Path::from_url_path(url.path()).ok()?;
+    let path = path.as_ref();
+    (!path.is_empty()).then(|| format!("{path}/"))
+}
+
+/// Whether `location` is in Azure storage, whose buckets are called containers.
+fn is_azure_location(location: &str) -> bool {
+    ["az://", "azure://", "abfs://", "abfss://", "adl://"]
+        .iter()
+        .any(|scheme| location.starts_with(scheme))
+}
+
+/// The bucket (or container) of an object store URL such as `s3://bucket/state/`, or
+/// `abfss://container@account.dfs.core.windows.net/state/` in Azure.
+fn location_bucket(location: &str) -> Option<&str> {
+    let (_, rest) = location.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    let bucket = if is_azure_location(location) {
+        authority
+            .split_once('@')
+            .map_or(authority, |(container, _)| container)
+    } else {
+        authority
+    };
+    (!bucket.is_empty()).then_some(bucket)
+}
+
+const RUNTIME_STATE_DOCS: &str = "https://spiceai.org/docs/reference/spicepod/runtime#runtimestate";
+
+/// The error a dataset reports when Cayenne cannot open its catalog in `runtime.state.location`
+/// because of `problem`; `cause` is the store's answer.
+fn state_location_unusable_message(
+    location: &str,
+    problem: StateLocationProblem,
+    cause: &str,
+) -> String {
+    let (what, fix) = match problem {
+        StateLocationProblem::MissingBucket => {
+            let kind = if is_azure_location(location) {
+                "container"
+            } else {
+                "bucket"
+            };
+            (
+                match location_bucket(location) {
+                    Some(bucket) => format!("its {kind} '{bucket}' does not exist"),
+                    None => format!("its {kind} does not exist"),
+                },
+                format!(
+                    "Create the {kind}, or set `runtime.state.location` to a location in a {kind} that exists."
+                ),
+            )
+        }
+        StateLocationProblem::RejectedCredentials => (
+            "the location rejected the credentials in `runtime.state.params`".to_string(),
+            if location.starts_with("s3://") || location.starts_with("s3a://") {
+                "Correct `s3_key` and `s3_secret` (or the identity `s3_auth` selects) in `runtime.state.params`.".to_string()
+            } else {
+                "Correct the credentials in `runtime.state.params`.".to_string()
+            },
+        ),
+        StateLocationProblem::RefusedRequest => (
+            "the location refused the request without saying why".to_string(),
+            if location.starts_with("s3://") || location.starts_with("s3a://") {
+                "Check that the bucket exists, that `s3_key` and `s3_secret` (or the identity `s3_auth` selects) in `runtime.state.params` are correct, and that the identity has read and write access to the location.".to_string()
+            } else {
+                "Check that the location exists, that the credentials in `runtime.state.params` are correct, and that the identity they configure has read and write access to the location.".to_string()
+            },
+        ),
+        StateLocationProblem::AccessDenied => (
+            "the location denied the identity `runtime.state.params` configure access to it".to_string(),
+            "Grant that identity read and write access to the location (for example in the bucket policy, IAM policy or KMS key policy), or set `runtime.state.params` to credentials that have it.".to_string(),
+        ),
+    };
+    format!(
+        "Failed to open `runtime.state.location` '{location}' for Cayenne: {what}, so datasets accelerated there cannot load. {fix} See: {RUNTIME_STATE_DOCS} Cause: {cause}"
+    )
+}
+
 /// A dataset's data files in its dataset folder in the object-native location.
 /// The URL of the location's dataset folders, `datasets_prefix` in the
 /// location's store, when the location holds data files: an `s3://` bucket,
@@ -1297,6 +1501,271 @@ fn ignored_obsolete_param_message(dataset: &str, param: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A missing bucket, rejected credentials and a denied identity each name the
+    /// `runtime.state` setting to fix,
+    /// whichever layer the store's answer arrives through; anything else keeps its own error.
+    #[test]
+    fn state_location_failures_name_the_setting_to_fix() {
+        let missing = "could not confirm that the store enforces conditional writes: could not write a probe object: 404 Not Found: <Code>NoSuchBucket</Code>";
+        let error = open_failure(
+            "s3://absent/state/",
+            false,
+            cayenne::CatalogError::InvalidOperationCausedBy {
+                source: Box::new(object_store_occ::headlog::Error::UnsuitableStore {
+                    reason: missing.to_string(),
+                }),
+            },
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Failed to open `runtime.state.location` 's3://absent/state/' for Cayenne: its bucket 'absent' does not exist, so datasets accelerated there cannot load. Create the bucket, or set `runtime.state.location` to a location in a bucket that exists. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {missing}"
+            )
+        );
+
+        let refused = || object_store::Error::PermissionDenied {
+            path: "state/cayenne/v1/catalog/head".to_string(),
+            source: "403 Forbidden: <Code>SignatureDoesNotMatch</Code>".into(),
+        };
+        let error = open_failure(
+            "s3://bucket/state/",
+            false,
+            cayenne::CatalogError::ObjectStore { source: refused() },
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: the location rejected the credentials in `runtime.state.params`, so datasets accelerated there cannot load. Correct `s3_key` and `s3_secret` (or the identity `s3_auth` selects) in `runtime.state.params`. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {}",
+                refused()
+            )
+        );
+
+        // A `HEAD` answered 403 without a body says nothing about why, so no cause is claimed.
+        let bodiless = || object_store::Error::PermissionDenied {
+            path: "state/cayenne/v1/catalog/head".to_string(),
+            source: "Error performing HEAD - Server returned non-2xx status code: 403 Forbidden: "
+                .into(),
+        };
+        let error = open_failure(
+            "s3://bucket/state/",
+            false,
+            cayenne::CatalogError::ObjectStore { source: bodiless() },
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: the location refused the request without saying why, so datasets accelerated there cannot load. Check that the bucket exists, that `s3_key` and `s3_secret` (or the identity `s3_auth` selects) in `runtime.state.params` are correct, and that the identity has read and write access to the location. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {}",
+                bodiless()
+            )
+        );
+
+        // A 403 for an identity a policy denies is not a credential to correct.
+        let denied = || object_store::Error::PermissionDenied {
+            path: "state/cayenne/v1/catalog/head".to_string(),
+            source: "403 Forbidden: <Code>AccessDenied</Code>".into(),
+        };
+        let error = open_failure(
+            "s3://bucket/state/",
+            false,
+            cayenne::CatalogError::ObjectStore { source: denied() },
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: the location denied the identity `runtime.state.params` configure access to it, so datasets accelerated there cannot load. Grant that identity read and write access to the location (for example in the bucket policy, IAM policy or KMS key policy), or set `runtime.state.params` to credentials that have it. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {}",
+                denied()
+            )
+        );
+
+        // The probe keeps only the store's text, which still names the problem.
+        let probe_denied = "could not confirm that the store enforces conditional writes: could not write a probe object: 403 Forbidden: <Code>AccessDenied</Code>";
+        let error = open_failure(
+            "s3://bucket/state/",
+            false,
+            cayenne::CatalogError::InvalidOperationCausedBy {
+                source: Box::new(object_store_occ::headlog::Error::UnsuitableStore {
+                    reason: probe_denied.to_string(),
+                }),
+            },
+        );
+        assert!(
+            error.to_string().contains(
+                "the location denied the identity `runtime.state.params` configure access to it"
+            ),
+            "{error}"
+        );
+
+        // A path that holds a code's name is not the store's answer: a denied request for
+        // a path under `NoSuchBucket/` is an access denial, and a bodiless refusal for one
+        // under `ExpiredToken/` claims no cause.
+        let under_misleading_path =
+            |path: &str, answer: &str| object_store::Error::PermissionDenied {
+                path: path.to_string(),
+                source: answer.to_string().into(),
+            };
+        for (path, answer, expected) in [
+            (
+                "NoSuchBucket/state/cayenne/v1/catalog/head",
+                "403 Forbidden: <Code>AccessDenied</Code>",
+                "the location denied the identity",
+            ),
+            (
+                "ExpiredToken/state/cayenne/v1/catalog/head",
+                "403 Forbidden: ",
+                "the location refused the request without saying why",
+            ),
+        ] {
+            let error = open_failure(
+                "s3://bucket/state/",
+                false,
+                cayenne::CatalogError::ObjectStore {
+                    source: under_misleading_path(path, answer),
+                },
+            );
+            assert!(error.to_string().contains(expected), "{path}: {error}");
+        }
+        // Nor is a path that holds a whole error code, which a location may (`%3C` is `<`).
+        let error = open_failure(
+            "s3://bucket/%3CCode%3ENoSuchBucket%3C/Code%3E/state/",
+            false,
+            cayenne::CatalogError::ObjectStore {
+                source: under_misleading_path(
+                    "<Code>NoSuchBucket</Code>/state/cayenne/v1/catalog/head",
+                    "403 Forbidden: <Code>AccessDenied</Code>",
+                ),
+            },
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("the location denied the identity"),
+            "{error}"
+        );
+        let probe = "could not confirm that the store enforces conditional writes: could not write a probe object: Object at location <Code>NoSuchBucket</Code>/state/cayenne/v1/catalog/.probe not found: 404 Not Found: <Code>NoSuchKey</Code>";
+        let error = open_failure(
+            "s3://bucket/%3CCode%3ENoSuchBucket%3C/Code%3E/state/",
+            false,
+            cayenne::CatalogError::InvalidOperationCausedBy {
+                source: Box::new(object_store_occ::headlog::Error::UnsuitableStore {
+                    reason: probe.to_string(),
+                }),
+            },
+        );
+        assert!(
+            matches!(error, Error::AccelerationInitializationFailed { .. }),
+            "{error}"
+        );
+        // A short path that also occurs in the answer (`</`, for `%3C/`) leaves the answer
+        // whole.
+        let error = open_failure(
+            "s3://bucket/%3C/",
+            false,
+            cayenne::CatalogError::ObjectStore {
+                source: under_misleading_path(
+                    "</cayenne/v1/catalog/head",
+                    "403 Forbidden: <Code>AccessDenied</Code>",
+                ),
+            },
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("the location denied the identity"),
+            "{error}"
+        );
+        let probe = "could not confirm that the store enforces conditional writes: could not write a probe object: Object at location </cayenne/v1/catalog/.probe not found: 404 Not Found: <Code>NoSuchBucket</Code>";
+        let error = open_failure(
+            "s3://bucket/%3C/",
+            false,
+            cayenne::CatalogError::InvalidOperationCausedBy {
+                source: Box::new(object_store_occ::headlog::Error::UnsuitableStore {
+                    reason: probe.to_string(),
+                }),
+            },
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("its bucket 'bucket' does not exist"),
+            "{error}"
+        );
+        // Nor a path that overlaps a code the answer holds after a space.
+        let probe = "could not confirm that the store enforces conditional writes: could not write a probe object: Object at location <Code>NoSuchBucket</cayenne/v1/catalog/.probe not found: 404 Not Found: <Error> <Code>NoSuchBucket</Code></Error>";
+        let error = open_failure(
+            "s3://bucket/%3CCode%3ENoSuchBucket%3C/",
+            false,
+            cayenne::CatalogError::InvalidOperationCausedBy {
+                source: Box::new(object_store_occ::headlog::Error::UnsuitableStore {
+                    reason: probe.to_string(),
+                }),
+            },
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("its bucket 'bucket' does not exist"),
+            "{error}"
+        );
+        // An Azure container is named as one, not as its whole account address.
+        let error = open_failure(
+            "abfss://missing@account.dfs.core.windows.net/state/",
+            false,
+            cayenne::CatalogError::ObjectStore {
+                source: object_store::Error::NotFound {
+                    path: "state/cayenne/v1/catalog/head".to_string(),
+                    source: "404 Not Found: <Code>ContainerNotFound</Code>".into(),
+                },
+            },
+        );
+        assert!(
+            error.to_string().contains(
+                "its container 'missing' does not exist, so datasets accelerated there cannot load. Create the container, or set `runtime.state.location` to a location in a container that exists."
+            ),
+            "{error}"
+        );
+        // An object missing under a `NoSuchBucket/` prefix is not a missing bucket.
+        let error = open_failure(
+            "s3://bucket/NoSuchBucket/",
+            false,
+            cayenne::CatalogError::ObjectStore {
+                source: object_store::Error::NotFound {
+                    path: "NoSuchBucket/cayenne/v1/catalog/head".to_string(),
+                    source: "404 Not Found: <Code>NoSuchKey</Code>".into(),
+                },
+            },
+        );
+        assert!(
+            matches!(error, Error::AccelerationInitializationFailed { .. }),
+            "{error}"
+        );
+
+        // This instance's own catalog is not in `runtime.state.location`.
+        let error = open_failure(
+            "file:///data/.instance/",
+            true,
+            cayenne::CatalogError::ObjectStore { source: refused() },
+        );
+        assert!(
+            matches!(error, Error::AccelerationInitializationFailed { .. }),
+            "{error}"
+        );
+        // A failure that names nothing to fix in `runtime.state` keeps its own error.
+        let error = open_failure(
+            "s3://bucket/state/",
+            false,
+            cayenne::CatalogError::ObjectStore {
+                source: object_store::Error::Generic {
+                    store: "S3",
+                    source: "connection reset".into(),
+                },
+            },
+        );
+        assert!(
+            matches!(error, Error::AccelerationInitializationFailed { .. }),
+            "{error}"
+        );
+    }
 
     /// A directory that does not exist yet resolves through a symbolic link in its
     /// existing ancestors, so the state location and the instance directory compare

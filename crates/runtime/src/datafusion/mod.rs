@@ -529,7 +529,7 @@ pub enum Error {
 
     #[snafu(display(
         "Acceleration mode `append` requires `time_column` parameter for source {}. Configure `time_column` parameter and try again. For details, visit: https://spiceai.org/docs/reference/spicepod/datasets#time_column",
-        crate::http::v1::redact_source_credentials(from)
+        redact::redact_source_credentials(from)
     ))]
     AppendRequiresTimeColumn { from: String },
 
@@ -848,43 +848,70 @@ async fn read_one_row(
 /// type, or let the optimizer fold `IS NULL` on a column that became nullable
 /// to `false`. Every lookup in the plans cache checks a hit with this.
 pub(crate) fn plan_matches_scanned_tables(plan: &LogicalPlan) -> bool {
+    plan_matches_current_scans(plan, None)
+}
+
+pub(super) fn plan_matches_current_scans(
+    plan: &LogicalPlan,
+    engine: Option<&dyn data_accelerator_api::DataAccelerator>,
+) -> bool {
+    check_scanned_schemas(plan, engine).is_ok()
+}
+
+pub(super) fn check_scanned_schemas(
+    plan: &LogicalPlan,
+    engine: Option<&dyn data_accelerator_api::DataAccelerator>,
+) -> datafusion::error::Result<()> {
     use datafusion::common::tree_node::TreeNodeRecursion;
-    let mut matches = true;
-    let _ = plan.apply_with_subqueries(|node| {
+    plan.apply_with_subqueries(|node| {
         if let LogicalPlan::TableScan(scan) = node {
-            let current = scan.source.schema();
-            let planned = scan.projected_schema.fields();
-            let same =
-                match &scan.projection {
-                    Some(indices) => {
-                        indices.len() == planned.len()
-                            && indices.iter().zip(planned.iter()).all(|(&index, planned)| {
-                                current.fields().get(index).is_some_and(|field| {
-                                    field.name() == planned.name()
-                                        && field.data_type() == planned.data_type()
-                                        && field.is_nullable() == planned.is_nullable()
-                                })
-                            })
-                    }
-                    None => {
-                        current.fields().len() == planned.len()
-                            && current.fields().iter().zip(planned.iter()).all(
-                                |(field, planned)| {
-                                    field.name() == planned.name()
-                                        && field.data_type() == planned.data_type()
-                                        && field.is_nullable() == planned.is_nullable()
-                                },
-                            )
-                    }
-                };
-            if !same {
-                matches = false;
-                return Ok(TreeNodeRecursion::Stop);
+            let mut matches = scan_matches_schema(scan, &scan.source.schema());
+            if matches
+                && let Some(engine) = engine
+                && let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source)
+                && let Some(raw) = query::direct_scan_origin(&provider)
+                && !Arc::ptr_eq(raw, &provider)
+                && engine.supports_scan_replanning(raw.as_ref())
+            {
+                // The outer metadata layer can retain the old schema as its storage widens.
+                matches = scan_matches_schema(scan, &raw.schema());
+            }
+            if !matches {
+                return Err(DataFusionError::Plan(format!("Table '{}' changed schema while planning the query, so no result rows were returned.", scan.table_name)));
             }
         }
         Ok(TreeNodeRecursion::Continue)
-    });
-    matches
+    })?;
+    Ok(())
+}
+
+fn scan_matches_schema(
+    scan: &datafusion::logical_expr::logical_plan::TableScan,
+    current: &arrow_schema::Schema,
+) -> bool {
+    let planned = scan.projected_schema.fields();
+    let same = |a: &arrow_schema::FieldRef, b: &arrow_schema::FieldRef| {
+        a.name() == b.name() && a.data_type() == b.data_type() && a.is_nullable() == b.is_nullable()
+    };
+    match &scan.projection {
+        Some(indices) => {
+            indices.len() == planned.len()
+                && indices.iter().zip(planned.iter()).all(|(&i, field)| {
+                    current
+                        .fields()
+                        .get(i)
+                        .is_some_and(|live| same(live, field))
+                })
+        }
+        None => {
+            current.fields().len() == planned.len()
+                && current
+                    .fields()
+                    .iter()
+                    .zip(planned.iter())
+                    .all(|(live, bound)| same(live, bound))
+        }
+    }
 }
 
 fn shared_settings_recreate_message(dataset: &str, reason: &str) -> String {
@@ -4136,9 +4163,12 @@ impl DataFusion {
                 // replaced: left in place, a full refresh finds the checkpoint and skips the
                 // initial load, and a CDC source resumes past every row the table lost. A
                 // snapshot it bootstrapped from carries its own state, so that is kept.
+                // A recreate that waits until this instance writes the dataset kept
+                // the table, and the state describing it is cleared when it drops.
                 if dataset.acceleration.as_ref().is_some_and(|acceleration| {
                     acceleration.mode == crate::component::dataset::acceleration::Mode::FileCreate
                 }) && matches!(status, BootstrapStatus::None)
+                    && !accelerator.recreate_awaits_writer(dataset.as_ref())
                 {
                     clear_recreated_acceleration_state(dataset.as_ref(), registry)
                         .await
@@ -5204,17 +5234,24 @@ impl DataFusion {
         // write this one: then this instance serves its queries, runs no refresh
         // and consumes no change stream, and the dataset reloads when that
         // changes (see `watch_writer_role`).
-        let writer_role = match self
+        let (writer_role, recreate_awaits_writer) = match self
             .accelerator_engine_registry
             .get_accelerator_engine(acceleration_settings.engine)
             .await
         {
-            Some(engine) => engine.writer_role(dataset).await,
-            None => None,
+            Some(engine) => (
+                engine.writer_role(dataset).await,
+                engine.recreate_awaits_writer(dataset),
+            ),
+            None => (None, false),
         };
+        // A `mode: file_create` that waited for this instance to write the
+        // dataset has not dropped the acceleration yet: the table serves the
+        // committed state as a replica even if writing began since, and the
+        // change of writer reloads it through the drop.
         let replica = writer_role
             .as_ref()
-            .is_some_and(|role| !*role.writes.borrow());
+            .is_some_and(|role| !*role.writes.borrow() || recreate_awaits_writer);
         if let Some(role) = &writer_role {
             self.runtime_status()
                 .set_dataset_writer(&dataset.name, role.writer.clone());
@@ -5222,7 +5259,10 @@ impl DataFusion {
             // a replica is ready from then on.
             let initial_load = shared_initial_load_record(dataset).await?;
             accelerated_table_builder.shared(if replica {
-                runtime_table::accelerated::SharedAcceleration::Replica { initial_load }
+                runtime_table::accelerated::SharedAcceleration::Replica {
+                    initial_load,
+                    writer: role.writer.clone(),
+                }
             } else {
                 let reloads = self.writer_role_changes.clone();
                 let name = dataset.name.clone();
@@ -8018,7 +8058,13 @@ impl runtime_cluster::context::PartitionDiscoverer for DataFusion {
     {
         crate::cluster::partition::discovery::query_source_partitions(table, partition_by, self)
             .await
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            .map_err(|e| match e {
+                // Passed on as itself, so the scheduler can tell it apart.
+                crate::cluster::partition::Error::DatasetNotLoaded { source } => {
+                    Box::new(source) as Box<dyn std::error::Error + Send + Sync>
+                }
+                e => Box::new(e) as Box<dyn std::error::Error + Send + Sync>,
+            })
     }
 }
 

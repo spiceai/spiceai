@@ -36,7 +36,7 @@ use super::Result;
 use super::append_stage::{StagedAppend, ValidationScope};
 use super::column_stats::ColumnStatsAccumulator;
 use super::delta_encoding::WritePolicy;
-use super::on_conflict::{OnConflictDeletions, PostValidationState};
+use super::on_conflict::{OnConflictDeletions, PostValidationState, TombstoneActivation};
 use super::pk_index::PkDigestSet;
 use super::table::CayenneTableProvider;
 
@@ -189,10 +189,32 @@ impl CayenneStagedUpsert {
         // `apply_prepared_on_conflict_in_txn` — so re-enable just the in-memory
         // promotion, which `finish` performs via `publish_prepared_on_conflict_deletions`.
         publish.publish_as_protected_snapshot = true;
+        // The inline tombstone commits active in the record that makes its
+        // replacement live: a replica serves the catalog alone, so an inactive
+        // one would show the old inline row beside its replacement until a
+        // later write flipped it. The fused commit and `finish` run under this
+        // table's listing fence, so no scan captures between them, and the
+        // publish's generation bump retires any inline view rebuilt meanwhile.
+        if let Some(tombstone) = publish
+            .durable_payload
+            .as_mut()
+            .and_then(|payload| payload.inline_tombstone.as_mut())
+        {
+            tombstone.published = true;
+            publish.tombstone_activation = TombstoneActivation::Committed;
+        }
         let manifest = self
             .table
             .new_protected_snapshot_manifest(&self.new_snapshot_id, publish.snapshot_sequence)
             .await?;
+        // Held until `finish` publishes the replacement, released by
+        // `rollback`, and kept after an unknown outcome, so readers see the
+        // rows from before the write until the table is reloaded.
+        if publish.tombstone_activation == TombstoneActivation::Committed
+            && let Some(inlined_id) = publish.inlined_delete_id.as_deref()
+        {
+            self.table.hold_tombstone_until_publish(inlined_id);
+        }
         Ok(PreparedTxnCommit {
             table: self.table,
             new_snapshot_id: self.new_snapshot_id,
@@ -230,6 +252,16 @@ impl CayenneStagedUpsert {
         // transaction began, it must abort and retry. Keys not in the footprint
         // are unaffected, so disjoint-key transactions commit concurrently.
         let write_guard = self.table.write_lock_arc().lock_owned().await;
+        // The commit runs until this drops (`super::hand_over`); refused, the
+        // staged files go as on a conflict.
+        let permit = match self.table.admit_write() {
+            Ok(permit) => permit,
+            Err(error) => {
+                drop(write_guard);
+                cleanup_orphan_snapshot_dir(&self.table, &self.new_snapshot_id).await;
+                return Err(error);
+            }
+        };
         self.table.ensure_no_incomplete_write().await?;
         let current_high_water = self.table.sequence_high_water().await;
         if !self.token.staging_clean
@@ -262,6 +294,7 @@ impl CayenneStagedUpsert {
             superseded: self.superseded,
             into_empty_table: false,
             first_load_pk_bloom: None,
+            _permit: permit,
         }
         .commit()
         .await
@@ -466,6 +499,9 @@ impl PreparedTxnCommit {
     /// (still armed — `mark_committed` was never called); this also removes the
     /// unreferenced staged replacement-snapshot directory.
     pub async fn rollback(self) {
+        if let Some(inlined_id) = self.publish.inlined_delete_id.as_deref() {
+            self.table.release_uncommitted_tombstone(inlined_id);
+        }
         cleanup_orphan_snapshot_dir(&self.table, &self.new_snapshot_id).await;
     }
 }

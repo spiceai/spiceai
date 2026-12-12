@@ -72,6 +72,7 @@ struct Instance {
     requests: Arc<FaultStore>,
     store: Arc<dyn ObjectStore>,
     catalog: Arc<dyn MetadataCatalog>,
+    native: Arc<ObjectNativeCatalog>,
     ctx: SessionContext,
     data_url: String,
 }
@@ -101,13 +102,25 @@ impl Instance {
         .expect("open the object-native catalog");
         catalog.init().await.expect("init");
         let data_url = crate::common::location_data_url(&catalog, TABLE);
+        let native = Arc::new(catalog);
         Self {
             requests,
             store,
-            catalog: Arc::new(catalog),
+            catalog: Arc::clone(&native) as Arc<dyn MetadataCatalog>,
+            native,
             ctx: SessionContext::new(),
             data_url,
         }
+    }
+
+    /// The writer generation in the dataset log's head, read straight from
+    /// `objects`: what every commit's publication is checked against.
+    async fn head_generation(&self, objects: &Arc<dyn ObjectStore>) -> u64 {
+        let log = self.native.dataset_log(TABLE).expect("a log");
+        object_store_occ::headlog::head_generation(objects.as_ref(), &log)
+            .await
+            .expect("read the head")
+            .expect("a head")
     }
 
     fn builder(&self, data_url: &str) -> CayenneTableProviderBuilder {
@@ -344,6 +357,57 @@ async fn two_instances_starting_together_both_serve_the_dataset() {
     assert_eq!(b.count_and_sum().await, expected(1..=100));
 }
 
+/// regression test: two instances starting together on a location no instance
+/// has written both find no metastore. B creates it, but A creates it first;
+/// B's create of the registry head is refused, and B opens the metastore A
+/// created instead of failing, so B serves the dataset A created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_whose_metastore_create_loses_the_race_opens_it() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let head = Path::from(crate::common::LOCATION_CATALOG).join("head");
+    let b_requests = Arc::new(FaultStore::new(Arc::clone(&objects)));
+    b_requests.arm(Op::Create, move |path| path == &head, Fault::Hold);
+    let b = tokio::spawn({
+        let store = Arc::clone(&b_requests) as Arc<dyn ObjectStore>;
+        async move {
+            ObjectNativeCatalog::open_or_create_at_with_config(
+                store,
+                Path::from(crate::common::LOCATION_CATALOG),
+                LOCATION,
+                NativeCatalogConfig {
+                    access: Access::Leased(LeaseSettings {
+                        duration: LEASE,
+                        identity: Some("b"),
+                        process: Some(unique_process()),
+                    }),
+                    ..NativeCatalogConfig::default()
+                },
+            )
+            .await
+        }
+    });
+    let create = tokio::time::timeout(Duration::from_secs(30), b_requests.wait_held(None))
+        .await
+        .expect("B creates the metastore's head");
+    let a = Instance::start(&objects, "a", LEASE).await;
+    a.create().await;
+    b_requests.clear_rules();
+    let refused = b_requests.deliver(create).await;
+    assert!(
+        matches!(refused, Err(object_store::Error::AlreadyExists { .. })),
+        "B's create is refused: {refused:?}"
+    );
+    b_requests.respond(create).expect("answer B's create");
+    let b = tokio::time::timeout(Duration::from_secs(30), b)
+        .await
+        .expect("B's open finishes")
+        .expect("B's task")
+        .expect("B opens the metastore A created");
+    b.get_table(TABLE)
+        .await
+        .expect("B serves the dataset A created");
+}
+
 /// The first instance writes; a second follows its commits as a replica,
 /// writes nothing to the location, the lease object included, and refuses a
 /// write.
@@ -368,62 +432,67 @@ async fn the_first_instance_writes_and_a_second_follows() {
     assert_eq!(b.writes(), Vec::<String>::new(), "a replica writes nothing");
 }
 
-/// Two live processes of one identity: the first keeps writing, the second
-/// serves as a replica and never takes the lease.
+/// Two live processes of one identity, as when two instances are given one
+/// `SPICE_INSTANCE_ID`: the second takes writing over from the first while the
+/// first's lease is live, raising the generation in the head. The lease lasts
+/// a minute, so neither a lapse nor a stalled renewal hands the second the
+/// lease within `insert_once_writer`'s 15 s deadline, and the first, which
+/// does not renew again within the test, still believes it writes: its write
+/// is refused by the head's generation, and commits nothing. That the first
+/// then stands by rather than take the lease back is checked, renewal by
+/// renewal, by the `unit` tests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_live_processes_of_one_identity_do_not_both_write() {
+async fn two_live_processes_of_one_identity_never_both_commit() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let first = Instance::start(&objects, "a", LEASE).await;
+    let lease = Duration::from_secs(60);
+    let first = Instance::start(&objects, "a", lease).await;
     let data_url = first.create().await;
     first
         .insert(1, 100)
         .await
         .expect("the first process writes");
+    let first_generation = first.head_generation(&objects).await;
 
-    let second = Instance::start(&objects, "a", LEASE).await;
-    second.open_table(&data_url).await;
-    assert_eq!(second.count_and_sum().await, expected(1..=100));
-    let refused = second
+    let second = Instance::start(&objects, "a", lease).await;
+    second.insert_once_writer(&data_url, 101, 200).await;
+    let taken_at = second.head_generation(&objects).await;
+    assert!(
+        taken_at > first_generation,
+        "the takeover raises the head's generation: {taken_at} after {first_generation}"
+    );
+    first
         .insert(1_000, 1_000)
         .await
-        .expect_err("the second process is a replica");
-    assert!(
-        refused
-            .to_string()
-            .contains("accepts no change from this table"),
-        "{refused}"
-    );
-    // Several renewals (every third of the short lease) and lapse windows.
-    tokio::time::sleep(LEASE * 5).await;
-    first
-        .insert(101, 200)
+        .expect_err("the first process is fenced");
+    second
+        .insert(201, 300)
         .await
-        .expect("the first process still writes");
-    assert_eq!(second.count_and_sum().await, expected(1..=200));
+        .expect("the second process still writes");
+    assert_eq!(second.count_and_sum().await, expected(1..=300));
     assert_eq!(
-        second.writes(),
-        Vec::<String>::new(),
-        "the second process of the same identity writes nothing"
+        second.head_generation(&objects).await,
+        taken_at,
+        "the fenced process did not take the head back"
     );
 }
 
-/// A restarted instance, with the same identity, waits out its previous run's
-/// lease, then takes over; the previous run's next write is refused, and it
-/// then follows the new one.
+/// A restarted instance, with the same identity, takes its previous run's
+/// lease over at once, raising the head's generation, and writes on from every
+/// committed row (#17298). The lease lasts a minute, so waiting for it to
+/// lapse would fail `insert_once_writer`'s 15 s deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restarted_instance_takes_over_after_the_previous_run_lapses() {
+async fn a_restarted_instance_takes_over_at_once_from_the_previous_run() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let old = Instance::start(&objects, "a", LEASE).await;
+    let lease = Duration::from_secs(60);
+    let old = Instance::start(&objects, "a", lease).await;
     let data_url = old.create().await;
     old.insert(1, 100).await.expect("the first run writes");
+    let previous_generation = old.head_generation(&objects).await;
 
     drop(old);
-    let new = Instance::start(&objects, "a", LEASE).await;
-    let waited = new.insert_once_writer(&data_url, 101, 200).await;
-    assert!(
-        waited >= LEASE / 2,
-        "took over {waited:?} after the previous run stopped, before its lease could lapse"
-    );
+    let new = Instance::start(&objects, "a", lease).await;
+    new.insert_once_writer(&data_url, 101, 200).await;
+    assert!(new.head_generation(&objects).await > previous_generation);
     assert_eq!(new.count_and_sum().await, expected(1..=200));
 }
 
@@ -1872,6 +1941,7 @@ async fn a_run_over_a_file_of_a_snapshot_not_yet_live_is_not_retired() {
                 max_sequence: 1,
                 digest: None,
                 recorded_statistics: None,
+                partition_values: None,
             }],
         )
         .await
@@ -2275,7 +2345,10 @@ async fn lease_and_head_generation(
 
 /// Two datasets that share a change source's consumer are one write unit:
 /// one instance writes both, and when it stops, another takes both over, at
-/// the generation its lease grants, never one of them alone.
+/// the generation its lease grants, never one of them alone. Loaded together,
+/// as the runtime loads a Spicepod's datasets, each opens its table as the
+/// writer: the one created first waits for the other, rather than open a
+/// table the unit's opening leaves unable to write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn datasets_on_one_consumer_are_written_by_one_instance() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -2284,8 +2357,7 @@ async fn datasets_on_one_consumer_are_written_by_one_instance() {
             .with_consumer("postgres slot shared", &["orders", "audit"])
     };
     let a = Node::start(&objects, "a", units()).await;
-    a.load("orders").await;
-    a.load("audit").await;
+    tokio::join!(a.load("orders"), a.load("audit"));
     let b = Node::start(&objects, "b", units()).await;
     b.load("orders").await;
     b.load("audit").await;
@@ -2297,10 +2369,6 @@ async fn datasets_on_one_consumer_are_written_by_one_instance() {
         !b.writes("orders") && !b.writes("audit"),
         "B writes neither"
     );
-    // `orders` opened before its unit was complete, so it reopens before
-    // writing, as the runtime reloads a dataset when writing starts.
-    a.load("orders").await;
-    a.load("audit").await;
     a.insert("orders", 1, 10).await.expect("A writes orders");
     a.insert("audit", 1, 20).await.expect("A writes audit");
 

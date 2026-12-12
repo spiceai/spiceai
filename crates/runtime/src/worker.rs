@@ -41,6 +41,7 @@ pub enum WorkerScheduleParameters {
 }
 
 impl WorkerScheduleParameters {
+    #[must_use]
     pub fn cron(&self) -> String {
         match self {
             WorkerScheduleParameters::Prompt { cron, .. }
@@ -214,6 +215,7 @@ pub struct SQLWorker {
 }
 
 impl SQLWorker {
+    #[must_use]
     pub fn new(
         name: String,
         description: Option<String>,
