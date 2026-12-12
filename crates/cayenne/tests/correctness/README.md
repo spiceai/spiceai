@@ -17,7 +17,7 @@ They measure correctness only. Numeric compare uses existing float tolerance.
 | Label | What it is | How it is linked |
 |-------|------------|------------------|
 | `standalone-duckdb` | DuckDB **outside** Spice | installed libduckdb via `duckdb-oracle` (ADBC) |
-| `standalone-sqlite` | SQLite **outside** Spice | `rusqlite` (not Spice SQLite accel) |
+| `standalone-sqlite` | SQLite **outside** Spice | `rusqlite` |
 | `standalone-chdb` | chDB **outside** Spice | `chdb-rust` |
 | `spice-cayenne` | Cayenne accelerator | `CayenneTableProvider` |
 

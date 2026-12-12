@@ -17,8 +17,11 @@ under `TZ=$SPICED_TZ` (default `Asia/Tokyo`, so a read of an offset-free string 
 the host zone shows up):
 
 1. **ISO 8601 retention.** One dataset per string column, `time_format: iso8601`,
-   `retention_period: 24h`. No row older than `24h` before the loads start stays
-   (a row that ages out after its load waits for the hourly check), the count of
+   `retention_period: 24h`. No row older than `24h` before the loads start is
+   visible (a row that ages out after its load waits for the hourly check). Cayenne's
+   scans hide expired rows, so this count cannot tell a deleted row from a hidden one;
+   `test/spicescript/retention.yaml` checks that retention deletes them, by its
+   `Evicted N records` log line. The count of
    rows at or after one cutoff (30 s past the query's start, 24 h back) equals the
    parquet's, and the 4 NULL-time rows remain. A text
    compare of the cutoff keeps or drops rows by string order, and can fail with
@@ -28,7 +31,8 @@ the host zone shows up):
    before the scan by its own clock, which cannot be read from outside, so the live
    cutoff sits 30 s past the query's start, and a query that may have run past that
    moment (by a monotonic clock), or during which or since the datasets began loading
-   the clock is set, fails as unchecked. A cutoff wrong by hours fails; one wrong by
+   the clock is set by more than about 0.5 s, net, fails as unchecked; steps that
+   cancel out between the clock readings are not seen. A cutoff wrong by hours fails; one wrong by
    seconds does not.
 2. **NULL time with retention only.** `retention_period: 24h` without
    `refresh_data_window` keeps the 4 NULL-time rows.
