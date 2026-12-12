@@ -1,0 +1,415 @@
+/*
+Copyright 2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+use std::sync::Arc;
+
+use chrono::DateTime;
+use datafusion::arrow::array::timezone::Tz;
+use datafusion::arrow::datatypes::TimeUnit;
+use datafusion::common::Result;
+use datafusion::logical_expr::{Expr, SortExpr};
+use datafusion::sql::sqlparser::ast::{self, BinaryOperator, WindowFrameBound};
+use datafusion::sql::unparser::Unparser;
+use datafusion::sql::unparser::dialect::{
+    CharacterLengthStyle, DateFieldExtractStyle, Dialect, DistinctFromStyle, FloatLiteralStyle,
+    IntervalStyle, PostgreSqlDialect, ScalarFnToSqlHandler,
+};
+
+/// [`PostgreSqlDialect`], with a tz-aware timestamp literal cast to
+/// `TIMESTAMP WITH TIME ZONE` instead of `TIMESTAMP`.
+///
+/// Every other [`Dialect`] method is forwarded explicitly to the inner dialect:
+/// inheriting a trait default here would silently unparse `PostgreSQL` SQL as if it
+/// were the generic dialect.
+pub struct SpicePostgreSqlDialect {
+    inner: PostgreSqlDialect,
+}
+
+impl Default for SpicePostgreSqlDialect {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpicePostgreSqlDialect {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: PostgreSqlDialect {},
+        }
+    }
+}
+
+/// Every `Dialect` method is forwarded explicitly, and the lint keeps it that way.
+///
+/// An unlisted method falls back to the *trait default*, which is the generic
+/// rendering rather than `PostgreSQL`'s — so a method added upstream would silently
+/// revert `PostgreSQL` to generic SQL, with no error anywhere. Denying
+/// `missing_trait_methods` turns that into a compile failure instead.
+#[deny(clippy::missing_trait_methods)]
+impl Dialect for SpicePostgreSqlDialect {
+    fn with_custom_scalar_overrides(self, handlers: Vec<(&str, ScalarFnToSqlHandler)>) -> Self {
+        Self {
+            inner: self.inner.with_custom_scalar_overrides(handlers),
+        }
+    }
+
+    fn scalar_function_to_sql_overrides(
+        &self,
+        unparser: &Unparser,
+        func_name: &str,
+        args: &[Expr],
+    ) -> Result<Option<ast::Expr>> {
+        self.inner
+            .scalar_function_to_sql_overrides(unparser, func_name, args)
+    }
+
+    fn aggregate_function_to_sql_overrides(
+        &self,
+        unparser: &Unparser,
+        func_name: &str,
+        args: &[Expr],
+        distinct: bool,
+        filter: Option<&Expr>,
+        order_by: &[SortExpr],
+    ) -> Result<Option<ast::Expr>> {
+        self.inner.aggregate_function_to_sql_overrides(
+            unparser, func_name, args, distinct, filter, order_by,
+        )
+    }
+
+    fn identifier_quote_style(&self, identifier: &str) -> Option<char> {
+        self.inner.identifier_quote_style(identifier)
+    }
+
+    fn quoted_identifier_escapes(&self) -> &'static [(char, &'static str)] {
+        self.inner.quoted_identifier_escapes()
+    }
+
+    fn use_array_keyword_for_array_literals(&self) -> bool {
+        self.inner.use_array_keyword_for_array_literals()
+    }
+
+    fn supports_nulls_first_in_sort(&self) -> bool {
+        self.inner.supports_nulls_first_in_sort()
+    }
+
+    fn use_timestamp_for_date64(&self) -> bool {
+        self.inner.use_timestamp_for_date64()
+    }
+
+    fn interval_style(&self) -> IntervalStyle {
+        self.inner.interval_style()
+    }
+
+    fn float64_ast_dtype(&self) -> ast::DataType {
+        self.inner.float64_ast_dtype()
+    }
+
+    fn float_literal_style(&self) -> FloatLiteralStyle {
+        self.inner.float_literal_style()
+    }
+
+    fn utf8_cast_dtype(&self) -> ast::DataType {
+        self.inner.utf8_cast_dtype()
+    }
+
+    fn large_utf8_cast_dtype(&self) -> ast::DataType {
+        self.inner.large_utf8_cast_dtype()
+    }
+
+    fn date_field_extract_style(&self) -> DateFieldExtractStyle {
+        self.inner.date_field_extract_style()
+    }
+
+    fn distinct_from_style(&self) -> DistinctFromStyle {
+        self.inner.distinct_from_style()
+    }
+
+    fn character_length_style(&self) -> CharacterLengthStyle {
+        self.inner.character_length_style()
+    }
+
+    fn int64_cast_dtype(&self) -> ast::DataType {
+        self.inner.int64_cast_dtype()
+    }
+
+    fn int8_cast_dtype(&self) -> ast::DataType {
+        self.inner.int8_cast_dtype()
+    }
+
+    fn int32_cast_dtype(&self) -> ast::DataType {
+        self.inner.int32_cast_dtype()
+    }
+
+    fn timestamp_cast_dtype(&self, time_unit: &TimeUnit, tz: &Option<Arc<str>>) -> ast::DataType {
+        self.inner.timestamp_cast_dtype(time_unit, tz)
+    }
+
+    /// A tz-aware literal is written with its offset (`'2026-12-10T17:00:00+00:00'`), so it
+    /// has to be cast to `TIMESTAMP WITH TIME ZONE`. The inherited rendering casts it to
+    /// `TIMESTAMP`: PostgreSQL then drops the offset, and a comparison with a `timestamptz`
+    /// column reads the bound in the session `TimeZone`, so on a server in `Asia/Seoul` the
+    /// bound moves nine hours and the scan returns the wrong rows. A tz-naive literal keeps
+    /// `TIMESTAMP`, so a `timestamp without time zone` column compares as before.
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.inner.timestamp_cast_dtype(time_unit, tz)
+    }
+
+    fn decimal_type_to_sql(&self, precision: u64, scale: i64) -> Option<ast::DataType> {
+        self.inner.decimal_type_to_sql(precision, scale)
+    }
+
+    fn date_difference_to_sql(&self, lhs: ast::Expr, rhs: ast::Expr) -> Option<ast::Expr> {
+        self.inner.date_difference_to_sql(lhs, rhs)
+    }
+
+    fn date_to_integer_to_sql(&self, date: ast::Expr) -> Option<ast::Expr> {
+        self.inner.date_to_integer_to_sql(date)
+    }
+
+    fn string_to_timestamp_to_sql(
+        &self,
+        value: ast::Expr,
+        tz: Option<&Arc<str>>,
+    ) -> Option<ast::Expr> {
+        self.inner.string_to_timestamp_to_sql(value, tz)
+    }
+
+    fn string_to_date_to_sql(&self, value: ast::Expr) -> Option<ast::Expr> {
+        self.inner.string_to_date_to_sql(value)
+    }
+
+    fn supports_recursive_cte(&self) -> bool {
+        self.inner.supports_recursive_cte()
+    }
+
+    fn supports_distinct_recursive_cte(&self) -> bool {
+        self.inner.supports_distinct_recursive_cte()
+    }
+
+    fn integer_division_to_sql(&self, lhs: ast::Expr, rhs: ast::Expr) -> Option<ast::Expr> {
+        self.inner.integer_division_to_sql(lhs, rhs)
+    }
+
+    fn string_concat_to_sql(&self, lhs: ast::Expr, rhs: ast::Expr) -> Option<ast::Expr> {
+        self.inner.string_concat_to_sql(lhs, rhs)
+    }
+
+    fn requires_explicit_comparison_coercion(&self) -> bool {
+        self.inner.requires_explicit_comparison_coercion()
+    }
+
+    fn timestamp_literal_max_subsecond_digits(&self) -> Option<usize> {
+        self.inner.timestamp_literal_max_subsecond_digits()
+    }
+
+    fn timestamp_at_time_zone_to_sql(&self, input: ast::Expr, tz: &str) -> Option<ast::Expr> {
+        self.inner.timestamp_at_time_zone_to_sql(input, tz)
+    }
+
+    fn date32_cast_dtype(&self) -> ast::DataType {
+        self.inner.date32_cast_dtype()
+    }
+
+    fn supports_column_alias_in_table_alias(&self) -> bool {
+        self.inner.supports_column_alias_in_table_alias()
+    }
+
+    fn derived_table_evaluates_volatile_outputs_once(&self) -> bool {
+        self.inner.derived_table_evaluates_volatile_outputs_once()
+    }
+
+    fn identifier_max_length(&self) -> Option<usize> {
+        self.inner.identifier_max_length()
+    }
+
+    fn requires_derived_table_alias(&self) -> bool {
+        self.inner.requires_derived_table_alias()
+    }
+
+    fn division_operator(&self) -> BinaryOperator {
+        self.inner.division_operator()
+    }
+
+    fn higher_order_function_to_sql_overrides(
+        &self,
+        unparser: &Unparser,
+        func_name: &str,
+        args: &[Expr],
+    ) -> Result<Option<ast::Expr>> {
+        self.inner
+            .higher_order_function_to_sql_overrides(unparser, func_name, args)
+    }
+
+    fn window_func_support_window_frame(
+        &self,
+        func_name: &str,
+        start_bound: &WindowFrameBound,
+        end_bound: &WindowFrameBound,
+    ) -> bool {
+        self.inner
+            .window_func_support_window_frame(func_name, start_bound, end_bound)
+    }
+
+    fn union_distinct_set_quantifier(&self) -> ast::SetQuantifier {
+        self.inner.union_distinct_set_quantifier()
+    }
+
+    fn full_qualified_col(&self) -> bool {
+        self.inner.full_qualified_col()
+    }
+
+    fn unnest_as_table_factor(&self) -> bool {
+        self.inner.unnest_as_table_factor()
+    }
+
+    fn unnest_as_lateral_flatten(&self) -> bool {
+        self.inner.unnest_as_lateral_flatten()
+    }
+
+    fn col_alias_overrides(&self, alias: &str) -> Result<Option<String>> {
+        self.inner.col_alias_overrides(alias)
+    }
+
+    fn supports_qualify(&self) -> bool {
+        self.inner.supports_qualify()
+    }
+
+    fn timestamp_with_tz_to_string(&self, dt: DateTime<Tz>, unit: TimeUnit) -> String {
+        self.inner.timestamp_with_tz_to_string(dt, unit)
+    }
+
+    fn supports_empty_select_list(&self) -> bool {
+        self.inner.supports_empty_select_list()
+    }
+
+    fn string_literal_to_sql(&self, s: &str) -> Option<ast::Expr> {
+        self.inner.string_literal_to_sql(s)
+    }
+
+    fn group_by_matches_select_subexpressions(&self) -> bool {
+        self.inner.group_by_matches_select_subexpressions()
+    }
+
+    fn range_window_default_nulls_first(&self, asc: bool) -> Option<bool> {
+        self.inner.range_window_default_nulls_first(asc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::{cast, col, lit};
+
+    const INSTANT_NANOS: i64 = 1_765_386_000_000_000_000; // 2025-12-10T17:00:00Z
+
+    fn unparse(expr: &Expr) -> String {
+        Unparser::new(&SpicePostgreSqlDialect::new())
+            .expr_to_sql(expr)
+            .expect("expression unparses")
+            .to_string()
+    }
+
+    fn unparse_inherited(expr: &Expr) -> String {
+        Unparser::new(&PostgreSqlDialect {})
+            .expr_to_sql(expr)
+            .expect("expression unparses")
+            .to_string()
+    }
+
+    fn instant(tz: Option<&str>) -> Expr {
+        lit(ScalarValue::TimestampNanosecond(
+            Some(INSTANT_NANOS),
+            tz.map(Arc::from),
+        ))
+    }
+
+    /// The fallback / filter-pushdown shape: a `timestamptz` column against a folded
+    /// `now()` or a `TIMESTAMPTZ` literal. The bound has to stay an instant.
+    #[test]
+    fn a_tz_aware_literal_is_cast_to_timestamp_with_time_zone() {
+        let sql = unparse(&col("ts").lt(instant(Some("UTC"))));
+        assert_eq!(
+            sql,
+            "(\"ts\" < CAST('2025-12-10T17:00:00+00:00' AS TIMESTAMP WITH TIME ZONE))"
+        );
+        // The inherited rendering drops the zone, which is the bug this dialect fixes.
+        assert_eq!(
+            unparse_inherited(&col("ts").lt(instant(Some("UTC")))),
+            "(\"ts\" < CAST('2025-12-10T17:00:00+00:00' AS TIMESTAMP))"
+        );
+    }
+
+    /// A non-UTC zone keeps its offset in the text, and the cast reads the offset.
+    #[test]
+    fn a_non_utc_literal_keeps_its_offset() {
+        let sql = unparse(&col("ts").gt(instant(Some("Asia/Seoul"))));
+        assert_eq!(
+            sql,
+            "(\"ts\" > CAST('2025-12-11T02:00:00+09:00' AS TIMESTAMP WITH TIME ZONE))"
+        );
+    }
+
+    /// A `timestamp without time zone` column compares against a naive literal, which
+    /// keeps `TIMESTAMP`.
+    #[test]
+    fn a_naive_literal_stays_timestamp() {
+        let expr = col("ts").lt(instant(None));
+        assert_eq!(unparse(&expr), "(\"ts\" < CAST('2025-12-10 17:00:00' AS TIMESTAMP))");
+        assert_eq!(unparse(&expr), unparse_inherited(&expr));
+    }
+
+    /// The refresh-window filter casts the column to the literal's zone, so the
+    /// column side still renders as `AT TIME ZONE`; only the literal changes.
+    #[test]
+    fn the_refresh_window_filter_keeps_its_column_rendering() {
+        let expr = cast(
+            col("ts"),
+            DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
+        )
+        .gt(instant(Some("UTC")));
+        assert_eq!(
+            unparse(&expr),
+            "(\"ts\" AT TIME ZONE 'UTC' > CAST('2025-12-10T17:00:00+00:00' AS TIMESTAMP WITH TIME ZONE))"
+        );
+    }
+
+    /// Everything other than a tz-aware literal renders exactly as `PostgreSqlDialect`.
+    #[test]
+    fn other_expressions_render_as_postgres() {
+        let exprs = [
+            col("a").eq(lit("it's")),
+            col("b").gt(lit(1.5_f64)),
+            cast(col("c"), DataType::Int8),
+            cast(col("d"), DataType::Timestamp(TimeUnit::Microsecond, None)),
+            cast(
+                col("e"),
+                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+            ),
+            col("f").is_null(),
+        ];
+        for expr in exprs {
+            assert_eq!(unparse(&expr), unparse_inherited(&expr), "{expr}");
+        }
+    }
+}
