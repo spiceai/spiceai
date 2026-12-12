@@ -1,0 +1,235 @@
+/*
+Copyright 2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! Filters on a `timestamptz` column, read through Spice from a `PostgreSQL`
+//! database whose sessions default to a zone east of UTC.
+//!
+//! `DataFusion` compares instants; `PostgreSQL` compares a `timestamptz` with a
+//! `timestamp` in the session `TimeZone`. A bound written as
+//! `CAST('...+00:00' AS TIMESTAMP)` therefore moves by the zone's offset on any
+//! server not at UTC, which is where CI's servers run. Each count below must equal
+//! what `PostgreSQL` itself returns for the same instant:
+//!
+//! - `ev_fed` is federated, so the filter is unparsed into the scan SQL;
+//! - `ev_fb` keeps one day in Cayenne and falls back to the source for a query
+//!   the window answers with zero rows, with `now()` already folded into the
+//!   literal it pushes down;
+//! - the rows `ev_fb` loads are selected by the refresh window, whose filter casts
+//!   the column (`ts AT TIME ZONE 'UTC'`) instead of the literal.
+
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+use app::AppBuilder;
+use arrow::array::{Array, Int64Array};
+use arrow::record_batch::RecordBatch;
+use runtime::Runtime;
+use secrecy::ExposeSecret;
+use spicepod::{
+    acceleration::{Acceleration, RefreshMode, ZeroResultsAction},
+    component::dataset::{Dataset, TimeFormat},
+    param::Params,
+};
+
+use crate::{
+    configure_test_datafusion, init_tracing,
+    postgres::common::{self, get_pg_params},
+    utils::{pushed_down_sql, register_test_connectors, run_query, runtime_ready_check, test_request_context},
+};
+
+/// The database the table lives in. Its sessions default to [`TIME_ZONE`].
+const DATABASE: &str = "timestamptz_pushdown";
+
+/// Nine hours east of UTC, with no daylight saving time.
+const TIME_ZONE: &str = "Asia/Seoul";
+
+/// 240 hourly rows over the last ten days, each half an hour off the hour so no
+/// row sits on an hour-aligned bound or on the one-day window edge.
+const SEED: &str = "DROP TABLE IF EXISTS events;
+     CREATE TABLE events (id bigint PRIMARY KEY, ts timestamptz NOT NULL, nts timestamp NOT NULL);
+     INSERT INTO events
+       SELECT g, now() - make_interval(hours => g, mins => 30), \
+              (now() - make_interval(hours => g, mins => 30)) AT TIME ZONE 'UTC'
+         FROM generate_series(0, 239) g;";
+
+fn dataset(port: usize, name: &str) -> Dataset {
+    let mut ds = Dataset::new("postgres:public.events".to_string(), name.to_string());
+    ds.params = Some(Params::from_string_map(
+        get_pg_params(port)
+            .into_iter()
+            .map(|(k, v)| (k, v.expose_secret().to_string()))
+            .chain([("pg_db".to_string(), DATABASE.to_string())])
+            .collect::<HashMap<String, String>>(),
+    ));
+    ds
+}
+
+async fn connect(port: u16) -> Result<tokio_postgres::Client, anyhow::Error> {
+    let (client, connection) = tokio_postgres::Config::new()
+        .host("localhost")
+        .port(port)
+        .user("postgres")
+        .password(common::PG_PASSWORD)
+        .dbname(DATABASE)
+        .connect(tokio_postgres::NoTls)
+        .await?;
+    tokio::spawn(async move {
+        let _: Result<(), tokio_postgres::Error> = connection.await;
+    });
+    Ok(client)
+}
+
+async fn postgres_count(client: &tokio_postgres::Client, sql: &str) -> Result<i64, anyhow::Error> {
+    Ok(client.query_one(sql, &[]).await?.get(0))
+}
+
+fn single_count(batches: &[RecordBatch]) -> Result<i64, anyhow::Error> {
+    let batch = batches
+        .iter()
+        .find(|b| b.num_rows() > 0)
+        .ok_or_else(|| anyhow::anyhow!("no rows"))?;
+    let counts = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| anyhow::anyhow!("count(*) is not Int64"))?;
+    anyhow::ensure!(counts.len() == 1 && !counts.is_null(0), "expected one count");
+    Ok(counts.value(0))
+}
+
+#[tokio::test]
+async fn timestamptz_filters_match_postgres_on_a_non_utc_server() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let (port, _container) = common::test_database().await?;
+            let admin = common::connect(u16::try_from(port)?).await?;
+            admin
+                .batch_execute(&format!("DROP DATABASE IF EXISTS {DATABASE} WITH (FORCE)"))
+                .await?;
+            admin.batch_execute(&format!("CREATE DATABASE {DATABASE}")).await?;
+            admin
+                .batch_execute(&format!("ALTER DATABASE {DATABASE} SET timezone TO '{TIME_ZONE}'"))
+                .await?;
+            let client = connect(u16::try_from(port)?).await?;
+            let zone: String = client.query_one("SHOW timezone", &[]).await?.get(0);
+            assert_eq!(zone, TIME_ZONE, "the source must default to a non-UTC zone");
+            client.batch_execute(SEED).await?;
+
+            // An hour-aligned instant two days back, written as UTC.
+            let bound: String = client
+                .query_one(
+                    "SELECT to_char(date_trunc('hour', now() AT TIME ZONE 'UTC') - interval '2 days', \
+                     'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+                    &[],
+                )
+                .await?
+                .get(0);
+
+            let mut ev_fb = dataset(port, "ev_fb");
+            ev_fb.time_column = Some("ts".to_string());
+            ev_fb.time_format = Some(TimeFormat::Timestamptz);
+            ev_fb.acceleration = Some(Acceleration {
+                enabled: true,
+                engine: Some("cayenne".to_string()),
+                refresh_mode: Some(RefreshMode::Full),
+                refresh_data_window: Some("1d".to_string()),
+                on_zero_results: ZeroResultsAction::UseSource,
+                ..Acceleration::default()
+            });
+
+            register_test_connectors().await;
+            let app = AppBuilder::new("postgres_timestamptz_pushdown")
+                .with_dataset(dataset(port, "ev_fed"))
+                .with_dataset(ev_fb)
+                .build();
+            configure_test_datafusion();
+            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_mins(2)) => {
+                    anyhow::bail!("Timed out waiting for the datasets to load");
+                }
+                () = Arc::clone(&rt).load_components() => {}
+            }
+            runtime_ready_check(&rt).await;
+
+            let mut failures = Vec::new();
+            let cases = [
+                (
+                    "ev_fed",
+                    format!("ts < TIMESTAMPTZ '{bound}'"),
+                    format!("ts < TIMESTAMPTZ '{bound}'"),
+                ),
+                (
+                    "ev_fb",
+                    format!("ts < TIMESTAMPTZ '{bound}'"),
+                    format!("ts < TIMESTAMPTZ '{bound}'"),
+                ),
+                (
+                    "ev_fb",
+                    "ts < now() - INTERVAL '2 days'".to_string(),
+                    "ts < now() - INTERVAL '2 days'".to_string(),
+                ),
+                // A `timestamp without time zone` column keeps a naive bound.
+                (
+                    "ev_fed",
+                    format!("nts < TIMESTAMP '{}'", bound.trim_end_matches('Z')),
+                    format!("nts < TIMESTAMP '{}'", bound.trim_end_matches('Z')),
+                ),
+            ];
+            for (table, spice_filter, pg_filter) in &cases {
+                let spice = single_count(
+                    &run_query(&rt, &format!("SELECT count(*) FROM {table} WHERE {spice_filter}")).await?,
+                )?;
+                let expected =
+                    postgres_count(&client, &format!("SELECT count(*) FROM events WHERE {pg_filter}"))
+                        .await?;
+                if spice != expected {
+                    failures.push(format!(
+                        "{table} WHERE {spice_filter}: Spice counted {spice}, PostgreSQL {expected}"
+                    ));
+                }
+            }
+
+            // The rows the one-day refresh window loaded into Cayenne.
+            let loaded = single_count(&run_query(&rt, "SELECT count(*) FROM ev_fb").await?)?;
+            let window = postgres_count(
+                &client,
+                "SELECT count(*) FROM events WHERE ts > now() - interval '1 day'",
+            )
+            .await?;
+            if loaded != window {
+                failures.push(format!(
+                    "ev_fb loaded {loaded} rows for its one-day window, PostgreSQL holds {window}"
+                ));
+            }
+
+            // The federated SQL names the bound as an instant.
+            let plan = run_query(
+                &rt,
+                &format!("EXPLAIN SELECT count(*) FROM ev_fed WHERE ts < TIMESTAMPTZ '{bound}'"),
+            )
+            .await?;
+            let sql = pushed_down_sql(&plan)?;
+            if !sql.contains("AS TIMESTAMP WITH TIME ZONE)") {
+                failures.push(format!("the pushed-down bound is not a timestamptz: {sql}"));
+            }
+
+            anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+            Ok(())
+        })
+        .await
+}
