@@ -1,0 +1,86 @@
+name: query-limits-release
+duration: 305s
+tags: [long]
+description: >
+  Documented query limits hold on paths that skipped them. `replace` and
+  `space` reserve their output from `runtime.query.memory_limit` before they
+  run, so a call whose output does not fit fails
+  with the pool's refusal instead of allocating it, while a small call still answers. An HTTP source
+  whose rate-limit headers ask for a wait of decades (a `RateLimit-Reset` sent
+  as a Unix time) holds the next request to that origin for at most 5 minutes,
+  not until a restart. A query that runs past `runtime.query.timeout` frees its
+  only `max_concurrent_queries` slot at once. (A client that stops reading a
+  result with its connection open needs a Flight client the harness does not
+  have.)
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: query-limits-release
+  runtime:
+    query: { memory_limit: 64MiB }
+  datasets:
+    - from: ${sources.api.url}/v1
+      name: h
+      params:
+        file_format: json
+        allowed_request_paths: /data
+        response_cache_max_size_bytes: '0'
+
+defaults:
+  # Past the 5-minute cooldown cap; before the cap the rate-limited query never answered.
+  query-timeout: 7m
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /v1/data
+          headers: { content-type: application/json }
+          body: '{"id":1}'
+  - start: {}
+
+  # Output sized by an argument is charged before the call: 200 MB of `space`,
+  # and a 100 KB string whose every byte `replace` turns into 2 KB. Flight
+  # reports the pool's refusal as RESOURCE_EXHAUSTED with this message.
+  - query: SELECT length(space(CAST(10 AS INT))) AS n
+    expect: { rows: [['10']] }
+  - query: SELECT length(space(CAST(200000000 AS INT))) AS n
+    expect-error: Additional allocation failed for space
+  - query: SELECT length(replace(repeat('a', 100000), 'a', repeat('b', 2000))) AS n
+    expect-error: Additional allocation failed for replace
+  - query: SELECT length(replace(repeat('a', 1000), 'a', 'bb')) AS n
+    expect: { rows: [['2000']] }
+
+  # A response that asks the origin's next request to wait until the Unix time
+  # 1700000000, read as that many seconds from now.
+  - query: SELECT content FROM h WHERE request_path = '/data'
+    expect: { rows: [['{"id":1}']] }
+  - source-exec:
+      api:
+        - |
+          path: /v1/data
+          times: 1
+          headers: { content-type: application/json, RateLimit-Remaining: '0', RateLimit-Reset: '1700000000' }
+          body: '{"id":1}'
+  - query: SELECT content FROM h WHERE request_path = '/data'
+    expect: { rows: [['{"id":1}']] }
+  # The next request waits out the 5-minute cap, then goes out and answers.
+  - query: SELECT content FROM h WHERE request_path = '/data'
+    expect: { rows: [['{"id":1}']] }
+  - source-query: { api: count /v1/data }
+    expect: { rows: [['3']] }
+
+  # One query slot: a query cut off by the timeout frees it for the next at once.
+  - restart:
+      patch:
+        spicepod:
+          runtime:
+            query: { memory_limit: 64MiB, timeout: 3s, max_concurrent_queries: 1 }
+  - query: SELECT count(*) AS n FROM generate_series(1, 100000) AS a(x) CROSS JOIN generate_series(1, 100000) AS b(y) WHERE a.x + b.y < 0
+    expect-error: true
+  - query: SELECT 1 AS one
+    expect: { rows: [['1']] }

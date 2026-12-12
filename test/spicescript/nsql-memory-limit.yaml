@@ -1,0 +1,118 @@
+name: nsql-memory-limit
+duration: 1s
+description: >
+  /v1/nsql holds the result of the SQL a model generates to
+  `runtime.query.memory_limit`, as /v1/sql does. A small result returns 200; a
+  result that does not fit returns 503 "too large to buffer" at once, without
+  asking the model for another query, and spiced stays up. A generated query
+  that itself runs out of memory (a hash join whose build side does not fit)
+  returns 503 with its own `Resources exhausted` error, not the too-large
+  message, and so does a buffered /v1/sql response of such a query. A result
+  that does not fit the buffer still names itself as too large.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: nsql-memory-limit
+  runtime:
+    # One partition keeps the NSQL context's own sort within the limit on any host.
+    query: { memory_limit: 32MiB, target_partitions: 1 }
+  models:
+    - name: nsql_model
+      from: openai:gpt-test
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test }
+
+steps:
+  # The model's startup health check takes the first response.
+  - source-exec:
+      api:
+        - &health |
+          path: /v1/chat/completions
+          times: 1
+          headers: { content-type: application/json }
+          body: '{"id":"health","object":"chat.completion","created":0,"model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - start: {}
+
+  # A model answer is the generated SQL as JSON content.
+  - source-exec:
+      api:
+        - reset
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c","object":"chat.completion","created":0,"model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"{\"sql\":\"SELECT value FROM generate_series(1, 3)\"}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - http:
+      method: POST
+      path: /v1/nsql
+      headers: { content-type: application/json }
+      body: '{"query":"list the numbers","model":"nsql_model"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: '', length: 3 }
+        - { pointer: /0/value, equals: 1 }
+        - { pointer: /2/value, equals: 3 }
+  # `reset` keeps the request log: the health check and one request per call.
+  - source-query: { api: count /v1/chat/completions }
+    expect: { rows: [['2']] }
+
+  # 6,000,000 rows (about 46 MiB) do not fit: 503 at once, and the model is asked once.
+  - source-exec:
+      api:
+        - reset
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c","object":"chat.completion","created":0,"model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"{\"sql\":\"SELECT value FROM generate_series(1, 6000000)\"}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - http:
+      method: POST
+      path: /v1/nsql
+      headers: { content-type: application/json }
+      body: '{"query":"list many numbers","model":"nsql_model"}'
+    expect: { status: 503, body-contains: too large to buffer }
+  - source-query: { api: count /v1/chat/completions }
+    expect: { rows: [['3']] }
+  - wait-ready: {}
+
+  # A generated query that runs out of memory itself reports its own error.
+  - source-exec:
+      api:
+        - reset
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c","object":"chat.completion","created":0,"model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"{\"sql\":\"SELECT count(*) AS n FROM generate_series(1, 20000000) AS a(x) JOIN generate_series(1, 20000000) AS b(y) ON a.x = b.y\"}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - http:
+      method: POST
+      path: /v1/nsql
+      headers: { content-type: application/json }
+      body: '{"query":"join the numbers","model":"nsql_model"}'
+    expect: { status: 503, body-contains: Resources exhausted, body-lacks: too large to buffer }
+  - source-query: { api: count /v1/chat/completions }
+    expect: { rows: [['4']] }
+
+  # /v1/sql buffers a text/plain response: the same join reports its own error,
+  # alone and in a transaction.
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: text/plain, accept: text/plain }
+      body: SELECT count(*) AS n FROM generate_series(1, 20000000) AS a(x) JOIN generate_series(1, 20000000) AS b(y) ON a.x = b.y
+    expect: { status: 503, body-contains: Resources exhausted, body-lacks: too large to buffer }
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: text/plain }
+      body: BEGIN; SELECT count(*) AS n FROM generate_series(1, 20000000) AS a(x) JOIN generate_series(1, 20000000) AS b(y) ON a.x = b.y; COMMIT;
+    expect: { status: 503, body-contains: Resources exhausted, body-lacks: too large to buffer }
+  # A result that does not fit the buffer still names itself.
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: text/plain, accept: text/plain }
+      body: SELECT repeat('x', 1000) AS s FROM generate_series(1, 200000)
+    expect: { status: 503, body-contains: too large to buffer }
+  - wait-ready: {}
