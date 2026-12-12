@@ -44260,6 +44260,7 @@ impl CayenneTableProvider {
         // batches -- paying one schema header and a 64-byte-padded buffer per leaf
         // once per ROW instead of once per write. Scoped so the coalesced copy is
         // dropped before the awaits below.
+        let serialize_start = Instant::now();
         let ipc_bytes = if batches.len() > 1 {
             let coalesced = arrow::compute::concat_batches(batches[0].schema_ref(), batches)
                 .map_err(|e| Error::Arrow { source: e })?;
@@ -44268,6 +44269,7 @@ impl CayenneTableProvider {
             serialize_batches_to_ipc(batches)
         }
         .map_err(|e| Error::Arrow { source: e })?;
+        record_cayenne_write_phase(self.table_name(), "inline_serialize", serialize_start);
         if ipc_bytes.len() > inline_max_bytes {
             return Ok(None);
         }
@@ -44294,6 +44296,7 @@ impl CayenneTableProvider {
         //   - file deletions present: block of 2 -> [delete_seq, inline_seq]
         //   - inline-only:            block of 1 -> [inline_seq]
         let block_count = if has_file_deletions { 2 } else { 1 };
+        let reserve_start = Instant::now();
         let block_first = self
             .reserve_sequences_local(block_count)
             .await
@@ -44302,18 +44305,21 @@ impl CayenneTableProvider {
                     message: format!("Failed to reserve sequences for inline insert: {err}"),
                 },
             })?;
+        record_cayenne_write_phase(self.table_name(), "inline_reserve_seq", reserve_start);
         let (delete_seq, inline_seq) = if has_file_deletions {
             (Some(block_first), block_first + 1)
         } else {
             (None, block_first)
         };
 
+        let rewrite_start = Instant::now();
         let rewrite = self
             .build_inlined_data_rewrite_for_pk_keys(
                 deleted_inlined_pk_i64,
                 deleted_inlined_row_keys,
             )
             .await?;
+        record_cayenne_write_phase(self.table_name(), "inline_rewrite", rewrite_start);
         let removed_rows = rewrite.removed_rows;
         let awaiting_publish = self.hold_replaced_inlined_entries(&rewrite.replaced);
 

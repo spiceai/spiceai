@@ -1951,6 +1951,7 @@ impl<'a> AppendMutationWriter<'a> {
                 // published state, so it follows the publish.
                 let table = self.table.clone_for_write_operations();
                 let retention_requested = table.has_retention_delete_filters();
+                let publish_start = Instant::now();
                 self.table
                     .publish_when_committed(async move {
                         let statistics_epoch = publish.run().await;
@@ -1979,6 +1980,11 @@ impl<'a> AppendMutationWriter<'a> {
                         table.schedule_inline_checkpoint_if_memtable_pressure_exceeded();
                     })
                     .await;
+                record_cayenne_write_phase(
+                    self.table.table_name(),
+                    "inline_publish_when_committed",
+                    publish_start,
+                );
 
                 return Ok(InlineMutationOutcome::Inlined {
                     rows: u64::try_from(buffer.total_rows()).unwrap_or(u64::MAX),
