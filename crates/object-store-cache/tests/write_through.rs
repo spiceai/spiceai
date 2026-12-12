@@ -45,7 +45,7 @@ use tokio::sync::Notify;
 
 use crate::support::{
     AllocatedVolume, FaultStore, MIB, TestStore, allocated_under, assert_same, config, data,
-    is_not_found, names_in, open_retrying, poll_until, put, slice, to_usize,
+    is_not_found, names_in, open_retrying, poll_until, put, slab_files, slice, to_usize,
 };
 
 const NS: &str = "s3://bucket/";
@@ -282,9 +282,56 @@ async fn upload(cached: &Arc<dyn ObjectStore>, p: &Path, parts: &[Bytes]) -> Byt
     all.freeze()
 }
 
-/// A put is served whole and in ranges: correctly while its entry writes
-/// may still be queued (a read then may fetch from the store), and without a
-/// GET once they are on disk.
+/// A put is served whole and in ranges correctly while its entry writes may
+/// still be queued, and from the cache without a GET once they landed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_is_served_while_its_writes_queue_and_after() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(UploadStore::default());
+    let cache = open(tmp.path()).await;
+    let cached = wrap(&cache, &store);
+    let p = Path::from("t/put.vortex");
+    let bytes = data(1, 2 * MIB + 117);
+    cached
+        .put(&p, PutPayload::from_bytes(bytes.clone()))
+        .await
+        .expect("put");
+
+    // Right after the put, while entry writes may be queued: served correctly
+    // from the cache or the store. Counts are asserted only below.
+    let read_all = |round: &'static str| {
+        let cached = Arc::clone(&cached);
+        let (p, bytes) = (p.clone(), bytes.clone());
+        async move {
+            assert_same(&get_all(&cached, &p).await, &bytes, round);
+            for r in [0..1, MIB - 31..MIB + 79, 2 * MIB..2 * MIB + 117] {
+                let got = cached.get_range(&p, r.clone()).await.expect("range");
+                assert_same(&got, &slice(&bytes, r), round);
+            }
+            let got = cached
+                .get_ranges(&p, &[3..9, MIB + 1..2 * MIB + 2])
+                .await
+                .expect("ranges");
+            assert_same(&got[0], &slice(&bytes, 3..9), round);
+            assert_same(&got[1], &slice(&bytes, MIB + 1..2 * MIB + 2), round);
+        }
+    };
+    read_all("right after the put").await;
+    cache.wait_idle().await;
+    let (before, gets_before) = (cache.stats(), gets(&store));
+    read_all("after the entry writes").await;
+    cache.wait_idle().await;
+    let stats = cache.stats();
+    assert_eq!(stats.fill_bytes, before.fill_bytes, "reads wrote entries");
+    assert_eq!(gets(&store), gets_before, "GETs once the blocks landed");
+    // Writes that overlap a read's fill of the same block may both land, so
+    // the totals are not asserted here; the next test asserts them exactly.
+    assert_eq!(stats.entries, 3, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
+}
+
+/// With the put's writes landed before the first read, every block is the
+/// upload's and the counts are exact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn put_is_served_without_a_get() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -297,33 +344,26 @@ async fn put_is_served_without_a_get() {
         .put(&p, PutPayload::from_bytes(bytes.clone()))
         .await
         .expect("put");
+    cache.wait_idle().await;
 
-    let mut gets_after_writes = 0;
-    for round in ["right after the put", "after the entry writes"] {
-        if round == "after the entry writes" {
-            gets_after_writes = gets(&store);
-        }
-        assert_same(&get_all(&cached, &p).await, &bytes, round);
-        for r in [0..1, MIB - 31..MIB + 79, 2 * MIB..2 * MIB + 117] {
-            let got = cached.get_range(&p, r.clone()).await.expect("range");
-            assert_same(&got, &slice(&bytes, r), round);
-        }
-        let got = cached
-            .get_ranges(&p, &[3..9, MIB + 1..2 * MIB + 2])
-            .await
-            .expect("ranges");
-        assert_same(&got[0], &slice(&bytes, 3..9), round);
-        assert_same(&got[1], &slice(&bytes, MIB + 1..2 * MIB + 2), round);
-        cache.wait_idle().await;
+    assert_same(&get_all(&cached, &p).await, &bytes, "whole object");
+    for r in [0..1, MIB - 31..MIB + 79, 2 * MIB..2 * MIB + 117] {
+        let got = cached.get_range(&p, r.clone()).await.expect("range");
+        assert_same(&got, &slice(&bytes, r), "range");
     }
-    assert_eq!(
-        gets(&store),
-        gets_after_writes,
-        "GETs once the blocks landed"
-    );
+    let got = cached
+        .get_ranges(&p, &[3..9, MIB + 1..2 * MIB + 2])
+        .await
+        .expect("ranges");
+    assert_same(&got[0], &slice(&bytes, 3..9), "ranges");
+    assert_same(&got[1], &slice(&bytes, MIB + 1..2 * MIB + 2), "ranges");
+    cache.wait_idle().await;
+    assert_eq!(gets(&store), 0, "GETs once the blocks landed");
     let stats = cache.stats();
     assert_eq!(stats.entries, 3, "{stats:?}");
     assert_eq!(stats.written_through_bytes, bytes.len() as u64, "{stats:?}");
+    assert_eq!(stats.read_fill_bytes, 0, "{stats:?}");
+    assert_eq!(stats.fill_bytes, bytes.len() as u64, "{stats:?}");
     assert_eq!(stats.dropped_bytes_total(), 0, "{stats:?}");
 }
 
@@ -1491,10 +1531,22 @@ async fn read_after_complete_while_blocks_queue_fetches_at_once_and_ends_cached_
         cache.wait_idle().await;
         let stats = cache.stats();
         assert_eq!(stats.entries, blocks, "multipart {multipart}: {stats:?}");
-        // The read's fills are written again over the upload's copies.
+        assert!(
+            stats.read_fill_bytes > 0,
+            "multipart {multipart}: {stats:?}"
+        );
+        let tombstones: u64 = slab_files(tmp.path(), "del").iter().map(|(_, n)| n).sum();
+        assert_eq!(tombstones, 0, "multipart {multipart}: a copy was replaced");
+        // Each block is written once: a block the read filled is skipped when
+        // the upload's copy, of the same committed version, lands.
         assert_eq!(
             stats.fill_bytes,
-            bytes.len() as u64 + stats.read_fill_bytes,
+            bytes.len() as u64,
+            "multipart {multipart}: {stats:?}"
+        );
+        assert_eq!(
+            stats.written_through_bytes + stats.read_fill_bytes,
+            bytes.len() as u64,
             "multipart {multipart}: {stats:?}"
         );
         let read_gets = gets(&store);

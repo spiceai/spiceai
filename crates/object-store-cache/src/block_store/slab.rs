@@ -2144,7 +2144,7 @@ fn read_separately(file: &File, run: &[PartPlan]) -> std::io::Result<Vec<PartRea
 
 #[async_trait]
 impl BlockStore for SlabStore {
-    async fn put(&self, key: &BlockKey, bytes: Bytes, meta: &StoredMeta) -> Result<()> {
+    async fn put(&self, key: &BlockKey, bytes: Bytes, meta: &StoredMeta) -> Result<bool> {
         let enc = Arc::clone(key.encoded());
         let entry_len = entry_len(bytes.len() as u64);
         ensure!(
@@ -2155,14 +2155,35 @@ impl BlockStore for SlabStore {
             }
         );
         codec::check_entry(enc.len(), bytes.len())?;
-        // Checked again when the entry is listed: a put of another version
-        // may be listed while this one is written.
-        ensure!(
-            self.objects.lock().admits(key.object(), meta),
-            OtherVersionSnafu {
-                path: &*key.object().path,
+        {
+            // Index before objects, the order `complete` takes them in.
+            let index = self.index.read();
+            let mut objects = self.objects.lock();
+            // Checked again when the entry is listed: a put of another version
+            // may be listed while this one is written.
+            ensure!(
+                objects.admits(key.object(), meta),
+                OtherVersionSnafu {
+                    path: &*key.object().path,
+                }
+            );
+            // The object's recorded version is proven to be this write's (an
+            // e-tag or a version named on both sides, equal) and the listed
+            // copy has this write's length: a read filled the block while an
+            // upload's copy was queued. The copy is kept: another would only
+            // supersede it at the cost of a synced tombstone. The bytes
+            // themselves are not compared; any other case is replaced.
+            if index
+                .get(&key.digest())
+                .is_some_and(|loc| loc.data_len as usize == bytes.len())
+                && objects
+                    .meta_of(key.object())
+                    .is_some_and(|m| m.proves_same_version(meta))
+            {
+                objects.note_meta(key.object(), meta);
+                return Ok(false);
             }
-        );
+        }
         let data_len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
         let meta_enc = meta.encode();
         // No await between reserving and handing the reservation to the
@@ -2263,7 +2284,7 @@ impl BlockStore for SlabStore {
             }
             .fail()
         } else {
-            Ok(())
+            Ok(true)
         };
         // The first error: the entry's own write, then the index writes, then
         // the tombstone, then the refusal. An index that failed is rebuilt by

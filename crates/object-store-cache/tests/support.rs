@@ -111,7 +111,7 @@ impl BlockStore for FaultStore {
         key: &BlockKey,
         bytes: Bytes,
         meta: &StoredMeta,
-    ) -> object_store_cache::Result<()> {
+    ) -> object_store_cache::Result<bool> {
         self.puts_started.fetch_add(1, Ordering::SeqCst);
         if self.gate_puts.load(Ordering::SeqCst) {
             let released = self.release_puts.notified();
