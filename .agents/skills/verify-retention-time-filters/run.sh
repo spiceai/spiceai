@@ -13,15 +13,17 @@ SPICED=${SPICED:-spiced}
 spiced_given=$SPICED
 # A bare name is looked up in PATH as execvp looks it up (an empty entry is the current
 # directory), never through a shell function of that name or bash's table of remembered
-# commands. PATH is read from the environment a command gets (printenv), not the shell
-# variable: with no PATH in the environment bash makes up its own, ending in the current
-# directory, while execvp searches only /usr/bin:/bin. A relative path is checked
+# commands. PATH counts only when it is exported (an exported array is not): with no PATH in
+# the environment bash makes up its own, unexported and ending in the current directory,
+# while execvp searches only /usr/bin:/bin. Only the attributes of `declare -p` are read, as
+# its value is taken whole from PATH itself. A relative path is checked
 # as given (dirname and basename would drop a trailing /), then made absolute with cd -P,
 # which follows each symlink before a .. after it, as the kernel does; the ./ keeps cd from
 # reading a directory named - as OLDPWD.
 case "$SPICED" in
   */*) ;;
-  *) if sp_env=$(/usr/bin/printenv PATH 2>/dev/null); then sp_rest="$sp_env:"; else sp_rest="/usr/bin:/bin:"; fi
+  *) sp_attrs=$(declare -p PATH 2>/dev/null); sp_attrs=${sp_attrs#declare -}; sp_attrs=${sp_attrs%% *}
+     case "$sp_attrs" in *a*) sp_rest="/usr/bin:/bin:" ;; *x*) sp_rest="$PATH:" ;; *) sp_rest="/usr/bin:/bin:" ;; esac
      sp_found=
      while [ -n "$sp_rest" ]; do
        sp_dir="${sp_rest%%:*}"; sp_rest="${sp_rest#*:}"
@@ -43,17 +45,18 @@ LIVE_MARGIN=30
 # seconds. CLOCK_MONOTONIC, not time.monotonic(), which some Pythons (Apple's 3.9) count from
 # each process's own start, so two processes' readings cannot be compared; CLOCK_BOOTTIME on
 # Linux, so time asleep counts as time run there too, as CLOCK_MONOTONIC counts it on macOS.
-# The wall clock is read between two monotonic reads, again until those are within 50 ms of
-# each other, so a pause between the reads is not taken for a step of the clock.
+# The wall clock is read between two monotonic reads, again until those are within 1 ms of
+# each other, so a pause between the reads is not taken for a step of the clock, and the
+# monotonic reading given with the wall one is off by at most 0.5 ms.
 clocks() { $PY -c 'import time
 clock = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
-for _ in range(20):
+for _ in range(200):
     before = time.clock_gettime(clock); wall = time.time(); after = time.clock_gettime(clock)
-    if after - before < 0.05:
+    if after - before < 0.001:
         print("%.6f %.6f" % (wall, (before + after) / 2))
         break
 else:
-    raise SystemExit("the wall clock could not be read within 50 ms of the monotonic one")'; }
+    raise SystemExit("the wall clock could not be read within 1 ms of the monotonic one")'; }
 # ENGINES selected accelerators, which this script does not run: refuse a non-empty one, so a
 # caller expecting that matrix is not given the MODES matrix instead. An empty one meant the
 # default matrix, as an unset one did.
@@ -322,7 +325,7 @@ Y
 # WIN_START and WIN_END (the clock readings around it, below), and keeps rows newer than the
 # cut (`ts > cut`, window_filter in refresh_task.rs), so the rows it keeps are every
 # source row from one timestamp on. A row at or before the earliest cut never loads,
-# and every row at or after the latest cut does. Loaded rows are compared with the parquet file as
+# and every row after the latest cut does. Loaded rows are compared with the parquet file as
 # (id, microseconds) pairs: the loaded set must be exactly the source rows at or after
 # its oldest loaded time (ties included), which starts between the two cuts, with no
 # duplicates. An explicit refresh_data_window excludes NULL-time rows (#15646). A
@@ -342,9 +345,10 @@ if abs(moved) > 0.5:
 # The load reads its clock between these two readings, so its cut lies between them, less
 # 24 h, kept to the microsecond: whole seconds would let a cut up to a second off pass. A
 # movement of the wall clock against the monotonic one, which the check above lets pass up
-# to 0.5 s, widens the range by that movement on the side it went.
-WIN_START=$($PY -c 'import sys; ws, ms, we, me = map(float, sys.argv[1:5]); print("%.6f" % (ws + min((we - ws) - (me - ms), 0)))' "$WS_W" "$WS_M" "$WE_W" "$WE_M" 2>/dev/null)
-WIN_END=$($PY -c 'import sys; ws, ms, we, me = map(float, sys.argv[1:5]); print("%.6f" % (we + max((me - ms) - (we - ws), 0)))' "$WS_W" "$WS_M" "$WE_W" "$WE_M" 2>/dev/null)
+# to 0.5 s, widens the range by that movement on the side it went, and by 1 ms each side, as
+# each monotonic reading clocks() gives may be 0.5 ms off.
+WIN_START=$($PY -c 'import sys; ws, ms, we, me = map(float, sys.argv[1:5]); print("%.6f" % (ws + min((we - ws) - (me - ms), 0) - 0.001))' "$WS_W" "$WS_M" "$WE_W" "$WE_M" 2>/dev/null)
+WIN_END=$($PY -c 'import sys; ws, ms, we, me = map(float, sys.argv[1:5]); print("%.6f" % (we + max((me - ms) - (we - ws), 0) + 0.001))' "$WS_W" "$WS_M" "$WE_W" "$WE_M" 2>/dev/null)
 for m in $MODES; do
   [ -z "$WIN_WHY" ] || { fail "w_$m: its rows cannot be checked: $WIN_WHY"; continue; }
   nulls=$(q "select count(*) from w_$m where ts is null") || { fail "w_$m: query failed"; continue; }
@@ -362,12 +366,12 @@ load_day = at(sys.argv[2]).date()
 rows = [(r['id'], us(r['ts']), r['ts']) for r in pq.read_table(sys.argv[1]).select(['id', 'ts']).to_pylist()
         if r['ts'] is not None]
 allowed = {f"{i},{u}": u for i, u, _ in rows if u > us(lo)}
-required = [t for _, u, t in rows if u >= us(hi)]
+required = [t for _, u, t in rows if u > us(hi)]
 got = collections.Counter(l.strip() for l in open(sys.argv[4]) if l.strip())
-# The oldest loaded row fixes the cut; everything at or after it, and everything at or
-# after the latest cut, must be there.
-floor = min([allowed[k] for k in got if k in allowed] + [us(hi)])
-expected = {k for k, u in allowed.items() if u >= floor}
+# The oldest loaded row fixes the cut; everything at or after it, and everything after the
+# latest cut (the load keeps ts > cut), must be there.
+floor = min([allowed[k] for k in got if k in allowed], default=None)
+expected = {k for k, u in allowed.items() if u > us(hi) or (floor is not None and u >= floor)}
 print(lo.isoformat(timespec='milliseconds'), hi.isoformat(timespec='milliseconds'), len(required),
       sum(1 for t in required if t.date() < load_day),
       len(expected - set(got)),

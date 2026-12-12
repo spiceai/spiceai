@@ -36,8 +36,8 @@ the host zone shows up):
    `time_partition_format: date`, `refresh_data_window: 24h` loads the whole 24h
    window, not only rows since UTC midnight. The expected rows come from the parquet
    file: none at or before the earliest possible cut (`24h` before the load starts;
-   the load keeps `ts > cut`), and exactly the parquet's rows at or after the latest
-   one (`24h` before `spiced` is ready). A load cuts once, so the rows it keeps are
+   the load keeps `ts > cut`), and exactly the parquet's rows after the latest one
+   (`24h` before `spiced` is ready). A load cuts once, so the rows it keeps are
    every source row from one time between the two cuts onward, ties included. Every
    loaded row is matched to the parquet file by `id` and time to the microsecond, so
    a duplicate, a changed time, a gap, or a row from outside the window fails, and no
