@@ -197,34 +197,43 @@ steps:
     eventually: 2s
 
   # The transaction refused on A commits on B, and a query either instance
-  # starts once B acknowledged it serves one row per key, the new one. Each
-  # transaction replaces a row that is inline in the dataset's log: until the
-  # first transaction, `aa1` has no data file at all. A transaction writes its
-  # rows to a data file of its own, so one exists after the first. A query
-  # straight after the COMMIT reads the transaction's commit before anything
-  # later could have changed it (regression for #17121). The model is updated
-  # first so the query can follow the COMMIT at once.
+  # starts once B acknowledged it never serves two rows for one key: within its
+  # view lag a replica serves the rows from before or after the commit, never
+  # both (regression for #17121). Within 2 s every instance serves the new rows.
+  # Each transaction replaces a row that is inline in the dataset's log: until
+  # the first transaction, `aa1` has no data file at all. A transaction writes
+  # its rows to a data file of its own, so one exists after the first. The
+  # model is updated first so the queries can follow the COMMIT at once.
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/aa1-, contains: .vortex, max: 0 }
     only: a
   - source-exec: { src: "UPDATE aa1_model SET v = 0 WHERE k = 1" }
     only: a
   - spice-exec: 'BEGIN; SELECT assert((SELECT v FROM aa1 WHERE k = 1) > 0); UPDATE aa1 SET v = 0 WHERE k = 1; COMMIT;'
     only: b
+  - query: &no_duplicate_keys SELECT count(*) - count(DISTINCT k) AS duplicates FROM aa1
+    oracle-sql: &model_no_duplicate_keys SELECT count(*) - count(DISTINCT k) AS duplicates FROM aa1_model
   - query: &one_row_per_key SELECT count(*) AS n, count(DISTINCT k) AS d, sum(v) AS s FROM aa1
     oracle-sql: &model_one_row_per_key SELECT count(*) AS n, count(DISTINCT k) AS d, sum(v) AS s FROM aa1_model
+    eventually: 2s
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/aa1-, contains: .vortex, min: 1 }
     only: a
   - source-exec: { src: "UPDATE aa1_model SET v = 0 WHERE k = 2" }
     only: a
   - spice-exec: 'BEGIN; SELECT assert((SELECT v FROM aa1 WHERE k = 2) > 0); UPDATE aa1 SET v = 0 WHERE k = 2; COMMIT;'
     only: b
+  - query: *no_duplicate_keys
+    oracle-sql: *model_no_duplicate_keys
   - query: *one_row_per_key
     oracle-sql: *model_one_row_per_key
+    eventually: 2s
   - source-exec: { src: "UPDATE aa1_model SET v = 0 WHERE k = 3" }
     only: a
   - spice-exec: 'BEGIN; SELECT assert((SELECT v FROM aa1 WHERE k = 3) > 0); UPDATE aa1 SET v = 0 WHERE k = 3; COMMIT;'
     only: b
+  - query: *no_duplicate_keys
+    oracle-sql: *model_no_duplicate_keys
   - query: *one_row_per_key
     oracle-sql: *model_one_row_per_key
+    eventually: 2s
   - query: SELECT k, v FROM aa1
     oracle-sql: SELECT k, v FROM aa1_model

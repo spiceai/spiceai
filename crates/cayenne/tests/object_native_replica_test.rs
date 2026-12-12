@@ -550,14 +550,21 @@ async fn a_replica_serves_one_row_per_key_after_a_transaction_replaces_an_inline
             .expect("stage the upsert");
         txn.set_staged(table.table_id(), staged);
         txn.commit().await.expect("the transaction commits");
+        let acknowledged = std::time::Instant::now();
 
-        // Rows 1..=id now hold 0.
+        // Rows 1..=id now hold 0. Within the view lag B serves the rows from
+        // before or after the commit, never both versions of the replaced row.
+        let before = sum - (1..id).map(|replaced| replaced * 10).sum::<i64>();
         let sum = sum - (1..=id).map(|replaced| replaced * 10).sum::<i64>();
-        assert_eq!(
-            one_row_per_key(&b).await,
-            (count, count, sum),
-            "B after the transaction that replaced id {id}"
-        );
+        crate::common::serves_within_lag(
+            acknowledged,
+            CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG,
+            &(count, count, before),
+            &(count, count, sum),
+            || one_row_per_key(&b),
+            &format!("B after the transaction that replaced id {id}"),
+        )
+        .await;
         assert_eq!(
             one_row_per_key(&a).await,
             (count, count, sum),
