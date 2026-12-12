@@ -8,7 +8,9 @@ description: >
   error rather than a wrapped value; empty, multibyte and long strings; bytes
   with zero bytes; and times before the epoch and around a daylight-saving
   change. (A `timestamp` before 1970 cannot be read from PostgreSQL at all,
-  and HTTP returns NaN and the infinities as null; known-failing/ has both.) Federated to PostgreSQL, and accelerated into each engine.
+  and HTTP returns NaN and the infinities as null; known-failing/ has both.) Federated to PostgreSQL, and accelerated into each engine. A cluster accelerating into Cayenne answers the same to an
+  application's `spiced` in front of it, both an ordinary runtime federating
+  over Flight SQL and a sidecar sending Substrait plans.
 
 sources:
   src: { kind: postgres }
@@ -19,6 +21,10 @@ variants:
   # `cayenne` with the prototype object-native Cayenne metastore.
   cayenne-object-native: cayenne-file-object-native
   cayenne-memory: cayenne-memory
+  # A cluster read through an application's `spiced`: over Flight SQL, and
+  # as a sidecar sending Substrait plans.
+  cluster-flight: cluster-flight
+  cluster-sidecar: cluster-sidecar
 
 spicepod:
   version: v1
@@ -30,7 +36,8 @@ spicepod:
       params: ${sources.src.params}
 
 defaults:
-  # A cluster buckets each acceleration on this column (--cluster).
+  # A cluster buckets each acceleration on this column (--cluster, and the
+  # cluster-* variants).
   cluster-partition-by: { '*': id }
   expect: { oracle: src }
   compare-variants: false

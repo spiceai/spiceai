@@ -86,7 +86,8 @@ pub struct Script {
     /// An application sidecar beside every instance: a second `spiced`, run
     /// with `--role sidecar` on its own spicepod, whose datasets read the
     /// instance (the *upstream*). Steps reach it unless they say
-    /// `on: upstream`.
+    /// `on: upstream`. A variant's own `sidecar:` takes its place for that
+    /// variant (see [`Script::sidecar_of`]).
     #[serde(default)]
     pub sidecar: Option<SidecarSpec>,
     #[serde(default)]
@@ -223,8 +224,16 @@ pub struct SourceSpec {
 pub struct SidecarSpec {
     /// The sidecar's spicepod, with the placeholders the instance's takes;
     /// `${instance.flight_port}` is the port the upstream serves Flight on.
-    pub spicepod: Value,
-    /// Arguments after `--role sidecar`, each placeholder rendered as text.
+    /// Omitted, it reads every dataset of the upstream's spicepod by the
+    /// same name, as a `spice.ai:` dataset (see `runner::upstream_mirror`).
+    #[serde(default)]
+    pub spicepod: Option<Value>,
+    /// The `--role` it runs with: `sidecar` (the default), which sends each
+    /// read of the upstream as a Substrait plan, or `server`, an ordinary
+    /// runtime in front of the upstream that federates to it over Flight SQL.
+    #[serde(default)]
+    pub role: SidecarRole,
+    /// Arguments after `--role`, each placeholder rendered as text.
     #[serde(default)]
     pub args: Vec<String>,
     /// The sidecar's environment. `SPICEAI_API_KEY` is removed from what it
@@ -237,6 +246,28 @@ pub struct SidecarSpec {
     /// none by default, whatever `defaults.api-key` says of the upstream.
     #[serde(default)]
     pub api_key: Option<String>,
+}
+
+/// The `--role` of the `spiced` in front of an instance (`sidecar.role`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SidecarRole {
+    /// `--role sidecar`: reads of the upstream go as Substrait plans.
+    #[default]
+    Sidecar,
+    /// `--role server`: reads of the upstream go as SQL over Flight SQL.
+    Server,
+}
+
+impl SidecarRole {
+    /// The role as `--role` spells it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sidecar => "sidecar",
+            Self::Server => "server",
+        }
+    }
 }
 
 /// Which `spiced` of an instance with a sidecar a step reaches (`on:`).
@@ -274,6 +305,34 @@ pub struct VariantSpec {
     /// Run this variant only in matrix combinations with these values.
     #[serde(default)]
     pub when: Map<String, Value>,
+    /// Run this variant's instance as a cluster, as `defaults.cluster` runs
+    /// every instance, so one script compares a cluster with a single node.
+    #[serde(default)]
+    pub cluster: Option<ClusterDefaults>,
+    /// The sidecar this variant's instance runs beside it, in place of the
+    /// script's `sidecar:`, so one script reaches the same upstream directly
+    /// and through a sidecar.
+    #[serde(default)]
+    pub sidecar: Option<SidecarSpec>,
+    /// Tags of this variant's runs, added to the script's `tags:`: a `long`
+    /// variant is left out by `--exclude-tag long` (the merge queue) while
+    /// the script's other variants run (see [`Script::select_tags`]).
+    #[serde(default)]
+    pub tags: Vec<Tag>,
+}
+
+impl VariantSpec {
+    /// Parses a spicepod patch (`patch:` on `start` or `restart`,
+    /// `edit-spicepod`), which has a variant's shape but changes only the
+    /// spicepod: how the instance runs is the variant's.
+    fn spicepod_patch(value: Value) -> Result<Self> {
+        let patch: Self = serde_json::from_value(value)?;
+        ensure!(
+            patch.cluster.is_none() && patch.sidecar.is_none() && patch.tags.is_empty(),
+            "a patch changes the spicepod, not how the instance runs; set `cluster`, `sidecar` or `tags` on the variant"
+        );
+        Ok(patch)
+    }
 }
 
 /// The addresses a `spiced` listens on (`listen:` on a variant).
@@ -1186,6 +1245,23 @@ impl Script {
         self.names_shared_state || self.sources.values().any(|source| source.shared)
     }
 
+    /// The sidecar an instance of `variant` runs beside it: the variant's
+    /// own, else the script's.
+    pub fn sidecar_of<'a>(&'a self, variant: &'a VariantSpec) -> Option<&'a SidecarSpec> {
+        variant.sidecar.as_ref().or(self.sidecar.as_ref())
+    }
+
+    /// The cluster an instance of `variant` runs as, unless `--cluster` asks
+    /// for one: the variant's own, else `defaults.cluster`.
+    pub fn cluster_of<'a>(&'a self, variant: &'a VariantSpec) -> Option<&'a ClusterDefaults> {
+        variant.cluster.as_ref().or(self.defaults.cluster.as_ref())
+    }
+
+    /// Whether any instance runs a sidecar.
+    pub fn any_sidecar(&self) -> bool {
+        self.sidecar.is_some() || self.variants.values().any(|v| v.sidecar.is_some())
+    }
+
     /// Loads a script file. It must record its run time (`duration`), unless
     /// `duration_optional` (a run that records durations, which is how a new
     /// script gets one).
@@ -1268,12 +1344,70 @@ impl Script {
         }
         let kept: std::collections::BTreeSet<String> = self.run_labels().into_iter().collect();
         self.left_out.runs = all_runs.into_iter().filter(|r| !kept.contains(r)).collect();
-        true
+        !kept.is_empty()
+    }
+
+    /// `--only-tag` and `--exclude-tag` applied to this script, keeping the
+    /// variants they select: whether any run is left. A variant's runs carry
+    /// the script's tags and the variant's own, so `--exclude-tag long` leaves
+    /// out a `long` variant and runs the rest, and `--only-tag long` runs only
+    /// the `long` variants of a script that is not itself `long`. The variants
+    /// left out are recorded as [`Script::select`] records them, and their
+    /// names returned in `dropped`.
+    pub fn select_tags(
+        &mut self,
+        only: &[Tag],
+        exclude: &[Tag],
+        dropped: &mut Vec<String>,
+    ) -> bool {
+        let any = |tags: &[Tag], of: &[Tag]| of.iter().any(|tag| tags.contains(tag));
+        let all_runs = self.run_labels();
+        if any(&self.tags, exclude) {
+            return false;
+        }
+        let script_selected = only.is_empty() || any(&self.tags, only);
+        if self.variants.is_empty() {
+            return script_selected;
+        }
+        let left_out: Vec<String> = self
+            .variants
+            .iter()
+            .filter(|(_, v)| any(&v.tags, exclude) || !(script_selected || any(&v.tags, only)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        // Without variants the script would run its spicepod as written, which
+        // is not what the tags selected.
+        if left_out.len() == self.variants.len() {
+            return false;
+        }
+        for name in left_out {
+            self.variants.shift_remove(&name);
+            self.left_out.variants.insert(name.clone());
+            dropped.push(name);
+        }
+        // A combination whose every variant was left out runs nothing.
+        let kept: std::collections::BTreeSet<String> = self.run_labels().into_iter().collect();
+        self.left_out
+            .runs
+            .extend(all_runs.into_iter().filter(|r| !kept.contains(r)));
+        !kept.is_empty()
+    }
+
+    /// The matrix combinations that run: each that some variant runs in (by
+    /// its `when:`), or every one for a script without variants.
+    pub fn combinations(&self) -> Vec<Map<String, Value>> {
+        matrix_combinations(&self.matrix)
+            .into_iter()
+            .filter(|combo| {
+                self.variants.is_empty()
+                    || self.variants.values().any(|v| when_matches(&v.when, combo))
+            })
+            .collect()
     }
 
     /// The label of each matrix combination's run, `name[key=value,…]`.
     pub fn run_labels(&self) -> Vec<String> {
-        matrix_combinations(&self.matrix)
+        self.combinations()
             .iter()
             .map(|combo| self.run_label(combo))
             .collect()
@@ -1351,6 +1485,30 @@ impl Script {
             "`defaults.single-node` contradicts `defaults.cluster` and `defaults.executor-args`, \
              which run the script with executors; keep one"
         );
+        for (name, variant) in &script.variants {
+            ensure!(
+                !variant.tags.contains(&Tag::MacosSmoke),
+                "variant '{name}' is tagged `macos-smoke`, which selects whole scripts; tag the script"
+            );
+            for (i, tag) in variant.tags.iter().enumerate() {
+                ensure!(
+                    !variant.tags[..i].contains(tag),
+                    "variant '{name}' lists tag `{}` twice",
+                    tag.to_possible_value()
+                        .map_or_else(String::new, |v| v.get_name().to_owned())
+                );
+            }
+            if variant.cluster.is_some() {
+                ensure!(
+                    script.defaults.single_node.is_none(),
+                    "variant '{name}' runs as a cluster, which contradicts `defaults.single-node`; keep one"
+                );
+                ensure!(
+                    script.defaults.executor_args.is_none(),
+                    "variant '{name}' runs as a cluster, which contradicts `defaults.executor-args`; keep one"
+                );
+            }
+        }
         for name in &script.requires_env {
             ensure!(
                 !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
@@ -1431,13 +1589,17 @@ impl Script {
                 }
             }
         }
-        if let Some(sidecar) = &script.sidecar {
+        for sidecar in script
+            .sidecar
+            .iter()
+            .chain(script.variants.values().filter_map(|v| v.sidecar.as_ref()))
+        {
             ensure!(
                 !sidecar
                     .args
                     .iter()
                     .any(|a| a == "--role" || a.starts_with("--role=")),
-                "`sidecar.args` cannot choose a `--role`: the sidecar runs with `--role sidecar`"
+                "`sidecar.args` cannot choose a `--role`: set `sidecar.role` (`sidecar`, the default, or `server`)"
             );
         }
         let mut ids = std::collections::BTreeSet::new();
@@ -1456,9 +1618,9 @@ impl Script {
             })
             .collect();
         for step in nested {
-            if step.on.is_some() && script.sidecar.is_none() {
+            if step.on.is_some() && !script.any_sidecar() {
                 bail!(
-                    "step {} says `on:`, which chooses between an instance and its sidecar, but the script declares no `sidecar:`",
+                    "step {} says `on:`, which chooses between an instance and its sidecar, but neither the script nor a variant declares a `sidecar:`",
                     step.index
                 );
             }
@@ -1563,6 +1725,16 @@ impl Script {
         names.dedup();
         names
     }
+}
+
+/// Whether a `when:` holds in matrix combination `combo`: each key has the
+/// value given, or one of a list of them.
+pub fn when_matches(when: &Map<String, Value>, combo: &Map<String, Value>) -> bool {
+    when.iter()
+        .all(|(key, wanted)| match (wanted, combo.get(key)) {
+            (Value::Array(any), Some(value)) => any.contains(value),
+            (wanted, value) => value == Some(wanted),
+        })
 }
 
 /// Every combination of the matrix values, in declaration order.
@@ -2143,7 +2315,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             }
         }
         "edit-spicepod" => Action::EditSpicepod(
-            serde_json::from_value(arg.clone())
+            VariantSpec::spicepod_patch(arg.clone())
                 .context("`edit-spicepod` takes a patch, as a variant does")?,
         ),
         "wait-ready" => Action::WaitReady {
@@ -3264,7 +3436,7 @@ fn start_waits(arg: &Value) -> Result<bool> {
 /// A `patch:` on `start` or `restart`: the same shape as a variant.
 fn patch(arg: &Value) -> Result<Option<VariantSpec>> {
     arg.get("patch")
-        .map(|p| serde_json::from_value(p.clone()).context("invalid `patch`"))
+        .map(|p| VariantSpec::spicepod_patch(p.clone()).context("invalid `patch`"))
         .transpose()
 }
 
@@ -4409,7 +4581,7 @@ steps:
         for (text, message) in [
             (
                 "steps: [{ query: SELECT 1, on: upstream }]".to_string(),
-                "step 1 says `on:`, which chooses between an instance and its sidecar, but the script declares no `sidecar:`",
+                "step 1 says `on:`, which chooses between an instance and its sidecar, but neither the script nor a variant declares a `sidecar:`",
             ),
             (
                 format!("{sidecar}steps: [{{ kill-executor: 0, on: sidecar }}]"),
@@ -4436,7 +4608,96 @@ steps:
             (
                 "sidecar: { spicepod: {}, args: [--role, server] }\nsteps: [{ start: {} }]"
                     .to_string(),
-                "`sidecar.args` cannot choose a `--role`: the sidecar runs with `--role sidecar`",
+                "`sidecar.args` cannot choose a `--role`: set `sidecar.role`",
+            ),
+        ] {
+            let err = Script::parse(&format!("name: s\nspicepod: {{}}\n{text}"))
+                .expect_err("an invalid script is refused");
+            assert!(format!("{err:#}").contains(message), "{text}: {err:#}");
+        }
+    }
+
+    /// A variant may run as a cluster and behind a sidecar of its own, so one
+    /// script reaches a single node directly and a cluster through each kind
+    /// of front; a spicepod patch, which has a variant's shape, may not.
+    #[test]
+    fn a_variant_runs_its_own_cluster_and_sidecar() {
+        let script = Script::parse(
+            r"
+name: s
+spicepod: {}
+variants:
+  direct: {}
+  flight:
+    cluster: { executors: 2 }
+    sidecar: { role: server, spicepod: { name: app } }
+  substrait:
+    cluster: {}
+    sidecar: { spicepod: { name: app } }
+steps:
+  - start: {}
+  - query: SELECT 1
+    on: upstream
+",
+        )
+        .expect("script parses");
+        let summary: Vec<(Option<usize>, Option<SidecarRole>)> = script
+            .variants
+            .values()
+            .map(|v| {
+                (
+                    script.cluster_of(v).map(|c| c.executors),
+                    script.sidecar_of(v).map(|s| s.role),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (None, None),
+                (Some(2), Some(SidecarRole::Server)),
+                (Some(1), Some(SidecarRole::Sidecar)),
+            ]
+        );
+        let variant = "variants: { v: { cluster: {} } }\n";
+        for (text, message) in [
+            (
+                format!("{variant}defaults: {{ single-node: why }}\nsteps: [{{ start: {{}} }}]"),
+                "variant 'v' runs as a cluster, which contradicts `defaults.single-node`",
+            ),
+            (
+                format!("{variant}defaults: {{ executor-args: [] }}\nsteps: [{{ start: {{}} }}]"),
+                "variant 'v' runs as a cluster, which contradicts `defaults.executor-args`",
+            ),
+            (
+                "variants: { v: { sidecar: { spicepod: {}, args: ['--role=server'] } } }\nsteps: [{ start: {} }]"
+                    .to_string(),
+                "`sidecar.args` cannot choose a `--role`: set `sidecar.role`",
+            ),
+            (
+                "variants: { v: { sidecar: { spicepod: {}, role: scheduler } } }\nsteps: [{ start: {} }]"
+                    .to_string(),
+                "unknown variant `scheduler`",
+            ),
+            (
+                "steps: [{ start: { patch: { cluster: {} } } }]".to_string(),
+                "a patch changes the spicepod, not how the instance runs",
+            ),
+            (
+                "steps: [{ edit-spicepod: { sidecar: { spicepod: {} } } }]".to_string(),
+                "a patch changes the spicepod, not how the instance runs",
+            ),
+            (
+                "steps: [{ start: { patch: { tags: [long] } } }]".to_string(),
+                "a patch changes the spicepod, not how the instance runs",
+            ),
+            (
+                "variants: { v: { tags: [macos-smoke] } }\nsteps: [{ start: {} }]".to_string(),
+                "variant 'v' is tagged `macos-smoke`, which selects whole scripts",
+            ),
+            (
+                "variants: { v: { tags: [long, long] } }\nsteps: [{ start: {} }]".to_string(),
+                "variant 'v' lists tag `long` twice",
             ),
         ] {
             let err = Script::parse(&format!("name: s\nspicepod: {{}}\n{text}"))
@@ -4695,7 +4956,8 @@ steps:
         )
         .expect_err("`on` without a sidecar");
         assert!(
-            format!("{err:#}").contains("but the script declares no `sidecar:`"),
+            format!("{err:#}")
+                .contains("but neither the script nor a variant declares a `sidecar:`"),
             "{err:#}"
         );
     }

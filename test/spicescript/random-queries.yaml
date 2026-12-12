@@ -7,7 +7,9 @@ description: >
   read some, none or all of their columns answer through Spice as PostgreSQL
   answers them over the same rows: federated to PostgreSQL, MySQL, DuckDB and
   DuckLake, and accelerated into each engine. DuckDB is also read through ADBC with the
-  DuckDB driver.
+  DuckDB driver. A cluster accelerating into Cayenne answers the same to an
+  application's `spiced` in front of it, both an ordinary runtime federating
+  over Flight SQL and a sidecar sending Substrait plans.
 
 sources:
   backend: { kind: '${matrix.backend}' }
@@ -35,6 +37,10 @@ variants:
         params:
           $merge: '${sources.backend.adbc_params}'
           duckdb_open: null
+  # A cluster read through an application's `spiced`: over Flight SQL, and
+  # as a sidecar sending Substrait plans.
+  cluster-flight: cluster-flight
+  cluster-sidecar: cluster-sidecar
 
 spicepod:
   version: v1
@@ -49,7 +55,8 @@ spicepod:
       params: ${sources.backend.params}
 
 defaults:
-  # A cluster buckets each acceleration on this column (--cluster).
+  # A cluster buckets each acceleration on this column (--cluster, and the
+  # cluster-* variants).
   cluster-partition-by: { '*': Id }
   compare-variants: false
 
