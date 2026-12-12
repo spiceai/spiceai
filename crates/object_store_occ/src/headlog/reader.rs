@@ -185,10 +185,12 @@ impl Reader {
             if_none_match: self.state.version.e_tag.clone(),
             ..GetOptions::default()
         };
-        let result = match self
-            .store
-            .get_opts(&self.prefix.clone().join("head"), options)
-            .await
+        let result = match crate::immutable::get_durable_opts(
+            self.store.as_ref(),
+            &self.prefix.clone().join("head"),
+            options,
+        )
+        .await
         {
             Ok(result) => result,
             Err(object_store::Error::NotModified { .. }) => return Ok(Poll::Unchanged),

@@ -103,8 +103,9 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
 }
 
 /// Whether a snapshot has been published under `root` and nothing is still writing:
-/// `metadata.json` exists, no multipart upload is staged (a `#` file beside its
-/// destination), and the local copy staged for the upload has been removed.
+/// `metadata.json` exists, no multipart upload is staged, and the local copy
+/// staged for the upload has been removed. Persistent `#0` publication locks
+/// remain after completion; upload staging suffixes start at `#1`.
 async fn snapshot_published(root: &Path, staged_copy: &Path) -> anyhow::Result<bool> {
     if tokio::fs::try_exists(staged_copy).await? {
         return Ok(false);
@@ -123,7 +124,7 @@ async fn snapshot_published(root: &Path, staged_copy: &Path) -> anyhow::Result<b
             }
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.contains('#') {
+            if name.contains('#') && !name.ends_with("#0") {
                 return Ok(false);
             }
             metadata |= name == "metadata.json";
@@ -153,6 +154,46 @@ async fn count_files(root: &Path) -> anyhow::Result<usize> {
     }
 
     Ok(count)
+}
+
+#[tokio::test]
+async fn snapshot_completion_distinguishes_lock_files_from_pending_uploads() -> anyhow::Result<()> {
+    use object_store::ObjectStoreExt;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let staged_copy = root.join("acceleration.snapshot_tmp");
+    let store = object_store_occ::LocalConditionalPut::new_durable(root)?;
+    assert!(!snapshot_published(root, &staged_copy).await?);
+
+    store
+        .put(
+            &object_store::path::Path::from("metadata.json"),
+            "{}".into(),
+        )
+        .await?;
+    assert!(root.join("metadata.json#0").is_file());
+    assert!(root.join(".spice-occ-lock#0").is_file());
+    assert!(snapshot_published(root, &staged_copy).await?);
+
+    for name in ["metadata.json#1", ".spice-occ-lock#2", "metadata.json#10"] {
+        let upload = root.join(name);
+        tokio::fs::write(&upload, b"pending upload").await?;
+        assert!(
+            !snapshot_published(root, &staged_copy).await?,
+            "pending upload {name} must prevent completion"
+        );
+        tokio::fs::remove_file(upload).await?;
+        assert!(snapshot_published(root, &staged_copy).await?);
+    }
+
+    tokio::fs::write(&staged_copy, b"pending local copy").await?;
+    assert!(!snapshot_published(root, &staged_copy).await?);
+    tokio::fs::remove_file(&staged_copy).await?;
+    assert!(snapshot_published(root, &staged_copy).await?);
+    tokio::fs::remove_file(root.join("metadata.json")).await?;
+    assert!(!snapshot_published(root, &staged_copy).await?);
+    Ok(())
 }
 
 #[tokio::test]

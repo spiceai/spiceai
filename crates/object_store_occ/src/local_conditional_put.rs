@@ -20,50 +20,64 @@ limitations under the License.
 //! which breaks any code relying on optimistic concurrency control (`ETag`s) for
 //! file-based scheduler state.
 //!
-//! This wrapper publishes every put itself, under a file-backed advisory lock:
-//! it checks the mode's precondition against the current file, writes the
-//! payload to a staged file, and renames or links that file into place.
+//! Mutable puts stage their bytes, reserve a unique timestamp, sync outside
+//! publication locks, and recheck the precondition under an object lock before
+//! rename/link. The directory's `.spice-occ-lock` modification time is a
+//! monotonically increasing `ETag` floor, advanced under `.spice-occ-lock#0`.
+//! Both are held only for reservation; fsync and coarse-clock waits hold no
+//! publication lock. The floor inode and its name are synced before a durable
+//! version can become visible. An overtaken same-key timestamp is reserved again.
 //!
-//! **`ETag`s never repeat.** [`LocalFileSystem`] derives an `ETag` from the
-//! file's inode, modification time in microseconds, and size. A filesystem that
-//! reuses a replaced file's inode and stamps files from a coarse clock, such as
-//! ext4, gives two same-size versions written within one clock tick the same
-//! `ETag`, and an update built on the older version would replace the newer
-//! one. So each staged version's modification time is moved past every version
-//! its directory has published, recorded as the lock file's own modification
-//! time, before the version is published. On a filesystem that stores coarser
-//! times than a microsecond, the writer waits for the clock to pass that time
-//! instead of stamping the version ahead of the clock, so it publishes at most
-//! one version per directory in each of the filesystem's timestamp ticks.
+//! Each mutable key's stable lock is its literal filesystem name plus `#0`,
+//! in the same parent directory. Filesystem case folding and normalization
+//! therefore apply equally to objects and locks. `LocalFileSystem` staging
+//! starts at `#1`; all numeric staging suffixes are excluded from listings.
+//! These locks are never removed: unlinking one would allow concurrent holders
+//! of different inodes. The native numeric staging suffix `#0` is reserved.
+//! Roots and live directory ancestry must likewise never be moved, removed or
+//! replaced. Stop all users and reopen stores after external namespace changes;
+//! cached durable ancestry is valid only for that stable namespace lifetime.
+//! Existing literal-`#` object names and lock-sibling directories instead use
+//! the directory barrier, so the new lock name never strands their data.
+//! A directory at the reservation-lock sibling uses that same exclusive
+//! directory barrier for reservation, without replacing the directory.
 //!
-//! Copies, renames, and multipart uploads are delegated and publish without
-//! the lock, so write a key that conditional updates guard through `put_opts`
-//! alone. A durable store syncs a multipart upload's file and directories when
-//! it completes, and the directories a copy or rename linked its target into.
+//! Lock order is legacy root shared, legacy directory shared, then either the
+//! timestamp reservation exclusive or the object exclusive, never both. An old
+//! writer's exclusive directory lock excludes either phase. A paused new final
+//! object publisher does not exclude unrelated keys, but a paused reservation
+//! holder still blocks new timestamp reservations in that directory.
 //!
-//! **Concurrency model**: each put takes an advisory lock for the object's
-//! directory. Two clients whose roots and keys name the same file
-//! therefore share one lock, including across processes. Puts are published by
-//! dedicated filesystem workers sharing one queue: a worker takes the oldest
-//! put whose directory no other worker is publishing, so puts to one directory
-//! publish in order and puts to different directories publish in parallel. A worker retains its lock through publication after caller
-//! cancellation or Tokio shutdown. Accepted writes may finish after their caller
-//! stops waiting.
-//! The lock file is not an object and is not removed: unlinking it would let
-//! the next writer lock a different inode.
+//! Workers reschedule contended requests without releasing their admission
+//! permits or restaging bytes. Queueing is by object; each acquisition phase
+//! has a five-second contention budget. This bounds lock waiting, not I/O or
+//! the whole request. Accepted writes may finish after caller cancellation or
+//! Tokio shutdown; only an acquisition error proves that attempt did not publish.
+//!
+//! [`crate::put_immutable`] explicitly opts exclusively immutable keys into
+//! synced, no-replace hard-link creation without publication locks. Identical
+//! retries help establish durability; different bytes are refused. A normal
+//! `PutMode::Create`, including mutable heads and leases, never takes that path.
+//!
+//! Deletes use the same object lock. Copies, renames and multipart uploads are
+//! delegated and must not mutate keys guarded by conditional puts. A durable
+//! store syncs their published files/directories where supported.
 //!
 //! [`LocalFileSystem`]: object_store::local::LocalFileSystem
 //! [`Error::NotImplemented`]: object_store::Error::NotImplemented
 
 use std::fmt::{self, Display, Formatter};
 use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use snafu::Snafu;
+
+use crate::immutable::{DurableRead, ImmutableCreate};
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -75,22 +89,37 @@ use object_store::{
     RenameOptions,
 };
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublicationPhase {
+    Stamped,
+    FloorSync,
+    FloorDirectorySync,
+    ExistingImmutableSync,
+    BeforeSync,
+    Checked,
+    Linked,
+    BeforeDirectorySync,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct PublicationHook(Arc<dyn Fn(PublicationPhase) -> io::Result<()> + Send + Sync>);
+
+#[cfg(test)]
+fn publication_hook(options: &PutOptions, phase: PublicationPhase) -> Result<(), ObjectStoreError> {
+    options
+        .extensions
+        .get::<PublicationHook>()
+        .map_or(Ok(()), |hook| (hook.0)(phase).map_err(worker_error))
+}
+
 /// Wraps a [`LocalFileSystem`] to add `PutMode::Update` support.
 ///
-/// For every `put_opts`, it:
-/// 1. Writes the payload to a staged file
-/// 2. Acquires the directory advisory lock
-/// 3. Checks the mode's precondition against the current file: no file for
-///    `PutMode::Create`, the expected `ETag` from the [`UpdateVersion`] for
-///    `PutMode::Update`
-/// 4. Moves the staged file's modification time past every version the
-///    directory has published
-/// 5. Links the staged file into place for `PutMode::Create`, or renames it
-/// 6. Releases the advisory lock
-///
-/// Other operations are delegated. The directory lock path is not an object.
-///
-/// [`UpdateVersion`]: object_store::UpdateVersion
+/// Mutable puts retain the ordinary local file representation and
+/// `LocalFileSystem` `ETags`. Cross-process locks protect the shared timestamp
+/// floor and final conditional publication; neither holds file synchronization.
+/// See the module documentation for compatibility and immutable-write rules.
 pub struct LocalConditionalPut {
     inner: Arc<LocalFileSystem>,
     /// The directory object keys are relative to: the store's directory, or
@@ -104,37 +133,75 @@ pub struct LocalConditionalPut {
     writes: Arc<WriteQueue>,
 }
 
-/// Workers publishing in parallel, each taking any directory not being
-/// published by another.
+/// Filesystem workers never wait for another process's lock: a contended
+/// request is rescheduled so an unrelated key can use the worker.
 const WRITE_WORKERS: usize = 8;
+const PENDING_PER_OBJECT: usize = WRITE_WORKERS;
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+const LOCK_POLL: Duration = Duration::from_millis(1);
 
-/// Puts to one directory accepted but not yet taken by a worker, which bounds
-/// the payloads queued for a directory whose publication is slow. The bound is
-/// per directory, so puts waiting on one directory never hold back another.
-const PENDING_PER_DIRECTORY: usize = WRITE_WORKERS;
+#[derive(Debug, Snafu)]
+enum PublicationError {
+    #[snafu(display(
+        "Failed to write object '{path}': local writes remained busy for {timeout:?}. Retry after pending writes complete or stalled writers resume or exit. See https://github.com/spiceai/spiceai/blob/trunk/crates/object_store_occ/README.md#concurrency-control"
+    ))]
+    LockTimeout { path: String, timeout: Duration },
+}
+
+fn lock_timeout(location: &Path) -> ObjectStoreError {
+    worker_error(io::Error::new(
+        io::ErrorKind::TimedOut,
+        PublicationError::LockTimeout {
+            path: location.to_string(),
+            timeout: LOCK_WAIT,
+        },
+    ))
+}
+
+#[derive(Debug, Snafu)]
+enum PublishError {
+    #[snafu(display("Publication is waiting for a lock"))]
+    Retry,
+    #[snafu(display("{source}"))]
+    Store { source: ObjectStoreError },
+}
+
+impl From<ObjectStoreError> for PublishError {
+    fn from(source: ObjectStoreError) -> Self {
+        Self::Store { source }
+    }
+}
+
+struct Prepared {
+    staging: Staging,
+    metadata: std::fs::Metadata,
+    /// A globally reserved, synced timestamp, or None when preparation must
+    /// be retried because a newer same-key version overtook this one.
+    modified: Option<SystemTime>,
+}
 
 struct Publication {
     location: Path,
     path: PathBuf,
     payload: PutPayload,
     options: PutOptions,
+    prepared: Option<Prepared>,
+    lock_deadline: Option<Instant>,
+    ready_at: Instant,
     reply: tokio::sync::oneshot::Sender<Result<PutResult, ObjectStoreError>>,
 }
 
-/// A publication waiting for a worker, with its directory's lock path and the
-/// permit that counts it as pending.
 struct Queued {
-    directory: PathBuf,
+    key: PathBuf,
     publication: Publication,
+    // Retained through retries: rescheduling must not admit unbounded payloads.
     admitted: tokio::sync::OwnedSemaphorePermit,
 }
 
 #[derive(Default)]
 struct WriteQueueState {
     queued: std::collections::VecDeque<Queued>,
-    /// Directories a worker is publishing to now.
     publishing: std::collections::HashSet<PathBuf>,
-    /// No more puts will be queued; workers exit once the queue is empty.
     closed: bool,
 }
 
@@ -142,65 +209,86 @@ struct WriteQueueState {
 struct WriteQueue {
     state: parking_lot::Mutex<WriteQueueState>,
     changed: parking_lot::Condvar,
-    /// Each directory's admission bound, present while a put to it is queued
-    /// or waiting to be admitted.
     admission: parking_lot::Mutex<std::collections::HashMap<PathBuf, Arc<tokio::sync::Semaphore>>>,
+    durability: Durability,
+}
+
+/// Cache only successful directory-entry durability, never version contents.
+/// Internal locks are never removed while the store is live. Including the
+/// path and inode prevents unrelated aliases or directories sharing a cache
+/// entry; platforms without a stable inode identity take the uncached path.
+type DurableEntry = (PathBuf, u64, u64);
+
+#[derive(Default)]
+struct Durability {
+    floors: parking_lot::Mutex<std::collections::HashSet<DurableEntry>>,
+    directories: parking_lot::Mutex<std::collections::HashSet<DurableEntry>>,
 }
 
 impl WriteQueue {
-    /// Blocks until a publication whose directory is free can be taken, or
-    /// returns `None` once the queue is closed and empty. Taking the oldest
-    /// free entry keeps each directory's puts in the order they were queued.
-    fn take(&self) -> Option<(PathBuf, Publication)> {
+    fn take(&self) -> Option<Queued> {
         let mut state = self.state.lock();
         loop {
-            let free = state
-                .queued
-                .iter()
-                .position(|entry| !state.publishing.contains(&entry.directory));
+            let now = Instant::now();
+            let mut seen = std::collections::HashSet::new();
+            let free = state.queued.iter().position(|entry| {
+                // A retry keeps its position ahead of newer writes to its key.
+                seen.insert(&entry.key)
+                    && !state.publishing.contains(&entry.key)
+                    && entry.publication.ready_at <= now
+            });
             if let Some(entry) = free.and_then(|index| state.queued.remove(index)) {
-                state.publishing.insert(entry.directory.clone());
-                let Queued {
-                    directory,
-                    publication,
-                    admitted,
-                } = entry;
-                // Taken by a worker: no longer pending, so the directory's
-                // bound admits the next put.
-                drop(admitted);
-                self.release_admission(&directory);
-                return Some((directory, publication));
+                state.publishing.insert(entry.key.clone());
+                return Some(entry);
             }
             if state.closed && state.queued.is_empty() {
                 return None;
             }
-            self.changed.wait(&mut state);
+            if let Some(next) = state
+                .queued
+                .iter()
+                .filter(|entry| !state.publishing.contains(&entry.key))
+                .map(|entry| entry.publication.ready_at)
+                .min()
+            {
+                self.changed.wait_for(
+                    &mut state,
+                    next.saturating_duration_since(now).max(LOCK_POLL),
+                );
+            } else {
+                self.changed.wait(&mut state);
+            }
         }
     }
 
-    /// The admission bound for `directory`, created on first use.
-    fn admission(&self, directory: &std::path::Path) -> Arc<tokio::sync::Semaphore> {
+    fn admission(&self, key: &std::path::Path) -> Arc<tokio::sync::Semaphore> {
         Arc::clone(
             self.admission
                 .lock()
-                .entry(directory.to_path_buf())
-                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(PENDING_PER_DIRECTORY))),
+                .entry(key.to_path_buf())
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(PENDING_PER_OBJECT))),
         )
     }
 
-    /// Forget a directory's bound once nothing holds or waits on it. A put
-    /// clones the bound under the same lock, so it is never forgotten in use.
-    fn release_admission(&self, directory: &std::path::Path) {
+    fn release_admission(&self, key: &std::path::Path) {
         let mut admission = self.admission.lock();
-        if admission.get(directory).is_some_and(|bound| {
-            Arc::strong_count(bound) == 1 && bound.available_permits() == PENDING_PER_DIRECTORY
+        if admission.get(key).is_some_and(|bound| {
+            Arc::strong_count(bound) == 1 && bound.available_permits() == PENDING_PER_OBJECT
         }) {
-            admission.remove(directory);
+            admission.remove(key);
         }
     }
 
-    fn finish(&self, directory: &std::path::Path) {
-        self.state.lock().publishing.remove(directory);
+    fn finish(&self, key: &std::path::Path) {
+        self.state.lock().publishing.remove(key);
+        self.changed.notify_all();
+    }
+
+    fn retry(&self, mut entry: Queued) {
+        entry.publication.ready_at = Instant::now() + LOCK_POLL;
+        let mut state = self.state.lock();
+        state.publishing.remove(&entry.key);
+        state.queued.push_front(entry);
         self.changed.notify_all();
     }
 
@@ -223,16 +311,78 @@ fn worker_error(source: impl std::error::Error + Send + Sync + 'static) -> Objec
 }
 
 fn is_publication_lock(location: &Path) -> bool {
-    matches!(
-        location.filename(),
-        Some(".spice-occ-lock" | ".spice-object-store-occ.lock")
-    )
+    // Reserve the case-equivalent spellings too, even on a case-sensitive
+    // filesystem. Otherwise an alias can replace a locked inode on APFS.
+    // Upper/lower expansion also covers Unicode aliases of ASCII letters,
+    // including long s and the Kelvin sign. This is a conservative reservation,
+    // not a general-purpose filesystem collation or object-key normalization.
+    location.filename().is_some_and(|name| {
+        name.split_once('#')
+            .is_some_and(|(_, suffix)| suffix == "0")
+    }) || location.parts().any(|part| {
+        let name = part.as_ref();
+        if name.is_ascii() {
+            name.eq_ignore_ascii_case(".spice-occ-lock")
+                || name.eq_ignore_ascii_case(".spice-object-store-occ.lock")
+        } else {
+            let folded: String = name
+                .chars()
+                .flat_map(char::to_uppercase)
+                .flat_map(char::to_lowercase)
+                .collect();
+            matches!(
+                folded.as_str(),
+                ".spice-occ-lock" | ".spice-object-store-occ.lock"
+            )
+        }
+    })
 }
 
-fn lock_file(path: &std::path::Path) -> Result<std::fs::File, ObjectStoreError> {
+/// A lock name in the SAME directory follows that filesystem's case folding
+/// and Unicode normalization, just as the object's name does. #0 is excluded
+/// from `LocalFileSystem` listings; staging starts at #1, never #0. Its length
+/// is the same as the shortest staging name, including at `NAME_MAX`.
+fn object_lock_path(path: &std::path::Path) -> PathBuf {
+    if has_staging_delimiter(path) {
+        return path.parent().unwrap_or(path).join(".spice-occ-lock");
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push("#0");
+    PathBuf::from(name)
+}
+
+fn has_staging_delimiter(path: &std::path::Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().contains(&b'#'))
+}
+
+fn needs_directory_barrier(path: &std::path::Path) -> bool {
+    // A literal '#' before the lock suffix would put it outside the native
+    // staging namespace and could collide with an existing valid object.
+    // A pre-existing directory at the sibling name must remain usable too.
+    has_staging_delimiter(path) || object_lock_path(path).is_dir()
+}
+
+fn try_lock_file(
+    path: &std::path::Path,
+    shared: bool,
+    deadline: Instant,
+    location: &Path,
+) -> Result<std::fs::File, PublishError> {
+    if Instant::now() >= deadline {
+        return Err(lock_timeout(location).into());
+    }
     let file = open_lock_file(path)?;
-    file.lock().map_err(worker_error)?;
-    Ok(file)
+    let result = if shared {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    };
+    match result {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(PublishError::Retry),
+        Err(std::fs::TryLockError::Error(source)) => Err(worker_error(source).into()),
+    }
 }
 
 fn open_lock_file(path: &std::path::Path) -> Result<std::fs::File, ObjectStoreError> {
@@ -278,19 +428,38 @@ fn publication_lock_path(root: &std::path::Path, location: &Path) -> PathBuf {
 /// publication have one owner, even when the caller drops its future or shuts
 /// its runtime down. Closing the queue drains accepted writes and exits.
 fn write_worker(root: &std::path::Path, base: &std::path::Path, durable: bool, queue: &WriteQueue) {
-    while let Some((directory, request)) = queue.take() {
+    while let Some(mut entry) = queue.take() {
         let result = publish(
             root,
             base,
             durable,
-            &request.location,
-            &request.path,
-            &request.payload,
-            &request.options,
+            &queue.durability,
+            &mut entry.publication,
         );
-        queue.finish(&directory);
-        // A dropped receiver means an unknown outcome for the caller, not abort.
-        let _ = request.reply.send(result);
+        match result {
+            Err(PublishError::Retry) => {
+                entry
+                    .publication
+                    .lock_deadline
+                    .get_or_insert_with(|| Instant::now() + LOCK_WAIT);
+                queue.retry(entry);
+            }
+            result => {
+                queue.finish(&entry.key);
+                drop(entry.admitted);
+                queue.release_admission(&entry.key);
+                // Cancellation is an unknown outcome, not an abort.
+                let _ = entry
+                    .publication
+                    .reply
+                    .send(result.map_err(|error| match error {
+                        PublishError::Store { source } => source,
+                        PublishError::Retry => {
+                            worker_error(io::Error::other("publication retry escaped worker"))
+                        }
+                    }));
+            }
+        }
     }
 }
 
@@ -378,10 +547,14 @@ fn stage(
     path: &std::path::Path,
     payload: &PutPayload,
 ) -> Result<(std::fs::File, Staging, bool), ObjectStoreError> {
+    // Native listings hide only a numeric suffix after the first '#'. A
+    // literal '#' in an object name must not make its unpublished stage visible.
+    let hidden_base = has_staging_delimiter(path).then(|| path.with_file_name(".spice-occ-lock"));
+    let staging_base = hidden_base.as_deref().unwrap_or(path);
     let mut suffix = 1_u64;
     let mut created_parent = false;
     let (mut file, staging) = loop {
-        let mut staging = path.as_os_str().to_owned();
+        let mut staging = staging_base.as_os_str().to_owned();
         staging.push(format!("#{suffix}"));
         let staging = PathBuf::from(staging);
         match OpenOptions::new()
@@ -415,23 +588,130 @@ fn stage(
     Ok((file, staging, created_parent))
 }
 
-/// Makes a published name durable: syncs the directory holding `path`, and,
-/// when the put created directories, every ancestor up to `root`, because a new
-/// directory is durable only once the entry linking it into its parent is.
+#[derive(Clone, Copy)]
+enum SyncKind {
+    Floor,
+    FloorDirectory,
+    Staged,
+    PublishedDirectory,
+    ExistingImmutable,
+}
+
+/// The injection surrounds the actual sync operation, so removing a required
+/// sync at a call site also removes its failure and fails the regression test.
+fn sync_file(
+    file: &std::fs::File,
+    sync: Option<(&PutOptions, SyncKind)>,
+) -> Result<(), ObjectStoreError> {
+    #[cfg(test)]
+    if let Some((options, kind)) = sync {
+        let phase = match kind {
+            SyncKind::Floor => PublicationPhase::FloorSync,
+            SyncKind::FloorDirectory => PublicationPhase::FloorDirectorySync,
+            SyncKind::Staged => PublicationPhase::BeforeSync,
+            SyncKind::PublishedDirectory => PublicationPhase::BeforeDirectorySync,
+            SyncKind::ExistingImmutable => PublicationPhase::ExistingImmutableSync,
+        };
+        publication_hook(options, phase)?;
+    }
+    #[cfg(not(test))]
+    let _ = sync;
+    file.sync_all().map_err(worker_error)
+}
+
+/// Makes a published name durable, including every ancestor through `root`.
+/// An ancestor may have been created by a different, not-yet-synced writer;
+/// observing that it exists does not establish its durability.
 fn sync_directories(
     root: &std::path::Path,
     path: &std::path::Path,
-    created_parent: bool,
+    sync: Option<(&PutOptions, SyncKind)>,
 ) -> Result<(), ObjectStoreError> {
-    let mut directory = path.parent();
+    let canonical = path
+        .parent()
+        .map(std::fs::canonicalize)
+        .transpose()
+        .map_err(worker_error)?;
+    let mut directory = canonical.as_deref();
     while let Some(current) = directory {
-        std::fs::File::open(current)
-            .and_then(|handle| handle.sync_all())
-            .map_err(worker_error)?;
-        if !created_parent || current == root || !current.starts_with(root) {
+        let handle = std::fs::File::open(current).map_err(worker_error)?;
+        sync_file(&handle, sync)?;
+        if current == root || !current.starts_with(root) {
             break;
         }
         directory = current.parent();
+    }
+    Ok(())
+}
+
+fn durable_entry(
+    path: &std::path::Path,
+    file: &std::fs::File,
+) -> Result<Option<DurableEntry>, ObjectStoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(worker_error)?;
+        Ok(Some((path.to_path_buf(), metadata.dev(), metadata.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, file);
+        Ok(None)
+    }
+}
+
+fn sync_ancestors(
+    durability: &Durability,
+    root: &std::path::Path,
+    path: &std::path::Path,
+    sync: Option<(&PutOptions, SyncKind)>,
+) -> Result<(), ObjectStoreError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| worker_error(io::Error::other("object has no parent directory")))?;
+    let parent = std::fs::canonicalize(parent).map_err(worker_error)?;
+    let directory = std::fs::File::open(&parent).map_err(worker_error)?;
+    let identity = durable_entry(&parent, &directory)?;
+    let established = identity
+        .as_ref()
+        .is_some_and(|id| durability.directories.lock().contains(id));
+    if established {
+        // The ancestry is durable, but this publication's new entry is not.
+        sync_file(&directory, sync)?;
+    } else {
+        sync_directories(root, path, sync)?;
+        if let Some(identity) = identity {
+            durability.directories.lock().insert(identity);
+        }
+    }
+    Ok(())
+}
+
+fn sync_floor(
+    durability: &Durability,
+    root: &std::path::Path,
+    path: &std::path::Path,
+    floor: &std::fs::File,
+    options: &PutOptions,
+) -> Result<(), ObjectStoreError> {
+    // Every reserved version still requires the floor inode's latest timestamp
+    // to be synced. Only its already-durable name and ancestry can be reused.
+    sync_file(floor, Some((options, SyncKind::Floor)))?;
+    let identity = durable_entry(path, floor)?;
+    let established = identity
+        .as_ref()
+        .is_some_and(|id| durability.floors.lock().contains(id));
+    if !established {
+        sync_ancestors(
+            durability,
+            root,
+            path,
+            Some((options, SyncKind::FloorDirectory)),
+        )?;
+        if let Some(identity) = identity {
+            durability.floors.lock().insert(identity);
+        }
     }
     Ok(())
 }
@@ -474,48 +754,34 @@ fn stamp(
     }
 }
 
-/// Publishes one put the way `LocalFileSystem::put_opts` does, with the
-/// precondition and the modification-time stamp in between under the lock.
-/// Port any change to that function, such as an fsync option, here too.
-fn publish(
-    root: &std::path::Path,
-    base: &std::path::Path,
-    durable: bool,
+fn current_metadata(path: &std::path::Path) -> Result<Option<std::fs::Metadata>, ObjectStoreError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(None),
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(worker_error(source)),
+    }
+}
+
+fn check_precondition(
     location: &Path,
-    path: &std::path::Path,
-    payload: &PutPayload,
     options: &PutOptions,
-) -> Result<PutResult, ObjectStoreError> {
-    // An older process holds the legacy lock for its whole put, so the payload
-    // is written before it is taken.
-    let (staged, mut staging, created_parent) = stage(path, payload)?;
-    let written = staged.metadata().map_err(worker_error)?;
-    // Take the legacy root lock before the directory lock. An older process
-    // locks only the root file, exclusively; holding it shared excludes that
-    // process while writers to other directories publish in parallel.
-    // Reversing this order can deadlock with a writer that still uses it.
-    let legacy_guard = open_lock_file(&base.join(".spice-object-store-occ.lock"))?;
-    legacy_guard.lock_shared().map_err(worker_error)?;
-    let directory_guard = lock_file(&publication_lock_path(root, location))?;
-    // `LocalFileSystem` reports a directory at an object's path as no object.
-    let current = match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => None,
-        Ok(metadata) => Some(metadata),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => None,
-        Err(source) => return Err(worker_error(source)),
-    };
-    match (&options.mode, &current) {
+    current: Option<&std::fs::Metadata>,
+) -> Result<(), PublishError> {
+    match (&options.mode, current) {
         (PutMode::Create, Some(_)) => {
             return Err(ObjectStoreError::AlreadyExists {
                 path: location.to_string(),
                 source: "an object already exists at this path".into(),
-            });
+            }
+            .into());
         }
         (PutMode::Update(_), None) => {
             return Err(ObjectStoreError::NotFound {
                 path: location.to_string(),
                 source: "no object exists at this path".into(),
-            });
+            }
+            .into());
         }
         (PutMode::Update(expected), Some(current)) => {
             // LocalFileSystem supplies ETags but no object version IDs.
@@ -529,59 +795,353 @@ fn publish(
                         Some(found)
                     )
                     .into(),
-                });
+                }
+                .into());
             }
         }
         _ => {}
     }
-    // The lock file's modification time is the latest one this directory has
-    // published. The current file's covers a version a writer without this
-    // floor published.
-    let published = mtime_or_epoch(&directory_guard.metadata().map_err(worker_error)?);
-    let floor = current
-        .as_ref()
-        .map_or(published, |current| mtime_or_epoch(current).max(published));
-    let modified = stamp(&staged, mtime_or_epoch(&written), floor).map_err(|source| {
-        ObjectStoreError::Generic {
-            store: "LocalConditionalPut",
-            source: format!("Failed to write '{location}': {source}").into(),
-        }
-    })?;
-    // Advance the floor before the version becomes visible, so no published
-    // version is ever past it.
-    directory_guard
-        .set_modified(modified)
-        .map_err(worker_error)?;
-    // The stamp is the version's ETag, so the sync comes after it: a version
-    // must not come back from a crash with a different ETag than it reported.
-    if durable {
-        staged.sync_all().map_err(worker_error)?;
+
+    Ok(())
+}
+
+/// Lock order: legacy root shared -> legacy directory shared -> either
+/// timestamp reservation exclusive OR object exclusive, never both. Old
+/// writers take the directory exclusively and therefore exclude both phases.
+fn compatibility_guards(
+    root: &std::path::Path,
+    base: &std::path::Path,
+    location: &Path,
+    deadline: Instant,
+    directory_exclusive: bool,
+) -> Result<(std::fs::File, std::fs::File), PublishError> {
+    let legacy = try_lock_file(
+        &base.join(".spice-object-store-occ.lock"),
+        true,
+        deadline,
+        location,
+    )?;
+    let directory = try_lock_file(
+        &publication_lock_path(root, location),
+        !directory_exclusive,
+        deadline,
+        location,
+    )?;
+    Ok((legacy, directory))
+}
+
+fn publish(
+    root: &std::path::Path,
+    base: &std::path::Path,
+    durable: bool,
+    durability: &Durability,
+    request: &mut Publication,
+) -> Result<PutResult, PublishError> {
+    if request.prepared.is_none() {
+        let (file, staging, _) = stage(&request.path, &request.payload)?;
+        let metadata = file.metadata().map_err(worker_error)?;
+        drop(file);
+        request.prepared = Some(Prepared {
+            staging,
+            metadata,
+            modified: None,
+        });
     }
-    // Some FUSE filesystems, such as Blobfuse, upload a file only once it is
-    // closed.
-    drop(staged);
-    let linked = if matches!(options.mode, PutMode::Create) {
-        std::fs::hard_link(&staging.path, path)
-    } else {
-        std::fs::rename(&staging.path, path).inspect(|()| staging.renamed = true)
-    };
-    linked.map_err(|source| {
-        if source.kind() == io::ErrorKind::AlreadyExists {
-            ObjectStoreError::AlreadyExists {
-                path: location.to_string(),
-                source: Box::new(source),
+    let prepared = request
+        .prepared
+        .as_mut()
+        .ok_or_else(|| worker_error(io::Error::other("publication was not staged")))?;
+    if request
+        .options
+        .extensions
+        .get::<ImmutableCreate>()
+        .is_some()
+    {
+        let result = publish_immutable(
+            base,
+            durable,
+            durability,
+            &request.location,
+            &request.path,
+            prepared,
+            &request.options,
+        );
+        return result.map_err(Into::into);
+    }
+    if prepared.modified.is_none() {
+        // This read is advisory. Only the reservation guard makes the floor
+        // authoritative. Coarse-clock waiting and all fsyncs are outside locks.
+        let floor_file = open_lock_file(&publication_lock_path(root, &request.location))?;
+        let current = current_metadata(&request.path)?;
+        let floor = current
+            .as_ref()
+            .map_or(
+                mtime_or_epoch(&floor_file.metadata().map_err(worker_error)?),
+                mtime_or_epoch,
+            )
+            .max(mtime_or_epoch(
+                &floor_file.metadata().map_err(worker_error)?,
+            ));
+        let staged = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&prepared.staging.path)
+            .map_err(worker_error)?;
+        let modified = stamp(&staged, staged.modified().map_err(worker_error)?, floor)
+            .map_err(worker_error)?;
+        #[cfg(test)]
+        publication_hook(&request.options, PublicationPhase::Stamped)?;
+        {
+            let deadline = request
+                .lock_deadline
+                .unwrap_or_else(|| Instant::now() + LOCK_WAIT);
+            let floor_path = publication_lock_path(root, &request.location);
+            let reservation_path = object_lock_path(&floor_path);
+            let (_legacy, mut directory) =
+                compatibility_guards(root, base, &request.location, deadline, false)?;
+            let _reservation =
+                match try_lock_file(&reservation_path, false, deadline, &request.location) {
+                    Ok(guard) => Some(guard),
+                    Err(PublishError::Store { .. }) if reservation_path.is_dir() => {
+                        // An existing public directory cannot become a lock file.
+                        // Drop shared exclusion before taking it exclusively; never
+                        // upgrade a held shared lock or wait while holding it.
+                        drop(directory);
+                        directory = try_lock_file(&floor_path, false, deadline, &request.location)?;
+                        None
+                    }
+                    Err(error) => return Err(error),
+                };
+            let current = current_metadata(&request.path)?;
+            check_precondition(&request.location, &request.options, current.as_ref())?;
+            let floor = mtime_or_epoch(&directory.metadata().map_err(worker_error)?);
+            let floor = current
+                .as_ref()
+                .map_or(floor, |m| floor.max(mtime_or_epoch(m)));
+            if micros(modified) <= micros(floor) {
+                return Err(PublishError::Retry);
             }
-        } else {
-            worker_error(source)
+            // Reservation consumes a timestamp even if the write later loses.
+            // Other reservations and old writers can only increase this floor.
+            directory.set_modified(modified).map_err(worker_error)?;
         }
-    })?;
+        request.lock_deadline = None;
+        if durable {
+            // Sync the floor inode itself, not just the name in its parent.
+            // A concurrent increase can only persist a still safer floor.
+            // The floor's directory entry must survive too, even if a reader
+            // observes the object before its own directory sync completes.
+            // These independent syncs must both finish before publication.
+            // Overlap their I/O instead of serializing two storage latencies.
+            // At most one helper exists per active filesystem worker; scoped
+            // joining retains every borrowed file and option through completion.
+            let floor_path = publication_lock_path(root, &request.location);
+            std::thread::scope(|scope| {
+                let floor_sync = std::thread::Builder::new()
+                    .name("occ-floor-sync".into())
+                    .spawn_scoped(scope, || {
+                        sync_floor(durability, base, &floor_path, &floor_file, &request.options)
+                    })
+                    .map_err(worker_error)?;
+                let staged_result = sync_file(&staged, Some((&request.options, SyncKind::Staged)));
+                let floor_result = floor_sync.join().map_err(|_| {
+                    worker_error(io::Error::other("timestamp floor sync worker panicked"))
+                })?;
+                floor_result?;
+                staged_result
+            })?;
+        }
+        drop(staged);
+        prepared.modified = Some(modified);
+    }
+    let modified = prepared
+        .modified
+        .ok_or_else(|| worker_error(io::Error::other("publication timestamp was not reserved")))?;
+    {
+        let deadline = request
+            .lock_deadline
+            .unwrap_or_else(|| Instant::now() + LOCK_WAIT);
+        let directory_exclusive = needs_directory_barrier(&request.path);
+        let (_legacy, _directory) =
+            compatibility_guards(root, base, &request.location, deadline, directory_exclusive)?;
+        let _object = if directory_exclusive {
+            None
+        } else {
+            Some(try_lock_file(
+                &object_lock_path(&request.path),
+                false,
+                deadline,
+                &request.location,
+            )?)
+        };
+        let current = current_metadata(&request.path)?;
+        check_precondition(&request.location, &request.options, current.as_ref())?;
+        if current
+            .as_ref()
+            .is_some_and(|m| micros(mtime_or_epoch(m)) >= micros(modified))
+        {
+            prepared.modified = None;
+            return Err(PublishError::Retry);
+        }
+        #[cfg(test)]
+        publication_hook(&request.options, PublicationPhase::Checked)?;
+        let linked = if matches!(request.options.mode, PutMode::Create) {
+            std::fs::hard_link(&prepared.staging.path, &request.path)
+        } else {
+            std::fs::rename(&prepared.staging.path, &request.path)
+                .inspect(|()| prepared.staging.renamed = true)
+        };
+        linked.map_err(|source| {
+            if source.kind() == io::ErrorKind::AlreadyExists {
+                ObjectStoreError::AlreadyExists {
+                    path: request.location.to_string(),
+                    source: Box::new(source),
+                }
+            } else {
+                worker_error(source)
+            }
+        })?;
+    }
+    #[cfg(test)]
+    publication_hook(&request.options, PublicationPhase::Linked)?;
     if durable {
-        sync_directories(base, path, created_parent)?;
+        sync_ancestors(
+            durability,
+            base,
+            &request.path,
+            Some((&request.options, SyncKind::PublishedDirectory)),
+        )?;
     }
     Ok(PutResult {
-        e_tag: Some(local_etag(&written, modified)),
+        e_tag: Some(local_etag(&prepared.metadata, modified)),
         version: None,
     })
+}
+
+fn publish_immutable(
+    base: &std::path::Path,
+    durable: bool,
+    durability: &Durability,
+    location: &Path,
+    path: &std::path::Path,
+    prepared: &Prepared,
+    options: &PutOptions,
+) -> Result<PutResult, ObjectStoreError> {
+    if !matches!(options.mode, PutMode::Create) {
+        return Err(worker_error(io::Error::other(
+            "immutable publication requires create mode",
+        )));
+    }
+    let mut staged = std::fs::File::open(&prepared.staging.path).map_err(worker_error)?;
+    if durable {
+        sync_file(&staged, Some((options, SyncKind::Staged)))?;
+    }
+    match std::fs::hard_link(&prepared.staging.path, path) {
+        Ok(()) => {}
+        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+            let mut existing = std::fs::File::open(path).map_err(worker_error)?;
+            let size = prepared.metadata.len();
+            let mut equal = existing.metadata().map_err(worker_error)?.len() == size;
+            let mut remaining = size;
+            let mut left = [0_u8; 8192];
+            let mut right = [0_u8; 8192];
+            while equal && remaining > 0 {
+                let count = usize::try_from(remaining.min(8192)).map_err(worker_error)?;
+                existing
+                    .read_exact(&mut left[..count])
+                    .map_err(worker_error)?;
+                staged
+                    .read_exact(&mut right[..count])
+                    .map_err(worker_error)?;
+                equal = left[..count] == right[..count];
+                remaining -= u64::try_from(count).map_err(worker_error)?;
+            }
+            if !equal {
+                return Err(ObjectStoreError::AlreadyExists {
+                    path: location.to_string(),
+                    source: "immutable object already exists with different bytes".into(),
+                });
+            }
+            // Help a creator that linked the object but stopped before syncing
+            // it. Reading matching bytes alone cannot establish durability.
+            if durable {
+                sync_file(&existing, Some((options, SyncKind::ExistingImmutable)))?;
+            }
+        }
+        Err(source) => return Err(worker_error(source)),
+    }
+    #[cfg(test)]
+    publication_hook(options, PublicationPhase::Linked)?;
+    if durable {
+        sync_ancestors(
+            durability,
+            base,
+            path,
+            Some((options, SyncKind::PublishedDirectory)),
+        )?;
+    }
+    // Immutable callers never receive a version to use for later mutation.
+    Ok(PutResult {
+        e_tag: None,
+        version: None,
+    })
+}
+
+fn delete_local(
+    root: &std::path::Path,
+    base: &std::path::Path,
+    durable: bool,
+    durability: &Durability,
+    location: &Path,
+    path: &std::path::Path,
+) -> Result<(), ObjectStoreError> {
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        let attempt = (|| -> Result<(), PublishError> {
+            let (_legacy, directory) = compatibility_guards(root, base, location, deadline, false)?;
+            let object_path = object_lock_path(path);
+            // Immutable keys never allocated a mutable-object lock. Do not
+            // leave one behind for every reclaimed batch: briefly exclude
+            // all mutable publication instead. Rechecking under that barrier
+            // also covers a first mutable writer that raced this observation.
+            let _guard = if !has_staging_delimiter(path) && object_path.is_file() {
+                try_lock_file(&object_path, false, deadline, location)?
+            } else {
+                drop(directory);
+                try_lock_file(
+                    &publication_lock_path(root, location),
+                    false,
+                    deadline,
+                    location,
+                )?
+            };
+            std::fs::remove_file(path).map_err(|source| {
+                if source.kind() == io::ErrorKind::NotFound {
+                    ObjectStoreError::NotFound {
+                        path: location.to_string(),
+                        source: Box::new(source),
+                    }
+                } else {
+                    worker_error(source)
+                }
+            })?;
+            Ok(())
+        })();
+        match attempt {
+            Ok(()) => {
+                if durable {
+                    sync_file(
+                        &open_lock_file(&publication_lock_path(root, location))?,
+                        None,
+                    )?;
+                    sync_ancestors(durability, base, path, None)?;
+                }
+                return Ok(());
+            }
+            Err(PublishError::Retry) => std::thread::sleep(LOCK_POLL),
+            Err(PublishError::Store { source }) => return Err(source),
+        }
+    }
 }
 
 /// The nearest ancestor of `path` that exists now, or `base`: the directories
@@ -726,6 +1286,8 @@ impl LocalConditionalPut {
         base: PathBuf,
         durable: bool,
     ) -> Result<Self, ObjectStoreError> {
+        let root = std::fs::canonicalize(root).map_err(worker_error)?;
+        let base = std::fs::canonicalize(base).map_err(worker_error)?;
         let inner = Arc::new(inner);
         let writes = Arc::new(WriteQueue::default());
         for worker in 0..WRITE_WORKERS {
@@ -781,27 +1343,39 @@ impl ObjectStore for LocalConditionalPut {
                 implementer: self.to_string(),
             });
         }
+        if opts.extensions.get::<ImmutableCreate>().is_some()
+            && !matches!(opts.mode, PutMode::Create)
+        {
+            return Err(worker_error(io::Error::other(
+                "immutable publication requires create mode",
+            )));
+        }
         let path = self.inner.path_to_filesystem(location)?;
         let (reply, result) = tokio::sync::oneshot::channel();
-        // Equivalent roots and keys name the same directory lock, so they are
-        // never published by two workers at once and publish in order.
-        let directory = publication_lock_path(&self.root, location);
-        let admission = self.writes.admission(&directory);
-        let pending = admission.acquire_owned().await;
+        let key = object_lock_path(&path);
+        let admission = self.writes.admission(&key);
+        let pending = tokio::time::timeout(LOCK_WAIT, admission.acquire_owned()).await;
         let pending = match pending {
-            Ok(pending) => pending,
-            Err(error) => {
-                self.writes.release_admission(&directory);
+            Ok(Ok(pending)) => pending,
+            Ok(Err(error)) => {
+                self.writes.release_admission(&key);
                 return Err(worker_error(error));
+            }
+            Err(_) => {
+                self.writes.release_admission(&key);
+                return Err(lock_timeout(location));
             }
         };
         self.writes.push(Queued {
-            directory,
+            key,
             publication: Publication {
                 location: location.clone(),
                 path,
                 payload,
                 options: opts,
+                prepared: None,
+                lock_deadline: None,
+                ready_at: Instant::now(),
                 reply,
             },
             admitted: pending,
@@ -846,7 +1420,44 @@ impl ObjectStore for LocalConditionalPut {
                 source: "reserved for the conditional-write lock".into(),
             });
         }
-        self.inner.get_opts(location, options).await
+        let sync_options = options
+            .extensions
+            .get::<DurableRead>()
+            .map(|read| read.options.clone());
+        #[cfg(test)]
+        let sync_options = sync_options.map(|mut sync_options| {
+            if let Some(hook) = options.extensions.get::<PublicationHook>() {
+                sync_options.extensions.insert(hook.clone());
+            }
+            sync_options
+        });
+        let result = self.inner.get_opts(location, options).await?;
+        if self.durable
+            && let Some(sync_options) = sync_options
+        {
+            let base = self.base.clone();
+            let writes = Arc::clone(&self.writes);
+            return tokio::task::spawn_blocking(move || {
+                // Sync the very inode returned by the GET, never a reopened path
+                // that a concurrent publication may already have replaced.
+                let object_store::GetResultPayload::File(file, path) = &result.payload else {
+                    return Err(worker_error(io::Error::other(
+                        "local durable read did not return a file",
+                    )));
+                };
+                sync_file(file, Some((&sync_options, SyncKind::ExistingImmutable)))?;
+                sync_ancestors(
+                    &writes.durability,
+                    &base,
+                    path,
+                    Some((&sync_options, SyncKind::PublishedDirectory)),
+                )?;
+                Ok(result)
+            })
+            .await
+            .map_err(worker_error)?;
+        }
+        Ok(result)
     }
 
     fn list(
@@ -886,6 +1497,12 @@ impl ObjectStore for LocalConditionalPut {
         location: &Path,
         ranges: &[Range<u64>],
     ) -> Result<Vec<Bytes>, ObjectStoreError> {
+        if is_publication_lock(location) {
+            return Err(ObjectStoreError::NotFound {
+                path: location.to_string(),
+                source: "reserved for the conditional-write lock".into(),
+            });
+        }
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -894,20 +1511,28 @@ impl ObjectStore for LocalConditionalPut {
         locations: BoxStream<'static, Result<Path, ObjectStoreError>>,
     ) -> BoxStream<'static, Result<Path, ObjectStoreError>> {
         let inner = Arc::clone(&self.inner);
+        let root = self.root.clone();
+        let base = self.base.clone();
+        let durable = self.durable;
+        let writes = Arc::clone(&self.writes);
         locations
             .then(move |item| {
                 let inner = Arc::clone(&inner);
+                let root = root.clone();
+                let base = base.clone();
+                let writes = Arc::clone(&writes);
                 async move {
-                    let path = item?;
-                    if is_publication_lock(&path) {
-                        return Err(reserved_lock_error(&path));
+                    let location = item?;
+                    if is_publication_lock(&location) {
+                        return Err(reserved_lock_error(&location));
                     }
-                    let mut deleted =
-                        inner.delete_stream(futures::stream::once(async move { Ok(path) }).boxed());
-                    match deleted.next().await {
-                        Some(result) => result,
-                        None => Err(worker_error(io::Error::other("delete produced no result"))),
-                    }
+                    let path = inner.path_to_filesystem(&location)?;
+                    tokio::task::spawn_blocking(move || {
+                        delete_local(&root, &base, durable, &writes.durability, &location, &path)?;
+                        Ok(location)
+                    })
+                    .await
+                    .map_err(worker_error)?
                 }
             })
             .boxed()
@@ -961,6 +1586,14 @@ impl ObjectStore for LocalConditionalPut {
         sync_linked(path, existing, false).await
     }
 }
+
+#[cfg(test)]
+#[path = "local_publication_tests.rs"]
+mod publication_tests;
+
+#[cfg(test)]
+#[path = "local_commit_read_tests.rs"]
+mod commit_read_tests;
 
 #[cfg(test)]
 mod tests {
