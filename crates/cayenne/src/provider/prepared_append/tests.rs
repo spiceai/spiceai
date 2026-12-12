@@ -80,9 +80,9 @@ fn decode(ipc: &[u8]) -> Vec<RecordBatch> {
         .expect("the stored stream decodes")
 }
 
-/// The stream a stored payload holds.
-fn stream(payload: &[u8]) -> Vec<u8> {
-    inline_payload::ipc_stream(payload)
+/// The stream a stored payload holds, read as the encoding it records.
+fn stream(payload: &inline_payload::Stored) -> Vec<u8> {
+    inline_payload::ipc_stream(payload.encoding, &payload.bytes)
         .expect("the payload reads back")
         .into_owned()
 }
@@ -113,7 +113,10 @@ async fn a_finished_job_hands_the_write_the_stream_the_write_would_store() {
     assert!(inline_payload::worth_compressing(ipc.len()));
     assert_eq!(prepared.ipc_len, ipc.len());
     assert_eq!(prepared.batches, vec![coalesced]);
-    assert!(prepared.payload.starts_with(&inline_payload::MAGIC));
+    assert_eq!(
+        prepared.payload.encoding,
+        inline_payload::Encoding::ArrowIpcZstdFramed
+    );
     assert_eq!(stream(&prepared.payload), ipc);
 }
 

@@ -651,7 +651,7 @@ impl CayenneTableProvider {
         let mut data = InlinedData::pending_catalog_insert(
             self.table_id().to_string(),
             None,
-            ipc_bytes,
+            crate::inline_payload::Stored::raw(ipc_bytes),
             i64::try_from(total_rows).unwrap_or(i64::MAX),
         );
         // Fixing the identity here (rather than letting the insert mint one per

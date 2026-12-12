@@ -76,6 +76,11 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::OwnedMutexGuard;
 
+/// The message of the error a staged append gets on a table in the
+/// object-native location
+/// ([`CayenneTableProvider::begin_deferred_snapshot_append`]).
+const STAGED_APPEND_IN_OBJECT_NATIVE_LOCATION: &str = "A staged append was begun on a table in the object-native location, which never stages, copies or moves data files, so the append was refused and nothing was written";
+
 /// Coordinates staged writes and the staging WAL lifecycle for a Cayenne table.
 ///
 /// This struct supports two usage patterns:
@@ -1668,7 +1673,8 @@ impl CayenneTableProvider {
     ///
     /// # Errors
     ///
-    /// Returns an error if the source snapshot cannot be cloned, the append
+    /// Returns an error if the table is in the object-native location, where no
+    /// write is staged, or if the source snapshot cannot be cloned, the append
     /// cannot be staged, or its exact target manifest cannot be prepared.
     pub async fn begin_deferred_snapshot_append(
         &self,
@@ -1720,6 +1726,17 @@ impl CayenneTableProvider {
                 }
             }
         }
+        // This append stages its files under `_staging/` and is published by
+        // moving them, which in an object store is a copy of every object and a
+        // delete. A table in the object-native location never stages: its writes
+        // put their files at their final keys.
+        ensure!(
+            !self.data_in_object_native_location(),
+            InternalSnafu {
+                table: self.table_name().to_string(),
+                message: STAGED_APPEND_IN_OBJECT_NATIVE_LOCATION.to_string(),
+            }
+        );
         let write_guard = self.write_lock_arc().lock_owned().await;
         // Held by the returned append until it is published or dropped.
         let permit = self.admit_write()?;

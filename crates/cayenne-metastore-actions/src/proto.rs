@@ -228,6 +228,20 @@ pub enum Select {
     AllExcept = 2,
 }
 
+/// How the `payload` of an inline data entry is encoded. The entry states it,
+/// so a reader never infers the encoding from the payload's bytes, and a later
+/// encoding takes the next value. A reader refuses an entry whose value it does
+/// not know; it keeps the entry's bytes and value as recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum InlineEncoding {
+    /// An Arrow IPC stream. The value of an entry that records none.
+    ArrowIpc = 0,
+    /// An Arrow IPC stream, zstd-compressed in independent frames behind a
+    /// table of their lengths.
+    ArrowIpcZstdFramed = 1,
+}
+
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct CreateTable {
     #[prost(string, tag = "1")]
@@ -503,6 +517,10 @@ pub struct InlinedData {
     pub seq: i64,
     #[prost(string, tag = "7")]
     pub created_at: String,
+    /// How `payload` is encoded: an [`InlineEncoding`] value, kept as recorded
+    /// when this build does not know it.
+    #[prost(enumeration = "InlineEncoding", tag = "8")]
+    pub encoding: i32,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -518,6 +536,10 @@ pub struct UpdateInlinedData {
     /// Guard: the SQL transaction required this inline row to exist.
     #[prost(bool, tag = "5")]
     pub require_present: bool,
+    /// How `payload` is encoded: an [`InlineEncoding`] value. It replaces the
+    /// row's recorded encoding together with its payload.
+    #[prost(enumeration = "InlineEncoding", tag = "6")]
+    pub encoding: i32,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]

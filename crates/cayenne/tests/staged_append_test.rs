@@ -1256,6 +1256,57 @@ async fn test_corrupt_data_file_detected_on_read_impl(
     Ok(())
 }
 
+#[test]
+fn test_a_staged_append_is_refused_in_the_object_native_location() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        test_a_staged_append_is_refused_in_the_object_native_location_impl,
+    )
+}
+
+/// A table in the object-native location never stages a write. The append that
+/// stages its files under `_staging/` for a cross-partition commit, and
+/// publishes them by moving them, is refused there before it writes anything:
+/// the table's rows are unchanged, no file of the append is stored, and the
+/// table takes the next write.
+async fn test_a_staged_append_is_refused_in_the_object_native_location_impl(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (table, ctx) = setup_table(&fixture, "staged_refused").await;
+    ctx.sql("INSERT INTO staged_refused VALUES (1, 'Alice')")
+        .await?
+        .collect()
+        .await?;
+
+    let refused = table
+        .begin_deferred_snapshot_append(batch_stream(make_batch(&[2], &["Bob"])), 1)
+        .await;
+    let Err(error) = refused else {
+        return Err("the staged append was accepted".into());
+    };
+    assert_eq!(
+        error.to_string(),
+        "Internal error in table 'staged_refused': A staged append was begun on a table in the object-native location, which never stages, copies or moves data files, so the append was refused and nothing was written"
+    );
+    assert_no_staged_files(&fixture, &table).await;
+    assert_eq!(
+        query_all(&ctx, "staged_refused").await,
+        vec![(1, "Alice".to_string())],
+        "the refused append added no row"
+    );
+
+    ctx.sql("INSERT INTO staged_refused VALUES (3, 'Carol')")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(
+        query_all(&ctx, "staged_refused").await,
+        vec![(1, "Alice".to_string()), (3, "Carol".to_string())],
+        "the table takes the next write"
+    );
+    Ok(())
+}
+
 // ============================================================================
 // Same-size damage to a local data file, with no integrity opt-in: the digest
 // is recorded by default for a local table, and reopening the table compares

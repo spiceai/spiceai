@@ -1637,7 +1637,7 @@ struct SnapshotFilesForScan {
 /// to store (prepared before the serialized write, `prepared_append`).
 enum PayloadState {
     Raw(Vec<u8>),
-    Ready(Vec<u8>),
+    Ready(crate::inline_payload::Stored),
 }
 
 /// Room for the IPC stream of `batches`, so it is written into one allocation instead of one
@@ -1698,11 +1698,15 @@ fn deserialize_ipc_to_batch(
 }
 
 /// Decode an inline entry's stored payload ([`crate::inline_payload`]) to its
-/// batches: a raw IPC stream, or a compressed one.
+/// batches, as the encoding the entry records: a raw IPC stream, or a
+/// compressed one.
 fn deserialize_inlined_entry(
-    payload: &[u8],
+    entry: &InlinedData,
 ) -> std::result::Result<Vec<RecordBatch>, arrow::error::ArrowError> {
-    deserialize_ipc_to_batch(&crate::inline_payload::ipc_stream(payload)?)
+    deserialize_ipc_to_batch(&crate::inline_payload::ipc_stream(
+        entry.encoding,
+        &entry.data_ipc,
+    )?)
 }
 
 /// Tombstone payload format discriminator (cycle-5 TASK 2a).
@@ -9279,11 +9283,16 @@ impl CayenneTableProvider {
     /// Whether this table's appends write each data file once, at its final key
     /// in the snapshot directory they commit to, and commit by naming the files
     /// in the snapshot's manifest: no staging prefix, staging WAL, copy or
-    /// listing. True for every table with a store of its own, which is always in
-    /// the object-native location, in a bucket or a local directory alike: an
-    /// object-store data path outside it is refused at create and load. Only with
-    /// `runtime.params.cayenne_vnext` off (the SQLite metastore and local data
-    /// files) does a table keep the staged write and its rename.
+    /// listing. True for every table with a store of its own. That is a table in
+    /// the object-native location, in a bucket or a local directory alike, which
+    /// stages nothing at all ([`Self::move_staged_files_to_snapshot`] refuses a
+    /// staged move there). It is also a table on the SQLite metastore whose data
+    /// path a store serves, which a cluster scheduler or executor has with
+    /// `runtime.params.cayenne_vnext` on: that table still stages one write, a
+    /// partitioned append into child tables
+    /// ([`Self::begin_deferred_snapshot_append`]), and moves it by copy and
+    /// delete. With the flag off (the SQLite metastore and local data files) a
+    /// table keeps the staged write and its rename.
     pub(crate) fn writes_at_final_keys(&self) -> bool {
         self.data_in_store()
     }
@@ -14194,6 +14203,19 @@ impl CayenneTableProvider {
                 )
                 .await;
         }
+        // A table in the object-native location writes every file once, at its
+        // final key, and commits by naming it. It stages nothing, and a move in
+        // an object store is a copy of each object and a delete, so a write that
+        // gets here with no final-key write registered is refused, not copied.
+        ensure!(
+            !self.data_in_object_native_location(),
+            InternalSnafu {
+                table: self.table_metadata.table_name.clone(),
+                message: format!(
+                    "The write '{staging_snapshot_id}' has no files registered at their final keys, and a table in the object-native location never stages, copies or moves data files, so the write was refused and nothing was changed"
+                ),
+            }
+        );
         if self.data_in_store() {
             self.move_staging_files_s3(staging_snapshot_id, target_snapshot_id, target_kind)
                 .await
@@ -14594,36 +14616,19 @@ impl CayenneTableProvider {
             });
         };
 
-        // The staged files: the ones this write put there, for a table in the
-        // object-native location whose writer is still in this process; else a
-        // listing of the write's own staging prefix (crash recovery, or a table
-        // whose manifest is not its live file set).
-        let objects: Vec<ObjectMeta> = if self.data_in_object_native_location()
-            && self.uncommitted_files.holds_snapshot(staging_snapshot_id)
-        {
-            self.uncommitted_files
-                .files(staging_snapshot_id)
-                .into_iter()
-                .map(|(name, size)| ObjectMeta {
-                    location: crate::object_child(&staging_prefix, &name),
-                    last_modified: chrono::DateTime::UNIX_EPOCH,
-                    size,
-                    e_tag: None,
-                    version: None,
-                })
-                .collect()
-        } else {
-            config
-                .store
-                .list(Some(&staging_prefix))
-                .try_collect()
-                .await
-                .map_err(|e| Error::ObjectStore {
-                    operation: "list staging objects for move",
-                    table: self.table_metadata.table_name.clone(),
-                    source: e,
-                })?
-        };
+        // The staged files: a listing of the write's own staging prefix. Only a
+        // store-backed table outside the object-native location gets here
+        // ([`Self::move_staged_files_to_snapshot`]).
+        let objects: Vec<ObjectMeta> = config
+            .store
+            .list(Some(&staging_prefix))
+            .try_collect()
+            .await
+            .map_err(|e| Error::ObjectStore {
+                operation: "list staging objects for move",
+                table: self.table_metadata.table_name.clone(),
+                source: e,
+            })?;
 
         if objects.is_empty() {
             return Ok(());
@@ -23954,6 +23959,7 @@ impl CayenneTableProvider {
             table_id: source.table_id.clone(),
             partition_key: source.partition_key.clone(),
             data_ipc,
+            encoding: crate::inline_payload::Encoding::ArrowIpc,
             record_count: i64::try_from(record_count).unwrap_or(i64::MAX),
             sequence_number: source.sequence_number,
             created_at: source.created_at.clone(),
@@ -44431,7 +44437,7 @@ impl CayenneTableProvider {
             PayloadState::Raw(ipc_bytes) if self.writes_object_native_formats() => {
                 self.compress_inline_payload(ipc_bytes).await?
             }
-            PayloadState::Raw(ipc_bytes) => ipc_bytes,
+            PayloadState::Raw(ipc_bytes) => crate::inline_payload::Stored::raw(ipc_bytes),
         };
 
         // The rewrite below reads the inline view readers see, so an inline
@@ -44627,9 +44633,12 @@ impl CayenneTableProvider {
     /// The payload to store for an inline entry's IPC stream
     /// ([`crate::inline_payload::compress`]), compressed on rayon rather than on
     /// the async task when the stream is long enough to be compressed.
-    async fn compress_inline_payload(&self, ipc_bytes: Vec<u8>) -> Result<Vec<u8>> {
+    async fn compress_inline_payload(
+        &self,
+        ipc_bytes: Vec<u8>,
+    ) -> Result<crate::inline_payload::Stored> {
         if !crate::inline_payload::worth_compressing(ipc_bytes.len()) {
-            return Ok(ipc_bytes);
+            return Ok(crate::inline_payload::Stored::raw(ipc_bytes));
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         rayon::spawn(move || {
@@ -45299,8 +45308,8 @@ impl CayenneTableProvider {
         entry: InlinedData,
         inlined_deletions: &InlinedDeletionMaps,
     ) -> Result<InlinedViewEntry> {
-        let entry_batches = deserialize_inlined_entry(&entry.data_ipc)
-            .map_err(|e| super::Error::Arrow { source: e })?;
+        let entry_batches =
+            deserialize_inlined_entry(&entry).map_err(|e| super::Error::Arrow { source: e })?;
         self.filter_inlined_entry_batches(entry, entry_batches, inlined_deletions)
     }
 
@@ -49722,7 +49731,7 @@ impl CayenneTableProvider {
             vec![InlinedData::pending_catalog_insert(
                 self.table_metadata.table_id.clone(),
                 None,
-                ipc_bytes,
+                crate::inline_payload::Stored::raw(ipc_bytes),
                 i64::try_from(sealed_rows).unwrap_or(i64::MAX),
             )]
         };
@@ -52490,7 +52499,7 @@ impl CayenneTableProvider {
         let mut matched_deleted_rows = 0_usize;
 
         for entry in inlined_data {
-            let batches = deserialize_inlined_entry(&entry.data_ipc)?;
+            let batches = deserialize_inlined_entry(&entry)?;
             // Same widening-evolution adaptation the cached read path applies: a
             // DELETE predicate naming an added column must resolve against rows
             // written before it existed.
@@ -104584,7 +104593,7 @@ mod tests {
                 vec![InlinedData::pending_catalog_insert(
                     provider.table_metadata.table_id.clone(),
                     None,
-                    pending,
+                    crate::inline_payload::Stored::raw(pending),
                     1,
                 )],
                 below,

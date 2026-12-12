@@ -53,7 +53,7 @@ use arrow::error::ArrowError;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-use crate::inline_payload::{self, PartedPayload};
+use crate::inline_payload::{self, PartedPayload, Stored};
 
 /// The most registered appends kept waiting for their write. One not taken by
 /// then (its write took another path, or rebuilt its batches) is dropped,
@@ -70,7 +70,7 @@ pub(crate) struct PreparedAppend {
     /// judges.
     pub(crate) ipc_len: usize,
     /// What the write stores.
-    pub(crate) payload: Vec<u8>,
+    pub(crate) payload: Stored,
 }
 
 /// One append's finished work.
@@ -89,11 +89,11 @@ enum Payload {
     /// column, whose record batches refer to the dictionaries written before
     /// them and so cannot be moved into another append's stream, or a stream
     /// that does not shrink.
-    Whole(Vec<u8>),
+    Whole(Stored),
 }
 
 impl Payload {
-    fn into_payload(self) -> Vec<u8> {
+    fn into_payload(self) -> Stored {
         match self {
             Payload::Parted(parted) => parted.into_payload(),
             Payload::Whole(payload) => payload,

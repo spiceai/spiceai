@@ -976,6 +976,7 @@ impl CayenneCatalog {
         data: &[InlinedData],
         assigned_sequence: i64,
     ) -> CatalogResult<()> {
+        ensure_raw_inline_entries(updated_data.iter().chain(data))?;
         for updated in updated_data {
             txn.execute(ExecuteParams {
                 sql: UPDATE_INLINED_DATA_SQL,
@@ -1545,6 +1546,7 @@ impl CayenneCatalog {
         delete_files: &[crate::metadata::DeleteFile],
         clear: TombstoneClear,
     ) -> CatalogResult<()> {
+        ensure_raw_inline_entries(inlined)?;
         for (name, value) in [("table_id", table_id), ("new_snapshot_id", new_snapshot_id)] {
             if uuid::Uuid::parse_str(value).is_err() {
                 return Err(CatalogError::InvalidOperationNoSource {
@@ -3591,6 +3593,8 @@ impl MetadataCatalog for CayenneCatalog {
     ) -> CatalogResult<()> {
         const MAX_PARAMS: usize = 32_000;
         const PARAMS_PER_DELETE_FILE: usize = 10;
+
+        ensure_raw_inline_entries(&updated_data)?;
 
         for delete_file in &delete_files {
             if delete_file.table_id != table_id {
@@ -5672,6 +5676,7 @@ impl MetadataCatalog for CayenneCatalog {
     }
 
     async fn add_inlined_data(&self, data: InlinedData) -> CatalogResult<String> {
+        ensure_raw_inline_entries([&data])?;
         let table_id = data.table_id.clone();
         let sequence_number = data.sequence_number;
         let (inlined_id, insert) = inlined_data_insert(data, &table_id, sequence_number);
@@ -5697,6 +5702,7 @@ impl MetadataCatalog for CayenneCatalog {
                         table_id: row.get_string(1)?,
                         partition_key: row.get_optional_string(2)?,
                         data_ipc: row.get_blob(3)?,
+                        encoding: crate::inline_payload::Encoding::ArrowIpc,
                         record_count: row.get_i64(4)?,
                         sequence_number: row.get_i64(5)?,
                         created_at: row.get_string(6)?,
@@ -5736,6 +5742,7 @@ impl MetadataCatalog for CayenneCatalog {
                         table_id: row.get_string(1)?,
                         partition_key: row.get_optional_string(2)?,
                         data_ipc: row.get_blob(3)?,
+                        encoding: crate::inline_payload::Encoding::ArrowIpc,
                         record_count: row.get_i64(4)?,
                         sequence_number: row.get_i64(5)?,
                         created_at: row.get_string(6)?,
@@ -5770,6 +5777,7 @@ impl MetadataCatalog for CayenneCatalog {
                         table_id: row.get_string(1)?,
                         partition_key: row.get_optional_string(2)?,
                         data_ipc: row.get_blob(3)?,
+                        encoding: crate::inline_payload::Encoding::ArrowIpc,
                         record_count: row.get_i64(4)?,
                         sequence_number: row.get_i64(5)?,
                         created_at: row.get_string(6)?,
@@ -6121,6 +6129,7 @@ impl MetadataCatalog for CayenneCatalog {
         if updated_data.is_empty() && deleted_inlined_ids.is_empty() && data.is_empty() {
             return Ok(None);
         }
+        ensure_raw_inline_entries(updated_data.iter().chain(&data))?;
 
         for updated in &updated_data {
             if updated.table_id != table_id {
@@ -7091,6 +7100,26 @@ const COLD_TIER_FILE_UPSERT_SQL: &str = "INSERT INTO cayenne_cold_tier_file \
      file_size_bytes = excluded.file_size_bytes, min_sequence = excluded.min_sequence, \
      max_sequence = excluded.max_sequence, statistics_blob = excluded.statistics_blob, \
      pk_bloom_blob = excluded.pk_bloom_blob";
+
+/// Refuses an inline entry whose bytes are not a raw Arrow IPC stream.
+/// `cayenne_inlined_data` has no column for an entry's encoding, so every
+/// reader of this metastore takes `data_ipc` for a raw stream; storing any
+/// other encoding here would leave rows no reader could decode.
+fn ensure_raw_inline_entries<'a>(
+    entries: impl IntoIterator<Item = &'a InlinedData>,
+) -> CatalogResult<()> {
+    for entry in entries {
+        if entry.encoding != crate::inline_payload::Encoding::ArrowIpc {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "An inline entry of table {} is encoded as {:?}, and the SQLite metastore stores only raw Arrow IPC streams",
+                    entry.table_id, entry.encoding
+                ),
+            });
+        }
+    }
+    Ok(())
+}
 
 /// The one statement that appends a row to `cayenne_inlined_data`. Shared by
 /// every inline write path so the column list and parameter order cannot drift
@@ -10149,6 +10178,7 @@ mod tests {
                 table_id: table_id.clone(),
                 partition_key: None,
                 data_ipc: vec![1, 2, 3],
+                encoding: crate::inline_payload::Encoding::ArrowIpc,
                 record_count: 1,
                 sequence_number: 1,
                 created_at: String::new(),
@@ -10177,6 +10207,7 @@ mod tests {
                     table_id: table_id.clone(),
                     partition_key: None,
                     data_ipc: vec![9, 9, 9],
+                    encoding: crate::inline_payload::Encoding::ArrowIpc,
                     record_count: 1,
                     sequence_number: 1,
                     created_at: String::new(),
@@ -12415,6 +12446,7 @@ mod tests {
                 table_id: table_id.clone(),
                 partition_key: None,
                 data_ipc: vec![1, 2, 3],
+                encoding: crate::inline_payload::Encoding::ArrowIpc,
                 record_count: 3,
                 sequence_number: 1,
                 created_at: String::new(),
@@ -12515,6 +12547,7 @@ mod tests {
                 table_id: table_id.clone(),
                 partition_key: None,
                 data_ipc: vec![1, 2, 3],
+                encoding: crate::inline_payload::Encoding::ArrowIpc,
                 record_count: 1,
                 sequence_number: 0,
                 created_at: String::new(),
@@ -12586,6 +12619,7 @@ mod tests {
                 table_id: table_id.clone(),
                 partition_key: None,
                 data_ipc: vec![1, 2, 3],
+                encoding: crate::inline_payload::Encoding::ArrowIpc,
                 record_count: 3,
                 sequence_number: 1,
                 created_at: String::new(),

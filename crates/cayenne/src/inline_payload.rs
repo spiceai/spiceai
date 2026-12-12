@@ -14,33 +14,97 @@ limitations under the License.
 
 //! The stored form of an inline entry's rows ([`crate::metadata::InlinedData::data_ipc`]).
 //!
-//! An entry holds an Arrow IPC stream. From [`COMPRESS_MIN_BYTES`] up, an append
-//! stores the stream zstd-compressed, cut into independent frames of
-//! [`CHUNK_BYTES`] so they compress and decompress in parallel. The append
-//! commits the entry to the metastore inside the table's serialized write, and
-//! that commit's time grows with the entry's size; the rows the inline tier
-//! takes (log and event records, CDC deltas) are mostly text and compress
-//! several-fold.
+//! An entry holds an Arrow IPC stream, and records how its bytes are encoded
+//! ([`Encoding`]) beside them: a reader decodes by the recorded encoding and
+//! never by looking at the bytes. From [`COMPRESS_MIN_BYTES`] up, an append
+//! stores the stream zstd-compressed ([`Encoding::ArrowIpcZstdFramed`]), cut
+//! into independent frames of [`CHUNK_BYTES`] so they compress and decompress
+//! in parallel. The append commits the entry to the metastore inside the
+//! table's serialized write, and that commit's time grows with the entry's
+//! size; the rows the inline tier takes (log and event records, CDC deltas) are
+//! mostly text and compress several-fold.
 //!
 //! A compressed payload is laid out as (integers little-endian):
 //!
 //! ```text
-//! MAGIC (4) | stream length u64 | frame count u32 | frame count × (frame length u32, chunk length u32) | frames
+//! stream length u64 | frame count u32 | frame count × (frame length u32, chunk length u32) | frames
 //! ```
 //!
-//! A raw IPC stream starts with the continuation marker `0xFFFF_FFFF` (the
-//! stream format arrow-ipc writes), so [`MAGIC`] cannot be mistaken for one and
-//! every raw entry reads as it always has. Only a table in the object-native
-//! location stores compressed entries (`writes_object_native_formats`), and no
-//! release opens such a table, so no released binary meets one.
+//! Only a table in the object-native location stores compressed entries
+//! (`writes_object_native_formats`): its metastore records each entry's
+//! encoding (`InlineEncoding` in `cayenne-metastore-actions`), and an entry
+//! that records none is a raw stream. The SQLite metastore has no place to
+//! record an encoding, holds raw streams only, and refuses any other entry. No
+//! release opens a table in the object-native location, so no released binary
+//! meets a compressed entry.
 
 use std::borrow::Cow;
 
 use arrow::error::ArrowError;
+use cayenne_metastore_actions::proto::InlineEncoding;
 use rayon::prelude::*;
 
-/// Leading bytes of a compressed payload.
-pub const MAGIC: [u8; 4] = *b"CYZ\x01";
+/// How an inline entry's stored bytes are encoded. The entry records it; the
+/// bytes do not say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Encoding {
+    /// An Arrow IPC stream.
+    #[default]
+    ArrowIpc,
+    /// An Arrow IPC stream, zstd-compressed in independent frames behind a
+    /// table of their lengths (the layout in the module documentation).
+    ArrowIpcZstdFramed,
+    /// A value this build does not know, recorded by a later one. The entry's
+    /// bytes are kept as they are and [`ipc_stream`] refuses to read them.
+    Unrecognized(i32),
+}
+
+impl Encoding {
+    /// The encoding an entry's recorded `InlineEncoding` value names.
+    #[must_use]
+    pub fn from_recorded(value: i32) -> Self {
+        match InlineEncoding::try_from(value) {
+            Ok(InlineEncoding::ArrowIpc) => Self::ArrowIpc,
+            Ok(InlineEncoding::ArrowIpcZstdFramed) => Self::ArrowIpcZstdFramed,
+            Err(_) => Self::Unrecognized(value),
+        }
+    }
+
+    /// The `InlineEncoding` value an entry records for this encoding.
+    #[must_use]
+    pub fn to_recorded(self) -> i32 {
+        match self {
+            Self::ArrowIpc => InlineEncoding::ArrowIpc as i32,
+            Self::ArrowIpcZstdFramed => InlineEncoding::ArrowIpcZstdFramed as i32,
+            Self::Unrecognized(value) => value,
+        }
+    }
+}
+
+/// An inline entry's bytes as stored, with the encoding to record beside them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stored {
+    pub encoding: Encoding,
+    pub bytes: Vec<u8>,
+}
+
+impl Stored {
+    /// A raw Arrow IPC stream, stored as it is.
+    #[must_use]
+    pub fn raw(ipc: Vec<u8>) -> Self {
+        Self {
+            encoding: Encoding::ArrowIpc,
+            bytes: ipc,
+        }
+    }
+
+    fn framed(bytes: Vec<u8>) -> Self {
+        Self {
+            encoding: Encoding::ArrowIpcZstdFramed,
+            bytes,
+        }
+    }
+}
 
 /// Uncompressed bytes per zstd frame.
 const CHUNK_BYTES: usize = 256 * 1024;
@@ -53,7 +117,7 @@ pub const COMPRESS_MIN_BYTES: usize = 64 * 1024;
 /// several-fold at it, and the entry is compressed inside the serialized write.
 const ZSTD_LEVEL: i32 = 1;
 
-const HEADER_BYTES: usize = MAGIC.len() + 8 + 4;
+const HEADER_BYTES: usize = 8 + 4;
 const FRAME_ENTRY_BYTES: usize = 4 + 4;
 
 /// Whether [`compress`] would try to compress a stream of `len` bytes.
@@ -69,18 +133,21 @@ pub fn worth_compressing(len: usize) -> bool {
 /// CPU-bound: call it off the async runtime. Its frames compress in parallel on
 /// rayon's pool.
 #[must_use]
-pub fn compress(ipc: Vec<u8>) -> Vec<u8> {
+pub fn compress(ipc: Vec<u8>) -> Stored {
     if !worth_compressing(ipc.len()) {
-        return ipc;
+        return Stored::raw(ipc);
     }
     let Some(frames) = compress_frames(&ipc) else {
-        return ipc;
+        return Stored::raw(ipc);
     };
     let frames = borrowed(&frames);
     if payload_len(&frames) >= ipc.len() {
-        return ipc;
+        return Stored::raw(ipc);
     }
-    assemble(&frames).unwrap_or(ipc)
+    match assemble(&frames) {
+        Some(payload) => Stored::framed(payload),
+        None => Stored::raw(ipc),
+    }
 }
 
 /// A compressed payload of a stream in three parts, a leading part, a middle
@@ -101,8 +168,8 @@ impl PartedPayload {
     /// The stored form: what [`compress`] would store for the same stream but
     /// for where its frames are cut, which [`ipc_stream`] does not see.
     #[must_use]
-    pub fn into_payload(self) -> Vec<u8> {
-        self.payload
+    pub fn into_payload(self) -> Stored {
+        Stored::framed(self.payload)
     }
 }
 
@@ -145,11 +212,11 @@ pub fn compress_parts(lead: &[u8], middle: &[u8], trail: &[u8]) -> Option<Parted
 /// equal bytes, and unequal ones are refused rather than decompressed to compare.
 /// Returned with the length of the stream it holds.
 #[must_use]
-pub fn splice(parts: &[&PartedPayload]) -> Option<(Vec<u8>, usize)> {
+pub fn splice(parts: &[&PartedPayload]) -> Option<(Stored, usize)> {
     let tables = parts
         .iter()
         .map(|part| {
-            let (_, table) = frame_table(&part.payload).ok()??;
+            let (_, table) = frame_table(&part.payload).ok()?;
             let middle_end = table.len().checked_sub(part.trail_frames)?;
             (part.lead_frames <= middle_end).then_some((table, part.lead_frames, middle_end))
         })
@@ -167,7 +234,7 @@ pub fn splice(parts: &[&PartedPayload]) -> Option<(Vec<u8>, usize)> {
     }
     frames.extend_from_slice(trail);
     let stream_len = frames.iter().map(|(_, chunk_len)| chunk_len).sum();
-    Some((assemble(&frames)?, stream_len))
+    Some((Stored::framed(assemble(&frames)?), stream_len))
 }
 
 /// `part` cut into chunks of at most [`CHUNK_BYTES`], each compressed into a
@@ -202,7 +269,6 @@ fn assemble(frames: &[(&[u8], usize)]) -> Option<Vec<u8>> {
         u64::try_from(frames.iter().map(|(_, chunk_len)| chunk_len).sum::<usize>()).ok()?;
     let frame_count = u32::try_from(frames.len()).ok()?;
     let mut out = Vec::with_capacity(payload_len(frames));
-    out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&stream_len.to_le_bytes());
     out.extend_from_slice(&frame_count.to_le_bytes());
     for (frame, chunk_len) in frames {
@@ -215,19 +281,23 @@ fn assemble(frames: &[(&[u8], usize)]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The IPC stream a stored payload holds: `payload` itself when it is a raw
-/// stream, or decompressed when it is a compressed one.
+/// The IPC stream a stored payload holds, read as the `encoding` its entry
+/// records: `payload` itself for a raw stream, or decompressed for a compressed
+/// one. The bytes are never inspected to choose between the two.
 ///
 /// CPU-bound for a compressed payload, whose frames decompress in parallel on
 /// rayon's pool.
 ///
 /// # Errors
 ///
-/// Returns an error when a compressed payload is truncated or inconsistent, or
-/// a frame does not decompress to the length its table records.
-pub fn ipc_stream(payload: &[u8]) -> Result<Cow<'_, [u8]>, ArrowError> {
-    let Some((stream_len, frames)) = frame_table(payload)? else {
-        return Ok(Cow::Borrowed(payload));
+/// Returns an error when a compressed payload is truncated or inconsistent, a
+/// frame does not decompress to the length its table records, or the entry
+/// records an encoding this build does not know.
+pub fn ipc_stream(encoding: Encoding, payload: &[u8]) -> Result<Cow<'_, [u8]>, ArrowError> {
+    let (stream_len, frames) = match encoding {
+        Encoding::ArrowIpc => return Ok(Cow::Borrowed(payload)),
+        Encoding::ArrowIpcZstdFramed => frame_table(payload)?,
+        Encoding::Unrecognized(value) => return Err(unrecognized(value)),
     };
     let mut stream = vec![0_u8; stream_len];
     let mut targets = Vec::with_capacity(frames.len());
@@ -254,12 +324,9 @@ pub fn ipc_stream(payload: &[u8]) -> Result<Cow<'_, [u8]>, ArrowError> {
 /// decompresses to.
 type FrameTable<'a> = Vec<(&'a [u8], usize)>;
 
-/// A compressed payload's stream length and frames, or `None` for a raw stream.
-fn frame_table(payload: &[u8]) -> Result<Option<(usize, FrameTable<'_>)>, ArrowError> {
-    let Some(rest) = payload.strip_prefix(&MAGIC) else {
-        return Ok(None);
-    };
-    let (stream_len, rest) = rest
+/// A compressed payload's stream length and frames.
+fn frame_table(payload: &[u8]) -> Result<(usize, FrameTable<'_>), ArrowError> {
+    let (stream_len, rest) = payload
         .split_first_chunk::<8>()
         .ok_or_else(|| corrupt("its header is truncated"))?;
     let (frame_count, rest) = rest
@@ -304,7 +371,14 @@ fn frame_table(payload: &[u8]) -> Result<Option<(usize, FrameTable<'_>)>, ArrowE
             "its chunk lengths do not add up to its stream length",
         ));
     }
-    Ok(Some((stream_len, frames)))
+    Ok((stream_len, frames))
+}
+
+/// The error for an entry whose recorded encoding this build does not know.
+fn unrecognized(value: i32) -> ArrowError {
+    ArrowError::IpcError(format!(
+        "The inline entry's stored rows use encoding {value}, which this version of Spice does not read: a later version wrote them. Upgrade Spice to that version, and do not delete the acceleration data"
+    ))
 }
 
 fn corrupt(what: &str) -> ArrowError {
@@ -337,7 +411,7 @@ mod tests {
     }
 
     fn header_with(stream_len: u64, frames: &[(u32, u32)]) -> Vec<u8> {
-        let mut out = MAGIC.to_vec();
+        let mut out = Vec::new();
         out.extend_from_slice(&stream_len.to_le_bytes());
         out.extend_from_slice(
             &u32::try_from(frames.len())
@@ -362,16 +436,17 @@ mod tests {
         ] {
             let stream = compressible(len);
             let stored = compress(stream.clone());
-            assert!(
-                stored.starts_with(&MAGIC),
+            assert_eq!(
+                stored.encoding,
+                Encoding::ArrowIpcZstdFramed,
                 "a {len}-byte compressible stream is stored compressed"
             );
             assert!(
-                stored.len() < stream.len() / 4,
+                stored.bytes.len() < stream.len() / 4,
                 "{len} bytes stored as {}",
-                stored.len()
+                stored.bytes.len()
             );
-            let read = ipc_stream(&stored).expect("decompress");
+            let read = ipc_stream(stored.encoding, &stored.bytes).expect("decompress");
             assert!(matches!(read, Cow::Owned(_)));
             assert_eq!(
                 read.as_ref(),
@@ -418,8 +493,13 @@ mod tests {
         let parted = compress_parts(&lead, middle, &trail).expect("compressible parts");
         let joined = [lead.as_slice(), middle, &trail].concat();
         let payload = parted.into_payload();
-        assert!(payload.starts_with(&MAGIC));
-        assert_eq!(ipc_stream(&payload).expect("decompress").as_ref(), joined);
+        assert_eq!(payload.encoding, Encoding::ArrowIpcZstdFramed);
+        assert_eq!(
+            ipc_stream(payload.encoding, &payload.bytes)
+                .expect("decompress")
+                .as_ref(),
+            joined
+        );
     }
 
     #[test]
@@ -439,7 +519,9 @@ mod tests {
             expected.extend_from_slice(&trail);
             assert_eq!(stream_len, expected.len(), "seed {seed}: stream length");
             assert_eq!(
-                ipc_stream(&payload).expect("decompress").as_ref(),
+                ipc_stream(payload.encoding, &payload.bytes)
+                    .expect("decompress")
+                    .as_ref(),
                 expected,
                 "seed {seed}: {} middles",
                 middles.len()
@@ -473,42 +555,150 @@ mod tests {
     #[test]
     fn short_and_incompressible_streams_are_stored_raw() {
         let short = compressible(COMPRESS_MIN_BYTES - 1);
-        assert_eq!(compress(short.clone()), short);
+        assert_eq!(compress(short.clone()), Stored::raw(short));
         let random = incompressible(2 * CHUNK_BYTES + 5);
-        assert_eq!(compress(random.clone()), random);
+        assert_eq!(compress(random.clone()), Stored::raw(random));
+    }
+
+    /// A build from before the `encoding` field reads every entry as an Arrow
+    /// IPC stream. Given a compressed payload it gets an error and no rows: the
+    /// payload begins with its stream's length, which such a reader takes for
+    /// the length of the stream's first message, and a compressed payload is
+    /// always shorter than its stream.
+    #[test]
+    fn a_reader_of_raw_streams_gets_an_error_from_a_compressed_payload() {
+        use arrow::array::{RecordBatch, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::ipc::reader::StreamReader;
+        use arrow::ipc::writer::StreamWriter;
+        use std::sync::Arc;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("line", DataType::Utf8, false)]));
+        let lines: Vec<String> = (0..4_000)
+            .map(|i| format!("2026-12-05T04:10:00Z INFO checkout-service request {i} completed"))
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(lines))],
+        )
+        .expect("batch");
+        let mut ipc = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut ipc, &schema).expect("writer");
+            writer.write(&batch).expect("write");
+            writer.finish().expect("finish");
+        }
+        let stream_len = ipc.len();
+        let rows: usize = StreamReader::try_new(std::io::Cursor::new(&ipc), None)
+            .expect("precondition: the stream opens")
+            .map(|batch| batch.expect("precondition: the stream reads").num_rows())
+            .sum();
+        assert_eq!(rows, 4_000, "precondition: the raw stream holds the rows");
+
+        let stored = compress(ipc);
+        assert_eq!(stored.encoding, Encoding::ArrowIpcZstdFramed);
+        let error = match StreamReader::try_new(std::io::Cursor::new(&stored.bytes), None) {
+            Ok(_) => panic!("a compressed payload opened as an IPC stream"),
+            Err(error) => error.to_string(),
+        };
+        // The reader asked for `stream_len` bytes of message and found fewer.
+        assert_eq!(error, "Io error: failed to fill whole buffer");
+        assert!(stored.bytes.len() < stream_len);
     }
 
     #[test]
     fn raw_ipc_stream_reads_back_borrowed() {
         let mut raw = vec![0xFF_u8; 4];
         raw.extend_from_slice(&compressible(1000));
-        let read = ipc_stream(&raw).expect("raw stream");
+        let read = ipc_stream(Encoding::ArrowIpc, &raw).expect("raw stream");
         assert!(matches!(read, Cow::Borrowed(_)));
         assert_eq!(read.as_ref(), raw.as_slice());
+    }
+
+    /// The recorded encoding alone decides how an entry's bytes are read. Bytes
+    /// that would pass for the other encoding are not reinterpreted: a
+    /// compressed payload recorded as a raw stream comes back as its stored
+    /// bytes, and a raw stream recorded as compressed is an error, whatever
+    /// either begins with.
+    #[test]
+    fn an_entry_is_read_by_its_recorded_encoding_never_by_its_bytes() {
+        let stream = compressible(2 * CHUNK_BYTES);
+        let framed = compress(stream.clone());
+        assert_eq!(framed.encoding, Encoding::ArrowIpcZstdFramed);
+        let as_raw = ipc_stream(Encoding::ArrowIpc, &framed.bytes).expect("read as recorded");
+        assert!(matches!(as_raw, Cow::Borrowed(_)));
+        assert_eq!(as_raw.as_ref(), framed.bytes.as_slice());
+
+        // A raw stream whose first bytes are a plausible compressed header: a
+        // 16-byte stream length, one frame.
+        let mut raw = 16_u64.to_le_bytes().to_vec();
+        raw.extend_from_slice(&1_u32.to_le_bytes());
+        raw.extend_from_slice(&compressible(64));
+        let read = ipc_stream(Encoding::ArrowIpc, &raw).expect("read as recorded");
+        assert_eq!(read.as_ref(), raw.as_slice());
+        let error = ipc_stream(Encoding::ArrowIpcZstdFramed, &stream)
+            .expect_err("a raw stream recorded as compressed")
+            .to_string();
+        assert!(
+            error.starts_with("Ipc error: The inline entry's stored rows are corrupt: "),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn recorded_values_map_to_encodings_and_back() {
+        assert_eq!(Encoding::default(), Encoding::ArrowIpc);
+        for (value, encoding) in [
+            (0, Encoding::ArrowIpc),
+            (1, Encoding::ArrowIpcZstdFramed),
+            (2, Encoding::Unrecognized(2)),
+            (-1, Encoding::Unrecognized(-1)),
+            (i32::MAX, Encoding::Unrecognized(i32::MAX)),
+        ] {
+            assert_eq!(Encoding::from_recorded(value), encoding);
+            assert_eq!(encoding.to_recorded(), value);
+        }
+    }
+
+    #[test]
+    fn an_unrecognized_encoding_is_refused_with_its_value() {
+        let stored = compress(compressible(2 * CHUNK_BYTES));
+        for bytes in [stored.bytes.as_slice(), b"", &[0xFF; 16]] {
+            let error = ipc_stream(Encoding::Unrecognized(7), bytes)
+                .expect_err("an encoding this build does not know")
+                .to_string();
+            assert_eq!(
+                error,
+                "Ipc error: The inline entry's stored rows use encoding 7, which this version of Spice does not read: a later version wrote them. Upgrade Spice to that version, and do not delete the acceleration data"
+            );
+        }
     }
 
     #[test]
     fn corrupt_payloads_are_errors() {
         let stored = compress(compressible(2 * CHUNK_BYTES + 3));
+        assert_eq!(stored.encoding, Encoding::ArrowIpcZstdFramed);
+        let stored = stored.bytes;
         let frame_count = usize::try_from(u32::from_le_bytes(
-            stored[12..16].try_into().expect("frame count bytes"),
+            stored[8..12].try_into().expect("frame count bytes"),
         ))
         .expect("frame count");
         let frames_start = HEADER_BYTES + frame_count * FRAME_ENTRY_BYTES;
         let message = |payload: &[u8]| {
-            ipc_stream(payload)
+            ipc_stream(Encoding::ArrowIpcZstdFramed, payload)
                 .expect_err("corrupt payload")
                 .to_string()
         };
 
-        assert!(message(&MAGIC).contains("its header is truncated"));
+        assert!(message(&[]).contains("its header is truncated"));
+        assert!(message(&stored[..HEADER_BYTES - 1]).contains("its header is truncated"));
         assert!(message(&stored[..HEADER_BYTES + 3]).contains("its frame table is truncated"));
         assert!(message(&stored[..stored.len() - 1]).contains("a frame is truncated"));
         let mut trailing = stored.clone();
         trailing.push(0);
         assert!(message(&trailing).contains("bytes follow its last frame"));
         let mut wrong_len = stored.clone();
-        wrong_len[4..12].copy_from_slice(&1_u64.to_le_bytes());
+        wrong_len[..8].copy_from_slice(&1_u64.to_le_bytes());
         assert!(message(&wrong_len).contains("do not add up to its stream length"));
         let mut garbled = stored;
         garbled[frames_start..frames_start + 8].copy_from_slice(&[0xAB; 8]);

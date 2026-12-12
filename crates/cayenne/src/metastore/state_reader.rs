@@ -449,6 +449,7 @@ impl DatasetStateReader {
                 table_id: table_id.to_string(),
                 partition_key: r.partition_key.clone(),
                 data_ipc: r.raw_payload.to_vec(),
+                encoding: crate::inline_payload::Encoding::from_recorded(r.encoding),
                 record_count: r.count,
                 sequence_number: r.seq,
                 created_at: r.created_at.clone(),

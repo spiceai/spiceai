@@ -93,6 +93,10 @@ pub struct Inlined {
     pub payload: ObjRef,
     /// Original inline bytes, retained so checkpoints can replay the row.
     pub raw_payload: Arc<[u8]>,
+    /// How `raw_payload` is encoded: the entry's recorded
+    /// [`crate::proto::InlineEncoding`] value, kept as recorded so a checkpoint
+    /// replays a value this build does not know.
+    pub encoding: i32,
     pub count: i64,
     pub seq: i64,
     pub created_at: String,
@@ -979,6 +983,7 @@ impl DatasetState {
                         partition_key: a.partition_key.clone(),
                         payload: ObjRef::of(&a.payload),
                         raw_payload: a.payload.as_slice().into(),
+                        encoding: a.encoding,
                         created_at: a.created_at.clone(),
                         count: a.count,
                         seq: a.seq,
@@ -998,6 +1003,7 @@ impl DatasetState {
                 if let Some(row) = table.inlined_data.get_mut(&a.id) {
                     row.payload = ObjRef::of(&a.payload);
                     row.raw_payload = a.payload.as_slice().into();
+                    row.encoding = a.encoding;
                     row.count = a.count;
                 }
             }
@@ -1602,6 +1608,89 @@ mod tests {
 
     fn refused_as(outcome: &Result<()>, expected: &str) -> bool {
         matches!(outcome, Err(ApplyError::Guard { guard, .. }) if guard == expected)
+    }
+
+    /// An inline row keeps the encoding its entry records, as a number: an
+    /// entry that records none is a raw stream (0), a value this build does not
+    /// know is kept as recorded, and an update replaces the row's encoding
+    /// together with its payload. A checkpoint replays the same rows.
+    #[test]
+    fn an_inline_row_keeps_its_recorded_encoding_and_an_update_replaces_it() {
+        use crate::proto::{InlineEncoding, InlinedData, UpdateInlinedData};
+        let add = |id: &str, payload: &[u8], encoding: i32| {
+            Action::new(Kind::AddInlinedData(InlinedData {
+                table_id: "t".into(),
+                id: id.into(),
+                payload: payload.to_vec(),
+                count: 1,
+                seq: 1,
+                encoding,
+                ..InlinedData::default()
+            }))
+        };
+        let mut state = DatasetState::default();
+        state.apply(&one(create_at("t"))).expect("create");
+        state
+            .apply(&one(add(
+                "unstated",
+                b"raw",
+                InlinedData::default().encoding,
+            )))
+            .expect("an entry that records no encoding");
+        state
+            .apply(&one(add(
+                "framed",
+                b"frames",
+                InlineEncoding::ArrowIpcZstdFramed as i32,
+            )))
+            .expect("a compressed entry");
+        state
+            .apply(&one(add("later", b"bytes", 7)))
+            .expect("an entry of an encoding this build does not know");
+        let encodings = |state: &DatasetState| -> Vec<(String, i32, Vec<u8>)> {
+            state.tables["t"]
+                .inlined_data
+                .iter()
+                .map(|(id, row)| (id.clone(), row.encoding, row.raw_payload.to_vec()))
+                .collect()
+        };
+        assert_eq!(
+            encodings(&state),
+            vec![
+                ("framed".to_string(), 1, b"frames".to_vec()),
+                ("later".to_string(), 7, b"bytes".to_vec()),
+                ("unstated".to_string(), 0, b"raw".to_vec()),
+            ]
+        );
+
+        // A rewrite of the compressed entry stores a raw stream.
+        state
+            .apply(&one(Action::new(Kind::UpdateInlinedData(
+                UpdateInlinedData {
+                    table_id: "t".into(),
+                    id: "framed".into(),
+                    payload: b"rewritten".to_vec(),
+                    count: 1,
+                    require_present: true,
+                    encoding: InlineEncoding::ArrowIpc as i32,
+                },
+            ))))
+            .expect("rewrite the compressed entry");
+        let after = vec![
+            ("framed".to_string(), 0, b"rewritten".to_vec()),
+            ("later".to_string(), 7, b"bytes".to_vec()),
+            ("unstated".to_string(), 0, b"raw".to_vec()),
+        ];
+        assert_eq!(encodings(&state), after);
+
+        // A checkpoint, through the wire format as a reader replays it, rebuilds
+        // the same rows, encodings included.
+        let checkpoint = crate::checkpoint::state_as_record(&state.tables["t"], "t");
+        let bytes = prost::Message::encode_to_vec(&checkpoint);
+        let checkpoint = <Record as prost::Message>::decode(bytes.as_slice()).expect("decodes");
+        let mut rebuilt = DatasetState::default();
+        rebuilt.apply(&checkpoint).expect("replay the checkpoint");
+        assert_eq!(encodings(&rebuilt), after);
     }
 
     /// Every file that leaves the live set is retired by the record that takes

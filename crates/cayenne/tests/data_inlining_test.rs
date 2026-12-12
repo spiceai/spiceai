@@ -59,6 +59,14 @@ fn test_large_inline_entry_is_stored_compressed_object_native() -> Result<(), St
         test_large_inline_entry_is_stored_compressed,
     )
 }
+
+#[test]
+fn test_unknown_inline_encoding_is_refused_and_kept_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        test_unknown_inline_encoding_is_refused_and_kept,
+    )
+}
 test_on_data_store!(test_roundtrip_exceeds_byte_threshold);
 test_on_data_store!(test_pk_upsert_inline_mutation);
 test_on_data_store!(test_pk_delete_inline_mutation);
@@ -165,6 +173,7 @@ async fn test_inlined_data_crud(
             table_id: table_id.clone(),
             partition_key: None,
             data_ipc: ipc_buf,
+            encoding: cayenne::inline_payload::Encoding::ArrowIpc,
             record_count: 3,
             sequence_number: 0,
             created_at: String::new(),
@@ -815,7 +824,7 @@ async fn test_inline_writer_fallback_preserves_buffered_and_remaining_batches(
 /// test cannot call it; this is the same `StreamReader` round-trip, over the IPC
 /// stream the crate's own decoder takes out of the payload.
 fn inline_entry_batches(entry: &cayenne::metadata::InlinedData) -> Vec<RecordBatch> {
-    let stream = cayenne::inline_payload::ipc_stream(&entry.data_ipc)
+    let stream = cayenne::inline_payload::ipc_stream(entry.encoding, &entry.data_ipc)
         .expect("inline entry payload is not readable");
     arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(stream.as_ref()), None)
         .expect("inline entry is not a readable IPC stream")
@@ -1299,9 +1308,10 @@ async fn test_large_inline_entry_is_stored_compressed(
     );
     let stored = &entries[0].data_ipc;
     if matches!(fixture.backend_type, common::BackendType::ObjectNative) {
-        assert!(
-            stored.starts_with(&cayenne::inline_payload::MAGIC),
-            "a {}-byte stream must be stored compressed",
+        assert_eq!(
+            entries[0].encoding,
+            cayenne::inline_payload::Encoding::ArrowIpcZstdFramed,
+            "a {}-byte stream must be stored compressed, and the entry must record it",
             raw_stream.len()
         );
         assert!(
@@ -1311,9 +1321,13 @@ async fn test_large_inline_entry_is_stored_compressed(
             stored.len()
         );
     } else {
-        // An Arrow IPC stream opens with the continuation marker.
-        assert!(
-            stored.starts_with(&[0xFF, 0xFF, 0xFF, 0xFF]),
+        assert_eq!(
+            entries[0].encoding,
+            cayenne::inline_payload::Encoding::ArrowIpc
+        );
+        assert_eq!(
+            stored,
+            &raw_stream,
             "the SQLite metastore stores a {}-byte stream raw",
             raw_stream.len()
         );
@@ -1359,6 +1373,109 @@ async fn test_large_inline_entry_is_stored_compressed(
         ROWS,
         "the rows are still inline after the reopen"
     );
+    Ok(())
+}
+
+/// An inline entry whose recorded encoding this build does not know, as a later
+/// build would write, is never read as no rows and never dropped: a read of
+/// the table and a flush of its inline rows fail with the error that says to
+/// upgrade, and the entry stays stored with the bytes and the encoding it
+/// recorded, through both failures and a reopen.
+async fn test_unknown_inline_encoding_is_refused_and_kept(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const REFUSAL: &str = "The inline entry's stored rows use encoding 7, which this version of Spice does not read: a later version wrote them. Upgrade Spice to that version, and do not delete the acceleration data";
+    const LATER_BYTES: &[u8] = b"rows in an encoding of a later build";
+    let later = cayenne::inline_payload::Encoding::Unrecognized(7);
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let (table, _ctx) = create_table(&fixture, "rt_later_encoding", Arc::clone(&schema)).await?;
+    let table_id = fixture
+        .catalog
+        .get_table("rt_later_encoding")
+        .await?
+        .table_id;
+    common::insert_batch(
+        &table,
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1_i64]))],
+        )?,
+    )
+    .await?;
+    drop(table);
+    fixture
+        .catalog
+        .add_inlined_data(cayenne::InlinedData {
+            inlined_id: String::new(),
+            table_id: table_id.clone(),
+            partition_key: None,
+            data_ipc: LATER_BYTES.to_vec(),
+            encoding: later,
+            record_count: 2,
+            sequence_number: 0,
+            created_at: String::new(),
+        })
+        .await?;
+
+    let stored_as_recorded = || async {
+        let entries = fixture.catalog.get_inlined_data(&table_id).await?;
+        let kept: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.encoding == later)
+            .map(|entry| (entry.data_ipc.clone(), entry.record_count))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![(LATER_BYTES.to_vec(), 2)],
+            "the entry keeps its bytes, its row count and its encoding"
+        );
+        assert_eq!(entries.len(), 2, "beside the readable entry");
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    stored_as_recorded().await?;
+
+    for attempt in ["first open", "reopen"] {
+        let ctx = SessionContext::new();
+        let reopened = Arc::new(
+            fixture
+                .data_store
+                .open(
+                    Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                    ctx.runtime_env(),
+                    "rt_later_encoding",
+                )
+                .await?,
+        );
+        ctx.register_table(
+            "rt_later_encoding",
+            Arc::clone(&reopened) as Arc<dyn TableProvider>,
+        )?;
+        let read = ctx
+            .sql("SELECT id FROM rt_later_encoding")
+            .await?
+            .collect()
+            .await;
+        let error = match read {
+            Ok(batches) => {
+                return Err(format!(
+                    "{attempt}: the read returned {} rows instead of refusing the entry",
+                    batches.iter().map(RecordBatch::num_rows).sum::<usize>()
+                )
+                .into());
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains(REFUSAL), "{attempt}: read error: {error}");
+
+        let flush = reopened.checkpoint_inlined_data().await;
+        let Err(error) = flush else {
+            return Err(format!("{attempt}: the flush of the inline rows succeeded").into());
+        };
+        let error = error.to_string();
+        assert!(error.contains(REFUSAL), "{attempt}: flush error: {error}");
+        stored_as_recorded().await?;
+    }
     Ok(())
 }
 

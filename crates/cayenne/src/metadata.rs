@@ -2581,8 +2581,13 @@ pub struct InlinedData {
     pub table_id: String,
     /// Partition key (for partitioned tables), `None` for non-partitioned
     pub partition_key: Option<String>,
-    /// Arrow IPC serialized `RecordBatch`
+    /// The entry's rows as stored: an Arrow IPC stream in the form
+    /// [`Self::encoding`] names. Read it with
+    /// [`crate::inline_payload::ipc_stream`].
     pub data_ipc: Vec<u8>,
+    /// How `data_ipc` is encoded. The metastore records it with the entry; the
+    /// SQLite metastore holds only [`crate::inline_payload::Encoding::ArrowIpc`].
+    pub encoding: crate::inline_payload::Encoding,
     /// Number of rows in this batch
     pub record_count: i64,
     /// Sequence number when this data was inlined
@@ -2728,14 +2733,15 @@ impl InlinedData {
     pub(crate) fn pending_catalog_insert(
         table_id: String,
         partition_key: Option<String>,
-        data_ipc: Vec<u8>,
+        stored: crate::inline_payload::Stored,
         record_count: i64,
     ) -> Self {
         Self {
             inlined_id: String::new(),
             table_id,
             partition_key,
-            data_ipc,
+            data_ipc: stored.bytes,
+            encoding: stored.encoding,
             record_count,
             sequence_number: 0,
             created_at: String::new(),
