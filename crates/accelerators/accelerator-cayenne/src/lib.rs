@@ -3821,6 +3821,7 @@ impl CayenneAccelerator {
         // goes through the durable local object store, so local and S3 run one code
         // path. With the flag off, local tables keep today's file I/O.
         let local_through_store = !memory_mode && Self::vnext_enabled(source)?;
+        let placed = placement.is_some();
         let new_in_location = placement.as_ref().is_some_and(|placement| placement.new);
         let mut disk_cache = None;
         let configured_data_dir = dir_path;
@@ -3868,7 +3869,7 @@ impl CayenneAccelerator {
             );
         }
 
-        let table_options = CreateTableOptions {
+        let mut table_options = CreateTableOptions {
             table_name: table_name.to_string(),
             schema: Arc::<arrow_schema::Schema>::clone(&schema),
             primary_key: primary_keys,
@@ -3877,6 +3878,48 @@ impl CayenneAccelerator {
             partition_column: None, // Non-partitioned table
             vortex_config,
         };
+
+        let native_text = if placed
+            && table_options.base_path.starts_with("file://")
+            && layout == PartitionLayout::Unpartitioned
+            && !source.allows_write()
+            && acceleration
+                .and_then(|config| config.refresh_mode)
+                .unwrap_or(RefreshMode::Full)
+                == RefreshMode::Full
+            && !table_options.vortex_config.cold_tier_enabled()
+        {
+            let app = source.app();
+            app.datasets
+                .iter()
+                .find(|dataset| dataset.name == source.name().to_string())
+                .filter(|dataset| dataset.full_text_search.is_none())
+                .and_then(|dataset| {
+                    let mut fields = dataset.columns.iter().filter(|column| {
+                        column
+                            .full_text_search
+                            .as_ref()
+                            .is_some_and(|config| config.enabled)
+                    });
+                    let field = fields.next()?;
+                    (fields.next().is_none()
+                        && field
+                            .full_text_search
+                            .as_ref()
+                            .is_some_and(|config| config.engine.is_none()))
+                    .then(|| {
+                        cayenne::full_text_index::FullTextWrite::for_local_search(
+                            field.name.clone(),
+                        )
+                    })
+                })
+        } else {
+            None
+        };
+        if native_text.is_some() {
+            table_options.vortex_config.inline_max_rows = 0;
+            table_options.vortex_config.inline_max_bytes = 0;
+        }
 
         // Create shared Cayenne context with the runtime's RuntimeEnv
         let context = cayenne::CayenneContext::new(
@@ -3911,6 +3954,9 @@ impl CayenneAccelerator {
             .with_scan_view_reuse(scan_view_reuse)
             .with_secondary_indexes(secondary_index_columns(source))
             .with_schema_indexes(&schema);
+        if let Some(index) = native_text {
+            builder = builder.with_full_text_write(index);
+        }
         if layout == PartitionLayout::FileTags {
             builder = builder.with_partition_key(partition_key_fields(source, partition_by)?);
         }
@@ -6006,6 +6052,15 @@ impl DataAccelerator for CayenneAccelerator {
             }
             // Wrap in PolyTableProvider for proper deletion/retention support.
             // Cayenne resolves the keys every write repeats per `on_conflict` itself.
+            let native_text = cayenne_table.local_text_search_column().map(|column| {
+                let provider = Arc::clone(&cayenne_table);
+                Arc::new(search::index::native_text::NativeTextIndex::new(
+                    column.to_owned(),
+                    move |query, limit, include_score| {
+                        provider.local_text_search(query, limit, include_score)
+                    },
+                )) as Arc<dyn Index + Send + Sync>
+            });
             let write_provider: Arc<dyn TableProvider> = cayenne_table;
 
             let mut schema_metadata = HashMap::new();
@@ -6021,12 +6076,20 @@ impl DataAccelerator for CayenneAccelerator {
             ))
             .into_table() as Arc<dyn TableProvider>;
 
-            Ok(wrap_with_native_vector_indexes(
+            let table_provider = wrap_with_native_vector_indexes(
                 table_provider,
                 &arrow_schema,
                 &table_name,
                 &stored_primary_keys,
-            ))
+            );
+            Ok(if let Some(index) = native_text {
+                spice_table::SpiceTable::over(
+                    Arc::new(IndexLayer::with_indexes(vec![index])),
+                    table_provider,
+                ) as Arc<dyn TableProvider>
+            } else {
+                table_provider
+            })
         }
     }
 

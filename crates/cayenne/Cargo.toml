@@ -9,6 +9,7 @@ version.workspace = true
 autotests = false
 
 [dependencies]
+tantivy.workspace = true
 blake3 = { workspace = true }
 object_store_occ = { path = "../object_store_occ" }
 prost.workspace = true
@@ -124,7 +125,6 @@ result-correctness-duckdb = []
 result-correctness-chdb = ["dep:chdb-rust"]
 
 [dev-dependencies]
-tantivy.workspace = true
 # Steps the model's transactions traces for the object-native catalog's replay.
 cayenne-metastore-model = { path = "../cayenne-metastore-model" }
 object_store_sim = { path = "../object_store_sim" }

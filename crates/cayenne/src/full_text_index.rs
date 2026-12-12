@@ -56,7 +56,31 @@ pub struct FullTextWrite {
     analyze: Arc<Analyzer>,
 }
 
+pub(crate) const SIMPLE_ANALYZER: &str = "tantivy-simple-lowercase-v1";
+
+pub(crate) fn demo_analyzer() -> tantivy::tokenizer::TextAnalyzer {
+    use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer};
+    TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(LowerCaser)
+        .build()
+}
+
 impl FullTextWrite {
+    /// Index text with the analyzer used by the local native search demo.
+    #[must_use]
+    pub fn for_local_search(column: String) -> Self {
+        use tantivy::tokenizer::TokenStream;
+        Self::new(column, SIMPLE_ANALYZER.to_owned(), |text, emit| {
+            let mut analyzer = demo_analyzer();
+            let mut tokens = analyzer.token_stream(text);
+            while tokens.advance() {
+                let token = tokens.token();
+                emit(&token.text, token.position as u64)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Describe the indexed column and the analyzer used for every row.
     ///
     /// An analyzer emits each normalized term and its row-relative position.

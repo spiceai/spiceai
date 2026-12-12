@@ -453,6 +453,26 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
             )));
         };
 
+        if let Some((indexes, _)) = self
+            .explorer
+            .find_index::<search::index::native_text::NativeTextIndex>(&table_provider)
+            && let [index] = indexes.as_slice()
+        {
+            if let Some(error) = self.explorer.not_ready_error(&table_provider) {
+                return Err(error);
+            }
+            if let Some(column) = args.column.as_deref()
+                && column != index.column()
+            {
+                return Err(DataFusionError::Plan(format!(
+                    "Table '{}' has a native text index on '{}', but the query requested '{column}'.",
+                    args.tbl,
+                    index.column()
+                )));
+            }
+            return index.query(&args.query, args.limit, args.include_score.unwrap_or(true));
+        }
+
         // Phase 0: compound (write-through) full-text index — a warm Tantivy primary paired
         // with an external Elasticsearch secondary. For single-column FTS datasets with an
         // external store, only the compound is registered, so this arm must precede the
