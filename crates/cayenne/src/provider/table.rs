@@ -44270,6 +44270,12 @@ impl CayenneTableProvider {
         if ipc_bytes.len() > inline_max_bytes {
             return Ok(None);
         }
+        // The writer view of an open scope reloads every inline tombstone; the staged path does not.
+        if self.scope_has_unpublished_changes()
+            && (!deleted_inlined_pk_i64.is_empty() || !deleted_inlined_row_keys.is_empty())
+        {
+            return Ok(None);
+        }
 
         // --- Past this point, inlining WILL proceed (all size checks passed). ---
 

@@ -1089,3 +1089,102 @@ async fn test_concurrent_upsert_scan_no_duplicate_pk_inline_on_data_store() -> T
     })
     .await
 }
+
+// =============================================================================
+// A small upsert that supersedes an inline row, in a same-record scope that
+// already holds an unpublished write of the table, is staged instead of inlined
+// (the writer view of an open scope reloads every inline tombstone).
+// =============================================================================
+
+async fn test_scope_with_unpublished_change_stages_inline_supersede_impl(
+    fixture: TestFixture,
+) -> TestResult<()> {
+    let name = "scope_stage_supersede";
+    let (table, ctx) = setup_table(&fixture, name, simple_schema(), vec!["id".into()]).await?;
+    let write = |rows: Vec<(i64, i64)>| {
+        let schema = simple_schema();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("valid batch");
+        let stream: datafusion::execution::SendableRecordBatchStream = Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                schema,
+                futures::stream::iter([Ok(batch)]),
+            ),
+        );
+        stream
+    };
+
+    // Outside any scope: two inline rows, published at once.
+    let first = table
+        .write_cdc_append_stream(write(vec![(1, 10), (2, 20)]), &ctx.task_ctx())
+        .await?;
+    first.finish().await?;
+
+    let (result, after_commit) = cayenne::catalog::with_same_record_commits(async {
+        // An unpublished inline write of the scope, then an upsert of inline row 1.
+        let a = table
+            .write_cdc_append_stream(write(vec![(3, 30)]), &ctx.task_ctx())
+            .await?;
+        a.finish().await?;
+        let b = table
+            .write_cdc_append_stream(write(vec![(1, 11)]), &ctx.task_ctx())
+            .await?;
+        // An inlined write completes at once; a staged one has a finalize left.
+        let staged = b.has_pending_finalize();
+        b.finish().await?;
+        TestResult::Ok(staged)
+    })
+    .await;
+    let superseding_write_staged = result?;
+    table.catalog().commit_pending_for(table.table_id()).await?;
+    after_commit.run().await;
+
+    let rows: Vec<i64> = {
+        let df = ctx
+            .sql(&format!("SELECT id, value FROM {name} ORDER BY id"))
+            .await?;
+        let mut out = Vec::new();
+        for b in df.collect().await? {
+            let ids = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id");
+            let vals = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("value");
+            out.extend((0..b.num_rows()).flat_map(|i| [ids.value(i), vals.value(i)]));
+        }
+        out
+    };
+    assert_eq!(
+        rows,
+        vec![1, 11, 2, 20, 3, 30],
+        "final rows (id, value pairs)"
+    );
+    assert!(
+        superseding_write_staged,
+        "the superseding upsert is staged, not inlined"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_scope_with_unpublished_change_stages_inline_supersede() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        test_scope_with_unpublished_change_stages_inline_supersede_impl,
+    )
+}
