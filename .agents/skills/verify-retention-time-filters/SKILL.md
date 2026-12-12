@@ -67,7 +67,7 @@ SPICED=/path/to/spiced .agents/skills/verify-retention-time-filters/run.sh
 | `SPICED` | `spiced` | binary under test |
 | `PY` | `python3` | interpreter with `pyarrow` |
 | `HP` / `FP` | `18190` / `50161` | HTTP / Flight ports (metrics at `HP+1000`) |
-| `MODES` | `memory file` | Cayenne acceleration modes to cover (`ENGINES`, which named accelerators, is refused with exit 2) |
+| `MODES` | `memory file` | Cayenne acceleration modes to cover (a non-empty `ENGINES`, which named accelerators, is refused with exit 2) |
 | `SPICED_TZ` | `Asia/Tokyo` | `TZ` for `spiced` |
 | `KEEP` | `0` | `1` keeps the workdir with each `spiced.log`; a run that started `spiced` and did not pass (it failed or was interrupted) keeps it too |
 

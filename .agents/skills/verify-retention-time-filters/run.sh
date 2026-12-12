@@ -13,14 +13,15 @@ SPICED=${SPICED:-spiced}
 spiced_given=$SPICED
 # A bare name is looked up in PATH as execvp looks it up (an empty entry is the current
 # directory), never through a shell function of that name or bash's table of remembered
-# commands. With no PATH in the environment bash makes up its own, unexported and ending in
-# the current directory, while execvp searches only /usr/bin:/bin. A relative path is checked
+# commands. PATH is read from the environment a command gets (printenv), not the shell
+# variable: with no PATH in the environment bash makes up its own, ending in the current
+# directory, while execvp searches only /usr/bin:/bin. A relative path is checked
 # as given (dirname and basename would drop a trailing /), then made absolute with cd -P,
 # which follows each symlink before a .. after it, as the kernel does; the ./ keeps cd from
 # reading a directory named - as OLDPWD.
 case "$SPICED" in
   */*) ;;
-  *) case "$(declare -p PATH 2>/dev/null)" in "declare -"*x*) sp_rest="$PATH:" ;; *) sp_rest="/usr/bin:/bin:" ;; esac
+  *) if sp_env=$(/usr/bin/printenv PATH 2>/dev/null); then sp_rest="$sp_env:"; else sp_rest="/usr/bin:/bin:"; fi
      sp_found=
      while [ -n "$sp_rest" ]; do
        sp_dir="${sp_rest%%:*}"; sp_rest="${sp_rest#*:}"
@@ -53,9 +54,10 @@ for _ in range(20):
         break
 else:
     raise SystemExit("the wall clock could not be read within 50 ms of the monotonic one")'; }
-# ENGINES selects accelerators, which this script does not run: refuse it, so a caller
-# expecting that matrix is not given the MODES matrix instead.
-[ -z "${ENGINES+set}" ] || { echo "ENGINES is not read: set MODES to the Cayenne modes to cover (memory, file; default \"memory file\")"; exit 2; }
+# ENGINES selected accelerators, which this script does not run: refuse a non-empty one, so a
+# caller expecting that matrix is not given the MODES matrix instead. An empty one meant the
+# default matrix, as an unset one did.
+[ -z "${ENGINES:-}" ] || { echo "ENGINES is not read: unset it, and set MODES to the Cayenne modes to cover (memory, file; default \"memory file\")"; exit 2; }
 # A non-UTC zone, so a read of an offset-free string in the host zone shows up.
 SPICED_TZ=${SPICED_TZ:-Asia/Tokyo}
 # Without /proc, lsof tells which process holds the HTTP port.
@@ -317,7 +319,7 @@ done
 Y
   done; } | pod window
 # Each load cuts its window once, at its own now() - 24h: some moment between
-# WIN_START and WIN_END (rounded up to the next second), and keeps rows newer than the
+# WIN_START and WIN_END (the clock readings around it, below), and keeps rows newer than the
 # cut (`ts > cut`, window_filter in refresh_task.rs), so the rows it keeps are every
 # source row from one timestamp on. A row at or before the earliest cut never loads,
 # and every row at or after the latest cut does. Loaded rows are compared with the parquet file as
@@ -337,10 +339,12 @@ ws, ms, we, me = map(float, sys.argv[1:5])
 moved = (we - ws) - (me - ms)
 if abs(moved) > 0.5:
     print("the clock was set %+.0f s while it loaded; run it again" % moved)' "$WS_W" "$WS_M" "$WE_W" "$WE_M" 2>/dev/null) || WIN_WHY="could not read the clocks with $PY"
-# The load's clock may sit up to 0.5 s outside these readings, the step the check above lets
-# pass, so the range of its cut is widened by that much, out to whole seconds.
-WIN_START=$($PY -c 'import math, sys; print(math.floor(float(sys.argv[1]) - 0.5))' "$WS_W" 2>/dev/null)
-WIN_END=$($PY -c 'import math, sys; print(math.floor(float(sys.argv[1]) + 0.5) + 1)' "$WE_W" 2>/dev/null)
+# The load reads its clock between these two readings, so its cut lies between them, less
+# 24 h, kept to the microsecond: whole seconds would let a cut up to a second off pass. A
+# movement of the wall clock against the monotonic one, which the check above lets pass up
+# to 0.5 s, widens the range by that movement on the side it went.
+WIN_START=$($PY -c 'import sys; ws, ms, we, me = map(float, sys.argv[1:5]); print("%.6f" % (ws + min((we - ws) - (me - ms), 0)))' "$WS_W" "$WS_M" "$WE_W" "$WE_M" 2>/dev/null)
+WIN_END=$($PY -c 'import sys; ws, ms, we, me = map(float, sys.argv[1:5]); print("%.6f" % (we + max((me - ms) - (we - ws), 0)))' "$WS_W" "$WS_M" "$WE_W" "$WE_M" 2>/dev/null)
 for m in $MODES; do
   [ -z "$WIN_WHY" ] || { fail "w_$m: its rows cannot be checked: $WIN_WHY"; continue; }
   nulls=$(q "select count(*) from w_$m where ts is null") || { fail "w_$m: query failed"; continue; }
@@ -352,7 +356,7 @@ EPOCH = dt.datetime(1970, 1, 1)
 def us(t):
     return (t - EPOCH) // dt.timedelta(microseconds=1)
 def at(s):
-    return dt.datetime.fromtimestamp(int(s), dt.timezone.utc).replace(tzinfo=None)
+    return dt.datetime.fromtimestamp(float(s), dt.timezone.utc).replace(tzinfo=None)
 lo, hi = at(sys.argv[2]) - dt.timedelta(hours=24), at(sys.argv[3]) - dt.timedelta(hours=24)
 load_day = at(sys.argv[2]).date()
 rows = [(r['id'], us(r['ts']), r['ts']) for r in pq.read_table(sys.argv[1]).select(['id', 'ts']).to_pylist()
@@ -364,7 +368,7 @@ got = collections.Counter(l.strip() for l in open(sys.argv[4]) if l.strip())
 # after the latest cut, must be there.
 floor = min([allowed[k] for k in got if k in allowed] + [us(hi)])
 expected = {k for k, u in allowed.items() if u >= floor}
-print(lo.strftime('%Y-%m-%dT%H:%M:%S'), hi.strftime('%Y-%m-%dT%H:%M:%S'), len(required),
+print(lo.isoformat(timespec='milliseconds'), hi.isoformat(timespec='milliseconds'), len(required),
       sum(1 for t in required if t.date() < load_day),
       len(expected - set(got)),
       sum(n for k, n in got.items() if k not in allowed),
