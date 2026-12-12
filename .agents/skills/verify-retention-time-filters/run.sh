@@ -13,11 +13,15 @@ SPICED=${SPICED:-spiced}
 spiced_given=$SPICED
 # A bare name is looked up in PATH as execvp looks it up (an empty entry is the current
 # directory), never through a shell function of that name or bash's table of remembered
-# commands. A relative path is made absolute with cd -P, which follows each symlink before a
-# .. after it, as the kernel does; the ./ keeps cd from reading a directory named - as OLDPWD.
+# commands. With no PATH in the environment bash makes up its own, unexported and ending in
+# the current directory, while execvp searches only /usr/bin:/bin. A relative path is checked
+# as given (dirname and basename would drop a trailing /), then made absolute with cd -P,
+# which follows each symlink before a .. after it, as the kernel does; the ./ keeps cd from
+# reading a directory named - as OLDPWD.
 case "$SPICED" in
   */*) ;;
-  *) sp_rest="$PATH:" sp_found=
+  *) case "$(declare -p PATH 2>/dev/null)" in "declare -"*x*) sp_rest="$PATH:" ;; *) sp_rest="/usr/bin:/bin:" ;; esac
+     sp_found=
      while [ -n "$sp_rest" ]; do
        sp_dir="${sp_rest%%:*}"; sp_rest="${sp_rest#*:}"
        if [ -f "${sp_dir:-.}/$SPICED" ] && [ -x "${sp_dir:-.}/$SPICED" ]; then sp_found="${sp_dir:-.}/$SPICED"; break; fi
@@ -26,7 +30,7 @@ case "$SPICED" in
 esac
 case "$SPICED" in
   /* | "") ;;
-  *) d=$(cd -P -- "./$(dirname -- "$SPICED")" 2>/dev/null && pwd -P) && SPICED="$d/$(basename -- "$SPICED")" || SPICED= ;;
+  *) [ -f "$SPICED" ] && [ -x "$SPICED" ] && d=$(cd -P -- "./$(dirname -- "$SPICED")" 2>/dev/null && pwd -P) && SPICED="$d/$(basename -- "$SPICED")" || SPICED= ;;
 esac
 [ -n "$SPICED" ] && [ -f "$SPICED" ] && [ -x "$SPICED" ] || { echo "SPICED '$spiced_given' is not an executable file; set SPICED to the spiced binary"; exit 2; }
 PY=${PY:-python3}                      # needs pyarrow
@@ -333,8 +337,10 @@ ws, ms, we, me = map(float, sys.argv[1:5])
 moved = (we - ws) - (me - ms)
 if abs(moved) > 0.5:
     print("the clock was set %+.0f s while it loaded; run it again" % moved)' "$WS_W" "$WS_M" "$WE_W" "$WE_M" 2>/dev/null) || WIN_WHY="could not read the clocks with $PY"
-WIN_START=${WS_W%.*}
-WIN_END=$(( ${WE_W%.*} + 1 ))
+# The load's clock may sit up to 0.5 s outside these readings, the step the check above lets
+# pass, so the range of its cut is widened by that much, out to whole seconds.
+WIN_START=$($PY -c 'import math, sys; print(math.floor(float(sys.argv[1]) - 0.5))' "$WS_W" 2>/dev/null)
+WIN_END=$($PY -c 'import math, sys; print(math.floor(float(sys.argv[1]) + 0.5) + 1)' "$WE_W" 2>/dev/null)
 for m in $MODES; do
   [ -z "$WIN_WHY" ] || { fail "w_$m: its rows cannot be checked: $WIN_WHY"; continue; }
   nulls=$(q "select count(*) from w_$m where ts is null") || { fail "w_$m: query failed"; continue; }
