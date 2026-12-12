@@ -70,15 +70,19 @@ use prost::Message;
 use runtime_request_context::{SPICE_TRACE_ID_HEADER, TRACEPARENT_HEADER};
 
 use super::{
-    FlightTable,
+    FlightTable, SubstraitCoercion,
     delegated_search::{SEARCH_CALL_TYPE_URL, SearchCallNode},
     normalized_batches,
 };
 
-pub(super) fn federated_provider(table: Arc<FlightTable>) -> FederatedTableProviderAdaptor {
+pub(super) fn federated_provider(
+    table: Arc<FlightTable>,
+    coercion: SubstraitCoercion,
+) -> FederatedTableProviderAdaptor {
     let provider = Arc::new(SpiceFederation {
         client: table.client.clone(),
         context: table.client.federation_context(),
+        coercion,
     });
     let source = Arc::new(SQLTableSource::new_with_schema(
         provider,
@@ -141,6 +145,75 @@ impl SubstraitProducer for SpiceProducer {
         Err(DataFusionError::NotImplemented(
             "IN subqueries are evaluated in the sidecar".into(),
         ))
+    }
+
+    fn handle_window(&mut self, plan: &datafusion::logical_expr::Window) -> Result<Box<Rel>> {
+        // Substrait carries no subquery alias and no intermediate column name:
+        // the upstream names each window column after its expression, with
+        // any alias's qualifier replaced by the table's. A window over a
+        // subquery, aliased or not, that holds another window can then name its
+        // column exactly as that inner one (`row_number()` over `s.id` and over
+        // `t.id` both become `row_number() ORDER BY [t.id …]`), which the
+        // upstream rejects as a duplicate. Windows stacked within one select
+        // list have distinct expressions, so their names cannot collide.
+        if holds_subquery_window(plan.input.as_ref())? {
+            return Err(DataFusionError::NotImplemented(
+                "A window over a subquery holding another window is evaluated in the sidecar"
+                    .into(),
+            ));
+        }
+        datafusion_substrait::logical_plan::producer::from_window(self, plan)
+    }
+
+    fn handle_window_function(
+        &mut self,
+        window_fn: &datafusion::logical_expr::expr::WindowFunction,
+        schema: &datafusion::common::DFSchemaRef,
+    ) -> Result<Expression> {
+        if runtime_udfs_api::is_user_function(window_fn.fun.name()) {
+            return Err(DataFusionError::NotImplemented(format!(
+                "Function '{}' is evaluated in the sidecar",
+                window_fn.fun.name(),
+            )));
+        }
+        if let Some(clause) = unencodable_window_clause(window_fn) {
+            return Err(DataFusionError::NotImplemented(format!(
+                "Substrait cannot carry the {clause} of the window function {}, so the sidecar evaluates it",
+                window_fn.fun
+            )));
+        }
+        datafusion_substrait::logical_plan::producer::from_window_function(self, window_fn, schema)
+    }
+
+    fn handle_aggregate(&mut self, plan: &datafusion::logical_expr::Aggregate) -> Result<Box<Rel>> {
+        // The checks sit on the aggregate relation because the upstream
+        // producer encodes its measures directly, not through
+        // `handle_aggregate_function`.
+        for expr in &plan.aggr_expr {
+            let Expr::AggregateFunction(function) = expr.clone().unalias_nested().data else {
+                continue;
+            };
+            // A user-registered aggregate exists only in this runtime.
+            if runtime_udfs_api::is_user_function(function.func.name()) {
+                return Err(DataFusionError::NotImplemented(format!(
+                    "Function '{}' is evaluated in the sidecar",
+                    function.func.name(),
+                )));
+            }
+            // A Substrait measure has no null treatment, so `last_value(k)
+            // IGNORE NULLS` would reach the upstream as `last_value(k)` and
+            // answer NULL where the query skips it.
+            if matches!(
+                function.params.null_treatment,
+                Some(datafusion::logical_expr::expr::NullTreatment::IgnoreNulls)
+            ) {
+                return Err(DataFusionError::NotImplemented(format!(
+                    "Substrait cannot carry the IGNORE NULLS of the aggregate function {}, so the sidecar evaluates it",
+                    function.func.name()
+                )));
+            }
+        }
+        datafusion_substrait::logical_plan::producer::from_aggregate(self, plan)
     }
 
     fn handle_join(&mut self, join: &datafusion::logical_expr::Join) -> Result<Box<Rel>> {
@@ -212,8 +285,7 @@ impl SubstraitProducer for SpiceProducer {
         schema: &datafusion::common::DFSchemaRef,
     ) -> Result<Expression> {
         if runtime_udfs_api::is_user_function(function.func.name())
-            || function.func.as_async().is_some()
-            || matches!(function.func.name(), "embed" | "rerank")
+            || runtime_udfs_api::calls_local_models(&function.func)
         {
             return Err(DataFusionError::NotImplemented(format!(
                 "Function '{}' is evaluated in the sidecar",
@@ -291,6 +363,81 @@ impl SubstraitProducer for SpiceProducer {
         }
         Ok(rel)
     }
+}
+
+/// The clause of `window_fn` the Substrait window encoding would drop or
+/// change, if any. The encoding writes no `FILTER`, `DISTINCT` or `IGNORE NULLS`,
+/// so the upstream would aggregate every row, duplicates included, nulls
+/// respected. It writes a frame offset only as a positive 64-bit integer,
+/// writing any other offset as `UNBOUNDED`: `RANGE BETWEEN 2.5 PRECEDING AND
+/// CURRENT ROW` would reach the upstream as `RANGE BETWEEN UNBOUNDED PRECEDING
+/// AND CURRENT ROW`, and a zero offset is refused by the upstream's decoder.
+/// A `RANGE` frame keeps no offset at all: DataFusion's decoder rebuilds one
+/// with a `UInt64` offset, and that frame covers the whole partition, so
+/// `count(*) OVER (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING)`
+/// counts every row.
+fn unencodable_window_clause(
+    window_fn: &datafusion::logical_expr::expr::WindowFunction,
+) -> Option<&'static str> {
+    use datafusion::logical_expr::{WindowFrameBound, WindowFrameUnits, expr::NullTreatment};
+    let params = &window_fn.params;
+    if params.filter.is_some() {
+        return Some("FILTER clause");
+    }
+    if params.distinct {
+        return Some("DISTINCT");
+    }
+    if matches!(params.null_treatment, Some(NullTreatment::IgnoreNulls)) {
+        return Some("IGNORE NULLS");
+    }
+    let range = params.window_frame.units == WindowFrameUnits::Range;
+    let encodable_offset = |bound: &WindowFrameBound| match bound {
+        WindowFrameBound::CurrentRow => true,
+        // A NULL offset is how the plan writes `UNBOUNDED`.
+        WindowFrameBound::Preceding(offset) | WindowFrameBound::Following(offset) => {
+            offset.is_null() || (!range && positive_i64(offset))
+        }
+    };
+    if !encodable_offset(&params.window_frame.start_bound)
+        || !encodable_offset(&params.window_frame.end_bound)
+    {
+        return Some("window frame offset");
+    }
+    None
+}
+
+/// Whether `offset` is an integer the Substrait encoding carries as it is: one
+/// above zero that fits an `i64`.
+fn positive_i64(offset: &ScalarValue) -> bool {
+    let value = match offset {
+        ScalarValue::Int8(Some(value)) => i64::from(*value),
+        ScalarValue::Int16(Some(value)) => i64::from(*value),
+        ScalarValue::Int32(Some(value)) => i64::from(*value),
+        ScalarValue::Int64(Some(value)) => *value,
+        ScalarValue::UInt8(Some(value)) => i64::from(*value),
+        ScalarValue::UInt16(Some(value)) => i64::from(*value),
+        ScalarValue::UInt32(Some(value)) => i64::from(*value),
+        ScalarValue::UInt64(Some(value)) => match i64::try_from(*value) {
+            Ok(value) => value,
+            Err(_) => return false,
+        },
+        _ => return false,
+    };
+    value > 0
+}
+
+/// Whether `plan` holds a window below a subquery boundary (a projection or
+/// a subquery alias), within the relation being encoded (subqueries in
+/// expressions are encoded on their own).
+fn holds_subquery_window(plan: &LogicalPlan) -> Result<bool> {
+    plan.exists(|node| {
+        let below = match node {
+            LogicalPlan::SubqueryAlias(alias) => alias.input.as_ref(),
+            LogicalPlan::Projection(projection) => projection.input.as_ref(),
+            _ => return Ok(false),
+        };
+        below.exists(|inner| Ok(matches!(inner, LogicalPlan::Window(_))))
+    })
 }
 
 /// `scan` over a source with only the columns it reads: its projection and the
@@ -430,10 +577,43 @@ fn table_names(plan: &LogicalPlan) -> Result<String> {
     Ok(names.into_iter().collect::<Vec<_>>().join(", "))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct SpiceFederation {
     client: FlightClient,
     context: String,
+    /// Settles a candidate plan's types before it is checked and sent.
+    coercion: SubstraitCoercion,
+}
+
+impl fmt::Debug for SpiceFederation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpiceFederation")
+            .field("client", &self.client)
+            .field("context", &self.context)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SpiceFederation {
+    /// `plan` with its types settled by the runtime's coercion rules.
+    ///
+    /// The runtime runs those rules only after federation, so a candidate
+    /// arrives without them. Sent as it is, its types would be the ones the
+    /// sidecar guessed before coercion (`rank() + 1` as `Decimal(20, 0)` where
+    /// the upstream computes `Decimal(21, 0)`), and a window frame's offset
+    /// would still be the literal the query wrote rather than one of the
+    /// `ORDER BY` column's type.
+    ///
+    /// The plan is a subtree of the query, not its output, so its view columns
+    /// stay views: `expand_views_at_output` widens only the query's own output,
+    /// which the runtime's coercion does after federation.
+    fn coerce(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        let mut config = config.clone();
+        config.optimizer.expand_views_at_output = false;
+        self.coercion
+            .iter()
+            .try_fold(plan, |plan, rule| rule.analyze(plan, &config))
+    }
 }
 
 impl FederationProvider for SpiceFederation {
@@ -448,9 +628,16 @@ impl FederationProvider for SpiceFederation {
     fn analyzer(&self, plan: &LogicalPlan) -> Option<FederationAnalyzerForLogicalPlan> {
         // A failed conversion declines this candidate so the federation analyzer
         // can try smaller subtrees, keeping unsupported operators in the sidecar.
-        // The analyzer asks at every node, so this skips the wire encoding.
-        Some(if produce(plan, Reads::Federated).is_ok() {
-            Arc::new(Analyzer::with_rules(vec![Arc::new(self.clone())])).into()
+        // The analyzer asks at every node, so this skips the wire encoding. The
+        // check sees the plan as it will be sent: coerced, and not optimized.
+        let encodable = self
+            .coerce(plan.clone(), &ConfigOptions::default())
+            .is_ok_and(|coerced| produce(&coerced, Reads::Federated).is_ok());
+        Some(if encodable {
+            Arc::new(Analyzer::with_rules(vec![
+                Arc::new(self.clone()) as Arc<dyn AnalyzerRule + Send + Sync>
+            ]))
+            .into()
         } else {
             FederationAnalyzerForLogicalPlan::Unable
         })
@@ -462,9 +649,21 @@ impl AnalyzerRule for SpiceFederation {
         "federate_spice_substrait"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        // `analyzer` checked the plan coerced under the default options; this
+        // coerces it under the session's own, so the plan sent is coerced as the
+        // session would coerce it. The two agree while the coercion rules read no
+        // option but the one `coerce` pins. A plan that does not encode after all
+        // stays in the sidecar as it arrived: correct, but the federation
+        // analyzer does not then try its subtrees, so its tables are read whole.
+        let Ok(coerced) = self.coerce(plan.clone(), config) else {
+            return Ok(plan);
+        };
+        if produce(&coerced, Reads::Federated).is_err() {
+            return Ok(plan);
+        }
         Ok(LogicalPlan::Extension(Extension {
-            node: Arc::new(FederatedPlanNode::new(plan, Arc::new(self.clone()))),
+            node: Arc::new(FederatedPlanNode::new(coerced, Arc::new(self.clone()))),
         }))
     }
 }
@@ -474,13 +673,15 @@ impl FederationPlanner for SpiceFederation {
     async fn plan_federation(
         &self,
         node: &FederatedPlanNode,
-        session: &SessionState,
+        _session: &SessionState,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // Run logical optimization in the sidecar without running its federation
-        // analyzer again. Physical/distributed planning remains upstream.
-        let plan = session
-            .optimizer()
-            .optimize(node.plan().clone(), session, |_, _| {})?;
+        // The plan is sent as `analyzer` checked it: coerced, not optimized. The
+        // upstream optimizes it as it would the same query. Optimizing here
+        // would send what the check never saw: joins the Substrait consumer
+        // cannot rebuild (a semi join with no condition, mark joins whose mark
+        // columns decode under one name), and integer constants folded with
+        // wrapping arithmetic that the upstream evaluates with overflow checks.
+        let plan = node.plan().clone();
         let exec = SubstraitExec::new(
             self.client.clone(),
             encode_plan(&plan, Reads::Federated)?,
@@ -547,7 +748,7 @@ pub(super) struct SubstraitExec {
 /// The dynamic parameters of a federated plan, and the values bound to them.
 #[derive(Debug)]
 struct PlanParameters {
-    /// The optimized plan the template was encoded from, still holding its
+    /// The plan the template was encoded from, still holding its
     /// placeholders. For an upstream that does not take parameterized plans,
     /// the values are bound into it and it is encoded again, with literals.
     plan: Arc<LogicalPlan>,
