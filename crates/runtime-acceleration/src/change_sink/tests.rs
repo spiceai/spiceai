@@ -373,6 +373,36 @@ fn null_primary_key_lists_group_as_keyless_rows() {
     );
 }
 
+/// The truncate that opens a `DoExchange` snapshot has no keys and a null data
+/// struct, whose non-nullable columns hold the row's null. It groups as a
+/// truncate without reading its data, which cannot be read as a batch.
+#[test]
+fn a_truncate_without_data_groups_over_non_nullable_columns() {
+    use super::provider::cdc::{ChangeOperationType, group_into_sub_batches};
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let changes = SourceBatch::try_new(
+        RecordBatch::try_new(
+            Arc::new(changes_schema(&schema)),
+            vec![
+                Arc::new(StringArray::from(vec!["t"])),
+                Arc::new(ListArray::new_null(
+                    Arc::new(Field::new("item", DataType::Utf8, false)),
+                    1,
+                )),
+                arrow::array::new_null_array(&DataType::Struct(schema.fields().clone()), 1),
+            ],
+        )
+        .expect("the truncate a DoExchange snapshot opens with"),
+    )
+    .expect("valid CDC batch");
+
+    assert_eq!(
+        group_into_sub_batches(&changes),
+        vec![(ChangeOperationType::Truncate, vec![0])]
+    );
+}
+
 #[tokio::test]
 async fn mixed_primary_key_lists_preserve_deletes() {
     use super::provider::cdc::{ChangeOperationType, group_into_sub_batches};
@@ -547,8 +577,10 @@ async fn assert_float_primary_key_delete_rejected(values: ArrayRef) {
     let Err(DataFusionError::External(error)) = result else {
         panic!("unsupported primary key must return a typed error");
     };
-    let Some(data_components::pk_filter_expr::Error::PrimaryKeyTypeNotYetSupported { data_type }) =
-        error.downcast_ref::<data_components::pk_filter_expr::Error>()
+    let Some(data_components::pk_filter_expr::Error::PrimaryKeyTypeNotYetSupported {
+        data_type,
+        ..
+    }) = error.downcast_ref::<data_components::pk_filter_expr::Error>()
     else {
         panic!("unexpected primary key error: {error}");
     };
@@ -576,6 +608,9 @@ struct GatedBackend {
     release: Arc<Semaphore>,
     finalized: Arc<AtomicUsize>,
     flushed: AtomicUsize,
+    coalesces_while_publishing: bool,
+    /// Rows of each write the backend applied, in order.
+    applied_rows: parking_lot::Mutex<Vec<usize>>,
 }
 
 #[async_trait]
@@ -590,16 +625,21 @@ impl ChangeSinkBackend for GatedBackend {
             deferred_durability: false,
             deferred_deletes: false,
             schema_evolution: SchemaEvolutionSupport::Restart,
+            coalesces_while_publishing: self.coalesces_while_publishing,
         }
     }
 
     async fn apply(
         &self,
-        _write: ChangeWrite,
+        write: ChangeWrite,
         _options: WriteOptions,
         _context: &SessionContext,
         _positions: Vec<super::PositionWrite>,
     ) -> Result<BackendWrite> {
+        self.applied_rows.lock().push(match &write {
+            ChangeWrite::Rows(rows) => rows.num_rows(),
+            ChangeWrite::Cdc(_) => 0,
+        });
         let started = Arc::clone(&self.started);
         let release = Arc::clone(&self.release);
         let finalized = Arc::clone(&self.finalized);
@@ -632,14 +672,30 @@ impl ChangeSinkBackend for GatedBackend {
 }
 
 fn gated_sink() -> (Arc<GatedBackend>, ChangeSink, ChangeBatch) {
+    gated_sink_coalescing(false, 2)
+}
+
+/// A gated sink whose backend reports `coalesces_while_publishing`, admitting
+/// up to `capacity` queued commands.
+fn gated_sink_coalescing(
+    coalesces_while_publishing: bool,
+    capacity: usize,
+) -> (Arc<GatedBackend>, ChangeSink, ChangeBatch) {
     let backend = Arc::new(GatedBackend {
         started: Arc::new(Notify::new()),
         release: Arc::new(Semaphore::new(0)),
         finalized: Arc::new(AtomicUsize::new(0)),
         flushed: AtomicUsize::new(0),
+        coalesces_while_publishing,
+        applied_rows: parking_lot::Mutex::new(Vec::new()),
     });
     let selected: Arc<dyn ChangeSinkBackend> = Arc::<GatedBackend>::clone(&backend);
-    let sink = ChangeSink::new(selected, SessionContext::new(), &Handle::current(), 2);
+    let sink = ChangeSink::new(
+        selected,
+        SessionContext::new(),
+        &Handle::current(),
+        capacity,
+    );
     let schema = scope_schema();
     let batch = ChangeBatch::append(Arc::clone(&schema), vec![scope_row(&schema, "A", "B", 7)])
         .expect("valid append");
@@ -706,6 +762,63 @@ async fn callback_survives_cancelled_close_waiter() {
         .expect("drain must succeed");
     assert_eq!(backend.finalized.load(Ordering::SeqCst), 1);
     assert_eq!(backend.flushed.load(Ordering::SeqCst), 1);
+}
+
+/// A backend that commits one write at a time asks the owner to coalesce what
+/// arrives while the previous write publishes: two writes submitted while the
+/// first one's publication is held apply as one burst once it lands, even with
+/// no coalescing age, and every write is published.
+#[tokio::test]
+async fn writes_arriving_while_a_publication_is_in_flight_join_one_burst() {
+    // One queue slot: the third write can only be admitted once the owner has
+    // taken the second off the queue.
+    let (backend, sink, _) = gated_sink_coalescing(true, 1);
+    let schema = scope_schema();
+    let ingress = scoped_lane(Duration::ZERO);
+    let submit = |scope, id| {
+        let sink = &sink;
+        let batch = scoped_write(&schema, &ingress, scope, &[id], false);
+        async move {
+            sink.reserve()
+                .await
+                .expect("reserve")
+                .submit(batch, WriteOptions::default())
+                .expect("submit")
+        }
+    };
+    let first = submit(("A", "west"), 1).await;
+    tokio::time::timeout(WAIT, backend.started.notified())
+        .await
+        .expect("the first finalizer must start");
+    let second = submit(("B", "west"), 2).await;
+    // Admitted only after the owner dequeued the second write, which then had
+    // no queued input left: only waiting on the publication can join them. The
+    // test runtime is single-threaded, so the owner cannot also see the third
+    // write in the same drain.
+    let third = tokio::time::timeout(WAIT, submit(("C", "west"), 3))
+        .await
+        .expect("the owner must dequeue the second write while the first publishes");
+    // Neither has been applied behind the held publication.
+    assert_eq!(*backend.applied_rows.lock(), vec![1]);
+    // Enough for a commit per write, so a sink that does not coalesce still
+    // finishes and fails on the burst sizes below.
+    backend.release.add_permits(3);
+    for mut submission in [first, second, third] {
+        let receipt = tokio::time::timeout(WAIT, submission.wait())
+            .await
+            .expect("write must be received")
+            .expect("write must be accepted");
+        tokio::time::timeout(WAIT, receipt.published())
+            .await
+            .expect("write must publish in time")
+            .expect("write must publish");
+    }
+    assert_eq!(
+        *backend.applied_rows.lock(),
+        vec![1, 2],
+        "the writes that arrived during the first publication apply as one burst"
+    );
+    assert_eq!(backend.finalized.load(Ordering::SeqCst), 2);
 }
 
 fn scoped_lane(max_age: Duration) -> Arc<AppendIngress> {

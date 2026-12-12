@@ -29,7 +29,7 @@ use datafusion::{
         LogicalPlan, LogicalPlanBuilder, Operator, SortExpr, TableProviderFilterPushDown,
     },
     physical_plan::ExecutionPlan,
-    prelude::{Expr, array_element, binary_expr, cast, col, ident, lit, substring},
+    prelude::{Expr, array_element, binary_expr, cast, ident, lit, substring},
 };
 use datafusion_expr::select_expr::SelectExpr;
 use futures::future::BoxFuture;
@@ -407,8 +407,8 @@ impl SearchQueryProvider {
             return Ok(input);
         }
 
-        let first = array_element(col(&search_offset), lit(1));
-        let second = array_element(col(&search_offset), lit(2));
+        let first = array_element(ident(&search_offset), lit(1));
+        let second = array_element(ident(&search_offset), lit(2));
 
         let input_with_match: Vec<Expr> = [
             input
@@ -524,12 +524,16 @@ impl TableProvider for SearchQueryProvider {
             ))
             && fields_map.contains_key(&self.search_column)
         {
+            // Nullable: `scan` computes `_match` with `substring` over the (nullable)
+            // search column and `array_element` offsets, so the batches it streams carry
+            // it as nullable. The advertised schema must match them (Flight SQL clients
+            // such as ADBC reject a `GetFlightInfo` schema that differs from the stream).
             fields_map.insert(
                 SEARCH_MATCH_COLUMN_NAME.to_string(),
                 Arc::new(Field::new(
                     SEARCH_MATCH_COLUMN_NAME.to_string(),
                     arrow_schema::DataType::Utf8,
-                    false,
+                    true,
                 )),
             );
         }
@@ -1017,6 +1021,47 @@ mod tests {
             .await?;
 
         assert_eq!(ids(&batches), vec![1]);
+        Ok(())
+    }
+
+    /// The schema the provider advertises (the logical plan's, and so what Flight SQL
+    /// `GetFlightInfo` advertises) must equal the schema of the batches its scan returns
+    /// (what `DoGet` streams), nullability included. ADBC and arrow-go reject a result whose
+    /// two schemas differ. `_match` is computed with `substring` over the nullable search
+    /// column and nullable `array_element` offsets, so it is nullable in the stream.
+    #[tokio::test]
+    async fn chunked_search_advertised_schema_matches_streamed_batches()
+    -> Result<(), DataFusionError> {
+        let provider = SearchQueryProvider::new(
+            chunked_search_index_plan()?,
+            base_table()?,
+            "content".to_string(),
+            vec!["id".to_string()],
+            None,
+        );
+        let ctx = SessionContext::new();
+        ctx.register_table("searched", Arc::new(provider))?;
+
+        for sql in [
+            "SELECT id, _match, _score FROM searched",
+            "SELECT * FROM searched",
+        ] {
+            let df = ctx.sql(sql).await?;
+            let advertised = df.schema().as_arrow().clone();
+            let batches = df.collect().await?;
+            let streamed = batches.first().expect("one batch").schema();
+            let fields = |s: &Schema| {
+                s.fields()
+                    .iter()
+                    .map(|f| (f.name().clone(), f.data_type().clone(), f.is_nullable()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                fields(&advertised),
+                fields(streamed.as_ref()),
+                "`{sql}`: the advertised schema must equal the streamed one"
+            );
+        }
         Ok(())
     }
 

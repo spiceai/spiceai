@@ -50,10 +50,10 @@ use async_openai::{
         ChatChoice, ChatChoiceStream, ChatCompletionMessageToolCall,
         ChatCompletionMessageToolCallChunk, ChatCompletionMessageToolCalls,
         ChatCompletionRequestMessage, ChatCompletionResponseMessage, ChatCompletionResponseStream,
-        ChatCompletionStreamResponseDelta, CompletionUsage, CreateChatCompletionRequest,
-        CreateChatCompletionResponse, CreateChatCompletionStreamResponse, FinishReason,
-        FunctionCall, FunctionCallStream, FunctionType, PromptTokensDetails, ResponseFormat, Role,
-        StopConfiguration,
+        ChatCompletionStreamResponseDelta, CompletionTokensDetails, CompletionUsage,
+        CreateChatCompletionRequest, CreateChatCompletionResponse,
+        CreateChatCompletionStreamResponse, FinishReason, FunctionCall, FunctionCallStream,
+        FunctionType, PromptTokensDetails, ResponseFormat, Role, StopConfiguration,
     },
 };
 use async_trait::async_trait;
@@ -93,6 +93,10 @@ use runtime_request_context::{AsyncMarker, CacheNamespace, RequestContext};
 mod batching;
 mod distributed;
 mod harmony;
+mod inkling;
+mod reply;
+
+use reply::{Block, Reply};
 
 llms::register_local_chat_engine!(
     LLAMA_CPP,
@@ -240,8 +244,9 @@ pub struct LlamaCpp {
     model_name: String,
     template: Template,
     special: SpecialTokens,
-    /// The markers of the Harmony replies the template asks for, when it asks for them.
-    harmony: Option<harmony::Markers>,
+    /// The markers of the reply formats the templates write (Harmony, Inkling), which a reply
+    /// in one of them is read by.
+    formats: reply::Formats,
     reasoning_support: ReasoningSupport,
     /// Which shapes of a message's content each of the model's chat templates reads.
     content_support: ContentSupport,
@@ -273,8 +278,8 @@ struct Loaded {
     /// `general.architecture`, as the GGUF names it.
     architecture: Option<String>,
     special: SpecialTokens,
-    /// The Harmony markers, when the vocabulary holds them.
-    harmony: Option<harmony::Markers>,
+    /// The markers of each reply format the vocabulary holds.
+    formats: reply::Formats,
     /// The context llama.cpp created, in tokens: what one request can hold.
     context_window: u32,
     /// How many prompt tokens each request reads from the KV cache, as the thread sets it.
@@ -311,9 +316,9 @@ struct Job {
     reasoning: Option<TagReasoningContext>,
     /// Reads tool calls out of the content, when the request offers tools.
     tools: Option<ToolCallingMatcher>,
-    /// Reads a Harmony reply, which carries its reasoning, content and tool calls in its own
-    /// messages, in place of `reasoning` and `tools`.
-    harmony: Option<harmony::Reader>,
+    /// Reads a reply in a format read by its markers (Harmony, Inkling), which carries its
+    /// reasoning, content and tool calls in its own blocks, in place of `reasoning` and `tools`.
+    reply: Option<Reply>,
     /// Whether `tool_choice` requires a tool call, so a reply without one fails.
     require_tool_call: bool,
     /// Set when the decode thread is stopping, which ends the request.
@@ -373,6 +378,8 @@ struct Outcome {
     /// How many of the prompt's tokens were read from the cache rather than decoded.
     cached_tokens: u32,
     completion_tokens: u32,
+    /// How many of the completion tokens are reasoning ([`ReasoningCount`]).
+    reasoning_tokens: u32,
 }
 
 impl LlamaCpp {
@@ -382,7 +389,8 @@ impl LlamaCpp {
     /// # Errors
     ///
     /// When a weight file is missing, llama.cpp cannot load the model or its MTP head, the
-    /// model has no chat template or writes Harmony replies, or `reasoning_effort` is one
+    /// model has no chat template, or its template writes a reply format (Harmony, Inkling)
+    /// whose markers its vocabulary does not hold as single tokens, or `reasoning_effort` is one
     /// its chat template refuses, or `options` makes this node a rank other than 0 of a
     /// distributed model: such a rank serves no model of its own, and the engine's `load`
     /// returns the share it holds for the head instead.
@@ -482,7 +490,7 @@ impl LlamaCpp {
                     "the GGUF file carries no chat template, and the model sets no `chat_template`"
                         .into(),
             })?;
-        let harmony = check_reply_format(&template, loaded.architecture, loaded.harmony, file)?;
+        let formats = check_reply_format(&template, loaded.architecture, loaded.formats, file)?;
 
         let model_name = options.reasoning.model_name.to_string();
         let reasoning_support = {
@@ -546,7 +554,7 @@ impl LlamaCpp {
             model_name,
             template,
             special: loaded.special,
-            harmony,
+            formats,
             reasoning_support,
             content_support,
             counter: AtomicUsize::new(0),
@@ -652,13 +660,14 @@ impl LlamaCpp {
                 &obliged,
             )
         };
-        // Harmony is read only when the template this request renders with writes it: named
-        // templates may mix a Harmony one with one that is not.
-        let markers = request_markers(self.harmony, template);
-        // A required Harmony call has a grammar of its own (below); otherwise the content's
-        // grammar holds the reply.
-        let harmony_call_held = markers.is_some() && !obliged.is_empty();
-        let content = if harmony_call_held { None } else { content()? };
+        // A reply is read by a format's markers only when the template this request renders
+        // with writes that format: named templates may mix one that does with one that does
+        // not.
+        let format = self.formats.of(template);
+        // A required call in such a format has a grammar of its own (below); otherwise the
+        // content's grammar holds the reply.
+        let call_held = format.is_some() && !obliged.is_empty();
+        let content = if call_held { None } else { content()? };
         // Each choice reads its own reply, so each has its own reader.
         let matchers = (0..choices)
             .map(|_| {
@@ -678,37 +687,41 @@ impl LlamaCpp {
             .first()
             .and_then(Option::as_ref)
             .is_some_and(ToolCallingMatcher::requires_tool_call);
-        let ban_eog = require_tool_call && !harmony_call_held && content.is_none();
+        let ban_eog = require_tool_call && !call_held && content.is_none();
         let nameable = nameable_tools(&callable, &obliged);
+        // `OpenAI`'s default: a turn may make several calls.
+        let parallel = req.parallel_tool_calls.unwrap_or(true);
         let held = if !obliged.is_empty() {
-            harmony::Held::Call
+            reply::Held::Call
         } else if content.is_some() {
-            harmony::Held::Reply
+            reply::Held::Reply
         } else {
-            harmony::Held::Nothing
+            reply::Held::Nothing
         };
         let prompt = self.prompt(&req.messages, reasoning, tools.clone(), true)?;
         // Every choice's reply starts where the prompt leaves it, so the prompt is read once,
         // from what the generation prompt adds after the conversation the template renders
-        // without it (`harmony::reply_text`).
-        let reader = markers.map(|markers| {
+        // without it (`harmony::reply_text`, `inkling::reply_text`).
+        let reader = format.map(|format| {
             let conversation = self
                 .prompt(&req.messages, reasoning, tools.clone(), false)
                 .ok();
-            harmony::Reader::new(markers, nameable, held).after(harmony::reply_text(
-                &markers,
-                &prompt,
-                conversation.as_deref(),
-            ))
+            format.reader(nameable, held, parallel, &prompt, conversation.as_deref())
         });
-        // A Harmony grammar holds the reply by the vocabulary's markers, from where the prompt
-        // leaves it.
+        // A grammar over a format's markers holds the whole reply by the vocabulary's markers,
+        // from where the prompt leaves it.
         let grammar = match &reader {
-            Some(reader) if harmony_call_held => {
+            Some(Reply::Harmony(reader)) if call_held => {
                 Some(harmony_call(reader.markers(), &obliged, reader.opened())?)
             }
-            Some(reader) => {
+            Some(Reply::Harmony(reader)) => {
                 content.map(|reply| harmony_reply(reader.markers(), &reply, reader.opened()))
+            }
+            Some(Reply::Inkling(reader)) if call_held => {
+                Some(inkling_call(reader.markers(), &obliged, parallel)?)
+            }
+            Some(Reply::Inkling(reader)) => {
+                content.map(|reply| inkling_reply(reader.markers(), &reply))
             }
             None => content,
         };
@@ -722,9 +735,10 @@ impl LlamaCpp {
         let mut receivers = Vec::with_capacity(choices);
         for tools in matchers {
             let (events, rx) = mpsc::channel(STREAM_BUFFER);
-            let harmony = reader.clone();
+            let reply = reader.clone();
             let job = Job {
-                reasoning: reasoning_parser(template, &prompt),
+                // A reply read by a format's markers carries its own reasoning and calls.
+                reasoning: reasoning_parser(template, &prompt).filter(|_| reply.is_none()),
                 prompt: prompt.clone(),
                 namespace: namespace.clone(),
                 limit: completion_limit(req),
@@ -739,8 +753,8 @@ impl LlamaCpp {
                     ban_eog,
                 },
                 stop: stop.clone(),
-                tools: tools.filter(|_| harmony.is_none()),
-                harmony,
+                tools: tools.filter(|_| reply.is_none()),
+                reply,
                 require_tool_call,
                 stopping: Arc::clone(&self.decoder.stopping),
                 events,
@@ -790,7 +804,7 @@ impl Chat for LlamaCpp {
             index: 0,
             first: true,
             prompt: None,
-            completion_tokens: 0,
+            completion: Completion::default(),
             done: false,
         };
         let stream = futures::stream::unfold(state, move |mut state| {
@@ -856,15 +870,13 @@ impl Chat for LlamaCpp {
                         Some(Event::Done(outcome)) => {
                             state.choices.pop_front();
                             let prompt = *state.prompt.get_or_insert(outcome);
-                            state.completion_tokens = state
-                                .completion_tokens
-                                .saturating_add(outcome.completion_tokens);
+                            state.completion.add(&outcome);
                             // The next choice starts its own message; the last choice's
                             // final chunk carries the usage of them all.
                             state.done = state.choices.is_empty();
                             state.index += 1;
                             state.first = true;
-                            let usage = state.done.then(|| usage(&prompt, state.completion_tokens));
+                            let usage = state.done.then(|| usage(&prompt, state.completion));
                             break Ok(chunk(
                                 &id,
                                 &model,
@@ -902,7 +914,7 @@ impl Chat for LlamaCpp {
         req: CreateChatCompletionRequest,
     ) -> std::result::Result<CreateChatCompletionResponse, OpenAIError> {
         let mut choices = Vec::new();
-        let (mut prompt, mut completion_tokens) = (None, 0_u32);
+        let (mut prompt, mut completion) = (None, Completion::default());
         let namespace = caller().await;
         for (index, mut rx) in (0..).zip(self.submit(&req, &namespace)?) {
             let (mut reasoning, mut content, mut tool_calls) =
@@ -938,7 +950,7 @@ impl Chat for LlamaCpp {
             };
             // Every choice reads the same prompt, which counts once, as the first read it.
             prompt.get_or_insert(outcome);
-            completion_tokens = completion_tokens.saturating_add(outcome.completion_tokens);
+            completion.add(&outcome);
             choices.push(ChatChoice {
                 index,
                 message,
@@ -952,7 +964,7 @@ impl Chat for LlamaCpp {
             created: now(),
             model: req.model,
             choices,
-            usage: prompt.map(|prompt| usage(&prompt, completion_tokens)),
+            usage: prompt.map(|prompt| usage(&prompt, completion)),
             service_tier: None,
             system_fingerprint: None,
         })
@@ -969,8 +981,23 @@ struct StreamState {
     /// The first choice's outcome, whose prompt the usage counts.
     prompt: Option<Outcome>,
     /// The completion tokens of the choices streamed so far.
-    completion_tokens: u32,
+    completion: Completion,
     done: bool,
+}
+
+/// The completion tokens of a reply's choices, and how many of them are reasoning. A streamed
+/// reply and a whole one add up the same outcomes, so both report the same usage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Completion {
+    tokens: u32,
+    reasoning: u32,
+}
+
+impl Completion {
+    fn add(&mut self, outcome: &Outcome) {
+        self.tokens = self.tokens.saturating_add(outcome.completion_tokens);
+        self.reasoning = self.reasoning.saturating_add(outcome.reasoning_tokens);
+    }
 }
 
 /// A tool call as a streamed chunk carries it, whole, at position `index` among the calls.
@@ -1153,7 +1180,7 @@ fn serve(
         template: model.chat_template(),
         architecture: model.architecture(),
         special,
-        harmony: harmony::Markers::find(vocab),
+        formats: reply::Formats::find(vocab),
         context_window,
         reused_prompt_tokens: Arc::clone(&cache.reused),
         prompt_ends_in_steps: Arc::clone(&cache.ends_in_steps),
@@ -1344,31 +1371,38 @@ fn load_error(path: &Path, error: llama_cpp::Error) -> ChatError {
     }
 }
 
-/// A Harmony reply (gpt-oss) is read token by token, by its markers, so a model whose chat
-/// template writes one is served only when its vocabulary holds every marker as one token, and
-/// refused otherwise rather than served with its channel markup in the content. Returns the
-/// markers a Harmony template's replies are read by.
+/// A Harmony reply (gpt-oss) or an Inkling reply is read token by token, by its format's
+/// markers, so a model whose chat template writes one is served only when its vocabulary
+/// holds every one of that format's markers as one token, and refused otherwise rather than
+/// served with the format's markup in the content. Returns the markers of the formats the
+/// templates write, which their replies are read by.
 fn check_reply_format(
     template: &Template,
     architecture: Option<String>,
-    markers: Option<harmony::Markers>,
+    found: reply::Formats,
     file: String,
-) -> Result<Option<harmony::Markers>> {
-    if !templates(template).any(is_harmony_template) {
-        return Ok(None);
-    }
-    markers
-        .map(Some)
-        .ok_or_else(|| ChatError::UnsupportedArchitecture {
-            architecture: architecture.unwrap_or_else(|| "gpt-oss".to_string()),
+) -> Result<reply::Formats> {
+    let writes = |format: fn(&str) -> bool| templates(template).any(format);
+    // Each format a template writes, with its markers if the vocabulary holds them.
+    let harmony = writes(is_harmony_template).then_some(found.harmony);
+    let inkling = writes(inkling::is_inkling_template).then_some(found.inkling);
+    // The architecture of the models that write a format whose markers the vocabulary lacks,
+    // which the error names when the GGUF names none.
+    let lacking = match (harmony, inkling) {
+        (Some(None), _) => Some("gpt-oss"),
+        (_, Some(None)) => Some("inkling2_loop"),
+        _ => None,
+    };
+    if let Some(writer) = lacking {
+        return Err(ChatError::UnsupportedArchitecture {
+            architecture: architecture.unwrap_or_else(|| writer.to_string()),
             file,
-        })
-}
-
-/// The markers a request's reply is read by: the model's, when the template the request renders
-/// with writes Harmony, and none for a template that does not.
-fn request_markers(markers: Option<harmony::Markers>, template: &str) -> Option<harmony::Markers> {
-    markers.filter(|_| is_harmony_template(template))
+        });
+    }
+    Ok(reply::Formats {
+        harmony: harmony.flatten(),
+        inkling: inkling.flatten(),
+    })
 }
 
 /// The file an error names: its name, or the whole path when it has none.
@@ -2051,7 +2085,7 @@ fn read_prompt<'m>(
     target: &mut impl Target<'m>,
     cache: &mut PromptCache,
     (prompt, namespace): (&str, &CacheNamespace),
-    stopping: &AtomicBool,
+    output: &Output,
     defer: usize,
 ) -> std::result::Result<PromptRead, String> {
     let tokens = model
@@ -2061,8 +2095,7 @@ fn read_prompt<'m>(
     if tokens.is_empty() {
         return Err("the rendered prompt is empty".to_string());
     }
-    let (batch, cached, decoded) =
-        read_tokens(target, cache, (&tokens, namespace), stopping, defer)?;
+    let (batch, cached, decoded) = read_tokens(target, cache, (&tokens, namespace), output, defer)?;
     Ok(PromptRead {
         tokens,
         batch,
@@ -2082,7 +2115,7 @@ fn read_tokens<'m>(
     target: &mut impl Target<'m>,
     cache: &mut PromptCache,
     (tokens, namespace): (&[Token], &CacheNamespace),
-    stopping: &AtomicBool,
+    output: &Output,
     defer: usize,
 ) -> std::result::Result<(Batch, usize, usize), String> {
     let n_ctx = usize::try_from(target.context().n_ctx()).unwrap_or(usize::MAX);
@@ -2102,7 +2135,14 @@ fn read_tokens<'m>(
     // Each span is timed to its computation's end, so the reading's cost and the save's stay
     // apart; sampling, and the save itself, wait for that computation anyway.
     let started = Instant::now();
-    decode_span(target, &mut batch, tokens, start..split, stopping)?;
+    decode_span(
+        target,
+        &mut batch,
+        tokens,
+        start..split,
+        &output.events,
+        &output.stopping,
+    )?;
     target.context_mut().synchronize();
     let mut read = started.elapsed();
     if let Some(at) = checkpoint {
@@ -2115,7 +2155,14 @@ fn read_tokens<'m>(
         return Ok((batch, start, split));
     }
     let resumed = Instant::now();
-    decode_span(target, &mut batch, tokens, split..tokens.len(), stopping)?;
+    decode_span(
+        target,
+        &mut batch,
+        tokens,
+        split..tokens.len(),
+        &output.events,
+        &output.stopping,
+    )?;
     target.context_mut().synchronize();
     read += resumed.elapsed();
     cache.read(tokens.len() - start, read);
@@ -2129,10 +2176,11 @@ fn decode_span<'m>(
     batch: &mut Batch,
     tokens: &[Token],
     span: Range<usize>,
-    stopping: &AtomicBool,
+    output_events: &mpsc::Sender<Event>,
+    output_stopping: &Arc<AtomicBool>,
 ) -> std::result::Result<(), String> {
     for from in span.clone().step_by(PROMPT_BATCH) {
-        if stopping.load(Ordering::Relaxed) {
+        if output_events.is_closed() || output_stopping.load(Ordering::Relaxed) {
             return Err(DECODE_STOPPED.to_string());
         }
         let to = (from + PROMPT_BATCH).min(span.end);
@@ -2162,9 +2210,11 @@ struct Output {
     stops: StopMatcher,
     pending: Vec<u8>,
     produced: u32,
+    /// Which of the `produced` tokens are reasoning.
+    reasoned: ReasoningCount,
     reasoning: Option<TagReasoningContext>,
     tools: Option<ToolSplit>,
-    harmony: Option<harmony::Reader>,
+    reply: Option<Reply>,
     require_tool_call: bool,
     /// Whether tool calls were sent; nothing is sent after them.
     called: bool,
@@ -2183,9 +2233,10 @@ impl Output {
             stops: StopMatcher::new(job.stop),
             pending: Vec::new(),
             produced: 0,
+            reasoned: ReasoningCount::default(),
             reasoning: job.reasoning,
             tools: job.tools.map(ToolSplit::new),
-            harmony: job.harmony,
+            reply: job.reply,
             require_tool_call: job.require_tool_call,
             called: false,
             failure: None,
@@ -2198,23 +2249,28 @@ impl Output {
     /// The reply's text the prompt wrote, for the grammar to be advanced over before the reply
     /// goes on from where the prompt left it.
     fn pending(&self) -> &str {
-        self.harmony.as_ref().map_or("", harmony::Reader::pending)
+        self.reply.as_ref().map_or("", Reply::pending)
     }
 
     /// Starts the reply where the prompt left it when it `goes_on` from there, sending the
-    /// text the prompt began the opened message with first; otherwise from a header.
+    /// text the prompt began the opened block with first; otherwise afresh. The reader read
+    /// that text with the prompt, so it is sent as what it is rather than read again: read
+    /// twice, a structured body's JSON would be doubled and could no longer end at its marker.
     fn begin(&mut self, goes_on: bool) {
-        if let Some(reader) = self.harmony.as_mut() {
+        if let Some(reader) = self.reply.as_mut() {
             let begun = reader.begin(goes_on);
-            // A client that is gone is found at the next send, as it is for any other.
-            self.route(&begun);
+            let goes_to = reader.goes_to();
+            if !self.called && !begun.is_empty() {
+                // A client that is gone is found at the next send, as it is for any other.
+                self.send_text(goes_to, begun);
+            }
         }
     }
 
-    /// Whether generation has left any reasoning block, so `response_format` applies: in a
-    /// Harmony reply, whether it is in its final message.
+    /// Whether generation has left any reasoning block, so `response_format` applies. A reply
+    /// read by a format's markers is held to its grammar whole, reasoning included.
     fn in_content(&self) -> bool {
-        match &self.harmony {
+        match &self.reply {
             Some(reader) => reader.in_grammar(),
             None => !self
                 .reasoning
@@ -2226,7 +2282,7 @@ impl Output {
     /// The end-of-generation tokens a required tool call rules out: all of `eog` but the one
     /// that ends a Harmony reply with a call.
     fn ruled_out(&self, eog: &[Token]) -> Vec<Token> {
-        let call = self.harmony.as_ref().map(|reader| reader.markers().call());
+        let call = self.reply.as_ref().and_then(Reply::ends_with_call);
         eog.iter().copied().filter(|&t| Some(t) != call).collect()
     }
 
@@ -2250,10 +2306,10 @@ impl Output {
             self.failure = Some(DECODE_STOPPED.to_string());
             return Some(FinishReason::Stop);
         }
-        // A Harmony marker is read before anything else, because two of them end generation
-        // and one of those completes a tool call.
+        // A format's marker is read before anything else, because some of them end generation
+        // and may make tool calls.
         if self
-            .harmony
+            .reply
             .as_ref()
             .is_some_and(|r| r.marks(token, self.stops.held()))
         {
@@ -2264,34 +2320,58 @@ impl Output {
         }
         self.produced += 1;
         let piece = piece();
-        if let Some(reader) = self.harmony.as_mut()
+        if let Some(reader) = self.reply.as_mut()
             && reader.in_header()
         {
-            // A header names a channel and a recipient, which no stop sequence applies to.
+            // A header names a channel and a recipient, or a block, which no stop sequence
+            // applies to.
+            self.reasoned.header();
             reader.text(&String::from_utf8_lossy(&piece));
             return self.spent();
         }
-        self.bytes(&piece)
+        let thinking = self.thinking();
+        let finish = self.bytes(&piece);
+        // A tag that opens or closes a reasoning block is reasoning, as the block's body is. An
+        // opening tag spelled over several tokens counts from the token that completes it.
+        if thinking || self.thinking() {
+            self.reasoned.reasoning();
+        }
+        finish
     }
 
-    /// Reads a Harmony marker, which ends generation when `eog`.
+    /// Whether the reply is in a reasoning block: a format's, or one the reasoning parser's
+    /// tags open.
+    fn thinking(&self) -> bool {
+        match &self.reply {
+            Some(reader) => reader.block() == Block::Reasoning,
+            None => self
+                .reasoning
+                .as_ref()
+                .is_some_and(TagReasoningContext::is_in_think_block),
+        }
+    }
+
+    /// Reads a format's marker, which ends generation when `eog`.
     fn mark(&mut self, token: Token, eog: bool) -> Option<FinishReason> {
-        // What the stop matcher and the character assembly still hold belongs to the message
-        // the marker closes.
+        // What the stop matcher and the character assembly still hold belongs to the block the
+        // marker closes.
         let mut held = self.stops.finish();
         held.push_str(&String::from_utf8_lossy(&std::mem::take(&mut self.pending)));
         if let Some(finish) = self.route(&held) {
             return Some(finish);
         }
-        let reader = self.harmony.as_mut()?;
+        let reader = self.reply.as_mut()?;
+        let before = reader.block();
+        let mark = reader.mark(token);
         // A marker that does not end generation is a completion token, whatever it does.
         if !eog {
             self.produced += 1;
+            self.reasoned.marker(before, reader.block());
         }
-        match reader.mark(token) {
-            harmony::Mark::Next => self.spent(),
-            harmony::Mark::Call(call) => Some(self.calls(None, vec![call])),
-            harmony::Mark::Done => Some(FinishReason::Stop),
+        match mark {
+            reply::Mark::Next => self.spent(),
+            reply::Mark::Calls(calls) => Some(self.calls(None, calls)),
+            reply::Mark::Done => Some(FinishReason::Stop),
         }
     }
 
@@ -2332,14 +2412,9 @@ impl Output {
         if self.called || text.is_empty() {
             return None;
         }
-        if let Some(reader) = self.harmony.as_mut() {
-            return match reader.text(text) {
-                harmony::Text::Reasoning => {
-                    (!self.send(Event::Reasoning(text.to_string()))).then_some(FinishReason::Stop)
-                }
-                harmony::Text::Content => self.content(text.to_string()),
-                harmony::Text::Held => None,
-            };
+        if let Some(reader) = self.reply.as_mut() {
+            let goes_to = reader.text(text);
+            return self.send_text(goes_to, text.to_string());
         }
         let (reasoning, content) = match self.reasoning.as_mut() {
             Some(parser) => {
@@ -2354,6 +2429,17 @@ impl Output {
             return Some(FinishReason::Stop);
         }
         self.content(content.unwrap_or_default())
+    }
+
+    /// Sends text a reply's reader has read where the reader says it goes.
+    fn send_text(&mut self, goes_to: reply::Text, text: String) -> Option<FinishReason> {
+        match goes_to {
+            reply::Text::Reasoning => {
+                (!self.send(Event::Reasoning(text))).then_some(FinishReason::Stop)
+            }
+            reply::Text::Content => self.content(text),
+            reply::Text::Held => None,
+        }
     }
 
     fn content(&mut self, content: String) -> Option<FinishReason> {
@@ -2410,9 +2496,13 @@ impl Output {
         }
         if !self.called
             && self.failure.is_none()
-            && let Some(call) = self.harmony.as_mut().and_then(harmony::Reader::finish)
+            && let Some(calls) = self
+                .reply
+                .as_mut()
+                .map(Reply::finish)
+                .filter(|calls| !calls.is_empty())
         {
-            finish = self.calls(None, vec![call]);
+            finish = self.calls(None, calls);
         }
         if !self.called
             && let Some(parser) = self.reasoning.as_mut()
@@ -2448,7 +2538,51 @@ impl Output {
             prompt_tokens: u32::try_from(prompt_tokens).unwrap_or(u32::MAX),
             cached_tokens: u32::try_from(self.cached).unwrap_or(u32::MAX),
             completion_tokens: self.produced,
+            reasoning_tokens: self.reasoned.tokens.min(self.produced),
         })
+    }
+}
+
+/// Counts the completion tokens that are reasoning: every token of a reasoning block, which is
+/// its body and the markers or tags that open and close it, and for a format's reply also the
+/// header that names it. A header's tokens are held until the marker that ends the header
+/// tells which block it opens. Tokens that end generation are not completion tokens, so they
+/// are not counted here either.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ReasoningCount {
+    tokens: u32,
+    /// The tokens of the header being read, whose block is not known yet.
+    header: u32,
+}
+
+impl ReasoningCount {
+    /// Counts a token of a header's text.
+    fn header(&mut self) {
+        self.header += 1;
+    }
+
+    /// Counts a token of a reasoning block.
+    fn reasoning(&mut self) {
+        self.tokens += 1;
+    }
+
+    /// Counts a format's marker, read in `before`, that leaves the reply in `after`.
+    fn marker(&mut self, before: Block, after: Block) {
+        match before {
+            // The marker that closes a reasoning block.
+            Block::Reasoning => self.tokens += 1,
+            // A marker in a header, or one that starts a header or a block.
+            Block::Between | Block::Header => self.header += 1,
+            // The marker that closes any other block.
+            Block::Body => self.header = 0,
+        }
+        match after {
+            Block::Reasoning if before != Block::Reasoning => {
+                self.tokens += std::mem::take(&mut self.header);
+            }
+            Block::Header | Block::Reasoning => {}
+            Block::Between | Block::Body => self.header = 0,
+        }
     }
 }
 
@@ -2648,19 +2782,25 @@ impl<'v> Picker<'v> {
         self.free.is_greedy() && self.constrained.is_none()
     }
 
-    fn sample(&mut self, context: &Context<'_>, index: i32, in_content: bool) -> Token {
+    /// Fails when a backend failed computing the decode, which leaves nothing to pick from.
+    fn sample(
+        &mut self,
+        context: &Context<'_>,
+        index: i32,
+        in_content: bool,
+    ) -> std::result::Result<Token, String> {
         let (used, other) = match &mut self.constrained {
             Some(constrained) if in_content => (constrained, Some(&mut self.free)),
             constrained => (&mut self.free, constrained.as_mut()),
         };
-        let token = used.sample(context, index);
+        let token = used.sample(context, index).map_err(|e| e.to_string())?;
         // The penalties lead each chain; the chain that did not pick still counts the token.
         if self.penalized
             && let Some(other) = other
         {
             other.accept_at(0, token);
         }
-        token
+        Ok(token)
     }
 }
 
@@ -2696,14 +2836,30 @@ fn model_and_draft(weights: &[PathBuf]) -> (Option<PathBuf>, Option<PathBuf>) {
             .is_some_and(gguf_files::is_draft_head)
             || DraftKind::dflash_of(w).is_some()
     });
-    (first_shard(&trunk), first_shard(&drafts))
+    // A projector, an importance matrix or a drafter named beside the model's weights is not the
+    // model, wherever `files` lists it: the model opens from the weights, or from what is named
+    // when nothing else is.
+    let model: Vec<PathBuf> = trunk
+        .iter()
+        .filter(|w| {
+            w.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(gguf_files::is_model_weights)
+        })
+        .cloned()
+        .collect();
+    let model = if model.is_empty() { trunk } else { model };
+    (first_shard(&model), first_shard(&drafts))
 }
 
 /// The GGUF a sharded model is opened from: the `-00001-of-` file, or the only file.
 fn first_shard(weights: &[PathBuf]) -> Option<PathBuf> {
     weights
         .iter()
-        .find(|w| w.to_string_lossy().contains("-00001-of-"))
+        .find(|w| {
+            w.file_name()
+                .is_some_and(|name| name.to_string_lossy().contains("-00001-of-"))
+        })
         .or_else(|| weights.first())
         .cloned()
 }
@@ -2867,8 +3023,8 @@ fn callable_tools<'t>(choice: Option<&ToolChoice>, tools: &'t [Tool]) -> Vec<&'t
     }
 }
 
-/// The names a Harmony reply's call may take: the tools `tool_choice` obliges a call to, when
-/// it obliges one, as a named choice does; otherwise the callable ones.
+/// The names a call in a reply read by a format's markers may take: the tools `tool_choice`
+/// obliges a call to, when it obliges one, as a named choice does; otherwise the callable ones.
 fn nameable_tools(callable: &[&Tool], obliged: &[&Tool]) -> Vec<String> {
     let tools = if obliged.is_empty() {
         callable
@@ -3020,8 +3176,67 @@ fn harmony_rules(markers: &harmony::Markers) -> String {
         "analysis ::= {channel} \"analysis\" {message} reasoning {end} {start} \"assistant\""
     );
     // The text between markers holds no `<|`, so it cannot spell one either.
-    rules.push_str("reasoning ::= ([^<] | \"<\" [^|])*\n");
+    rules.push_str("reasoning ::= ([^<] | \"<\"+ [^|<])* \"<\"*\n");
     let _ = writeln!(rules, "constrain ::= \" \" {constrain}? [A-Za-z0-9_-]+");
+    rules
+}
+
+/// The grammar of a whole Inkling reply that must call one of `tools`: a thinking block or
+/// none, then a call block, or several when `parallel`, each naming its tool in its header and
+/// holding `{"name":NAME,"args":ARGS}` with the arguments held to the tool's schema. Each
+/// marker is its token, never text spelling it. After a call's `<|end_message|>` the grammar
+/// may be complete, which is when the end-of-generation token that ends the reply is allowed.
+///
+/// Only the call follows the thinking, as only the call follows a Harmony reply's analysis
+/// (`harmony_call`). llama.cpp's server allows any thinking and text blocks before it, and a
+/// model that would rather answer than call then writes its answer in block after block until
+/// its budget runs out without ever calling, in text blocks or, without them, in thinking.
+fn inkling_call(
+    markers: &inkling::Markers,
+    tools: &[&Tool],
+    parallel: bool,
+) -> std::result::Result<String, OpenAIError> {
+    let [header, _, _, call, end] = markers.terminals();
+    let mut grammar = inkling_rules(markers);
+    let mut calls = Vec::with_capacity(tools.len());
+    for (i, tool) in tools.iter().enumerate() {
+        let prefix = format!("tool{i}-");
+        let arguments = json_grammar(&arguments_schema(tool), "tools")?;
+        grammar.push_str(&prefix_rules(&arguments, &prefix));
+        // The name, and the wrapper's opening `{"name":NAME,"args":`, as GBNF literals.
+        let name = serde_json::Value::String(tool.function.name.clone());
+        let open = serde_json::Value::String(format!("{{\"name\":{name},\"args\":"));
+        calls.push(format!("{name} {call} {open} {prefix}root \"}}\" {end}"));
+    }
+    let _ = writeln!(grammar, "call ::= {header} ({})", calls.join(" | "));
+    let more = if parallel { " call*" } else { "" };
+    let _ = writeln!(grammar, "root ::= thinking? call{more}");
+    Ok(grammar)
+}
+
+/// The grammar of a whole Inkling reply held to a `response_format`: thinking blocks, then one
+/// text block whose body is `reply`'s JSON, as llama.cpp's server holds one. Any other text
+/// would be content outside the schema. After the text block's `<|end_message|>` the grammar
+/// is complete, so only the end-of-generation token that ends the reply is left.
+fn inkling_reply(markers: &inkling::Markers, reply: &str) -> String {
+    let [header, _, text, _, end] = markers.terminals();
+    let mut grammar = inkling_rules(markers);
+    grammar.push_str(&prefix_rules(reply, "reply-"));
+    let _ = writeln!(
+        grammar,
+        "root ::= thinking* {header} {text} reply-root {end}"
+    );
+    grammar
+}
+
+/// The rules both Inkling grammars share: a thinking block after its header, and the body of a
+/// block that holds text.
+fn inkling_rules(markers: &inkling::Markers) -> String {
+    let [header, thinking, _, _, end] = markers.terminals();
+    let mut rules = String::new();
+    let _ = writeln!(rules, "thinking ::= {header} {thinking} body {end}");
+    // The text between markers holds no `<|`, so it cannot spell one either.
+    rules.push_str("body ::= ([^<] | \"<\"+ [^|<])* \"<\"*\n");
     rules
 }
 
@@ -3221,17 +3436,23 @@ fn chunk(
 
 /// A reply's usage: its prompt, which counts once however many choices read it, with how many
 /// of its tokens the first choice read from the cache, and the completion tokens of every
-/// choice.
-fn usage(prompt: &Outcome, completion_tokens: u32) -> CompletionUsage {
+/// choice, with how many of them are reasoning. A reply with no reasoning reports 0, as the
+/// engine reads every token it generates.
+fn usage(prompt: &Outcome, completion: Completion) -> CompletionUsage {
     CompletionUsage {
         prompt_tokens: prompt.prompt_tokens,
-        completion_tokens,
-        total_tokens: prompt.prompt_tokens.saturating_add(completion_tokens),
+        completion_tokens: completion.tokens,
+        total_tokens: prompt.prompt_tokens.saturating_add(completion.tokens),
         prompt_tokens_details: Some(PromptTokensDetails {
             audio_tokens: None,
             cached_tokens: Some(prompt.cached_tokens),
         }),
-        completion_tokens_details: None,
+        completion_tokens_details: Some(CompletionTokensDetails {
+            accepted_prediction_tokens: None,
+            audio_tokens: None,
+            reasoning_tokens: Some(completion.reasoning),
+            rejected_prediction_tokens: None,
+        }),
     }
 }
 
@@ -3250,7 +3471,7 @@ fn now() -> u32 {
 /// The cache namespace of the caller this request runs for: its authenticated principal's, or
 /// the shared one of an unauthenticated or internal request, as the runtime scopes each request.
 async fn caller() -> CacheNamespace {
-    RequestContext::current(AsyncMarker::new().await).cache_namespace()
+    RequestContext::current(AsyncMarker::new().await).caller_namespace()
 }
 
 fn api_error(message: &str) -> OpenAIError {
@@ -3319,6 +3540,74 @@ mod tests {
         );
     }
 
+    /// A projector, an importance matrix or a drafter named beside the model's weights is never
+    /// opened as the model, before or after them in `files`, sharded or not; named alone, it is.
+    #[test]
+    fn a_file_named_beside_the_weights_is_not_opened_as_the_model() {
+        let paths = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(PathBuf::from).collect() };
+        for beside in [
+            "mmproj-F16.gguf",
+            "Model-mmproj-Q6_K.gguf",
+            "Model-Q5_K_M-mmproj-00001-of-00001.gguf",
+            "Model-imatrix.gguf",
+            "eagle3-Model-Q8_0-00001-of-00001.gguf",
+        ] {
+            for weights in [
+                paths(&[beside, "Model-Q4_K_M.gguf"]),
+                paths(&["Model-Q4_K_M.gguf", beside]),
+            ] {
+                assert_eq!(
+                    model_and_draft(&weights),
+                    (Some(PathBuf::from("Model-Q4_K_M.gguf")), None),
+                    "weights {weights:?}"
+                );
+            }
+        }
+        assert_eq!(
+            model_and_draft(&paths(&[
+                "Q4_K_M/Model-Q4_K_M-00002-of-00002.gguf",
+                "mmproj-F16.gguf",
+                "Q4_K_M/Model-Q4_K_M-00001-of-00002.gguf",
+            ])),
+            (
+                Some(PathBuf::from("Q4_K_M/Model-Q4_K_M-00001-of-00002.gguf")),
+                None
+            )
+        );
+        assert_eq!(
+            model_and_draft(&paths(&["Model-imatrix.gguf"])),
+            (Some(PathBuf::from("Model-imatrix.gguf")), None)
+        );
+    }
+
+    /// A shard is told by its file's name, not by the folders above it, as the load line tells
+    /// it: a cache directory named like a shard does not make every file in it one.
+    #[test]
+    fn a_shard_is_told_by_its_file_name() {
+        let root = Path::new("/data/hf-00001-of-02/hub");
+        assert_eq!(
+            first_shard(&[
+                root.join("mtp-Model-Q8_0.gguf"),
+                root.join("dflash-Model-Q8_0-00001-of-00002.gguf"),
+            ]),
+            Some(root.join("dflash-Model-Q8_0-00001-of-00002.gguf"))
+        );
+    }
+
+    /// A cache root whose path is not UTF-8 changes nothing: the file's own name decides
+    /// whether it is the model's weights.
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_root_that_is_not_utf8_still_opens_the_model_from_its_weights() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = Path::new(std::ffi::OsStr::from_bytes(b"/home/op\xff/hub"));
+        let weights = vec![root.join("mmproj-F16.gguf"), root.join("Model-Q4_K_M.gguf")];
+        assert_eq!(
+            model_and_draft(&weights),
+            (Some(root.join("Model-Q4_K_M.gguf")), None)
+        );
+    }
+
     /// Measured on three DGX Sparks (GLM-5.3, the PR build): a 29-token prompt read in 270 ms,
     /// and a checkpoint saved in 300 ms. A checkpoint is worth saving only over a prefix that
     /// would take longer to read again than the save takes.
@@ -3381,7 +3670,7 @@ mod tests {
             reasoning,
             require_tool_call: matcher.requires_tool_call(),
             tools: Some(matcher),
-            harmony: None,
+            reply: None,
             stopping: Arc::default(),
             events,
         };
@@ -3712,7 +4001,7 @@ mod tests {
             stop: Vec::new(),
             reasoning: reasoning_parser(template, prompt),
             tools: None,
-            harmony: None,
+            reply: None,
             require_tool_call: false,
             stopping: Arc::default(),
             events,
@@ -3793,18 +4082,23 @@ mod tests {
 
     const HARMONY: &str = "{{ '<|start|>assistant<|channel|>final<|message|>' }}{{ '<|end|>' }}";
     const HARMONY_MARKERS: harmony::Markers = harmony::TEST_MARKERS;
+    /// The formats of a vocabulary that holds Harmony's markers alone.
+    const HARMONY_FORMATS: reply::Formats = reply::Formats {
+        harmony: Some(HARMONY_MARKERS),
+        inkling: None,
+    };
 
     /// Named templates may mix a Harmony template with one that is not: a request rendered
     /// with the other reads its reply as text, which a Harmony reader would hold as a header.
     #[test]
     fn only_a_request_whose_template_writes_harmony_reads_harmony() {
         assert_eq!(
-            request_markers(Some(HARMONY_MARKERS), HARMONY),
-            Some(HARMONY_MARKERS)
+            HARMONY_FORMATS.of(HARMONY),
+            Some(reply::Format::Harmony(HARMONY_MARKERS))
         );
         let chatml = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>{% endfor %}";
-        assert_eq!(request_markers(Some(HARMONY_MARKERS), chatml), None);
-        assert_eq!(request_markers(None, HARMONY), None);
+        assert_eq!(HARMONY_FORMATS.of(chatml), None);
+        assert_eq!(reply::Formats::default().of(HARMONY), None);
     }
 
     /// An `Output` reading a Harmony reply that may call `tools`, with `stop` sequences and a
@@ -3824,11 +4118,11 @@ mod tests {
             stop: stop.iter().map(ToString::to_string).collect(),
             reasoning: None,
             tools: None,
-            harmony: Some(harmony::Reader::new(
+            reply: Some(Reply::Harmony(harmony::Reader::new(
                 HARMONY_MARKERS,
                 tools,
-                harmony::Held::Nothing,
-            )),
+                reply::Held::Nothing,
+            ))),
             require_tool_call: false,
             stopping: Arc::default(),
             events,
@@ -3896,12 +4190,9 @@ mod tests {
     /// with `<|end|>`, as gpt-oss's own template renders one.
     const HARMONY_OPENS: &str = "{% for m in messages %}<|start|>{{ m.role }}{% if m.role == 'assistant' %}<|channel|>final{% endif %}<|message|>{{ m.content }}<|end|>{% endfor %}{% if add_generation_prompt %}<|start|>assistantOPENS{% endif %}";
 
-    /// The engine serving `template`, and the job it queues for a request with the fields
-    /// `request` sets (a question about France's capital, by default), and what that job sends.
-    fn harmony_job(
-        template: String,
-        request: serde_json::Value,
-    ) -> (LlamaCpp, String, Sampling, Output, mpsc::Receiver<Event>) {
+    /// An engine serving `template` for a model whose vocabulary holds Harmony's markers, with
+    /// no decode thread: the jobs it queues come out of the receiver.
+    fn harmony_engine(template: String) -> (LlamaCpp, std_mpsc::Receiver<Job>) {
         let (jobs, queued) = std_mpsc::channel();
         let llama = LlamaCpp {
             decoder: DecodeThread {
@@ -3913,7 +4204,7 @@ mod tests {
             model_name: "gpt-oss".to_string(),
             template: Either::Left(template),
             special: SpecialTokens::default(),
-            harmony: Some(HARMONY_MARKERS),
+            formats: HARMONY_FORMATS,
             reasoning_support: ReasoningSupport::default(),
             content_support: ContentSupport::default(),
             counter: AtomicUsize::new(0),
@@ -3921,6 +4212,16 @@ mod tests {
             reused_prompt_tokens: Arc::default(),
             prompt_ends_in_steps: Arc::default(),
         };
+        (llama, queued)
+    }
+
+    /// The engine serving `template`, and the job it queues for a request with the fields
+    /// `request` sets (a question about France's capital, by default), and what that job sends.
+    fn harmony_job(
+        template: String,
+        request: serde_json::Value,
+    ) -> (LlamaCpp, String, Sampling, Output, mpsc::Receiver<Event>) {
+        let (llama, queued) = harmony_engine(template);
         let mut req = serde_json::json!({
             "model": "gpt-oss",
             "messages": [{ "role": "user", "content": "What is the capital of France?" }],
@@ -4390,11 +4691,11 @@ mod tests {
             stop: Vec::new(),
             reasoning: None,
             tools: None,
-            harmony: Some(harmony::Reader::new(
+            reply: Some(Reply::Harmony(harmony::Reader::new(
                 HARMONY_MARKERS,
                 nameable_tools(&[&f, &g], &[&f]),
-                harmony::Held::Nothing,
-            )),
+                reply::Held::Nothing,
+            ))),
             require_tool_call: true,
             stopping: Arc::default(),
             events,
@@ -4432,6 +4733,11 @@ mod tests {
         );
         assert!(
             grammar.contains("constrain ::= \" \" <[7]>? [A-Za-z0-9_-]+\n"),
+            "{grammar}"
+        );
+        // reasoning text spells no `<|`, not even after another `<`
+        assert!(
+            grammar.contains("\nreasoning ::= ([^<] | \"<\"+ [^|<])* \"<\"*\n"),
             "{grammar}"
         );
         assert!(
@@ -4497,7 +4803,7 @@ mod tests {
         let refused = check_reply_format(
             &Either::Left(HARMONY.to_string()),
             Some("gpt-oss".to_string()),
-            None,
+            reply::Formats::default(),
             "gpt-oss-20b-mxfp4.gguf".to_string(),
         )
         .expect_err("a Harmony template without its markers is refused");
@@ -4510,27 +4816,27 @@ mod tests {
             check_reply_format(
                 &Either::Left(HARMONY.to_string()),
                 Some("gpt-oss".to_string()),
-                Some(HARMONY_MARKERS),
+                HARMONY_FORMATS,
                 "gpt-oss-20b-mxfp4.gguf".to_string(),
             )
             .expect("a Harmony template with its markers"),
-            Some(HARMONY_MARKERS)
+            HARMONY_FORMATS
         );
         assert_eq!(
             check_reply_format(
                 &Either::Left(THINKS.to_string()),
                 None,
-                Some(HARMONY_MARKERS),
+                HARMONY_FORMATS,
                 "qwen.gguf".to_string(),
             )
             .expect("a think-tag template"),
-            None,
+            reply::Formats::default(),
             "only a Harmony template's replies are read by the markers"
         );
         check_reply_format(
             &Either::Left(GEMMA4.to_string()),
             None,
-            None,
+            reply::Formats::default(),
             "gemma.gguf".to_string(),
         )
         .expect("a Gemma 4 template");
@@ -4570,7 +4876,12 @@ mod tests {
             entry(&[("name", "tool_use"), ("template", HARMONY)]),
         ]);
         assert!(matches!(
-            check_reply_format(&harmony, None, None, "gpt-oss.gguf".to_string()),
+            check_reply_format(
+                &harmony,
+                None,
+                reply::Formats::default(),
+                "gpt-oss.gguf".to_string()
+            ),
             Err(ChatError::UnsupportedArchitecture { .. })
         ));
     }
@@ -4656,7 +4967,7 @@ mod tests {
             stop: vec!["STOP".to_string()],
             reasoning: None,
             tools: None,
-            harmony: None,
+            reply: None,
             require_tool_call: false,
             stopping: Arc::default(),
             events,
@@ -4762,5 +5073,847 @@ mod tests {
         assert_eq!(count(Some(128)), Ok(128));
         assert_eq!(count(Some(0)), refused);
         assert_eq!(count(Some(129)), refused);
+    }
+
+    /// An Inkling chat template: the model's blocks, each closed by `<|end_message|>`, an
+    /// assistant's calls as call blocks whose arguments the template requires to be an object
+    /// (it raises on a string, as Inkling's own does), and no generation prompt, so the prompt
+    /// ends after the last message.
+    const INKLING: &str = r#"{%- set role_token = {"user": "<|message_user|>", "assistant": "<|message_model|>", "system": "<|message_system|>", "tool": "<|message_tool|>"} -%}
+{%- if tools -%}<|message_system|>tool_declare<|content_xml|>{{ tools | tojson }}<|end_message|>{%- endif -%}
+{%- for message in messages -%}
+{%- if message.content is string and message.content -%}{{ role_token[message.role] }}<|content_text|>{{ message.content }}<|end_message|>{%- endif -%}
+{%- if message.content is not string -%}{{ role_token[message.role] }}<|content_image|><|end_message|>{%- endif -%}
+{%- if message.role == "assistant" -%}
+{%- for tc in message.tool_calls or [] -%}
+{%- set args = tc.function.arguments -%}
+{%- if args is string -%}{{ raise_exception("tool call arguments must be a parsed object, not a JSON string; canonicalize upstream") }}{%- endif -%}
+<|message_model|>{{ tc.function.name }}<|content_invoke_tool_json|>{"name":{{ tc.function.name | tojson }},"args":{
+{%- for key, value in args | dictsort -%}{{ key | tojson }}:{{ value | tojson }}{%- if not loop.last -%},{%- endif -%}{%- endfor -%}
+}}<|end_message|>
+{%- endfor -%}
+<|content_model_end_sampling|>
+{%- endif -%}
+{%- endfor -%}"#;
+    const INKLING_MARKERS: inkling::Markers = inkling::TEST_MARKERS;
+    /// The formats of a vocabulary that holds Inkling's markers alone.
+    const INKLING_FORMATS: reply::Formats = reply::Formats {
+        harmony: None,
+        inkling: Some(INKLING_MARKERS),
+    };
+
+    /// Named templates may mix an Inkling template with one that is not: a request rendered
+    /// with the other reads its reply as text.
+    #[test]
+    fn only_a_request_whose_template_writes_inkling_reads_inkling() {
+        assert_eq!(
+            INKLING_FORMATS.of(INKLING),
+            Some(reply::Format::Inkling(INKLING_MARKERS))
+        );
+        assert_eq!(INKLING_FORMATS.of(THINKS), None);
+        assert_eq!(INKLING_FORMATS.of(HARMONY), None);
+        assert_eq!(HARMONY_FORMATS.of(INKLING), None);
+    }
+
+    #[test]
+    fn an_inkling_model_is_refused_only_when_its_vocabulary_lacks_the_markers() {
+        let check = |template: &str, found: reply::Formats| {
+            check_reply_format(
+                &Either::Left(template.to_string()),
+                Some("inkling2_loop".to_string()),
+                found,
+                "inkling-2-mini.gguf".to_string(),
+            )
+        };
+        for found in [reply::Formats::default(), HARMONY_FORMATS] {
+            assert_eq!(
+                check(INKLING, found)
+                    .expect_err("an Inkling template without its markers is refused")
+                    .to_string(),
+                "Architecture 'inkling2_loop' in inkling-2-mini.gguf is not supported by this Spice release. Upgrade Spice, or use a GGUF of a supported architecture: https://spiceai.org/docs/components/models#gguf-architectures"
+            );
+        }
+        assert_eq!(
+            check(INKLING, INKLING_FORMATS).expect("an Inkling template with its markers"),
+            INKLING_FORMATS
+        );
+        assert_eq!(
+            check(THINKS, INKLING_FORMATS).expect("a think-tag template"),
+            reply::Formats::default(),
+            "only an Inkling template's replies are read by the markers"
+        );
+    }
+
+    /// An `Output` reading an Inkling reply that may call `tools`, with `stop` sequences and a
+    /// token `limit`, and what it sends.
+    fn inkling_output(
+        tools: &[&str],
+        stop: &[&str],
+        limit: Option<usize>,
+    ) -> (Output, mpsc::Receiver<Event>) {
+        let (events, rx) = mpsc::channel(STREAM_BUFFER);
+        let tools = tools.iter().map(ToString::to_string).collect();
+        let job = Job {
+            prompt: String::new(),
+            namespace: CacheNamespace::Public,
+            limit,
+            sampling: Sampling::default(),
+            stop: stop.iter().map(ToString::to_string).collect(),
+            reasoning: None,
+            tools: None,
+            reply: Some(Reply::Inkling(inkling::Reader::new(
+                INKLING_MARKERS,
+                tools,
+                reply::Held::Nothing,
+            ))),
+            require_tool_call: false,
+            stopping: Arc::default(),
+            events,
+        };
+        let (_, _, out) = Output::new(job);
+        (out, rx)
+    }
+
+    /// Generates `reply`: each marker as its token, which ends generation if it is
+    /// `<|content_model_end_sampling|>`, and other text a character per token. Returns why
+    /// generation ended, and after how many tokens.
+    fn generate_inkling(out: &mut Output, reply: &str) -> (Option<FinishReason>, usize) {
+        let ending = Token(18);
+        let mut tokens = Vec::new();
+        for (marker, text) in inkling::spell(reply) {
+            match marker {
+                Some(token) => tokens.push((token, text)),
+                None => tokens.extend(text.chars().map(|c| (Token(100), c.to_string()))),
+            }
+        }
+        for (n, (token, text)) in tokens.into_iter().enumerate() {
+            if let Some(finish) = out.read(token, token == ending, || text.into_bytes()) {
+                return (Some(finish), n + 1);
+            }
+        }
+        (None, 0)
+    }
+
+    /// What the output sent, an event at a time: `r:` reasoning, `c:` content, and the calls
+    /// of one `t:` event.
+    fn events(mut rx: mpsc::Receiver<Event>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            out.push(match event {
+                Event::Reasoning(text) => format!("r:{text}"),
+                Event::Content(text) => format!("c:{text}"),
+                Event::ToolCalls(calls) => format!(
+                    "t:{}",
+                    calls
+                        .iter()
+                        .map(|c| format!("{}({})", c.function.name, c.function.arguments))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+                Event::Done(_) | Event::Failed(_) => continue,
+            });
+        }
+        joined(out)
+    }
+
+    #[test]
+    fn an_inkling_reply_sends_its_reasoning_then_its_answer() {
+        let (mut out, rx) = inkling_output(&[], &[], None);
+        let reply = "<|message_model|><|content_thinking|>Add them.<|end_message|><|message_model|><|content_text|>2 + 2 = 4<|end_message|><|content_model_end_sampling|>";
+        let (finish, n) = generate_inkling(&mut out, reply);
+        assert_eq!(finish, Some(FinishReason::Stop));
+        let outcome = out
+            .finish(FinishReason::Stop, 9)
+            .expect("the request succeeds");
+        // every token but the `<|content_model_end_sampling|>` that ends the reply
+        assert_eq!(outcome.completion_tokens as usize, n - 1);
+        assert_eq!(
+            events(rx),
+            ["r:Add them.".to_string(), "c:2 + 2 = 4".to_string()]
+        );
+    }
+
+    /// A call block does not end an Inkling reply: the reply's calls go out together, in one
+    /// event, when it ends.
+    #[test]
+    fn inkling_calls_go_out_together_when_the_reply_ends() {
+        let (mut out, rx) = inkling_output(&["get_weather", "get_time"], &[], None);
+        let reply = "<|message_model|><|content_thinking|>Look both up.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|><|message_model|>get_time<|content_invoke_tool_json|>{\"name\":\"get_time\",\"args\":{}}<|end_message|><|content_model_end_sampling|>";
+        let (finish, n) = generate_inkling(&mut out, reply);
+        assert_eq!(finish, Some(FinishReason::ToolCalls));
+        let outcome = out
+            .finish(FinishReason::ToolCalls, 9)
+            .expect("the request succeeds");
+        assert_eq!(
+            (outcome.finish, outcome.completion_tokens as usize),
+            (FinishReason::ToolCalls, n - 1)
+        );
+        assert_eq!(
+            events(rx),
+            [
+                "r:Look both up.".to_string(),
+                "t:get_weather({\"city\":\"Paris\"}) get_time({})".to_string()
+            ]
+        );
+    }
+
+    /// A reply cut off by the token budget makes the calls it made, and the one whose JSON is
+    /// complete though its `<|end_message|>` never came.
+    #[test]
+    fn an_inkling_call_cut_off_after_complete_json_is_still_made() {
+        // `<|message_model|>`, `f`, `<|content_invoke_tool_json|>` and the 22 characters of
+        // `{"name":"f","args":{}}`
+        let (mut out, rx) = inkling_output(&["f"], &[], Some(25));
+        let reply = "<|message_model|>f<|content_invoke_tool_json|>{\"name\":\"f\",\"args\":{}}<|end_message|><|content_model_end_sampling|>";
+        assert_eq!(
+            generate_inkling(&mut out, reply),
+            (Some(FinishReason::Length), 25)
+        );
+        let outcome = out
+            .finish(FinishReason::Length, 1)
+            .expect("the request succeeds");
+        assert_eq!(outcome.finish, FinishReason::ToolCalls);
+        assert_eq!(events(rx), ["t:f({})".to_string()]);
+    }
+
+    #[test]
+    fn an_inkling_reply_counts_its_markers_against_the_budget() {
+        // `<|message_model|>` and `<|content_text|>` leave two of four
+        let (mut out, rx) = inkling_output(&[], &[], Some(4));
+        let reply =
+            "<|message_model|><|content_text|>abcdef<|end_message|><|content_model_end_sampling|>";
+        assert_eq!(
+            generate_inkling(&mut out, reply),
+            (Some(FinishReason::Length), 4)
+        );
+        out.finish(FinishReason::Length, 1)
+            .expect("the request succeeds");
+        assert_eq!(events(rx), ["c:ab".to_string()]);
+    }
+
+    #[test]
+    fn a_stop_sequence_applies_to_an_inkling_body_but_not_its_header() {
+        let (mut out, rx) = inkling_output(&[], &["final"], None);
+        let reply = "<|message_model|><|content_thinking|>r<|end_message|><|message_model|>final<|content_text|>the final word<|end_message|><|content_model_end_sampling|>";
+        let (finish, _) = generate_inkling(&mut out, reply);
+        assert_eq!(finish, Some(FinishReason::Stop));
+        out.finish(FinishReason::Stop, 1)
+            .expect("the request succeeds");
+        assert_eq!(events(rx), ["r:r".to_string(), "c:the ".to_string()]);
+    }
+
+    #[test]
+    fn text_a_stop_sequence_holds_back_goes_out_before_the_next_inkling_block() {
+        // `x` may start the stop sequence, so it is held until the marker closes its block
+        let (mut out, rx) = inkling_output(&[], &["xyz"], None);
+        let reply = "<|message_model|><|content_thinking|>abx<|end_message|><|message_model|><|content_text|>c<|end_message|><|content_model_end_sampling|>";
+        generate_inkling(&mut out, reply);
+        out.finish(FinishReason::Stop, 1)
+            .expect("the request succeeds");
+        assert_eq!(events(rx), ["r:abx".to_string(), "c:c".to_string()]);
+    }
+
+    /// A call to a tool other than the one `tool_choice` names is dropped, so a required call
+    /// is not made.
+    #[test]
+    fn a_required_inkling_call_to_another_tool_fails_the_request() {
+        let (events, _rx) = mpsc::channel(STREAM_BUFFER);
+        let (_, _, mut output) = Output::new(Job {
+            prompt: String::new(),
+            namespace: CacheNamespace::Public,
+            limit: None,
+            sampling: Sampling::default(),
+            stop: Vec::new(),
+            reasoning: None,
+            tools: None,
+            reply: Some(Reply::Inkling(inkling::Reader::new(
+                INKLING_MARKERS,
+                vec!["f".to_string()],
+                reply::Held::Nothing,
+            ))),
+            require_tool_call: true,
+            stopping: Arc::default(),
+            events,
+        });
+        let reply = "<|message_model|>g<|content_invoke_tool_json|>{\"name\":\"g\",\"args\":{}}<|end_message|><|content_model_end_sampling|>";
+        assert_eq!(
+            generate_inkling(&mut output, reply).0,
+            Some(FinishReason::Stop)
+        );
+        assert_eq!(
+            output.finish(FinishReason::Stop, 1).map(|o| o.finish),
+            Err("Tool choice was required but no tools were called.".to_string())
+        );
+    }
+
+    /// An Inkling reply makes its calls at the end-of-generation token that ends any reply, so
+    /// none is left possible beside the others; a required call's grammar holds it instead.
+    #[test]
+    fn an_inkling_reply_leaves_no_end_of_generation_token_for_its_calls() {
+        let (out, _rx) = inkling_output(&["f"], &[], None);
+        assert_eq!(
+            out.ruled_out(&[Token(18), Token(99)]),
+            [Token(18), Token(99)]
+        );
+    }
+
+    #[test]
+    fn a_required_inkling_call_is_forced_by_a_grammar_over_the_whole_reply() {
+        let tool = weather_tool();
+        let grammar =
+            inkling_call(&INKLING_MARKERS, &[&tool], true).expect("the tool's schema converts");
+        // the test vocabulary's markers are tokens 11 to 18, matched as tokens
+        // a thinking block or none, then the calls: no text block or second thinking block, in
+        // which a model could answer instead of calling
+        assert!(
+            grammar.ends_with("root ::= thinking? call call*\n"),
+            "{grammar}"
+        );
+        assert!(
+            grammar.starts_with("thinking ::= <[11]> <[12]> body <[17]>\n"),
+            "{grammar}"
+        );
+        assert!(!grammar.contains("<[13]>"), "{grammar}");
+        // text spells no `<|`, not even after another `<`
+        assert!(
+            grammar.contains("\nbody ::= ([^<] | \"<\"+ [^|<])* \"<\"*\n"),
+            "{grammar}"
+        );
+        assert!(
+            grammar.contains(
+                "\ncall ::= <[11]> (\"get_weather\" <[14]> \"{\\\"name\\\":\\\"get_weather\\\",\\\"args\\\":\" tool0-root \"}\" <[17]>)\n"
+            ),
+            "{grammar}"
+        );
+        assert!(
+            !grammar.contains("<|"),
+            "no marker is written as text: {grammar}"
+        );
+        assert_eq!(
+            grammar.matches("\nroot ::=").count() + usize::from(grammar.starts_with("root ::=")),
+            1,
+            "one start rule: {grammar}"
+        );
+        // one call only, when the request asks for no parallel calls
+        let single = inkling_call(&INKLING_MARKERS, &[&tool], false).expect("one call");
+        assert!(single.ends_with("root ::= thinking? call\n"), "{single}");
+    }
+
+    #[test]
+    fn a_structured_inkling_reply_is_held_to_one_text_block() {
+        let reply = content_grammar("m", INKLING, Some(&answer_schema()), &[], &[])
+            .expect("the schema converts")
+            .expect("a json_schema format has a grammar");
+        let grammar = inkling_reply(&INKLING_MARKERS, &reply);
+        // thinking blocks, then one text block: no other text, which would be content outside
+        // the schema
+        assert!(
+            grammar.ends_with("root ::= thinking* <[11]> <[13]> reply-root <[17]>\n"),
+            "{grammar}"
+        );
+        assert!(!grammar.contains("\ntext ::="), "{grammar}");
+        assert_eq!(
+            grammar.matches("\nroot ::=").count() + usize::from(grammar.starts_with("root ::=")),
+            1,
+            "one start rule: {grammar}"
+        );
+    }
+
+    /// The engine serving an Inkling `template`, and the job it queues for a request with the
+    /// fields `request` sets (a question about France's capital, by default), and what that
+    /// job sends; or why the request is refused.
+    fn inkling_job(
+        template: &str,
+        request: serde_json::Value,
+    ) -> std::result::Result<(LlamaCpp, String, Sampling, Output, mpsc::Receiver<Event>), OpenAIError>
+    {
+        let (jobs, queued) = std_mpsc::channel();
+        let llama = LlamaCpp {
+            decoder: DecodeThread {
+                model: "inkling".to_string(),
+                jobs: Some(jobs),
+                stopping: Arc::default(),
+                freed: None,
+            },
+            model_name: "inkling".to_string(),
+            template: Either::Left(template.to_string()),
+            special: SpecialTokens::default(),
+            formats: INKLING_FORMATS,
+            reasoning_support: ReasoningSupport::default(),
+            content_support: ContentSupport::default(),
+            counter: AtomicUsize::new(0),
+            context_window: 0,
+            reused_prompt_tokens: Arc::default(),
+            prompt_ends_in_steps: Arc::default(),
+        };
+        let mut req = serde_json::json!({
+            "model": "inkling",
+            "messages": [{ "role": "user", "content": "What is the capital of France?" }],
+        });
+        if let (Some(req), serde_json::Value::Object(fields)) = (req.as_object_mut(), request) {
+            req.extend(fields);
+        }
+        let req: CreateChatCompletionRequest = serde_json::from_value(req).expect("a request");
+        let receivers = llama.submit(&req, &CacheNamespace::Public)?;
+        let rx = receivers.into_iter().next().expect("one choice");
+        let (prompt, sampling, out) = Output::new(queued.try_recv().expect("its job"));
+        Ok((llama, prompt, sampling, out, rx))
+    }
+
+    fn weather_tools(tool_choice: &str) -> serde_json::Value {
+        serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "city": { "type": "string" } },
+                        "required": ["city"],
+                    },
+                },
+            }],
+            "tool_choice": tool_choice,
+        })
+    }
+
+    /// Inkling's template has no generation prompt, so the reply starts between blocks, with
+    /// nothing for a grammar to be advanced over: a plain reply, a call, a required call and
+    /// a structured reply are each read from there, and held by their grammars from the root.
+    #[test]
+    fn an_inkling_reply_is_read_from_the_end_of_a_prompt_with_no_generation_prompt() {
+        let call = "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|><|content_model_end_sampling|>";
+        let mut not_parallel = weather_tools("required");
+        not_parallel["parallel_tool_calls"] = serde_json::json!(false);
+        let cases = [
+            (
+                serde_json::json!({}),
+                "<|message_model|><|content_thinking|>Recall it.<|end_message|><|message_model|><|content_text|>Paris<|end_message|><|content_model_end_sampling|>".to_string(),
+            ),
+            (weather_tools("auto"), call.to_string()),
+            (weather_tools("required"), call.to_string()),
+            (not_parallel, call.to_string()),
+            (
+                serde_json::json!({ "response_format": { "type": "json_object" } }),
+                "<|message_model|><|content_text|>{\"capital\":\"Paris\"}<|end_message|><|content_model_end_sampling|>".to_string(),
+            ),
+        ];
+        let read: Vec<_> = cases
+            .into_iter()
+            .map(|(request, reply)| {
+                let (_llama, prompt, sampling, mut out, rx) =
+                    inkling_job(INKLING, request).expect("the request is queued");
+                assert!(
+                    prompt.ends_with("<|message_user|><|content_text|>What is the capital of France?<|end_message|>"),
+                    "the prompt ends after the last message: {prompt:?}"
+                );
+                assert_eq!(out.pending(), "");
+                out.begin(true);
+                let root = sampling.grammar.as_deref().and_then(|grammar| {
+                    grammar
+                        .lines()
+                        .find_map(|line| line.strip_prefix("root ::= "))
+                        .map(ToString::to_string)
+                });
+                let finish = generate_inkling(&mut out, &reply)
+                    .0
+                    .expect("the reply ends at `<|content_model_end_sampling|>`");
+                let outcome = out.finish(finish, 1).expect("the request succeeds");
+                (events(rx), outcome.finish, root, sampling.ban_eog)
+            })
+            .collect();
+        let called = || vec!["t:get_weather({\"city\":\"Paris\"})".to_string()];
+        assert_eq!(
+            read,
+            [
+                (
+                    vec!["r:Recall it.".to_string(), "c:Paris".to_string()],
+                    FinishReason::Stop,
+                    None,
+                    false
+                ),
+                (called(), FinishReason::ToolCalls, None, false),
+                (
+                    called(),
+                    FinishReason::ToolCalls,
+                    Some("thinking? call call*".to_string()),
+                    false
+                ),
+                (
+                    called(),
+                    FinishReason::ToolCalls,
+                    Some("thinking? call".to_string()),
+                    false
+                ),
+                (
+                    vec!["c:{\"capital\":\"Paris\"}".to_string()],
+                    FinishReason::Stop,
+                    Some("thinking* <[11]> <[13]> reply-root <[17]>".to_string()),
+                    false
+                ),
+            ]
+        );
+    }
+
+    /// With `parallel_tool_calls` off, an Inkling reply ends at its first call's
+    /// `<|end_message|>`, under every `tool_choice`, so no token after it is read; with them on,
+    /// as by default, the reply goes on and makes every call.
+    #[test]
+    fn without_parallel_calls_an_inkling_reply_ends_at_its_first_call() {
+        let first = "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>";
+        let reply = format!(
+            "{first}<|message_model|>get_weather<|content_invoke_tool_json|>{{\"name\":\"get_weather\",\"args\":{{\"city\":\"Rome\"}}}}<|end_message|><|content_model_end_sampling|>"
+        );
+        // the tokens `generate_inkling` makes of `text`: a marker is one, other text one a
+        // character
+        let tokens = |text: &str| -> usize {
+            inkling::spell(text)
+                .iter()
+                .map(|(marker, text)| marker.map_or_else(|| text.chars().count(), |_| 1))
+                .sum()
+        };
+        let named =
+            serde_json::json!({ "type": "function", "function": { "name": "get_weather" } });
+        let read = |tool_choice: serde_json::Value, parallel: Option<bool>| {
+            let mut request = weather_tools("auto");
+            request["tool_choice"] = tool_choice;
+            if let Some(parallel) = parallel {
+                request["parallel_tool_calls"] = serde_json::json!(parallel);
+            }
+            let (_llama, _, _, mut out, rx) =
+                inkling_job(INKLING, request).expect("the request is queued");
+            out.begin(true);
+            let (finish, read) = generate_inkling(&mut out, &reply);
+            let finish = finish.expect("the reply ends");
+            let outcome = out.finish(finish, 1).expect("the request succeeds");
+            (outcome.finish, read, events(rx))
+        };
+        let paris = "get_weather({\"city\":\"Paris\"})";
+        for tool_choice in [
+            serde_json::json!("auto"),
+            serde_json::json!("required"),
+            named,
+        ] {
+            assert_eq!(
+                read(tool_choice.clone(), Some(false)),
+                (
+                    FinishReason::ToolCalls,
+                    tokens(first),
+                    vec![format!("t:{paris}")]
+                ),
+                "{tool_choice}"
+            );
+        }
+        let both = vec![format!("t:{paris} get_weather({{\"city\":\"Rome\"}})")];
+        for parallel in [None, Some(true)] {
+            assert_eq!(
+                read(serde_json::json!("auto"), parallel),
+                (FinishReason::ToolCalls, tokens(&reply), both.clone()),
+                "{parallel:?}"
+            );
+        }
+    }
+
+    /// A structured reply beside tools needs a grammar that allows either, which no tool-call
+    /// format but tagged calls has here, so it is refused rather than left unenforced.
+    #[test]
+    fn an_inkling_request_for_a_structured_reply_beside_tools_is_refused() {
+        let mut request = weather_tools("auto");
+        request["response_format"] = serde_json::json!({ "type": "json_object" });
+        let refused = inkling_job(INKLING, request).map(|_| ());
+        assert!(
+            matches!(
+                &refused,
+                Err(OpenAIError::InvalidArgument(message))
+                    if message == "Model 'inkling' can't combine a `json_schema` or `json_object` `response_format` with `tools`: its chat template's tool-call format can't be enforced alongside a schema. Send one or the other."
+            ),
+            "{refused:?}"
+        );
+    }
+
+    /// An assistant's earlier call reaches an Inkling template with its arguments as an object,
+    /// which the template requires: the request carries them as `OpenAI`'s JSON string.
+    #[test]
+    fn an_inkling_prompt_renders_an_earlier_calls_arguments_as_an_object() {
+        let request = |arguments: &str| {
+            let mut request = weather_tools("auto");
+            request["messages"] = serde_json::json!([
+                { "role": "user", "content": "Weather in Paris?" },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": { "name": "get_weather", "arguments": arguments },
+                    }],
+                },
+                { "role": "tool", "tool_call_id": "call-1", "content": "21C" },
+            ]);
+            request
+        };
+        let (_llama, prompt, ..) =
+            inkling_job(INKLING, request("{\"unit\":\"c\",\"city\":\"Paris\"}"))
+                .expect("the request is queued");
+        assert!(
+            prompt.contains("<|message_user|><|content_text|>Weather in Paris?<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"unit\":\"c\"}}<|end_message|><|content_model_end_sampling|><|message_tool|><|content_text|>21C<|end_message|>"),
+            "{prompt:?}"
+        );
+    }
+
+    /// How many tokens `generate_harmony` generates for `text`: one per marker, one per other
+    /// character.
+    fn harmony_tokens(text: &str) -> u32 {
+        harmony::spell(text)
+            .iter()
+            .map(|(marker, text)| match marker {
+                Some(_) => 1,
+                None => u32::try_from(text.chars().count()).expect("a short text"),
+            })
+            .sum()
+    }
+
+    /// Every token of an analysis message is reasoning: its header, its body and the `<|end|>`
+    /// that closes it. The final message's header and body are not.
+    #[test]
+    fn a_harmony_reply_counts_its_analysis_messages_as_reasoning() {
+        let analysis = "<|channel|>analysis<|message|>Add them.<|end|><|start|>assistant<|channel|>analysis<|message|>Check it.<|end|>";
+        let answer = "<|start|>assistant<|channel|>final<|message|>2 + 2 = 4";
+        let (mut out, _rx) = harmony_output(&[], &[], None);
+        let (finish, _) = generate_harmony(&mut out, &format!("{analysis}{answer}<|return|>"));
+        assert_eq!(finish, Some(FinishReason::Stop));
+        let outcome = out
+            .finish(FinishReason::Stop, 9)
+            .expect("the request succeeds");
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (
+                harmony_tokens(analysis),
+                harmony_tokens(analysis) + harmony_tokens(answer)
+            )
+        );
+    }
+
+    /// A call's header and arguments are the call, not reasoning.
+    #[test]
+    fn a_harmony_call_is_not_reasoning() {
+        let analysis = "<|channel|>analysis<|message|>Look it up.<|end|>";
+        let call = "<|start|>assistant<|channel|>commentary to=functions.get_weather<|message|>{\"city\":\"Paris\"}";
+        let (mut out, _rx) = harmony_output(&["get_weather"], &[], None);
+        let (finish, _) = generate_harmony(&mut out, &format!("{analysis}{call}<|call|>"));
+        assert_eq!(finish, Some(FinishReason::ToolCalls));
+        let outcome = out
+            .finish(FinishReason::ToolCalls, 9)
+            .expect("the request succeeds");
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (
+                harmony_tokens(analysis),
+                harmony_tokens(analysis) + harmony_tokens(call)
+            )
+        );
+    }
+
+    /// A reply that goes on in the analysis body the prompt opened counts the body and its
+    /// `<|end|>`; the prompt's own header is not a completion token.
+    #[test]
+    fn a_harmony_reply_that_goes_on_in_an_opened_analysis_counts_its_body() {
+        let (_llama, _, _, mut out, _rx) = harmony_job(
+            HARMONY_OPENS.replace("OPENS", "<|channel|>analysis<|message|>"),
+            serde_json::json!({}),
+        );
+        out.begin(true);
+        let analysis = "Recall it.<|end|>";
+        let answer = "<|start|>assistant<|channel|>final<|message|>Paris";
+        generate_harmony(&mut out, &format!("{analysis}{answer}<|return|>"));
+        let outcome = out
+            .finish(FinishReason::Stop, 1)
+            .expect("the request succeeds");
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (
+                harmony_tokens(analysis),
+                harmony_tokens(analysis) + harmony_tokens(answer)
+            )
+        );
+    }
+
+    /// How many tokens `generate_inkling` generates for `text`.
+    fn inkling_tokens(text: &str) -> u32 {
+        inkling::spell(text)
+            .iter()
+            .map(|(marker, text)| match marker {
+                Some(_) => 1,
+                None => u32::try_from(text.chars().count()).expect("a short text"),
+            })
+            .sum()
+    }
+
+    /// Every token of a thinking block is reasoning: its header, its body and the
+    /// `<|end_message|>` that closes it.
+    #[test]
+    fn an_inkling_reply_counts_its_thinking_block_as_reasoning() {
+        let thinking = "<|message_model|><|content_thinking|>Add them.<|end_message|>";
+        let answer = "<|message_model|><|content_text|>2 + 2 = 4<|end_message|>";
+        let (mut out, _rx) = inkling_output(&[], &[], None);
+        let (finish, _) = generate_inkling(
+            &mut out,
+            &format!("{thinking}{answer}<|content_model_end_sampling|>"),
+        );
+        assert_eq!(finish, Some(FinishReason::Stop));
+        let outcome = out
+            .finish(FinishReason::Stop, 9)
+            .expect("the request succeeds");
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (
+                inkling_tokens(thinking),
+                inkling_tokens(thinking) + inkling_tokens(answer)
+            )
+        );
+    }
+
+    /// The outcome of a reply of `pieces`, a token each, read with the parser chosen for
+    /// `template` and `prompt`.
+    fn tagged_outcome(template: &str, prompt: &str, pieces: &[&str]) -> Outcome {
+        let (events, _rx) = mpsc::channel(STREAM_BUFFER);
+        let job = Job {
+            prompt: String::new(),
+            namespace: CacheNamespace::Public,
+            limit: None,
+            sampling: Sampling::default(),
+            stop: Vec::new(),
+            reasoning: reasoning_parser(template, prompt),
+            tools: None,
+            reply: None,
+            require_tool_call: false,
+            stopping: Arc::default(),
+            events,
+        };
+        let (_, _, mut out) = Output::new(job);
+        for piece in pieces {
+            assert_eq!(
+                out.read(Token(100), false, || piece.as_bytes().to_vec()),
+                None
+            );
+        }
+        out.finish(FinishReason::Stop, 1)
+            .expect("the request succeeds")
+    }
+
+    /// The tags that open and close a reasoning block are reasoning, as its body is.
+    #[test]
+    fn a_think_tag_block_is_its_reasoning_tokens() {
+        let outcome = tagged_outcome(
+            THINKS,
+            "",
+            &["<think>", "Why", " not", "</think>", "4", "2"],
+        );
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (4, 6)
+        );
+        // a prompt that opens the block starts the reply inside it
+        let outcome = tagged_outcome(THINKS, "<think>\n", &["Why", "</think>", "42"]);
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (2, 3)
+        );
+        let outcome = tagged_outcome(
+            MISTRAL_THINK,
+            "[INST]Hi[/INST]",
+            &["[THINK]", "why", "[/THINK]", "42"],
+        );
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (3, 4)
+        );
+    }
+
+    /// A reply with no reasoning reports 0 reasoning tokens, not none: the engine reads every
+    /// token, so 0 is a count, as `OpenAI` reports it for a model that does not reason.
+    #[test]
+    fn a_reply_with_no_reasoning_reports_zero_reasoning_tokens() {
+        let outcome = tagged_outcome("{{ messages }}", "", &["<think>", "why", "</think>", "42"]);
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (0, 4)
+        );
+        let outcome = tagged_outcome(THINKS, "", &["4", "2"]);
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (0, 2)
+        );
+        let mut completion = Completion::default();
+        completion.add(&outcome);
+        let details = usage(&outcome, completion)
+            .completion_tokens_details
+            .expect("the usage details its completion tokens");
+        assert_eq!(details.reasoning_tokens, Some(0));
+    }
+
+    /// The usage of a request for `n` choices of `reply`, each read as the decode thread reads
+    /// it, through the streamed API when `stream`: the usage of its last chunk.
+    async fn harmony_usage(reply: &'static str, n: usize, stream: bool) -> CompletionUsage {
+        let (llama, queued) = harmony_engine(HARMONY_OPENS.replace("OPENS", ""));
+        let req: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-oss",
+            "messages": [{ "role": "user", "content": "What is 2 + 2?" }],
+            "n": n,
+            "stream": stream,
+            "stream_options": stream.then_some(serde_json::json!({ "include_usage": true })),
+        }))
+        .expect("a request");
+        let decoder = std::thread::spawn(move || {
+            for _ in 0..n {
+                let (_, _, mut out) = Output::new(queued.recv().expect("a job per choice"));
+                out.begin(true);
+                let finish = generate_harmony(&mut out, reply)
+                    .0
+                    .expect("the reply ends at `<|return|>`");
+                let (events, stopping) = (out.events.clone(), Arc::clone(&out.stopping));
+                let outcome = out.finish(finish, 7).expect("the request succeeds");
+                send_unless_stopping(&events, &stopping, Event::Done(outcome));
+            }
+        });
+        let usage = if stream {
+            let chunks: Vec<_> = futures::StreamExt::collect(
+                llama.chat_stream(req).await.expect("the request streams"),
+            )
+            .await;
+            chunks
+                .into_iter()
+                .map(|chunk| chunk.expect("a chunk"))
+                .last()
+                .and_then(|chunk| chunk.usage)
+        } else {
+            llama
+                .chat_request(req)
+                .await
+                .expect("the request succeeds")
+                .usage
+        };
+        decoder.join().expect("the decoder finishes");
+        usage.expect("the reply reports its usage")
+    }
+
+    /// A streamed reply reports the same usage as the same reply asked for whole, with the
+    /// reasoning tokens of every choice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn streamed_and_whole_replies_report_the_same_reasoning_tokens() {
+        const ANALYSIS: &str = "<|channel|>analysis<|message|>Add them.<|end|>";
+        const REPLY: &str = "<|channel|>analysis<|message|>Add them.<|end|><|start|>assistant<|channel|>final<|message|>4<|return|>";
+        let whole = harmony_usage(REPLY, 2, false).await;
+        let streamed = harmony_usage(REPLY, 2, true).await;
+        assert_eq!(streamed, whole);
+        // every token of both choices but the `<|return|>` that ends each
+        let completion = 2 * (harmony_tokens(REPLY) - 1);
+        assert_eq!(whole.completion_tokens, completion);
+        assert_eq!(
+            whole
+                .completion_tokens_details
+                .and_then(|details| details.reasoning_tokens),
+            Some(2 * harmony_tokens(ANALYSIS))
+        );
     }
 }

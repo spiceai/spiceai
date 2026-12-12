@@ -27,6 +27,7 @@ use datafusion::sql::sqlparser::ast::{
 };
 use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::{Dialect, IntervalStyle};
+use util::sql_string_literal::{QuoteEscape, backslash_escaped_string_literal};
 
 /// Databricks SQL dialect for Spark SQL compatibility.
 ///
@@ -65,6 +66,11 @@ impl Dialect for DatabricksDialect {
         ast::DataType::String(None)
     }
 
+    /// Databricks/Spark SQL reads `\` as an escape character in a string literal.
+    fn string_literal_to_sql(&self, s: &str) -> Option<ast::Expr> {
+        Some(backslash_escaped_string_literal(s, QuoteEscape::Unicode))
+    }
+
     /// Override scalar functions to translate `DataFusion` functions to Spark SQL equivalents.
     fn scalar_function_to_sql_overrides(
         &self,
@@ -74,6 +80,7 @@ impl Dialect for DatabricksDialect {
     ) -> datafusion::error::Result<Option<ast::Expr>> {
         match func_name {
             "array_has" | "list_has" => array_has_to_array_contains(unparser, args),
+            "strpos" => function_call(unparser, "instr", args).map(Some),
             _ => Ok(None),
         }
     }
@@ -105,6 +112,15 @@ fn array_has_to_array_contains(
         }
     }
 
+    function_call(unparser, "array_contains", args).map(Some)
+}
+
+/// A call of the Spark SQL function `name` with `args` in the order given.
+fn function_call(
+    unparser: &Unparser<'_>,
+    name: &str,
+    args: &[Expr],
+) -> datafusion::error::Result<ast::Expr> {
     let ast_args: Vec<FunctionArg> = args
         .iter()
         .map(|arg| {
@@ -114,10 +130,8 @@ fn array_has_to_array_contains(
         })
         .collect::<datafusion::error::Result<Vec<_>>>()?;
 
-    let ast_fn = ast::Expr::Function(Function {
-        name: ObjectName(vec![ast::ObjectNamePart::Identifier(Ident::new(
-            "array_contains",
-        ))]),
+    Ok(ast::Expr::Function(Function {
+        name: ObjectName(vec![ast::ObjectNamePart::Identifier(Ident::new(name))]),
         args: ast::FunctionArguments::List(ast::FunctionArgumentList {
             duplicate_treatment: None,
             args: ast_args,
@@ -129,9 +143,7 @@ fn array_has_to_array_contains(
         within_group: vec![],
         parameters: ast::FunctionArguments::None,
         uses_odbc_syntax: false,
-    });
-
-    Ok(Some(ast_fn))
+    }))
 }
 
 #[cfg(test)]
@@ -148,6 +160,22 @@ mod tests {
 
     fn create_dialect() -> DatabricksDialect {
         DatabricksDialect::new()
+    }
+
+    #[test]
+    fn string_literals_read_back_as_their_value() {
+        use util::sql_string_literal::test_support::{
+            UNICODE_QUOTE_LITERALS, assert_string_literals, read_spark,
+        };
+
+        let dialect = create_dialect();
+        let unparser = Unparser::new(&dialect);
+        assert_string_literals(
+            |expr| unparser.expr_to_sql(expr).expect("unparse").to_string(),
+            "`c`",
+            UNICODE_QUOTE_LITERALS,
+            read_spark,
+        );
     }
 
     #[test]
@@ -367,6 +395,17 @@ mod tests {
             result_str.contains("`array col`"),
             "Expected backtick quoting, got: {result_str}"
         );
+    }
+
+    #[test]
+    fn strpos_is_sent_as_instr() {
+        let dialect = create_dialect();
+        let expr = datafusion::prelude::strpos(datafusion::prelude::col("a"), lit("x"));
+        let sql = Unparser::new(&dialect)
+            .expr_to_sql(&expr)
+            .expect("unparse")
+            .to_string();
+        assert_eq!(sql, "instr(`a`, 'x')");
     }
 
     #[test]

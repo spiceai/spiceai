@@ -108,6 +108,26 @@ fn release_asset(version: &str, what: &str, override_var: &str) -> Result<String
 }
 
 async fn download(version: &str, asset: &str, file: &str, override_var: &str) -> Result<String> {
+    // In a task of its own, so that a caller that stops waiting (a source
+    // start cancelled because another source failed) cannot leave a half-
+    // unpacked release in the cache for the next run to find.
+    let (version, asset, file, override_var) = (
+        version.to_string(),
+        asset.to_string(),
+        file.to_string(),
+        override_var.to_string(),
+    );
+    tokio::spawn(async move { download_to_cache(&version, &asset, &file, &override_var).await })
+        .await
+        .context("the DuckDB download task failed")?
+}
+
+async fn download_to_cache(
+    version: &str,
+    asset: &str,
+    file: &str,
+    override_var: &str,
+) -> Result<String> {
     // Matrix combinations can resolve the same release concurrently.
     static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _download = DOWNLOAD.lock().await;
@@ -115,46 +135,164 @@ async fn download(version: &str, asset: &str, file: &str, override_var: &str) ->
     let dir = std::path::PathBuf::from(home).join(format!(".cache/spicescript/duckdb-{version}"));
     let binary = dir.join(file);
     if !binary.is_file() {
-        tokio::fs::create_dir_all(&dir).await?;
-        let archive = dir.join(asset);
-        let url = format!("https://github.com/duckdb/duckdb/releases/download/v{version}/{asset}");
-        let status = tokio::process::Command::new("curl")
-            .args(crate::release::CURL_RELEASE_RETRY)
-            .args(["-fsSL", "-o"])
-            .arg(&archive)
-            .arg(&url)
-            .status()
-            .await
-            .context("Failed to run curl")?;
-        if !status.success() {
-            bail!("Failed to download the DuckDB {version} {file} from {url}; set {override_var}");
-        }
-        let mut unpack = if asset.ends_with(".tar.gz") {
-            let mut tar = tokio::process::Command::new("tar");
-            tar.arg("-xzf").arg(&archive).arg("-C").arg(&dir);
-            tar
-        } else {
-            let mut unzip = tokio::process::Command::new("unzip");
-            unzip.args(["-o", "-q"]).arg(&archive).arg("-d").arg(&dir);
-            unzip
+        // Unpacked into a directory of this process's own, then renamed into
+        // place: runners that share a home directory (several runner instances
+        // on one macOS host) must never load a library or run a CLI another is
+        // still writing.
+        let name = dir
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        remove_stale_staging(&dir, &name).await;
+        let staging = dir.with_file_name(format!("{name}.tmp-{}", std::process::id()));
+        let fetched = fetch_into(&staging, version, asset, file, override_var).await;
+        // Fetched or not, the staging directory goes: the next run gets
+        // another process id and would never reuse it.
+        let published = match fetched {
+            Ok(()) => publish(&staging.join(file), &dir, &binary).await,
+            Err(e) => Err(e),
         };
-        let status = unpack.status().await.context("Failed to unpack")?;
-        if !status.success() || !binary.is_file() {
-            bail!(
-                "Failed to unpack the DuckDB {version} {file} from {}",
-                archive.display()
-            );
-        }
+        let _ = tokio::fs::remove_dir_all(&staging).await;
+        published?;
     }
     Ok(binary.display().to_string())
 }
 
-/// `sql` as a COPY to standard output in the convention PostgreSQL's COPY uses
-/// and [`parse`] reads: every value quoted, NULL an unquoted empty field. So
-/// an empty string, a value with a newline and the text `NULL` all survive.
-pub fn copy_to_stdout(sql: &str) -> String {
+/// The longest one download of a release may take (curl's `--max-time`).
+const DOWNLOAD_MAX: std::time::Duration = std::time::Duration::from_mins(30);
+
+/// Removes staging directories of this release that a process killed while
+/// downloading left behind. Only those older than four times the longest a
+/// download may take: a live one is never that old, since its curl would have
+/// given up and its process removed it.
+async fn remove_stale_staging(dir: &std::path::Path, name: &str) {
+    let Some(parent) = dir.parent() else {
+        return;
+    };
+    let Ok(mut entries) = tokio::fs::read_dir(parent).await else {
+        return;
+    };
+    let prefix = format!("{name}.tmp-");
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let stale = entry.file_name().to_string_lossy().starts_with(&prefix)
+            && entry
+                .metadata()
+                .await
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > DOWNLOAD_MAX * 4);
+        if stale {
+            let _ = tokio::fs::remove_dir_all(entry.path()).await;
+        }
+    }
+}
+
+/// Downloads `asset` into `staging` and unpacks it there, leaving `file` in it.
+async fn fetch_into(
+    staging: &std::path::Path,
+    version: &str,
+    asset: &str,
+    file: &str,
+    override_var: &str,
+) -> Result<()> {
+    if staging.exists() {
+        tokio::fs::remove_dir_all(staging).await?;
+    }
+    tokio::fs::create_dir_all(staging).await?;
+    let archive = staging.join(asset);
+    let url = format!("https://github.com/duckdb/duckdb/releases/download/v{version}/{asset}");
+    let status = tokio::process::Command::new("curl")
+        .args(crate::release::CURL_RELEASE_RETRY)
+        // `--retry-max-time` bounds the retries, not one stalled transfer.
+        .args(["--max-time", &DOWNLOAD_MAX.as_secs().to_string()])
+        .args(["-fsSL", "-o"])
+        .arg(&archive)
+        .arg(&url)
+        .status()
+        .await
+        .context("Failed to run curl")?;
+    if !status.success() {
+        bail!("Failed to download the DuckDB {version} {file} from {url}; set {override_var}");
+    }
+    let mut unpack = if asset.ends_with(".tar.gz") {
+        let mut tar = tokio::process::Command::new("tar");
+        tar.arg("-xzf").arg(&archive).arg("-C").arg(staging);
+        tar
+    } else {
+        let mut unzip = tokio::process::Command::new("unzip");
+        unzip
+            .args(["-o", "-q"])
+            .arg(&archive)
+            .arg("-d")
+            .arg(staging);
+        unzip
+    };
+    let status = unpack.status().await.context("Failed to unpack")?;
+    if !status.success() || !staging.join(file).is_file() {
+        bail!(
+            "Failed to unpack the DuckDB {version} {file} from {}",
+            archive.display()
+        );
+    }
+    Ok(())
+}
+
+/// Renames the unpacked `file` into the shared directory: atomic within a
+/// filesystem, and replacing an identical copy another process put there.
+async fn publish(
+    unpacked: &std::path::Path,
+    dir: &std::path::Path,
+    binary: &std::path::Path,
+) -> Result<()> {
+    tokio::fs::create_dir_all(dir).await?;
+    tokio::fs::rename(unpacked, binary)
+        .await
+        .with_context(|| format!("Failed to put {} in {}", unpacked.display(), dir.display()))
+}
+
+/// A query's answer, which `DuckDB` writes to a file of its own: [`Self::copy`]
+/// is the statement that writes it and [`Self::read`] reads it back.
+///
+/// Never `/dev/stdout`: on macOS, `stat` of `/dev/stdout` sometimes fails while
+/// other processes stat theirs, and `DuckDB` then opens it as a new file with
+/// `O_EXCL`, which fails with "File exists".
+pub struct Answer {
+    dir: tempfile::TempDir,
+}
+
+impl Answer {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            dir: tempfile::tempdir().context("Failed to create a directory for a DuckDB answer")?,
+        })
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.dir.path().join("answer.csv")
+    }
+
+    /// `sql` as a COPY to this answer's file.
+    pub fn copy(&self, sql: &str) -> String {
+        copy_to(sql, &self.path())
+    }
+
+    /// Reads what [`Self::copy`] wrote.
+    pub async fn read(&self) -> Result<TextResult> {
+        let path = self.path();
+        let bytes = tokio::fs::read(&path)
+            .await
+            .with_context(|| format!("Failed to read the DuckDB answer {}", path.display()))?;
+        parse(&String::from_utf8_lossy(&bytes))
+    }
+}
+
+/// `sql` as a COPY to `path` in the convention PostgreSQL's COPY uses and
+/// [`parse`] reads: every value quoted, NULL an unquoted empty field. So an
+/// empty string, a value with a newline and the text `NULL` all survive.
+fn copy_to(sql: &str, path: &std::path::Path) -> String {
     let select = sql.trim().trim_end_matches(';').trim_end();
-    format!("COPY ({select}) TO '/dev/stdout' (FORMAT csv, HEADER, NULLSTR '', FORCE_QUOTE *)")
+    let path = path.display().to_string().replace('\'', "''");
+    format!("COPY ({select}) TO '{path}' (FORMAT csv, HEADER, NULLSTR '', FORCE_QUOTE *)")
 }
 
 /// Runs `prelude` with its output discarded, then `output` and `sql`, in the
@@ -186,8 +324,8 @@ pub async fn run(binary: &str, prelude: &str, output: &str, sql: &str) -> Result
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Reads an answer printed by [`copy_to_stdout`]: a header, then the rows.
-pub fn parse(text: &str) -> Result<TextResult> {
+/// Reads an answer written by [`copy_to`]: a header, then the rows.
+fn parse(text: &str) -> Result<TextResult> {
     let mut records = super::parse_csv(text)?.into_iter();
     let columns = records
         .next()
@@ -241,11 +379,11 @@ pub async fn generate(
 
 #[cfg(test)]
 mod tests {
-    use super::{copy_to_stdout, parse};
+    use super::{copy_to, parse};
 
     #[test]
     fn copy_output_keeps_empty_strings_newlines_and_the_word_null_apart_from_null() {
-        // DuckDB 1.5.5's CLI output for copy_to_stdout over
+        // DuckDB 1.5.5's output for copy_to over
         // VALUES (1, ''), (2, NULL), (3, 'a\nb'), (4, 'x,y'), (5, 'say "hi"'), (6, 'NULL').
         let answer = parse(
             "\"id\",\"s\"\n\"1\",\"\"\n\"2\",\n\"3\",\"a\nb\"\n\"4\",\"x,y\"\n\"5\",\"say \"\"hi\"\"\"\n\"6\",\"NULL\"\n",
@@ -273,8 +411,8 @@ mod tests {
     #[test]
     fn copies_a_query_whatever_its_trailing_semicolon() {
         assert_eq!(
-            copy_to_stdout("SELECT 1 ;\n"),
-            "COPY (SELECT 1) TO '/dev/stdout' (FORMAT csv, HEADER, NULLSTR '', FORCE_QUOTE *)"
+            copy_to("SELECT 1 ;\n", std::path::Path::new("/tmp/it's/answer.csv")),
+            "COPY (SELECT 1) TO '/tmp/it''s/answer.csv' (FORMAT csv, HEADER, NULLSTR '', FORCE_QUOTE *)"
         );
     }
 }

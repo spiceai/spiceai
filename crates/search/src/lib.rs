@@ -23,6 +23,7 @@ pub mod aggregation;
 pub mod generation;
 pub mod index;
 pub mod metadata;
+pub mod ordered_object;
 pub mod pipeline;
 pub mod provider;
 

@@ -110,10 +110,10 @@ jobs:
           minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
           minio_session_token: ${{ steps.rustfs.outputs.session-token }}
 
-      - name: Build spicescript
+      - name: Build testoperator
         uses: $/.github/actions/build-tool
         with:
-          package: spicescript
+          package: testoperator
 
   test:
     name: 'spicescript (${{ matrix.partition }})'
@@ -183,11 +183,11 @@ jobs:
           minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
           minio_session_token: ${{ steps.rustfs.outputs.session-token }}
 
-      - name: Download spicescript
+      - name: Download testoperator
         id: spicescript
         uses: $/.github/actions/build-tool
         with:
-          package: spicescript
+          package: testoperator
 
       # Scripts pull images as they start, so the login has to last the whole job.
       - name: Login to DockerHub
@@ -199,9 +199,15 @@ jobs:
         with:
           username: ${{ vars.DOCKERHUB_ORGANIZATION }}
 
+      - name: Configure apt mirrors
+        uses: $/.github/actions/configure-apt
+
       - name: Install the AWS CLI
         run: |
-          command -v unzip >/dev/null || { sudo apt-get update && sudo apt-get install -y unzip; }
+          if ! command -v unzip >/dev/null; then
+            bash .github/scripts/apt_get_update.sh
+            sudo apt-get install -y unzip
+          fi
           if ! command -v aws >/dev/null; then
             curl -fsSL -o "$RUNNER_TEMP/awscliv2.zip" https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
             unzip -q "$RUNNER_TEMP/awscliv2.zip" -d "$RUNNER_TEMP"
@@ -214,6 +220,9 @@ jobs:
             https://github.com/duckdb/duckdb/releases/download/v1.5.5/duckdb_cli-linux-amd64.zip
           unzip -o "$RUNNER_TEMP/duckdb.zip" -d "$RUNNER_TEMP/duckdb"
           echo "$RUNNER_TEMP/duckdb" >> "$GITHUB_PATH"
+
+      - name: Install SQLite CLI and ADBC driver
+        uses: $/.github/actions/setup-sqlite-adbc
 
       - name: Authenticate the Hugging Face cache
         uses: $/.github/actions/hf-cache-auth
@@ -233,7 +242,7 @@ jobs:
           for entry in "${script_paths[@]}"; do
             [[ "$entry" != -* ]] || { echo "::error::scripts entry '$entry' starts with '-'; give script paths only"; exit 1; }
           done
-          "${{ steps.spicescript.outputs.path }}" --jobs 4 \
+          "${{ steps.spicescript.outputs.path }}" script --jobs 4 \
             --partition ${{ matrix.partition }} \
             --spiced "$SPICED" \
             --spice-cli "$SPICE_CLI" \

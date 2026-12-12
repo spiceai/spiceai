@@ -1,0 +1,17 @@
+# s3[parquet]-cayenne[file]-layouts.yaml on `cayenne_vnext` (bench only).
+# Every layout of that file runs here, `partition` included: under
+# `cayenne_vnext` a partitioned acceleration is one table whose files record
+# their key.
+schedule: weekly
+tests:
+  bench:
+    spicepod_path: accelerated/s3[parquet]-cayenne[file]-vnext.yaml
+    query_set: clickbench
+    runner_type: spiceai-dev-large-runners
+    ready_wait: 1800
+    validate_results: true
+    layouts:
+    - sort
+    - cluster
+    - partition
+    - primary_key,time_column

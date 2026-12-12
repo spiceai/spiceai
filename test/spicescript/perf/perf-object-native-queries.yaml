@@ -1,0 +1,179 @@
+name: perf-object-native-queries
+duration: 1674s
+description: >
+  Query latency and throughput with object-native Cayenne data, against the
+  SQLite metastore with local data: warm point lookups (P99.9) and the TPC-H
+  SF1 query set (P99 of each query), a throughput sweep of 1, 8 and 32
+  clients over both, then lookups and TPC-H again after a restart, and after
+  a restart that lost the working directory, each with its time to ready and
+  its first query timed alone. Last, point lookups on a table that appends
+  new rows every second, first with no writer and then while the appends
+  commit, to show whether a query waits behind a commit. Every answer is
+  checked against PostgreSQL. A measurement, not a gate: it sets no latency
+  bounds.
+
+sources:
+  # The source and the oracle. Not MySQL, as the other perf scripts use:
+  # here the source only loads the accelerations, and the oracle answers the
+  # TPC-H set once per phase, which PostgreSQL does at SF1 in about a minute.
+  src: { kind: postgres }
+  # The state location of the flag-on-s3 arm, with S3 Standard's latency per
+  # method. For one fixed delay instead, use `slow-lake: { kind: rustfs,
+  # latency: 20ms }` here and `object-native-s3-latency` below.
+  s3-standard-lake: { kind: rustfs, latency: s3-standard }
+  # The state location of the flag-on-s3-latency arm: every response 20 ms
+  # late, so a commit's head write is slow enough for a query that waits
+  # behind it to show in its P99.
+  slow-lake: { kind: rustfs, latency: 20ms }
+
+# Flag off (Cayenne `mode: file`, SQLite metastore, local data), flag on with
+# a local state location, flag on with the state location in RustFS behind
+# S3 Standard's latency, and flag on with RustFS 20 ms late on every response.
+variants:
+  flag-off: {}
+  flag-on-local: object-native
+  flag-on-s3: object-native-s3-standard
+  flag-on-s3-latency: object-native-s3-latency
+
+# Acceleration settings from the customer scenarios' object-native configs:
+# `storage_profile: ebs` and the segment and footer caches (a full-refresh
+# scenario from MySQL).
+# Results caching, on in those configs, is off here. Left out: the pod's CPU,
+# memory and query limits.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: perf-object-native-queries
+  runtime:
+    params: { cayenne_segment_cache_mb: '2048', cayenne_footer_cache_mb: '256' }
+    # On by default; it would answer repeated queries from memory.
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - { from: 'postgres:region', name: region, params: '${sources.src.params}', acceleration: &cayenne { enabled: true, engine: cayenne, mode: file, storage_profile: ebs, refresh_check_interval: 1h } }
+    - { from: 'postgres:nation', name: nation, params: '${sources.src.params}', acceleration: *cayenne }
+    - { from: 'postgres:supplier', name: supplier, params: '${sources.src.params}', acceleration: *cayenne }
+    - { from: 'postgres:customer', name: customer, params: '${sources.src.params}', acceleration: *cayenne }
+    - { from: 'postgres:part', name: part, params: '${sources.src.params}', acceleration: *cayenne }
+    - { from: 'postgres:partsupp', name: partsupp, params: '${sources.src.params}', acceleration: *cayenne }
+    - { from: 'postgres:orders', name: orders, params: '${sources.src.params}', acceleration: *cayenne }
+    - { from: 'postgres:lineitem', name: lineitem, params: '${sources.src.params}', acceleration: *cayenne }
+    # Appends the source's new rows; the last phase checks every second, so
+    # each refresh there is a commit.
+    - from: postgres:live
+      name: live
+      params: ${sources.src.params}
+      time_column: ts
+      acceleration: { enabled: true, engine: cayenne, mode: file, storage_profile: ebs, refresh_mode: append, refresh_check_interval: 1h }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+  query-timeout: 120s
+
+steps:
+  - dbgen: { scale: 1, into: [src] }
+  # For the oracle: without them PostgreSQL runs Q21's EXISTS subqueries as
+  # scans of `lineitem`, for over 17 minutes at SF1.
+  - source-exec:
+      src: |
+        CREATE INDEX lineitem_orderkey ON lineitem (l_orderkey);
+        CREATE INDEX orders_orderkey ON orders (o_orderkey);
+        CREATE TABLE live (id bigint PRIMARY KEY, ts timestamp NOT NULL, v bigint NOT NULL);
+        INSERT INTO live SELECT i, TIMESTAMP '2020-01-01', i * 7 FROM generate_series(1, 1000000) AS i;
+        ANALYZE;
+  - start: {}
+  # Non-vacuous: all of SF1 is there.
+  - query: SELECT (SELECT count(*) FROM orders) AS orders, (SELECT count(*) FROM lineitem) AS lineitem
+    expect: { rows: [['1500000', '6001215']] }
+
+  # Warm: each TPC-H query once, then the loads. Every load prints its
+  # latency per query too.
+  - corpus: ../../../crates/test-framework/src/queries/tpch/q*.sql
+  - load: &lookups
+      queries: &lookup-queries
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 1
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 600001
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 1200001
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 1800002
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 2400002
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 3000003
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 3600006
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 4200006
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 4800007
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 5999975
+      clients: 4
+      count: 12000
+  # 1,000 answers of each TPC-H query, for its P99.
+  - load:
+      corpus: ../../../crates/test-framework/src/queries/tpch/q*.sql
+      clients: 8
+      count: 22000
+
+  # Throughput: closed loops of 1, 8 and 32 clients for 30 s each, answers
+  # per second and P99 at each, for point lookups and for the TPC-H mix.
+  - load: { queries: *lookup-queries, clients: 1, duration: 30s }
+  - load: { queries: *lookup-queries, clients: 8, duration: 30s }
+  - load: { queries: *lookup-queries, clients: 32, duration: 30s }
+  - load: &tpch-mix { corpus: ../../../crates/test-framework/src/queries/tpch/q*.sql, clients: 1, duration: 30s }
+  - load: { <<: *tpch-mix, clients: 8 }
+  - load: { <<: *tpch-mix, clients: 32 }
+
+  # After a restart: time to ready, the first query alone, then the lookups
+  # and two passes of TPC-H (the count and maximum of each query).
+  - restart: {}
+  - spice-exec: &first SELECT o_orderkey, o_totalprice FROM orders WHERE o_orderkey = 3000003
+    times: 1
+  - load: *lookups
+  - load: &tpch
+      corpus: ../../../crates/test-framework/src/queries/tpch/q*.sql
+      clients: 2
+      count: 44
+
+  # After a restart that lost the working directory: flag off loads every
+  # table from the source again, flag on serves them from the state location.
+  - stop: {}
+  - wipe-instance-dir: { keep: [state] }
+  - start: {}
+  - spice-exec: *first
+    times: 1
+  - query: SELECT (SELECT count(*) FROM orders) AS orders, (SELECT count(*) FROM lineitem) AS lineitem
+    expect: { rows: [['1500000', '6001215']] }
+  - load: *lookups
+  - load: *tpch
+
+  # Point lookups on `live` with no writer, then while new rows commit about
+  # once a second. Each lookup reads a seeded row the writer never changes.
+  # Compare the two loads' P99 and P99.9: a P99 near one commit's head write or
+  # more shows that queries wait behind a commit.
+  - restart:
+      patch: { datasets: { live: { acceleration: { refresh_check_interval: 1s } } } }
+  - query: SELECT count(*) AS n FROM live
+    eventually: 60s
+  - load: &live-lookups
+      queries:
+        - SELECT id, v FROM live WHERE id = 1
+        - SELECT id, v FROM live WHERE id = 100003
+        - SELECT id, v FROM live WHERE id = 250007
+        - SELECT id, v FROM live WHERE id = 400009
+        - SELECT id, v FROM live WHERE id = 550001
+        - SELECT id, v FROM live WHERE id = 700001
+        - SELECT id, v FROM live WHERE id = 850003
+        - SELECT id, v FROM live WHERE id = 999999
+      clients: 4
+      count: 12000
+  - background:
+      id: live-writer
+      every: 200ms
+      source-exec:
+        src: >
+          INSERT INTO live SELECT 1000000 + (${round} - 1) * 10 + k,
+            TIMESTAMP '2030-01-01' + ${round} * INTERVAL '1 second', k
+          FROM generate_series(1, 10) AS k
+  # Non-vacuous: appends are committing before the measured load starts.
+  - query: SELECT count(*) > 1000000 AS appended FROM live
+    expect: { rows: [['true']] }
+    eventually: 30s
+  - load: *live-lookups
+  - stop-background: live-writer
+  - query: SELECT count(*) AS n, sum(v) AS v FROM live
+    eventually: 60s

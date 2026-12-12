@@ -1371,10 +1371,20 @@ mod tests {
         ];
         let server = SlowServer::dribbling_then_holding(chunks, Duration::from_millis(10));
 
-        let response = tokio::time::timeout(Duration::from_secs(5), responses_stream_from(&server))
-            .await
-            .expect("the terminal event ends the read without waiting for the server to hang up")
-            .expect("a completed Responses stream is an answer");
+        // The clock covers the request alone. Building the context's HTTP clients reads the
+        // system proxy settings, which on macOS lists the test binary's directory, and with
+        // many test processes starting at once that takes seconds.
+        let ctx = unhurried_context(server.url());
+        let config = responses_chat_config();
+        let messages = one_shot_prompt();
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_chat_streaming(&ctx, &config, &messages, false, false),
+        )
+        .await
+        .expect("the terminal event ends the read without waiting for the server to hang up")
+        .expect("a completed Responses stream is an answer");
 
         assert_eq!(response.content, "Hello, world");
         let usage = response.usage.expect("the terminal event carries usage");
@@ -1452,7 +1462,7 @@ mod tests {
     }
 
     /// The runtime keeps an SSE stream alive with a comment every 30 seconds
-    /// (`KEEP_ALIVE_INTERVAL` in `crates/runtime/src/http/v1/chat.rs`), and each one resets the
+    /// (`KEEP_ALIVE_INTERVAL` in `crates/runtime-http/src/v1/chat.rs`), and each one resets the
     /// client's read deadline. So a model that stops producing but never closes would hold the
     /// CLI open forever if the only bound counted bytes; the bound has to count events.
     #[tokio::test]
@@ -1575,7 +1585,7 @@ mod tests {
     }
 
     /// The runtime reports a mid-stream failure as an `error` event
-    /// (`to_openai_error_event` in `crates/runtime/src/http/v1/chat.rs`). Read as a chat
+    /// (`to_openai_error_event` in `crates/runtime-http/src/v1/chat.rs`). Read as a chat
     /// completion it parses as nothing, so it used to be discarded — leaving the user a
     /// truncated answer, printed as though it were whole, with no error and no exit code.
     #[tokio::test]

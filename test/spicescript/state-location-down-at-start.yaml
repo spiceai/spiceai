@@ -1,0 +1,199 @@
+name: state-location-down-at-start
+duration: 124s
+description: >
+  With `runtime.params.cayenne_vnext` enabled, a Cayenne dataset reads its
+  metastore from `runtime.state.location` while its accelerator initializes.
+  The location is down while `spiced` starts and back 20 s later: the dataset
+  keeps retrying its initialization and loads and serves once the location is
+  back, without a restart (#16870). A store outage after the dataset is Ready
+  recovers as soon as the store is back. Spicepod changes made while a serving
+  dataset cannot initialize its replacement, and while startup is still
+  initializing, take effect once the store is back (#17008). A later change
+  supersedes a replacement that is still retrying.
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: state-location-down-at-start
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+  views:
+    - name: item_view
+      sql: SELECT * FROM items
+
+defaults:
+  expect: { oracle: src }
+  # The last steps change the Spicepod while spiced runs.
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE items (id integer PRIMARY KEY, v text);
+        INSERT INTO items SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE 'v' || i END FROM generate_series(1, 1000) AS i;
+  - start: {}
+  - query: SELECT * FROM items
+    eventually: 60s
+  # A serving dataset's replacement fails initialization during an outage.
+  # Wait for the failure itself before restoring the store: the watcher must
+  # have attempted the changed definition while the location was down.
+  - stop-source: lake
+  - edit-spicepod:
+      spicepod: { name: reload-during-outage }
+      datasets:
+        items: { acceleration: { refresh_sql: 'SELECT * FROM items WHERE id <= 100' } }
+  - http: { path: /v1/spicepods }
+    expect: { status: 200, body-contains: reload-during-outage }
+    eventually: 60s
+  - assert-status: { dataset: items, status: Error }
+    eventually: 60s
+  - query: SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'items'
+    expect: { rows: [[items]] }
+  - start-source: lake
+  - query: SELECT * FROM items
+    oracle-sql: SELECT * FROM items WHERE id <= 100
+    eventually: 180s
+  - query: SELECT * FROM item_view
+    oracle-sql: SELECT * FROM items WHERE id <= 100
+    eventually: 60s
+  - explain: SELECT * FROM items
+    contains: CayenneAccelerationExec
+  # A second edit during an outage must replace the pending definition too.
+  - stop-source: lake
+  - edit-spicepod:
+      spicepod: { name: first-pending }
+      datasets:
+        items: { acceleration: { refresh_sql: 'SELECT * FROM items WHERE id <= 50' } }
+  - http: { path: /v1/spicepods }
+    expect: { status: 200, body-contains: first-pending }
+    eventually: 60s
+  - assert-status: { dataset: items, status: Error }
+    eventually: 60s
+  - edit-spicepod:
+      spicepod: { name: pending-latest }
+      datasets:
+        items: { acceleration: { refresh_sql: 'SELECT * FROM items WHERE id <= 25' } }
+  # The app name changes with the dataset, so this observes that the watcher
+  # finished applying the second edit before the store returns.
+  - http: { path: /v1/spicepods }
+    expect: { status: 200, body-contains: pending-latest }
+    eventually: 60s
+  - query: SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'items'
+    expect: { rows: [[items]] }
+  - start-source: lake
+  - query: SELECT * FROM items
+    oracle-sql: SELECT * FROM items WHERE id <= 25
+    eventually: 180s
+  - query: SELECT * FROM item_view
+    oracle-sql: SELECT * FROM items WHERE id <= 25
+    eventually: 60s
+  # An empty replacement must stop serving every row of the previous copy.
+  - edit-spicepod:
+      datasets:
+        items: { acceleration: { refresh_sql: 'SELECT * FROM items WHERE id < 0' } }
+  - query: SELECT count(*) AS n FROM items
+    oracle-sql: SELECT count(*) AS n FROM items WHERE id < 0
+    eventually: 60s
+  - query: SELECT count(*) AS n FROM item_view
+    oracle-sql: SELECT count(*) AS n FROM items WHERE id < 0
+    eventually: 60s
+  - edit-spicepod:
+      datasets:
+        items: { acceleration: { refresh_sql: 'SELECT * FROM items' } }
+  - query: SELECT * FROM items
+    eventually: 60s
+  # Down for 20 s after the dataset is Ready: recovers once the store is back.
+  - stop-source: lake
+  - sleep: 20s
+  - start-source: lake
+  - query: SELECT * FROM items
+    eventually: 60s
+  # Down while spiced starts.
+  - kill-spiced: {}
+  - stop-source: lake
+  - start: { wait: false }
+  - sleep: 20s
+  - start-source: lake
+  - query: SELECT * FROM items
+    eventually: 180s
+  # Down while spiced starts again, and the dataset changes while it retries:
+  # once the store is back it loads with the change.
+  - kill-spiced: {}
+  - stop-source: lake
+  - start: { wait: false }
+  # Its first initialization has failed and its load is retrying (the third
+  # start's dispatch). A change that arrives before that is #17008.
+  - assert-log: { count: { 'Loading datasets: 1 tasks dispatched': '>=3' } }
+    eventually: 60s
+  - edit-spicepod:
+      datasets:
+        items: { acceleration: { refresh_sql: 'SELECT * FROM items WHERE id <= 10' } }
+  - sleep: 15s
+  - start-source: lake
+  - query: SELECT count(*) AS n FROM items
+    oracle-sql: SELECT count(*) AS n FROM items WHERE id <= 10
+    eventually: 180s
+  # Change the definition before startup has dispatched the fourth load.
+  # Assert that the initialization window is still open, rather than relying
+  # on a sleep to choose which side of dispatch receives the edit.
+  - kill-spiced: {}
+  - stop-source: lake
+  - start: { wait: false }
+  - assert-status: { dataset: items, status: Initializing }
+    eventually: 10s
+  - assert-log: { count: { 'Loading datasets: 1 tasks dispatched': 3 } }
+  - edit-spicepod:
+      spicepod: { name: changed-during-initialization }
+      datasets:
+        items: { acceleration: { refresh_sql: 'SELECT * FROM items WHERE id <= 5' } }
+  - http: { path: /v1/spicepods }
+    expect: { status: 200, body-contains: changed-during-initialization }
+    eventually: 60s
+  - start-source: lake
+  - query: SELECT * FROM items
+    oracle-sql: SELECT * FROM items WHERE id <= 5
+    eventually: 180s
+  - query: SELECT * FROM item_view
+    oracle-sql: SELECT * FROM items WHERE id <= 5
+    eventually: 60s
+  - explain: SELECT * FROM items
+    contains: CayenneAccelerationExec
+  # Removing a dataset cancels its pending replacement. Restoring the store
+  # must not let that retry register a dataset the Spicepod no longer declares.
+  - stop-source: lake
+  - edit-spicepod:
+      spicepod: { name: pending-removal }
+      datasets:
+        items: { acceleration: { refresh_sql: 'SELECT * FROM items WHERE id <= 3' } }
+  - http: { path: /v1/spicepods }
+    expect: { status: 200, body-contains: pending-removal }
+    eventually: 60s
+  - assert-status: { dataset: items, status: Error }
+    eventually: 60s
+  - edit-spicepod:
+      spicepod: { name: removed-pending, datasets: [], views: [] }
+  - http: { path: /v1/spicepods }
+    expect: { status: 200, body-contains: removed-pending }
+    eventually: 60s
+  - start-source: lake
+  - query: SELECT count(*) AS n FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'items'
+    expect: { rows: [['0']] }
+    consistently: 10s

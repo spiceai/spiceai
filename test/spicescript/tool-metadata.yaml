@@ -1,8 +1,10 @@
 name: tool-metadata
+duration: 1s
 description: >
   `list_datasets` returns datasets a page at a time ({"datasets", "total",
   "has_more"}), searchable by name, description and column names, with only
-  the fields a dataset has; `table_schema` returns a compact listing (SQL types
+  the fields a dataset has, and marks a dataset with only full-text search
+  (no embeddings) as `can_search_documents`; `table_schema` returns a compact listing (SQL types
   with precision, NOT NULL, descriptions, the primary key) and, with `search`,
   only the matching columns and a count of the rest, with column names quoted
   as SQL writes them. Called with `POST /v1/tools/{name}`, as an MCP client or
@@ -36,6 +38,11 @@ spicepod:
       name: pages
       description: Product docs
       params: { file_format: parquet }
+      # Full-text search alone, with no embeddings, makes a dataset searchable.
+      acceleration: { enabled: true }
+      columns:
+        - name: customer_note
+          full_text_search: { enabled: true, row_id: [page_id] }
 
 defaults:
   api-key: tool-key
@@ -75,12 +82,13 @@ steps:
           - { name: customer_note, text: [5, 10] }
   - start: {}
 
-  # Every dataset, by name, with only the fields each has.
+  # Every dataset, by name, with only the fields each has: only `pages`, with a
+  # full-text search column, can be searched.
   - http: { method: POST, path: /v1/tools/list_datasets, headers: { content-type: application/json }, body: '{}' }
     expect:
       status: 200
       json:
-        - { pointer: '', equals: { datasets: [{ table: spice.public.orders, description: Customer orders }, { table: spice.public.pages, description: Product docs }, { table: spice.public.store_sales }], total: 3, has_more: false } }
+        - { pointer: '', equals: { datasets: [{ table: spice.public.orders, description: Customer orders }, { table: spice.public.pages, description: Product docs, can_search_documents: true }, { table: spice.public.store_sales }], total: 3, has_more: false } }
 
   # `null` arguments, as an MCP call without `arguments` sends, are no arguments.
   - http: { method: POST, path: /v1/tools/list_datasets, headers: { content-type: application/json }, body: 'null' }
@@ -101,14 +109,14 @@ steps:
     expect:
       status: 200
       json:
-        - { pointer: '', equals: { datasets: [{ table: spice.public.pages, description: Product docs }], total: 1, has_more: false } }
+        - { pointer: '', equals: { datasets: [{ table: spice.public.pages, description: Product docs, can_search_documents: true }], total: 1, has_more: false } }
 
   # Pages follow limit and offset.
   - http: { method: POST, path: /v1/tools/list_datasets, headers: { content-type: application/json }, body: '{"limit": 1, "offset": 1}' }
     expect:
       status: 200
       json:
-        - { pointer: '', equals: { datasets: [{ table: spice.public.pages, description: Product docs }], total: 3, has_more: true } }
+        - { pointer: '', equals: { datasets: [{ table: spice.public.pages, description: Product docs, can_search_documents: true }], total: 3, has_more: true } }
 
   # The compact listing: SQL types, NOT NULL, the Spicepod's column description, the primary key.
   - http: { method: POST, path: /v1/tools/table_schema, headers: { content-type: application/json }, body: '{"tables": ["orders"]}' }

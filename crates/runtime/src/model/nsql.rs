@@ -39,7 +39,7 @@ use datafusion::{
 };
 use futures::{StreamExt, TryStreamExt};
 use itertools::Itertools;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use runtime_datafusion_udfs::{
     bucket::BUCKET_SCALAR_UDF_NAME,
     cosine_distance::COSINE_DISTANCE_UDF_NAME,
@@ -59,7 +59,7 @@ use spicepod::{component::function::Function, semantic::Column};
 use tracing::Span;
 use tracing_futures::Instrument;
 
-#[cfg(all(test, feature = "models"))]
+#[cfg(all(any(test, feature = "test-support"), feature = "models"))]
 use runtime_datafusion_udfs::{ai::AI_UDF_NAME, embed::EMBED_UDF_NAME};
 
 use crate::{
@@ -68,7 +68,10 @@ use crate::{
     datafusion::{
         SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA,
         request_context_extension::get_current_datafusion,
-        udf::{UserFunctionInfo, effective_user_function_volatility, user_function_infos},
+        udf::{
+            UserFunctionInfo, effective_user_function_volatility, user_function_display_from,
+            user_function_infos,
+        },
     },
     tools::{SpiceModelTool, utils::tool_call_error_response},
 };
@@ -87,20 +90,20 @@ use runtime_tools::builtin::{
     table_schema::{TableSchemaTool, TableSchemaToolParams},
 };
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use crate::datafusion::pg_catalog::{COL_DESCRIPTION_UDF_NAME, OBJ_DESCRIPTION_UDF_NAME};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use crate::udtfs::LIST_UDFS_UDTF_NAME;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use crate::datafusion::udtf::{
     flatten_json::FLATTEN_JSON_UDTF_NAME, json_properties::FLATTEN_JSON_PROPERTIES_UDTF_NAME,
     json_tree::JSON_TREE_UDTF_NAME,
 };
 
-pub(crate) const DEFAULT_NSQL_CONTEXT_SAMPLE_LIMIT: usize = 3;
-pub(crate) const MAX_NSQL_CONTEXT_SAMPLE_LIMIT: usize = 100;
+pub const DEFAULT_NSQL_CONTEXT_SAMPLE_LIMIT: usize = 3;
+pub const MAX_NSQL_CONTEXT_SAMPLE_LIMIT: usize = 100;
 
 const DATA_SAMPLING_MAX_CONCURRENT: usize = 10;
 
@@ -115,7 +118,7 @@ const NSQL_CONTEXT_INSTRUCTIONS: [&str; 5] = [
 const NSQL_FUNCTION_CONTEXT_SUMMARY: &str = "Spice SQL runs on Apache DataFusion with the SQL parser configured for the PostgreSQL dialect. Standard DataFusion SQL functions are available. Additional Spice-specific and registered user-defined functions are listed below. Run SELECT * FROM list_udfs() to inspect the full registered function inventory";
 
 #[derive(Debug, Snafu)]
-pub(crate) enum NsqlContextError {
+pub enum NsqlContextError {
     #[snafu(display("Unexpected internal error. App not prepared in runtime."))]
     AppNotPrepared,
 
@@ -146,90 +149,90 @@ pub(crate) enum NsqlContextError {
 
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub(crate) struct SampleContextBlock {
-    pub(crate) title: String,
-    pub(crate) content: String,
+pub struct SampleContextBlock {
+    pub title: String,
+    pub content: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub(crate) struct NsqlContextJsonResponse {
+pub struct NsqlContextJsonResponse {
     /// The rendered NSQL context block injected into `/v1/nsql` model requests.
-    pub(crate) context: String,
+    pub context: String,
 
     /// High-level SQL generation instructions.
-    pub(crate) instructions: Vec<String>,
+    pub instructions: Vec<String>,
 
     /// SQL engine and dialect details for Spice SQL.
-    pub(crate) sql: NsqlSqlContext,
+    pub sql: NsqlSqlContext,
 
     /// In-scope datasets with schema, metadata, relationship, key, and index details.
-    pub(crate) datasets: Vec<NsqlDatasetContext>,
+    pub datasets: Vec<NsqlDatasetContext>,
 
     /// Available function groups filtered to the current `DataFusion` context.
-    pub(crate) functions: NsqlFunctionContext,
+    pub functions: NsqlFunctionContext,
 
     /// Optional sample blocks included when requested.
-    pub(crate) samples: Vec<SampleContextBlock>,
+    pub samples: Vec<SampleContextBlock>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub(crate) struct NsqlSqlContext {
-    pub(crate) engine: String,
-    pub(crate) version: String,
-    pub(crate) dialect: String,
-    pub(crate) parser: String,
-    pub(crate) notes: Vec<String>,
+pub struct NsqlSqlContext {
+    pub engine: String,
+    pub version: String,
+    pub dialect: String,
+    pub parser: String,
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub(crate) struct NsqlDatasetContext {
-    pub(crate) name: String,
+pub struct NsqlDatasetContext {
+    pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) catalog: Option<String>,
+    pub catalog: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) schema: Option<String>,
-    pub(crate) table: String,
+    pub schema: Option<String>,
+    pub table: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) description: Option<String>,
-    pub(crate) metadata: BTreeMap<String, String>,
-    pub(crate) columns: Vec<NsqlColumnContext>,
-    pub(crate) primary_key: Vec<String>,
-    pub(crate) unique_constraints: Vec<Vec<String>>,
-    pub(crate) foreign_keys: Vec<NsqlForeignKeyContext>,
-    pub(crate) indexes: Vec<NsqlIndexContext>,
-    pub(crate) search: NsqlDatasetSearchContext,
+    pub description: Option<String>,
+    pub metadata: BTreeMap<String, String>,
+    pub columns: Vec<NsqlColumnContext>,
+    pub primary_key: Vec<String>,
+    pub unique_constraints: Vec<Vec<String>>,
+    pub foreign_keys: Vec<NsqlForeignKeyContext>,
+    pub indexes: Vec<NsqlIndexContext>,
+    pub search: NsqlDatasetSearchContext,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub(crate) struct NsqlColumnContext {
-    pub(crate) name: String,
-    pub(crate) data_type: String,
+pub struct NsqlColumnContext {
+    pub name: String,
+    pub data_type: String,
     #[cfg_attr(feature = "openapi", schema(value_type = bool))]
-    pub(crate) nullable: bool,
+    pub nullable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) description: Option<String>,
+    pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) source_type: Option<String>,
-    pub(crate) metadata: BTreeMap<String, String>,
+    pub source_type: Option<String>,
+    pub metadata: BTreeMap<String, String>,
     #[cfg_attr(feature = "openapi", schema(value_type = bool))]
-    pub(crate) primary_key: NsqlColumnFlag,
+    pub primary_key: NsqlColumnFlag,
     #[cfg_attr(feature = "openapi", schema(value_type = bool))]
-    pub(crate) unique: NsqlColumnFlag,
+    pub unique: NsqlColumnFlag,
     #[cfg_attr(feature = "openapi", schema(value_type = bool))]
-    pub(crate) indexed: NsqlColumnFlag,
+    pub indexed: NsqlColumnFlag,
     #[cfg_attr(feature = "openapi", schema(value_type = bool))]
-    pub(crate) vector_search: NsqlColumnFlag,
+    pub vector_search: NsqlColumnFlag,
     #[cfg_attr(feature = "openapi", schema(value_type = bool))]
-    pub(crate) full_text_search: NsqlColumnFlag,
+    pub full_text_search: NsqlColumnFlag,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(transparent)]
-pub(crate) struct NsqlColumnFlag(bool);
+pub struct NsqlColumnFlag(bool);
 
 impl From<bool> for NsqlColumnFlag {
     fn from(value: bool) -> Self {
@@ -239,102 +242,103 @@ impl From<bool> for NsqlColumnFlag {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub(crate) struct NsqlForeignKeyContext {
-    pub(crate) columns: Vec<String>,
-    pub(crate) foreign_table: String,
-    pub(crate) foreign_columns: Vec<String>,
+pub struct NsqlForeignKeyContext {
+    pub columns: Vec<String>,
+    pub foreign_table: String,
+    pub foreign_columns: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub(crate) struct NsqlIndexContext {
+pub struct NsqlIndexContext {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) name: Option<String>,
-    pub(crate) columns: Vec<String>,
-    pub(crate) kind: String,
-    pub(crate) source: String,
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    pub kind: String,
+    pub source: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub(crate) struct NsqlDatasetSearchContext {
-    pub(crate) vector: Vec<NsqlVectorSearchContext>,
-    pub(crate) full_text: Vec<NsqlFullTextSearchContext>,
+pub struct NsqlDatasetSearchContext {
+    pub vector: Vec<NsqlVectorSearchContext>,
+    pub full_text: Vec<NsqlFullTextSearchContext>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub(crate) struct NsqlVectorSearchContext {
-    pub(crate) column: String,
-    pub(crate) function: String,
-    pub(crate) syntax: String,
-    pub(crate) model: String,
+pub struct NsqlVectorSearchContext {
+    pub column: String,
+    pub function: String,
+    pub syntax: String,
+    pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) engine: Option<String>,
-    pub(crate) row_id_columns: Vec<String>,
+    pub engine: Option<String>,
+    pub row_id_columns: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) vector_size: Option<usize>,
-    pub(crate) chunked: bool,
+    pub vector_size: Option<usize>,
+    pub chunked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) input_mode: Option<String>,
+    pub input_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) index: Option<NsqlIndexContext>,
-    pub(crate) required_columns: Vec<String>,
-    pub(crate) notes: Vec<String>,
+    pub index: Option<NsqlIndexContext>,
+    pub required_columns: Vec<String>,
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub(crate) struct NsqlFullTextSearchContext {
-    pub(crate) column: String,
-    pub(crate) function: String,
-    pub(crate) syntax: String,
-    pub(crate) engine: String,
-    pub(crate) index_store: String,
-    pub(crate) row_id_columns: Vec<String>,
+pub struct NsqlFullTextSearchContext {
+    pub column: String,
+    pub function: String,
+    pub syntax: String,
+    pub engine: String,
+    pub index_store: String,
+    pub row_id_columns: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) index: Option<NsqlIndexContext>,
-    pub(crate) required_columns: Vec<String>,
-    pub(crate) notes: Vec<String>,
+    pub index: Option<NsqlIndexContext>,
+    pub required_columns: Vec<String>,
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub(crate) struct NsqlFunctionContext {
-    pub(crate) summary: String,
-    pub(crate) json: Vec<NsqlFunctionContextEntry>,
-    pub(crate) search: Vec<NsqlFunctionContextEntry>,
-    pub(crate) additional: Vec<NsqlFunctionContextEntry>,
-    pub(crate) spark_compatibility: NsqlSparkFunctionContext,
-    pub(crate) user_defined: Vec<UserFunctionContextEntry>,
+pub struct NsqlFunctionContext {
+    pub summary: String,
+    pub json: Vec<NsqlFunctionContextEntry>,
+    pub search: Vec<NsqlFunctionContextEntry>,
+    pub additional: Vec<NsqlFunctionContextEntry>,
+    pub spark_compatibility: NsqlSparkFunctionContext,
+    pub user_defined: Vec<UserFunctionContextEntry>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub(crate) struct NsqlSparkFunctionContext {
-    pub(crate) description: String,
-    pub(crate) functions: Vec<String>,
+pub struct NsqlSparkFunctionContext {
+    pub description: String,
+    pub functions: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub(crate) struct NsqlFunctionContextEntry {
-    pub(crate) name: String,
+pub struct NsqlFunctionContextEntry {
+    pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) syntax: Option<String>,
+    pub syntax: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) description: Option<String>,
+    pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) function_type: Option<String>,
+    pub function_type: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) signatures: Vec<String>,
+    pub signatures: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) example: Option<String>,
+    pub example: Option<String>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl NsqlContextJsonResponse {
-    pub(crate) fn minimal_for_test(context: impl Into<String>) -> Self {
+    #[doc(hidden)]
+    pub fn minimal_for_test(context: impl Into<String>) -> Self {
         Self {
             context: context.into(),
             instructions: nsql_context_instructions(),
@@ -356,23 +360,23 @@ impl NsqlContextJsonResponse {
     }
 }
 
-pub(crate) struct NsqlContext {
-    pub(crate) json: NsqlContextJsonResponse,
-    pub(crate) message: ChatCompletionRequestMessage,
-    pub(crate) table_allowlist: Option<ResolvedTableAwareAllowlist>,
+pub struct NsqlContext {
+    pub json: NsqlContextJsonResponse,
+    pub message: ChatCompletionRequestMessage,
+    pub table_allowlist: Option<ResolvedTableAwareAllowlist>,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct NsqlContextOptions {
-    pub(crate) include_sampling: bool,
-    pub(crate) sampling_limit: usize,
-    pub(crate) include_examples: bool,
-    pub(crate) examples_limit: usize,
+pub struct NsqlContextOptions {
+    pub include_sampling: bool,
+    pub sampling_limit: usize,
+    pub include_examples: bool,
+    pub examples_limit: usize,
 }
 
 impl NsqlContextOptions {
     #[must_use]
-    pub(crate) fn from_nsql_request(sample_data_enabled: bool) -> Self {
+    pub fn from_nsql_request(sample_data_enabled: bool) -> Self {
         Self {
             include_sampling: sample_data_enabled,
             sampling_limit: DEFAULT_NSQL_CONTEXT_SAMPLE_LIMIT,
@@ -382,7 +386,7 @@ impl NsqlContextOptions {
     }
 
     #[must_use]
-    pub(crate) fn new(
+    pub fn new(
         include_sampling: bool,
         sampling_limit: usize,
         include_examples: bool,
@@ -1683,8 +1687,9 @@ fn inventory_entries(
         .collect_vec()
 }
 
-#[cfg(test)]
-pub(crate) fn all_context_function_names_for_test() -> HashSet<String> {
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn all_context_function_names_for_test() -> HashSet<String> {
     let mut names = [
         "json_get",
         "json_get_str",
@@ -1734,14 +1739,14 @@ pub(crate) fn all_context_function_names_for_test() -> HashSet<String> {
     names
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 struct TestBuiltinFunctionDefinition {
     function_type: Option<&'static str>,
     description: &'static str,
     syntax: &'static str,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn test_builtin_function_definition(name: &str) -> Option<TestBuiltinFunctionDefinition> {
     let lower_name = name.to_ascii_lowercase();
     let (function_type, description, syntax) = match lower_name.as_str() {
@@ -1915,7 +1920,7 @@ fn test_builtin_function_definition(name: &str) -> Option<TestBuiltinFunctionDef
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn function_inventory_for_test(available_names: &HashSet<String>) -> FunctionInventory {
     let mut inventory = FunctionInventory::default();
     for name in available_names {
@@ -1940,8 +1945,14 @@ fn function_inventory_for_test(available_names: &HashSet<String>) -> FunctionInv
     inventory
 }
 
-#[cfg(test)]
-pub(crate) fn nsql_function_context_for_test(
+#[cfg(any(test, feature = "test-support"))]
+#[expect(
+    clippy::implicit_hasher,
+    reason = "the names come from the function inventory, which uses the default hasher"
+)]
+#[doc(hidden)]
+#[must_use]
+pub fn nsql_function_context_for_test(
     app: &app::App,
     available_names: &HashSet<String>,
     vector_search: bool,
@@ -2007,13 +2018,13 @@ fn write_wrapped_function_names(output: &mut String, names: &[String]) {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub(crate) struct UserFunctionContextEntry {
-    pub(crate) name: String,
-    pub(crate) syntax: Option<String>,
-    pub(crate) kind: String,
-    pub(crate) volatility: String,
-    pub(crate) from: String,
-    pub(crate) description: Option<String>,
+pub struct UserFunctionContextEntry {
+    pub name: String,
+    pub syntax: Option<String>,
+    pub kind: String,
+    pub volatility: String,
+    pub from: String,
+    pub description: Option<String>,
 }
 
 fn user_function_args_signature(args: &[spicepod::component::function::FunctionArg]) -> String {
@@ -2057,7 +2068,12 @@ fn user_function_syntax(function: &Function) -> String {
     syntax
 }
 
-pub(crate) fn user_function_context_entries(
+#[expect(
+    clippy::implicit_hasher,
+    reason = "the names come from the function inventory, which uses the default hasher"
+)]
+#[must_use]
+pub fn user_function_context_entries(
     app: &app::App,
     available_names: &HashSet<String>,
     user_function_infos: Vec<UserFunctionInfo>,
@@ -2087,7 +2103,7 @@ pub(crate) fn user_function_context_entries(
                 syntax: Some(user_function_syntax(declaration)),
                 kind: declaration.kind.as_str().to_string(),
                 volatility: effective_user_function_volatility(declaration).to_string(),
-                from: declaration.from.clone(),
+                from: user_function_display_from(declaration),
                 description: declaration.description.clone().or(function.description),
             })
         })
@@ -2096,7 +2112,7 @@ pub(crate) fn user_function_context_entries(
     user_functions
 }
 
-pub(crate) fn write_user_function_context_entries(
+pub fn write_user_function_context_entries(
     output: &mut String,
     user_functions: &[UserFunctionContextEntry],
 ) {
@@ -2131,7 +2147,8 @@ fn user_function_context(
 }
 
 impl NsqlFunctionContext {
-    pub(crate) fn render_markdown(&self) -> String {
+    #[must_use]
+    pub fn render_markdown(&self) -> String {
         let mut context = format!("{}:\n", self.summary);
         write_function_entries(&mut context, "JSON functions", &self.json);
         write_function_entries(&mut context, "Search functions", &self.search);
@@ -2376,7 +2393,8 @@ fn write_dataset_context_list(
     }
 }
 
-pub(crate) fn render_nsql_dataset_relationship_context(datasets: &[NsqlDatasetContext]) -> String {
+#[must_use]
+pub fn render_nsql_dataset_relationship_context(datasets: &[NsqlDatasetContext]) -> String {
     let mut context = String::new();
 
     for dataset in datasets {
@@ -2497,7 +2515,8 @@ pub(crate) fn render_nsql_dataset_relationship_context(datasets: &[NsqlDatasetCo
     context
 }
 
-pub(crate) fn render_nsql_context_block(
+#[must_use]
+pub fn render_nsql_context_block(
     tables: &[TableReference],
     datasets: &[NsqlDatasetContext],
     schema_context: &str,
@@ -2606,7 +2625,7 @@ fn table_allowlist(
     Ok(table_allowlist)
 }
 
-pub(crate) async fn build_nsql_context(
+pub async fn build_nsql_context(
     rt: Arc<Runtime>,
     context: &Arc<RequestContext>,
     model: &str,

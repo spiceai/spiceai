@@ -29,9 +29,14 @@ use tokio::{
     sync::mpsc::{Receiver, channel},
 };
 
+#[cfg(target_os = "macos")]
+mod root_manifests;
+
 pub struct PodsWatcher {
     root_path: PathBuf,
     watcher: Option<notify::RecommendedWatcher>,
+    #[cfg(target_os = "macos")]
+    root_manifests: Option<root_manifests::RootManifestWatch>,
 }
 
 impl PodsWatcher {
@@ -40,6 +45,8 @@ impl PodsWatcher {
         Self {
             root_path: path.into(),
             watcher: None,
+            #[cfg(target_os = "macos")]
+            root_manifests: None,
         }
     }
 
@@ -63,12 +70,56 @@ impl PodsWatcher {
         let watch_paths = Arc::new(RwLock::new(get_watch_paths(&root_path).await));
         let refresh_generation = Arc::new(AtomicU64::new(0));
 
+        // On macOS the root manifests are also watched through `kqueue`, which reports their
+        // edits as they happen, and the platform watcher leaves those edits to it while it runs.
+        #[cfg(target_os = "macos")]
+        let root_manifests = root_manifests::RootManifestWatch::start(
+            &root_path,
+            root_spicepod_path.clone(),
+            {
+                let runtime_handle = runtime_handle.clone();
+                let watch_paths = Arc::clone(&watch_paths);
+                let refresh_generation = Arc::clone(&refresh_generation);
+                let root_path = root_path.clone();
+                let tx = tx.clone();
+                move || {
+                    refresh_watch_paths(
+                        &runtime_handle,
+                        &watch_paths,
+                        &refresh_generation,
+                        &root_path,
+                    );
+                    tracing::debug!("Detected root spicepod changes through kqueue");
+                    !matches!(
+                        tx.try_send(root_path.clone()),
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+                    )
+                }
+            },
+        )
+        .inspect_err(|err| {
+            tracing::debug!("Watching the root spicepod with kqueue failed, so FSEvents reports its edits: {err}");
+        })
+        .ok();
+        #[cfg(target_os = "macos")]
+        let root_manifests_running = root_manifests
+            .as_ref()
+            .map(root_manifests::RootManifestWatch::running);
+
         let mut watcher = notify::recommended_watcher(
             move |res: Result<notify::Event, notify::Error>| match res {
                 Ok(event) => {
-                    if is_root_spicepod_event(&root_spicepod_path, &event)
-                        && is_relevant_spicepods_event_kind(event.kind)
+                    let root_spicepod_edit = is_root_spicepod_event(&root_spicepod_path, &event)
+                        && is_relevant_spicepods_event_kind(event.kind);
+                    #[cfg(target_os = "macos")]
+                    if root_spicepod_edit
+                        && root_manifests_running
+                            .as_ref()
+                            .is_some_and(|running| running.load(Ordering::Acquire))
                     {
+                        return;
+                    }
+                    if root_spicepod_edit {
                         refresh_watch_paths(
                             &runtime_handle,
                             &watch_paths,
@@ -94,6 +145,10 @@ impl PodsWatcher {
         watch_root(&mut watcher, &self.root_path)?;
 
         self.watcher = Some(watcher);
+        #[cfg(target_os = "macos")]
+        {
+            self.root_manifests = root_manifests;
+        }
 
         Ok(rx)
     }
@@ -262,7 +317,7 @@ async fn try_get_watch_paths(app_path: impl Into<PathBuf>) -> spicepod::Result<V
     let spicepod = spicepod::Spicepod::load_definition(&root_dir).await?;
 
     for dep in spicepod.dependencies {
-        let dep_path = root_dir.join("spicepods").join(dep);
+        let dep_path = root_dir.join("spicepods").join(dep.from());
         dirs.push(dep_path);
     }
 
@@ -446,7 +501,9 @@ mod tests {
     /// On Linux the recursive walk is what fails, so this exercises the fallback directly. On
     /// macOS `FSEvents` does not walk the tree, so the recursive watch succeeds and this asserts
     /// the same end state by the ordinary path — either way an unreadable neighbour must not
-    /// stop the watcher, and edits to `spicepod.yaml` must still arrive.
+    /// stop the watcher, and edits to `spicepod.yaml` must still arrive. On macOS the `kqueue`
+    /// watch reports that edit whatever the platform watcher does, so the root must also still be
+    /// registered with the platform watcher, which reports edits to the files it references.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_unreadable_neighbour_directory_does_not_stop_the_watcher() {
@@ -455,7 +512,7 @@ mod tests {
         let root = tempfile::tempdir().expect("failed to create temp dir");
         // The watcher matches event paths against the paths it was given, and the platform
         // backend reports resolved ones — on macOS the temp dir is `/var/…`, a symlink to
-        // `/private/var/…`, so an unresolved root would match nothing and time out below.
+        // `/private/var/…`, so an unresolved root would match no platform watcher event.
         let root_path = root
             .path()
             .canonicalize()
@@ -489,6 +546,10 @@ mod tests {
             .expect("failed to modify spicepod");
 
         let changed = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv()).await;
+        let registered = watcher
+            .watcher
+            .as_mut()
+            .map(|platform_watcher| platform_watcher.unwatch(&root_path));
 
         // Restore before asserting so a failure still leaves the tree removable.
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
@@ -499,6 +560,9 @@ mod tests {
             Some(root_path.clone()),
             "a spicepod edit must still be reported after an unreadable neighbour is skipped"
         );
+        registered
+            .expect("the platform watcher must be running")
+            .expect("the root must still be registered with the platform watcher");
     }
 
     /// The fallback narrows the watch to `root_path`, which only means anything if the

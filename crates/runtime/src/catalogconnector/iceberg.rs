@@ -17,9 +17,9 @@ limitations under the License.
 use super::{CatalogConnector, ConnectorComponent, ParameterSpec, Parameters};
 use crate::{
     Runtime,
+    catalogconnector::iceberg_namespace::Namespace as HttpNamespace,
     component::catalog::{Catalog, table_selector},
     dataconnector::parameters::{ConnectorParams, aws::initiate_config_with_credentials},
-    http::v1::iceberg::namespace::Namespace as HttpNamespace,
 };
 use async_trait::async_trait;
 use aws_sdk_credential_bridge::S3CredentialProvider;
@@ -64,7 +64,8 @@ use iceberg::{
     },
 };
 use iceberg_catalog_rest::{
-    REST_CATALOG_PROP_URI, RestCatalog as IcebergRestCatalog, RestCatalogBuilder,
+    EndpointOverrideCheck, REST_CATALOG_PROP_URI, RestCatalog as IcebergRestCatalog,
+    RestCatalogBuilder,
 };
 use iceberg_storage_opendal::{CustomAwsCredentialLoader, OpenDalStorageFactory};
 use ns_lookup::verify_ns_lookup_and_tcp_connect;
@@ -337,6 +338,10 @@ pub(crate) fn map_param_name_to_iceberg_prop(param_name: &str) -> Option<Vec<Str
 impl CatalogConnector for IcebergCatalog {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn parameters(&self) -> Option<&Parameters> {
+        Some(&self.params)
     }
 
     async fn refreshable_catalog_provider(
@@ -1197,6 +1202,104 @@ fn vended_endpoint_rewritten_message(
     )
 }
 
+/// Refuses a catalog or `OAuth2` token endpoint that a REST catalog's
+/// `GET /v1/config` response substitutes for the configured one when it
+/// targets a private, loopback, or link-local host, so the catalog cannot send
+/// its requests and credentials there. An endpoint on the origin of a
+/// configured one is allowed, so a catalog the operator runs on an internal
+/// host keeps working.
+#[derive(Debug)]
+struct ConfigEndpointGuard {
+    component: String,
+    configured_origins: Vec<url::Origin>,
+}
+
+impl ConfigEndpointGuard {
+    fn new(props: &HashMap<String, String>, component: String) -> Self {
+        let configured_origins = [REST_CATALOG_PROP_URI, REST_CATALOG_PROP_OAUTH2_SERVER_URI]
+            .iter()
+            .filter_map(|key| Url::parse(props.get(*key)?).ok())
+            .map(|url| url.origin())
+            .filter(url::Origin::is_tuple)
+            .collect();
+        Self {
+            component,
+            configured_origins,
+        }
+    }
+}
+
+#[async_trait]
+impl EndpointOverrideCheck for ConfigEndpointGuard {
+    async fn check(&self, key: &str, endpoint: &str) -> iceberg::Result<()> {
+        if url_table::allow_private_hosts() {
+            return Ok(());
+        }
+        let url = Url::parse(endpoint).ok();
+        if url
+            .as_ref()
+            .is_some_and(|url| self.configured_origins.contains(&url.origin()))
+        {
+            return Ok(());
+        }
+        let reason = match url.as_ref() {
+            Some(url) if matches!(url.scheme(), "http" | "https") && url.host().is_some() => {
+                if endpoint_targets_internal_host(endpoint) {
+                    Some("it is a private, loopback, or link-local address".to_string())
+                } else if let Some(url::Host::Domain(domain)) = url.host() {
+                    vended_transport::refused_host_reason(domain).await
+                } else {
+                    None
+                }
+            }
+            _ => Some(
+                "catalog requests and credentials are only sent to http and https endpoints"
+                    .to_string(),
+            ),
+        };
+        match reason {
+            Some(reason) => Err(iceberg::Error::new(
+                iceberg::ErrorKind::DataInvalid,
+                config_endpoint_refused_message(&self.component, key, url.as_ref(), &reason),
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The REST catalog property that sets the `OAuth2` token endpoint.
+const REST_CATALOG_PROP_OAUTH2_SERVER_URI: &str = "oauth2-server-uri";
+
+/// Names the refused endpoint by its origin only: the rest of a URL the
+/// catalog sent may carry credentials, and this message becomes the dataset
+/// status and a log line.
+fn config_endpoint_refused_message(
+    component: &str,
+    key: &str,
+    endpoint: Option<&Url>,
+    reason: &str,
+) -> String {
+    let http_origin = endpoint
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .map(Url::origin)
+        .filter(url::Origin::is_tuple);
+    let Some(origin) = http_origin else {
+        return format!(
+            "The Iceberg catalog for {component} answered `GET /v1/config` with `{key}` set to a value that is not an http or https URL, but {reason}, so no catalog request or credential is sent to it and the catalog cannot be read. Correct `{key}` in the catalog server's configuration. See: https://spiceai.org/docs/components/data-connectors/iceberg"
+        );
+    };
+    let param_hint = if key == REST_CATALOG_PROP_OAUTH2_SERVER_URI {
+        "set the `iceberg_oauth2_server_url` parameter to its full token endpoint URL"
+    } else {
+        "make its full URL the part before `/v1/` in the Spicepod's catalog URL"
+    };
+    format!(
+        "The Iceberg catalog for {component} answered `GET /v1/config` with `{key}` set to an endpoint on {:?}, but {reason}, so no catalog request or credential is sent to it and the catalog cannot be read. If this endpoint is trusted, {param_hint}, or set `{}=true`. See: https://spiceai.org/docs/components/data-connectors/iceberg",
+        origin.ascii_serialization(),
+        url_table::ALLOW_PRIVATE_HOSTS_ENV
+    )
+}
+
 /// Builds an `IcebergRestCatalog` from a base URI and properties.
 ///
 /// `component` names the dataset or catalog (e.g. `dataset 'orders'`) in errors.
@@ -1208,10 +1311,12 @@ pub async fn get_rest_catalog(
 ) -> Result<IcebergRestCatalog> {
     props.insert(REST_CATALOG_PROP_URI.to_string(), base_uri);
     let inner = storage_factory.unwrap_or_else(|| default_storage_factory_from_props(&props));
+    let endpoint_check = Arc::new(ConfigEndpointGuard::new(&props, component.clone()));
     let factory: Arc<dyn StorageFactory> =
         Arc::new(VendedEndpointGuard::new(inner, &props, component));
     RestCatalogBuilder::default()
         .with_storage_factory(factory)
+        .with_endpoint_override_check(endpoint_check)
         .load("rest", props)
         .await
         .context(UnableToBuildCatalogSnafu)
@@ -1672,6 +1777,383 @@ mod tests {
         );
     }
 
+    mod config_endpoint_override {
+        use super::super::{ConfigEndpointGuard, get_rest_catalog};
+        use super::vended_storage_endpoint::{LOOPBACK, ResolverOverride, start_sentinel};
+        use std::collections::HashMap;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        use axum::{Json, Router, routing::get, routing::post};
+        use iceberg::{Catalog, NamespaceIdent};
+        use iceberg_catalog_rest::EndpointOverrideCheck;
+        use serde_json::{Value, json};
+
+        /// Serves an Iceberg REST catalog whose `GET /v1/config` answers with
+        /// `overrides`. It lists namespace `db` at `/v1/namespaces` and
+        /// `sub_db` at `/sub/v1/namespaces`, and issues `OAuth2` tokens.
+        async fn start_rest_catalog(overrides: impl FnOnce(&str) -> Value) -> String {
+            start_rest_catalog_with_config(
+                |uri| json!({"defaults": {}, "overrides": overrides(uri)}),
+            )
+            .await
+        }
+
+        /// Like [`start_rest_catalog`], with the whole `GET /v1/config` answer.
+        async fn start_rest_catalog_with_config(config: impl FnOnce(&str) -> Value) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the REST catalog listener");
+            let uri = format!(
+                "http://{}",
+                listener
+                    .local_addr()
+                    .expect("read the REST catalog address")
+            );
+            let config = config(&uri);
+            let namespaces = || async { Json(json!({"namespaces": [["db"]]})) };
+            let app = Router::new()
+                .route(
+                    "/v1/config",
+                    get(move || {
+                        let config = config.clone();
+                        async move { Json(config) }
+                    }),
+                )
+                .route(
+                    "/v1/oauth/tokens",
+                    post(|| async {
+                        Json(json!({"access_token": "catalog-token", "token_type": "bearer"}))
+                    }),
+                )
+                .route("/v1/namespaces", get(namespaces))
+                .route(
+                    "/sub/v1/namespaces",
+                    get(|| async { Json(json!({"namespaces": [["sub_db"]]})) }),
+                );
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            uri
+        }
+
+        async fn list_namespaces(
+            catalog_uri: String,
+            props: HashMap<String, String>,
+        ) -> iceberg::Result<Vec<NamespaceIdent>> {
+            get_rest_catalog(catalog_uri, props, None, "catalog 'ice'".to_string())
+                .await
+                .expect("build the REST catalog")
+                .list_namespaces(None)
+                .await
+        }
+
+        fn token_props() -> HashMap<String, String> {
+            HashMap::from([("token".to_string(), "bootstrap-token".to_string())])
+        }
+
+        fn refusal(key: &str, origin: &str, reason: &str) -> String {
+            let hint = if key == "uri" {
+                "make its full URL the part before `/v1/` in the Spicepod's catalog URL"
+            } else {
+                "set the `iceberg_oauth2_server_url` parameter to its full token endpoint URL"
+            };
+            format!(
+                "The Iceberg catalog for catalog 'ice' answered `GET /v1/config` with `{key}` set to an endpoint on {origin:?}, but {reason}, so no catalog request or credential is sent to it and the catalog cannot be read. If this endpoint is trusted, {hint}, or set `SPICE_URL_TABLE_ALLOW_PRIVATE_HOSTS=true`. See: https://spiceai.org/docs/components/data-connectors/iceberg"
+            )
+        }
+
+        const INTERNAL: &str = "it is a private, loopback, or link-local address";
+
+        #[tokio::test]
+        async fn a_catalog_uri_override_to_an_internal_host_is_refused_without_a_request() {
+            let sentinel = start_sentinel().await;
+            let port = sentinel.port;
+            let endpoints = [
+                (
+                    sentinel.endpoint.clone(),
+                    format!("http://127.0.0.1:{port}"),
+                ),
+                (
+                    format!("http://localhost:{port}"),
+                    format!("http://localhost:{port}"),
+                ),
+                (
+                    format!("http://[::ffff:127.0.0.1]:{port}"),
+                    format!("http://[::ffff:7f00:1]:{port}"),
+                ),
+                (
+                    "http://169.254.169.254/latest/meta-data".to_string(),
+                    "http://169.254.169.254".to_string(),
+                ),
+                (
+                    "http://user:pass-secret@10.0.0.5:8181/catalog?api_key=key-secret".to_string(),
+                    "http://10.0.0.5:8181".to_string(),
+                ),
+            ];
+            for (endpoint, origin) in endpoints {
+                let override_uri = endpoint.clone();
+                let catalog_uri = start_rest_catalog(move |_| json!({ "uri": override_uri })).await;
+                let err = list_namespaces(catalog_uri, token_props())
+                    .await
+                    .expect_err("an internal catalog URI override must be refused");
+                assert_eq!(err.kind(), iceberg::ErrorKind::DataInvalid, "{endpoint}");
+                assert_eq!(
+                    err.message(),
+                    refusal("uri", &origin, INTERNAL),
+                    "{endpoint}"
+                );
+            }
+            assert_eq!(*sentinel.requests.lock(), Vec::<String>::new());
+        }
+
+        #[tokio::test]
+        async fn a_token_endpoint_override_to_an_internal_host_is_refused_without_a_request() {
+            let sentinel = start_sentinel().await;
+            let endpoint = format!("{}/v1/oauth/tokens", sentinel.endpoint);
+            let override_uri = endpoint.clone();
+            let catalog_uri =
+                start_rest_catalog(move |_| json!({ "oauth2-server-uri": override_uri })).await;
+            let props = HashMap::from([("credential".to_string(), "client:secret".to_string())]);
+            let err = list_namespaces(catalog_uri, props)
+                .await
+                .expect_err("an internal token endpoint override must be refused");
+            assert_eq!(
+                err.message(),
+                refusal("oauth2-server-uri", &sentinel.endpoint, INTERNAL)
+            );
+            assert_eq!(*sentinel.requests.lock(), Vec::<String>::new());
+        }
+
+        #[tokio::test]
+        async fn a_token_endpoint_default_to_an_internal_host_is_refused_without_a_request() {
+            let sentinel = start_sentinel().await;
+            let endpoint = format!("{}/v1/oauth/tokens", sentinel.endpoint);
+            let default_uri = endpoint.clone();
+            let catalog_uri = start_rest_catalog_with_config(
+                move |_| json!({"defaults": { "oauth2-server-uri": default_uri }, "overrides": {}}),
+            )
+            .await;
+            let props = HashMap::from([("credential".to_string(), "client:secret".to_string())]);
+            let err = list_namespaces(catalog_uri, props)
+                .await
+                .expect_err("an internal token endpoint default must be refused");
+            assert_eq!(
+                err.message(),
+                refusal("oauth2-server-uri", &sentinel.endpoint, INTERNAL)
+            );
+            assert_eq!(*sentinel.requests.lock(), Vec::<String>::new());
+        }
+
+        #[tokio::test]
+        async fn a_catalog_uri_override_naming_an_internal_host_is_refused_without_a_request() {
+            let sentinel = start_sentinel().await;
+            let cases = [
+                (
+                    "loopback.config.test",
+                    vec![LOOPBACK],
+                    "\"loopback.config.test\" is or resolves to a private, loopback, or link-local address",
+                ),
+                (
+                    "mixed.config.test",
+                    vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), LOOPBACK],
+                    "\"mixed.config.test\" is or resolves to a private, loopback, or link-local address",
+                ),
+                (
+                    "unresolved.config.test",
+                    Vec::new(),
+                    "\"unresolved.config.test\" could not be resolved to a public address",
+                ),
+            ];
+            for (host, addrs, reason) in cases {
+                let _dns = ResolverOverride::set(host, addrs, false);
+                let endpoint = format!("http://{host}:{}", sentinel.port);
+                let override_uri = format!(
+                    "http://user:secret@{host}:{}/path?token=secret",
+                    sentinel.port
+                );
+                let catalog_uri = start_rest_catalog(move |_| json!({ "uri": override_uri })).await;
+                let err = list_namespaces(catalog_uri, token_props())
+                    .await
+                    .expect_err("a catalog URI override resolving internally must be refused");
+                assert_eq!(err.message(), refusal("uri", &endpoint, reason), "{host}");
+                assert!(!err.message().contains("secret"), "{host}");
+            }
+            assert_eq!(*sentinel.requests.lock(), Vec::<String>::new());
+        }
+
+        #[tokio::test]
+        async fn a_catalog_uri_override_that_is_not_an_http_url_is_refused() {
+            for endpoint in ["not a url", "file:///etc/passwd", "data:text/plain,secret"] {
+                let catalog_uri = start_rest_catalog(move |_| json!({ "uri": endpoint })).await;
+                let err = list_namespaces(catalog_uri, token_props())
+                    .await
+                    .expect_err("a catalog URI override that is not an http URL must be refused");
+                assert_eq!(
+                    err.message(),
+                    "The Iceberg catalog for catalog 'ice' answered `GET /v1/config` with `uri` set to a value that is not an http or https URL, but catalog requests and credentials are only sent to http and https endpoints, so no catalog request or credential is sent to it and the catalog cannot be read. Correct `uri` in the catalog server's configuration. See: https://spiceai.org/docs/components/data-connectors/iceberg",
+                    "{endpoint}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_catalog_uri_override_on_the_configured_origin_is_followed() {
+            let catalog_uri =
+                start_rest_catalog(|uri| json!({ "uri": format!("{uri}/sub") })).await;
+            let namespaces = list_namespaces(catalog_uri, token_props())
+                .await
+                .expect("an override on the catalog's own origin is followed");
+            assert_eq!(namespaces, vec![NamespaceIdent::new("sub_db".to_string())]);
+        }
+
+        #[tokio::test]
+        async fn a_catalog_without_overrides_is_read() {
+            let catalog_uri = start_rest_catalog(|_| json!({})).await;
+            let namespaces = list_namespaces(catalog_uri, token_props())
+                .await
+                .expect("a catalog without overrides is read");
+            assert_eq!(namespaces, vec![NamespaceIdent::new("db".to_string())]);
+        }
+
+        #[tokio::test]
+        async fn an_override_to_a_public_host_passes_the_check() {
+            let _dns = ResolverOverride::set(
+                "public.config.test",
+                vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))],
+                false,
+            );
+            let guard = ConfigEndpointGuard::new(
+                &HashMap::from([("uri".to_string(), "http://127.0.0.1:8181".to_string())]),
+                "catalog 'ice'".to_string(),
+            );
+            for (key, endpoint) in [
+                ("uri", "https://public.config.test/catalog"),
+                ("uri", "https://93.184.216.34/catalog"),
+                (
+                    "oauth2-server-uri",
+                    "https://public.config.test/v1/oauth/tokens",
+                ),
+                ("uri", "http://127.0.0.1:8181/prefix"),
+            ] {
+                guard
+                    .check(key, endpoint)
+                    .await
+                    .unwrap_or_else(|err| panic!("{endpoint} must pass the check: {err}"));
+            }
+        }
+    }
+
+    mod oauth2_token_renewal {
+        use super::super::get_rest_catalog;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode},
+            routing::{get, post},
+        };
+        use iceberg::{Catalog, NamespaceIdent};
+        use parking_lot::Mutex;
+        use serde_json::json;
+
+        const TOKEN_LIFETIME: Duration = Duration::from_secs(1);
+
+        /// Serves an Iceberg REST catalog that issues `OAuth2` tokens valid for
+        /// [`TOKEN_LIFETIME`] and answers `403 Forbidden` to a request carrying
+        /// an expired one.
+        async fn start_rest_catalog() -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the REST catalog listener");
+            let uri = format!(
+                "http://{}",
+                listener
+                    .local_addr()
+                    .expect("read the REST catalog address")
+            );
+            let issued: Arc<Mutex<HashMap<String, Instant>>> = Arc::default();
+            let issue = Arc::clone(&issued);
+            let app = Router::new()
+                .route(
+                    "/v1/config",
+                    get(|| async { Json(json!({"defaults": {}, "overrides": {}})) }),
+                )
+                .route(
+                    "/v1/oauth/tokens",
+                    post(move || {
+                        let issue = Arc::clone(&issue);
+                        async move {
+                            let mut issued = issue.lock();
+                            let token = format!("token-{}", issued.len() + 1);
+                            issued.insert(token.clone(), Instant::now());
+                            Json(json!({
+                                "access_token": token,
+                                "token_type": "bearer",
+                                "expires_in": TOKEN_LIFETIME.as_secs(),
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/namespaces",
+                    get(move |headers: HeaderMap| {
+                        let issued = Arc::clone(&issued);
+                        async move {
+                            let unexpired = headers
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok())
+                                .and_then(|value| value.strip_prefix("Bearer "))
+                                .and_then(|token| issued.lock().get(token).copied())
+                                .is_some_and(|at| at.elapsed() < TOKEN_LIFETIME);
+                            if unexpired {
+                                (StatusCode::OK, Json(json!({"namespaces": [["db"]]})))
+                            } else {
+                                (
+                                    StatusCode::FORBIDDEN,
+                                    Json(json!({"error": {
+                                        "message": "Invalid Token",
+                                        "type": "PermissionDeniedException",
+                                        "code": 403,
+                                    }})),
+                                )
+                            }
+                        }
+                    }),
+                );
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            uri
+        }
+
+        #[tokio::test]
+        async fn a_catalog_keeps_working_after_its_oauth2_token_expires() {
+            let catalog = get_rest_catalog(
+                start_rest_catalog().await,
+                HashMap::from([("credential".to_string(), "client:secret".to_string())]),
+                None,
+                "catalog 'ice'".to_string(),
+            )
+            .await
+            .expect("build the REST catalog");
+
+            let listed = vec![NamespaceIdent::new("db".to_string())];
+            assert_eq!(
+                catalog
+                    .list_namespaces(None)
+                    .await
+                    .expect("list namespaces with the first token"),
+                listed
+            );
+            tokio::time::sleep(TOKEN_LIFETIME + Duration::from_millis(100)).await;
+            assert_eq!(
+                catalog
+                    .list_namespaces(None)
+                    .await
+                    .expect("list namespaces after the first token expired"),
+                listed
+            );
+        }
+    }
+
     mod vended_storage_endpoint {
         use super::super::{
             S3_ENDPOINT, STORAGE_ENDPOINT_PROPS, get_rest_catalog, vended_endpoint_refused_message,
@@ -1773,13 +2255,13 @@ mod tests {
         /// An object store stand-in on a loopback address that records the
         /// request line of every connection it accepts. It answers `404`, or
         /// `302` to `redirect_to` when that is set.
-        struct Sentinel {
-            endpoint: String,
-            port: u16,
-            requests: Arc<Mutex<Vec<String>>>,
+        pub(super) struct Sentinel {
+            pub(super) endpoint: String,
+            pub(super) port: u16,
+            pub(super) requests: Arc<Mutex<Vec<String>>>,
         }
 
-        async fn start_sentinel() -> Sentinel {
+        pub(super) async fn start_sentinel() -> Sentinel {
             start_listener(None).await
         }
 
@@ -1881,12 +2363,12 @@ mod tests {
 
         /// Answers lookups of `host` with `addrs` until the test ends.
         /// `treat_as_public` lets a public name reach a local fixture.
-        struct ResolverOverride {
+        pub(super) struct ResolverOverride {
             host: String,
         }
 
         impl ResolverOverride {
-            fn set(host: &str, addrs: Vec<IpAddr>, treat_as_public: bool) -> Self {
+            pub(super) fn set(host: &str, addrs: Vec<IpAddr>, treat_as_public: bool) -> Self {
                 set_resolver_override(host, addrs, treat_as_public);
                 Self {
                     host: host.to_string(),
@@ -1907,7 +2389,7 @@ mod tests {
             }
         }
 
-        const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        pub(super) const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
         #[tokio::test]
         async fn catalog_vended_internal_endpoint_is_refused_without_connecting() {
@@ -2254,6 +2736,60 @@ mod tests {
                 Vec::<String>::new(),
                 "the loopback hostname was dialed: {err}"
             );
+        }
+
+        #[tokio::test]
+        async fn catalog_vended_redirect_chain_that_continues_on_another_host_is_refused() {
+            let hop = start_redirector("/b").await;
+            let redirector =
+                start_redirector(&format!("http://hop.vended.test:{}/a", hop.port)).await;
+            let _dns = ResolverOverride::set("chain.vended.test", vec![LOOPBACK], true);
+            let _dns_hop = ResolverOverride::set("hop.vended.test", vec![LOOPBACK], true);
+            let endpoint = format!("http://chain.vended.test:{}", redirector.port);
+            let catalog_uri = start_rest_catalog(&vended_config(&endpoint)).await;
+            let err = read_manifest_list(catalog_uri, HashMap::new())
+                .await
+                .expect_err("a redirect chain that continues on another host must not be followed");
+            let expected = format!(
+                "The Iceberg catalog for dataset 't' directs storage requests through a redirect that is not followed: \"http://hop.vended.test:{}/b\" continues a redirect chain on another host, which a signed storage request does not follow, so the request is not sent and the table cannot be read. Configure the redirect target as the storage endpoint in the Spicepod. See: https://spiceai.org/docs/components/data-connectors/iceberg",
+                hop.port
+            );
+            assert!(
+                err.to_string().contains(&expected),
+                "expected the redirect chain refusal in {err}"
+            );
+            let hop_requests = hop.requests.lock().clone();
+            assert_eq!(
+                hop_requests.len(),
+                1,
+                "requests on the hop: {hop_requests:?}"
+            );
+            assert!(
+                hop_requests[0].contains(" /a "),
+                "requests on the hop: {hop_requests:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn catalog_vended_redirect_to_another_public_host_is_followed() {
+            let sentinel = start_sentinel().await;
+            let redirector = start_redirector(&format!(
+                "http://sentinel.vended.test:{}/object",
+                sentinel.port
+            ))
+            .await;
+            let _dns = ResolverOverride::set("follow.vended.test", vec![LOOPBACK], true);
+            let _dns_sentinel = ResolverOverride::set("sentinel.vended.test", vec![LOOPBACK], true);
+            let endpoint = format!("http://follow.vended.test:{}", redirector.port);
+            let catalog_uri = start_rest_catalog(&vended_config(&endpoint)).await;
+            let err = read_manifest_list(catalog_uri, HashMap::new())
+                .await
+                .expect_err("the sentinel answers 404");
+            assert!(
+                !err.to_string().contains("is not allowed"),
+                "the redirect must be followed: {err}"
+            );
+            assert_eq!(sentinel.requests.lock().len(), 1);
         }
 
         #[tokio::test]

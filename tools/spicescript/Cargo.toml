@@ -20,6 +20,7 @@ bollard = "0.18.1"
 bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
+flate2 = "1.1"
 flight_client = { path = "../../crates/flight_client" }
 futures.workspace = true
 hex.workspace = true
@@ -38,9 +39,11 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sqlparser.workspace = true
 sqllogictest = "0.29.1"
+tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tonic.workspace = true
 yaml = { path = "../../crates/yaml" }
+zstd = "0.13.6"
 
 [lints]
 workspace = true

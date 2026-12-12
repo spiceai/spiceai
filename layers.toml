@@ -83,6 +83,12 @@ forbid = [
 # deps are exempt. Ratchet: add one entry per source as its driver is fully evacuated
 # into the corresponding connector crate (see docs/dev/crate_layering.md).
 [restricted_deps]
+# The Cayenne engine reaches the runtime only through the `data-accelerator-api`
+# contract, so editing `cayenne` recompiles just the accelerator and the binaries,
+# not `runtime`. `runtime` and `runtime-table` keep it as a dev-dependency for
+# their tests; a normal edge from either would put it back on their build path.
+cayenne = ["accelerator-cayenne", "cayenne-flightsql", "otlp-logs-bench"]
+
 # clickhouse-rs now lives only in connector-clickhouse (provider + pool + block
 # decoder all moved out of data_components / db_connection_pool / arrow_sql_gen).
 clickhouse-rs = ["connector-clickhouse"]
@@ -201,6 +207,9 @@ data-http-rate-control = "shared-utility"
 # orchestrator back in.
 runtime-table = "runtime"
 # Extensions that sit above the runtime crate (depend on `runtime`).
+# The HTTP API sits above `runtime` so editing a handler rebuilds only it and the
+# binary. `runtime` serves it through the `HttpApi` trait `spiced` hands it.
+runtime-http = "extension"
 spice-cloud = "extension"
 tpc-extension = "extension"
 # The three connectors that still depend on `runtime`, and why:
@@ -241,6 +250,7 @@ azure-key-vault-signer = "foundation"
 aws-sdk-credential-bridge = "foundation"
 backoff = "foundation"
 chrono = "foundation"
+chrono-tz = "foundation"
 chunking = "foundation"
 # Shared by implementations outside this repo via a git dependency, so its
 # dependency closure has to stay small — foundation is also a budget here.
@@ -261,10 +271,13 @@ flight_client = "foundation"
 google-genai = "foundation"
 hash-index = "foundation"
 http-body-limit = "foundation"
+http-egress = "foundation"
+http-retry = "foundation"
 key-index = "foundation"
 libnfs = "foundation"
 llama-cpp = "foundation"
 ns_lookup = "foundation"
+"object-store-cache" = "foundation"
 object_store_occ = "foundation"
 object_store_sim = "foundation"
 object_store_spawn = "foundation"
@@ -307,6 +320,9 @@ runtime-metrics = "foundation"
 # shared-utility, not foundation: `state` resolves the state store's params through
 # runtime-parameters and runtime-secrets (both shared-utility).
 runtime-object-store = "shared-utility"
+# shared-utility, not foundation: `SpiceModelTool::call` decides who may call a tool from
+# the request's principal, read through runtime-auth and runtime-request-context.
+tools = "shared-utility"
 runtime-otel-push = "foundation"
 runtime-parameter-spec = "foundation"
 runtime-parameters-typed = "foundation"
@@ -319,6 +335,9 @@ runtime-rate-control = "foundation"
 # silently place it in shared-utility.
 runtime-resources = "foundation"
 runtime-status = "foundation"
+runtime-config = "foundation"
+# Exact u128-range rescaling for Cayenne's clustering keys; depends only on vstd.
+range-rescale = "foundation"
 sharded-cache = "foundation"
 s3-event-notifications = "foundation"
 s3_vectors = "foundation"
@@ -327,13 +346,15 @@ scheduler = "foundation"
 smb = "foundation"
 spice-cloud-client = "foundation"
 spicepod = "foundation"
+spiced-args = "foundation"
 system-open = "foundation"
 tantivy_datafusion_filter = "foundation"
 telemetry = "foundation"
 token_provider = "foundation"
-tools = "foundation"
 write-retry = "foundation"
 util = "foundation"
+# Removes credentials from URLs before they are reported; depends on nothing in the workspace.
+redact = "foundation"
 vortex-datafusion = "foundation"
 yaml = "foundation"
 

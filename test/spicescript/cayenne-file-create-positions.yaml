@@ -1,0 +1,93 @@
+name: cayenne-file-create-positions
+duration: 100s
+tags: [long]
+description: >
+  A file-mode Cayenne acceleration fed by Kafka, MySQL binlog CDC or PostgreSQL
+  CDC, restarted as `mode: file_create`, is rebuilt with every source row, not
+  only the rows written after the restart: the recreated table does not resume
+  from the source positions the dropped table held. A row deleted at the source
+  before the restart stays deleted, and no key is served twice.
+
+sources:
+  src: { kind: '${matrix.src}' }
+  # The oracle: every write goes here too.
+  ref: { kind: postgres }
+
+matrix:
+  src: [kafka, mysql, postgres]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-file-create-positions
+  datasets:
+    - from: '${sources.src.from_prefix}t${sources.src.from_suffix}'
+      name: t
+      params: ${sources.src.table_params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+# The SQLite metastore and the prototype object-native metastore. Kafka appends
+# without a primary key, so a replayed message shows as a second row instead of
+# an upsert over the first.
+variants:
+  sqlite:
+    when: { src: [mysql, postgres] }
+  object-native:
+    when: { src: [mysql, postgres] }
+    spicepod: { runtime: { params: { cayenne_vnext: enabled }, state: { location: 'file://${instance.dir}/state/' } } }
+  kafka-sqlite:
+    when: { src: kafka }
+    datasets: { t: { acceleration: { refresh_mode: append, primary_key: null } } }
+  kafka-object-native:
+    when: { src: kafka }
+    datasets: { t: { acceleration: { refresh_mode: append, primary_key: null } } }
+    spicepod: { runtime: { params: { cayenne_vnext: enabled }, state: { location: 'file://${instance.dir}/state/' } } }
+
+defaults:
+  expect: { oracle: ref }
+
+steps:
+  - generate:
+      src:
+        table: t
+        rows: 1000
+        primary-key: id
+        seed: 23
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: v, bigint: [-1000000, 1000000] }
+          - { name: s, text: [1, 16] }
+    mirror: ref
+  - start: {}
+  - query: SELECT id, v, s FROM t
+    eventually: 120s
+
+  # A row deleted at the source before the restart. Kafka appends only.
+  - write: { src: DELETE FROM t WHERE id = 500 }
+    mirror: ref
+    when: { src: [mysql, postgres] }
+
+  # file_create drops the table on load and builds it again from the source.
+  - restart: { patch: { datasets: { t: { acceleration: { mode: file_create } } } } }
+  - write: { src: "INSERT INTO t VALUES (1001, 7, 'after restart')" }
+    mirror: ref
+  - query: SELECT id, v, s FROM t
+    eventually: 120s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM t
+    eventually: 30s
+  - query: SELECT id, count(*) AS n FROM t GROUP BY id HAVING count(*) > 1
+    expect-empty: true
+  - query: SELECT id FROM t WHERE id = 500
+    oracle-sql: SELECT id FROM t WHERE id = 500
+    expect-empty: true
+    when: { src: [mysql, postgres] }
+
+  # A second file_create load, with one more row written while spiced is down.
+  - stop: {}
+  - write: { src: "INSERT INTO t VALUES (1002, 8, 'while down')" }
+    mirror: ref
+  - start: {}
+  - query: SELECT id, v, s FROM t
+    eventually: 120s
+  - query: SELECT id, count(*) AS n FROM t GROUP BY id HAVING count(*) > 1
+    expect-empty: true

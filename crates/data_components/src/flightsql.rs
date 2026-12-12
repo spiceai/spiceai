@@ -27,12 +27,16 @@ use async_trait::async_trait;
 use flight_client::{
     MAX_DECODING_MESSAGE_SIZE, MAX_ENCODING_MESSAGE_SIZE,
     cookie::{CookieService, CookieStore},
-    tls::new_tls_flight_channel,
+    tls::{new_tls_flight_channel, new_tls_flight_channel_to_addresses},
     within_decompression_bound,
 };
 use futures::{Stream, StreamExt, TryStreamExt};
+use http_egress::DestinationRefused;
+use runtime_object_store::ssrf;
 use snafu::prelude::*;
+use std::net::{IpAddr, SocketAddr};
 use std::{fmt, sync::Arc, vec};
+use url::Url;
 
 use arrow_flight::{
     FlightEndpoint, IpcMessage, Ticket,
@@ -76,7 +80,10 @@ pub fn trace_parent_from_task_context(context: &TaskContext) -> Option<String> {
     Some(request_context.trace_parent().as_ref()?.to_string())
 }
 
+pub mod auth;
 pub mod federation;
+
+use auth::{FlightSqlAuth, is_unauthenticated};
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -146,7 +153,7 @@ pub struct FlightSQLFactory {
     endpoint: String,
     cookie_store: Arc<CookieStore>,
     function_support: Option<FunctionSupport>,
-    token: Option<String>,
+    auth: Arc<FlightSqlAuth>,
 }
 
 impl FlightSQLFactory {
@@ -157,7 +164,7 @@ impl FlightSQLFactory {
             endpoint,
             cookie_store,
             function_support: None,
-            token: None,
+            auth: Arc::new(FlightSqlAuth::none()),
         }
     }
 
@@ -169,9 +176,11 @@ impl FlightSQLFactory {
         self
     }
 
+    /// Authenticate every call with `auth`, which logs in again when the server rejects
+    /// its token.
     #[must_use]
-    pub fn with_token(mut self, token: String) -> Self {
-        self.token = Some(token);
+    pub fn with_auth(mut self, auth: Arc<FlightSqlAuth>) -> Self {
+        self.auth = auth;
         self
     }
 }
@@ -180,7 +189,7 @@ impl std::fmt::Debug for FlightSQLFactory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FlightSQLFactory")
             .field("endpoint", &self.endpoint)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("auth", &self.auth)
             .finish_non_exhaustive()
     }
 }
@@ -191,18 +200,16 @@ impl Read for FlightSQLFactory {
         &self,
         table_reference: TableReference,
     ) -> Result<Arc<dyn TableProvider + 'static>, Box<dyn std::error::Error + Send + Sync>> {
-        let mut table = FlightSQLTable::create(
+        let table = FlightSQLTable::create_with_auth(
             "flightsql",
             &self.endpoint,
             self.client.clone(),
             table_reference,
             Arc::clone(&self.cookie_store),
+            Arc::clone(&self.auth),
         )
         .await?
         .with_function_support(self.function_support.clone());
-        if let Some(token) = &self.token {
-            table = table.with_token(token.clone());
-        }
         let table_provider = Arc::new(table);
 
         let table_provider = Arc::new(table_provider.create_federated_table_provider());
@@ -216,7 +223,7 @@ impl std::fmt::Debug for FlightSQLTable {
         f.debug_struct("FlightSQLTable")
             .field("name", &self.name)
             .field("table_reference", &self.table_reference)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("auth", &self.auth)
             .finish_non_exhaustive()
     }
 }
@@ -234,8 +241,10 @@ pub struct FlightSQLTable {
     /// as `json_get_str`) are evaluated locally instead of pushed into the SQL
     /// sent to the Flight SQL server. See issue #10703.
     function_support: Option<FunctionSupport>,
-    token: Option<String>,
+    /// Credentials and current bearer token, shared by every scan of the table.
+    auth: Arc<FlightSqlAuth>,
     spice_sql: bool,
+    endpoint_locations: EndpointLocationGuard,
 }
 
 #[expect(clippy::needless_pass_by_value)]
@@ -247,8 +256,29 @@ impl FlightSQLTable {
         table_reference: impl Into<TableReference>,
         cookie_store: Arc<CookieStore>,
     ) -> Result<Self> {
+        Self::create_with_auth(
+            name,
+            endpoint,
+            client,
+            table_reference,
+            cookie_store,
+            Arc::new(FlightSqlAuth::none()),
+        )
+        .await
+    }
+
+    /// [`Self::create`], authenticating every call with `auth`.
+    pub async fn create_with_auth(
+        name: &'static str,
+        endpoint: &str,
+        client: FlightSqlClient,
+        table_reference: impl Into<TableReference>,
+        cookie_store: Arc<CookieStore>,
+        auth: Arc<FlightSqlAuth>,
+    ) -> Result<Self> {
         let table_reference: TableReference = table_reference.into();
-        let schema = Self::get_schema(client.clone(), table_reference.clone()).await?;
+        let schema =
+            Self::get_schema_with_auth(client.clone(), table_reference.clone(), &auth).await?;
         // A server is free to declare a MAP's `entries` field nullable, which the Arrow map
         // layout forbids. Correcting it here keeps the schema this table reports to the planner
         // in step with the batches `execute` hands back, which are normalized to the same shape.
@@ -262,8 +292,9 @@ impl FlightSQLTable {
             cookie_store,
             statistics: None,
             function_support: None,
-            token: None,
+            auth,
             spice_sql: false,
+            endpoint_locations: EndpointLocationGuard::for_endpoint(endpoint),
         })
     }
 
@@ -286,8 +317,9 @@ impl FlightSQLTable {
             cookie_store,
             statistics: None,
             function_support: None,
-            token: None,
+            auth: Arc::new(FlightSqlAuth::none()),
             spice_sql: false,
+            endpoint_locations: EndpointLocationGuard::for_endpoint(endpoint),
         }
     }
 
@@ -312,10 +344,11 @@ impl FlightSQLTable {
         self
     }
 
-    /// Set the bearer token to propagate to per-endpoint `DoGet` clients.
+    /// Authenticate every call with `auth`, which logs in again when the server rejects
+    /// its token.
     #[must_use]
-    pub fn with_token(mut self, token: String) -> Self {
-        self.token = Some(token);
+    pub fn with_auth(mut self, auth: Arc<FlightSqlAuth>) -> Self {
+        self.auth = auth;
         self
     }
 
@@ -415,6 +448,30 @@ impl FlightSQLTable {
         }
     }
 
+    /// [`Self::get_schema`] with the current token of `auth`, logging in again and retrying
+    /// once when the server rejects the token.
+    pub async fn get_schema_with_auth(
+        mut client: FlightSqlClient,
+        table_reference: TableReference,
+        auth: &FlightSqlAuth,
+    ) -> Result<SchemaRef> {
+        let applied = auth.apply(&mut client);
+        match Self::get_schema(client.clone(), table_reference.clone()).await {
+            Err(Error::UnableToRetrieveSchemaFlight { source, .. })
+                if is_unauthenticated(&source)
+                    && auth.renew(&client, applied).await.context(
+                        UnableToRetrieveSchemaFlightSnafu {
+                            table_name: table_reference.to_string(),
+                        },
+                    )? =>
+            {
+                auth.apply(&mut client);
+                Self::get_schema(client, table_reference).await
+            }
+            result => result,
+        }
+    }
+
     pub async fn get_schema(
         mut client: FlightSqlClient,
         table_reference: TableReference,
@@ -507,8 +564,9 @@ impl FlightSQLTable {
             Arc::clone(&self.cookie_store),
         )?;
         let exec = exec
-            .with_token(self.token.clone())
-            .with_spice_sql(self.spice_sql);
+            .with_auth(Arc::clone(&self.auth))
+            .with_spice_sql(self.spice_sql)
+            .with_endpoint_locations(self.endpoint_locations.clone());
         // Project the table-level statistics onto the scan's (projected) output
         // schema so the column-statistics list lines up with the output columns.
         //
@@ -610,8 +668,10 @@ pub struct FlightSqlExec {
     /// [`FlightSqlExec::with_statistics`] so downstream optimizer rules such as
     /// hash-join build-side selection can use them.
     statistics: Statistics,
-    token: Option<String>,
+    /// Credentials and current bearer token, shared with the table that built the scan.
+    auth: Arc<FlightSqlAuth>,
     spice_sql: bool,
+    endpoint_locations: EndpointLocationGuard,
 }
 
 impl FlightSqlExec {
@@ -657,8 +717,9 @@ impl FlightSqlExec {
             metrics: ExecutionPlanMetricsSet::new(),
             trace_parent: None,
             statistics,
-            token: None,
+            auth: Arc::new(FlightSqlAuth::none()),
             spice_sql: false,
+            endpoint_locations: EndpointLocationGuard::default(),
         })
     }
 
@@ -690,10 +751,31 @@ impl FlightSqlExec {
         self
     }
 
+    /// Authenticate the scan's calls with `auth`, which logs in again when the server
+    /// rejects its token.
     #[must_use]
-    pub fn with_token(mut self, token: Option<String>) -> Self {
-        self.token = token;
+    pub fn with_auth(mut self, auth: Arc<FlightSqlAuth>) -> Self {
+        self.auth = auth;
         self
+    }
+
+    /// Returns the credentials and current bearer token the scan's calls use.
+    #[must_use]
+    pub fn auth(&self) -> &Arc<FlightSqlAuth> {
+        &self.auth
+    }
+
+    /// Set which endpoint locations this scan's queries connect to.
+    #[must_use]
+    pub fn with_endpoint_locations(mut self, endpoint_locations: EndpointLocationGuard) -> Self {
+        self.endpoint_locations = endpoint_locations;
+        self
+    }
+
+    /// Returns which endpoint locations this scan's queries connect to.
+    #[must_use]
+    pub fn endpoint_locations(&self) -> &EndpointLocationGuard {
+        &self.endpoint_locations
     }
 
     /// Returns the currently configured W3C `traceparent` value, if any.
@@ -906,8 +988,9 @@ impl ExecutionPlan for FlightSqlExec {
             metrics: ExecutionPlanMetricsSet::new(),
             trace_parent: self.trace_parent.clone(),
             statistics: self.statistics.clone(),
-            token: self.token.clone(),
+            auth: Arc::clone(&self.auth),
             spice_sql: self.spice_sql,
+            endpoint_locations: self.endpoint_locations.clone(),
         };
 
         Ok(SortOrderPushdownResult::Exact {
@@ -937,15 +1020,14 @@ impl ExecutionPlan for FlightSqlExec {
         if let Some(value) = trace_parent {
             client.set_header("traceparent", value);
         }
-        if let Some(token) = &self.token {
-            client.set_token(token.clone());
-        }
 
         let inner = query_to_stream(
             client,
             sql,
             Arc::clone(&self.cookie_store),
             self.table_reference.to_quoted_string(),
+            self.endpoint_locations.clone(),
+            Arc::clone(&self.auth),
         )
         .map(move |result| result.and_then(|batch| coerce_batch_to_schema(&batch, &target_schema)));
 
@@ -1018,8 +1100,9 @@ impl ExecutionPlan for FlightSqlExec {
             metrics: ExecutionPlanMetricsSet::new(),
             trace_parent: self.trace_parent.clone(),
             statistics,
-            token: self.token.clone(),
+            auth: Arc::clone(&self.auth),
             spice_sql: self.spice_sql,
+            endpoint_locations: self.endpoint_locations.clone(),
         };
 
         Some(Arc::new(new_plan))
@@ -1119,69 +1202,133 @@ fn coerce_batch_to_schema(
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
 }
 
+/// Runs `sql` and streams its results, sending the current token of `auth`.
+///
+/// When the server rejects the token as `Unauthenticated` before anything has been returned,
+/// for example because the server restarted and lost its sessions, logs in again and runs
+/// the query once more. A rejection after a batch or an error has been returned is an error,
+/// since running the query again would return those rows twice.
 pub fn query_to_stream(
     mut client: FlightSqlClient,
     sql: String,
     cookie_store: Arc<CookieStore>,
     table_name: String,
+    endpoint_locations: EndpointLocationGuard,
+    auth: Arc<FlightSqlAuth>,
 ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
     stream! {
-        let flight_info = client
-            .execute(sql, None)
-            .await
-            .map_err(to_execution_error)?;
-
-        for ep in flight_info.endpoint {
-            if let Some(tkt) = ep.clone().ticket {
-                // The raw stream rather than `do_get`, which decodes internally: arrow 59 refuses
-                // a schema message that declares a map's `entries` nullable (#13495), so the
-                // message is replaced with the form that decodes before the decoder sees it, and
-                // the batches are put back as the maps the server declared.
-                match get_client_for_flight_endpoint(
-                    &client,
-                    ep,
-                    &cookie_store,
-                )
-                .await
-                    .map_err(to_execution_error)?
-                    .do_get_flight_data(tkt.clone()).await {
-                        Ok(response) => {
-                            let declared = DeclaredSchema::default();
-                            let repair = declared.clone();
-                            let (headers, flight_data, _) = response.into_parts();
-                            let flight_data = flight_data
-                                .map_err(FlightError::from)
-                                .and_then(|message| std::future::ready(within_decompression_bound(message)))
-                                .map_ok(move |message| repair.repair(message));
-                            let mut flight_stream =
-                                FlightRecordBatchStream::new_from_flight_data(flight_data)
-                                    .with_headers(headers);
-                            let mut normalizer: Option<(SchemaRef, map_entries::MapEntriesNormalizer)> = None;
-                            while let Some(batch) = flight_stream.next().await {
-                                match batch {
-                                    Ok(batch) => {
-                                        let schema = declared.get(batch.schema());
-                                        let resolved = match normalizer.take() {
-                                            Some((seen, resolved)) if Arc::ptr_eq(&seen, &schema) => resolved,
-                                            _ => map_entries::MapEntriesNormalizer::for_schema(&schema),
-                                        };
-                                        let outcome = resolved.normalize(batch).map_err(|source| {
-                                            to_execution_error(Error::MapEntriesNotNormalizable {
-                                                table_name: table_name.clone(),
-                                                source,
-                                            })
-                                        });
-                                        normalizer = Some((schema, resolved));
-                                        yield outcome;
-                                    }
-                                    Err(error) => yield Err(to_execution_error(Error::UnableToQueryArrowFlight { source: error }))
-                                }
-                            }
-                        },
-                        Err(error) => yield Err(to_execution_error(Error::UnableToQueryArrowFlight { source: error } ))
+        let mut renewed = false;
+        'attempt: loop {
+            // The token is set on `client` before each attempt, so every per-endpoint client
+            // that `get_client_for_flight_endpoint` derives from it carries the current token.
+            let applied = auth.apply(&mut client);
+            let flight_info = match client.execute(sql.clone(), None).await {
+                Ok(flight_info) => flight_info,
+                Err(error) => {
+                    if !renewed
+                        && is_unauthenticated(&error)
+                        && auth
+                            .renew(&client, applied)
+                            .await
+                            .map_err(to_execution_error)?
+                    {
+                        renewed = true;
+                        continue 'attempt;
+                    }
+                    yield Err(to_execution_error(error));
+                    break 'attempt;
                 }
-            }
-        };
+            };
+
+            // Whether this attempt has returned anything, a batch or an error. From then on a
+            // rejection is returned rather than running the query again.
+            let mut yielded = false;
+            for ep in flight_info.endpoint {
+                if let Some(tkt) = ep.clone().ticket {
+                    // The raw stream rather than `do_get`, which decodes internally: arrow 59 refuses
+                    // a schema message that declares a map's `entries` nullable (#13495), so the
+                    // message is replaced with the form that decodes before the decoder sees it, and
+                    // the batches are put back as the maps the server declared.
+                    match get_client_for_flight_endpoint(
+                        &client,
+                        ep,
+                        &cookie_store,
+                        &endpoint_locations,
+                        &table_name,
+                    )
+                    .await
+                        .map_err(to_execution_error)?
+                        .do_get_flight_data(tkt.clone()).await {
+                            Ok(response) => {
+                                let declared = DeclaredSchema::default();
+                                let repair = declared.clone();
+                                let (headers, flight_data, _) = response.into_parts();
+                                let flight_data = flight_data
+                                    .map_err(FlightError::from)
+                                    .and_then(|message| std::future::ready(within_decompression_bound(message)))
+                                    .map_ok(move |message| repair.repair(message));
+                                let mut flight_stream =
+                                    FlightRecordBatchStream::new_from_flight_data(flight_data)
+                                        .with_headers(headers);
+                                let mut normalizer: Option<(SchemaRef, map_entries::MapEntriesNormalizer)> = None;
+                                while let Some(batch) = flight_stream.next().await {
+                                    match batch {
+                                        Ok(batch) => {
+                                            let schema = declared.get(batch.schema());
+                                            let resolved = match normalizer.take() {
+                                                Some((seen, resolved)) if Arc::ptr_eq(&seen, &schema) => resolved,
+                                                _ => map_entries::MapEntriesNormalizer::for_schema(&schema),
+                                            };
+                                            let outcome = resolved.normalize(batch).map_err(|source| {
+                                                to_execution_error(Error::MapEntriesNotNormalizable {
+                                                    table_name: table_name.clone(),
+                                                    source,
+                                                })
+                                            });
+                                            normalizer = Some((schema, resolved));
+                                            yielded = true;
+                                            yield outcome;
+                                        }
+                                        Err(error) => {
+                                            // A server can also reject the token as the first
+                                            // message of the data stream.
+                                            if !renewed
+                                                && !yielded
+                                                && is_unauthenticated(&error)
+                                                && auth
+                                                    .renew(&client, applied)
+                                                    .await
+                                                    .map_err(to_execution_error)?
+                                            {
+                                                renewed = true;
+                                                continue 'attempt;
+                                            }
+                                            yielded = true;
+                                            yield Err(to_execution_error(Error::UnableToQueryArrowFlight { source: error }));
+                                        }
+                                    }
+                                }
+                            },
+                            Err(error) => {
+                                if !renewed
+                                    && !yielded
+                                    && is_unauthenticated(&error)
+                                    && auth
+                                        .renew(&client, applied)
+                                        .await
+                                        .map_err(to_execution_error)?
+                                {
+                                    renewed = true;
+                                    continue 'attempt;
+                                }
+                                yielded = true;
+                                yield Err(to_execution_error(Error::UnableToQueryArrowFlight { source: error } ))
+                            }
+                    }
+                }
+            };
+            break 'attempt;
+        }
     }
 }
 
@@ -1232,38 +1379,160 @@ async fn guarded_do_get(
     .with_headers(headers))
 }
 
-pub async fn get_client_for_flight_endpoint(
-    client: &FlightSqlClient,
-    ep: FlightEndpoint,
-    cookie_store: &Arc<CookieStore>,
-) -> Result<FlightSqlClient, Box<dyn std::error::Error>> {
-    if ep.location.is_empty() {
-        Ok(client.clone())
-    } else {
-        // Some Flight SQL servers (e.g. StarRocks) advertise an internal/cluster-only address
-        // in the endpoint location that's unreachable from external clients. Per the Flight SQL
-        // spec, data served at the same address as the FlightInfo may carry an empty location;
-        // StarRocks instead returns its internal FE address. If we can't reach the advertised
-        // location, fall back to the original connection that served the FlightInfo.
-        match new_tls_flight_channel(&ep.location[0].uri, None).await {
-            Ok(channel) => {
-                let channel = CookieService::new(channel, Arc::clone(cookie_store));
-                let mut new_client = FlightSqlServiceClient::new(channel);
-                // Propagate auth token to avoid "invalid authentication credentials" on DoGet.
-                // Per-endpoint clients don't inherit the handshake session of the original client.
-                if let Some(t) = client.token().cloned() {
-                    new_client.set_token(t);
-                }
-                Ok(new_client)
+/// The location scheme that asks the client to fetch the data over the connection that served
+/// the `FlightInfo`.
+const REUSE_CONNECTION_SCHEME: &str = "arrow-flight-reuse-connection";
+
+/// The location schemes a query connects to over TCP.
+const TCP_LOCATION_SCHEMES: [&str; 5] = ["grpc", "grpc+tcp", "grpc+tls", "http", "https"];
+
+/// Which `FlightEndpoint` locations a query connects to, carrying the connection's bearer token.
+///
+/// Unless [`ssrf::ALLOW_PRIVATE_HOSTS_ENV`] allows every location, only a TCP location is
+/// followed. One on the configured endpoint's host is followed as the server names it. Any other
+/// is refused when its host is a private, loopback, or link-local address, a well-known internal
+/// name, or a name that resolves to such an address. Otherwise it connects only to the addresses
+/// that were checked, so a second lookup cannot move it to an internal address.
+#[derive(Clone, Debug, Default)]
+pub struct EndpointLocationGuard {
+    /// The configured endpoint's host, as [`host_key`] keys it.
+    endpoint_host: Option<String>,
+    allow_private_hosts: bool,
+}
+
+/// Where [`EndpointLocationGuard`] sends a query for one endpoint's data.
+#[derive(Debug, PartialEq, Eq)]
+enum LocationDestination {
+    /// The connection that served the `FlightInfo`.
+    OriginalConnection,
+    /// The location, connected to as the server names it.
+    AsNamed,
+    /// The location, connected to only through these checked addresses.
+    Checked(Vec<IpAddr>),
+    /// The connection that served the `FlightInfo`, because the location's host is internal.
+    Refused { host: String },
+}
+
+impl EndpointLocationGuard {
+    /// The guard for locations returned by the Flight SQL server at `endpoint`.
+    #[must_use]
+    pub fn for_endpoint(endpoint: &str) -> Self {
+        Self {
+            endpoint_host: Url::parse(endpoint)
+                .ok()
+                .as_ref()
+                .and_then(location_host)
+                .map(|host| host_key(&host)),
+            allow_private_hosts: ssrf::allow_private_hosts(),
+        }
+    }
+
+    async fn destination(&self, location: &str) -> LocationDestination {
+        let url = Url::parse(location).ok();
+        if url
+            .as_ref()
+            .is_some_and(|url| url.scheme() == REUSE_CONNECTION_SCHEME)
+        {
+            return LocationDestination::OriginalConnection;
+        }
+        if self.allow_private_hosts {
+            return LocationDestination::AsNamed;
+        }
+        let Some(host) = url
+            .as_ref()
+            .filter(|url| TCP_LOCATION_SCHEMES.contains(&url.scheme()))
+            .and_then(location_host)
+        else {
+            return LocationDestination::OriginalConnection;
+        };
+        if self.endpoint_host.as_deref() == Some(host_key(&host).as_str()) {
+            return LocationDestination::AsNamed;
+        }
+        if ssrf::is_blocked_internal_hostname(&host) {
+            return LocationDestination::Refused { host };
+        }
+        match ssrf::connector_redirect_guard("Flight SQL")
+            .resolve(&host)
+            .await
+        {
+            Ok(addresses) => {
+                LocationDestination::Checked(addresses.iter().map(SocketAddr::ip).collect())
             }
-            Err(_) => Ok(client.clone()),
+            Err(error) if error.downcast_ref::<DestinationRefused>().is_some() => {
+                LocationDestination::Refused { host }
+            }
+            Err(_) => LocationDestination::OriginalConnection,
         }
     }
 }
 
+/// `host` as [`EndpointLocationGuard`] compares it: `example.com.` and `example.com` name the same
+/// host.
+fn host_key(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// The host a location names, without the brackets of an IPv6 literal.
+fn location_host(url: &Url) -> Option<String> {
+    match url.host()? {
+        url::Host::Domain(domain) => (!domain.is_empty()).then(|| domain.to_string()),
+        url::Host::Ipv4(ip) => Some(ip.to_string()),
+        url::Host::Ipv6(ip) => Some(ip.to_string()),
+    }
+}
+
+fn refused_location_warning(table_name: &str, host: &str) -> String {
+    format!(
+        "Flight SQL table {table_name} did not connect to '{host}', an endpoint location the server returned, so it requests that endpoint's data from the configured endpoint instead, and the query fails if that endpoint cannot serve it. \
+        Cause: '{host}' is, or resolves to, a private, loopback, or link-local address. \
+        If the server intentionally serves data from an internal address, set `{}=true`. \
+        See: https://spiceai.org/docs/components/data-connectors/flightsql",
+        ssrf::ALLOW_PRIVATE_HOSTS_ENV
+    )
+}
+
+pub async fn get_client_for_flight_endpoint(
+    client: &FlightSqlClient,
+    ep: FlightEndpoint,
+    cookie_store: &Arc<CookieStore>,
+    locations: &EndpointLocationGuard,
+    table_name: &str,
+) -> Result<FlightSqlClient, Box<dyn std::error::Error>> {
+    let Some(location) = ep.location.first() else {
+        return Ok(client.clone());
+    };
+    // Some Flight SQL servers (e.g. StarRocks) advertise an internal/cluster-only address
+    // in the endpoint location that's unreachable from external clients. Per the Flight SQL
+    // spec, data served at the same address as the FlightInfo may carry an empty location;
+    // StarRocks instead returns its internal FE address. If we can't reach the advertised
+    // location, fall back to the original connection that served the FlightInfo.
+    let channel = match locations.destination(&location.uri).await {
+        LocationDestination::OriginalConnection => return Ok(client.clone()),
+        LocationDestination::Refused { host } => {
+            tracing::warn!("{}", refused_location_warning(table_name, &host));
+            return Ok(client.clone());
+        }
+        LocationDestination::AsNamed => new_tls_flight_channel(&location.uri, None).await,
+        LocationDestination::Checked(addresses) => {
+            new_tls_flight_channel_to_addresses(&location.uri, addresses).await
+        }
+    };
+    let Ok(channel) = channel else {
+        return Ok(client.clone());
+    };
+    let channel = CookieService::new(channel, Arc::clone(cookie_store));
+    let mut new_client = FlightSqlServiceClient::new(channel);
+    // Propagate auth token to avoid "invalid authentication credentials" on DoGet.
+    // Per-endpoint clients don't inherit the handshake session of the original client.
+    if let Some(t) = client.token().cloned() {
+        new_client.set_token(t);
+    }
+    Ok(new_client)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{FlightSqlClient, query_to_stream};
+    use super::{EndpointLocationGuard, FlightSqlClient, LocationDestination, query_to_stream};
     use crate::flightsql::FlightSqlExec;
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
@@ -1281,7 +1550,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
@@ -1410,6 +1679,9 @@ mod tests {
         /// with a dictionary nested in the map, numbered the way a server other than `arrow-rs`
         /// may number them (see [`crate::flight::dictionary_id_fixture`]).
         NullableMapEntriesWithReorderedDictionaryIds,
+        /// Serves one batch holding a single `marker` value, so a test can tell which server
+        /// answered.
+        Marker(i64),
     }
 
     struct TestServer {
@@ -1420,17 +1692,36 @@ mod tests {
 
     impl TestServer {
         async fn start(cookie_seen: Arc<AtomicBool>, do_get_mode: DoGetMode) -> Self {
+            Self::start_with_location(
+                |addr| format!("http://{addr}"),
+                cookie_seen,
+                do_get_mode,
+                Arc::default(),
+            )
+            .await
+        }
+
+        /// A server whose endpoints carry `location(its address)`, or no location when that is
+        /// empty, and which counts the connections it accepts in `connections`.
+        async fn start_with_location(
+            location: impl FnOnce(SocketAddr) -> String,
+            cookie_seen: Arc<AtomicBool>,
+            do_get_mode: DoGetMode,
+            connections: Arc<AtomicUsize>,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("listener should bind");
             let addr = listener.local_addr().expect("listener should have addr");
-            let location = format!("http://{addr}");
-            let service = CookieFlightSqlService::new(cookie_seen, location, do_get_mode);
+            let service = CookieFlightSqlService::new(cookie_seen, location(addr), do_get_mode);
+            let incoming = TcpListenerStream::new(listener).inspect(move |_| {
+                connections.fetch_add(1, Ordering::SeqCst);
+            });
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
             let handle = tokio::spawn(async move {
                 tonic::transport::Server::builder()
                     .add_service(FlightServiceServer::new(service))
-                    .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    .serve_with_incoming_shutdown(incoming, async move {
                         let _ = shutdown_rx.await;
                     })
                     .await
@@ -1508,9 +1799,13 @@ mod tests {
                 ticket: Some(Ticket {
                     ticket: Bytes::from_static(b"ticket"),
                 }),
-                location: vec![Location {
-                    uri: self.location.clone(),
-                }],
+                location: if self.location.is_empty() {
+                    vec![]
+                } else {
+                    vec![Location {
+                        uri: self.location.clone(),
+                    }]
+                },
                 expiration_time: None,
                 app_metadata: Bytes::new(),
             };
@@ -1582,6 +1877,17 @@ mod tests {
                         data.into_iter().map(Ok),
                     ))))
                 }
+                DoGetMode::Marker(marker) => {
+                    let batch = marker_batch(marker);
+                    let data = arrow_flight::utils::batches_to_flight_data(
+                        batch.schema().as_ref(),
+                        vec![batch],
+                    )
+                    .map_err(|e| Status::internal(format!("encoding the marker batch: {e}")))?;
+                    Ok(Response::new(Box::pin(futures::stream::iter(
+                        data.into_iter().map(Ok),
+                    ))))
+                }
             }
         }
 
@@ -1633,6 +1939,8 @@ mod tests {
             "SELECT 1".to_string(),
             Arc::clone(&cookie_store),
             "\"t\"".to_string(),
+            EndpointLocationGuard::for_endpoint(&format!("http://{}", server.addr)),
+            Arc::new(super::FlightSqlAuth::none()),
         )
         .try_collect::<Vec<_>>()
         .await
@@ -2090,6 +2398,8 @@ mod tests {
             "SELECT m FROM t".to_string(),
             cookie_store,
             "\"t\"".to_string(),
+            EndpointLocationGuard::for_endpoint(&format!("http://{}", server.addr)),
+            Arc::new(super::FlightSqlAuth::none()),
         )
         .try_collect::<Vec<_>>()
         .await
@@ -2149,6 +2459,8 @@ mod tests {
             "SELECT a, m, c FROM t".to_string(),
             cookie_store,
             "\"t\"".to_string(),
+            EndpointLocationGuard::for_endpoint(&format!("http://{}", server.addr)),
+            Arc::new(super::FlightSqlAuth::none()),
         )
         .try_collect::<Vec<_>>()
         .await
@@ -2160,6 +2472,268 @@ mod tests {
         assert_eq!(values(batch), expected_values());
 
         server.shutdown().await;
+    }
+
+    /// The marker the server a query is configured against serves.
+    const ENDPOINT_MARKER: i64 = 1;
+    /// The marker the server an endpoint location names serves.
+    const LOCATION_MARKER: i64 = 2;
+
+    fn marker_batch(marker: i64) -> arrow::array::RecordBatch {
+        arrow::array::RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "marker",
+                DataType::Int64,
+                false,
+            )])),
+            vec![Arc::new(arrow::array::Int64Array::from(vec![marker]))],
+        )
+        .expect("marker batch")
+    }
+
+    fn markers(batches: &[arrow::array::RecordBatch]) -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .expect("an Int64 marker column")
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    fn location_guard(endpoint: &str, allow_private_hosts: bool) -> EndpointLocationGuard {
+        EndpointLocationGuard {
+            allow_private_hosts,
+            ..EndpointLocationGuard::for_endpoint(endpoint)
+        }
+    }
+
+    async fn query_markers(
+        client: FlightSqlClient,
+        cookie_store: Arc<CookieStore>,
+        locations: EndpointLocationGuard,
+    ) -> Vec<i64> {
+        let batches = query_to_stream(
+            client,
+            "SELECT marker FROM t".to_string(),
+            cookie_store,
+            "\"t\"".to_string(),
+            locations,
+            Arc::new(super::FlightSqlAuth::none()),
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("query should succeed");
+        markers(&batches)
+    }
+
+    /// Queries a server configured as `endpoint(its address)` that serves [`ENDPOINT_MARKER`]
+    /// and returns `location(second)` as its endpoint location, where `second` is the address of
+    /// a server that serves [`LOCATION_MARKER`]. Returns the markers the query read and the
+    /// connections the second server accepted.
+    async fn query_through_location(
+        location: impl FnOnce(SocketAddr) -> String,
+        endpoint: impl FnOnce(SocketAddr) -> String,
+        allow_private_hosts: bool,
+    ) -> (Vec<i64>, usize) {
+        let second_connections = Arc::new(AtomicUsize::new(0));
+        let second = TestServer::start_with_location(
+            |_| String::new(),
+            Arc::default(),
+            DoGetMode::Marker(LOCATION_MARKER),
+            Arc::clone(&second_connections),
+        )
+        .await;
+        let second_addr = second.addr;
+        let first = TestServer::start_with_location(
+            |_| location(second_addr),
+            Arc::default(),
+            DoGetMode::Marker(ENDPOINT_MARKER),
+            Arc::default(),
+        )
+        .await;
+
+        let endpoint = endpoint(first.addr);
+        let cookie_store = Arc::new(CookieStore::new());
+        let channel = Channel::from_shared(endpoint.clone())
+            .expect("channel should parse")
+            .connect()
+            .await
+            .expect("channel should connect");
+        let client: FlightSqlClient = arrow_flight::sql::client::FlightSqlServiceClient::new(
+            CookieService::new(channel, Arc::clone(&cookie_store)),
+        );
+        let markers = query_markers(
+            client,
+            cookie_store,
+            location_guard(&endpoint, allow_private_hosts),
+        )
+        .await;
+
+        first.shutdown().await;
+        second.shutdown().await;
+        (markers, second_connections.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_location_on_a_loopback_address_is_not_followed() {
+        let (markers, location_connections) = query_through_location(
+            |second| format!("grpc://127.0.0.1:{}", second.port()),
+            |first| format!("http://localhost:{}", first.port()),
+            false,
+        )
+        .await;
+        assert_eq!(markers, [ENDPOINT_MARKER]);
+        assert_eq!(location_connections, 0);
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_location_on_localhost_is_not_followed() {
+        let (markers, location_connections) = query_through_location(
+            |second| format!("grpc://localhost:{}", second.port()),
+            |first| format!("http://127.0.0.1:{}", first.port()),
+            false,
+        )
+        .await;
+        assert_eq!(markers, [ENDPOINT_MARKER]);
+        assert_eq!(location_connections, 0);
+    }
+
+    #[tokio::test]
+    async fn an_internal_endpoint_location_is_followed_when_private_hosts_are_allowed() {
+        let (markers, location_connections) = query_through_location(
+            |second| format!("grpc://127.0.0.1:{}", second.port()),
+            |first| format!("http://localhost:{}", first.port()),
+            true,
+        )
+        .await;
+        assert_eq!(markers, [LOCATION_MARKER]);
+        assert_eq!(location_connections, 1);
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_location_on_the_configured_endpoints_host_is_followed() {
+        let (markers, location_connections) = query_through_location(
+            |second| format!("grpc://127.0.0.1:{}", second.port()),
+            |first| format!("http://127.0.0.1:{}", first.port()),
+            false,
+        )
+        .await;
+        assert_eq!(markers, [LOCATION_MARKER]);
+        assert_eq!(location_connections, 1);
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_reuse_connection_location_reads_from_the_configured_endpoint() {
+        for location in ["", "arrow-flight-reuse-connection://?"] {
+            let (markers, location_connections) = query_through_location(
+                |_| location.to_string(),
+                |first| format!("http://localhost:{}", first.port()),
+                false,
+            )
+            .await;
+            assert_eq!(markers, [ENDPOINT_MARKER], "location {location:?}");
+            assert_eq!(location_connections, 0, "location {location:?}");
+        }
+    }
+
+    /// `flight.invalid` never resolves (RFC 6761), so the rows can only come from the checked
+    /// address the channel was given.
+    #[tokio::test]
+    async fn a_channel_to_checked_addresses_connects_only_to_them() {
+        let server = TestServer::start_with_location(
+            |_| String::new(),
+            Arc::default(),
+            DoGetMode::Marker(LOCATION_MARKER),
+            Arc::default(),
+        )
+        .await;
+        let channel = flight_client::tls::new_tls_flight_channel_to_addresses(
+            &format!("grpc://flight.invalid:{}", server.addr.port()),
+            vec![server.addr.ip()],
+        )
+        .await
+        .expect("channel should connect to the checked address");
+        let cookie_store = Arc::new(CookieStore::new());
+        let client: FlightSqlClient = arrow_flight::sql::client::FlightSqlServiceClient::new(
+            CookieService::new(channel, Arc::clone(&cookie_store)),
+        );
+
+        let markers = query_markers(client, cookie_store, EndpointLocationGuard::default()).await;
+        assert_eq!(markers, [LOCATION_MARKER]);
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn endpoint_location_destinations() {
+        let refused = |host: &str| LocationDestination::Refused {
+            host: host.to_string(),
+        };
+        let guard = location_guard("grpc+tls://flight.example.com:443", false);
+        for (location, expected) in [
+            ("grpc://127.0.0.1:1", refused("127.0.0.1")),
+            ("grpc://[::1]:1", refused("::1")),
+            ("grpc+tls://10.1.2.3:443", refused("10.1.2.3")),
+            ("grpc://169.254.169.254:80", refused("169.254.169.254")),
+            (
+                "grpc://[::ffff:169.254.169.254]:80",
+                refused("::ffff:169.254.169.254"),
+            ),
+            ("grpc://localhost:1", refused("localhost")),
+            (
+                "grpc://metadata.google.internal:80",
+                refused("metadata.google.internal"),
+            ),
+            (
+                "grpc+tls://8.8.8.8:443",
+                LocationDestination::Checked(vec!["8.8.8.8".parse().expect("an IP address")]),
+            ),
+            (
+                "grpc+tls://FLIGHT.example.com.:8443",
+                LocationDestination::AsNamed,
+            ),
+            (
+                "arrow-flight-reuse-connection://?",
+                LocationDestination::OriginalConnection,
+            ),
+            ("not a location", LocationDestination::OriginalConnection),
+            // tonic connects to a Unix domain socket for a `unix:` URI.
+            (
+                "unix://flight.example.com/flight.sock",
+                LocationDestination::OriginalConnection,
+            ),
+        ] {
+            assert_eq!(guard.destination(location).await, expected, "{location}");
+        }
+
+        let allowed = location_guard("grpc+tls://flight.example.com:443", true);
+        assert_eq!(
+            allowed.destination("grpc://127.0.0.1:1").await,
+            LocationDestination::AsNamed
+        );
+        assert_eq!(
+            allowed
+                .destination("arrow-flight-reuse-connection://?")
+                .await,
+            LocationDestination::OriginalConnection
+        );
+    }
+
+    #[test]
+    fn refused_location_warning_names_the_host_its_impact_and_the_setting() {
+        assert_eq!(
+            super::refused_location_warning("\"sales\".\"orders\"", "10.0.0.5"),
+            "Flight SQL table \"sales\".\"orders\" did not connect to '10.0.0.5', an endpoint location the server returned, so it requests that endpoint's data from the configured endpoint instead, and the query fails if that endpoint cannot serve it. \
+            Cause: '10.0.0.5' is, or resolves to, a private, loopback, or link-local address. \
+            If the server intentionally serves data from an internal address, set `SPICE_URL_TABLE_ALLOW_PRIVATE_HOSTS=true`. \
+            See: https://spiceai.org/docs/components/data-connectors/flightsql"
+        );
     }
 
     #[tokio::test]
@@ -2211,6 +2785,8 @@ mod tests {
             "SELECT 1".to_string(),
             Arc::clone(&cookie_store),
             "\"t\"".to_string(),
+            EndpointLocationGuard::for_endpoint(&location),
+            Arc::new(super::FlightSqlAuth::none()),
         )
         .try_collect::<Vec<_>>()
         .await
@@ -2348,5 +2924,656 @@ mod tests {
         ) -> Result<Response<Self::ListActionsStream>, Status> {
             Err(Status::unimplemented("list_actions"))
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Test server that issues session tokens from `Handshake` and forgets them
+    // on `restart`, the way a Spice server's in-memory session store does.
+    // -----------------------------------------------------------------------
+    const SESSION_USERNAME: &str = "spice";
+    const SESSION_PASSWORD: &str = "secret";
+    /// `Basic` credentials for `spice:secret`.
+    const SESSION_BASIC: &str = "Basic c3BpY2U6c2VjcmV0";
+
+    #[derive(Clone, Copy)]
+    enum SessionMode {
+        /// One endpoint serving `id_batch`.
+        OneEndpoint,
+        /// One endpoint whose location is the server's own address, so the data is read
+        /// over a client built for that location.
+        OneEndpointAtOwnLocation,
+        /// Two endpoints; serving the first one forgets every session, so the second is
+        /// rejected after rows have been returned.
+        RestartAfterFirstEndpoint,
+        /// One endpoint. Plans any query and checks the token only once the data stream has
+        /// started, so the rejection is the stream's first message rather than the `DoGet`
+        /// response.
+        RejectInStream,
+        /// One endpoint. Every login after the first issues its session as a cookie and no
+        /// bearer token, and a bearer token, when one is sent, must name a live session.
+        CookieSessionAfterFirstLogin,
+        /// Two endpoints; serving the first one forgets every session and fails with
+        /// `Unavailable`, so the second is rejected after an error has been returned.
+        FailFirstEndpointThenRestart,
+    }
+
+    #[derive(Clone)]
+    struct SessionFlightSqlService {
+        sessions: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
+        handshakes: Arc<AtomicUsize>,
+        connections: Arc<AtomicUsize>,
+        location: Arc<parking_lot::Mutex<String>>,
+        mode: SessionMode,
+    }
+
+    impl SessionFlightSqlService {
+        fn new(mode: SessionMode) -> Self {
+            Self {
+                sessions: Arc::default(),
+                handshakes: Arc::default(),
+                connections: Arc::default(),
+                location: Arc::default(),
+                mode,
+            }
+        }
+
+        fn restart(&self) {
+            self.sessions.lock().clear();
+        }
+
+        fn handshakes(&self) -> usize {
+            self.handshakes.load(Ordering::SeqCst)
+        }
+
+        fn connections(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
+        }
+
+        fn authorize<T>(&self, request: &Request<T>) -> Result<(), Status> {
+            let metadata = request.metadata();
+            let bearer = metadata
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "));
+            let cookie = metadata
+                .get("cookie")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split("; ").find_map(|c| c.strip_prefix("sid=")));
+            let token = bearer
+                .or(cookie)
+                .ok_or_else(|| Status::unauthenticated("Missing authorization header"))?;
+            if self.sessions.lock().contains(token) {
+                Ok(())
+            } else {
+                Err(Status::unauthenticated("Invalid credentials"))
+            }
+        }
+
+        async fn start(&self) -> (TestServer, FlightSqlClient, Arc<CookieStore>) {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener should bind");
+            let addr = listener.local_addr().expect("listener should have addr");
+            *self.location.lock() = format!("http://{addr}");
+            let service = self.clone();
+            let connections = Arc::clone(&self.connections);
+            let incoming = TcpListenerStream::new(listener).inspect(move |_| {
+                connections.fetch_add(1, Ordering::SeqCst);
+            });
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let handle = tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(FlightServiceServer::new(service))
+                    .serve_with_incoming_shutdown(incoming, async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await
+            });
+            let cookie_store = Arc::new(CookieStore::new());
+            let channel = Channel::from_shared(format!("http://{addr}"))
+                .expect("channel should parse")
+                .connect()
+                .await
+                .expect("channel should connect");
+            let channel = CookieService::new(channel, Arc::clone(&cookie_store));
+            let client = arrow_flight::sql::client::FlightSqlServiceClient::new(channel);
+            let server = TestServer {
+                addr,
+                shutdown: Some(shutdown_tx),
+                handle,
+            };
+            (server, client, cookie_store)
+        }
+    }
+
+    fn id_batch() -> arrow::array::RecordBatch {
+        arrow::array::RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec![Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3]))],
+        )
+        .expect("batch should build")
+    }
+
+    fn ids(batches: &[arrow::array::RecordBatch]) -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .expect("id column should be Int64")
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    type BoxedResponseStream<T> =
+        std::pin::Pin<Box<dyn futures::Stream<Item = Result<T, Status>> + Send>>;
+
+    #[async_trait]
+    impl FlightService for SessionFlightSqlService {
+        type HandshakeStream = EmptyResponseStream<arrow_flight::HandshakeResponse>;
+        type ListFlightsStream = EmptyResponseStream<FlightInfo>;
+        type DoGetStream = BoxedResponseStream<FlightData>;
+        type DoPutStream = EmptyResponseStream<PutResult>;
+        type DoExchangeStream = EmptyResponseStream<FlightData>;
+        type DoActionStream = EmptyResponseStream<arrow_flight::Result>;
+        type ListActionsStream = EmptyResponseStream<ActionType>;
+
+        async fn handshake(
+            &self,
+            request: Request<tonic::Streaming<arrow_flight::HandshakeRequest>>,
+        ) -> Result<Response<Self::HandshakeStream>, Status> {
+            let basic = request
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok());
+            if basic != Some(SESSION_BASIC) {
+                return Err(Status::unauthenticated("Invalid credentials"));
+            }
+            let n = self.handshakes.fetch_add(1, Ordering::SeqCst) + 1;
+            let token = format!("session-{n}");
+            self.sessions.lock().insert(token.clone());
+            let mut response = Response::new(tokio_stream::empty());
+            let (key, value) =
+                if n > 1 && matches!(self.mode, SessionMode::CookieSessionAfterFirstLogin) {
+                    ("set-cookie", format!("sid={token}; Path=/"))
+                } else {
+                    ("authorization", format!("Bearer {token}"))
+                };
+            response
+                .metadata_mut()
+                .insert(key, value.parse().expect("header should parse"));
+            Ok(response)
+        }
+
+        async fn list_flights(
+            &self,
+            _request: Request<Criteria>,
+        ) -> Result<Response<Self::ListFlightsStream>, Status> {
+            Err(Status::unimplemented("list_flights"))
+        }
+
+        async fn get_flight_info(
+            &self,
+            request: Request<FlightDescriptor>,
+        ) -> Result<Response<FlightInfo>, Status> {
+            if !matches!(self.mode, SessionMode::RejectInStream) {
+                self.authorize(&request)?;
+            }
+            let endpoint = |ticket: &'static [u8], location: Vec<Location>| FlightEndpoint {
+                ticket: Some(Ticket {
+                    ticket: Bytes::from_static(ticket),
+                }),
+                location,
+                expiration_time: None,
+                app_metadata: Bytes::new(),
+            };
+            let endpoint = match self.mode {
+                SessionMode::OneEndpoint
+                | SessionMode::RejectInStream
+                | SessionMode::CookieSessionAfterFirstLogin => vec![endpoint(b"first", vec![])],
+                SessionMode::OneEndpointAtOwnLocation => vec![endpoint(
+                    b"first",
+                    vec![Location {
+                        uri: self.location.lock().clone(),
+                    }],
+                )],
+                SessionMode::RestartAfterFirstEndpoint
+                | SessionMode::FailFirstEndpointThenRestart => {
+                    vec![endpoint(b"first", vec![]), endpoint(b"second", vec![])]
+                }
+            };
+            Ok(Response::new(FlightInfo {
+                schema: Bytes::new(),
+                flight_descriptor: None,
+                endpoint,
+                total_records: -1,
+                total_bytes: -1,
+                ordered: false,
+                app_metadata: Bytes::new(),
+            }))
+        }
+
+        async fn poll_flight_info(
+            &self,
+            _request: Request<FlightDescriptor>,
+        ) -> Result<Response<PollInfo>, Status> {
+            Err(Status::unimplemented("poll_flight_info"))
+        }
+
+        async fn get_schema(
+            &self,
+            _request: Request<FlightDescriptor>,
+        ) -> Result<Response<SchemaResult>, Status> {
+            Err(Status::unimplemented("get_schema"))
+        }
+
+        async fn do_get(
+            &self,
+            request: Request<Ticket>,
+        ) -> Result<Response<Self::DoGetStream>, Status> {
+            match (self.authorize(&request), self.mode) {
+                (Ok(()), _) => {}
+                (Err(status), SessionMode::RejectInStream) => {
+                    return Ok(Response::new(Box::pin(futures::stream::once(async move {
+                        Err(status)
+                    }))));
+                }
+                (Err(status), _) => return Err(status),
+            }
+            if matches!(self.mode, SessionMode::FailFirstEndpointThenRestart)
+                && request.get_ref().ticket.as_ref() == b"first"
+            {
+                self.restart();
+                return Err(Status::unavailable("endpoint unavailable"));
+            }
+            if matches!(self.mode, SessionMode::RestartAfterFirstEndpoint) {
+                self.restart();
+            }
+            let batch = id_batch();
+            let data =
+                arrow_flight::utils::batches_to_flight_data(batch.schema().as_ref(), vec![batch])
+                    .map_err(|e| Status::internal(format!("encoding the batch: {e}")))?;
+            Ok(Response::new(Box::pin(futures::stream::iter(
+                data.into_iter().map(Ok),
+            ))))
+        }
+
+        async fn do_put(
+            &self,
+            _request: Request<tonic::Streaming<FlightData>>,
+        ) -> Result<Response<Self::DoPutStream>, Status> {
+            Err(Status::unimplemented("do_put"))
+        }
+
+        async fn do_exchange(
+            &self,
+            _request: Request<tonic::Streaming<FlightData>>,
+        ) -> Result<Response<Self::DoExchangeStream>, Status> {
+            Err(Status::unimplemented("do_exchange"))
+        }
+
+        async fn do_action(
+            &self,
+            _request: Request<Action>,
+        ) -> Result<Response<Self::DoActionStream>, Status> {
+            Err(Status::unimplemented("do_action"))
+        }
+
+        async fn list_actions(
+            &self,
+            _request: Request<Empty>,
+        ) -> Result<Response<Self::ListActionsStream>, Status> {
+            Err(Status::unimplemented("list_actions"))
+        }
+    }
+
+    async fn login(client: &FlightSqlClient) -> Arc<super::FlightSqlAuth> {
+        Arc::new(
+            super::FlightSqlAuth::login(
+                client,
+                SESSION_USERNAME,
+                secrecy::SecretString::from(SESSION_PASSWORD),
+            )
+            .await
+            .expect("login should succeed"),
+        )
+    }
+
+    async fn select_ids(ctx: &datafusion::prelude::SessionContext) -> Vec<i64> {
+        let batches = ctx
+            .sql("SELECT id FROM t")
+            .await
+            .expect("query should plan")
+            .collect()
+            .await
+            .expect("query should succeed");
+        ids(&batches)
+    }
+
+    /// A server that restarts forgets the session its token names. The table logs in again
+    /// and answers instead of failing until it is recreated.
+    #[tokio::test]
+    async fn table_logs_in_again_after_the_server_forgets_its_session() {
+        let service = SessionFlightSqlService::new(SessionMode::OneEndpoint);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+        assert_eq!(service.handshakes(), 1);
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test server has no function deny-list to install"
+        )]
+        let factory = super::FlightSQLFactory::new(
+            client.clone(),
+            format!("http://{}", server.addr),
+            cookie_store,
+        )
+        .with_auth(Arc::clone(&auth));
+        let ctx = datafusion::prelude::SessionContext::new();
+        let table = crate::Read::table_provider(&factory, TableReference::bare("t"))
+            .await
+            .expect("table should be created");
+        ctx.register_table("t", table)
+            .expect("table should register");
+        assert_eq!(select_ids(&ctx).await, vec![1, 2, 3]);
+        assert_eq!(
+            service.handshakes(),
+            1,
+            "a valid token must not log in again"
+        );
+
+        service.restart();
+        // The server rejects the token the table holds ...
+        let mut stale = client.clone();
+        auth.apply(&mut stale);
+        let rejected = stale
+            .execute("SELECT id FROM t".to_string(), None)
+            .await
+            .expect_err("the server should reject the forgotten session");
+        assert!(super::is_unauthenticated(&rejected), "{rejected}");
+
+        // ... and the table logs in again and answers with the same rows.
+        assert_eq!(select_ids(&ctx).await, vec![1, 2, 3]);
+        assert_eq!(service.handshakes(), 2);
+
+        // A schema lookup on the same credentials logs in again too.
+        service.restart();
+        let schema =
+            super::FlightSQLTable::get_schema_with_auth(client, TableReference::bare("t"), &auth)
+                .await
+                .expect("schema lookup should succeed");
+        assert_eq!(schema, id_batch().schema());
+        assert_eq!(service.handshakes(), 3);
+
+        server.shutdown().await;
+    }
+
+    /// Queries rejected at the same time log in once between them.
+    #[tokio::test]
+    async fn concurrent_rejected_queries_log_in_once() {
+        let service = SessionFlightSqlService::new(SessionMode::OneEndpoint);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+        service.restart();
+
+        let queries = (0..8).map(|_| {
+            query_to_stream(
+                client.clone(),
+                "SELECT id FROM t".to_string(),
+                Arc::clone(&cookie_store),
+                "\"t\"".to_string(),
+                EndpointLocationGuard::default(),
+                Arc::clone(&auth),
+            )
+            .try_collect::<Vec<_>>()
+        });
+        for batches in futures::future::join_all(queries).await {
+            assert_eq!(ids(&batches.expect("query should succeed")), vec![1, 2, 3]);
+        }
+        assert_eq!(service.handshakes(), 2);
+
+        server.shutdown().await;
+    }
+
+    /// A query that reads an endpoint at the location the server names sends the token it
+    /// logged in again for over the client built for that location.
+    #[tokio::test]
+    async fn an_endpoint_location_is_read_with_the_renewed_token() {
+        let service = SessionFlightSqlService::new(SessionMode::OneEndpointAtOwnLocation);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+        service.restart();
+        let connections_before = service.connections();
+
+        let batches = query_to_stream(
+            client,
+            "SELECT id FROM t".to_string(),
+            cookie_store,
+            "\"t\"".to_string(),
+            EndpointLocationGuard::for_endpoint(&format!("http://{}", server.addr)),
+            auth,
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("query should succeed");
+        assert_eq!(ids(&batches), vec![1, 2, 3]);
+        assert_eq!(service.handshakes(), 2);
+        assert!(
+            service.connections() > connections_before,
+            "the endpoint should be read over a new connection to its location"
+        );
+
+        server.shutdown().await;
+    }
+
+    /// Running the query again after rows were returned would return them twice, so a
+    /// rejection at that point is an error.
+    #[tokio::test]
+    async fn rejection_after_rows_were_returned_is_an_error() {
+        let service = SessionFlightSqlService::new(SessionMode::RestartAfterFirstEndpoint);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+
+        let items: Vec<_> = query_to_stream(
+            client,
+            "SELECT id FROM t".to_string(),
+            cookie_store,
+            "\"t\"".to_string(),
+            EndpointLocationGuard::default(),
+            auth,
+        )
+        .collect()
+        .await;
+        assert_eq!(items.len(), 2, "one batch, then the rejection");
+        let batch = items[0].as_ref().expect("the first endpoint should answer");
+        assert_eq!(ids(std::slice::from_ref(batch)), vec![1, 2, 3]);
+        let error = items[1]
+            .as_ref()
+            .expect_err("the second endpoint should be rejected");
+        assert!(error.to_string().contains("Invalid credentials"), "{error}");
+        assert_eq!(service.handshakes(), 1);
+
+        server.shutdown().await;
+    }
+
+    /// Without credentials there is nothing to log in with, so the rejection is returned.
+    #[tokio::test]
+    async fn rejection_without_credentials_is_an_error() {
+        let service = SessionFlightSqlService::new(SessionMode::OneEndpoint);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+        let mut client = client;
+        auth.apply(&mut client);
+        service.restart();
+
+        let error = query_to_stream(
+            client,
+            "SELECT id FROM t".to_string(),
+            cookie_store,
+            "\"t\"".to_string(),
+            EndpointLocationGuard::default(),
+            Arc::new(super::FlightSqlAuth::none()),
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .expect_err("the forgotten session should be rejected");
+        assert!(error.to_string().contains("Invalid credentials"), "{error}");
+        assert_eq!(service.handshakes(), 1);
+
+        server.shutdown().await;
+    }
+
+    /// A server can accept a `DoGet` and reject its token as the first message of the
+    /// data stream. No row has been returned at that point, so the query logs in again.
+    #[tokio::test]
+    async fn a_rejection_at_the_start_of_the_data_stream_logs_in_again() {
+        let service = SessionFlightSqlService::new(SessionMode::RejectInStream);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+        service.restart();
+
+        let batches = query_to_stream(
+            client,
+            "SELECT id FROM t".to_string(),
+            cookie_store,
+            "\"t\"".to_string(),
+            EndpointLocationGuard::default(),
+            auth,
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("query should succeed");
+        assert_eq!(ids(&batches), vec![1, 2, 3]);
+        assert_eq!(service.handshakes(), 2);
+
+        server.shutdown().await;
+    }
+
+    /// A login can issue the session as a cookie and no bearer token. The retry must not
+    /// send the bearer token the server rejected, which would override the new session.
+    #[tokio::test]
+    async fn a_login_without_a_token_drops_the_rejected_token() {
+        let service = SessionFlightSqlService::new(SessionMode::CookieSessionAfterFirstLogin);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+        assert_eq!(auth.token().as_deref(), Some("session-1"));
+        service.restart();
+
+        let batches = query_to_stream(
+            client,
+            "SELECT id FROM t".to_string(),
+            cookie_store,
+            "\"t\"".to_string(),
+            EndpointLocationGuard::default(),
+            Arc::clone(&auth),
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("query should succeed");
+        assert_eq!(ids(&batches), vec![1, 2, 3]);
+        assert_eq!(service.handshakes(), 2);
+        assert_eq!(auth.token(), None);
+
+        server.shutdown().await;
+    }
+
+    /// `Debug` output names neither the username, the password, nor the token, since the
+    /// connector declares the username and password secret.
+    #[tokio::test]
+    async fn debug_output_redacts_the_credentials_and_the_token() {
+        let service = SessionFlightSqlService::new(SessionMode::OneEndpoint);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+        assert_eq!(auth.token().as_deref(), Some("session-1"));
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test server has no function deny-list to install"
+        )]
+        let factory =
+            super::FlightSQLFactory::new(client, format!("http://{}", server.addr), cookie_store)
+                .with_auth(Arc::clone(&auth));
+        for debug in [format!("{auth:?}"), format!("{factory:?}")] {
+            for secret in [SESSION_USERNAME, SESSION_PASSWORD, "session-1"] {
+                assert!(!debug.contains(secret), "{secret:?} in {debug}");
+            }
+            assert!(debug.contains("<redacted>"), "{debug}");
+        }
+
+        server.shutdown().await;
+    }
+
+    /// Once an endpoint's error has been returned, a later rejection is returned too rather
+    /// than running the query again.
+    #[tokio::test]
+    async fn rejection_after_an_error_was_returned_is_an_error() {
+        let service = SessionFlightSqlService::new(SessionMode::FailFirstEndpointThenRestart);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+
+        let items: Vec<_> = query_to_stream(
+            client,
+            "SELECT id FROM t".to_string(),
+            cookie_store,
+            "\"t\"".to_string(),
+            EndpointLocationGuard::default(),
+            auth,
+        )
+        .collect()
+        .await;
+        let errors: Vec<String> = items
+            .iter()
+            .map(|item| {
+                item.as_ref()
+                    .expect_err("every endpoint should fail")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("endpoint unavailable"), "{errors:?}");
+        assert!(errors[1].contains("Invalid credentials"), "{errors:?}");
+        assert_eq!(service.handshakes(), 1);
+
+        server.shutdown().await;
+    }
+
+    /// Queries rejected at the same time log in once between them, also when the last login
+    /// issued no token, so the rejected calls carried none.
+    #[tokio::test]
+    async fn concurrent_rejections_after_a_login_without_a_token_log_in_once() {
+        let service = SessionFlightSqlService::new(SessionMode::CookieSessionAfterFirstLogin);
+        let (server, client, cookie_store) = service.start().await;
+        let auth = login(&client).await;
+        let query = || {
+            query_to_stream(
+                client.clone(),
+                "SELECT id FROM t".to_string(),
+                Arc::clone(&cookie_store),
+                "\"t\"".to_string(),
+                EndpointLocationGuard::default(),
+                Arc::clone(&auth),
+            )
+            .try_collect::<Vec<_>>()
+        };
+
+        service.restart();
+        assert_eq!(
+            ids(&query().await.expect("query should succeed")),
+            vec![1, 2, 3]
+        );
+        assert_eq!(auth.token(), None);
+        assert_eq!(service.handshakes(), 2);
+
+        service.restart();
+        for batches in futures::future::join_all((0..8).map(|_| query())).await {
+            assert_eq!(ids(&batches.expect("query should succeed")), vec![1, 2, 3]);
+        }
+        assert_eq!(service.handshakes(), 3);
+
+        server.shutdown().await;
     }
 }

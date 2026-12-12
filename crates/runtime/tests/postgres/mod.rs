@@ -40,9 +40,11 @@ pub mod common;
 #[cfg(feature = "postgres")]
 pub mod dml;
 #[cfg(feature = "postgres")]
-pub mod federation_differential;
+pub mod dml_differential;
 #[cfg(feature = "postgres")]
 pub mod numeric_scale;
+#[cfg(feature = "postgres")]
+pub mod previous_slot;
 #[cfg(feature = "postgres")]
 pub mod replication;
 #[cfg(feature = "postgres")]
@@ -53,7 +55,7 @@ pub mod replication_tpch;
 pub mod replication_type_change;
 #[cfg(feature = "postgres")]
 pub mod schema_inference;
-#[cfg(all(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "postgres")]
 pub mod write_back;
 #[cfg(feature = "postgres")]
 pub mod write_back_delivery;

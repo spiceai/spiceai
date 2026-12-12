@@ -1,12 +1,49 @@
 name: int64-overflow
-description: Signed BIGINT arithmetic must reject overflow rather than returning wrapped values.
+duration: 7s
+description: >
+  Signed BIGINT arithmetic must reject overflow rather than returning wrapped
+  values. Over a 100,000-row PostgreSQL table, federated and accelerated on
+  Cayenne, SUM(x + k) for 30 constants k answers as PostgreSQL does, grouped
+  and ungrouped, as SUM(x) plus k times COUNT(x); a BIGINT SUM whose running
+  total leaves the BIGINT range part way and comes back answers the exact
+  total; and a SUM whose total does not fit fails: on Cayenne with checked
+  SUM's overflow error, and federated (PostgreSQL sums as NUMERIC) because the
+  total cannot be read as the query's BIGINT.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  federated: federated
+  cayenne: cayenne-file
+
 spicepod:
   version: v1
   kind: Spicepod
   name: int64-overflow
   runtime:
     cpu: { cores: 2 }
+  datasets:
+    - from: postgres:public.n
+      name: n
+      params: ${sources.src.params}
+
+defaults:
+  expect: { oracle: src }
+
 steps:
+  # x: INT with NULLs; s: SMALLINT; g: 50,000 groups of two rows. big: the
+  # first 50,000 rows near +9e18 and the last 50,000 near -9e18, so a running
+  # total leaves BIGINT long before the end and the exact total is small.
+  - source-exec:
+      src: |
+        CREATE TABLE n (id int PRIMARY KEY, g int NOT NULL, x int, s smallint, big bigint);
+        INSERT INTO n
+        SELECT i, i % 50000,
+          CASE WHEN i % 97 = 0 THEN NULL ELSE ((i::bigint * 7919) % 2000000000 - 1000000000)::int END,
+          CASE WHEN i % 89 = 0 THEN NULL ELSE (i % 60000 - 30000)::smallint END,
+          CASE WHEN i <= 50000 THEN 9000000000000000000 + i % 1000 ELSE -9000000000000000000 - i % 997 END
+        FROM generate_series(1, 100000) i;
   - start: {}
   - http:
       path: /v1/sql
@@ -16,3 +53,84 @@ steps:
       path: /v1/sql
       body: SELECT v + CAST(-9223372036854775808 AS BIGINT) AS v FROM (VALUES (CAST(-7 AS BIGINT))) AS t(v)
     expect: { status: 400 }
+
+  - query: SELECT count(*) FROM n
+    eventually: 60s
+  # SUM(x + k) for many k, the shape DataFusion plans as SUM(x) + k * COUNT(x).
+  - query: >-
+      SELECT SUM(x) AS s0, SUM(x + 1) AS s1, SUM(x + 2) AS s2, SUM(x + 3) AS s3, SUM(x + 4) AS s4,
+      SUM(x + 5) AS s5, SUM(x + 6) AS s6, SUM(x + 7) AS s7, SUM(x + 8) AS s8, SUM(x + 9) AS s9,
+      SUM(x + 10) AS s10, SUM(x + 11) AS s11, SUM(x + 12) AS s12, SUM(x + 13) AS s13, SUM(x + 14) AS s14,
+      SUM(x + 15) AS s15, SUM(x + 16) AS s16, SUM(x + 17) AS s17, SUM(x + 18) AS s18, SUM(x + 19) AS s19,
+      SUM(x + 20) AS s20, SUM(x + 21) AS s21, SUM(x + 22) AS s22, SUM(x + 23) AS s23, SUM(x + 24) AS s24,
+      SUM(x + 25) AS s25, SUM(x + 26) AS s26, SUM(x + 27) AS s27, SUM(x + 28) AS s28, SUM(x + 29) AS s29,
+      SUM(x + 30) AS s30, COUNT(x) AS n FROM n
+    oracle-sql: >-
+      SELECT CAST(SUM(x) AS bigint), CAST(SUM(x + 1) AS bigint), CAST(SUM(x + 2) AS bigint),
+      CAST(SUM(x + 3) AS bigint), CAST(SUM(x + 4) AS bigint), CAST(SUM(x + 5) AS bigint),
+      CAST(SUM(x + 6) AS bigint), CAST(SUM(x + 7) AS bigint), CAST(SUM(x + 8) AS bigint),
+      CAST(SUM(x + 9) AS bigint), CAST(SUM(x + 10) AS bigint), CAST(SUM(x + 11) AS bigint),
+      CAST(SUM(x + 12) AS bigint), CAST(SUM(x + 13) AS bigint), CAST(SUM(x + 14) AS bigint),
+      CAST(SUM(x + 15) AS bigint), CAST(SUM(x + 16) AS bigint), CAST(SUM(x + 17) AS bigint),
+      CAST(SUM(x + 18) AS bigint), CAST(SUM(x + 19) AS bigint), CAST(SUM(x + 20) AS bigint),
+      CAST(SUM(x + 21) AS bigint), CAST(SUM(x + 22) AS bigint), CAST(SUM(x + 23) AS bigint),
+      CAST(SUM(x + 24) AS bigint), CAST(SUM(x + 25) AS bigint), CAST(SUM(x + 26) AS bigint),
+      CAST(SUM(x + 27) AS bigint), CAST(SUM(x + 28) AS bigint), CAST(SUM(x + 29) AS bigint),
+      CAST(SUM(x + 30) AS bigint), COUNT(x) FROM n
+  - query: >-
+      SELECT g, SUM(x) AS s0, SUM(x + 1) AS s1, SUM(x + 2) AS s2, SUM(x + 3) AS s3, SUM(x + 4) AS s4,
+      SUM(x + 5) AS s5, SUM(x + 6) AS s6, SUM(x + 7) AS s7, SUM(x + 8) AS s8, SUM(x + 9) AS s9,
+      SUM(x + 10) AS s10, SUM(x + 11) AS s11, SUM(x + 12) AS s12, SUM(x + 13) AS s13, SUM(x + 14) AS s14,
+      SUM(x + 15) AS s15, SUM(x + 16) AS s16, SUM(x + 17) AS s17, SUM(x + 18) AS s18, SUM(x + 19) AS s19,
+      SUM(x + 20) AS s20, SUM(x + 21) AS s21, SUM(x + 22) AS s22, SUM(x + 23) AS s23, SUM(x + 24) AS s24,
+      SUM(x + 25) AS s25, SUM(x + 26) AS s26, SUM(x + 27) AS s27, SUM(x + 28) AS s28, SUM(x + 29) AS s29,
+      SUM(x + 30) AS s30, COUNT(x) AS n FROM n GROUP BY g
+    oracle-sql: >-
+      SELECT g, CAST(SUM(x) AS bigint), CAST(SUM(x + 1) AS bigint), CAST(SUM(x + 2) AS bigint),
+      CAST(SUM(x + 3) AS bigint), CAST(SUM(x + 4) AS bigint), CAST(SUM(x + 5) AS bigint),
+      CAST(SUM(x + 6) AS bigint), CAST(SUM(x + 7) AS bigint), CAST(SUM(x + 8) AS bigint),
+      CAST(SUM(x + 9) AS bigint), CAST(SUM(x + 10) AS bigint), CAST(SUM(x + 11) AS bigint),
+      CAST(SUM(x + 12) AS bigint), CAST(SUM(x + 13) AS bigint), CAST(SUM(x + 14) AS bigint),
+      CAST(SUM(x + 15) AS bigint), CAST(SUM(x + 16) AS bigint), CAST(SUM(x + 17) AS bigint),
+      CAST(SUM(x + 18) AS bigint), CAST(SUM(x + 19) AS bigint), CAST(SUM(x + 20) AS bigint),
+      CAST(SUM(x + 21) AS bigint), CAST(SUM(x + 22) AS bigint), CAST(SUM(x + 23) AS bigint),
+      CAST(SUM(x + 24) AS bigint), CAST(SUM(x + 25) AS bigint), CAST(SUM(x + 26) AS bigint),
+      CAST(SUM(x + 27) AS bigint), CAST(SUM(x + 28) AS bigint), CAST(SUM(x + 29) AS bigint),
+      CAST(SUM(x + 30) AS bigint), COUNT(x) FROM n GROUP BY g
+  - query: SELECT SUM(s + 1) AS a, SUM(s - 7) AS b, COUNT(s) AS c FROM n
+    oracle-sql: SELECT CAST(SUM(s + 1) AS bigint), CAST(SUM(s - 7) AS bigint), COUNT(s) FROM n
+  - query: SELECT g % 10 AS k, SUM(s + 1) AS a, SUM(x - 3) AS b FROM n GROUP BY g % 10
+    oracle-sql: SELECT g % 10, CAST(SUM(s + 1) AS bigint), CAST(SUM(x - 3) AS bigint) FROM n GROUP BY g % 10
+
+  # The running total of big leaves BIGINT and comes back: the exact total.
+  - query: SELECT SUM(big) AS t FROM n
+    oracle-sql: SELECT CAST(SUM(big) AS bigint) FROM n
+  - query: SELECT SUM(big + 1) AS t, COUNT(big) AS c FROM n
+    oracle-sql: SELECT CAST(SUM(big + 1) AS bigint), COUNT(big) FROM n
+  - query: SELECT g % 7 AS k, SUM(big) AS t FROM n GROUP BY g % 7
+    oracle-sql: SELECT g % 7, CAST(SUM(big) AS bigint) FROM n GROUP BY g % 7
+  # A total that does not fit fails, grouped or not, rather than wrapping:
+  # with checked SUM's error where Spice sums, and where PostgreSQL sums (as
+  # NUMERIC), when its total is read as the query's BIGINT.
+  - query: SELECT SUM(big + 1) AS t FROM n WHERE id <= 50000
+    expect-error: Overflow in SUM of BIGINT
+    only: cayenne
+  - query: SELECT SUM(big) AS t FROM n WHERE id <= 2
+    expect-error: Overflow in SUM of BIGINT
+    only: cayenne
+  - query: SELECT g % 3 AS k, SUM(big) AS t FROM n WHERE id <= 50000 GROUP BY g % 3
+    expect-error: Overflow in SUM of BIGINT
+    only: cayenne
+  - query: SELECT SUM(big + 1) AS t FROM n WHERE id <= 50000
+    expect-error: cannot be represented as Int64
+    only: federated
+  - query: SELECT SUM(big) AS t FROM n WHERE id <= 2
+    expect-error: cannot be represented as Int64
+    only: federated
+  - query: SELECT g % 3 AS k, SUM(big) AS t FROM n WHERE id <= 50000 GROUP BY g % 3
+    expect-error: cannot be represented as Int64
+    only: federated
+  # On Cayenne, SUM(x + k) is one wide SUM and one COUNT.
+  - explain: SELECT SUM(x), SUM(x + 1), SUM(x + 2) FROM n
+    contains: [__spice_checked_sum_plus_count]
+    only: cayenne

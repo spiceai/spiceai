@@ -1,9 +1,13 @@
 name: on-zero-results
+duration: 23s
+tags: [long]
 description: >
   Subqueries over accelerations with on_zero_results answer as the source
   does: populated, empty (with use_source the source answers, with
   return_empty nothing does), and partly loaded (a filter that finds no
-  loaded row falls back), on Cayenne (memory and file).
+  loaded row falls back), on Cayenne (memory and file). Under use_source a
+  point lookup's filter reaches the Cayenne scan, and the fallback still
+  filters the rows the source returns.
 
 sources:
   src: { kind: postgres }
@@ -17,6 +21,9 @@ variants:
   cayenne: { datasets: { '*': { acceleration: { engine: cayenne, mode: file } } } }
   # `cayenne` with the prototype object-native Cayenne metastore.
   cayenne-object-native: { datasets: { '*': { acceleration: { engine: cayenne, mode: file } } }, spicepod: { runtime: { params: { cayenne_vnext: enabled } } } }
+  # `cayenne` with inline storage off, so the rows are in a data file and every
+  # query reads them through the Vortex scan, which filters only what it is handed.
+  cayenne-vortex: { datasets: { '*': { acceleration: { engine: cayenne, mode: file, params: { cayenne_inline_max_rows: '0' } } } } }
 
 spicepod:
   version: v1
@@ -134,3 +141,15 @@ steps:
     when: { contents: partial, action: use_source }
   - query: SELECT id FROM items WHERE id = 2
     when: { contents: partial, action: use_source }
+  # A point lookup under use_source hands its filter to the Vortex scan, so
+  # the scan does not decode the whole table.
+  - explain: SELECT * FROM items WHERE id = 4
+    analyze: true
+    contains: ['FallbackOnZeroResultsScanExec', 'predicate:']
+    when: { contents: [populated, partial], action: use_source }
+    only: cayenne-vortex
+  # A loaded key, and (when partial) a key only the source has: both are filtered.
+  - query: SELECT * FROM items WHERE id = 4
+    when: { contents: [populated, partial], action: use_source }
+  - query: SELECT * FROM items WHERE id = 2
+    when: { contents: [populated, partial], action: use_source }

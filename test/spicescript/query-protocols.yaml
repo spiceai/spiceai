@@ -1,4 +1,6 @@
 name: query-protocols
+duration: 13s
+tags: [long, macos-smoke]
 description: >
   Documented SQL functions and syntax, plus seeded random queries, return the
   same rows over Flight, Flight SQL and HTTP JSON.
@@ -33,9 +35,9 @@ steps:
         columns:
           - { name: id, sequence: 1 }
           - { name: i, int: [-50, 50], nulls: 0.1 }
-          - { name: big, bigint: [0, 10000000000] }
+          - { name: BigValue, bigint: [0, 10000000000] }
           - { name: d, decimal: { range: [-100, 100], scale: 2 } }
-          - { name: f, float: [0, 50] }
+          - { name: FloatValue, float: [0, 50] }
           - { name: s, choice: [apple, Apple, "O'Brien", naïve, '', b], nulls: 0.1 }
           - { name: dt, date: ['2024-01-01', '2024-12-31'] }
           - { name: ts, timestamp: ['2024-01-01', '2024-12-31'] }
@@ -47,8 +49,8 @@ steps:
         seed: 32
         columns:
           - { name: id, sequence: 1 }
-          - { name: t_id, int: [1, 440] }
-          - { name: label, choice: [red, blue, green] }
+          - { name: TId, int: [1, 440] }
+          - { name: Label, choice: [red, blue, green] }
   - start: {}
   - corpus: corpus/sql-surface.sql
     protocols: [flightsql, http]
@@ -56,7 +58,7 @@ steps:
   # Exclude the generator's mixed-width CASE expressions.
   - random-queries:
       tables: [t, u]
-      joins: ['t.id = u.t_id']
+      joins: ['t.id = u.TId']
       protocols: [flightsql, http]
       avoid: [case-widening]
       seed: 1
@@ -64,7 +66,7 @@ steps:
       depth: 2
   - random-queries:
       tables: [t, u]
-      joins: ['t.id = u.t_id']
+      joins: ['t.id = u.TId']
       protocols: [flight, flightsql, http]
       avoid: [case-widening]
       seed: 2

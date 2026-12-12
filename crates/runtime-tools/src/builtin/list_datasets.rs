@@ -19,7 +19,8 @@ use app::App;
 use async_trait::async_trait;
 use datafusion::common::TableReference;
 use itertools::Itertools;
-use tools::SpiceModelTool;
+use spicepod::component::dataset::Dataset;
+use tools::{SpiceModelTool, ToolAccess};
 
 pub const SPICE_DEFAULT_CATALOG: &str = "spice";
 pub const SPICE_DEFAULT_SCHEMA: &str = "public";
@@ -76,7 +77,12 @@ impl SpiceModelTool for ListDatasetsTool {
         parameters::<ListDatasetsParams>()
     }
 
-    async fn call(&self, arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    /// Lists the datasets the caller can query.
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
+    }
+
+    async fn run(&self, arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let span = tracing::span!(target: "task_history", tracing::Level::INFO, "tool_use::list_datasets", tool = self.name().to_string(), input = arg);
 
         let result: Result<Value, Box<dyn std::error::Error + Send + Sync>> = async {
@@ -160,11 +166,20 @@ pub async fn get_table_elements(
             table: TableReference::parse_str(&d.name)
                 .resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA)
                 .to_string(),
-            can_search_documents: d.has_embeddings(),
+            can_search_documents: is_searchable(d),
             description: d.description.clone(),
             metadata: d.metadata.clone(),
         })
         .collect_vec()
+}
+
+/// A dataset is searchable when `search` can query it: it has embeddings or at
+/// least one column with full-text search enabled.
+fn is_searchable(d: &Dataset) -> bool {
+    d.has_embeddings()
+        || d.columns
+            .iter()
+            .any(|c| c.full_text_search.as_ref().is_some_and(|cfg| cfg.enabled))
 }
 
 pub async fn get_catalog_elements(
@@ -448,6 +463,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn full_text_search_columns_make_a_dataset_searchable() {
+        use spicepod::semantic::{Column, FullTextSearchConfig};
+
+        let mut fts_only = Dataset::new("s3://bucket/nation/", "nation");
+        fts_only.columns =
+            vec![Column::new("n_comment").with_full_text_search(FullTextSearchConfig::enabled())];
+        assert!(is_searchable(&fts_only));
+
+        let mut fts_disabled = Dataset::new("s3://bucket/nation/", "nation");
+        fts_disabled.columns =
+            vec![Column::new("n_comment").with_full_text_search(FullTextSearchConfig::disabled())];
+        assert!(!is_searchable(&fts_disabled));
+
+        let mut plain = Dataset::new("s3://bucket/nation/", "nation");
+        plain.columns = vec![Column::new("n_comment")];
+        assert!(!is_searchable(&plain));
+
+        let element = ListDatasetElement {
+            can_search_documents: is_searchable(&fts_only),
+            ..element("spice.public.nation", None, false)
+        };
+        assert_eq!(
+            catalog_listing(&[element]).expect("a listing"),
+            "Datasets (use these names in sql, search, and table_schema):\n- spice.public.nation [searchable]"
+        );
+    }
+
     fn elements() -> Vec<ListDatasetElement> {
         vec![
             element("spice.public.orders", Some("Customer orders"), false),
@@ -693,7 +736,11 @@ mod tests {
             None
         }
 
-        async fn call(&self, arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        fn access(&self) -> ::tools::ToolAccess {
+            ::tools::ToolAccess::ReadOnly
+        }
+
+        async fn run(&self, arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let count = match self.grow_after {
                 Some(after) if call >= after => self.count + 1,

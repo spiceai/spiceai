@@ -182,7 +182,15 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
             ));
         }
 
-        Some(embedding_columns.into_iter().collect())
+        // In the table's column order, so the searches run in the same order on every call
+        // whatever the set's hash seed.
+        let schema = table_provider.schema();
+        let mut embedding_columns: Vec<String> = embedding_columns.into_iter().collect();
+        embedding_columns.sort_by(|a, b| {
+            let position = |column: &String| schema.index_of(column).unwrap_or(usize::MAX);
+            position(a).cmp(&position(b)).then_with(|| a.cmp(b))
+        });
+        Some(embedding_columns)
     }
 
     async fn full_text_search_candidates(
@@ -588,7 +596,7 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
         let explicit_datasets_requested = data_source_opt.is_some();
 
         let tables = match data_source_opt {
-            Some(ts) => ts.iter().map(TableReference::from).collect(),
+            Some(ts) => distinct_tables(ts.iter().map(TableReference::from)),
             None => self.user_tables_that_can_search().await?,
         };
 
@@ -673,7 +681,7 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                         .collect();
 
                     let pipe = SearchPipeline::new(generators, ReciprocalRankFusion, Arc::clone(&self.df));
-                    let agg_result = pipe.run(
+                    let mut agg_result = pipe.run(
                         query.clone(),
                         &tbl,
                         get_filter_for_table(&self.df, &tbl, where_filter_sql).await?,
@@ -682,6 +690,11 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                         keywords,
                         *limit
                     ).await.context(SearchPipelineSnafu)?;
+
+                    // Every result lists its matches in the table's column order.
+                    if let (Some(result), Some(table)) = (agg_result.as_mut(), self.df.get_table(&tbl).await) {
+                        result.order_matches_by_columns_of(&table.schema());
+                    }
 
                     Ok((tbl.clone(), agg_result))
                 }
@@ -709,6 +722,21 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
             }
         }
     }
+}
+
+/// Each table of `tables` once, under the name it was first given, in that order. `docs`,
+/// `public.docs` and `spice.public.docs` name one table: it is searched once, and its matches
+/// are returned once.
+fn distinct_tables(tables: impl Iterator<Item = TableReference>) -> Vec<TableReference> {
+    let mut seen = HashSet::new();
+    tables
+        .filter(|tbl| {
+            seen.insert(
+                tbl.clone()
+                    .resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA),
+            )
+        })
+        .collect()
 }
 
 async fn get_filter_for_table(

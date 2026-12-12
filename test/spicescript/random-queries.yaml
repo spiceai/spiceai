@@ -1,4 +1,6 @@
 name: random-queries
+duration: 378s
+tags: [long]
 description: >
   Random queries over nested subqueries (filters, groupings, DISTINCT,
   ORDER BY … LIMIT on a unique key, joins, UNION ALL) under outer queries that
@@ -48,7 +50,7 @@ spicepod:
 
 defaults:
   # A cluster buckets each acceleration on this column (--cluster).
-  cluster-partition-by: { '*': id }
+  cluster-partition-by: { '*': Id }
   compare-variants: false
 
 steps:
@@ -57,16 +59,16 @@ steps:
         table: t
         rows: 400
         seed: 31
-        primary-key: id
+        primary-key: Id
         columns:
-          - { name: id, sequence: 1 }
+          - { name: Id, sequence: 1 }
           - { name: i, int: [-50, 50], nulls: 0.1 }
-          - { name: big, bigint: [0, 10000000000] }
+          - { name: BigValue, bigint: [0, 10000000000] }
           - { name: d, decimal: { range: [-100, 100], scale: 2 } }
           - { name: f, float: [0, 50] }
           - { name: s, choice: [apple, Apple, APPLE, banana, "O'Brien", naïve, '', under_score, b], nulls: 0.1 }
-          - { name: dt, date: ['2024-01-01', '2024-12-31'] }
-          - { name: ts, timestamp: ['2024-01-01', '2024-12-31'] }
+          - { name: EventDate, date: ['2024-01-01', '2024-12-31'] }
+          - { name: CreatedAt, timestamp: ['2024-01-01', '2024-12-31'] }
           - { name: b, bool: 0.33 }
     mirror: ref
   - generate:
@@ -74,31 +76,31 @@ steps:
         table: u
         rows: 150
         seed: 32
-        primary-key: id
+        primary-key: Id
         columns:
-          - { name: id, sequence: 1 }
-          - { name: t_id, int: [1, 440] }
-          - { name: label, choice: [red, blue, green] }
+          - { name: Id, sequence: 1 }
+          - { name: TId, int: [1, 440] }
+          - { name: Label, choice: [red, blue, green] }
     mirror: ref
   - start: {}
   # MySQL's BOOLEAN reaches Spice as Int8, so `b` is left out there; federated
   # MySQL compares text with its own collation
   # (known-failing/federation-mysql/collation-semantics.yaml), so that place is left out.
-  - random-queries: { tables: [t, u], joins: ['t.id = u.t_id'], seed: 1, queries: 300, depth: 2, oracle: ref }
+  - random-queries: { tables: [t, u], joins: ['t.Id = u.TId'], seed: 1, queries: 300, depth: 2, oracle: ref }
     when: { backend: postgres }
-  - random-queries: { tables: [t, u], joins: ['t.id = u.t_id'], seed: 2, queries: 300, depth: 3, oracle: ref }
+  - random-queries: { tables: [t, u], joins: ['t.Id = u.TId'], seed: 2, queries: 300, depth: 3, oracle: ref }
     when: { backend: postgres }
-  - random-queries: { tables: [t, u], joins: ['t.id = u.t_id'], seed: 3, queries: 300, depth: 3, oracle: ref }
+  - random-queries: { tables: [t, u], joins: ['t.Id = u.TId'], seed: 3, queries: 300, depth: 3, oracle: ref }
     when: { backend: postgres }
-  - random-queries: { tables: [t, u], joins: ['t.id = u.t_id'], seed: 1, queries: 300, depth: 2, oracle: ref, skip-columns: [b] }
+  - random-queries: { tables: [t, u], joins: ['t.Id = u.TId'], seed: 1, queries: 300, depth: 2, oracle: ref, skip-columns: [b] }
     when: { backend: mysql }
     except: federated
-  - random-queries: { tables: [t, u], joins: ['t.id = u.t_id'], seed: 2, queries: 300, depth: 3, oracle: ref, skip-columns: [b] }
+  - random-queries: { tables: [t, u], joins: ['t.Id = u.TId'], seed: 2, queries: 300, depth: 3, oracle: ref, skip-columns: [b] }
     when: { backend: mysql }
     except: federated
-  - random-queries: { tables: [t, u], joins: ['t.id = u.t_id'], seed: 1, queries: 300, depth: 2, oracle: ref }
+  - random-queries: { tables: [t, u], joins: ['t.Id = u.TId'], seed: 1, queries: 300, depth: 2, oracle: ref }
     when: { backend: [duckdb, ducklake] }
-  - random-queries: { tables: [t, u], joins: ['t.id = u.t_id'], seed: 2, queries: 300, depth: 3, oracle: ref }
+  - random-queries: { tables: [t, u], joins: ['t.Id = u.TId'], seed: 2, queries: 300, depth: 3, oracle: ref }
     when: { backend: [duckdb, ducklake] }
-  - random-queries: { tables: [t, u], joins: ['t.id = u.t_id'], seed: 3, queries: 300, depth: 3, oracle: ref }
+  - random-queries: { tables: [t, u], joins: ['t.Id = u.TId'], seed: 3, queries: 300, depth: 3, oracle: ref }
     when: { backend: [duckdb, ducklake] }

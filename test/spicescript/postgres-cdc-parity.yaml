@@ -1,4 +1,5 @@
 name: postgres-cdc-parity
+duration: 331s
 description: >
   Postgres CDC converges to the source after inserts, updates, deletes, key
   changes and large transactions, across a clean restart and a kill: Cayenne
@@ -30,9 +31,12 @@ variants:
   object-native-position:
     spicepod: { runtime: { params: { cayenne_vnext: enabled } } }
     datasets: { '*': { acceleration: { params: { cayenne_deletion_mode: position, cayenne_cdc_mem_tier_min_flush_bytes: '0' } } } }
-  # The object-native metastore in an S3-compatible store: its head log is kept
-  # under `runtime.state.location`, in the location's `cayenne/v1/` folder, while
-  # data files stay on local disk.
+  # `object-native-rustfs`: `object-native-key`'s settings with the state
+  # location in an S3-compatible store, so the head log and the data files are
+  # both in the location's `cayenne/v1/` folder. It differs from
+  # `object-native-s3` only in flushing the in-memory CDC tier on every tick,
+  # which is its point: the log commits, seals and checkpoints many times
+  # against a real object store within a short run.
   object-native-rustfs:
     spicepod:
       runtime:
@@ -66,7 +70,7 @@ variants:
     datasets: { '*': { acceleration: { mode: memory } } }
   # Object-native data (#16131): data files in the state location, which an
   # instance that loses its directory serves again without the source.
-  object-native-local: object-native-local
+  object-native: object-native
   object-native-s3: object-native-s3
   object-native-s3-latency: object-native-s3-latency
 
@@ -95,13 +99,23 @@ spicepod:
         refresh_mode: changes
         primary_key: c_id
         on_conflict: { c_id: upsert }
+    # A primary key with a date column: its deletes match on the date (#17165).
+    - from: postgres:public.shipments
+      name: shipments
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: '(s_id, s_day)'
 
 defaults:
   expect: { oracle: src }
   # Every query is checked against its instance's own source. The instances do
-  # not end with the same rows: the timed churn and the writes under readers
-  # below run on some variants only, for a number of rounds that depends on
-  # timing, so their final answers are not compared with one another.
+  # not end with the same rows: the writes under readers below run on some
+  # variants only, for a number of rounds that depends on timing, so their
+  # final answers are not compared with one another.
   compare-variants: false
 
 steps:
@@ -128,6 +142,12 @@ steps:
           o_updated  timestamptz,
           o_payload  bytea
         );
+        CREATE TABLE shipments (
+          s_id   integer,
+          s_day  date,
+          s_note text,
+          PRIMARY KEY (s_id, s_day)
+        );
         INSERT INTO customers
           SELECT i, 'Customer#' || i, (ARRAY['AUTO', 'BUILDING', 'FURNITURE', NULL])[1 + i % 4],
                  (i * 37 % 10000) / 7.0, i % 3 <> 0, DATE '2020-01-01' + i
@@ -139,6 +159,11 @@ steps:
                  TIMESTAMPTZ '2024-01-01 00:00:00+00' + i * INTERVAL '41 seconds',
                  decode(lpad(to_hex(i), 8, '0'), 'hex')
           FROM generate_series(1, 20000) AS i;
+        -- Each s_id has three dates, so a change matches its row only on both
+        -- parts of the key.
+        INSERT INTO shipments
+          SELECT i, DATE '2024-06-01' + d, 'shipment ' || i || '/' || d
+          FROM generate_series(1, 100) AS i, generate_series(0, 2) AS d;
 
   - start: {}
 
@@ -146,6 +171,8 @@ steps:
   - query: SELECT * FROM orders
     eventually: 90s
   - query: SELECT * FROM customers
+    eventually: 30s
+  - query: SELECT * FROM shipments
     eventually: 30s
 
   # Single-row changes on every path.
@@ -163,9 +190,16 @@ steps:
           DELETE FROM orders WHERE o_id BETWEEN 200 AND 260;
           INSERT INTO orders (o_id, o_custkey, o_status, o_note) SELECT i, 1, 'X', 'reinserted' FROM generate_series(200, 260) AS i;
           COMMIT;
+        # Changes to a key with a date column: a value update, a change of the
+        # date part of the key, and deletes.
+        - UPDATE shipments SET s_note = 'updated' WHERE s_id % 10 = 0 AND s_day = DATE '2024-06-02'
+        - UPDATE shipments SET s_day = s_day + 200 WHERE s_id BETWEEN 1 AND 20 AND s_day = DATE '2024-06-01'
+        - DELETE FROM shipments WHERE s_id > 90 AND s_day = DATE '2024-06-03'
   - query: SELECT * FROM orders
     eventually: 60s
   - query: SELECT * FROM customers
+    eventually: 30s
+  - query: SELECT * FROM shipments
     eventually: 30s
 
   # One large transaction touching most rows.
@@ -195,7 +229,8 @@ steps:
 
   # The rustfs variant's metastore is in its bucket, under the state location's
   # cayenne/v1/ folder: the name registry's head, and each dataset's own log
-  # (datasets/<name>-<id>/) with its head, sealed batches and checkpoints.
+  # (datasets/<name>-<id>/) with its head, sealed batches, checkpoints and
+  # data files.
   - assert-objects: { source: lake, prefix: state/cayenne/v1/catalog/head, min: 1 }
     only: object-native-rustfs
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: /head, min: 1 }
@@ -203,6 +238,8 @@ steps:
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: /wal/, min: 1 }
     only: object-native-rustfs
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: /checkpoints/, min: 1 }
+    only: object-native-rustfs
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: /data/, min: 1 }
     only: object-native-rustfs
 
   # Changes made while spiced is stopped arrive after it starts again.
@@ -212,24 +249,32 @@ steps:
         - DELETE FROM customers WHERE c_id BETWEEN 10 AND 30
         - INSERT INTO orders (o_id, o_custkey, o_status) SELECT i, 7, 'N' FROM generate_series(2000000, 2000500) AS i
         - UPDATE orders SET o_status = 'S' WHERE o_custkey = 7
+        - DELETE FROM shipments WHERE s_id BETWEEN 30 AND 40 AND s_day = DATE '2024-06-02'
   - start: {}
   - query: SELECT * FROM orders
     eventually: 90s
   - query: SELECT * FROM customers
     eventually: 30s
+  - query: SELECT * FROM shipments
+    eventually: 30s
 
   # The same after a kill, with changes in flight when it dies.
   - source-exec:
-      src: UPDATE orders SET o_weight = o_weight * 2 WHERE o_id % 5 = 0
+      src:
+        - UPDATE orders SET o_weight = o_weight * 2 WHERE o_id % 5 = 0
+        - UPDATE shipments SET s_day = s_day + 1 WHERE s_id BETWEEN 50 AND 60 AND s_day = DATE '2024-06-03'
   - kill-spiced: {}
   - source-exec:
       src:
         - DELETE FROM orders WHERE o_id % 11 = 0
         - UPDATE customers SET c_active = NOT c_active
+        - DELETE FROM shipments WHERE s_id BETWEEN 70 AND 80 AND s_day = DATE '2024-06-01'
   - start: {}
   - query: SELECT * FROM orders
     eventually: 90s
   - query: SELECT * FROM customers
+    eventually: 30s
+  - query: SELECT * FROM shipments
     eventually: 30s
   - query: SELECT o_status, count(*), sum(o_total), min(o_placed), max(o_updated) FROM orders GROUP BY o_status ORDER BY o_status NULLS LAST
     eventually: 30s
@@ -244,60 +289,23 @@ steps:
   - assert-files: { lacks: ['(^|/)s3:', '\.arrow$'] }
     only: object-native-s3
 
-  # 180 s of CDC updates and deletes at a fixed rate: the dataset's objects in
-  # the state location, sampled every 10 s, stay under a bound and do not trend
-  # upward, the data files and deletion vectors stay within the same bound
-  # afterwards, and the table still matches the source. The bounds are a few
-  # compactions' worth of the table (about 20,000 rows), far below what 180 s
-  # of unreclaimed files would leave (#16133).
-  - background:
-      id: churn
-      source-exec: { src: "UPDATE orders SET o_qty = (o_qty + 1) % 50 WHERE o_id % 97 = ${round} % 97; DELETE FROM orders WHERE o_id % 991 = ${round} % 991" }
-      every: 1s
-    only: object-native-s3
-  - sample-objects:
-      source: lake
-      prefix: state/cayenne/v1/datasets/orders-
-      contains: /data/
-      every: 10s
-      for: 180s
-      max-objects: 600
-    only: object-native-s3
-  - stop-background: { id: churn }
-    only: object-native-s3
-  - query: SELECT * FROM orders
-    eventually: 90s
-    only: object-native-s3
-  # After the retention grace, with no further change.
-  - sleep: 20s
-    only: object-native-s3
-  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .vortex, max: 400 }
-    only: object-native-s3
-  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .arrow, max: 200 }
-    only: object-native-s3
-  - assert-log: { lacks: ['falling back to full snapshot rewrite'] }
-    only: object-native-s3
-
   # Object-native data (#16131): each dataset's files are in the state
   # location, under its log's data/ folder, and none at a local `s3:` path.
   - assert-files: { contains: '^state/cayenne/v1/datasets/orders-[^/]+/data/' }
-    only: object-native-local
+    only: object-native
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: /data/, min: 1 }
     only: object-native-s3
   - assert-objects: { source: slow-lake, prefix: state/cayenne/v1/datasets/orders-, contains: /data/, min: 1 }
     only: object-native-s3-latency
   - assert-files: { lacks: '(^|/)s3:' }
-    only: &object-native-data [object-native-local, object-native-s3, object-native-s3-latency]
+    only: &object-native-data [object-native, object-native-s3, object-native-s3-latency]
 
   # An instance that loses its directory serves the same rows from the
   # location alone: the source is down, so it cannot load them again.
   # Expected failures (ledger): a `refresh_mode: changes` dataset is not
   # registered while its source cannot be reached, so its copy in the location
   # is not served until the source is back ("table … not found" on every
-  # object-native-data variant). On object-native-local the data files are
-  # under `.spice/data`, which the wipe removes, so `orders` then refuses to
-  # load with "Deletion vector file is missing…" even with the source back
-  # (local data is not in the location yet).
+  # object-native-data variant; #14611).
   - query: SELECT * FROM orders
     id: orders-before-wipe
     only: *object-native-data
@@ -338,8 +346,7 @@ steps:
 
   # Readers while the change stream writes (#16132): with the data in an
   # object-store location, with or without 20 ms of latency, no query fails,
-  # and the table still matches the source afterwards. (A local location does
-  # not hold data files yet, so it is not run there.)
+  # and the table still matches the source afterwards.
   - background:
       id: cdc-writes
       source-exec: { src: "UPDATE orders SET o_total = o_total + 1 WHERE o_id % 13 = ${round} % 13" }

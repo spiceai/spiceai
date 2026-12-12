@@ -88,7 +88,7 @@ use std::time::{Duration, Instant};
 
 use arrow::array::{Array, ArrayRef};
 use arrow::record_batch::RecordBatch;
-use cayenne::CayenneTableProvider;
+use data_accelerator_api::AcceleratedStore;
 use data_connector_api::write_back::WriteBackDeliverer;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::Expr;
@@ -174,7 +174,7 @@ pub(crate) struct WriteBackWorker {
     /// A write-clone of the durable-write-back Cayenne provider — shares the
     /// live table's catalog, listing fence, and keyset, so the marker CRUD and
     /// the point scan observe committed state.
-    provider: Arc<CayenneTableProvider>,
+    provider: Arc<dyn AcceleratedStore>,
     federated: Arc<FederatedTable>,
     /// Connector-owned delivery, when the source provides it (`PostgreSQL`, so it
     /// can stamp each delivery transaction's id for the CDC echo filter). `None`
@@ -228,7 +228,7 @@ impl WriteBackWorker {
     /// [`AcceleratedTableBuilderError::DurableWriteBackKeyMismatch`] when the
     /// deliverer would upsert on a different column than the one this worker marks.
     pub(crate) fn new(
-        provider: CayenneTableProvider,
+        provider: Arc<dyn AcceleratedStore>,
         federated: Arc<FederatedTable>,
         dataset_name: String,
         deliverer: Option<Arc<dyn WriteBackDeliverer>>,
@@ -276,7 +276,7 @@ impl WriteBackWorker {
             claim_after: None,
             unreadable_first_pages: 0,
             withheld_tracer: SpacedTracer::new(WITHHELD_WARNING_INTERVAL),
-            provider: Arc::new(provider),
+            provider,
             federated,
             deliverer,
             pk_column,
@@ -412,9 +412,15 @@ impl WriteBackWorker {
             util::session_state::session_config(),
             self.provider.runtime_env(),
         );
-        // `Arc<CayenneTableProvider>` coerces to the `Arc<dyn TableProvider>`
-        // `read_table` expects at the call argument below.
-        let accelerator = Arc::clone(&self.provider);
+        let accelerator = self.provider.table_provider();
+        // Taken before the read, so the deliverer knows which source changes the
+        // read observed (#16505): a key that changes through the change stream
+        // after this point may hold, after the delivery commits, a row the
+        // accelerator does not.
+        let mut read_fence = self
+            .deliverer
+            .as_ref()
+            .map(|deliverer| deliverer.begin_read());
         let current = ctx
             .read_table(accelerator)?
             .filter(filter)?
@@ -470,7 +476,7 @@ impl WriteBackWorker {
             // `WriteBackDeliverer::deliver_upserts`), not the worker's.
             if has_present {
                 deliverer
-                    .deliver_upserts(current)
+                    .deliver_upserts(current, read_fence.take().unwrap_or_default())
                     .await
                     .map_err(delivery_to_df_err)?;
             }
@@ -647,7 +653,7 @@ fn deliverable_markers(
     clippy::needless_pass_by_value,
     reason = "passed to `Result::map_err`, which moves the error value in"
 )]
-fn to_df_err(e: cayenne::provider::Error) -> DataFusionError {
+fn to_df_err(e: data_accelerator_api::store::BoxError) -> DataFusionError {
     DataFusionError::Execution(format!("durable write-back: {e}"))
 }
 
@@ -899,7 +905,11 @@ mod deliverer_tests {
             std::slice::from_ref(&self.conflict_key)
         }
 
-        async fn deliver_upserts(&self, rows: Vec<RecordBatch>) -> DeliveryResult {
+        async fn deliver_upserts(
+            &self,
+            rows: Vec<RecordBatch>,
+            _read: data_connector_api::write_back::ReadFence,
+        ) -> DeliveryResult {
             self.maybe_fail()?;
             self.upserts.lock().push(rows);
             Ok(())
@@ -1032,7 +1042,7 @@ mod deliverer_tests {
         // process-wide owner stack from a test, and `Drop` treats an unregistered
         // owner as owning nothing.
         WriteBackWorker::new(
-            provider,
+            Arc::new(accelerator_cayenne::store::CayenneStore(Arc::new(provider))),
             Arc::new(FederatedTable::new_unchecked(federated)),
             "orders".to_string(),
             deliverer,
@@ -1232,7 +1242,7 @@ mod deliverer_tests {
         });
 
         let error = WriteBackWorker::new(
-            provider,
+            Arc::new(accelerator_cayenne::store::CayenneStore(Arc::new(provider))),
             federated,
             "orders".to_string(),
             Some(deliverer as Arc<dyn WriteBackDeliverer>),
@@ -1272,7 +1282,7 @@ mod deliverer_tests {
             )));
 
             let error = WriteBackWorker::new(
-                provider,
+                Arc::new(accelerator_cayenne::store::CayenneStore(Arc::new(provider))),
                 federated,
                 "orders".to_string(),
                 Some(FakeDeliverer::arc() as Arc<dyn WriteBackDeliverer>),

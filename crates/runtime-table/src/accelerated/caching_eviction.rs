@@ -108,7 +108,7 @@ use datafusion::common::Result as DataFusionResult;
 use datafusion::common::TableReference;
 use datafusion::functions::expr_fn::octet_length;
 use datafusion::functions_aggregate::expr_fn::{bool_or, count, max, min, sum};
-use datafusion::prelude::{DataFrame, Expr, SessionContext, cast, coalesce, col, lit};
+use datafusion::prelude::{DataFrame, Expr, SessionContext, cast, coalesce, col, ident, lit};
 use datafusion::scalar::ScalarValue;
 use tokio::runtime::Handle;
 
@@ -116,7 +116,8 @@ use datafusion::logical_expr::{LogicalPlanBuilder, LogicalPlanBuilderOptions, Op
 use util::timestamp_filter::TimestampFilterConvert;
 
 use super::caching::{
-    CACHE_NAMESPACE_COLUMN, CACHE_REFRESHED_AT_COLUMN, REQUEST_KEY_COLUMNS, effective_max_age,
+    CACHE_NAMESPACE_COLUMN, CACHE_REFRESHED_AT_COLUMN, CACHE_REQUEST_COLUMN, REQUEST_KEY_COLUMNS,
+    effective_max_age,
 };
 use super::retention::create_timestamp_filter_converter;
 use super::{Retention, RetentionPredicate};
@@ -572,7 +573,7 @@ fn measured_bytes(field: &arrow::datatypes::Field) -> Option<Expr> {
             // cache cannot overflow the running sum, and give NULL a weight of
             // zero rather than poisoning the row's total.
             Some(coalesce(vec![
-                cast(octet_length(col(field.name())), DataType::Int64),
+                cast(octet_length(ident(field.name())), DataType::Int64),
                 lit(0_i64),
             ]))
         }
@@ -962,8 +963,8 @@ async fn rank_entries(
     if has_fetched_at {
         // Rank on — and expire by — the entry's *oldest* page: an entry is only
         // as fresh as the least fresh row a query would be served from it.
-        aggregates.push(min(col(CACHE_REFRESHED_AT_COLUMN)).alias("oldest"));
-        aggregates.push(max(col(CACHE_REFRESHED_AT_COLUMN)).alias("newest"));
+        aggregates.push(min(ident(CACHE_REFRESHED_AT_COLUMN)).alias("oldest"));
+        aggregates.push(max(ident(CACHE_REFRESHED_AT_COLUMN)).alias("newest"));
     }
     if let Some(configured) = configured {
         aggregates.push(bool_or(configured).alias("configured"));
@@ -1057,7 +1058,7 @@ fn entry_predicate(
 ) -> Option<Expr> {
     let identity = key
         .iter()
-        .map(|(name, value)| value.as_ref().map(|v| col(name).eq(lit(v.as_str()))))
+        .map(|(name, value)| value.as_ref().map(|v| ident(name).eq(lit(v.as_str()))))
         .collect::<Option<Vec<_>>>()?
         .into_iter()
         .reduce(Expr::and)?;
@@ -1070,18 +1071,28 @@ fn entry_predicate(
     Some(identity.and(bound))
 }
 
-/// The subset of [`REQUEST_KEY_COLUMNS`] this accelerator stores, plus the cache
-/// namespace when present.
+/// [`CACHE_REQUEST_COLUMN`] when this accelerator stores it, otherwise the
+/// subset of [`REQUEST_KEY_COLUMNS`] it stores, plus the cache namespace when
+/// present.
 ///
 /// The namespace belongs in the key: two principals can hold entries under the
 /// same request key, and evicting by request alone would take out a row the
 /// budget never charged to that entry.
 fn entry_key_columns(schema: &arrow::datatypes::Schema) -> Vec<String> {
-    let mut columns: Vec<String> = REQUEST_KEY_COLUMNS
-        .iter()
-        .filter(|name| is_utf8_column(schema, name))
-        .map(|name| (*name).to_string())
-        .collect();
+    // A response from a paginated source stores each page under its own path
+    // and query; the request it was fetched for is what every page shares, so
+    // that is the entry. Rows stored without it (written by a runtime that did
+    // not stamp it) group together under NULL, which a sweep never names, so
+    // only the fetch-time range can evict them: all at once, never in part.
+    let mut columns: Vec<String> = if is_utf8_column(schema, CACHE_REQUEST_COLUMN) {
+        vec![CACHE_REQUEST_COLUMN.to_string()]
+    } else {
+        REQUEST_KEY_COLUMNS
+            .iter()
+            .filter(|name| is_utf8_column(schema, name))
+            .map(|name| (*name).to_string())
+            .collect()
+    };
 
     if !columns.is_empty() && is_utf8_column(schema, CACHE_NAMESPACE_COLUMN) {
         columns.push(CACHE_NAMESPACE_COLUMN.to_string());

@@ -31,7 +31,7 @@ use std::sync::Arc;
 use arrow::array::{Array, RecordBatch};
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::ScalarValue;
-use datafusion::logical_expr::{Expr, col, lit};
+use datafusion::logical_expr::{Expr, ident, lit};
 use snafu::prelude::*;
 
 /// Build `pk_col IN (v1, v2, ...)` from a list of `ScalarValue` literals.
@@ -43,7 +43,7 @@ pub fn build_pk_in_list(pk_name: &str, values: Vec<ScalarValue>) -> Option<Expr>
         return None;
     }
     let literals: Vec<Expr> = values.into_iter().map(|v| Expr::Literal(v, None)).collect();
-    Some(col(pk_name).in_list(literals, false))
+    Some(ident(pk_name).in_list(literals, false))
 }
 
 /// Build a balanced OR tree of AND-equality conjunctions for composite PKs.
@@ -62,7 +62,7 @@ pub fn build_composite_pk_filter(rows: &[Vec<(&str, ScalarValue)>]) -> Option<Ex
     for row in rows {
         let eq_exprs: Vec<Expr> = row
             .iter()
-            .map(|(col_name, val)| col(*col_name).eq(Expr::Literal(val.clone(), None)))
+            .map(|(col_name, val)| ident(*col_name).eq(Expr::Literal(val.clone(), None)))
             .collect();
         // Return None if any row produces no equalities (empty row).
         row_conditions.push(balanced_binary(eq_exprs, Expr::and)?);
@@ -105,28 +105,66 @@ pub enum Error {
         schema: SchemaRef,
     },
 
-    #[snafu(display("Primary key type not yet supported: {data_type}"))]
-    PrimaryKeyTypeNotYetSupported { data_type: String },
+    #[snafu(display(
+        "Primary key column '{field_name}' has type {data_type}, which Spice cannot yet match changes on. Use a key of integer, decimal, string, binary, boolean, date, time or timestamp columns."
+    ))]
+    PrimaryKeyTypeNotYetSupported {
+        field_name: String,
+        data_type: String,
+    },
 
     #[snafu(display("Primary key column '{field_name}' has NULL value at row {row}"))]
     PrimaryKeyNullValue { field_name: String, row: usize },
 
-    #[snafu(display(
-        "Expected the field in schema '{field_name}' to have type '{expected_type}', but it did not. Spice found the schema: {schema} Is the primary key configuration correct?"
-    ))]
-    ArrayDowncastFailed {
+    #[snafu(display("Failed to read primary key column '{field_name}' at row {row}: {source}"))]
+    ReadPrimaryKeyValue {
         field_name: String,
-        expected_type: &'static str,
-        schema: SchemaRef,
+        row: usize,
+        source: datafusion::error::DataFusionError,
     },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// Whether a primary-key column of `data_type` can be matched with an equality
+/// literal: SQL `=` and the accelerator's key encoding agree on every value.
+///
+/// Floating-point types are excluded: `0.0 = -0.0` in SQL, but the two encode
+/// to different keys, and `NaN` never equals itself.
+#[must_use]
+pub fn is_supported_primary_key_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_)
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Timestamp(_, _)
+    )
+}
+
 /// Extract the scalar value of a primary key column at a given row.
 ///
-/// Returns the `lit(value)` expression for the cell. Supports Int32, Int64,
-/// and Utf8 column types.
+/// Returns the `lit(value)` expression for the cell, typed as the column is.
+/// Supports the types [`is_supported_primary_key_type`] accepts.
 pub fn pk_value_at_row(data: &RecordBatch, row: usize, key: &str) -> Result<Expr> {
     let data_schema = data.schema();
     let (primary_key_idx, field) =
@@ -137,66 +175,26 @@ pub fn pk_value_at_row(data: &RecordBatch, row: usize, key: &str) -> Result<Expr
                 schema: Arc::clone(&data_schema),
             })?;
 
+    ensure!(
+        is_supported_primary_key_type(field.data_type()),
+        PrimaryKeyTypeNotYetSupportedSnafu {
+            field_name: key.to_string(),
+            data_type: field.data_type().to_string(),
+        }
+    );
     let key_col = data.column(primary_key_idx);
-    match field.data_type() {
-        DataType::Int32 => {
-            let typed = key_col
-                .as_any()
-                .downcast_ref::<arrow::array::Int32Array>()
-                .context(ArrayDowncastFailedSnafu {
-                    field_name: key.to_string(),
-                    expected_type: "Int32",
-                    schema: Arc::clone(&data_schema),
-                })?;
-            ensure!(
-                !typed.is_null(row),
-                PrimaryKeyNullValueSnafu {
-                    field_name: key.to_string(),
-                    row
-                }
-            );
-            Ok(lit(typed.value(row)))
+    ensure!(
+        !key_col.is_null(row),
+        PrimaryKeyNullValueSnafu {
+            field_name: key.to_string(),
+            row
         }
-        DataType::Int64 => {
-            let typed = key_col
-                .as_any()
-                .downcast_ref::<arrow::array::Int64Array>()
-                .context(ArrayDowncastFailedSnafu {
-                    field_name: key.to_string(),
-                    expected_type: "Int64",
-                    schema: Arc::clone(&data_schema),
-                })?;
-            ensure!(
-                !typed.is_null(row),
-                PrimaryKeyNullValueSnafu {
-                    field_name: key.to_string(),
-                    row
-                }
-            );
-            Ok(lit(typed.value(row)))
-        }
-        DataType::Utf8 => {
-            let typed = key_col
-                .as_any()
-                .downcast_ref::<arrow::array::StringArray>()
-                .context(ArrayDowncastFailedSnafu {
-                    field_name: key.to_string(),
-                    expected_type: "String",
-                    schema: Arc::clone(&data_schema),
-                })?;
-            ensure!(
-                !typed.is_null(row),
-                PrimaryKeyNullValueSnafu {
-                    field_name: key.to_string(),
-                    row
-                }
-            );
-            Ok(lit(typed.value(row)))
-        }
-        other => Err(Error::PrimaryKeyTypeNotYetSupported {
-            data_type: other.to_string(),
-        }),
-    }
+    );
+    let value = ScalarValue::try_from_array(key_col, row).context(ReadPrimaryKeyValueSnafu {
+        field_name: key.to_string(),
+        row,
+    })?;
+    Ok(lit(value))
 }
 
 /// Builds an IN list expression for single-column primary key deletes.
@@ -213,7 +211,7 @@ pub fn build_pk_in_list_from_batch(
         .map(|&row| pk_value_at_row(data, row, primary_key))
         .collect::<Result<Vec<_>>>()?;
 
-    Ok(col(primary_key).in_list(values, false))
+    Ok(ident(primary_key).in_list(values, false))
 }
 
 /// Builds equality expressions for composite primary key deletes at a given row.
@@ -228,7 +226,7 @@ pub fn get_delete_where_expr_from_batch(
 
     for primary_key in primary_keys {
         let expr_val = pk_value_at_row(data, row, &primary_key)?;
-        delete_where_exprs.push(col(primary_key).eq(expr_val));
+        delete_where_exprs.push(ident(primary_key).eq(expr_val));
     }
 
     Ok(delete_where_exprs)
@@ -237,8 +235,11 @@ pub fn get_delete_where_expr_from_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{ArrayRef, Int64Array, StringArray};
-    use arrow::datatypes::{Field, Schema};
+    use arrow::array::{
+        ArrayRef, Date32Array, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
+    };
+    use arrow::datatypes::{Field, Schema, TimeUnit};
+    use datafusion::common::Column;
     use std::sync::Arc;
 
     fn make_int64_batch(values: &[i64]) -> RecordBatch {
@@ -275,6 +276,56 @@ mod tests {
         let batch = make_utf8_batch(&["alice", "bob"]);
         let expr = pk_value_at_row(&batch, 0, "name").expect("ok");
         assert_eq!(expr, lit("alice"));
+    }
+
+    #[test]
+    fn test_pk_value_at_row_date32() {
+        let schema = Arc::new(Schema::new(vec![Field::new("at", DataType::Date32, false)]));
+        let arr: ArrayRef = Arc::new(Date32Array::from(vec![19_875, 19_876]));
+        let batch = RecordBatch::try_new(schema, vec![arr]).expect("batch");
+        let expr = pk_value_at_row(&batch, 1, "at").expect("a date key reads");
+        assert_eq!(expr, lit(ScalarValue::Date32(Some(19_876))));
+    }
+
+    #[test]
+    fn test_pk_value_at_row_timestamp_keeps_time_zone() {
+        let data_type = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let schema = Arc::new(Schema::new(vec![Field::new("ts", data_type, false)]));
+        let arr: ArrayRef =
+            Arc::new(TimestampMicrosecondArray::from(vec![1_000_000]).with_timezone("UTC"));
+        let batch = RecordBatch::try_new(schema, vec![arr]).expect("batch");
+        let expr = pk_value_at_row(&batch, 0, "ts").expect("a timestamp key reads");
+        assert_eq!(
+            expr,
+            lit(ScalarValue::TimestampMicrosecond(
+                Some(1_000_000),
+                Some("UTC".into())
+            ))
+        );
+    }
+
+    #[test]
+    fn test_pk_value_at_row_null_rejected() {
+        let schema = Arc::new(Schema::new(vec![Field::new("at", DataType::Date32, true)]));
+        let arr: ArrayRef = Arc::new(Date32Array::from(vec![Some(1), None]));
+        let batch = RecordBatch::try_new(schema, vec![arr]).expect("batch");
+        let err = pk_value_at_row(&batch, 1, "at").expect_err("a NULL key is refused");
+        assert!(
+            matches!(err, Error::PrimaryKeyNullValue { ref field_name, row: 1 } if field_name == "at"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_pk_value_at_row_float_rejected() {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, false)]));
+        let arr: ArrayRef = Arc::new(Float64Array::from(vec![-0.0]));
+        let batch = RecordBatch::try_new(schema, vec![arr]).expect("batch");
+        let err = pk_value_at_row(&batch, 0, "x").expect_err("a float key is refused");
+        assert_eq!(
+            err.to_string(),
+            "Primary key column 'x' has type Float64, which Spice cannot yet match changes on. Use a key of integer, decimal, string, binary, boolean, date, time or timestamp columns."
+        );
     }
 
     #[test]
@@ -316,5 +367,61 @@ mod tests {
         for expr in &exprs {
             assert!(matches!(expr, Expr::BinaryExpr(_)));
         }
+    }
+
+    /// The delete filter must name the key column exactly as the table does; a
+    /// lowercased `id` fails with "No field named id" and the delete is lost.
+    #[test]
+    fn test_key_columns_keep_uppercase_names() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("Sid", DataType::Int64, false),
+            Field::new("Id", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![2])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+            ],
+        )
+        .expect("batch");
+
+        let expr = build_pk_in_list_from_batch(&[0], "Id", &batch).expect("in list");
+        let Expr::InList(in_list) = &expr else {
+            panic!("expected InList, got {expr:?}");
+        };
+        assert_eq!(*in_list.expr, Expr::Column(Column::from_name("Id")));
+
+        let exprs =
+            get_delete_where_expr_from_batch(&batch, 0, vec!["Sid".to_string(), "Id".to_string()])
+                .expect("composite");
+        let columns: Vec<Expr> = exprs
+            .iter()
+            .map(|expr| {
+                let Expr::BinaryExpr(binary) = expr else {
+                    panic!("expected BinaryExpr, got {expr:?}");
+                };
+                (*binary.left).clone()
+            })
+            .collect();
+        assert_eq!(
+            columns,
+            vec![
+                Expr::Column(Column::from_name("Sid")),
+                Expr::Column(Column::from_name("Id")),
+            ]
+        );
+
+        let filter = build_composite_pk_filter(&[vec![
+            ("Sid", ScalarValue::Int64(Some(2))),
+            ("Id", ScalarValue::Int64(Some(1))),
+        ]])
+        .expect("composite filter");
+        assert_eq!(
+            filter,
+            Expr::Column(Column::from_name("Sid"))
+                .eq(lit(2_i64))
+                .and(Expr::Column(Column::from_name("Id")).eq(lit(1_i64)))
+        );
     }
 }

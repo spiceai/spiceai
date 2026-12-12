@@ -20,7 +20,7 @@ use crate::datafusion::DataFusion;
 use crate::datafusion::app_context_extension::AppContextExtension;
 use crate::datafusion::error::{SpiceExternalError, find_datafusion_root};
 use crate::datafusion::query::{self, QueryBuilder};
-use crate::datafusion::sql_validator::validate_sql_query_read_only;
+use crate::datafusion::sql_validator::{ReadOnlyCaller, validate_sql_query_read_only};
 use crate::dataupdate::DataUpdateBroadcaster;
 use crate::egress::EgressAccount;
 use crate::opentelemetry::create_metrics_service;
@@ -42,7 +42,7 @@ use arrow_ipc::{CompressionType, writer::IpcWriteOptions};
 use arrow_tools::ipc::{FLIGHT_TARGET_MESSAGE_BYTES, split_batch_for_flight};
 use bytes::Bytes;
 use cache::result::{
-    CacheStatus,
+    CacheOutcome,
     query::{QueryResult, QueryResultSource, SendableCachedRawStream},
 };
 use datafusion::common::ParamValues;
@@ -77,8 +77,9 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::{Instrument, Span};
 
 mod actions;
+pub(crate) mod append_stream;
 mod async_actions;
-mod do_exchange;
+pub(crate) mod do_exchange;
 mod do_get;
 mod do_put;
 mod flightsql;
@@ -247,7 +248,7 @@ impl Service {
         sql: &str,
         parameters: Option<datafusion::common::ParamValues>,
     ) -> Result<(Schema, Option<Schema>), Status> {
-        let read_only = crate::http::v1::current_principal_requires_read_only().await;
+        let read_only = crate::auth::write_access::current_principal_requires_read_only().await;
         let query = QueryBuilder::new(sql, datafusion)
             .parameters(parameters)
             .read_only(read_only)
@@ -292,7 +293,7 @@ impl Service {
         sql: &str,
         parameters: Option<ParamValues>,
         read_only_plan: Option<LogicalPlan>,
-    ) -> Result<(BoxStream<'static, Result<FlightData, Status>>, CacheStatus), Status> {
+    ) -> Result<(BoxStream<'static, Result<FlightData, Status>>, CacheOutcome), Status> {
         let query_builder = if let Some(plan) = read_only_plan {
             QueryBuilder::from_plan(plan, sql, Arc::clone(&datafusion))
         } else {
@@ -351,10 +352,10 @@ impl Service {
         cpu_runtime: Option<Handle>,
         memory_pool: &Arc<dyn MemoryPool>,
         request_context: Arc<RequestContext>,
-    ) -> (BoxStream<'static, Result<FlightData, Status>>, CacheStatus) {
+    ) -> (BoxStream<'static, Result<FlightData, Status>>, CacheOutcome) {
         // Reuse the same options for all messages.
         let options = ipc_write_options;
-        let cache_status = query_result.cache_status;
+        let cache_outcome = query_result.cache_outcome();
         let (raw_schema, data_stream) = match query_result.into_source() {
             QueryResultSource::CachedRaw { data, schema, .. } => {
                 (schema, FlightBatchStream::Shared(data))
@@ -423,7 +424,7 @@ impl Service {
             }),
         };
 
-        (stream.boxed(), cache_status)
+        (stream.boxed(), cache_outcome)
     }
 
     async fn wrap_response_stream_with_scope<S>(
@@ -912,17 +913,51 @@ pub(crate) fn transaction_outcome_to_flight_stream(
     })
 }
 
-/// Returns `true` when the request has an authenticated principal that
-/// lacks write permission (`"write"` or `"read_write"` group).
-/// Returns `false` when there is no principal (auth not configured)
-/// or the principal has write access.
+/// Returns `true` when the request may only read: its principal lacks write permission
+/// (`"write"` or `"read_write"` group), or it has none and
+/// [`crate::cluster::peer::request_without_credentials_is_read_only`] says so. A request
+/// without credentials has no principal unless it is the local operator, on a loopback-only
+/// listener of a runtime without `runtime.auth` (see `runtime_auth::anonymous`).
 pub(crate) fn is_auth_read_only(context: &RequestContext) -> bool {
-    context.auth_principal().is_some_and(|principal| {
-        !principal
-            .groups()
-            .iter()
-            .any(|g| *g == "write" || *g == "read_write")
-    })
+    match context.auth_principal() {
+        Some(principal) => !runtime_auth::principal_has_write_access(principal),
+        None => crate::cluster::peer::request_without_credentials_is_read_only(context),
+    }
+}
+
+/// Why `context` may not write, for a Flight call that changes data: `read_only_key` for a
+/// principal without write access, or the refusal of a request without credentials that may
+/// only read ([`crate::cluster::peer::request_without_credentials_is_read_only`]). `None` when
+/// it may write.
+pub(crate) fn write_access_refusal(
+    context: &RequestContext,
+    read_only_key: &str,
+) -> Option<String> {
+    match context.auth_principal() {
+        Some(principal) if runtime_auth::principal_has_write_access(principal) => None,
+        Some(_) => Some(read_only_key.to_string()),
+        None if crate::cluster::peer::request_without_credentials_is_read_only(context) => {
+            Some(runtime_auth::anonymous::write_route_refusal())
+        }
+        None => None,
+    }
+}
+
+/// The refusal of a Flight write (a `DoPut` or a statement update) that arrives without
+/// credentials and that the scheduler did not forward.
+///
+/// On an executor's Flight server it came from another cluster node, which the executor does
+/// not take writes from: it is refused as unauthenticated. On any other listener it reached
+/// Spice over the network or through a proxy, which a runtime without `runtime.auth` serves
+/// read-only (`runtime.auth` refuses a request without credentials before it gets here).
+pub(crate) fn write_without_credentials_refusal(context: &RequestContext) -> Status {
+    if crate::cluster::peer::cluster_peer_role(context).is_some() {
+        Status::unauthenticated(
+            "Flight DoPut requires authentication.\nFor auth details, visit https://spiceai.org/docs/api/auth",
+        )
+    } else {
+        Status::permission_denied(runtime_auth::anonymous::write_route_refusal())
+    }
 }
 
 /// If the current principal is read-only, validates that `sql` does not contain
@@ -960,7 +995,7 @@ pub(crate) async fn check_read_only_sql(
     } else {
         plan
     };
-    if let Err(e) = validate_sql_query_read_only(&plan) {
+    if let Err(e) = validate_sql_query_read_only(&plan, ReadOnlyCaller::of(context)) {
         return Err(Status::permission_denied(format!(
             "Write access denied. {e}"
         )));
@@ -1003,7 +1038,9 @@ pub(crate) fn transaction_error_to_status(error: query::TransactionError) -> Sta
     use query::TransactionError;
     match error {
         TransactionError::Rejected(message) => Status::invalid_argument(message),
-        TransactionError::Plan(e) | TransactionError::Stream(e) => handle_datafusion_error(&e),
+        TransactionError::Plan(e)
+        | TransactionError::Stream(e)
+        | TransactionError::ResultTooLarge(e) => handle_datafusion_error(&e),
         TransactionError::Query(e) => handle_query_error(e),
         TransactionError::Conflict { table } => Status::aborted(format!(
             "transaction write conflict on '{table}': a participant table changed since the transaction started; retry"
@@ -1037,6 +1074,14 @@ pub(crate) fn handle_datafusion_error(e: &DataFusionError) -> Status {
         },
         DataFusionError::SchemaError(schema_err, _) => {
             Status::invalid_argument(format!("{schema_err}"))
+        }
+        // Data a connector refused as a compression bomb: the query is the client's to
+        // change, so a client error, as `/v1/sql` answers it.
+        DataFusionError::External(e)
+            if data_components::refusal::is_compression_refusal(e.as_ref())
+                || data_components::refusal::is_request_bound_refusal(e.as_ref()) =>
+        {
+            Status::invalid_argument(e.to_string())
         }
         DataFusionError::External(e) => {
             if let Some(e) = e.downcast_ref::<SpiceExternalError>() {
@@ -1233,6 +1278,17 @@ pub async fn start(
 
     let server = configure_flight_server_transport(Server::builder());
     let auth_configured = endpoint_auth.flight_basic_auth.is_some();
+    // Without `runtime.auth` and a required client certificate, a request may arrive without
+    // credentials; this listener's bind address decides how it is served.
+    let serves_anonymous_requests = !auth_configured
+        && !tls_config.as_ref().is_some_and(|tls| {
+            matches!(
+                tls.client_auth,
+                runtime_tls::ClientAuthEnforcement::Required
+            )
+        });
+    let anonymous_access =
+        (!auth_configured).then(|| runtime_auth::AnonymousAccess::of_listener(&bind_address));
     let session_aware_auth = session_auth::with_session_awareness(
         endpoint_auth.flight_basic_auth,
         session_store.clone(),
@@ -1249,8 +1305,9 @@ pub async fn start(
         create_logs_service(Arc::clone(&query_engine), Some(Arc::downgrade(&rt)));
     let otel_service = create_metrics_service(query_engine, Some(Arc::downgrade(&rt)));
 
-    // Get job executor if available (cluster mode)
-    let job_executor = rt.job_executor();
+    // Shared job executor slot (cluster scheduler only). The scheduler fills it after this
+    // server starts, so the middleware resolves it per request instead of copying it here.
+    let job_executor = rt.job_executor_handle();
     let flight_write_rate_limit_enabled = rt.flight_write_rate_limit_enabled();
 
     let mut server = server
@@ -1264,6 +1321,7 @@ pub async fn start(
         // principal is already present).
         .layer(mtls::MtlsLayer::new(identity_source))
         .layer(auth_layer)
+        .layer(middleware::AnonymousAccessLayer::new(anonymous_access))
         .layer(FlightSessionLayer::new(
             rt.datafusion(),
             session_store,
@@ -1299,6 +1357,9 @@ pub async fn start(
         // Bind succeeded; emit the started log + metric now so a failed
         // bind doesn't show up as a phantom "Flight listening" line.
         tracing::info!("Spice Runtime Flight listening on {bind_address}");
+        if serves_anonymous_requests {
+            crate::http_server::log_anonymous_access("Flight", &bind_address);
+        }
         runtime_metrics::spiced_runtime::FLIGHT_SERVER_START.add(1, &[]);
         let incoming = runtime_tls::flight_incoming::tls_incoming(
             listener,
@@ -1317,12 +1378,18 @@ pub async fn start(
         // is_address_in_use_error mapping below still surfaces
         // bind-time failures to the caller.
         tracing::info!("Spice Runtime Flight listening on {bind_address}");
+        if serves_anonymous_requests {
+            crate::http_server::log_anonymous_access("Flight", &bind_address);
+        }
         runtime_metrics::spiced_runtime::FLIGHT_SERVER_START.add(1, &[]);
         server
             .serve_with_shutdown(bind_address, token.cancelled())
             .await
     } else {
         tracing::info!("Spice Runtime Flight listening on {bind_address}");
+        if serves_anonymous_requests {
+            crate::http_server::log_anonymous_access("Flight", &bind_address);
+        }
         runtime_metrics::spiced_runtime::FLIGHT_SERVER_START.add(1, &[]);
         server.serve(bind_address).await
     };
@@ -1421,12 +1488,69 @@ mod tests {
         Array, ArrayRef, DictionaryArray, Int64Array, StringArray, StringViewArray, StructArray,
     };
     use arrow::datatypes::{Field, Fields, Int32Type, SchemaRef};
+    use cache::result::CacheStatus;
     use datafusion::execution::SendableRecordBatchStream;
     use datafusion::execution::memory_pool::UnboundedMemoryPool;
     use datafusion::physical_plan::RecordBatchStream;
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use futures::FutureExt;
     use runtime_request_context::Protocol;
+
+    /// Data refused as a compression bomb is a client error with the refusal's own
+    /// message, however it was wrapped; text alone does not make an error one.
+    #[test]
+    fn a_compression_refusal_is_a_client_error_by_its_type() {
+        let refusal = http_body_limit::Error::CompressionRatio {
+            codec: http_body_limit::Codec::Gzip,
+            input: http_body_limit::Input::File,
+            decoded: 67_200_000,
+            received: 33_600,
+        };
+        let typed =
+            http_body_limit::CompressionRefusal::new("a reworded refusal".to_string(), &refusal)
+                .expect("a compression refusal");
+        let error = DataFusionError::Context(
+            "scan".to_string(),
+            Box::new(DataFusionError::External(Box::new(typed))),
+        );
+        let status = handle_datafusion_error(&error);
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "a reworded refusal");
+
+        let text_only = DataFusionError::External(Box::new(std::io::Error::other(
+            "the response was refused as a compression bomb",
+        )));
+        assert_eq!(
+            handle_datafusion_error(&text_only).code(),
+            tonic::Code::Internal
+        );
+    }
+
+    /// A query over an HTTP dataset's request bound is a client error with the
+    /// refusal's own message, however it was wrapped; text alone does not make an
+    /// error one.
+    #[test]
+    fn a_request_bound_refusal_is_a_client_error_by_its_type() {
+        let error = DataFusionError::Context(
+            "scan".to_string(),
+            Box::new(DataFusionError::External(Box::new(
+                data_components::http::provider::Error::TooManyRequests {
+                    message: "a reworded request-bound refusal".to_string(),
+                },
+            ))),
+        );
+        let status = handle_datafusion_error(&error);
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "a reworded request-bound refusal");
+
+        let text_only = DataFusionError::External(Box::new(std::io::Error::other(
+            "set `max_request_partitions` on the dataset",
+        )));
+        assert_eq!(
+            handle_datafusion_error(&text_only).code(),
+            tonic::Code::Internal
+        );
+    }
 
     /// The messages a Flight response sent, and the failure that ended it, if any.
     type Sent = (Vec<FlightData>, Option<(tonic::Code, String)>);
@@ -2285,7 +2409,7 @@ mod tests {
         )
         .expect("record batch");
         let outcome = query::TransactionOutcome {
-            result: Some((vec![batch], cache::result::CacheStatus::CacheMiss)),
+            result: Some((vec![batch], cache::result::CacheStatus::CacheMiss.into())),
             reservation,
         };
 

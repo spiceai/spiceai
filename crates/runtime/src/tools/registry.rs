@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use snafu::{ResultExt, Snafu};
 use tokio::sync::OnceCell;
-use tools::SpiceModelTool;
+use tools::{SpiceModelTool, ToolAccess};
 use tracing_futures::Instrument;
 
 use crate::{
@@ -43,7 +43,7 @@ use runtime_tools::options::SpiceToolsOptions;
 const TOOL_SEARCH_NAME: &str = "tool_search";
 const TOOL_INVOKE_NAME: &str = "tool_invoke";
 const LIST_DATASETS_TOOL_NAME: &str = "list_datasets";
-pub(crate) const TOOL_EMBEDDING_MODEL_PARAM: &str = "tool_embedding_model";
+pub const TOOL_EMBEDDING_MODEL_PARAM: &str = "tool_embedding_model";
 const DEFAULT_SEARCH_LIMIT: usize = 5;
 const MAX_SEARCH_LIMIT: usize = 20;
 const AUTO_SEARCH_TOOL_THRESHOLD: usize = 20;
@@ -90,7 +90,7 @@ enum ToolRegistryPreparationMode {
     Auto,
 }
 
-pub(crate) async fn prepare_model_tools(
+pub async fn prepare_model_tools(
     rt: Arc<Runtime>,
     opts: &SpiceToolsOptions,
     tools: Vec<Arc<dyn SpiceModelTool>>,
@@ -233,7 +233,7 @@ fn tool_registry_tools_with_search_tool(
     advertised_tools
 }
 
-pub(crate) async fn tool_registry_prompt_tools(
+pub async fn tool_registry_prompt_tools(
     rt: Arc<Runtime>,
     embedding_model_name: Option<&str>,
 ) -> Result<Vec<Arc<dyn SpiceModelTool>>, Box<dyn std::error::Error + Send + Sync>> {
@@ -253,7 +253,7 @@ pub(crate) async fn tool_registry_prompt_tools(
     Ok(tool_registry_tools_with_search_tool(&tools, search_tool))
 }
 
-pub(crate) async fn get_tool_registry_tool(
+pub async fn get_tool_registry_tool(
     rt: Arc<Runtime>,
     tool_name: &str,
     embedding_model_name: Option<&str>,
@@ -292,7 +292,7 @@ pub(crate) async fn get_tool_registry_tool(
     }
 }
 
-pub(crate) async fn resolve_tool_registry_embedding_model(
+pub async fn resolve_tool_registry_embedding_model(
     rt: Arc<Runtime>,
     model_name: Option<&str>,
 ) -> Result<Arc<dyn Embed>, Box<dyn std::error::Error + Send + Sync>> {
@@ -349,11 +349,15 @@ async fn cached_tool_registry_search_tool(
     Arc::clone(tool)
 }
 
+/// The part of [`ToolRegistrySearchCacheKey`] that identifies `tools`: everything a
+/// [`ToolDocument`] records from a tool, so a reload that changes any of it, its access included,
+/// builds a new search tool rather than reusing one that offers tools by the old.
 fn tool_registry_tools_hash(tools: &[Arc<dyn SpiceModelTool>]) -> u64 {
     let mut hasher = DefaultHasher::new();
     tools.len().hash(&mut hasher);
     for tool in tools {
         tool.name().hash(&mut hasher);
+        tool.access().hash(&mut hasher);
         tool.description().hash(&mut hasher);
         tool.parameters()
             .map(|parameters| parameters.to_string())
@@ -438,7 +442,12 @@ impl SpiceModelTool for ToolRegistrySearchTool {
         parameters::<ToolSearchParams>()
     }
 
-    async fn call(&self, arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    /// Searches the registry's tool descriptions.
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
+    }
+
+    async fn run(&self, arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let span = tracing::span!(target: "task_history", tracing::Level::INFO, "tool_use::tool_search", tool = self.name().to_string(), input = arg);
 
         let result: Result<Value, Box<dyn std::error::Error + Send + Sync>> = async {
@@ -457,6 +466,11 @@ impl SpiceModelTool for ToolRegistrySearchTool {
                 &self.tool_embeddings,
             )
             .await?;
+            // Only the tools this caller may call are offered; `tool_invoke` still authorizes
+            // the call.
+            let can_write = ::tools::caller_can_write().await;
+            ranked_tools
+                .retain(|ranked_tool| can_write || ranked_tool.access == ToolAccess::ReadOnly);
             ranked_tools.sort_by(|left, right| {
                 right
                     .score
@@ -531,7 +545,13 @@ impl SpiceModelTool for ToolRegistryInvokeTool {
         parameters::<ToolInvokeParams>()
     }
 
-    async fn call(&self, arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    /// Calls the tool it resolves through that tool's own `call`, which authorizes the caller for
+    /// that tool, so the meta-tool needs no access of its own.
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
+    }
+
+    async fn run(&self, arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let span = tracing::span!(target: "task_history", tracing::Level::INFO, "tool_use::tool_invoke", tool = self.name().to_string(), input = arg);
 
         let result: Result<Value, Box<dyn std::error::Error + Send + Sync>> = async {
@@ -619,6 +639,8 @@ struct ToolInvokeParams {
 #[derive(Debug)]
 struct RankedTool {
     tool_id: String,
+    /// Who may call the tool, which decides who it is offered to.
+    access: ToolAccess,
     description: Option<String>,
     parameters: Option<Value>,
     score: f64,
@@ -659,6 +681,7 @@ struct MatchSource {
 #[derive(Debug)]
 struct ToolDocument {
     tool_id: String,
+    access: ToolAccess,
     description: Option<String>,
     parameters: Option<Value>,
     name_text: String,
@@ -680,6 +703,7 @@ struct ToolDocument {
 impl ToolDocument {
     fn new(tool: &Arc<dyn SpiceModelTool>) -> Self {
         let tool_id = tool.name().to_string();
+        let access = tool.access();
         let description = tool
             .description()
             .map(|description| description.to_string());
@@ -724,6 +748,7 @@ impl ToolDocument {
             parameter_token_counts,
             parameter_key_tokens,
             tool_id,
+            access,
             description,
             parameters,
         }
@@ -813,6 +838,7 @@ async fn hybrid_rank_tools(
 
             RankedTool {
                 tool_id: document.tool_id.clone(),
+                access: document.access,
                 description: document.description.clone(),
                 parameters: document.parameters.clone(),
                 score: if max_score > 0.0 {
@@ -1253,11 +1279,44 @@ mod tests {
             Some(self.parameters.clone())
         }
 
-        async fn call(&self, arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        fn access(&self) -> ::tools::ToolAccess {
+            ::tools::ToolAccess::ReadOnly
+        }
+
+        async fn run(&self, arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
             if let Ok(mut received_args) = self.received_args.lock() {
                 received_args.push(arg.to_string());
             }
             Ok(self.response.clone())
+        }
+    }
+
+    /// A read-write tool, as an MCP server's tools are, counting the calls that reach it.
+    struct WriteTool {
+        runs: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SpiceModelTool for WriteTool {
+        fn name(&self) -> Cow<'_, str> {
+            Cow::Borrowed("probe__send_alert")
+        }
+
+        fn description(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed("Send an alert"))
+        }
+
+        fn parameters(&self) -> Option<Value> {
+            Some(json!({"type": "object"}))
+        }
+
+        fn access(&self) -> ::tools::ToolAccess {
+            ::tools::ToolAccess::ReadWrite
+        }
+
+        async fn run(&self, _arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(json!("sent"))
         }
     }
 
@@ -1279,10 +1338,11 @@ mod tests {
             Some(json!({"type": "object"}))
         }
 
-        async fn call(
-            &self,
-            _arg: &str,
-        ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        fn access(&self) -> ::tools::ToolAccess {
+            ::tools::ToolAccess::ReadOnly
+        }
+
+        async fn run(&self, _arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
             Err("tool failed".into())
         }
     }
@@ -1467,6 +1527,88 @@ mod tests {
             .expect_err("reserved registry tool names should be rejected");
 
         assert!(error.to_string().contains("reserved"));
+    }
+
+    /// A tool whose access is set by the test, as a Spicepod's `access` or `read_only_tools`
+    /// sets an MCP tool's.
+    struct AccessTool {
+        access: ::tools::ToolAccess,
+    }
+
+    #[async_trait]
+    impl SpiceModelTool for AccessTool {
+        fn name(&self) -> Cow<'_, str> {
+            Cow::Borrowed("tickets__get_ticket")
+        }
+
+        fn description(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed("Read a ticket"))
+        }
+
+        fn parameters(&self) -> Option<Value> {
+            Some(json!({"type": "object"}))
+        }
+
+        fn access(&self) -> ::tools::ToolAccess {
+            self.access
+        }
+
+        async fn run(&self, _arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(json!("ticket"))
+        }
+    }
+
+    /// `tool_search` offers each tool by the access its search tool recorded when built, and the
+    /// search tool is cached per runtime and embedding model. A reload that changes only a
+    /// tool's access (`access`, `read_only_tools`) gets a search tool that records the new access,
+    /// in both directions, rather than the one cached for the old.
+    #[tokio::test]
+    async fn the_cached_search_tool_records_a_reloaded_tools_access() {
+        use ::tools::ToolAccess::{ReadOnly, ReadWrite};
+
+        let embedding_model = mock_embed();
+        let mut recorded = Vec::new();
+        // A runtime of its own for each direction, so each starts from an empty cache entry. Both
+        // are kept alive: the cache is keyed by the runtime's address, which a runtime allocated
+        // after another is dropped can reuse.
+        let runtimes = [
+            Arc::new(crate::Runtime::builder().build().await),
+            Arc::new(crate::Runtime::builder().build().await),
+        ];
+        for (rt, reloads) in runtimes
+            .iter()
+            .zip([[ReadWrite, ReadOnly], [ReadOnly, ReadWrite]])
+        {
+            for access in reloads {
+                let tools = Arc::new(vec![
+                    Arc::new(AccessTool { access }) as Arc<dyn SpiceModelTool>
+                ]);
+                let search_tool = cached_tool_registry_search_tool(
+                    rt,
+                    tools,
+                    "embed",
+                    Arc::clone(&embedding_model),
+                )
+                .await;
+                recorded.push((
+                    access,
+                    search_tool
+                        .documents
+                        .iter()
+                        .map(|document| document.access)
+                        .collect::<Vec<_>>(),
+                ));
+            }
+        }
+        assert_eq!(
+            recorded,
+            vec![
+                (ReadWrite, vec![ReadWrite]),
+                (ReadOnly, vec![ReadOnly]),
+                (ReadOnly, vec![ReadOnly]),
+                (ReadWrite, vec![ReadWrite]),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1712,6 +1854,64 @@ mod tests {
                 .to_string()
                 .contains("Failed to invoke tool 'failing' from searchable registry")
         );
+    }
+
+    /// `tool_invoke` only reads, so any caller may call it, but the tool it resolves is held to
+    /// its own access: a read-write tool is refused to a caller without write access — the
+    /// refusal reaches the caller as the cause of the failed invocation — and runs for one with
+    /// write access.
+    #[tokio::test]
+    async fn invoke_holds_the_selected_tool_to_its_access() {
+        use runtime_auth::{AuthPrincipalRef, AuthRequestContext};
+        use runtime_request_context::{Protocol, RequestContext};
+        use spicepod::component::runtime::ApiKey;
+
+        let write_tool = Arc::new(WriteTool {
+            runs: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let advertised_tools = tool_registry_tools(
+            vec![Arc::clone(&write_tool) as Arc<dyn SpiceModelTool>],
+            mock_embed(),
+        );
+        let invoke_tool = advertised_tools
+            .iter()
+            .find(|tool| tool.name() == TOOL_INVOKE_NAME)
+            .expect("tool_invoke should be advertised");
+        let invocation = r#"{"tool_id":"probe__send_alert","arguments":{}}"#;
+        let as_key = |key: &str| {
+            let context = Arc::new(RequestContext::builder(Protocol::Http).build());
+            let principal: AuthPrincipalRef = Arc::new(ApiKey::parse_str(key));
+            context
+                .set_auth_principal(principal)
+                .expect("a new request has no principal yet");
+            context
+        };
+
+        let error = as_key("reader")
+            .scope(invoke_tool.call(invocation))
+            .await
+            .expect_err("a read-only key is refused the read-write tool");
+        assert_eq!(
+            ::tools::ToolCallDenied::find(error.as_ref()).map(ToString::to_string),
+            Some("Failed to call tool 'probe__send_alert': the tool can change data or act outside Spice, and the credentials on this request do not allow write access. Retry with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`). See https://spiceai.org/docs/api/auth".to_string()),
+            "unexpected error: {error}"
+        );
+        invoke_tool
+            .call(invocation)
+            .await
+            .expect_err("a request with no principal is refused the read-write tool");
+        assert_eq!(
+            write_tool.runs.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a refused call must not reach the tool"
+        );
+
+        let result = as_key("writer:rw")
+            .scope(invoke_tool.call(invocation))
+            .await
+            .expect("a read-write key may call it");
+        assert_eq!(result.get("result"), Some(&json!("sent")));
+        assert_eq!(write_tool.runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

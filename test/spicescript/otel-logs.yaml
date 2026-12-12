@@ -1,0 +1,82 @@
+name: otel-logs
+duration: 2s
+tags: [macos-smoke]
+description: >
+  A `sink:otel_logs` dataset with `otlp_logs: all` and no acceleration block
+  stores OpenTelemetry logs posted to `/v1/logs` as OTLP JSON in Cayenne: a
+  string body as is, a map body as JSON, an all-zero trace id as NULL, a record
+  with no time at its observed time, and `service.name` from the resource. A
+  body that is not OTLP (`text/plain`) is refused with 415 and stores nothing.
+  The rows are served after a restart, before any new export. A second logs
+  dataset with its acceleration disabled fails to load with a message naming
+  the fix.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otel-logs
+  datasets:
+    - from: sink:otel_logs
+      name: otel_logs
+      params: { otlp_logs: all }
+
+steps:
+  - start: {}
+  # The schema is fixed, so the dataset answers before its first export.
+  - query: SELECT count(*) FROM otel_logs
+    expect: { rows: [['0']] }
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: >-
+        {"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},
+        "scopeLogs":[{"scope":{"name":"app","version":"1.0"},"logRecords":[
+        {"timeUnixNano":"1700000000000000000","observedTimeUnixNano":"1700000000500000000","severityNumber":9,"severityText":"INFO","body":{"stringValue":"order placed"},"traceId":"5b8efff798038103d269b633813fc60c","spanId":"eee19b7ec3c1b174"},
+        {"timeUnixNano":"1700000001000000000","severityNumber":13,"severityText":"WARN","body":{"kvlistValue":{"values":[{"key":"k","value":{"stringValue":"v"}}]}},"traceId":"00000000000000000000000000000000","spanId":"0000000000000000"},
+        {"observedTimeUnixNano":"1700000002000000000","severityNumber":17,"severityText":"ERROR","body":{"stringValue":"no time"}}
+        ]}]}]}
+    expect: { status: 200 }
+  # Not OTLP: refused, and nothing is stored.
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: text/plain }
+      body: order placed
+    expect: { status: 415 }
+  - query: >-
+      SELECT severity_text, body, trace_id, span_id, service_name, scope_name,
+      CAST(timestamp AS BIGINT) AS ts
+      FROM otel_logs ORDER BY timestamp
+    expect:
+      rows: &logs
+        - [INFO, order placed, 5b8efff798038103d269b633813fc60c, eee19b7ec3c1b174, checkout, app, '1700000000000000000']
+        - [WARN, '{"k":"v"}', null, null, checkout, app, '1700000001000000000']
+        - [ERROR, no time, null, null, checkout, app, '1700000002000000000']
+    eventually: 30s
+
+  # The stored rows are served after a restart, with no new export.
+  - restart: {}
+  - query: >-
+      SELECT severity_text, body, trace_id, span_id, service_name, scope_name,
+      CAST(timestamp AS BIGINT) AS ts
+      FROM otel_logs ORDER BY timestamp
+    expect: { rows: *logs }
+
+  # Only Cayenne stores logs: a logs dataset with acceleration disabled fails
+  # to load, naming the fix, while the first one serves.
+  - restart:
+      ready: false
+      patch:
+        spicepod:
+          datasets:
+            - { from: 'sink:otel_logs', name: otel_logs, params: { otlp_logs: all } }
+            - { from: 'sink:otel_logs', name: otel_logs_off, params: { otlp_logs: all }, acceleration: { enabled: false } }
+  - assert-status:
+      dataset: otel_logs_off
+      status: Error
+      message-contains: 'Set `acceleration.enabled: true` and `acceleration.engine: cayenne`'
+    eventually: 30s
+  - query: SELECT count(*) FROM otel_logs
+    expect: { rows: [['3']] }
+    eventually: 30s

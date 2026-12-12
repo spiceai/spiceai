@@ -33,8 +33,9 @@ pub use runtime_cluster::{
 pub use runtime_cluster::{executor_selection, service, store, write_through};
 
 pub use startup::{
-    accelerated_tables, executor_request_initial_partitions, first_unready_accelerated_table,
-    initialize_partition_metadata, validate_partition_keys,
+    accelerated_tables, dataset_failed_to_load, executor_request_initial_partitions,
+    first_unready_accelerated_table, initialize_partition_metadata,
+    unpartitioned_accelerated_components,
 };
 
 #[derive(Debug, Snafu)]
@@ -88,12 +89,9 @@ pub enum Error {
     #[snafu(display("Table {table} is not an accelerated table"))]
     NotAcceleratedTable { table: String },
 
-    #[snafu(display(
-        "Accelerated {component_type} '{name}' has no partition keys configured. Add 'partition_by' to its acceleration config to participate in cluster partition assignment."
-    ))]
-    MissingPartitionKeys {
-        component_type: &'static str,
-        name: String,
+    #[snafu(transparent)]
+    DatasetNotLoaded {
+        source: runtime_cluster::context::DatasetNotLoaded,
     },
 }
 
@@ -184,8 +182,7 @@ pub(crate) async fn local_executor_table_statistics(
     // `TableProvider::statistics` — available even while position-based deletions
     // are pending (the CDC case). Encode NDV into the reported max so it survives
     // `UnionExec` over the per-executor scans.
-    if let Some(cayenne) = provider.downcast_ref::<cayenne::CayenneTableProvider>()
-        && let Some(mut stats) = cayenne.optimizer_table_statistics()
+    if let Some(mut stats) = data_accelerator_api::engine_table_statistics(provider.as_ref())
         && stats.num_rows.get_value().is_some()
     {
         encode_ndv_into_bounds(&mut stats);

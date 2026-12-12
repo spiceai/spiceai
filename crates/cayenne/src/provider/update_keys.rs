@@ -22,10 +22,11 @@ use std::sync::Arc;
 
 use arrow::array::{Array, RecordBatch};
 use arrow::row::{RowConverter, SortField};
+use data_components::update::{key_collision_message, null_key_message};
 use datafusion::execution::{SessionState, TaskContext};
 use datafusion::physical_plan::execute_stream;
 use datafusion_common::{DataFusionError, Result};
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col, lit};
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, ident, lit};
 use futures::TryStreamExt;
 
 /// Checks the rows an `UPDATE` will write, before it deletes anything: no new key
@@ -61,7 +62,7 @@ impl UpdateKeyCheck {
         // A row whose filter is NULL is not updated, so it keeps its key.
         let untouched = LogicalPlanBuilder::from(scan)
             .filter(filter.unwrap_or_else(|| lit(true)).is_not_true())?
-            .project(primary_key.iter().map(|column| col(column.as_str())))?
+            .project(primary_key.iter().map(|column| ident(column.as_str())))?
             .build()?;
         Ok(Some(Self {
             dataset: dataset.to_string(),
@@ -140,80 +141,5 @@ impl data_components::update::UpdateValidator for UpdateKeyCheck {
             )));
         }
         Ok(())
-    }
-}
-
-/// The key `primary_key` names, as a message quotes it.
-fn quoted_key(primary_key: &[String]) -> String {
-    match primary_key {
-        [column] => format!("'{column}'"),
-        columns => format!("'({})'", columns.join(", ")),
-    }
-}
-
-fn rows(count: u64) -> String {
-    if count == 1 {
-        "1 row".to_string()
-    } else {
-        format!("{count} rows")
-    }
-}
-
-/// The error for an `UPDATE` of `dataset` that would give `stored` rows the key of a
-/// row it does not update, and `among` rows the key of another updated row.
-pub(crate) fn key_collision_message(
-    dataset: &str,
-    primary_key: &[String],
-    stored: u64,
-    among: u64,
-) -> String {
-    let key = quoted_key(primary_key);
-    if stored > 0 {
-        let verb = if stored == 1 { "matches" } else { "match" };
-        format!(
-            "Failed to update dataset '{dataset}': the new {key} of {} {verb} a key already stored, so nothing was changed.",
-            rows(stored)
-        )
-    } else {
-        format!(
-            "Failed to update dataset '{dataset}': {} would get the same new {key}, so nothing was changed.",
-            rows(among)
-        )
-    }
-}
-
-/// The error for an `UPDATE` of `dataset` that would give `null` rows a NULL key.
-pub(crate) fn null_key_message(dataset: &str, primary_key: &[String], null: u64) -> String {
-    let verb = if null == 1 { "is" } else { "are" };
-    format!(
-        "Failed to update dataset '{dataset}': the new {} of {} {verb} NULL, and a primary key cannot be NULL, so nothing was changed.",
-        quoted_key(primary_key),
-        rows(null)
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{key_collision_message, null_key_message};
-
-    #[test]
-    fn the_message_names_the_dataset_the_key_and_the_rows() {
-        let id = ["id".to_string()];
-        assert_eq!(
-            key_collision_message("events", &id, 1, 0),
-            "Failed to update dataset 'events': the new 'id' of 1 row matches a key already stored, so nothing was changed."
-        );
-        assert_eq!(
-            key_collision_message("events", &id, 3, 2),
-            "Failed to update dataset 'events': the new 'id' of 3 rows match a key already stored, so nothing was changed."
-        );
-        assert_eq!(
-            key_collision_message("events", &["region".to_string(), "id".to_string()], 0, 2),
-            "Failed to update dataset 'events': 2 rows would get the same new '(region, id)', so nothing was changed."
-        );
-        assert_eq!(
-            null_key_message("events", &id, 1),
-            "Failed to update dataset 'events': the new 'id' of 1 row is NULL, and a primary key cannot be NULL, so nothing was changed."
-        );
     }
 }

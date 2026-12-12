@@ -27,6 +27,7 @@ use crate::{
     Runtime,
     component::catalog::{Catalog, table_selector},
     dataconnector::parameters::ConnectorParams,
+    parameters::Parameters,
 };
 use async_trait::async_trait;
 use data_components::federation::create_spice_federated_table_provider;
@@ -258,6 +259,10 @@ impl CatalogConnector for PostgresCatalog {
         self
     }
 
+    fn parameters(&self) -> Option<&Parameters> {
+        Some(&self.params.parameters)
+    }
+
     async fn refreshable_catalog_provider(
         self: Arc<Self>,
         _runtime: Arc<Runtime>,
@@ -266,26 +271,32 @@ impl CatalogConnector for PostgresCatalog {
         let connector_component = ConnectorComponent::from(catalog);
 
         let unsupported_type_action = parse_unsupported_type_action(&catalog.dataset_params)
-            .map_err(|message| super::Error::InvalidConfigurationNoSource {
-                connector: PREFIX.to_string(),
-                connector_component: connector_component.clone(),
-                message,
+            .map_err(|message| {
+                super::Error::InvalidConfigurationNoSource {
+                    connector: PREFIX.to_string(),
+                    connector_component: connector_component.clone(),
+                    message,
+                }
+                .redact_secrets(&self.params.parameters)
             })?;
 
         let pool = PostgresConnectionPool::new(self.params.parameters.to_secret_map())
             .await
-            .map_err(|e| super::Error::UnableToGetCatalogProvider {
-                connector: PREFIX.to_string(),
-                connector_component: connector_component.clone(),
-                // The pool reports a connection failure in its own words, over
-                // several lines and without naming a parameter to change. Keep
-                // what it observed, and say what to do about it.
-                source: Box::new(ConnectionFailed {
-                    server: connection_target(&self.params),
-                    cause: super::error_with_causes(&e)
-                        .trim_end_matches(['.', ' '])
-                        .to_string(),
-                }),
+            .map_err(|e| {
+                super::Error::UnableToGetCatalogProvider {
+                    connector: PREFIX.to_string(),
+                    connector_component: connector_component.clone(),
+                    // The pool reports a connection failure in its own words, over
+                    // several lines and without naming a parameter to change. Keep
+                    // what it observed, and say what to do about it.
+                    source: Box::new(ConnectionFailed {
+                        server: connection_target(&self.params),
+                        cause: super::error_with_causes(&e)
+                            .trim_end_matches(['.', ' '])
+                            .to_string(),
+                    }),
+                }
+                .redact_secrets(&self.params.parameters)
             })?
             .with_unsupported_type_action(unsupported_type_action);
 
@@ -330,6 +341,7 @@ impl CatalogConnector for PostgresCatalog {
                     source: e,
                 }
             }
+            .redact_secrets(&self.params.parameters)
         })?;
 
         Ok(catalog_provider)

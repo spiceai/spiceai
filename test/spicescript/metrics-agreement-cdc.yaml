@@ -1,8 +1,11 @@
 name: metrics-agreement-cdc
+duration: 36s
+tags: [long]
 description: >
   Metrics agree with a known workload: change capture of 100 inserts, 40
-  updates and 10 deletes applies exactly 150 rows and absorbs exactly 10
-  deleted keys; one miss and two hits of the same query move the results
+  updates and 10 deletes applies exactly 150 rows and deletes exactly 10
+  keys, absorbed in memory as written and committed durably in the state
+  location; one miss and two hits of the same query move the results
   cache's misses, hits and requests by exactly 1, 2 and 3; and a refresh that
   fails because its source is down counts exactly one refresh error.
 
@@ -45,7 +48,19 @@ steps:
     expect: { status: 200, body-contains: '"n":190,"s":17325' }
     eventually: 30s
   - wait-metric: { name: dataset_acceleration_cdc_apply_burst_rows_total, labels: { dataset: c }, increased-by: 150, since: before-cdc, timeout: 30s }
+  # Every deleted key is counted once, whichever path applies it.
+  - wait-metric: { name: dataset_acceleration_cdc_keys_per_delete_burst_sum, labels: { dataset: c }, increased-by: 10, since: before-cdc, timeout: 30s }
+  # As written, CDC durability is `memory`, and the in-memory tier absorbs the
+  # deleted keys as tombstones.
   - wait-metric: { name: cayenne_cdc_absorbed_delete_keys_total, labels: { table: c }, increased-by: 10, since: before-cdc, timeout: 30s }
+    except: object-native
+  # In the state location a change is visible only once committed, so there is
+  # no in-memory tier: the deletes commit through the durable path, and nothing
+  # is absorbed.
+  - wait-metric: { name: dataset_acceleration_cdc_apply_path_total, labels: { dataset: c, path: durable_delete }, above: 0, timeout: 30s }
+    only: object-native
+  - wait-metric: { name: cayenne_cdc_absorbed_delete_keys_total, labels: { table: c }, absent: true, timeout: 30s }
+    only: object-native
 
   - mark-metrics: before-cache
   - http: { method: POST, path: /v1/sql, body: SELECT count(*) AS agree_n FROM f }

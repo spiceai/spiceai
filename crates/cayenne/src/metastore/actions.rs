@@ -48,6 +48,19 @@ pub(crate) fn add_files(
                 min_seq: f.min_sequence,
                 max_seq: f.max_sequence,
                 digest: f.digest.clone(),
+                stats: f
+                    .recorded_statistics
+                    .as_ref()
+                    .map(|recorded| proto::RecordedStats {
+                        blob: recorded.blob.clone(),
+                        schema: recorded.schema,
+                    }),
+                partition: f
+                    .partition_values
+                    .as_ref()
+                    .map(|values| proto::PartitionValues {
+                        values: values.clone(),
+                    }),
             })
             .collect(),
         upsert,
@@ -62,10 +75,25 @@ pub(crate) fn remove_files(table_id: &str, select: Select, snapshot_ids: &[Strin
     }))
 }
 
+pub(crate) fn retire_files(table_id: &str, keys: &[String]) -> Action {
+    Action::new(Kind::RetireFiles(proto::FileKeys {
+        table_id: table_id.to_string(),
+        keys: keys.to_vec(),
+    }))
+}
+
 pub(crate) fn forget_retired(table_id: &str, keys: &[String]) -> Action {
     Action::new(Kind::ForgetRetired(proto::FileKeys {
         table_id: table_id.to_string(),
         keys: keys.to_vec(),
+    }))
+}
+
+pub(crate) fn forget_snapshots(table_id: &str, snapshot_ids: &[String]) -> Action {
+    Action::new(Kind::ForgetSnapshots(proto::RemoveBySnapshot {
+        table_id: table_id.to_string(),
+        select: Select::Listed as i32,
+        snapshot_ids: snapshot_ids.to_vec(),
     }))
 }
 

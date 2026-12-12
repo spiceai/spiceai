@@ -37,8 +37,7 @@ limitations under the License.
 //! `cargo bench -p cayenne --bench listing_after_overwrite`
 //! (`LISTING_BENCH_ROUNDS` overrides the round count).
 //! `LISTING_BENCH_PARTITIONS=N` partitions the same rows by `bucket = id % N`
-//! (`N > 0`, at most `ROWS`); unset keeps the unpartitioned table. Partitioned
-//! runs require `--features partition-table-provider`.
+//! (`N > 0`, at most `ROWS`); unset keeps the unpartitioned table.
 //! `LISTING_BENCH_PREPARE=1` (default) prepares the table, or each partition
 //! sequentially, after the overwrite. `LISTING_BENCH_PREPARE=0` skips preparation
 //! for the control arm in the same binary. Refresh timing includes preparation
@@ -62,11 +61,8 @@ use datafusion_expr::dml::InsertOp;
 use datafusion_expr::{col, lit};
 use datafusion_physical_plan::collect;
 
-#[cfg(feature = "partition-table-provider")]
 use cayenne::CayennePartitionCreator;
-#[cfg(feature = "partition-table-provider")]
 use datafusion_table_providers::UnsupportedTypeAction;
-#[cfg(feature = "partition-table-provider")]
 use runtime_table_partition::{expression::PartitionedBy, provider::PartitionTableProvider};
 
 const TABLE_NAME: &str = "listing_after_overwrite";
@@ -219,7 +215,6 @@ fn snapshot_file_count(root: &std::path::Path, snapshot_id: &str) -> usize {
     0
 }
 
-#[cfg(feature = "partition-table-provider")]
 async fn create_partitioned_table(
     catalog: Arc<CayenneCatalog>,
     runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
@@ -256,29 +251,7 @@ async fn create_partitioned_table(
     )
 }
 
-#[cfg(not(feature = "partition-table-provider"))]
-#[expect(
-    clippy::unused_async,
-    reason = "matches the partitioned build's signature"
-)]
-async fn create_partitioned_table(
-    _catalog: Arc<CayenneCatalog>,
-    _runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
-    _options: CreateTableOptions,
-) -> Arc<dyn TableProvider> {
-    panic!("LISTING_BENCH_PARTITIONS requires --features partition-table-provider")
-}
-
-#[cfg_attr(
-    not(feature = "partition-table-provider"),
-    expect(
-        unused_variables,
-        clippy::unused_async,
-        reason = "only a partitioned table has partitions"
-    )
-)]
 async fn cayenne_tables(table: &dyn TableProvider) -> Vec<Arc<dyn TableProvider>> {
-    #[cfg(feature = "partition-table-provider")]
     if let Some(partitioned) = table.downcast_ref::<PartitionTableProvider>() {
         return partitioned.partition_table_providers().await;
     }

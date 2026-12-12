@@ -2,7 +2,7 @@
 
 Stream every `INSERT`, `UPDATE`, and `DELETE` from a PostgreSQL table directly into a Spice-accelerated dataset over Postgres' native logical replication protocol — no Debezium, no Kafka, no external services.
 
-This is the recommended way to keep a Spice accelerator (Cayenne, SQLite, Postgres, Arrow) continuously in sync with a Postgres source.
+This is the recommended way to keep a Spice accelerator (Cayenne, SQLite, Arrow) continuously in sync with a Postgres source.
 
 ## How it works
 
@@ -175,11 +175,10 @@ Note: `prefer` behaves as plaintext here because the replication transport does 
 | Engine     | `INSERT` |          `UPDATE`           | `DELETE` | Notes                                                                                                                                                                                                 |
 | ---------- | :------: | :-------------------------: | :------: | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `sqlite`   |    ✅     |         ✅ (upsert)          |    ✅     | Great for small/medium datasets.                                                                                                                                                                      |
-| `postgres` |    ✅     |         ✅ (upsert)          |    ✅     | Use when the accelerator is another Postgres.                                                                                                                                                         |
 | `cayenne`  |    ✅     |         ✅ (upsert)          |    ✅     | The default. Recommended for most workloads.                                                                                                                                                          |
 | `arrow`    |    ✅     | ✅ (upsert with primary key) |    ✅     | Arrow's in-memory engine uses a hash index for primary-key upserts. Without a primary key, updates are appended as new rows. `DELETE` and `TRUNCATE` are applied via Arrow's `DeletionTableProvider`. |
 
-For Arrow workloads that need true upsert semantics (so `UPDATE`s replace existing rows instead of duplicating them), configure a primary key. Cayenne, SQLite, and Postgres also support upsert behavior.
+For Arrow workloads that need true upsert semantics (so `UPDATE`s replace existing rows instead of duplicating them), configure a primary key. Cayenne and SQLite also support upsert behavior.
 
 ## Sharing one slot across multiple datasets
 
@@ -414,7 +413,7 @@ After removing a Spice replica, drop its slot:
 SELECT pg_drop_replication_slot('spice_users_<old-instance-hash>');
 ```
 
-To find orphaned slots (slots that have been inactive for more than an hour). On PostgreSQL 14+:
+To find orphaned slots (slots that have been inactive for more than an hour). On PostgreSQL 17+:
 
 ```sql
 SELECT slot_name
@@ -425,7 +424,40 @@ SELECT slot_name
    AND (NOW() - inactive_since) > INTERVAL '1 hour';
 ```
 
-On PostgreSQL 13 or older, `pg_replication_slots` has no inactivity timestamp — use `pg_stat_replication` or your monitoring system instead.
+On PostgreSQL 14 to 16, `pg_replication_slots` has no inactivity timestamp (`inactive_since` was added in PostgreSQL 17). List the inactive slots with `NOT active`, and use your monitoring system to tell how long each has been inactive.
+
+### The previous slot after an upgrade
+
+A dataset with a **generated** slot (no `pg_replication_slot`) whose acceleration is shared through a state location replicates through a slot named for that location. The previous release used a slot named for the instance. Nothing consumes that slot after the upgrade, and an unconsumed slot makes the source retain all WAL written after it.
+
+So when the dataset starts and its location-scoped slot is in place, Spice drops the previous slot if nothing consumes it, and logs:
+
+```
+Dataset 'orders': dropped replication slot `spice_orders_fa4974_f65e2cb2`, the slot it used before its slot was named for its state location, so the source no longer retains WAL for it. A rollback to the previous release rebuilds this acceleration from the source. See: https://spiceai.org/docs/components/data-connectors/postgres
+```
+
+**Rollback reloads from the source.** A rollback to the previous release finds its slot missing and creates it again. The new slot starts past the position the previous release recorded as applied, so it rebuilds the acceleration from a fresh read of the source (`rebuild_cause=acknowledged_past`), even with `pg_replication_initial_snapshot: disabled`. It costs a first load, not data: PostgreSQL still has the rows.
+
+If a consumer still holds the previous slot (for example, an instance of the previous release that has not stopped yet), Spice leaves it in place, logs that at INFO, and drops it the next time the dataset starts while nothing uses it. If the drop fails, Spice logs a WARN with the cause and the `pg_drop_replication_slot` statement, keeps loading the dataset, and tries again at the next start. Dropping needs the `REPLICATION` attribute the CDC role already has.
+
+Spice drops only a `pgoutput` logical slot in the dataset's database. A same-named physical slot, a slot for another output plugin, or a slot in another database is left alone.
+
+Only the instance that runs the dataset's change stream (the writer) drops its previous slot. Replicas do not open the source change stream. If more than one instance replicated this dataset before the upgrade, each left its own previous slot: list the inactive `spice_` slots with the `pg_replication_slots` query above and drop the ones no instance uses.
+
+Spice recognizes the previous slot by the name the previous release generated for this instance, so it finds that slot only when the instance identity is unchanged across the upgrade. If the host name or `SPICE_INSTANCE_ID` changed, the previous slot keeps a name Spice no longer computes: find it with the same query and drop it with `pg_drop_replication_slot`.
+
+**Explicit `pg_replication_slot`:** every copy shares that slot, so nothing is left behind and nothing is dropped. Rolling back after the upgraded copy has acknowledged past the previous copy's position forces a full re-read of the source (`rebuild_cause=acknowledged_past`).
+
+### Cap source WAL retained by idle slots
+
+Set `max_slot_wal_keep_size` on the source so an abandoned slot cannot fill the disk. When retained WAL exceeds the cap, PostgreSQL invalidates the slot (`wal_status = lost`) instead of growing WAL forever. Spice then rebuilds the acceleration from a fresh source snapshot. Size the cap for the largest catch-up you can tolerate; `-1` (the default) means no cap.
+
+```
+# postgresql.conf
+max_slot_wal_keep_size = 4GB
+```
+
+This is a safety net for slots no instance uses, such as one left by a removed replica.
 
 ### Rebooting a replica
 
@@ -472,7 +504,6 @@ Dropping or renaming columns in use by Spice will require rebuilding the acceler
 | Error: *`replication slot "..." already exists`* on startup                | Another Spice replica is using the same slot name. Set `pg_replication_slot` uniquely, or ensure `SPICE_INSTANCE_ID` differs between replicas.                          |
 | Error mentioning *permission denied for database* during setup             | The role needs `CREATE` on the database, or you need to pre-create the publication/slot yourself.                                                                       |
 | `pg_replication_slots.active` is `true` but the accelerator isn't updating | Check the Spice logs for schema-mismatch errors. The replication task will still hold the slot even after a failure — restart Spice after fixing the schema to advance. |
-| `wal` on the source disk growing forever                                   | An abandoned slot — drop it with `pg_drop_replication_slot`. On a shared slot, also check the logs for a "shared replication member detached" WARN: one failed/removed dataset holds the slot's `confirmed_flush_lsn` until spiced restarts.             |
 | `UPDATE`s on Arrow-engine dataset don't replace rows                       | Configure a `primary_key` so Arrow can use its hash index for upserts, or switch to `cayenne`, `sqlite`, or `postgres`.                                       |
 | Error: *`received Value::Unchanged (TOASTed column omitted) during Update`* | The table has a large (TOASTed) column that an `UPDATE` didn't modify, and the old tuple isn't available to recover its value. Run `ALTER TABLE ... REPLICA IDENTITY FULL;` on the source — Spice then fills unchanged TOASTed columns from the old tuple on every update.                              |
 | Logged *`TRUNCATE from postgres replication queued for accelerator`*       | Informational. A source `TRUNCATE` is being applied — the accelerated table will be emptied.                                                                            |
@@ -502,3 +533,4 @@ If you are already running Kafka for other reasons, the Debezium path still work
 - [PostgreSQL: Logical Replication](https://www.postgresql.org/docs/current/logical-replication.html)
 - [`pgwire-replication` crate](https://crates.io/crates/pgwire-replication) — the Rust client Spice uses internally
 - Spice [`refresh_mode`](../../crates/spicepod/src/acceleration/mod.rs) reference
+

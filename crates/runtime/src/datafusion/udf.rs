@@ -224,8 +224,11 @@ async fn register_user_functions(runtime: &crate::Runtime, ctx: &SessionContext)
     }
 
     let enabled_functions = resolve_function_params(runtime.secrets(), &enabled_functions).await;
-    let (built, errors) =
-        runtime_datafusion_udfs::user_functions::build_all(&enabled_functions).await;
+    let (built, errors) = runtime_datafusion_udfs::user_functions::build_all(
+        &enabled_functions,
+        &runtime_datafusion::session_config::get_df_default_config(),
+    )
+    .await;
     for err in &errors {
         tracing::error!("{err}");
     }
@@ -245,13 +248,13 @@ async fn register_user_functions(runtime: &crate::Runtime, ctx: &SessionContext)
                 }
                 ctx.register_udf(udf.as_ref().clone());
                 registered_function_names.push(decl.name.clone());
-                if function_executes_code(&decl) {
+                if decl.executes_code() {
                     add_code_executing_function(&decl.name);
                 }
                 upsert_user_function_info(info_from_decl(&decl));
                 tracing::info!(
                     name = %decl.name,
-                    from = %decl.from,
+                    from = %user_function_display_from(&decl),
                     "Registered user function"
                 );
                 functions_to_expose_as_tools.push(decl);
@@ -267,13 +270,13 @@ async fn register_user_functions(runtime: &crate::Runtime, ctx: &SessionContext)
                 }
                 ctx.register_udtf(&decl.name, udtf);
                 registered_function_names.push(decl.name.clone());
-                if function_executes_code(&decl) {
+                if decl.executes_code() {
                     add_code_executing_function(&decl.name);
                 }
                 upsert_user_function_info(info_from_decl(&decl));
                 tracing::info!(
                     name = %decl.name,
-                    from = %decl.from,
+                    from = %user_function_display_from(&decl),
                     "Registered user table function"
                 );
                 if decl.as_tool {
@@ -367,24 +370,12 @@ pub fn registered_table_udf_name(ctx: &SessionContext, name: &str) -> Option<Str
         .cloned()
 }
 
-/// The `from` scheme of a function declaration, lowercased: `sql`, `http`, `wasm`, ...
-fn function_scheme(decl: &Function) -> String {
-    decl.from
-        .split_once(':')
-        .map_or(decl.from.as_str(), |(scheme, _)| scheme)
-        .to_ascii_lowercase()
-}
-
-fn function_executes_code(decl: &Function) -> bool {
-    matches!(function_scheme(decl).as_str(), "http" | "https")
-}
-
 /// Whether a sidecar refuses this declaration. HTTP and WebAssembly functions
 /// run code or make requests from inside the sidecar, which guards its
 /// application's access to the cluster. SQL functions are queries over the
 /// sidecar's own catalog and are kept.
 fn sidecar_refuses_function(decl: &Function) -> bool {
-    matches!(function_scheme(decl).as_str(), "http" | "https" | "wasm")
+    matches!(decl.scheme().as_str(), "http" | "https" | "wasm")
 }
 
 /// The error logged for each function a sidecar refuses to register.
@@ -447,13 +438,30 @@ async fn resolve_function_params(
     resolved
 }
 
-pub(crate) fn effective_user_function_volatility(decl: &Function) -> &'static str {
+#[must_use]
+pub fn effective_user_function_volatility(decl: &Function) -> &'static str {
     match decl.volatility {
-        Volatility::Immutable if function_executes_code(decl) => "stable",
+        Volatility::Immutable if decl.executes_code() => "stable",
         Volatility::Immutable => "immutable",
         Volatility::Stable => "stable",
         Volatility::Volatile => "volatile",
     }
+}
+
+/// A function's `from` as the runtime reports it: in its registration log line,
+/// `list_udfs()`, `/v1/functions` and the schema context NSQL sends a model.
+///
+/// An HTTP function's endpoint URL can carry a credential — `user:password@` or a
+/// signed or keyed query parameter (`?token=`, `?sig=`) — and every one of those
+/// readers is wider than the operator who wrote the Spicepod: a read-only API key, a
+/// log pipeline, a model provider. So the URL is reported the way `/v1/datasets`
+/// reports a dataset's `from`, through
+/// [`redact_source_credentials`](redact::redact_source_credentials): the
+/// userinfo removed and secret query values replaced, everything else as written. The
+/// request still goes to the URL as written.
+#[must_use]
+pub fn user_function_display_from(decl: &Function) -> String {
+    redact::redact_source_credentials(&decl.from)
 }
 
 fn info_from_decl(decl: &Function) -> UserFunctionInfo {
@@ -461,7 +469,7 @@ fn info_from_decl(decl: &Function) -> UserFunctionInfo {
         name: decl.name.clone(),
         kind: decl.kind.as_str().to_string(),
         volatility: effective_user_function_volatility(decl).to_string(),
-        from: decl.from.clone(),
+        from: user_function_display_from(decl),
         description: decl.description.clone(),
     }
 }
@@ -573,8 +581,11 @@ async fn apply_function_diff_inner(
     let functions_to_register = refuse_sidecar_code_functions(runtime, functions_to_register);
     let functions_to_register =
         resolve_function_params(runtime.secrets(), &functions_to_register).await;
-    let (built, errors) =
-        runtime_datafusion_udfs::user_functions::build_all(&functions_to_register).await;
+    let (built, errors) = runtime_datafusion_udfs::user_functions::build_all(
+        &functions_to_register,
+        &runtime_datafusion::session_config::get_df_default_config(),
+    )
+    .await;
     for err in &errors {
         tracing::error!("{err}");
     }
@@ -595,11 +606,11 @@ async fn apply_function_diff_inner(
                 }
                 ctx.register_udf(udf.as_ref().clone());
                 registered_function_names.push(next.name.clone());
-                if function_executes_code(&next) {
+                if next.executes_code() {
                     add_code_executing_function(&next.name);
                 }
                 upsert_user_function_info(info_from_decl(&next));
-                tracing::info!(name = %next.name, from = %next.from, "Registered user function");
+                tracing::info!(name = %next.name, from = %user_function_display_from(&next), "Registered user function");
                 functions_to_expose_as_tools.push(next);
             }
             runtime_datafusion_udfs::user_functions::BuiltFunction::Table(udtf) => {
@@ -614,11 +625,11 @@ async fn apply_function_diff_inner(
                 }
                 ctx.register_udtf(&next.name, udtf);
                 registered_function_names.push(next.name.clone());
-                if function_executes_code(&next) {
+                if next.executes_code() {
                     add_code_executing_function(&next.name);
                 }
                 upsert_user_function_info(info_from_decl(&next));
-                tracing::info!(name = %next.name, from = %next.from, "Registered user table function");
+                tracing::info!(name = %next.name, from = %user_function_display_from(&next), "Registered user table function");
                 if next.as_tool {
                     tracing::warn!(name = %next.name, "User table functions cannot be exposed as tools; skipping tool exposure");
                 }
@@ -647,6 +658,7 @@ pub struct UserFunctionInfo {
     pub name: String,
     pub kind: String,
     pub volatility: String,
+    /// The declaration's `from` without credentials; see [`user_function_display_from`].
     pub from: String,
     pub description: Option<String>,
 }
@@ -925,6 +937,7 @@ mod tests {
             depends_on: vec![],
             metrics: None,
             as_tool: true,
+            build: None,
         }
     }
 

@@ -11,16 +11,21 @@ mod format;
 mod key_blocks;
 pub mod metrics;
 mod opener;
+#[cfg(test)]
+mod pushdown_differential;
 mod reader;
 mod segment_cache;
 mod sink;
+mod sorted_file;
 mod source;
 mod stream;
+mod upload;
 
 pub use access_plan::{
     VortexAccessPlan, VortexAccessPlanProvider, VortexRuntimeAccessPlanProvider, exclude_by_index,
     include_by_index,
 };
+pub use format::DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES;
 pub use format::ProjectionPushdown;
 pub use format::ScanConcurrency;
 pub use format::VortexFormat;
@@ -28,11 +33,18 @@ pub use format::VortexFormatFactory;
 pub use format::VortexTableOptions;
 pub use format::WriteShardConfig;
 pub use format::bounds_account_for_nan;
+pub use format::column_stats;
+pub use format::file_with_footer_bounds_for_pruning;
+pub use format::footer_statistics;
+pub use format::singleton_distinct_count;
 pub use segment_cache::{
     install_process_segment_cache, process_segment_cache_capacity_bytes,
     register_segment_cache_metrics,
 };
+pub use sink::MAX_REPORTED_PARTITION_KEY_BYTES;
+pub use sorted_file::{SortedColumn, SortedFileOrder};
 pub use source::VortexSource;
+pub use upload::FileUpload;
 pub use write_observer::VortexWriteObserver;
 
 #[cfg(test)]
@@ -404,7 +416,7 @@ mod tests {
     /// Returns the indented physical plan for `sql`, used to assert whether a
     /// predicate pushed into the Vortex scan (shown as `predicate:` on the
     /// `DataSourceExec`) or was left in a `FilterExec` above it.
-    async fn physical_plan_display(
+    pub(super) async fn physical_plan_display(
         session: &datafusion::prelude::SessionContext,
         sql: &str,
     ) -> anyhow::Result<String> {
@@ -1077,6 +1089,63 @@ mod tests {
         Ok(())
     }
 
+    /// A cast that `DataFusion` refuses for a value fails the query the same way when the
+    /// filter reaches a Vortex table, and one that cannot fail is answered in the scan.
+    ///
+    /// Vortex answers `CAST(d AS BIGINT) > 0` without casting a `DECIMAL(19, 0)` of
+    /// `10^19 - 1`, which is past `BIGINT`, and so returned that row where `DataFusion`'s
+    /// cast fails the query. A cast that can fail for some value of its source type has to
+    /// stay above the scan; a `BOOLEAN` to `INT` cast cannot, and is pushed down.
+    #[tokio::test]
+    async fn a_cast_that_can_fail_fails_the_query_instead_of_returning_rows() -> anyhow::Result<()>
+    {
+        let ctx = TestSessionContext::new(true);
+        ctx.session
+            .sql(
+                "CREATE EXTERNAL TABLE casts (id INT NOT NULL, d DECIMAL(19, 0), b BOOLEAN) \
+                 STORED AS vortex LOCATION '/casts/'",
+            )
+            .await?;
+        insert_rows(
+            &ctx,
+            "casts",
+            &[
+                "1, 5, true",
+                "2, -7, false",
+                "3, NULL, NULL",
+                "4, 9999999999999999999, true",
+            ],
+        )
+        .await?;
+
+        let overflow = "SELECT id FROM casts WHERE CAST(d AS BIGINT) > 0";
+        let plan = physical_plan_display(&ctx.session, overflow).await?;
+        assert!(
+            !plan.contains("predicate:"),
+            "a decimal to integer cast can fail, so it stays above the scan:\n{plan}"
+        );
+        let error = ctx
+            .session
+            .sql(overflow)
+            .await?
+            .collect()
+            .await
+            .expect_err("10^19 - 1 is past BIGINT, so the cast fails the query");
+        assert!(
+            error.to_string().contains("out of range"),
+            "the cast's own error: {error}"
+        );
+
+        let boolean = "SELECT count(*) FROM casts WHERE CAST(b AS INT) = 1";
+        let plan = physical_plan_display(&ctx.session, boolean).await?;
+        assert!(
+            plan.contains("predicate:"),
+            "a boolean to integer cast cannot fail, so it is answered in the scan:\n{plan}"
+        );
+        assert_eq!(scalar_count(&ctx, boolean).await?, 2, "rows 1 and 4");
+        Ok(())
+    }
+
     /// A join of a Vortex table to a decimal key returns every match.
     ///
     /// `DataFusion` casts the Vortex table's key to a decimal, so the dynamic filter
@@ -1325,7 +1394,7 @@ mod tests {
     }
 
     /// Append `rows` to `table` in one statement, which the sink writes as one file.
-    async fn insert_rows(
+    pub(super) async fn insert_rows(
         ctx: &TestSessionContext,
         table: &str,
         rows: &[&str],
@@ -1486,6 +1555,88 @@ mod tests {
             "a null element leaves a text list selecting its other three"
         );
 
+        Ok(())
+    }
+
+    /// A write in a sorted order records the order in its files' footers only for rows in that
+    /// order. Rows out of order, within a batch or across two, fail the write, and none of its
+    /// files is left behind to be read as sorted.
+    #[tokio::test]
+    async fn a_sorted_write_attests_only_rows_in_order() -> anyhow::Result<()> {
+        use std::sync::Arc;
+
+        use datafusion::arrow::array::{Int64Array, RecordBatch};
+        use datafusion::arrow::compute::SortOptions;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::dataframe::DataFrameWriteOptions;
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use futures::TryStreamExt;
+        use object_store::path::Path;
+
+        use crate::{SortedColumn, SortedFileOrder, VortexFormat};
+
+        let ctx = TestSessionContext::default();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let order = SortedFileOrder::new(vec![SortedColumn {
+            name: "id".to_string(),
+            options: SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        }])
+        .expect("an order over one column");
+        let format =
+            Arc::new(VortexFormat::new(VortexSession::default()).with_sorted_files(order.clone()));
+
+        let cases: [(&str, Vec<Vec<i64>>, bool); 3] = [
+            ("in_order", vec![vec![1, 2, 2], vec![3, 5]], true),
+            ("within_a_batch", vec![vec![1, 3, 2, 5]], false),
+            ("across_batches", vec![vec![1, 2], vec![0, 3]], false),
+        ];
+        for (name, batches, in_order) in cases {
+            let config =
+                ListingTableConfig::new(ListingTableUrl::parse(format!("file:///{name}/"))?)
+                    .with_listing_options(ListingOptions::new(Arc::clone(&format)
+                        as Arc<dyn datafusion::datasource::file_format::FileFormat>))
+                    .with_schema(Arc::clone(&schema));
+            ctx.session
+                .register_table(name, Arc::new(ListingTable::try_new(config)?))?;
+            let batches = batches
+                .into_iter()
+                .map(|ids| {
+                    RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let written = ctx
+                .session
+                .read_batches(batches)?
+                .write_table(name, DataFrameWriteOptions::new())
+                .await;
+            let files: Vec<_> = ctx
+                .store
+                .list(Some(&Path::from(name)))
+                .try_collect()
+                .await?;
+            if in_order {
+                written?;
+                assert!(!files.is_empty(), "{name}: the write left no file");
+                assert!(
+                    format
+                        .files_attest_sorted(&ctx.session.state(), &ctx.store, files, &order)
+                        .await?,
+                    "{name}: rows in order are attested"
+                );
+            } else {
+                let error = written.expect_err("rows out of order fail the write");
+                assert!(
+                    error.to_string().contains("Failed to write a sorted file"),
+                    "{name}: {error}"
+                );
+                assert!(files.is_empty(), "{name}: the failed write left {files:?}");
+            }
+        }
         Ok(())
     }
 }

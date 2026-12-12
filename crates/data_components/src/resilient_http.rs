@@ -28,7 +28,7 @@ const DEFAULT_HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
 const DEFAULT_HTTP_TCP_KEEPALIVE: Duration = Duration::from_mins(1);
 const DEFAULT_HTTP_POOL_MAX_IDLE_PER_HOST: usize = 16;
 const DEFAULT_HTTP_RETRIES: usize = 3;
-const MAX_HTTP_BACKOFF: Duration = Duration::from_mins(5);
+pub(crate) const MAX_HTTP_BACKOFF: Duration = Duration::from_mins(5);
 pub const SUPPORTED_ACCEPT_ENCODINGS: &str = "zstd, br, gzip, deflate";
 
 /// Groups the optional retry, concurrency, and observability knobs accepted by
@@ -292,6 +292,14 @@ fn next_backoff(
 }
 
 fn retry_reason_from_error(error: &reqwest::Error) -> Option<RetryReason> {
+    // A refused destination surfaces as a connect error, but refusing it again cannot succeed.
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if current.is::<object_store_spawn::DestinationRefused>() {
+            return None;
+        }
+        source = current.source();
+    }
     if error.is_connect() || error.is_timeout() {
         return Some(RetryReason::Network);
     }

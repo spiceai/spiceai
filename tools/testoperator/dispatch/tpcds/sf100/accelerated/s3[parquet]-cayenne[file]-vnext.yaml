@@ -1,0 +1,9 @@
+# tpcds/sf100/accelerated/s3[parquet]-cayenne[file].yaml on `cayenne_vnext`.
+tests:
+  bench:
+    spicepod_path: accelerated/s3[parquet]-cayenne[file]-vnext.yaml
+    query_set: tpcds
+    query_overrides: cayenne
+    runner_type: spiceai-dev-large-runners
+    ready_wait: 6000
+    scale_factor: 100

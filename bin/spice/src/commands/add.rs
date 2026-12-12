@@ -29,13 +29,13 @@ use std::path::Path;
     about = "Add a Spicepod dependency to the current project",
     long_about = r#"Add a Spicepod dependency to the current project.
 
-Fetches a Spicepod from a registry, Spice.ai Cloud, or a local path and writes
-it into `./spicepods/<name>/`, then registers it under `dependencies:` in
+Fetches a Spicepod from a registry, Spice.ai Cloud, or a local path, writes it
+into `./spicepods/<name>/`, and lists it as `<name>` under `dependencies:` in
 `spicepod.yaml`.
 
 EXAMPLES
   spice add spiceai/quickstart            # Add a registry Spicepod
-  spice add spiceai/quickstart@v1.0       # Pin to a specific version
+  spice add spiceai/quickstart@v1.0       # Add a specific version
   spice add ./local/path                  # Add a Spicepod from a local directory
 
 Use `spice connect <pod>` instead if the Spicepod is hosted on Spice.ai Cloud
@@ -110,14 +110,75 @@ pub async fn execute_add_or_connect(
         println!("\x1b[32m{} initialized!\x1b[0m", spicepod_path.display());
     }
 
-    let dependency_path = dependency_reference(pod_path, ctx.app_dir(), &download_path)?;
+    let dependency_path = dependency_reference(ctx.pods_dir(), &download_path)?;
     if manifest::ensure_string_sequence_item(&mut spicepod, "dependencies", &dependency_path)? {
         manifest::write_spicepod_value(&spicepod_path, &spicepod)?;
     }
 
     println!("added {relative_path}");
 
+    // Name anything the new Spicepod would run on the host, which a dependency
+    // may do only once `spicepod.yaml` trusts it.
+    if !trusted_in_manifest(&spicepod, &dependency_path)
+        && let Ok(added) = spicepod::Spicepod::load(&download_path).await
+    {
+        for note in host_program_notes(&dependency_path, &added) {
+            println!("{note}");
+        }
+    }
+
     Ok(())
+}
+
+/// Whether `spicepod.yaml` already lists `dependency` with `trust: full`.
+fn trusted_in_manifest(manifest: &yaml::Value, dependency: &str) -> bool {
+    manifest
+        .get("dependencies")
+        .and_then(yaml::Value::as_sequence)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry.get("from").and_then(yaml::Value::as_str) == Some(dependency)
+                    && entry.get("trust").and_then(yaml::Value::as_str) == Some("full")
+            })
+        })
+}
+
+/// One note for each component in `added` that runs a program on the host,
+/// with the line that trusts the dependency.
+fn host_program_notes(dependency: &str, added: &spicepod::Spicepod) -> Vec<String> {
+    use spicepod::host_program::{ComponentRef, HostProgram, host_program};
+
+    let components = added
+        .tools
+        .iter()
+        .map(ComponentRef::Tool)
+        .chain(added.datasets.iter().map(ComponentRef::Dataset))
+        .chain(added.catalogs.iter().map(ComponentRef::Catalog))
+        .chain(added.functions.iter().map(ComponentRef::Function));
+    components
+        .filter_map(|component| {
+            let program = host_program(component)?;
+            let kind = component.kind();
+            let name = component.name();
+            let (what, until) = match &program {
+                HostProgram::Program(program) => (
+                    format!("which starts the program '{program}' on this host"),
+                    "loaded",
+                ),
+                HostProgram::NativeLibrary(library) => (
+                    format!("which loads the native library '{library}' on this host"),
+                    "loaded",
+                ),
+                HostProgram::BuildCommand(_) => (
+                    "whose `build:` command runs a program on this host".to_string(),
+                    "built",
+                ),
+            };
+            Some(format!(
+                "Note: '{dependency}' declares {kind} '{name}', {what}. It is not {until} until you trust this dependency: replace `- {dependency}` under `dependencies:` with `- {{ from: {dependency}, trust: full }}`."
+            ))
+        })
+        .collect()
 }
 
 /// Classify a registry failure so the user is told whose fault it is.
@@ -130,7 +191,12 @@ fn registry_error(error: &registry::Error) -> crate::error::Error {
     match error {
         registry::Error::FetchFailed { .. }
         | registry::Error::NotAnArchive { .. }
-        | registry::Error::ZipExtraction { .. } => crate::error::Error::Registry { message },
+        | registry::Error::ZipExtraction { .. }
+        | registry::Error::ArchiveLimitExceeded { .. }
+        | registry::Error::UnsafeArchiveEntry { .. }
+        // A link in the install is local state, not the argument; the message
+        // is fully formed and is shown as it is.
+        | registry::Error::LinkedInstallPath { .. } => crate::error::Error::Registry { message },
         registry::Error::NotFound { .. }
         | registry::Error::DirectoryNotFound { .. }
         | registry::Error::InvalidSpicepod { .. }
@@ -147,23 +213,21 @@ fn get_relative_path(base: &Path, path: &Path) -> String {
     )
 }
 
-fn get_relative_dependency_path(base: &Path, path: &Path) -> Result<String> {
-    let relative_path = path.strip_prefix(base).map_err(|_| crate::error::Error::InvalidArgument {
-        message: format!(
-            "Downloaded Spicepod path '{}' is outside the app directory '{}'. Dependencies must be stored relative to the app manifest.",
-            path.display(),
-            base.display()
-        ),
-    })?;
+/// The `dependencies:` entry for a Spicepod installed at `download_path`. The
+/// runtime and `spice build` load each dependency from `spicepods/<entry>`, so
+/// the entry is the install directory relative to `pods_dir`.
+fn dependency_reference(pods_dir: &Path, download_path: &Path) -> Result<String> {
+    let relative_path =
+        download_path
+            .strip_prefix(pods_dir)
+            .map_err(|_| crate::error::Error::InvalidArgument {
+                message: format!(
+                    "Downloaded Spicepod path '{}' is outside the Spicepods directory '{}'. Dependencies must be stored in the Spicepods directory.",
+                    download_path.display(),
+                    pods_dir.display()
+                ),
+            })?;
     Ok(manifest::path_to_spicepod_ref(relative_path))
-}
-
-fn dependency_reference(pod_path: &str, base: &Path, download_path: &Path) -> Result<String> {
-    if registry::is_local_path(pod_path) {
-        return get_relative_dependency_path(base, download_path);
-    }
-
-    Ok(pod_path.to_string())
 }
 
 #[cfg(test)]
@@ -203,36 +267,5 @@ mod tests {
             ),
             "a pod that does not exist stays the caller's argument"
         );
-    }
-
-    #[test]
-    fn dependency_reference_preserves_remote_version_pin() {
-        let reference = dependency_reference(
-            "spiceai/quickstart@v1.0",
-            Path::new("/app"),
-            Path::new("/app/spicepods/spiceai/quickstart"),
-        )
-        .expect("remote dependency reference should be built");
-
-        assert_eq!(reference, "spiceai/quickstart@v1.0");
-    }
-
-    #[test]
-    fn dependency_reference_uses_relative_path_for_local_sources() {
-        let temp_dir = tempfile::tempdir().expect("tempdir should be created");
-        let local_source = temp_dir.path().join("localpod");
-        std::fs::create_dir_all(&local_source).expect("local source should be created");
-        let download_path = temp_dir.path().join("spicepods/localpod");
-
-        let reference = dependency_reference(
-            local_source
-                .to_str()
-                .expect("local source path should be utf-8"),
-            temp_dir.path(),
-            &download_path,
-        )
-        .expect("local dependency reference should be built");
-
-        assert_eq!(reference, "spicepods/localpod");
     }
 }

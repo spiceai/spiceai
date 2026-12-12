@@ -1,15 +1,17 @@
 // Copyright 2026 The Spice.ai OSS Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Prototype inline head log. Acceptance is exclusively the head CAS.
+//! Inline head log. Acceptance is exclusively the head CAS.
 //!
 //! Persist [`PreparedAttempt`] before calling [`Writer::commit`]. After an error,
 //! retain it and call [`Writer::resolve`]; never replace an undecided logical write.
-//! This prototype retains all immutable history. It deliberately implements no GC:
-//! opaque actions do not provide enough information to establish reachability.
+//! A [`Collector`] deletes the batches, spilled payloads and checkpoints below
+//! the floor once no reader can still need them; it never reads payloads, so
+//! objects a caller's payloads refer to are the caller's to collect.
 //! Checkpoints keep attempt evidence only for [`Writer::set_attempt_horizon`]:
 //! past it, resolution reports `Unresolved`, never `Rejected`.
 
+mod collect;
 mod format;
 mod reader;
 
@@ -22,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use snafu::Snafu;
 
 use crate::{Expected, conditional_put, probe_conditional_writes};
+pub use collect::{Collected, Collector, DEFAULT_RETENTION};
 use format::{Batch, Checkpoint, decode_record};
 pub use format::{Group, Head, HeadLogConfig, Record, Spilled, WindowRecord};
 pub use reader::{DEFAULT_READ_CONCURRENCY, Opened, Poll, Reader, RecordWithCommit};
@@ -31,6 +34,10 @@ pub use reader::{DEFAULT_READ_CONCURRENCY, Opened, Poll, Reader, RecordWithCommi
 pub enum Error {
     #[snafu(display("Invalid head log: {reason}"))]
     Invalid { reason: String },
+    /// The store was not shown to enforce conditional writes, so no log is kept in it.
+    /// `reason` says what the probe found, or why it could not tell.
+    #[snafu(display("{reason}"))]
+    UnsuitableStore { reason: String },
     #[snafu(display("Head log storage error: {source}"))]
     Storage { source: object_store::Error },
     #[snafu(display("Head log conditional write error: {source}"))]
@@ -155,7 +162,8 @@ pub struct Writer {
     sealed: Option<u64>,
     /// At most one batch copy runs beside the writer, off the acknowledgement.
     sealing: Option<(u64, tokio::task::JoinHandle<Result<()>>)>,
-    /// How long checkpoints keep an accepted attempt id, on the head's store time.
+    /// How long checkpoints keep an accepted attempt id, on the store time of
+    /// the batch each checkpoint ends at.
     attempt_horizon: std::time::Duration,
 }
 
@@ -244,8 +252,9 @@ impl Writer {
         })
     }
 
-    /// Keep accepted attempt ids in checkpoints for `horizon` of the head's
-    /// store time after the first checkpoint that lists them.
+    /// Keep accepted attempt ids in checkpoints for `horizon` of store time
+    /// after the first checkpoint that lists them, measured on the batch each
+    /// checkpoint ends at.
     pub fn set_attempt_horizon(&mut self, horizon: std::time::Duration) {
         self.attempt_horizon = horizon;
     }
@@ -253,6 +262,38 @@ impl Writer {
     #[must_use]
     pub fn state(&self) -> &HeadState {
         &self.state
+    }
+
+    /// The generation this writer took the head over at. Unlike the lease in
+    /// [`Self::state`], which records the last head read and may be a later
+    /// writer's, it never changes.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Read the shared head again: `None` while it is still the head this
+    /// writer last published or read, otherwise the head there now, as after a
+    /// takeover. One conditional GET, which transfers no head while it is
+    /// unchanged on a store that reports entity tags.
+    /// # Errors
+    /// Returns an error on a transport failure or a head that does not decode.
+    pub async fn changed_head(&self) -> Result<Option<Head>> {
+        let options = object_store::GetOptions {
+            if_none_match: self.state.version.e_tag.clone(),
+            ..object_store::GetOptions::default()
+        };
+        let result = match self
+            .store
+            .get_opts(&self.prefix.clone().join("head"), options)
+            .await
+        {
+            Ok(result) => result,
+            Err(object_store::Error::NotModified { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let latest = decode_head(result).await?;
+        Ok((latest.head != self.state.head).then_some(latest.head))
     }
 
     /// A failure of background sealing after acceptance, observed when the copy
@@ -305,7 +346,7 @@ impl Writer {
             return;
         }
         let store = Arc::clone(&self.store);
-        let path = numbered(&self.prefix, "wal", start);
+        let path = numbered(&self.prefix, BATCHES, start);
         self.sealing = Some((
             start,
             tokio::spawn(async move { immutable(store.as_ref(), &path, bytes).await }),
@@ -342,9 +383,10 @@ impl Writer {
                 digest: digest.as_bytes().to_vec(),
                 len: record.payload.len() as u64,
             };
+            let commit = self.state.head.commit + 1;
             immutable(
                 self.store.as_ref(),
-                &spilled_path(&self.prefix, self.generation, &spilled.digest)?,
+                &spilled_path(&self.prefix, commit, &attempt_id),
                 std::mem::take(&mut record.payload),
             )
             .await?;
@@ -458,6 +500,21 @@ impl Writer {
             }
         }
         Err(Error::RetryExhausted)
+    }
+
+    /// Learn `attempt`'s outcome from the head without sending it again: `Some`
+    /// once the head settles it, `None` while the head is still at the version
+    /// the attempt replaces, so it may yet land. A caller that will not resend
+    /// it (its own caller was already told the outcome is unknown) fences it
+    /// instead by taking the log over at a new generation, which moves the head
+    /// off that version.
+    /// # Errors
+    /// An unreadable head or missing referenced object returns an error; nothing is written.
+    pub async fn observe(&mut self, attempt: &PreparedAttempt) -> Result<Option<Outcome>> {
+        self.validate_attempt(attempt)?;
+        self.pending = Some(attempt.attempt_id.clone());
+        let state = read_head(self.store.as_ref(), &self.prefix).await?;
+        self.classify(attempt, state).await
     }
 
     /// Resolve from retained history; if the base version still exists, retry
@@ -590,7 +647,7 @@ impl Writer {
         if self.sealed != Some(start) {
             immutable(
                 self.store.as_ref(),
-                &numbered(&self.prefix, "wal", start),
+                &numbered(&self.prefix, BATCHES, start),
                 bytes,
             )
             .await?;
@@ -632,8 +689,9 @@ impl Writer {
         )))
     }
 
-    /// Upload immutable caller data into this writer's generation. No garbage
-    /// collection runs in this prototype, so pending uploads cannot be retired.
+    /// Upload immutable caller data into this writer's generation. The
+    /// [`Collector`] never deletes uploads: objects a caller's payloads refer to
+    /// are the caller's to collect.
     /// # Errors
     /// Returns an error on an invalid name, different existing bytes, or storage failure.
     pub async fn upload(&mut self, name: &str, bytes: Bytes) -> Result<ObjectRef> {
@@ -662,13 +720,125 @@ impl Writer {
 
     /// Stage a caller checkpoint and evidence; the NEXT commit publishes its floor.
     /// Accepted attempt ids up to `at` are kept until they are older than the
-    /// attempt horizon, measured on the head's store time.
+    /// attempt horizon, measured on the store time of the batch that ends at
+    /// `at`. The checkpoint's bytes depend only on the log up to `at` and
+    /// `root`, so staging it again, by this writer or a later one, after one
+    /// that landed without being recorded, finds the same object.
     /// # Errors
     /// Returns an error for a non-boundary commit, a pending attempt, or storage failure.
     pub async fn publish_checkpoint(&mut self, at: u64, root: Bytes) -> Result<()> {
+        self.stage_checkpoint(at, root)?.await?;
+        self.record_checkpoint(at)
+    }
+
+    /// The upload of the checkpoint at `at` with `root`, which needs nothing
+    /// from this writer once made, so it can run beside later commits. Its bytes
+    /// depend only on the log up to `at` and `root`, so it may land after other
+    /// commits, or after this writer stops. [`Self::record_checkpoint`] then
+    /// publishes its floor with the next commit.
+    /// # Errors
+    /// Returns an error for a non-boundary commit or a pending attempt.
+    pub fn stage_checkpoint(
+        &self,
+        at: u64,
+        root: Bytes,
+    ) -> Result<impl std::future::Future<Output = Result<()>> + Send + 'static> {
         if self.pending.is_some() {
             return invalid("cannot checkpoint with a pending attempt");
         }
+        self.ensure_checkpoint_boundary(at)?;
+        let store = Arc::clone(&self.store);
+        let prefix = self.prefix.clone();
+        let head = self.state.head.clone();
+        let attempt_horizon = self.attempt_horizon;
+        Ok(async move {
+            let head = &head;
+            // The time is the store time of the batch that ends at `at`. That batch
+            // was copied from a published head, so it was created after every commit
+            // up to `at` was accepted, and its time bounds their acceptance from
+            // above. It is created once and never rewritten, and nothing below
+            // collects a batch above the floor, so every attempt at `at`, by any
+            // writer, reads the same time and writes the same bytes: a checkpoint
+            // that landed without being recorded is then found equal, not refused.
+            let start = head
+                .batches
+                .iter()
+                .copied()
+                .take_while(|end| *end < at)
+                .last()
+                .unwrap_or(head.floor)
+                + 1;
+            let now = u64::try_from(
+                store
+                    .head(&numbered(&prefix, BATCHES, start))
+                    .await?
+                    .last_modified
+                    .timestamp_millis(),
+            )
+            .unwrap_or_default();
+            let horizon = u64::try_from(attempt_horizon.as_millis()).unwrap_or(u64::MAX);
+            let (mut attempts, mut seen_ms) = (Vec::new(), Vec::new());
+            if head.floor > 0 {
+                let previous = load_checkpoint(store.as_ref(), &prefix, head).await?;
+                // A checkpoint without times keeps all of its evidence, as if seen now.
+                let times = previous
+                    .seen_ms
+                    .iter()
+                    .copied()
+                    .chain(std::iter::repeat(now));
+                for (id, seen) in previous.attempts.into_iter().zip(times) {
+                    if now.saturating_sub(seen) < horizon {
+                        attempts.push(id);
+                        seen_ms.push(seen);
+                    }
+                }
+            }
+            for entry in reader::records_since(
+                store.as_ref(),
+                &prefix,
+                head,
+                head.floor,
+                reader::DEFAULT_READ_CONCURRENCY,
+            )
+            .await?
+            .into_iter()
+            .filter(|entry| entry.commit <= at)
+            {
+                attempts.push(entry.record.attempt_id);
+                seen_ms.push(now);
+            }
+            let checkpoint = Checkpoint {
+                root,
+                attempts,
+                incarnation: head.incarnation.clone(),
+                commit: at,
+                seen_ms,
+            };
+            immutable(
+                store.as_ref(),
+                &numbered(&prefix, CHECKPOINTS, at),
+                checkpoint.encode_to_vec().into(),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    /// Publish the floor of a checkpoint [`Self::stage_checkpoint`] uploaded
+    /// with the next commit.
+    /// # Errors
+    /// Returns an error for a pending attempt, or when `at` is no longer a
+    /// published batch boundary above the floor.
+    pub fn record_checkpoint(&mut self, at: u64) -> Result<()> {
+        if self.pending.is_some() {
+            return invalid("cannot checkpoint with a pending attempt");
+        }
+        self.ensure_checkpoint_boundary(at)?;
+        self.checkpoint = Some(at);
+        Ok(())
+    }
+
+    fn ensure_checkpoint_boundary(&self, at: u64) -> Result<()> {
         let head = &self.state.head;
         if at == 0
             || at <= head.floor
@@ -676,61 +846,6 @@ impl Writer {
         {
             return invalid("checkpoint must advance to a published batch boundary");
         }
-        // The head was last written at or after every commit up to `at`, so its
-        // store time bounds their acceptance from above.
-        let now = u64::try_from(
-            self.store
-                .head(&self.prefix.clone().join("head"))
-                .await?
-                .last_modified
-                .timestamp_millis(),
-        )
-        .unwrap_or_default();
-        let horizon = u64::try_from(self.attempt_horizon.as_millis()).unwrap_or(u64::MAX);
-        let (mut attempts, mut seen_ms) = (Vec::new(), Vec::new());
-        if head.floor > 0 {
-            let previous = load_checkpoint(self.store.as_ref(), &self.prefix, head).await?;
-            // A checkpoint without times keeps all of its evidence, as if seen now.
-            let times = previous
-                .seen_ms
-                .iter()
-                .copied()
-                .chain(std::iter::repeat(now));
-            for (id, seen) in previous.attempts.into_iter().zip(times) {
-                if now.saturating_sub(seen) < horizon {
-                    attempts.push(id);
-                    seen_ms.push(seen);
-                }
-            }
-        }
-        for entry in reader::records_since(
-            self.store.as_ref(),
-            &self.prefix,
-            head,
-            head.floor,
-            reader::DEFAULT_READ_CONCURRENCY,
-        )
-        .await?
-        .into_iter()
-        .filter(|entry| entry.commit <= at)
-        {
-            attempts.push(entry.record.attempt_id);
-            seen_ms.push(now);
-        }
-        let checkpoint = Checkpoint {
-            root,
-            attempts,
-            incarnation: head.incarnation.clone(),
-            commit: at,
-            seen_ms,
-        };
-        immutable(
-            self.store.as_ref(),
-            &numbered(&self.prefix, "checkpoints", at),
-            checkpoint.encode_to_vec().into(),
-        )
-        .await?;
-        self.checkpoint = Some(at);
         Ok(())
     }
 }
@@ -759,23 +874,53 @@ fn ensure_version(version: &UpdateVersion) -> Result<()> {
     }
     Ok(())
 }
-fn spilled_path(prefix: &Path, generation: u64, digest: &[u8]) -> Result<Path> {
-    let digest = <[u8; 32]>::try_from(digest).map_err(|_| Error::Invalid {
-        reason: "spilled payload digest is not 32 bytes".into(),
-    })?;
-    Ok(prefix
+/// A spilled payload is named by the commit its record proposes and the
+/// attempt that proposed it, so every record has its own object and the
+/// collector can tell from the name alone whether it is below a floor.
+fn spilled_path(prefix: &Path, commit: u64, attempt_id: &[u8]) -> Path {
+    let attempt =
+        attempt_id
+            .iter()
+            .fold(String::with_capacity(2 * attempt_id.len()), |mut hex, b| {
+                use std::fmt::Write;
+                let _ = write!(hex, "{b:02x}");
+                hex
+            });
+    prefix
         .clone()
-        .join("objects")
-        .join(format!("{generation:020}"))
-        .join("records")
-        .join(blake3::Hash::from_bytes(digest).to_hex().as_str()))
+        .join(SPILLED)
+        .join(format!("{commit:020}-{attempt}"))
 }
+/// The directories of a log's immutable objects, below its head.
+const BATCHES: &str = "wal";
+const CHECKPOINTS: &str = "checkpoints";
+const SPILLED: &str = "records";
 fn numbered(prefix: &Path, directory: &str, number: u64) -> Path {
     prefix.clone().join(directory).join(format!("{number:020}"))
+}
+/// The generation of the writer that last took the log at `prefix` over, or
+/// `None` when it has no head yet. A writer lease grants each takeover a
+/// generation above this one.
+/// # Errors
+/// Returns an error when the head cannot be read or decoded.
+pub async fn head_generation(store: &dyn ObjectStore, prefix: &Path) -> Result<Option<u64>> {
+    match read_head(store, prefix).await {
+        Ok(state) => Ok(Some(state.head.lease)),
+        Err(Error::Storage {
+            source: object_store::Error::NotFound { .. },
+        }) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 async fn read_head(store: &dyn ObjectStore, prefix: &Path) -> Result<HeadState> {
     let result = store.get(&prefix.clone().join("head")).await?;
     decode_head(result).await
+}
+/// The head and its store time (`LastModified`, Unix milliseconds).
+async fn read_head_at(store: &dyn ObjectStore, prefix: &Path) -> Result<(HeadState, u64)> {
+    let result = store.get(&prefix.clone().join("head")).await?;
+    let modified = u64::try_from(result.meta.last_modified.timestamp_millis()).unwrap_or_default();
+    Ok((decode_head(result).await?, modified))
 }
 async fn decode_head(result: object_store::GetResult) -> Result<HeadState> {
     let version = UpdateVersion {
@@ -812,7 +957,7 @@ async fn load_checkpoint(
     head: &Head,
 ) -> Result<Checkpoint> {
     let bytes = store
-        .get(&numbered(prefix, "checkpoints", head.floor))
+        .get(&numbered(prefix, CHECKPOINTS, head.floor))
         .await?
         .bytes()
         .await?;
@@ -825,10 +970,58 @@ async fn load_checkpoint(
 
 async fn ensure_store(store: &dyn ObjectStore, prefix: &Path) -> Result<()> {
     let support = probe_conditional_writes(store, prefix).await;
-    if !support.is_enforced() {
-        return invalid(&format!(
-            "conditional write probe refused store: {support:?}"
-        ));
+    if support.is_enforced() {
+        return Ok(());
     }
-    Ok(())
+    Err(Error::UnsuitableStore {
+        reason: unsuitable_store_reason(&support),
+    })
+}
+
+/// Why a store whose probe found `support` keeps no log, worded as a cause clause.
+fn unsuitable_store_reason(support: &crate::ConditionalWriteSupport) -> String {
+    if let Some(refusal) = support.refusal_reason() {
+        format!("the store {refusal}, and shared state needs conditional writes it enforces")
+    } else if let Some(reason) = support.inconclusive_reason() {
+        format!("could not confirm that the store enforces conditional writes: {reason}")
+    } else {
+        "the store does not enforce conditional writes".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unsuitable_store_reason;
+    use crate::{ConditionalWriteSupport, Enforcement};
+
+    /// The refusal of a store says what the probe found, without the probe's debug value.
+    #[test]
+    fn unsuitable_store_reason_is_a_cause_clause() {
+        let unknown = |reason: &str| Enforcement::Unknown(reason.to_string());
+        for (support, expected) in [
+            (
+                ConditionalWriteSupport {
+                    create: unknown("could not write a probe object: bucket missing"),
+                    update: unknown("could not write a probe object: bucket missing"),
+                },
+                "could not confirm that the store enforces conditional writes: could not write a probe object: bucket missing",
+            ),
+            (
+                ConditionalWriteSupport {
+                    create: Enforcement::Enforced,
+                    update: Enforcement::Ignored,
+                },
+                "the store accepted a write whose If-None-Match or If-Match condition did not hold, and shared state needs conditional writes it enforces",
+            ),
+            (
+                ConditionalWriteSupport {
+                    create: Enforcement::Unsupported,
+                    update: Enforcement::Enforced,
+                },
+                "the store does not support conditional writes, and shared state needs conditional writes it enforces",
+            ),
+        ] {
+            assert_eq!(unsuitable_store_reason(&support), expected);
+        }
+    }
 }

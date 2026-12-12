@@ -13,6 +13,7 @@ version.workspace = true
 app = { path = "../app" }
 arrow = { workspace = true }
 arrow-schema = { workspace = true, features = ["serde"] }
+redact = { path = "../redact" }
 arrow_tools = { path = "../arrow_tools" }
 async-trait.workspace = true
 aws-sdk-credential-bridge = { path = "../aws-sdk-credential-bridge" }
@@ -32,6 +33,7 @@ datafusion-table-providers = { workspace = true }
 document_parse = { path = "../document_parse" }
 futures.workspace = true
 globset = { workspace = true }
+http-egress = { path = "../http-egress" }
 itertools.workspace = true
 linkme.workspace = true
 object_store = { workspace = true, features = ["aws", "http", "azure", "gcp"] }
@@ -42,6 +44,7 @@ runtime-datafusion = { path = "../runtime-datafusion" }
 runtime-metrics = { path = "../runtime-metrics" }
 runtime-object-store = { path = "../runtime-object-store" }
 runtime-parameters = { path = "../runtime-parameters" }
+runtime-status = { path = "../runtime-status" }
 serde_json.workspace = true
 snafu.workspace = true
 token_provider = { path = "../token_provider" }

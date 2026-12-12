@@ -1,14 +1,23 @@
 name: views
+duration: 60s
+tags: [long]
 description: >
   Views answer as their SQL does over the source tables: a join across
   datasets, a view over another view, several views over one dataset, and an
   accelerated aggregate view that follows source changes once its dataset and
   then the view are refreshed (`refresh_sql` is refused on a view, by design). A view with
   invalid SQL, or over a dataset that cannot load, fails on its own and leaves
-  every other view serving.
+  every other view serving. Views that read a slow-loading dataset only through
+  text_search, a LATERAL text_search or rrf wait for it and load, without
+  `dependsOn`. An accelerated view over a federated dataset serves its file
+  acceleration across a restart while the source is down, reports a view
+  status rather than a dataset status, catches up by refresh once the source is
+  back (also with `dataset_load_parallelism: 1`), stays gone once a spicepod
+  edit removes it during the outage.
 
 sources:
   src: { kind: postgres }
+  api: { kind: mock-http }
 
 matrix:
   engine: [cayenne]
@@ -18,6 +27,9 @@ matrix:
 variants:
   as-written: federated
   object-native: object-native
+  # One dataset or view loads at a time: a view that waits for what it reads
+  # must not hold the only load slot.
+  load-parallelism-1: { spicepod: { runtime: { dataset_load_parallelism: 1 } } }
 
 spicepod:
   version: v1
@@ -35,16 +47,28 @@ spicepod:
       name: missing
       params: ${sources.src.params}
       ready_state: on_registration
+    # Served 3 s late, so every view over it is planned before it loads.
+    - from: ${sources.api.url}/docs.jsonl
+      name: docs
+      params: { file_format: jsonl }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
   views:
-    - name: order_lines
+    - &order_lines
+      name: order_lines
       sql: >
         SELECT o.id, o.qty, o.placed, i.name, i.price, o.qty * i.price AS amount
         FROM orders o JOIN items i ON o.item_id = i.id
-    - name: big_lines
+    - &big_lines
+      name: big_lines
       sql: SELECT * FROM order_lines WHERE amount > 100
-    - name: open_orders
+    - &open_orders
+      name: open_orders
       sql: SELECT * FROM orders WHERE note IS NULL
-    - name: daily
+    - &daily
+      name: daily
       sql: >
         SELECT CAST(placed AS DATE) AS day, count(*) AS orders, sum(qty) AS qty
         FROM orders GROUP BY CAST(placed AS DATE)
@@ -54,12 +78,39 @@ spicepod:
         mode: file
         refresh_mode: full
         on_zero_results: use_source
-    - name: bad_syntax
+    - &bad_syntax
+      name: bad_syntax
       sql: SELECT * FORM orders
-    - name: over_missing
+    - &over_missing
+      name: over_missing
       sql: SELECT * FROM missing
+    # Each reads `docs` only inside a table function.
+    - &fox_docs
+      name: fox_docs
+      sql: SELECT id FROM text_search(docs, 'fox')
+    - &term_docs
+      name: term_docs
+      sql: >-
+        SELECT q.term, s.id FROM (VALUES ('fox'), ('dog')) AS q(term)
+        CROSS JOIN LATERAL text_search(docs, q.term) s
+    - &fused_docs
+      name: fused_docs
+      sql: SELECT id FROM rrf(text_search(docs, 'fox'), text_search(docs, 'dog'))
+    # Accelerated views over the federated `items`, and a view over one.
+    - &item_prices
+      name: item_prices
+      sql: SELECT id, name, price FROM items WHERE id <= 40
+      acceleration: { enabled: true, engine: '${matrix.engine}', mode: file, refresh_mode: full }
+    - &gone_prices
+      name: gone_prices
+      sql: SELECT id, price FROM items WHERE id > 25
+      acceleration: { enabled: true, engine: '${matrix.engine}', mode: file, refresh_mode: full }
+    - &cheap_items
+      name: cheap_items
+      sql: SELECT * FROM item_prices WHERE price < 30
 
 defaults:
+  spiced-args: [--pods-watcher-enabled]
   # A cluster buckets each acceleration on this column (--cluster).
   cluster-partition-by: { '*': id }
   expect: { oracle: src }
@@ -71,6 +122,21 @@ steps:
         INSERT INTO items SELECT i, 'item ' || i, i * 3.25 FROM generate_series(1, 30) i;
         CREATE TABLE orders (id int PRIMARY KEY, item_id int NOT NULL, qty int NOT NULL, placed timestamp NOT NULL, note text);
         INSERT INTO orders SELECT i, 1 + i % 30, 1 + i % 9, TIMESTAMP '2024-01-01' + i * INTERVAL '97 minutes', CASE WHEN i % 6 = 0 THEN NULL ELSE 'n' END FROM generate_series(1, 600) i;
+  - source-exec:
+      api:
+        - |
+          path: /docs.jsonl
+          delay-ms: 3000
+          headers: { content-type: application/x-ndjson }
+          body: |
+            {"id": 1, "body": "the quick brown fox"}
+            {"id": 2, "body": "a lazy dog sleeps"}
+            {"id": 3, "body": "fox and dog"}
+            {"id": 4, "body": "cat naps"}
+            {"id": 5, "body": "a fox den"}
+            {"id": 6, "body": "dog park"}
+            {"id": 7, "body": "nothing here"}
+            {"id": 8, "body": "fox fox fox"}
   - start: { ready: false }
   - query: SELECT count(*) FROM daily
     oracle-sql: SELECT count(DISTINCT CAST(placed AS DATE)) FROM orders
@@ -135,3 +201,71 @@ steps:
       SELECT o.id, o.qty, o.placed, i.name, i.price, o.qty * i.price AS amount
       FROM orders o JOIN items i ON o.item_id = i.id WHERE o.qty * i.price > 100
     eventually: 30s
+
+  # Views that read `docs` only through table functions wait for it to load.
+  - query: SELECT id FROM fox_docs
+    expect: { rows: [['1'], ['3'], ['5'], ['8']] }
+    eventually: 60s
+  - query: SELECT term, id FROM term_docs
+    expect: { rows: [[fox, '1'], [fox, '3'], [fox, '5'], [fox, '8'], [dog, '2'], [dog, '3'], [dog, '6']] }
+    eventually: 30s
+  - query: SELECT id FROM fused_docs
+    expect: { rows: [['1'], ['2'], ['3'], ['5'], ['6'], ['8']] }
+    eventually: 30s
+  - wait-metric: { name: view_load_state, labels: { view: fox_docs }, above: 0.5, timeout: 30s }
+  - wait-metric: { name: view_load_state, labels: { view: fox_docs }, below: 1.5, timeout: 30s }
+  - wait-metric: { name: view_load_state, labels: { view: term_docs }, below: 1.5, timeout: 30s }
+  - wait-metric: { name: view_load_state, labels: { view: fused_docs }, below: 1.5, timeout: 30s }
+  - assert-log: { lacks: ['(?i)table .*docs.* not found'] }
+
+  # An accelerated view over a federated dataset, across a restart while the
+  # source is down: served from its file acceleration. The views loaded
+  # before the price update above, so refresh them first.
+  - refresh: { dataset: item_prices, wait: false }
+  - refresh: { dataset: gone_prices, wait: false }
+  - query: SELECT * FROM item_prices
+    oracle-sql: SELECT id, name, price FROM items WHERE id <= 40
+    id: prices-before
+    eventually: 60s
+  - query: SELECT * FROM gone_prices
+    oracle-sql: SELECT id, price FROM items WHERE id > 25
+    eventually: 30s
+  - query: SELECT * FROM cheap_items
+    oracle-sql: SELECT id, name, price FROM items WHERE id <= 40 AND price < 30
+    eventually: 30s
+  - stop: {}
+  - stop-source: src
+  - start: { ready: false }
+  - query: SELECT * FROM item_prices
+    expect: { same-as: prices-before }
+    eventually: 60s
+  # A view's status, not a dataset's.
+  - wait-metric: { name: view_load_state, labels: { view: item_prices }, above: 0.5, timeout: 30s }
+  - wait-metric: { name: view_load_state, labels: { view: item_prices }, below: 1.5, timeout: 30s }
+  - wait-metric: { name: dataset_load_state, labels: { dataset: orders }, above: 0.5, timeout: 30s }
+  - wait-metric: { name: dataset_load_state, labels: { dataset: item_prices }, absent: true, timeout: 10s }
+  # Removed while served from its acceleration: gone, also once the source is back.
+  - edit-spicepod:
+      spicepod:
+        views: [*order_lines, *big_lines, *open_orders, *daily, *bad_syntax, *over_missing, *fox_docs, *term_docs, *fused_docs, *item_prices, *cheap_items]
+  - query: SELECT * FROM gone_prices
+    expect-error: not found
+    eventually: 60s
+  - start-source: src
+  # Caught up once the source is back, by a refresh of the view.
+  - source-exec: { src: "INSERT INTO items SELECT i, 'new ' || i, 1.00 FROM generate_series(31, 35) i; UPDATE items SET price = 2.00 WHERE id = 12" }
+  - query: SELECT count(*) FROM items
+    eventually: 120s
+  - refresh: { dataset: item_prices, wait: false }
+  - query: SELECT * FROM item_prices
+    oracle-sql: SELECT id, name, price FROM items WHERE id <= 40
+    eventually: 60s
+  - query: SELECT * FROM cheap_items
+    oracle-sql: SELECT id, name, price FROM items WHERE id <= 40 AND price < 30
+    eventually: 30s
+  - query: SELECT * FROM gone_prices
+    expect-error: not found
+    consistently: 10s
+  # A redefinition of the file-accelerated view is
+  # known-failing/cayenne/view-redefined-file-acceleration.yaml.
+  - assert-log: { lacks: ['Unable to unload view', 'View gone_prices was redefined'] }

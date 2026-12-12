@@ -24,7 +24,7 @@ pub mod odbcconn;
 pub mod odbcpool;
 
 use crate::odbc::ODBCTableFactory;
-use crate::odbcconn::ODBCDbConnectionPool;
+use crate::odbcconn::{ODBCDbConnectionPool, SqlCheck};
 use crate::odbcpool::ODBCPool;
 use async_trait::async_trait;
 use data_components::Read;
@@ -48,6 +48,7 @@ use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use util::sql_string_literal::{BackslashEscapedStrings, QuoteEscape, refuse_variable_reference};
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -106,13 +107,14 @@ enum ODBCProfile {
     Unknown,
 }
 
-fn databricks_dialect() -> CustomDialect {
-    CustomDialectBuilder::new()
+fn databricks_dialect() -> BackslashEscapedStrings<CustomDialect> {
+    let dialect = CustomDialectBuilder::new()
         .with_identifier_quote_style('`')
         .with_interval_style(IntervalStyle::MySQL)
         .with_utf8_cast_dtype(datafusion::sql::sqlparser::ast::DataType::String(None))
         .with_large_utf8_cast_dtype(datafusion::sql::sqlparser::ast::DataType::String(None))
-        .build()
+        .build();
+    BackslashEscapedStrings::new(dialect, QuoteEscape::Unicode)
 }
 
 /// Athena (Trino) SQL. Identifiers are double-quoted: the statement names
@@ -131,7 +133,7 @@ impl From<&str> for ODBCProfile {
     fn from(val: &str) -> Self {
         // match a profile name to a dialect
         match val {
-            _ if val.contains("mysql") => ODBCProfile::MySql,
+            _ if val.contains("mysql") || val.contains("mariadb") => ODBCProfile::MySql,
             _ if val.contains("postgres") => ODBCProfile::PostgreSql,
             _ if val.contains("sqlite") => ODBCProfile::Sqlite,
             _ if val.contains("databricks") => ODBCProfile::Databricks,
@@ -155,6 +157,15 @@ impl ODBCProfile {
             ODBCProfile::Sqlite => Some("sqlite"),
             ODBCProfile::Athena => Some("athena"),
             ODBCProfile::Databricks | ODBCProfile::Unknown => None,
+        }
+    }
+
+    /// The check a connection runs on SQL text before it sends the text to
+    /// the engine behind the profile.
+    fn sql_check(&self) -> Option<SqlCheck> {
+        match self {
+            ODBCProfile::Databricks => Some(refuse_variable_reference),
+            _ => None,
         }
     }
 }
@@ -230,12 +241,80 @@ const PARAMETERS: &[ParameterSpec] = &[
     ParameterSpec::runtime("sql_dialect"),
 ];
 
+/// The `key=value` attributes of an ODBC connection string, read the way the
+/// driver manager reads them: `;`-separated, keys trimmed and compared without
+/// case, and a value in `{…}` that may contain `;` and spells `}` as `}}`.
+fn connection_string_attributes(connection_string: &str) -> Vec<(String, String)> {
+    let mut attributes = Vec::new();
+    let mut rest = connection_string;
+    while !rest.is_empty() {
+        let Some((key, after_key)) = rest.split_once('=') else {
+            break;
+        };
+        let key = key
+            .trim()
+            .trim_start_matches(';')
+            .trim()
+            .to_ascii_lowercase();
+        let after_key = after_key.trim_start();
+        let (value, after_value) = if let Some(braced) = after_key.strip_prefix('{') {
+            let mut value = String::new();
+            let mut chars = braced.char_indices();
+            let mut end = braced.len();
+            while let Some((index, c)) = chars.next() {
+                if c == '}' {
+                    if braced[index + 1..].starts_with('}') {
+                        value.push('}');
+                        chars.next();
+                        continue;
+                    }
+                    end = index + 1;
+                    break;
+                }
+                value.push(c);
+            }
+            let after = braced[end..].split_once(';').map_or("", |(_, after)| after);
+            (value, after)
+        } else {
+            match after_key.split_once(';') {
+                Some((value, after)) => (value.trim().to_string(), after),
+                None => (after_key.trim().to_string(), ""),
+            }
+        };
+        if !key.is_empty() {
+            attributes.push((key, value));
+        }
+        rest = after_value;
+    }
+    attributes
+}
+
+/// Whether a connection string makes the driver manager load a library or
+/// read a DSN file named by path, rather than a driver installed through the
+/// driver manager: a `Driver` given as a path, or any `FILEDSN` or `SAVEFILE`.
+fn names_a_file(connection_string: &str) -> bool {
+    connection_string_attributes(connection_string)
+        .iter()
+        .any(|(key, value)| match key.as_str() {
+            "driver" => driver_is_file(value),
+            "filedsn" | "savefile" => true,
+            _ => false,
+        })
+}
+
+/// Whether a `Driver` value names a library file: a path with a directory
+/// separator or a shared-library extension, or a file that exists.
 fn driver_is_file(driver: &str) -> bool {
-    driver
-        .split('=')
-        .next_back()
-        .as_ref()
-        .is_some_and(|s| std::fs::metadata(s).is_ok())
+    let driver = driver.trim();
+    let lowercase = driver.to_ascii_lowercase();
+    !driver.is_empty()
+        && (driver.contains('/')
+            || driver.contains('\\')
+            || [".so", ".dylib", ".dll"]
+                .iter()
+                .any(|extension| lowercase.ends_with(extension))
+            || lowercase.contains(".so.")
+            || std::fs::metadata(driver).is_ok_and(|metadata| metadata.is_file()))
 }
 
 fn parameter_is_integer(parameters: &Parameters, param: &str) -> Result<()> {
@@ -280,11 +359,23 @@ impl DataConnectorFactory for ODBCFactory {
             parameter_is_integer(&params.parameters, "max_bytes_per_batch")?;
             parameter_is_integer(&params.parameters, "max_num_rows_per_batch")?;
 
+            // Explicitly check if the user has tried to specify a file path,
+            // whatever else is configured: a driver given as a path, or a DSN
+            // file, makes the driver manager load native code from it.
+            if let Some(connection_string) =
+                params.parameters.get("connection_string").expose().ok()
+                && names_a_file(connection_string)
+            {
+                return Err(Error::DirectDriverNotPermitted {}.into());
+            }
+
+            let sql_check;
             let (dialect, engine): (
                 Result<Option<Arc<dyn Dialect + Send + Sync>>>,
                 Option<String>,
             ) = if let Some(sql_dialect) = params.parameters.get("sql_dialect").expose().ok() {
                 let engine = sql_dialect.to_string();
+                sql_check = ODBCProfile::from(sql_dialect).sql_check();
                 let sql_dialect = SQLDialectParam::new(sql_dialect);
                 (sql_dialect.try_into(), Some(engine))
             } else {
@@ -300,20 +391,17 @@ impl DataConnectorFactory for ODBCFactory {
                     .find(|s| s.starts_with("driver="))
                     .context(NoDriverSpecifiedSnafu)?;
 
-                // explicitly check if the user has tried to specify a file path
-                if driver_is_file(driver) {
-                    return Err(Error::DirectDriverNotPermitted {}.into());
-                }
-
                 let profile = ODBCProfile::from(driver);
                 let engine = profile.engine().map(str::to_string);
+                sql_check = profile.sql_check();
                 (Ok(profile.into()), engine)
             };
             let dialect = dialect?;
 
             let pool: Arc<ODBCDbConnectionPool> = Arc::new(
                 ODBCPool::new(params.parameters.to_secret_map())
-                    .context(UnableToCreateODBCConnectionPoolSnafu)?,
+                    .context(UnableToCreateODBCConnectionPoolSnafu)?
+                    .with_sql_check(sql_check),
             );
 
             let odbc_factory = ODBCTableFactory::new(pool, dialect)
@@ -377,6 +465,50 @@ mod test {
     use datafusion::logical_expr::cast;
     use datafusion::prelude::col;
     use datafusion::sql::unparser::Unparser;
+
+    #[test]
+    fn databricks_string_literals_read_back_as_their_value() {
+        use util::sql_string_literal::test_support::{
+            UNICODE_QUOTE_LITERALS, assert_string_literals, read_spark,
+        };
+
+        let dialect = databricks_dialect();
+        let unparser = Unparser::new(&dialect);
+        assert_string_literals(
+            |expr| unparser.expr_to_sql(expr).expect("unparse").to_string(),
+            "`c`",
+            UNICODE_QUOTE_LITERALS,
+            read_spark,
+        );
+    }
+
+    /// A Databricks connection unparses a plan with this dialect and checks
+    /// the statement before it sends it, whether `sql_dialect` or the driver
+    /// name selects the profile.
+    #[test]
+    fn databricks_statements_holding_a_variable_reference_are_refused() {
+        use datafusion::logical_expr::LogicalPlan;
+        use util::sql_string_literal::test_support::{
+            assert_no_variable_reference_sent, variable_reference_plans,
+        };
+
+        let dialect = databricks_dialect();
+        for selected_by in ["databricks", "driver={databricks odbc driver}"] {
+            let check = ODBCProfile::from(selected_by)
+                .sql_check()
+                .expect("a Databricks connection checks SQL text");
+            let send = |plan: &LogicalPlan| -> Result<String> {
+                let sql = Unparser::new(&dialect).plan_to_sql(plan)?.to_string();
+                check(&sql)?;
+                Ok(sql)
+            };
+            let (refused, literal) = variable_reference_plans();
+            for plan in &refused {
+                assert_no_variable_reference_sent(send(plan));
+            }
+            send(&literal).expect("a string literal that holds ${ is sent");
+        }
+    }
 
     #[test]
     fn test_athena_dialect_overrides() -> Result<()> {
@@ -445,6 +577,40 @@ mod test {
         );
     }
 
+    /// A `MariaDB` driver (`MariaDB`, `MariaDB Unicode`) gets the `MySQL`
+    /// profile, so a string with a backslash, which `MariaDB` reads as an
+    /// escape, stays local.
+    #[test]
+    fn a_mariadb_driver_gets_the_mysql_profile() {
+        use datafusion::logical_expr::LogicalPlanBuilder;
+        use datafusion::prelude::lit;
+        use datafusion_table_providers::util::supported_functions::contains_unsupported_functions;
+
+        for driver in [
+            "driver={mariadb}",
+            "driver={mariadb unicode}",
+            "driver=mysql",
+        ] {
+            let profile = ODBCProfile::from(driver);
+            assert!(
+                matches!(profile, ODBCProfile::MySql),
+                "{driver}: {profile:?}"
+            );
+            let plan = LogicalPlanBuilder::values(vec![vec![lit("a\\'b")]])
+                .expect("values")
+                .build()
+                .expect("build plan");
+            assert!(
+                contains_unsupported_functions(
+                    &plan,
+                    &function_support_for_engine(profile.engine())
+                )
+                .expect("the support check must not error"),
+                "{driver}: a string with a backslash must stay local"
+            );
+        }
+    }
+
     /// Regression test for #14753 and #14754 on the ODBC route: `SQLite` has
     /// no date, time or interval types, so the `SQLite` profile keeps a
     /// timestamp literal, a date literal and an interval local, while a plain
@@ -488,19 +654,49 @@ mod test {
 
     #[test]
     fn test_odbc_driver_is_file() {
-        std::fs::File::create("something.so").expect("file should be created");
         std::fs::File::create("noextfile").expect("file should be created");
 
-        assert!(!driver_is_file("driver=foo"));
-        assert!(!driver_is_file("driver={mysql}"));
-        assert!(!driver_is_file("driver={microsoft sql server}"));
-        assert!(driver_is_file("driver=./something.so"));
-        assert!(driver_is_file("driver=something.so"));
-        assert!(driver_is_file("driver=noextfile"));
-        assert!(driver_is_file("driver=./noextfile"));
+        for named_driver in [
+            "Driver=foo",
+            "driver={mysql}",
+            "Driver={Microsoft SQL Server}",
+            "DRIVER={PostgreSQL Unicode};Server=localhost;Database=x",
+            "Driver={Amazon Athena ODBC Driver};\nCatalog=AwsDataCatalog;",
+            "DSN=sales;UID=me",
+        ] {
+            assert!(!names_a_file(named_driver), "{named_driver}");
+        }
+        for path in [
+            "driver=./something.so",
+            "driver=something.so",
+            "driver=noextfile",
+            "driver=./noextfile",
+            // Case is kept: a path with capitals is checked as written.
+            "Driver=/opt/Drivers/LibEvil.dylib;",
+            // Braces are the driver manager's quoting, not part of the path.
+            "Driver={/opt/drivers/libevil.so};",
+            "Driver = {C:\\drivers\\evil.dll};",
+            "Server=x; DRIVER=/opt/libevil.so.1",
+            // A DSN file names its driver, and SAVEFILE writes one.
+            "FILEDSN=/tmp/x.dsn;",
+            "Driver={PostgreSQL};SaveFile=/tmp/out.dsn",
+        ] {
+            assert!(names_a_file(path), "{path}");
+        }
 
-        std::fs::remove_file("something.so").expect("file should be deleted");
         std::fs::remove_file("noextfile").expect("file should be deleted");
+    }
+
+    #[test]
+    fn connection_string_attributes_follow_odbc_quoting() {
+        assert_eq!(
+            connection_string_attributes("Driver={a;b}}c}; Server = x ;PWD={p;w}"),
+            vec![
+                ("driver".to_string(), "a;b}c".to_string()),
+                ("server".to_string(), "x".to_string()),
+                ("pwd".to_string(), "p;w".to_string()),
+            ]
+        );
     }
 
     /// Regression test for #16082: TPC-H Q11 and Q17, planned by the runtime's

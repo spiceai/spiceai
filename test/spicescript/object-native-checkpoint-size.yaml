@@ -1,0 +1,90 @@
+name: object-native-checkpoint-size
+duration: 37s
+description: >
+  An object-native Cayenne table's log checkpoint stays proportional to the
+  table's live files while compaction keeps minting snapshots. A table holds
+  settled files (at least the target file size, so no compaction rewrites them
+  again) and a stream of small appends; each compaction pass merges some small
+  files into a new snapshot that carries every other file forward. Once the
+  data-file retention has passed, the snapshots those passes replaced no
+  longer count in the checkpoint: their rows for carried files go with them,
+  as their retired files' rows already do. Without that, a checkpoint holds a
+  row (with its statistics) per file per snapshot ever minted, and grows
+  without bound until its upload fails. The table answers the same rows
+  before and after a restart, which reads its state from that checkpoint.
+
+sources:
+  # The state location: a local directory, the same object-store interface as
+  # a remote store, which `assert-objects` reads.
+  st: { kind: files }
+
+variants:
+  # The data-file retention is an hour; 20 s here so the sweep runs within the
+  # script.
+  object-native:
+    env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-checkpoint-size
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.st.path}/state/' }
+  datasets:
+    - from: sink:events
+      name: events
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        params:
+          # Every append is a data file (no inline storage), compaction runs
+          # every 500 ms, and a 1 MB target makes each pass merge about 100 KB
+          # of small files and leave files of 1 MB or more settled.
+          cayenne_inline_max_rows: '0'
+          cayenne_compaction_background_interval_ms: '500'
+          cayenne_target_file_size_mb: '1'
+
+defaults:
+  compare-variants: false
+
+steps:
+  - start: {}
+  # The sink's first write gives it its schema.
+  - flight-put:
+      dataset: events
+      columns: [{ id: Int64 }, { name: Utf8 }]
+      rows: [[0, zero]]
+  # Ten settled files of 60,000 rows of random text each, over 1 MB apiece.
+  - spice-exec: INSERT INTO events SELECT value + ${i} * 1000000, uuid() || uuid() FROM generate_series(1, 60000)
+    times: 10
+  # Small appends: compaction passes merge them, each into a new snapshot that
+  # carries the settled files.
+  - spice-exec: INSERT INTO events VALUES (${i}, 'row ${i}')
+    times: 400
+  - query: SELECT count(*) AS n, sum(id) AS s FROM events
+    expect: { rows: [['600401', '3318000380200']] }
+
+  # Past the retention, so every snapshot the passes replaced is due, then
+  # appends until the log checkpoints again.
+  - sleep: 25s
+  - spice-exec: INSERT INTO events VALUES (1000000000 + ${i}, 'late ${i}')
+    times: 80
+  - query: SELECT count(*) AS n, sum(id) AS s FROM events
+    expect: { rows: [['600481', '3398000383440']] }
+
+  # The newest checkpoint holds the live files and those replaced within the
+  # retention, not a copy of the settled files per snapshot ever minted.
+  - assert-objects:
+      source: st
+      prefix: state/
+      contains: /checkpoints/0
+      last-max-bytes: 120000
+    eventually: 30s
+
+  # The state the checkpoint holds serves the same rows after a restart.
+  - restart: {}
+  - query: SELECT count(*) AS n, sum(id) AS s FROM events
+    expect: { rows: [['600481', '3398000383440']] }

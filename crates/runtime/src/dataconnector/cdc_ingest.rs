@@ -35,7 +35,9 @@ use data_components::debezium::avro::AvroDecodeOptions;
 use data_components::debezium::decode::{self, CdcFormat};
 use datafusion::{
     catalog::Session,
-    common::{Constraint, Constraints, DFSchema, project_schema},
+    common::{
+        Constraint, Constraints, DFSchema, ResolvedTableReference, TableReference, project_schema,
+    },
     datasource::{TableProvider, TableType},
     error::Result as DataFusionResult,
     logical_expr::Expr,
@@ -43,12 +45,11 @@ use datafusion::{
 };
 use futures::StreamExt;
 use snafu::prelude::*;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::Instant;
 
-use crate::component::dataset::{
-    DatasetSpec,
-    acceleration::{Engine, RefreshMode},
-};
+use crate::component::dataset::{DatasetSpec, acceleration::RefreshMode};
+use crate::datafusion::{SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA};
 use data_connector_api::federated::FederatedTableProvider;
 
 use super::{
@@ -189,39 +190,72 @@ impl CdcIngestHandle {
     }
 }
 
-/// Process-wide registry of CDC ingest push targets, keyed by dataset name
-/// (as used in `/v1/datasets/{name}/cdc`).
-static REGISTRY: std::sync::LazyLock<DashMap<String, CdcIngestHandle>> =
+/// Process-wide registry of CDC ingest push targets, keyed by each dataset's
+/// resolved table reference.
+static REGISTRY: std::sync::LazyLock<DashMap<ResolvedTableReference, CdcIngestHandle>> =
     std::sync::LazyLock::new(DashMap::new);
+
+/// Wakes the pushes that wait for a change stream to start each time a push
+/// target is registered.
+static REGISTERED: Notify = Notify::const_new();
+
+/// What a push does when no change stream is registered for its dataset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnNotRegistered {
+    /// Fail at once with [`Error::NotRegistered`].
+    Fail,
+    /// Wait, within the push's time budget, for the dataset's change stream
+    /// to start, and fail with [`Error::ChannelClosed`] if it does not. For a
+    /// dataset this instance writes: after it takes over a shared
+    /// acceleration, its change stream starts only once the dataset reloads.
+    Wait,
+}
+
+/// Resolves a dataset name the way SQL does: `orders`, `public.orders` and
+/// `spice.public.orders` name one dataset, and `archive.orders` another.
+#[must_use]
+pub fn registry_key(dataset_name: &str) -> ResolvedTableReference {
+    TableReference::parse_str(dataset_name).resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA)
+}
 
 /// Look up a registered CDC ingest handle by dataset name.
 #[must_use]
 pub fn lookup(dataset_name: &str) -> Option<CdcIngestHandle> {
-    REGISTRY.get(dataset_name).map(|e| e.value().clone())
+    REGISTRY
+        .get(&registry_key(dataset_name))
+        .map(|e| e.value().clone())
 }
 
 fn register_handle(dataset_name: &str, handle: CdcIngestHandle) {
-    // Register under the full table reference and the bare table name so HTTP
-    // paths can use either `orders` or a catalog-qualified form.
-    REGISTRY.insert(dataset_name.to_string(), handle.clone());
-    if let Some(bare) = dataset_name.rsplit('.').next()
-        && bare != dataset_name
-    {
-        REGISTRY.insert(bare.to_string(), handle);
+    REGISTRY.insert(registry_key(dataset_name), handle);
+    REGISTERED.notify_waiters();
+}
+
+/// The push target registered for `dataset_name`, waiting until `deadline` for
+/// one to be registered.
+async fn lookup_by(dataset_name: &str, deadline: Instant) -> Option<CdcIngestHandle> {
+    loop {
+        // Enabled before the lookup, so a registration between the lookup and
+        // the wait still wakes it.
+        let mut registered = std::pin::pin!(REGISTERED.notified());
+        registered.as_mut().enable();
+        if let Some(handle) = lookup(dataset_name) {
+            return Some(handle);
+        }
+        if tokio::time::timeout_at(deadline, registered).await.is_err() {
+            return None;
+        }
     }
 }
 
-/// Remove this dataset's registry entries, but only where the stored handle is
+/// Remove this dataset's registry entry, but only where the stored handle is
 /// still the one `tx` belongs to. On hot reload the replacement stream registers
 /// before the outgoing one finishes draining, so an unconditional remove-by-name
 /// would delete the *new* handle and 404 a healthy dataset.
 fn unregister_handle_owned(dataset_name: &str, tx: &mpsc::Sender<IngestWork>) {
-    REGISTRY.remove_if(dataset_name, |_, handle| handle.tx.same_channel(tx));
-    if let Some(bare) = dataset_name.rsplit('.').next()
-        && bare != dataset_name
-    {
-        REGISTRY.remove_if(bare, |_, handle| handle.tx.same_channel(tx));
-    }
+    REGISTRY.remove_if(&registry_key(dataset_name), |_, handle| {
+        handle.tx.same_channel(tx)
+    });
 }
 
 /// Unregisters on drop, so the entry cannot outlive the stream that owns it —
@@ -238,14 +272,47 @@ impl Drop for RegistryGuard {
     }
 }
 
+/// Registers a push target for `dataset_name` whose changes nothing applies, so a test
+/// outside this crate can drive the HTTP handler against it. Unregisters on drop.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[must_use]
+pub fn register_test_handle(
+    dataset_name: &str,
+    schema: SchemaRef,
+    primary_keys: Vec<String>,
+) -> TestHandle {
+    let (tx, rx) = mpsc::channel(1);
+    register_handle(
+        dataset_name,
+        CdcIngestHandle {
+            schema,
+            primary_keys,
+            schema_registry_url: None,
+            avro_schema_json: None,
+            tx: tx.clone(),
+        },
+    );
+    TestHandle {
+        _registration: RegistryGuard {
+            dataset_name: dataset_name.to_string(),
+            tx,
+        },
+        _rx: rx,
+    }
+}
+
+/// A push target from [`register_test_handle`]; unregisters on drop.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct TestHandle {
+    _registration: RegistryGuard,
+    _rx: mpsc::Receiver<IngestWork>,
+}
+
 #[cfg(test)]
 fn unregister_handle(dataset_name: &str) {
-    REGISTRY.remove(dataset_name);
-    if let Some(bare) = dataset_name.rsplit('.').next()
-        && bare != dataset_name
-    {
-        REGISTRY.remove(bare);
-    }
+    REGISTRY.remove(&registry_key(dataset_name));
 }
 
 /// Commit hook that acks the HTTP caller after the change batch is applied.
@@ -268,6 +335,11 @@ impl<T> MutexOption<T> {
 
 #[async_trait]
 impl CommitChange for IngestCommitter {
+    /// A dropped change is reported to the HTTP caller that posted it.
+    fn redelivered_when_dropped(&self) -> bool {
+        true
+    }
+
     async fn commit(&self) -> std::result::Result<(), CommitError> {
         if let Some(tx) = self.result_tx.take() {
             let _ = tx.send(Ok(()));
@@ -409,11 +481,10 @@ impl DataConnector for CdcIngest {
             .unwrap_or_default();
 
         ensure!(
-            !primary_keys.is_empty()
-                || matches!(acceleration.engine.to_unpartitioned(), Engine::Arrow),
+            !primary_keys.is_empty(),
             super::InvalidConfigurationNoSourceSnafu {
                 dataconnector: "cdc",
-                message: "The CDC ingest connector requires acceleration.primary_key (except for the Arrow engine). Configure primary_key so UPDATE and DELETE events can be applied",
+                message: "The CDC ingest connector requires `acceleration.primary_key`, so that UPDATE and DELETE events can be applied to the rows they change. Set `acceleration.primary_key` on the dataset. For details, visit: https://spiceai.org/docs/features/cdc",
                 connector_component: ConnectorComponent::from(dataset),
             }
         );
@@ -424,7 +495,7 @@ impl DataConnector for CdcIngest {
             schema,
             primary_keys,
             constraints,
-            dataset_name: dataset.name.to_string(),
+            dataset_name: dataset.name.to_quoted_string(),
             schema_registry_url: self.schema_registry_url.clone(),
             avro_schema_json: self.avro_schema_json.clone(),
         }))
@@ -569,16 +640,30 @@ impl TableProvider for CdcIngestTable {
     }
 }
 
-/// Public helper used by the HTTP layer.
+/// Public helper used by the HTTP layer. One time budget bounds the wait for
+/// the change stream that `on_not_registered` allows together with the wait
+/// for capacity and the apply.
 pub async fn ingest_http_body(
     dataset_name: &str,
     content_type: Option<&str>,
     body: &[u8],
     avro_schema_header: Option<String>,
+    on_not_registered: OnNotRegistered,
 ) -> Result<usize> {
-    let handle = lookup(dataset_name).context(NotRegisteredSnafu {
-        dataset: dataset_name.to_string(),
-    })?;
+    let deadline = Instant::now() + DEFAULT_APPLY_TIMEOUT;
+    let handle = match on_not_registered {
+        OnNotRegistered::Fail => lookup(dataset_name).context(NotRegisteredSnafu {
+            dataset: dataset_name.to_string(),
+        })?,
+        OnNotRegistered::Wait => {
+            lookup_by(dataset_name, deadline)
+                .await
+                .context(ChannelClosedSnafu {
+                    dataset: dataset_name.to_string(),
+                })?
+        }
+    };
+    let timeout = deadline.saturating_duration_since(Instant::now());
 
     let format = content_type
         .and_then(CdcFormat::from_content_type)
@@ -611,13 +696,7 @@ pub async fn ingest_http_body(
         let first_non_ws = body.iter().find(|b| !b.is_ascii_whitespace());
         if matches!(first_non_ws, Some(&b'{' | &b'[')) {
             return handle
-                .ingest(
-                    dataset_name,
-                    CdcFormat::Json,
-                    body,
-                    None,
-                    DEFAULT_APPLY_TIMEOUT,
-                )
+                .ingest(dataset_name, CdcFormat::Json, body, None, timeout)
                 .await;
         }
         return UnsupportedFormatSnafu {
@@ -627,13 +706,7 @@ pub async fn ingest_http_body(
     }
 
     handle
-        .ingest(
-            dataset_name,
-            format,
-            body,
-            avro_schema_header,
-            DEFAULT_APPLY_TIMEOUT,
-        )
+        .ingest(dataset_name, format, body, avro_schema_header, timeout)
         .await
 }
 
@@ -659,6 +732,30 @@ mod tests {
     use super::*;
     use arrow::datatypes::{DataType, Field, Schema};
     use data_components::cdc::changes_schema;
+
+    /// A posted change an index cannot take is an error reported to its caller, not one
+    /// that stops the stream for every later post.
+    #[test]
+    fn a_posted_change_an_index_cannot_take_is_a_reported_error() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let data = arrow::array::RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(arrow::array::Int64Array::from(vec![1]))],
+        )
+        .expect("batch builds");
+        let (tx, _rx) = oneshot::channel();
+        let envelope = data_components::cdc::ChangeEnvelope::new(
+            Box::new(IngestCommitter {
+                result_tx: MutexOption::new(tx),
+            }),
+            data_components::cdc::wrap_data_as_change_batch(&schema, &data).expect("rows wrap"),
+            false,
+        );
+        assert!(matches!(
+            crate::changes::unapplied(envelope.redelivered_when_dropped(), "index".to_string()),
+            data_components::cdc::StreamError::External(_)
+        ));
+    }
 
     #[tokio::test]
     async fn json_ingest_applies_and_acks() {
@@ -710,25 +807,127 @@ mod tests {
         let _ = changes_schema(&data_schema);
     }
 
-    #[tokio::test]
-    async fn not_registered_returns_error() {
-        let err = ingest_http_body("missing_ds", Some("application/json"), b"{}", None)
-            .await
-            .expect_err("should fail");
-        assert!(matches!(err, Error::NotRegistered { .. }));
+    #[test]
+    fn a_dataset_is_found_only_by_names_that_resolve_to_it() {
+        let handle = |tx| CdcIngestHandle {
+            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+            primary_keys: vec!["id".to_string()],
+            schema_registry_url: None,
+            avro_schema_json: None,
+            tx,
+        };
+        let found = |name: &str, tx: &mpsc::Sender<IngestWork>| {
+            lookup(name).is_some_and(|h| h.tx.same_channel(tx))
+        };
+        let (orders_tx, _orders_rx) = mpsc::channel::<IngestWork>(1);
+        let (archive_tx, _archive_rx) = mpsc::channel::<IngestWork>(1);
+        let (dotted_tx, _dotted_rx) = mpsc::channel::<IngestWork>(1);
+
+        register_handle("archive.route_orders", handle(archive_tx.clone()));
+        let by_table_name = lookup("route_orders").is_some();
+        register_handle("route_orders", handle(orders_tx.clone()));
+        register_handle("\"archive.route_orders\"", handle(dotted_tx.clone()));
+        let results = [
+            found("route_orders", &orders_tx),
+            found("spice.public.route_orders", &orders_tx),
+            found("archive.route_orders", &archive_tx),
+            found("\"archive.route_orders\"", &dotted_tx),
+        ];
+        unregister_handle("route_orders");
+        unregister_handle("archive.route_orders");
+        unregister_handle("\"archive.route_orders\"");
+
+        assert!(!by_table_name);
+        assert_eq!(results, [true; 4]);
     }
 
     #[tokio::test]
-    async fn recursive_avro_schema_header_returns_bad_request() {
-        use axum::{
-            body::Bytes,
-            extract::Path,
-            http::{HeaderMap, HeaderValue, StatusCode, header},
-        };
-        use http_body_util::BodyExt;
+    async fn not_registered_returns_error() {
+        let err = ingest_http_body(
+            "missing_ds",
+            Some("application/json"),
+            b"{}",
+            None,
+            OnNotRegistered::Fail,
+        )
+        .await
+        .expect_err("should fail");
+        assert!(matches!(err, Error::NotRegistered { .. }));
+    }
 
-        let dataset = "test_recursive_avro_schema";
-        let (tx, _rx) = mpsc::channel::<IngestWork>(1);
+    /// A push that arrives before its dataset's change stream starts, as one
+    /// sent to an instance that has just taken a shared acceleration over,
+    /// waits for the stream and is applied once it starts.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_waiting_for_its_change_stream_is_applied_once_it_starts() {
+        let dataset = "test_starting_stream";
+        let body = br#"{"before":null,"after":{"id":1,"name":"a"},"op":"c","ts_ms":1,"source":{}}"#;
+        let push = tokio::spawn(ingest_http_body(
+            dataset,
+            Some("application/json"),
+            body,
+            None,
+            OnNotRegistered::Wait,
+        ));
+        let handle = |tx| CdcIngestHandle {
+            schema: Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, true),
+                Field::new("name", DataType::Utf8, true),
+            ])),
+            primary_keys: vec!["id".to_string()],
+            schema_registry_url: None,
+            avro_schema_json: None,
+            tx,
+        };
+        // The paused clock advances only once every task is idle, so the push
+        // has looked for its stream and is waiting when the sleep ends.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let waited = !push.is_finished();
+
+        // Another dataset's stream starting does not end the wait.
+        let (other_tx, _other_rx) = mpsc::channel::<IngestWork>(1);
+        register_handle("test_other_stream", handle(other_tx));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let waited_past_other = !push.is_finished();
+
+        let (tx, mut rx) = mpsc::channel::<IngestWork>(1);
+        register_handle(dataset, handle(tx));
+        // Bounded, so a push that never reaches the stream fails the test
+        // instead of hanging it.
+        let rows = match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+            Ok(Some(work)) => {
+                let rows = work.batch.record.num_rows();
+                work.result_tx.send(Ok(())).expect("ack");
+                Some(rows)
+            }
+            Ok(None) | Err(_) => None,
+        };
+        let applied = push.await.expect("join");
+        unregister_handle(dataset);
+        unregister_handle("test_other_stream");
+
+        assert!(waited, "the push waits for its change stream");
+        assert!(waited_past_other, "the push waits for its own stream");
+        assert_eq!(rows, Some(1), "the push reaches the change stream");
+        assert_eq!(applied.expect("push applied"), 1);
+    }
+
+    /// The wait for a change stream and the apply share one time budget: a push
+    /// whose stream starts late has only the rest of it for the apply.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_that_waited_for_its_change_stream_has_the_rest_of_its_budget_to_apply() {
+        let dataset = "test_late_stream";
+        let started = Instant::now();
+        let push = tokio::spawn(ingest_http_body(
+            dataset,
+            Some("application/json"),
+            br#"{"before":null,"after":{"id":1},"op":"c","ts_ms":1,"source":{}}"#,
+            None,
+            OnNotRegistered::Wait,
+        ));
+        let waited = DEFAULT_APPLY_TIMEOUT / 3;
+        tokio::time::sleep(waited).await;
+        let (tx, mut rx) = mpsc::channel::<IngestWork>(1);
         register_handle(
             dataset,
             CdcIngestHandle {
@@ -739,45 +938,41 @@ mod tests {
                 tx,
             },
         );
-
-        let schema = r#"{"type": "record", "name": "Envelope", "fields": [
-            {"name": "after", "type": ["null", {"type": "record", "name": "Node", "fields": [
-                {"name": "id", "type": "long"},
-                {"name": "next", "type": ["null", "Node"]}
-            ]}]},
-            {"name": "op", "type": "string"}
-        ]}"#
-        .replace('\n', " ");
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/avro"),
-        );
-        headers.insert(
-            "x-avro-schema",
-            HeaderValue::from_str(&schema).expect("header value"),
-        );
-
-        // A one-byte body: `after` is the null branch and the datum ends there.
-        let response = crate::http::v1::cdc::post(
-            Path(dataset.to_string()),
-            headers,
-            Bytes::from_static(&[0]),
-        )
-        .await;
+        // The change stream takes the push and never acknowledges it.
+        let work = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+        let result = push.await.expect("join");
+        let elapsed = started.elapsed();
         unregister_handle(dataset);
 
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("response body")
-            .to_bytes();
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
-        assert_eq!(
-            body["message"],
-            "Failed to decode CDC body for dataset 'test_recursive_avro_schema': Invalid Avro schema: record 'Node' contains itself, directly or through other types. CDC ingest does not accept recursive Avro schemas; send a schema without self-referencing records"
+        assert!(
+            matches!(work, Ok(Some(_))),
+            "the push reaches the change stream"
+        );
+        assert!(
+            matches!(&result, Err(Error::ApplyTimeout { dataset: d }) if d == dataset),
+            "{result:?}"
+        );
+        assert_eq!(elapsed, DEFAULT_APPLY_TIMEOUT);
+    }
+
+    /// A push whose change stream does not start within its time budget fails
+    /// as a stopped stream, which the HTTP layer answers with a retryable 503.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_whose_change_stream_never_starts_fails_as_stopped() {
+        let started = Instant::now();
+        let err = ingest_http_body(
+            "test_never_started_stream",
+            Some("application/json"),
+            b"{}",
+            None,
+            OnNotRegistered::Wait,
+        )
+        .await
+        .expect_err("no change stream starts");
+        assert_eq!(started.elapsed(), DEFAULT_APPLY_TIMEOUT);
+        assert!(
+            matches!(&err, Error::ChannelClosed { dataset } if dataset == "test_never_started_stream"),
+            "{err:?}"
         );
     }
 }

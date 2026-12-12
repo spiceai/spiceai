@@ -20,11 +20,6 @@ limitations under the License.
 //! It uses file-local row positions tracked via `RoaringBitmap` for efficient
 //! row exclusion during Vortex scans.
 
-// `vortex::arrow::IntoArrowArray::into_arrow_preferred` is deprecated in favour of
-// `execute_arrow(ctx)`; migrating requires threading a Vortex session through the delete path,
-// which is deferred. Use `expect` (not `allow`) so it resurfaces once that migration lands.
-#![expect(deprecated)]
-
 use super::super::vector_io::{DeletionIdentifier, DeletionVectorWriteSpec, DeletionVectorWriter};
 use super::{CayenneDeletionSink, DeleteScanTable, PreparedDeletionCache, PreparedDeletionPublish};
 use crate::provider::Error;
@@ -49,7 +44,8 @@ use std::collections::HashMap;
 use object_store::path::Path as ObjectStorePath;
 use std::sync::{Arc, LazyLock};
 use vortex::VortexSessionDefault;
-use vortex::arrow::IntoArrowArray;
+use vortex::array::VortexSessionExecute;
+use vortex::arrow::ArrowSessionExt;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex_datafusion::DefaultExpressionConvertor;
@@ -58,6 +54,16 @@ use vortex_session::VortexSession;
 
 static MAX_CONCURRENT_FILE_SCANS: LazyLock<usize> =
     LazyLock::new(|| cpu_budget::cpu_budget().cayenne_max_concurrent_file_scans());
+
+/// Export a chunk of a Vortex file read to Arrow.
+fn chunk_to_arrow(
+    vortex_session: &VortexSession,
+    chunk: vortex::array::ArrayRef,
+) -> vortex::error::VortexResult<arrow::array::ArrayRef> {
+    vortex_session
+        .arrow()
+        .execute_arrow(chunk, None, &mut vortex_session.create_execution_ctx())
+}
 
 impl CayenneDeletionSink {
     /// Delete filtered rows using Vortex-native streaming scan with per-file deletion tracking.
@@ -431,7 +437,7 @@ impl CayenneDeletionSink {
 
             // The chunk contains row indices as U64 primitive array
             // Convert Vortex array directly to Arrow array (not RecordBatch)
-            let arrow_array = chunk.into_arrow_preferred().map_err(|e| Error::Vortex {
+            let arrow_array = chunk_to_arrow(vortex_session, chunk).map_err(|e| Error::Vortex {
                 operation: "convert vortex chunk to arrow array",
                 table: table_name.clone(),
                 source: Box::new(e),
@@ -637,7 +643,7 @@ impl CayenneDeletionSink {
                 table: table_name.clone(),
                 source: Box::new(e),
             })?;
-            let arrow_array = chunk.into_arrow_preferred().map_err(|e| Error::Vortex {
+            let arrow_array = chunk_to_arrow(vortex_session, chunk).map_err(|e| Error::Vortex {
                 operation: "convert vortex chunk to arrow for filtered deletion",
                 table: table_name.clone(),
                 source: Box::new(e),
@@ -787,7 +793,7 @@ impl CayenneDeletionSink {
                 source: Box::new(e),
             })?;
 
-            let arrow_array = chunk.into_arrow_preferred().map_err(|e| Error::Vortex {
+            let arrow_array = chunk_to_arrow(vortex_session, chunk).map_err(|e| Error::Vortex {
                 operation: "convert vortex chunk to arrow for key-match",
                 table: table_name.clone(),
                 source: Box::new(e),
@@ -933,11 +939,12 @@ impl CayenneDeletionSink {
                 table: table_name.clone(),
                 source: Box::new(e),
             })?;
-            let arrow_array = chunk.into_arrow_preferred().map_err(|e| Error::Vortex {
-                operation: "convert vortex chunk to arrow for position read-back",
-                table: table_name.clone(),
-                source: Box::new(e),
-            })?;
+            let arrow_array =
+                chunk_to_arrow(&vortex_session, chunk).map_err(|e| Error::Vortex {
+                    operation: "convert vortex chunk to arrow for position read-back",
+                    table: table_name.clone(),
+                    source: Box::new(e),
+                })?;
             if arrow_array.is_empty() {
                 continue;
             }
@@ -1021,8 +1028,13 @@ impl CayenneDeletionSink {
             Vec::new()
         };
         let delete_files = prepared.delete_files().to_vec();
-        if replaced.is_empty() {
-            self.catalog.add_delete_files(delete_files).await?;
+        prepared.catalog_commit_started(
+            &self.catalog,
+            &self.table_metadata.table_id,
+            self.publication_outcome_unknown.as_ref(),
+        );
+        let committed = if replaced.is_empty() {
+            self.catalog.add_delete_files(delete_files).await
         } else {
             self.catalog
                 .commit_delete_files_with_inlined_rewrite(
@@ -1035,8 +1047,12 @@ impl CayenneDeletionSink {
                         .map(|row| row.delete_file_id.clone())
                         .collect(),
                 )
-                .await?;
+                .await
+        };
+        if committed.is_err() {
+            prepared.catalog_commit_returned_error();
         }
+        committed?;
         prepared.mark_catalog_committed();
         let deleted = prepared.deleted_count();
         prepared.publish()?;
@@ -1171,6 +1187,7 @@ impl CayenneDeletionSink {
                 },
             )?,
             cleanup_armed: true,
+            commit_in_flight: None,
             scan_input_version: self.scan_input_version.as_ref().map(Arc::clone),
             storage: self.dataset_storage.clone(),
         };

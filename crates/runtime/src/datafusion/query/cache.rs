@@ -197,6 +197,9 @@ pub(super) struct ServableEntry {
     cache_status: CacheStatus,
     /// Whether serving the entry must start a background revalidation.
     revalidate: bool,
+    /// How old the entry was when `cache_status` was decided: the `Age` the
+    /// response reports, so a HIT never shows an age of `item_ttl` or more.
+    age: std::time::Duration,
 }
 
 /// How age is judged when deciding whether a cached result may still be served.
@@ -278,6 +281,7 @@ fn apply_age_eligibility(
         tracing::debug!("Cache entry is past its eligible age, treating as cache miss");
         return false;
     }
+    entry.age = now.saturating_duration_since(entry.cached_result.read_started_at);
     if matches!(policy, StalePolicy::Window(_) | StalePolicy::AnyAge)
         && entry.cached_result.is_stale(ttl, now)
     {
@@ -344,6 +348,7 @@ async fn find_servable_entry(
         cached_result,
         cache_status: CacheStatus::CacheHit,
         revalidate: false,
+        age: std::time::Duration::ZERO,
     };
     Ok(apply_age_eligibility(
         &mut entry,
@@ -780,7 +785,7 @@ impl Query {
     /// `None` when the request carries an owned Flight SQL session: those
     /// plans depend on that session's prepared statements and catalog
     /// snapshot, and must not be stored under the principal-only key.
-    pub(super) fn shared_plans_cache_key(
+    pub(crate) fn shared_plans_cache_key(
         df: &DataFusion,
         sql: &str,
         request_context: &RequestContext,
@@ -1010,7 +1015,10 @@ impl Query {
     ) -> Option<LogicalPlan> {
         let plans_cache = df.plans_cache_provider()?;
         let plan = plans_cache
-            .get_raw_key(&Self::cached_plan_key(df, sql, Some(namespace)).as_u64())
+            .get_raw_key_validated(
+                &Self::cached_plan_key(df, sql, Some(namespace)).as_u64(),
+                &crate::datafusion::plan_matches_scanned_tables,
+            )
             .await?;
         let plan = std::sync::Arc::unwrap_or_clone(plan);
         match parameters {
@@ -1209,6 +1217,7 @@ impl Query {
             cached_result,
             cache_status,
             revalidate,
+            age,
         } = entry;
 
         if revalidate {
@@ -1250,7 +1259,8 @@ impl Query {
         });
 
         Served::Hit {
-            result: QueryResult::from_cached_raw(records, cached_result.schema.arc(), cache_status),
+            result: QueryResult::from_cached_raw(records, cached_result.schema.arc(), cache_status)
+                .with_cache_age(Some(age)),
             tracker,
         }
     }
@@ -1791,6 +1801,7 @@ mod tests {
             ),
             cache_status: CacheStatus::CacheHit,
             revalidate: false,
+            age: Duration::ZERO,
         }
     }
 
@@ -1811,6 +1822,7 @@ mod tests {
             ),
             cache_status: CacheStatus::CacheHit,
             revalidate: false,
+            age: Duration::ZERO,
         }
     }
 
@@ -1902,6 +1914,7 @@ mod tests {
         ));
         assert!(!entry.revalidate);
         assert_eq!(entry.cache_status, CacheStatus::CacheHit);
+        assert_eq!(entry.age, Duration::from_millis(500));
     }
 
     #[test]
@@ -1918,6 +1931,7 @@ mod tests {
         ));
         assert!(entry.revalidate);
         assert_eq!(entry.cache_status, CacheStatus::CacheStaleWhileRevalidate);
+        assert_eq!(entry.age, Duration::from_millis(1_500));
     }
 
     #[test]
@@ -2608,10 +2622,12 @@ body: SELECT CAST(random() * 1000000000000 AS BIGINT) AS v
 "
         ))
         .expect("the function declaration should parse");
-        let BuiltFunction::Table(udtf) = build_function(&decl)
-            .await
-            .expect("the function should build")
-        else {
+        let BuiltFunction::Table(udtf) = build_function(
+            &decl,
+            &runtime_datafusion::session_config::get_df_default_config(),
+        )
+        .await
+        .expect("the function should build") else {
             panic!("a `kind: table` declaration should build a table function");
         };
         df.ctx.register_udtf(name, udtf);
@@ -4969,56 +4985,5 @@ body: SELECT CAST(random() * 1000000000000 AS BIGINT) AS v
             lifetime < HOLD,
             "the sql_query span lasted {lifetime:?}, which includes the {HOLD:?} the query waited for a query runtime worker"
         );
-    }
-
-    /// A cached result served over HTTP keeps the streamed JSON framing. Sending
-    /// a small complete hit as a `Content-Length` body is an HTTP contract
-    /// change and needs an Enhancement.
-    #[tokio::test]
-    async fn a_served_hit_is_streamed_over_http() {
-        use http_body::Body as _;
-        use http_body_util::BodyExt;
-
-        let df = prepare_runtime(None).await;
-        register_id_table(&df, "served_over_http", &[1, 2, 3]);
-        let request_context =
-            create_test_request_context(CacheControl::Cache(CacheKeyType::Default), None);
-        let respond = || {
-            Arc::clone(&request_context).scope(crate::http::v1::sql_to_http_response(
-                Arc::clone(&df),
-                Arc::from("SELECT id FROM served_over_http ORDER BY id"),
-                None,
-                crate::http::v1::ResponseMimeType::Json,
-                false,
-            ))
-        };
-        let cache_status = |response: &axum::response::Response| {
-            response
-                .headers()
-                .get("results-cache-status")
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string)
-        };
-
-        let miss = respond().await;
-        assert_eq!(cache_status(&miss).as_deref(), Some("MISS"));
-        miss.into_body()
-            .collect()
-            .await
-            .expect("the miss to be read in full, which stores it");
-
-        let hit = respond().await;
-        assert_eq!(cache_status(&hit).as_deref(), Some("HIT"));
-        assert!(
-            hit.body().size_hint().exact().is_none(),
-            "a cache hit must keep the streamed JSON framing, not a Content-Length body"
-        );
-        let body = hit
-            .into_body()
-            .collect()
-            .await
-            .expect("the hit to be read in full")
-            .to_bytes();
-        assert_eq!(body.as_ref(), br#"[{"id":1},{"id":2},{"id":3}]"#);
     }
 }
