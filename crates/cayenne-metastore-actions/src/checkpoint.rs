@@ -23,6 +23,7 @@ pub fn state_as_record(s: &TableState, table_id: &str) -> Record {
         vortex_config_json: s.vortex_config_json.clone(),
         current_snapshot_id: s.current_snapshot_id.clone(),
         seq: s.seq,
+        snapshot_departures: s.snapshot_departures,
     }))];
     // Before any file, whose partition values are checked against it.
     if let Some(fields) = &s.partition_spec {
@@ -46,18 +47,26 @@ pub fn state_as_record(s: &TableState, table_id: &str) -> Record {
             upsert: false,
         })));
     }
-    for stat in s.file_stats.values() {
-        actions.push(Action::new(Kind::SetFileStats(p::SetFileStats {
-            table_id: t(),
-            stat: Some((**stat).clone()),
-        })));
-    }
     for (snapshot, seq) in &s.groups {
         actions.push(Action::new(Kind::SetGroup(p::SetGroup {
             table_id: t(),
             snapshot_id: snapshot.clone(),
             seq: *seq,
         })));
+    }
+    // After the groups: statistics are kept for live snapshots and ones with
+    // rows only.
+    for stat in s.file_stats.values() {
+        actions.push(Action::new(Kind::SetFileStats(p::SetFileStats {
+            table_id: t(),
+            stat: Some((**stat).clone()),
+        })));
+    }
+    // After the live snapshots, which they may not name.
+    for (snapshot, delta) in &s.replaced {
+        actions.push(Action::new(Kind::SetSnapshotDelta(
+            delta.to_proto(table_id, snapshot),
+        )));
     }
     actions.push(Action::new(Kind::AddDeleteFiles(p::AddDeleteFiles {
         table_id: t(),

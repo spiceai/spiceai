@@ -914,8 +914,8 @@ async fn dynamic_filter_batch_probes_the_lookup_index() {
 /// zero rows even though no per-file access-plan provider is needed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn indexed_miss_has_zero_scan_and_join_statistics() {
+    use datafusion::logical_expr::{ident, lit};
     use datafusion::physical_plan::{StatisticsArgs, StatisticsContext, collect, displayable};
-    use datafusion::prelude::{col, lit};
     use datafusion_common::stats::Precision;
 
     const TABLE: &str = "svc_indexed_miss_stats";
@@ -930,8 +930,8 @@ async fn indexed_miss_has_zero_scan_and_join_statistics() {
     ctx.register_table(TABLE, Arc::clone(&indexed) as Arc<dyn TableProvider>)
         .expect("register indexed table");
     let filters = vec![
-        col("\"TenantId\"").eq(lit(MISSING_ACCOUNT)),
-        col("\"ServiceId\"").eq(lit(MISSING_APPLICATION)),
+        ident("TenantId").eq(lit(MISSING_ACCOUNT)),
+        ident("ServiceId").eq(lit(MISSING_APPLICATION)),
     ];
     let before = counters(&indexed);
     let scan = indexed

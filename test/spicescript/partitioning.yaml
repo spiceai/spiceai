@@ -1,14 +1,15 @@
 name: partitioning
-duration: 11s
+duration: 23s
 tags: [long]
 description: >
   Partitioned accelerations answer as PostgreSQL does, and scan less for a
   filter on the partition expression: Cayenne partitioned by bucket, by two
-  expressions, by a key with NULLs and by date_part, in child tables (SQLite
-  metastore) and in one table whose files record their key (object-native
-  metastore), and Cayenne unpartitioned (file pruning by statistics). A
-  refresh_sql may use bucket(), and a full refresh that narrows removes the
-  rows it no longer reads.
+  expressions, by a key with NULLs and by date_part (written as date_part or
+  as its MONTH() shorthand, which a Spicepod function named month replaces),
+  in child tables (SQLite metastore) and in one table whose files record their
+  key (object-native metastore), and Cayenne unpartitioned (file pruning by
+  statistics). A refresh_sql may use bucket(), and a full refresh that narrows
+  removes the rows it no longer reads.
 
 sources:
   src: { kind: postgres }
@@ -18,6 +19,18 @@ variants:
   cayenne-multi: { datasets: { t: { acceleration: { partition_by: ['bucket(3, id)', 'bucket(2, score)'] } } } }
   cayenne-name: { datasets: { t: { acceleration: { partition_by: ['bucket(3, name)'] } } } }
   cayenne-date: { datasets: { t: { acceleration: { partition_by: ["date_part('month', order_date)"] } } } }
+  cayenne-month: { datasets: { t: { acceleration: { partition_by: ['MONTH(order_date)'] } } } }
+  # A Spicepod function named `month` keeps its call: four quarter partitions.
+  cayenne-user-month:
+    datasets: { t: { acceleration: { partition_by: ['month(order_date)'] } } }
+    spicepod:
+      runtime: { functions: { enabled: true } }
+      functions:
+        - name: month
+          from: sql
+          volatility: immutable
+          signature: { args: [{ name: d, type: date32 }], returns: int32 }
+          body: CAST(date_part('quarter', d) AS INT)
   cayenne-plain: {}
   # The spicepod as written, with the prototype object-native Cayenne metastore.
   object-native: object-native
@@ -37,6 +50,9 @@ variants:
     spicepod: *object-native
   object-native-date:
     datasets: { t: { acceleration: { partition_by: ["date_part('month', order_date)"] } } }
+    spicepod: *object-native
+  object-native-month:
+    datasets: { t: { acceleration: { partition_by: [{ m: 'Month(order_date)' }] } } }
     spicepod: *object-native
 
 spicepod:

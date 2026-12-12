@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use crate::cayenne_harvest::{CayenneHarvestOptions, harvest_cayenne_vnext};
 use crate::corpus::{
     ChunkWriter, DEFAULT_FRAME_BATCH_SIZE, HarvestRecord, deterministic_trace_id,
     sanitize_source_slug, update_queries_manifest,
@@ -64,6 +65,8 @@ pub struct HarvestConfig {
     pub spice_sql_api_key: Option<String>,
     pub local_logs_dir: Option<PathBuf>,
     pub local_source_name: String,
+    pub cayenne_options: Option<CayenneHarvestOptions>,
+    pub cayenne_source_name: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -141,9 +144,16 @@ pub async fn run_harvest(cfg: &HarvestConfig) -> Result<()> {
                     anyhow::bail!("Source 'local-files' requires --local-logs <dir>");
                 }
             }
+            "cayenne-vnext" => {
+                if cfg.cayenne_options.is_none() {
+                    anyhow::bail!(
+                        "Source 'cayenne-vnext' requires --cayenne-state-location <s3://bucket/prefix|file:///path|/path>"
+                    );
+                }
+            }
             other => {
                 anyhow::bail!(
-                    "Unknown harvest source '{other}'. Supported: github-actions, github-artifacts, spice-sql, local-files"
+                    "Unknown harvest source '{other}'. Supported: github-actions, github-artifacts, spice-sql, local-files, cayenne-vnext"
                 );
             }
         }
@@ -259,6 +269,23 @@ pub async fn run_harvest(cfg: &HarvestConfig) -> Result<()> {
                     chunk_bytes,
                 )?;
                 let out = harvest_local_files(dir, cfg, remaining_budget, &mut writer);
+                let finish_res = writer.finish();
+                total_harvested_raw += writer.total_raw_bytes();
+                merge_stats(&writer, &mut all_services, &mut all_tokens, &mut all_traces);
+                out.and(finish_res)
+            }
+            "cayenne-vnext" => {
+                let opts = cfg.cayenne_options.as_ref().context(
+                    "Source 'cayenne-vnext' requires --cayenne-state-location <s3://bucket/prefix|file:///path|/path>",
+                )?;
+                let mut writer = ChunkWriter::new(
+                    &cfg.out_dir,
+                    &cfg.cayenne_source_name,
+                    cfg.frame_batch_size.max(1),
+                    chunk_bytes,
+                )?;
+                let out =
+                    harvest_cayenne_vnext(&cfg.out_dir, opts, remaining_budget, &mut writer).await;
                 let finish_res = writer.finish();
                 total_harvested_raw += writer.total_raw_bytes();
                 merge_stats(&writer, &mut all_services, &mut all_tokens, &mut all_traces);
@@ -1229,14 +1256,14 @@ fn slugify(input: &str) -> String {
     }
 }
 
-fn load_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
+pub(crate) fn load_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
     std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
 
-fn save_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<()> {
+pub(crate) fn save_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     {
         let mut f = std::fs::File::create(&tmp)?;

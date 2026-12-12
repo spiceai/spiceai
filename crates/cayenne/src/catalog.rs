@@ -2031,6 +2031,28 @@ pub trait MetadataCatalog: Send + Sync {
     /// unresolved transaction reserves the table; a later sweep forgets them.
     async fn forget_retired_files(&self, table_id: &str, keys: &[String]) -> CatalogResult<bool>;
 
+    /// The snapshots of `table_id` a committed record took out of the live set
+    /// and the state still keeps, so a query that captured one before can
+    /// resolve its files, each with the generation it was kept under (a
+    /// snapshot made live again and replaced again has a new one); `None` when
+    /// this catalog keeps no such record (the `SQLite` metastore) or cannot
+    /// answer from committed state alone right now, as for
+    /// [`Self::retired_files`]. Wrappers must forward this read.
+    async fn replaced_snapshots(&self, table_id: &str)
+    -> CatalogResult<Option<Vec<(String, u64)>>>;
+
+    /// Forget replaced snapshots of `table_id` that no query reads any more,
+    /// each only while it is still kept under the generation given, with every
+    /// replaced snapshot that resolves through one, in one commit. Returns
+    /// `false` and commits nothing when the catalog keeps no such record or an
+    /// unresolved transaction reserves the table; a later sweep forgets them.
+    /// Wrappers must forward this change.
+    async fn forget_replaced_snapshots(
+        &self,
+        table_id: &str,
+        snapshots: &[(String, u64)],
+    ) -> CatalogResult<bool>;
+
     /// Drop all non-authoritative cached metadata rows for one snapshot that has
     /// left the live set — both its `cayenne_snapshot_file` manifest rows and its
     /// `cayenne_snapshot_file_statistics` stats-cache rows. Coupling the two

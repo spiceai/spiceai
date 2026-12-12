@@ -1,0 +1,135 @@
+name: Build otlp-logs-bench binary and Docker Image
+
+on:
+  push:
+    branches:
+      - trunk
+    paths:
+      - 'tools/otlp-logs-bench/**'
+      - 'Cargo.lock'
+      - '.github/workflows/otlp_logs_bench_build_and_release.yml'
+
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish Docker image to GHCR'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-binary:
+    environment: ci
+    name: Build otlp-logs-bench
+    runs-on: spiceai-dev-runners
+    permissions:
+      contents: read
+      id-token: write  # RustFS credentials
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_GIT_FETCH_WITH_CLI: true
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Get RustFS credentials
+        id: rustfs
+        uses: $/.github/actions/rustfs-credentials
+        with:
+          endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+          duration-seconds: '21600'
+          export-env: 'false'
+
+      - name: Setup Rust
+        uses: $/.github/actions/setup-rust
+
+      - name: Setup cc
+        uses: $/.github/actions/setup-cc
+
+      - name: Set up sccache
+        if: vars.TEST_MINIO_ENDPOINT != ''
+        uses: $/.github/actions/setup-sccache
+        with:
+          minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+          minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
+          minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
+          minio_session_token: ${{ steps.rustfs.outputs.session-token }}
+
+      - name: Build otlp-logs-bench
+        run: cargo build --locked --release -p otlp-logs-bench --features cayenne
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.rustfs.outputs.access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.rustfs.outputs.secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.rustfs.outputs.session-token }}
+
+      - name: Smoke test CLI
+        run: |
+          ./target/release/otlp-logs-bench --help
+          ./target/release/otlp-logs-bench scenario --help
+
+      - name: Upload otlp-logs-bench artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: otlp-logs-bench-linux
+          path: target/release/otlp-logs-bench
+          retention-days: 28
+
+  build-docker:
+    name: Build Docker image
+    needs: build-binary
+    runs-on: ubuntu-24.04
+    environment: ci
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: otlp-logs-bench-linux
+          path: ./build
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+
+      - name: Login to Docker Hub
+        if: github.repository == 'spiceai/spiceai'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
+          DOCKERHUB_OIDC_EXPIREIN: '21600'
+        with:
+          username: ${{ vars.DOCKERHUB_ORGANIZATION }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Copy Dockerfile to build context
+        run: cp tools/otlp-logs-bench/Dockerfile ./build/Dockerfile
+
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./build
+          file: ./build/Dockerfile
+          platforms: linux/amd64
+          push: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true') }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/otlp-logs-bench:${{ github.sha }}
+            ghcr.io/${{ github.repository_owner }}/otlp-logs-bench:latest
+          cache-from: type=gha,scope=otlp-logs-bench
+          cache-to: type=gha,scope=otlp-logs-bench,mode=max

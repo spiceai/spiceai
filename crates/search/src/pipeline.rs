@@ -26,7 +26,7 @@ use datafusion::{
         tokenizer::Token,
     },
 };
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, SortExpr, col, ident, lit};
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, SortExpr, ident, lit};
 use itertools::Itertools;
 use snafu::{ResultExt, Snafu};
 use util::format_datafusion_error;
@@ -144,7 +144,10 @@ impl<A: CandidateAggregation> SearchPipeline<A> {
         limit: usize,
     ) -> std::result::Result<Option<AggregationResult>, Error> {
         let columns: Vec<_> = [
-            primary_keys.iter().map(|c| col(c.clone())).collect(),
+            primary_keys
+                .iter()
+                .map(|c| Expr::Column(c.clone()))
+                .collect(),
             addition_projection,
             vec![ident(SEARCH_SCORE_COLUMN_NAME)],
         ]
@@ -235,7 +238,7 @@ fn construct_logical_plan(
     sort_exprs.extend(
         primary_keys
             .iter()
-            .map(|pk| SortExpr::new(col(pk.clone()), true, true)),
+            .map(|pk| SortExpr::new(Expr::Column(pk.clone()), true, true)),
     );
     scan.project(columns)?
         .sort_with_limit(sort_exprs, limit)?

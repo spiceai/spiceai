@@ -288,7 +288,7 @@ jobs:
               return;
             }
 
-            const rustAffecting = /(^(crates|bin|tools|vendor)\/|\.(rs|snap|proto)$|(^|\/)Cargo\.(toml|lock)$|(^|\/)rust-toolchain(\.toml)?$|(^|\/)\.cargo\/|(^|\/)\.?(clippy|rustfmt)\.toml$|(^|\/)nextest\.toml$|(^|\/)layers\.toml$|^scripts\/(test_)?check_(crate_layers|table_layers|runtime_http_features|rust_gate_paths|module_reachability|fork_patches|bench_mysql_load_nulls|cayenne_data_path_fs)\.py$|^scripts\/cayenne_data_path_fs_allowlist\.json$|^scripts\/(test_)?rust_guard_common\.py$|^scripts\/(test_)?nextest_build_targets\.py$|^docs\/dev\/fork_patches\.md$|^(Makefile|version\.txt)$|^test\/tpc-bench\/(Makefile|mysql-null-spec\.awk)$|^test\/tls\/|^test\/spicepods\/tpch\/sf1\/accelerated\/postgres\[catalog\]\[changes\]\.yaml$|^test\/source_versions\.json$|^\.schema\/spicepod\.schema\.json$)/;
+            const rustAffecting = /(^(crates|bin|tools|vendor)\/|\.(rs|snap|proto)$|(^|\/)Cargo\.(toml|lock)$|(^|\/)rust-toolchain(\.toml)?$|(^|\/)\.cargo\/|(^|\/)\.?(clippy|rustfmt)\.toml$|(^|\/)nextest\.toml$|(^|\/)layers\.toml$|^scripts\/(test_)?check_(crate_layers|table_layers|runtime_http_features|rust_gate_paths|module_reachability|fork_patches|bench_mysql_load_nulls|cayenne_data_path_fs|column_names)\.py$|^scripts\/cayenne_data_path_fs_allowlist\.json$|^scripts\/(test_)?rust_guard_common\.py$|^scripts\/(test_)?nextest_build_targets\.py$|^docs\/dev\/fork_patches\.md$|^(Makefile|version\.txt)$|^test\/tpc-bench\/(Makefile|mysql-null-spec\.awk)$|^test\/tls\/|^test\/spicepods\/tpch\/sf1\/accelerated\/postgres\[catalog\]\[changes\]\.yaml$|^test\/source_versions\.json$|^\.schema\/spicepod\.schema\.json$)/;
             for (const file of files) {
               // A rename off a .rs path changes Rust sources even though the new
               // name doesn't match, so both sides of the rename must be clean.
@@ -397,6 +397,7 @@ jobs:
             const repo = context.repo.repo;
             const headSha = context.payload.pull_request.head.sha;
             const baseSha = context.payload.pull_request.base.sha;
+            const baseRef = context.payload.pull_request.base.ref;
             const maxInheritedMerges = 100;
 
             // 'signoff' matches the hardcoded STATUS_CONTEXT in scripts/signoff.
@@ -410,11 +411,138 @@ jobs:
               return signoff?.state === 'success' ? signoff : undefined;
             }
 
+            // What a successful sign-off's status says it checked, read from its
+            // description. scripts/signoff writes one of two shapes, and to fit 140
+            // characters drops the note, then the elapsed time, then the attribution
+            // (success_status_desc, unverified_status_desc):
+            //   [Signed off by SIGNER — ]SUMMARY[ in Ns][ — NOTE]
+            //   [Signed off by SIGNER ](checks not run, base BASE)[ — NOTE]
+            // SIGNER holds no em dash or parenthesis (status_attribution). The kind
+            // and bases come from the whole SUMMARY or the mark, never from the NOTE,
+            // which may quote any of this wording. A status from before signers' names
+            // were cleaned may hold a parenthesis in SIGNER, which cannot hide a
+            // summary, since an em dash ends SIGNER. A mark that is not where the
+            // second shape puts it cannot be read, and leaves no SUMMARY either.
+            // - 'unverified': it attests without running the checks (`scripts/signoff
+            //   --no-verify`, the honor-system path in docs/dev/ci_signoff.md), and the
+            //   signer vouches for the change against the base it names. After a
+            //   retarget the pull request can hold changes the signer never saw.
+            // - 'skipped': it skipped the Rust checks, finding no Rust-affecting change
+            //   against the bases its SUMMARY names ("no Rust changes vs trunk or
+            //   release/2.4 (lint/test skipped)", SIGNOFF_CHECK_SUMMARY). After a
+            //   retarget, the diff Attestation's own no-Rust check reads is against a
+            //   branch the sign-off never compared, and reaching this step means that
+            //   check did not fast-track the pull request.
+            // - 'ran': its SUMMARY says it ran the Rust checks ("lint+test passed")
+            //   over the whole tree, so its base does not matter.
+            // A sign-off of the first two kinds covers only the bases it names. One
+            // whose bases cannot be read (a truncated description, or an unverified one
+            // from before the status named its base) names none, and a status that
+            // says none of these is 'unknown' and names none either: both fail closed.
+            // An unverified sign-off from then with a note ("Signed off by SIGNER —
+            // NOTE") has the first shape, so its NOTE is read as the SUMMARY: it fails
+            // closed unless the NOTE is a whole summary, and scripts/signoff-batch's
+            // notes ("lint+test passed in batch with #N") are not.
+            const SIGNER = 'Signed off by [^—()]+';
+            const NOT_RUN = new RegExp(`^(?:${SIGNER} )?\\(checks not run, base (\\S+)\\)(?: — |$)`);
+            const NOT_VERIFIED = new RegExp(`^(?:${SIGNER} )?\\(checks not verified locally\\)(?: — |$)`);
+            const SUMMARY = new RegExp(`^(?:Signed off by [^—]+ — )?(.*?)(?: — |$)`, 's');
+            const IN_SECONDS = '(?: in \\d+s)?$';
+            function signedFor(description) {
+              const text = description ?? '';
+              const unverified = NOT_RUN.exec(text);
+              if (unverified) {
+                return { kind: 'unverified', bases: [unverified[1]] };
+              }
+              // Before statuses named a base.
+              if (NOT_VERIFIED.test(text)) {
+                return { kind: 'unverified', bases: [] };
+              }
+              if (/\(checks not /.test(text.split('—', 1)[0])) {
+                return { kind: 'unknown', bases: [] };
+              }
+              const summary = SUMMARY.exec(text)[1];
+              if (/no Rust changes|lint\/test skipped/.test(summary)) {
+                const named = new RegExp(
+                  `^no Rust changes vs (\\S+(?: or \\S+)*) \\(lint/test skipped\\)${IN_SECONDS}`
+                ).exec(summary);
+                if (named) {
+                  return { kind: 'skipped', bases: named[1].split(' or ') };
+                }
+                // A sign-off from before the status named its bases diffed against
+                // trunk alone.
+                if (new RegExp(`^no Rust changes \\(lint/test skipped\\)${IN_SECONDS}`).test(summary)) {
+                  return { kind: 'skipped', bases: ['trunk'] };
+                }
+                return { kind: 'skipped', bases: [] };
+              }
+              if (new RegExp(`^lint\\+test passed${IN_SECONDS}`).test(summary)) {
+                return { kind: 'ran', bases: null };
+              }
+              return { kind: 'unknown', bases: [] };
+            }
+
+            const quoted = (bases) => bases.map((base) => `'${base}'`).join(' or ');
+
+            // Whether the sign-off on `sha` covers the pull request's current base;
+            // fails Attestation when it does not.
+            function coversBase(signoff, sha) {
+              const { kind, bases } = signedFor(signoff.description);
+              if (kind === 'ran') {
+                return true;
+              }
+              if (bases.includes(baseRef)) {
+                core.notice(
+                  kind === 'unverified'
+                    ? `The sign-off on ${sha} attests without running the checks, for ` +
+                      `this pull request's base '${baseRef}'.`
+                    : `The sign-off on ${sha} skipped the Rust checks with no Rust-affecting ` +
+                      `change against ${quoted(bases)}, which includes this pull request's ` +
+                      `base '${baseRef}'.`
+                );
+                return true;
+              }
+              if (kind === 'skipped') {
+                const checked = bases.length > 0
+                  ? `found no Rust-affecting change against ${quoted(bases)}`
+                  : 'does not name the base branches it compared against';
+                core.setFailed(
+                  `The sign-off on ${sha} skipped the Rust checks because it ${checked}, but ` +
+                  `this pull request's base is '${baseRef}', and it changes Rust-affecting ` +
+                  `files against that base (or that could not be checked). Run make signoff ` +
+                  `on the pushed HEAD so it compares against '${baseRef}'. See ` +
+                  `docs/dev/ci_signoff.md.`
+                );
+              } else if (kind === 'unverified') {
+                const signedBase = bases.length > 0
+                  ? `was signed for the base ${quoted(bases)}`
+                  : 'does not name the base branch it was signed for';
+                core.setFailed(
+                  `The sign-off on ${sha} attests without running the checks and ` +
+                  `${signedBase}, but this pull request's base is '${baseRef}', so the ` +
+                  `pull request can hold changes the signer did not vouch for. Sign off ` +
+                  `again on the pushed HEAD: make signoff, or scripts/signoff --no-verify, ` +
+                  `which names the current base. See docs/dev/ci_signoff.md.`
+                );
+              } else {
+                core.setFailed(
+                  `The sign-off on ${sha} does not say whether it ran the checks or which ` +
+                  `base branch it was signed for, so it cannot cover this pull request's ` +
+                  `base '${baseRef}'. Run make signoff on the pushed HEAD. See ` +
+                  `docs/dev/ci_signoff.md.`
+                );
+              }
+              return false;
+            }
+
             const merges = [];
             let currentSha = headSha;
             for (let depth = 0; depth <= maxInheritedMerges; depth += 1) {
               const signoff = await successfulSignoff(currentSha);
               if (signoff) {
+                if (!coversBase(signoff, currentSha)) {
+                  return;
+                }
                 if (merges.length === 0) {
                   core.notice(
                     `Signed off by ${signoff.creator?.login ?? 'unknown'}: ` +

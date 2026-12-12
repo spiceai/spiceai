@@ -383,7 +383,7 @@ the connection fail, as it would posting to `spiced` directly.
 | `assert-log: { contains, lacks, count, clean, allow }` | Check the instance's `spiced.log` with regular expressions; `count: { <pattern>: N \| '>=N' }`. |
 | `assert-files: { contains, lacks, lacks-dirs, unchanged-since }` | Check files under the instance's directory, by path relative to it (files only, not empty directories); `lacks-dirs` checks directories, empty ones included, as `<path>/`; `unchanged-since: <id>` requires every file a `mark-files: <id>` recorded to still be there with the same contents (files added since are allowed). |
 | `wipe-instance-dir: { keep }` | Delete everything `spiced` wrote in the instance's directory (`.spice/`, data and metastore files), as if the instance had lost its disk, keeping the spicepod, `spiced.log` and the `keep` paths (relative to the directory, such as a local state location). Refused while `spiced` or an executor runs; put `stop` or `kill-spiced` before it. |
-| `assert-objects: { source, prefix, contains, min, max }` | Require objects under a prefix of an object store or files source; `contains` counts only keys containing that text. `min` defaults to 1, or to 0 when `max` is given (`max: 0` requires none). |
+| `assert-objects: { source, prefix, contains, min, max, last-max-bytes }` | Require objects under a prefix of an object store or files source; `contains` counts only keys containing that text. `min` defaults to 1, or to 0 when `max` is given (`max: 0` requires none). `last-max-bytes` also requires the last matching key in key order to be at most that many bytes: the newest of objects named by a zero-padded number, such as a Cayenne log's `checkpoints/<commit>`. |
 | `sample-objects: { source, prefix, contains, every, for, max-objects, max-bytes }` | Sample the count and total bytes of the objects under a prefix every `every` for `for` (at least six samples), as a series printed with the step. Fails when a sample is over `max-objects` or `max-bytes`, or when the series trends upward: the peak of its last third is more than a quarter (and at least one) above the peak of its middle third. Pair it with a `background` writer for a fixed-rate run. |
 | `mark-metrics: <id>` | Keep a `/metrics` scrape for a later `wait-metric … since:`. `spiced` allows 100 scrapes a minute, and `wait-metric` scrapes every 50 ms, so one that waits more than about 5 s uses them up. A scrape `spiced` refuses (`429`) waits out `Retry-After` and scrapes again, for up to 90 s, even past a shorter `timeout:`; any other failure status fails the step rather than reading as a scrape with no series. |
 | `mark-files: <id>` or `{ id, matching }` | Record the size and contents of every file under the instance's directory (but `spicepod.yaml` and `spiced.log`), or of those whose relative path matches a `matching` pattern, for a later `assert-files: { unchanged-since: <id> }`. Fails when it records nothing. |
@@ -983,15 +983,18 @@ Spice's own readers. For example:
       table: orders
       rows: 2000000
       seed: 7
-      primary-key: o_id
+      primary-key: OrderId
       columns:                                     # a list: the table keeps this order
-        - { name: o_id,   sequence: 1 }
+        - { name: OrderId, sequence: 1 }
         - { name: cust,   int: [1, 50000] }
         - { name: status, choice: [O, F, P] }
         - { name: total,  decimal: { range: [0, 10000], scale: 2 }, nulls: 0.01 }
         - { name: placed, timestamp: ['2024-01-01', '2025-01-01'] }
         - { name: note,   text: [5, 40], nulls: 0.1 }
 ```
+
+The generator quotes column names in each source's dialect (double quotes,
+backticks for MySQL and ClickHouse), so `OrderId` keeps its case.
 
 Kinds: `sequence`, `int`, `bigint`, `float`, `decimal`, `choice`, `text`,
 `bool` (probability of true), `date`, `timestamp`; any column takes `nulls`.

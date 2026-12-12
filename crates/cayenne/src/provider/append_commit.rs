@@ -147,10 +147,13 @@ impl PreparedResolvedAppend {
         prepared.publish_as_protected_snapshot = true;
         // The replacement snapshot and its inline tombstone become durable in
         // the same transaction. Restart must not depend on a later flag update.
+        // The commit and the publish below run under the listing fence taken
+        // above, so nothing is left to activate or flip at the publish.
         if let Some(payload) = prepared.durable_payload.as_mut()
             && let Some(tombstone) = payload.inline_tombstone.as_mut()
         {
             tombstone.published = true;
+            prepared.tombstone_activation = super::on_conflict::TombstoneActivation::Committed;
         }
         let sequence = prepared.snapshot_sequence;
         // Named in the record that makes the snapshot live, so no crash leaves
@@ -161,7 +164,23 @@ impl PreparedResolvedAppend {
             .await
             .map_err(Failure::discard)?;
         let reserved_delta = self.table.reserve_live_rows_delta();
-        commit_metadata(catalog, &mut prepared, &manifest).await?;
+        // Held until the publish below, released if the commit did not happen,
+        // and kept after an unknown outcome (see `hold_tombstone_until_publish`).
+        let held_tombstone = (prepared.tombstone_activation
+            == super::on_conflict::TombstoneActivation::Committed)
+            .then(|| prepared.inlined_delete_id.clone())
+            .flatten();
+        if let Some(inlined_id) = held_tombstone.as_deref() {
+            self.table.hold_tombstone_until_publish(inlined_id);
+        }
+        if let Err(failure) = commit_metadata(catalog, &mut prepared, &manifest).await {
+            if !failure.keep_files
+                && let Some(inlined_id) = held_tombstone.as_deref()
+            {
+                self.table.release_uncommitted_tombstone(inlined_id);
+            }
+            return Err(failure);
+        }
         self.table.uncommitted_files().forget(&self.snapshot_id);
 
         let cas_start = Instant::now();

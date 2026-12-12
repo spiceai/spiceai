@@ -18,7 +18,7 @@ use crate::error::{InvalidFilterSnafu, InvalidValueTypeSnafu, Result};
 use crate::filter::{FieldOperation, FilterExpression, LogicalOperation, MetadataFilter, Operator};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::logical_expr::{Expr, Operator as DFOperator, binary_expr, col, lit};
+use datafusion::logical_expr::{Expr, Operator as DFOperator, binary_expr, ident, lit};
 use datafusion::prelude::{and, or};
 
 use datafusion::scalar::ScalarValue;
@@ -398,7 +398,7 @@ fn convert_simple_filter(map: &HashMap<String, Value>) -> Result<Expr> {
 
     for (field, value) in map {
         expressions.push(binary_expr(
-            col(field),
+            ident(field),
             DFOperator::Eq,
             lit(json_value_to_scalar(value)?),
         ));
@@ -428,7 +428,7 @@ fn convert_field_expressions(map: &HashMap<String, FieldOperation>) -> Result<Ex
 fn convert_field_operation(field: &str, operation: &FieldOperation) -> Result<Vec<Expr>> {
     match operation {
         FieldOperation::Direct(value) => Ok(vec![binary_expr(
-            col(field),
+            ident(field),
             DFOperator::Eq,
             lit(json_value_to_scalar(value)?),
         )]),
@@ -451,32 +451,32 @@ fn convert_field_operation(field: &str, operation: &FieldOperation) -> Result<Ve
 fn convert_operator_expression(field: &str, operator: Operator, value: &Value) -> Result<Expr> {
     match operator {
         Operator::Eq => Ok(binary_expr(
-            col(field),
+            ident(field),
             DFOperator::Eq,
             lit(json_value_to_scalar(value)?),
         )),
         Operator::Ne => Ok(binary_expr(
-            col(field),
+            ident(field),
             DFOperator::NotEq,
             lit(json_value_to_scalar(value)?),
         )),
         Operator::Gt => Ok(binary_expr(
-            col(field),
+            ident(field),
             DFOperator::Gt,
             lit(json_value_to_scalar(value)?),
         )),
         Operator::Gte => Ok(binary_expr(
-            col(field),
+            ident(field),
             DFOperator::GtEq,
             lit(json_value_to_scalar(value)?),
         )),
         Operator::Lt => Ok(binary_expr(
-            col(field),
+            ident(field),
             DFOperator::Lt,
             lit(json_value_to_scalar(value)?),
         )),
         Operator::Lte => Ok(binary_expr(
-            col(field),
+            ident(field),
             DFOperator::LtEq,
             lit(json_value_to_scalar(value)?),
         )),
@@ -492,7 +492,7 @@ fn convert_operator_expression(field: &str, operator: Operator, value: &Value) -
             let mut expressions = Vec::new();
             for item in arr {
                 expressions.push(binary_expr(
-                    col(field),
+                    ident(field),
                     DFOperator::Eq,
                     lit(json_value_to_scalar(item)?),
                 ));
@@ -504,7 +504,7 @@ fn convert_operator_expression(field: &str, operator: Operator, value: &Value) -
                 let mut expressions = Vec::new();
                 for item in arr {
                     let scalar_value = json_value_to_scalar(item)?;
-                    let expr = binary_expr(col(field), DFOperator::NotEq, lit(scalar_value));
+                    let expr = binary_expr(ident(field), DFOperator::NotEq, lit(scalar_value));
                     expressions.push(expr);
                 }
                 combine_with_and(expressions)
@@ -521,10 +521,10 @@ fn convert_operator_expression(field: &str, operator: Operator, value: &Value) -
             if let Value::Bool(exists) = value {
                 if *exists {
                     // Field exists: field IS NOT NULL
-                    Ok(col(field).is_not_null())
+                    Ok(ident(field).is_not_null())
                 } else {
                     // Field does not exist: field IS NULL
-                    Ok(col(field).is_null())
+                    Ok(ident(field).is_null())
                 }
             } else {
                 InvalidValueTypeSnafu {
