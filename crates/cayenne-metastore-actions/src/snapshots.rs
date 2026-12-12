@@ -759,6 +759,8 @@ mod tests {
         static CARRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// Joined runs compared whose first record carried files.
         static JOINED_CARRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Rollbacks refused because the snapshot names a retired file.
+        static REFUSED_ROLLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     thread_local! {
@@ -1405,9 +1407,13 @@ mod tests {
                         }
                         Err(error) => {
                             assert!(
-                                names_retired,
+                                names_retired
+                                    && error.to_string().contains("is not made live again"),
                                 "seed {seed} step {step}: rollback refused: {error:?}"
                             );
+                            REFUSED_ROLLBACKS.with(|c| c.set(c.get() + 1));
+                            // Go on from the last committed state, as the
+                            // write arm does after a refusal.
                             state = last.clone();
                         }
                     }
@@ -1491,8 +1497,10 @@ mod tests {
         assert!(joined > 0, "no joined run began with a carried record");
         let reused = PAGES.with(|cell| cell.borrow().2);
         assert!(reused > 0, "no state reused a page");
+        let refused = REFUSED_ROLLBACKS.with(std::cell::Cell::get);
+        assert!(refused > 0, "no rollback was refused for a retired file");
         eprintln!(
-            "{seeds} seeds, {revived} replaced snapshots made live again, {carried} carried, {joined} joined runs began carried, {reused} pages reused"
+            "{seeds} seeds, {revived} replaced snapshots made live again, {refused} rollbacks refused, {carried} carried, {joined} joined runs began carried, {reused} pages reused"
         );
     }
 

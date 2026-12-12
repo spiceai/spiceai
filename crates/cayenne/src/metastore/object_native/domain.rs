@@ -2584,16 +2584,31 @@ mod tests {
             .await
             .expect("open the log from storage");
         let replayed = replay_state(opened).expect("replay the log");
-        let last = replayed
+        let carried: Vec<&proto::SnapshotDelta> = replayed
             .since_floor
-            .last()
-            .and_then(|(_, records)| records.last())
-            .expect("s4's record follows the floor");
+            .iter()
+            .flat_map(|(_, records)| records)
+            .flat_map(|record| &record.actions)
+            .filter_map(|action| match &action.kind {
+                Some(Kind::AddFilesFrom(delta)) if delta.snapshot_id == "s4" => Some(delta),
+                _ => None,
+            })
+            .collect();
+        let [delta] = carried.as_slice() else {
+            panic!("s4 shares every file with s3, so one record carries them: {carried:?}");
+        };
+        assert_eq!(
+            delta.successor, "s3",
+            "s4 is carried from the current snapshot"
+        );
         assert!(
-            last.actions
-                .iter()
-                .any(|action| matches!(action.kind, Some(Kind::AddFilesFrom(_)))),
-            "s4 shares every file with s3, so its record carries them: {last:?}"
+            delta.own.is_empty() && delta.added.is_empty(),
+            "s4 holds exactly s3's files: {delta:?}"
+        );
+        assert_eq!(
+            s3(&replayed.state),
+            s3(&written.state),
+            "s3 still replays as written"
         );
         assert_eq!(current(&replayed.state), current(&written.state));
     }
