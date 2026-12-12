@@ -162,7 +162,7 @@ Internal constants, not head fields and not user settings:
 | Checkpoint cadence | Batches above the floor before the writer checkpoints | 1 |
 | Log retention | How long log objects stay after the floor passes them | 10 minutes |
 | T | Retention of data files and deletion vectors | 1 hour |
-| S | Replica view lag: a replica query serves every commit acknowledged at least S before it started | 1 s, counted from the confirming GET's send |
+| S | Replica view lag: a replica query serves every commit acknowledged at least S before it started | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
 | G | Head-read deadline: how long a query waits for its confirming GET's response | 10 s, counted from the GET's send |
 | Evidence horizon | Retention of attempt ids in checkpoints, measured on the store time of the batch each checkpoint ends at | 1 hour |
 | Lease duration | How long a writer lease lasts without renewal; renewed every third of it | 30 s |
@@ -442,14 +442,19 @@ same way; see
 ## Readers
 
 - **A replica confirms the head when a query needs it.** Every query serves at
-  least each commit acknowledged S (the view lag, 1 s) before it started: it
-  reuses a scan view whose head read was sent at most S before the query
-  arrived, judged on a clock that counts host suspend (on Linux and macOS), or
+  least each commit acknowledged S (the view lag) before it started: it reuses
+  a scan view whose head read was sent at most S before the query arrived, or
   else waits for the first view whose head read was sent after it arrived, and
-  shares that read with the queries around it. While queries use the table, a
-  background refresh confirms the head every S/2, so a queried table costs a
-  replica about two head reads a second whatever its query rate. With S = 0
-  every query waits for a read sent after it arrived. A confirmation is a conditional GET
+  shares that read with the queries around it. S is the lag a read-only
+  `changes` dataset's writer reuses a view for, and it applies to every
+  dataset a replica follows, whatever its refresh mode. While queries use the
+  table, a background refresh confirms the head every S/2, so a queried table
+  costs a replica about two head reads per S whatever its query rate. With
+  S = 0 every query waits for a read sent after it arrived, and a write
+  statement's reads always do, so a write never reads a view older than a
+  commit acknowledged before it started. A replica reuses a view only at its
+  own current state, so an instance whose writer lease lapsed still serves its
+  own acknowledged writes. A confirmation is a conditional GET
   (`If-None-Match`); a 304 means nothing changed, and a 200 carries the window. A
   node further behind fetches the listed batches it needs, in parallel. The
   writer never polls its own datasets.

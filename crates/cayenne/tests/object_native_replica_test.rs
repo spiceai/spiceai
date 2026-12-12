@@ -267,28 +267,6 @@ fn expected(ids: impl Iterator<Item = i64>) -> (i64, i64) {
     ids.fold((0, 0), |(count, sum), id| (count + 1, sum + id * 10))
 }
 
-impl Instance {
-    /// [`crate::common::serves_within_lag`] for `count_and_sum`, at the
-    /// default view lag.
-    async fn serves_within_lag(
-        &self,
-        acknowledged: std::time::Instant,
-        before: (i64, i64),
-        after: (i64, i64),
-        what: &str,
-    ) {
-        crate::common::serves_within_lag(
-            acknowledged,
-            CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG,
-            &before,
-            &after,
-            || self.count_and_sum(),
-            what,
-        )
-        .await;
-    }
-}
-
 /// How the scenario's table keeps its rows.
 #[derive(Clone, Copy, Debug)]
 struct Shape {
@@ -299,9 +277,8 @@ struct Shape {
 }
 
 /// A writes, B opens the same location as a replica and serves A's rows, A
-/// keeps writing and deleting, and B returns each change within its view lag
-/// of the change's acknowledgement. B sends no write to the location, and
-/// refuses one.
+/// keeps writing and deleting, and every query B starts after A's change was
+/// acknowledged returns it. B sends no write to the location, and refuses one.
 async fn writer_and_replica(shape: Shape) {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let replica_requests = Arc::new(FaultStore::new(Arc::clone(&objects)));
@@ -362,28 +339,22 @@ async fn writer_and_replica(shape: Shape) {
     a.insert(101, 200)
         .await
         .expect("A keeps writing after B opened");
-    let acknowledged = std::time::Instant::now();
     assert_eq!(a.count_and_sum().await, expected(1..=200), "{shape:?}: A");
-    b.serves_within_lag(
-        acknowledged,
-        expected(1..=100),
+    assert_eq!(
+        b.count_and_sum().await,
         expected(1..=200),
-        &format!("{shape:?}: B after A's insert"),
-    )
-    .await;
+        "{shape:?}: a query B starts after A's insert was acknowledged returns it"
+    );
 
     a.run(&format!("DELETE FROM {TABLE} WHERE id <= 50"))
         .await
         .expect("A deletes 1..=50");
-    let acknowledged = std::time::Instant::now();
     assert_eq!(a.count_and_sum().await, expected(51..=200), "{shape:?}: A");
-    b.serves_within_lag(
-        acknowledged,
-        expected(1..=200),
+    assert_eq!(
+        b.count_and_sum().await,
         expected(51..=200),
-        &format!("{shape:?}: B after A's delete"),
-    )
-    .await;
+        "{shape:?}: a query B starts after A's delete was acknowledged leaves those rows out"
+    );
 
     let refused = b
         .insert(1_000, 1_000)
@@ -488,9 +459,6 @@ async fn concurrent_replica_queries_share_one_head_read_sent_after_they_start() 
         .open(TABLE)
         .await
         .expect("open the table on B");
-    // The sharing of head reads among queries is what this tests, so every
-    // round of queries confirms the head.
-    table.set_replica_view_lag(std::time::Duration::ZERO);
     b.register(table);
     let b = Arc::new(b);
     assert_eq!(b.count_and_sum().await, expected(1..=100), "B before");
@@ -555,8 +523,8 @@ async fn concurrent_replica_queries_share_one_head_read_sent_after_they_start() 
 }
 
 /// A writer and a replica of an unkeyed table with rows 1..=100, the replica's
-/// table built with `reuse`, serving views up to `lag` old (`None`: the
-/// default), its requests recorded.
+/// table built with `reuse` and serving views up to `lag` old (`None`: the
+/// builder's default), its requests recorded.
 async fn writer_and_replica_with(
     reuse: ScanViewReuse,
     lag: Option<std::time::Duration>,
@@ -588,16 +556,13 @@ async fn writer_and_replica_with(
     a.insert(1, 100).await.expect("A writes 1..=100");
 
     let (b, _) = Instance::open(&replica_store, Access::Replica).await;
-    let table = Arc::new(
-        b.builder(&replica_store, &data_url)
-            .with_scan_view_reuse(reuse)
-            .open(TABLE)
-            .await
-            .expect("open the table on B"),
-    );
+    let mut builder = b
+        .builder(&replica_store, &data_url)
+        .with_scan_view_reuse(reuse);
     if let Some(lag) = lag {
-        table.set_replica_view_lag(lag);
+        builder = builder.with_replica_view_lag(lag);
     }
+    let table = Arc::new(builder.open(TABLE).await.expect("open the table on B"));
     b.ctx
         .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register");
@@ -616,7 +581,9 @@ fn head_polls(requests: &FaultStore, from: usize) -> usize {
 
 /// A replica's query serves its cached view for the replica's lag without
 /// reading the location, so a commit made meanwhile shows only once the view
-/// is older than the lag and a query confirms the head again.
+/// is older than the lag and a query confirms the head again. The lag applies
+/// whatever the table's own reuse mode: here a `full` dataset's
+/// (`UntilInvalidated`), which a commit on its writer would invalidate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_serves_its_view_for_its_lag_then_confirms_the_head() {
     let lag = std::time::Duration::from_secs(2);
@@ -697,99 +664,40 @@ async fn a_replica_refreshes_its_view_in_the_background_while_queried() {
     assert_eq!(head_polls(&requests, before), 0, "and reads nothing itself");
 }
 
-/// By default a replica serves its view for a second rather than read the
-/// dataset head for every query: with the background refresh running, a run
-/// of queries right after a commit reads the head a fixed number of times per
-/// lag, not once per query, and the commit shows within the lag. This holds
-/// whatever view lag the table allows its writer.
+/// A replica built without a view lag, or with a zero one
+/// (`CAYENNE_SCAN_VIEW_FRESHNESS_MS=0`), is strict whatever view lag the table
+/// allows its writer: a query serves every commit acknowledged before it
+/// started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replica_serves_a_view_up_to_the_default_lag_old() {
-    const QUERIES: usize = 20;
-    let lag = CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG;
-    assert_eq!(
-        lag,
-        std::time::Duration::from_secs(1),
-        "the default view lag decided for replicas (#17042)"
-    );
-    for reuse in [
-        ScanViewReuse::UntilInvalidated,
-        ScanViewReuse::WithinLag(std::time::Duration::from_secs(3_600)),
+async fn a_replica_with_no_view_lag_serves_every_commit_acknowledged_before_a_query() {
+    for (reuse, lag) in [
+        (ScanViewReuse::UntilInvalidated, None),
+        (
+            ScanViewReuse::WithinLag(std::time::Duration::from_secs(3_600)),
+            None,
+        ),
+        (
+            ScanViewReuse::UntilInvalidated,
+            Some(std::time::Duration::ZERO),
+        ),
     ] {
-        let (a, b, table, requests) = writer_and_replica_with(reuse, None).await;
-        // The production path: the background refresh runs while B is queried.
-        table.init_scan_view_cache();
+        let (a, b, _table, requests) = writer_and_replica_with(reuse, lag).await;
         assert_eq!(
             b.count_and_sum().await,
             expected(1..=100),
-            "{reuse:?}: B before"
-        );
-        a.insert(101, 200).await.expect("A writes 101..=200");
-        let acknowledged = std::time::Instant::now();
-        let from = requests.log().len();
-        let started = std::time::Instant::now();
-        for _ in 0..QUERIES {
-            let query_started = std::time::Instant::now();
-            let answer = b.count_and_sum().await;
-            if query_started >= acknowledged + lag {
-                assert_eq!(
-                    answer,
-                    expected(1..=200),
-                    "{reuse:?}: a query started a lag after A's commit returns it"
-                );
-            } else {
-                assert!(
-                    answer == expected(1..=100) || answer == expected(1..=200),
-                    "{reuse:?}: B serves the view before or after A's commit, not {answer:?}"
-                );
-            }
-        }
-        // Head reads do not grow with the query count: the background refresh
-        // reads once per half lag and a query at most once per lag, each once
-        // more for the period already running when the run started.
-        let polls = head_polls(&requests, from);
-        let lags = usize::try_from(started.elapsed().as_millis() / lag.as_millis())
-            .expect("lags fit in usize");
-        assert!(
-            polls <= 2 + 3 * lags,
-            "{reuse:?}: {QUERIES} queries in {:?} read the head {polls} times",
-            started.elapsed()
-        );
-        b.serves_within_lag(
-            acknowledged,
-            expected(1..=100),
-            expected(1..=200),
-            &format!("{reuse:?}: B after A's commit"),
-        )
-        .await;
-    }
-}
-
-/// A replica with a zero view lag is strict: a query serves every commit
-/// acknowledged before it started, after one read of the head.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replica_with_no_lag_serves_every_commit_acknowledged_before_a_query() {
-    for reuse in [
-        ScanViewReuse::UntilInvalidated,
-        ScanViewReuse::WithinLag(std::time::Duration::from_secs(3_600)),
-    ] {
-        let (a, b, _table, requests) =
-            writer_and_replica_with(reuse, Some(std::time::Duration::ZERO)).await;
-        assert_eq!(
-            b.count_and_sum().await,
-            expected(1..=100),
-            "{reuse:?}: B before"
+            "{reuse:?}, lag {lag:?}: B before"
         );
         a.insert(101, 200).await.expect("A writes 101..=200");
         let from = requests.log().len();
         assert_eq!(
             b.count_and_sum().await,
             expected(1..=200),
-            "{reuse:?}: B's next query returns A's commit"
+            "{reuse:?}, lag {lag:?}: B's next query returns A's commit"
         );
         assert_eq!(
             head_polls(&requests, from),
             1,
-            "{reuse:?}: after one read of the head"
+            "{reuse:?}, lag {lag:?}: after one read of the head"
         );
     }
 }
@@ -934,7 +842,6 @@ async fn replica_adopts_committed_schema() {
             a.run("INSERT INTO orders VALUES (2, 3000000001, 'wide')")
                 .await
                 .unwrap_or_else(|error| panic!("wide row (live={live}, inline={inline}): {error}"));
-            let acknowledged = std::time::Instant::now();
             writer
                 .flush_pending_maintenance()
                 .await
@@ -945,40 +852,29 @@ async fn replica_adopts_committed_schema() {
                 "live={live}, inline={inline}"
             );
 
-            // These scans read a column whose type did not change, so the
-            // replica answers them before and after it adopts the schema.
-            let ids = || async {
-                b.ctx
-                    .sql("SELECT id FROM orders ORDER BY id")
-                    .await
-                    .expect("plan confirmation")
-                    .collect()
-                    .await
-                    .expect("confirm head")
-                    .iter()
-                    .flat_map(|batch| {
-                        batch
-                            .column(0)
-                            .as_any()
-                            .downcast_ref::<Int64Array>()
-                            .expect("id")
-                            .values()
-                            .iter()
-                            .copied()
-                            .collect::<Vec<i64>>()
-                    })
-                    .collect::<Vec<i64>>()
-            };
-            crate::common::serves_within_lag(
-                acknowledged,
-                CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG,
-                &vec![1],
-                &vec![1, 2],
-                ids,
-                &format!("live={live}, inline={inline}: the replica across the schema change"),
-            )
-            .await;
-
+            // This scan confirms the head using a column whose type did not change.
+            let ids = b
+                .ctx
+                .sql("SELECT id FROM orders ORDER BY id")
+                .await
+                .expect("plan confirmation")
+                .collect()
+                .await
+                .expect("confirm head");
+            let ids: Vec<i64> = ids
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("id")
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(ids, vec![1, 2], "live={live}, inline={inline}");
             assert_eq!(
                 replica
                     .schema()

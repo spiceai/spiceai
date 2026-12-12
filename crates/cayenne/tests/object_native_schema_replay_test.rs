@@ -466,9 +466,6 @@ impl Real {
                 if writer { "the writer" } else { "a replica" }
             )
         })?;
-        // The model has a replica serve each commit at its next query, with no
-        // clock: every query confirms the head.
-        table.set_replica_view_lag(std::time::Duration::ZERO);
         let table = Arc::new(table);
         ctx.register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
             .map_err(|e| e.to_string())?;

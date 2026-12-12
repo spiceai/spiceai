@@ -84,9 +84,6 @@ async fn writer_and_replica() -> (SessionContext, SessionContext, Arc<CayenneTab
         table.serves_from_writer(),
         "precondition: the replica serves the writer's commits"
     );
-    // These tests exercise the head confirmation itself, so every query makes
-    // one unless a test sets a lag.
-    table.set_replica_view_lag(Duration::ZERO);
     replica
         .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register the replica's table");
@@ -362,109 +359,6 @@ async fn a_writer_scan_of_a_view_limited_during_a_lapse_is_not_limited() {
     );
 }
 
-/// A replica's view serves queries for its lag, measured on a clock that runs
-/// through host suspend: after a suspend longer than the lag, the next query
-/// confirms the head and serves the commit made before the suspend, rather
-/// than reuse a view `Instant` says is fresh.
-#[tokio::test]
-async fn a_replica_suspended_past_its_lag_confirms_the_head_again() {
-    let (writer, replica, table) = writer_and_replica().await;
-    // Shorter than the data-file retention, so a reused view's scan would
-    // still read its files after the suspend, and answer with old rows.
-    let lag = Duration::from_mins(10);
-    assert!(lag * 2 < crate::metastore_layout::data_file_retention());
-    table.set_replica_view_lag(lag);
-    assert_eq!(
-        plan_and_run(&replica)
-            .await
-            .expect("the replica's first query"),
-        ROWS
-    );
-    writer
-        .sql(&format!("DELETE FROM {TABLE} WHERE id <= {}", ROWS / 2))
-        .await
-        .expect("plan the writer's delete")
-        .collect()
-        .await
-        .expect("the writer's delete");
-    assert_eq!(
-        plan_and_run(&replica)
-            .await
-            .expect("a query within the lag"),
-        ROWS,
-        "precondition: within its lag the replica serves its view"
-    );
-
-    let _suspended = crate::boot_clock::test_clock::suspend_for(lag * 2);
-    assert_eq!(
-        plan_and_run(&replica)
-            .await
-            .expect("a query after the suspend"),
-        ROWS / 2,
-        "after a suspend longer than its lag, the replica served a view older than the lag"
-    );
-}
-
-/// [`a_lapsed_writer_taken_over_serves_the_new_writers_commit`] at the
-/// default view lag: every query the lapsed writer starts at least the lag
-/// after the new writer's commit returns it, and an earlier one returns
-/// either the rows before it or after it, never anything else.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lapsed_writer_taken_over_serves_the_new_writers_commit_within_the_default_lag() {
-    let (bucket, data_url, lapsed, table) = writer().await;
-    table.table_writes.hold_until_boot_ns(0);
-    assert!(
-        table.serves_from_writer(),
-        "precondition: with its gate lapsed, the table serves from the head"
-    );
-    assert_eq!(
-        plan_and_run(&lapsed)
-            .await
-            .expect("the lapsed writer reads its rows before a takeover"),
-        ROWS
-    );
-
-    let next = SessionContext::new();
-    let next_catalog = open_catalog(&bucket, Access::Writer).await;
-    let next_table = Arc::new(
-        builder(&bucket, &data_url, next_catalog, &next)
-            .open(TABLE)
-            .await
-            .expect("open the new writer's table"),
-    );
-    next.register_table(TABLE, Arc::clone(&next_table) as Arc<dyn TableProvider>)
-        .expect("register the new writer's table");
-    next.sql(&format!("DELETE FROM {TABLE} WHERE id <= {}", ROWS / 2))
-        .await
-        .expect("plan the new writer's delete")
-        .collect()
-        .await
-        .expect("the new writer's delete");
-    let acknowledged = Instant::now();
-
-    let lag = CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG;
-    loop {
-        let started = Instant::now();
-        let rows = plan_and_run(&lapsed)
-            .await
-            .expect("the lapsed writer reads");
-        if started >= acknowledged + lag {
-            assert_eq!(
-                rows,
-                ROWS / 2,
-                "a query started {:?} after the takeover's commit returned",
-                started - acknowledged
-            );
-            break;
-        }
-        assert!(
-            rows == ROWS || rows == ROWS / 2,
-            "within the lag, the lapsed writer serves the rows before or after the commit, not {rows}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
 /// A writer whose gate lapses before a renewal may already have been taken
 /// over: another instance takes the lease and commits a delete. The lapsed writer's
 /// next query confirms the head against the location rather than its own
@@ -473,8 +367,6 @@ async fn a_lapsed_writer_taken_over_serves_the_new_writers_commit_within_the_def
 #[tokio::test]
 async fn a_lapsed_writer_taken_over_serves_the_new_writers_commit() {
     let (bucket, data_url, lapsed, table) = writer().await;
-    // Each query during the lapse confirms the head rather than reuse a view.
-    table.set_replica_view_lag(Duration::ZERO);
     assert_eq!(
         run(&lapsed, &plan_scan(&lapsed).await)
             .await
@@ -653,8 +545,6 @@ async fn queries_queued_behind_an_unanswered_confirmation_share_its_failure() {
             .await
             .expect("open the replica's table"),
     );
-    // Every query confirms the head, so the queries below each need a read.
-    table.set_replica_view_lag(Duration::ZERO);
     replica
         .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register the replica's table");
@@ -683,7 +573,6 @@ async fn queries_queued_behind_an_unanswered_confirmation_share_its_failure() {
     let outcomes = futures::future::join_all((0..QUERIES).map(|_| query())).await;
 
     let deadline = crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
-    // With no lag, a query serves only state confirmed after it arrived.
     let expected_cause = format!(
         "did not respond, so the query fails rather than return results that may miss acknowledged writes. Retry once the location responds. Cause: no answer within {}",
         crate::metastore_layout::describe_duration(deadline)
@@ -749,57 +638,6 @@ async fn a_replica_read_under_its_own_write_lock_refuses_instead_of_waiting() {
     assert_eq!(rows, ROWS);
 }
 
-/// A head confirmation that serves no lagged view (a search index's rebuild
-/// follows every commit) fails with the strict text while the location does
-/// not answer, whatever view lag the table's queries allow; a query names
-/// the lag it allowed.
-#[tokio::test]
-async fn an_unanswered_confirmation_names_the_lag_its_caller_allowed() {
-    let (bucket, data_url, _writer, _table) = writer().await;
-    let unresponsive = Arc::new(UnresponsiveStore {
-        inner: Arc::clone(&bucket),
-        armed: tokio::sync::watch::Sender::new(false),
-    });
-    let replica = SessionContext::new();
-    let replica_catalog = open_catalog(
-        &(Arc::clone(&unresponsive) as Arc<dyn ObjectStore>),
-        Access::Replica,
-    )
-    .await;
-    let table = Arc::new(
-        builder(&bucket, &data_url, replica_catalog, &replica)
-            .open(TABLE)
-            .await
-            .expect("open the replica's table"),
-    );
-    table.set_replica_view_lag(Duration::from_millis(1_500));
-    replica
-        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
-        .expect("register the replica's table");
-
-    unresponsive.arm(true);
-    tokio::time::pause();
-    let strict = table
-        .follow_committed_revision()
-        .await
-        .expect_err("a confirmation while the location does not answer");
-    assert!(
-        strict
-            .to_string()
-            .contains("rather than return results that may miss acknowledged writes."),
-        "the strict caller's error: {strict}"
-    );
-    let query = plan_and_run(&replica)
-        .await
-        .expect_err("a query while the location does not answer");
-    assert!(
-        query.to_string().contains(
-            "rather than return results that may miss writes acknowledged more than 1500 ms before the query."
-        ),
-        "the query's error: {query}"
-    );
-}
-
 /// A writer whose gate lapses serves from the head and reuses views within
 /// its lag, but never one captured before its own acknowledged commit: the
 /// commit changed what a scan reads, whatever the view's age.
@@ -861,6 +699,51 @@ async fn a_replica_read_under_its_own_write_lock_refuses_a_view_within_the_lag()
     assert!(
         refused.to_string().contains(&expected),
         "expected '{expected}', got: {refused}"
+    );
+}
+
+/// A scan on a session marked `CurrentScanView` (the runtime marks a write
+/// statement's) confirms the head even when the replica holds a view within
+/// its lag, so a write reads every commit acknowledged before it started;
+/// a query on an unmarked session still serves the view.
+#[tokio::test]
+async fn a_write_statements_read_of_a_replica_confirms_the_head_within_the_lag() {
+    let (writer, replica, table) = writer_and_replica().await;
+    table.set_replica_view_lag(Duration::from_hours(1));
+    let write_statement = SessionContext::new_with_config(
+        util::session_state::session_config()
+            .with_extension(Arc::new(util::session_state::CurrentScanView)),
+    );
+    write_statement
+        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register the replica's table on the write statement's session");
+    assert_eq!(
+        plan_and_run(&replica)
+            .await
+            .expect("the replica's first query"),
+        ROWS
+    );
+    writer
+        .sql(&format!("DELETE FROM {TABLE} WHERE id <= {}", ROWS / 2))
+        .await
+        .expect("plan the writer's delete")
+        .collect()
+        .await
+        .expect("the writer's delete");
+
+    assert_eq!(
+        plan_and_run(&replica)
+            .await
+            .expect("a query within the lag"),
+        ROWS,
+        "precondition: within its lag a query serves the view from before the delete"
+    );
+    assert_eq!(
+        plan_and_run(&write_statement)
+            .await
+            .expect("the write statement's read"),
+        ROWS / 2,
+        "a write statement's read served a view from before an acknowledged delete"
     );
 }
 

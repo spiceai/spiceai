@@ -7,8 +7,9 @@ description: >
   INSERT) or a push-CDC request (`POST /v1/datasets/{name}/cdc`) sent to the instance that does not
   write its dataset is refused before it changes anything, with an error that
   names the instance that does. The same writes sent to that instance succeed,
-  and every instance serves them within a second. Answers are checked against the same
-  writes made to PostgreSQL model tables.
+  and every instance serves them within a second. A write that reads a dataset
+  another instance writes reads that instance's latest commit. Answers are
+  checked against the same writes made to PostgreSQL model tables.
 
 sources:
   # One database for both instances: the datasets load from it once, and its
@@ -200,3 +201,19 @@ steps:
   - query: SELECT k, v FROM aa1
     oracle-sql: SELECT k, v FROM aa1_model
     only: b
+
+  # A write on A that reads `aa1`, which B writes, reads it as B last committed
+  # it rather than from a view within A's lag: B's insert just before shows in
+  # what A writes, though A served a view of `aa1` a moment earlier. That read
+  # avoids key 1, which B's UPDATE above may show twice (#17121).
+  - query: SELECT k, v FROM aa1 WHERE k = 101
+    oracle-sql: SELECT k, v FROM aa1_model WHERE k = 101
+    eventually: 2s
+    only: a
+  - spice-exec: INSERT INTO aa1 VALUES (102, 1020)
+    only: b
+  - spice-exec: INSERT INTO zz SELECT k, v FROM aa1 WHERE k = 102
+    only: a
+  - query: SELECT k, v FROM zz WHERE k = 102
+    expect: { rows: [['102', '1020']] }
+    only: a

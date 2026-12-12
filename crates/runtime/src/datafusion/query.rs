@@ -1871,6 +1871,13 @@ impl Query {
                 } else {
                     // For regular plans, use the standard physical plan execution
                     Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
+                    // A write statement reads each table as it is now, so it never
+                    // writes from a view older than a commit acknowledged before it.
+                    if extract_dml_target_table(&plan).is_some() {
+                        session
+                            .config_mut()
+                            .set_extension(Arc::new(util::session_state::CurrentScanView));
+                    }
                     let engine = ctx.df.accelerator_engine.as_deref();
                     let mut template_attempted = false;
                     let template = ctx.df.federated_template_plan(&session, &request_context, &plan, &mut template_attempted).await;

@@ -1565,21 +1565,14 @@ mod data_path {
         insert(&successor.ctx, "orders", 1001, 1500)
             .await
             .expect("the new writer writes");
-        let acknowledged = std::time::Instant::now();
         assert_eq!(count(&successor.ctx, "orders").await.expect("count"), 1500);
-        crate::common::serves_within_lag(
-            acknowledged,
-            cayenne::CayenneTableProvider::DEFAULT_REPLICA_VIEW_LAG,
-            &1000,
-            &1500,
-            || async {
-                count(&placed.ctx, "orders")
-                    .await
-                    .expect("the fenced instance reads")
-            },
-            "the fenced instance follows the new writer's commits",
-        )
-        .await;
+        assert_eq!(
+            count(&placed.ctx, "orders")
+                .await
+                .expect("the fenced instance reads"),
+            1500,
+            "the fenced instance follows the new writer's commits"
+        );
     }
 
     /// Arms the dataset's head so the next commit lands with its response lost
