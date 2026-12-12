@@ -3725,6 +3725,10 @@ pub struct CayenneTableProvider {
     /// the cache builds inline instead. Shared across clones — pointing at the original
     /// provider, whose shared state every clone mirrors.
     weak_self: Arc<std::sync::OnceLock<std::sync::Weak<CayenneTableProvider>>>,
+    /// Retired files waiting for the scans planned before their retirement to
+    /// end before their cached segments are released (see
+    /// [`Self::release_after_stale_scans`]). One task per table drains it.
+    retired_releases: Arc<ParkingMutex<RetiredReleases>>,
     /// Monotonic scan-input version, bumped by [`Self::notify_scan_input_change`] on
     /// EVERY mutation (ordinary or forced). It is the cache's ORDERING axis (which
     /// completed build wins the `latest_complete` slot) and the invalidation signal
@@ -4859,6 +4863,60 @@ struct IndexRunCovers {
     size: u64,
     modified: chrono::DateTime<chrono::Utc>,
     files: Option<Vec<String>>,
+}
+
+/// Retired files waiting to be released from the caches, with the task that
+/// drains them: see [`CayenneTableProvider::release_after_stale_scans`].
+#[derive(Default)]
+struct RetiredReleases {
+    waiting: Vec<RetiredRelease>,
+    draining: bool,
+    /// When the queue's check may next wait for the listing fence, and how
+    /// long it backs off after a wait that timed out: see
+    /// [`CayenneTableProvider::pin_boundary_wanted`].
+    next_fence_wait: Option<Instant>,
+    fence_wait_backoff: Duration,
+}
+
+/// Owned by the task draining [`RetiredReleases`]: clears `draining` if the
+/// task ends without clearing it itself, as when its runtime shuts down under
+/// it, so the next retirement starts a new task instead of queueing behind one
+/// that no longer runs.
+struct DrainingTask {
+    queue: Arc<ParkingMutex<RetiredReleases>>,
+    cleared: bool,
+}
+
+impl Drop for DrainingTask {
+    fn drop(&mut self) {
+        if !self.cleared {
+            self.queue.lock().draining = false;
+        }
+    }
+}
+
+/// How the release queue's check takes the listing fence to fix a release's
+/// pin boundary: see [`CayenneTableProvider::pin_boundary_wanted`].
+enum PinBoundaryWait {
+    Try,
+    Wait,
+}
+
+struct RetiredRelease {
+    paths: HashSet<ObjectStorePath>,
+    /// When the sweep that deletes the files releases them anyway.
+    deadline: Instant,
+    /// When it was queued.
+    queued_at: Instant,
+    /// The place of the next scan pin taken once the retirement was in
+    /// effect (see [`super::scan::SnapshotScanRefs::pins`]): only pins
+    /// taken before it can read the files. See
+    /// [`CayenneTableProvider::take_due_releases`] for when it is set.
+    first_later_pin: Option<u64>,
+    /// For files listed from a retired snapshot directory on local disk, that
+    /// snapshot: a restore can return a retired directory to service, and its
+    /// files are then live, so they are not released.
+    snapshot_dir: Option<String>,
 }
 
 /// What a sweep consults before deleting a snapshot directory: in-flight scan
@@ -11262,18 +11320,130 @@ impl CayenneTableProvider {
     /// a compaction would keep the merged-away directories until its next commit.
     pub(crate) fn retire_snapshot_dirs<'a>(&self, ids: impl IntoIterator<Item = &'a str>) {
         let now = Instant::now();
-        let retired = {
+        let newly_retired: Vec<String> = {
             let mut ledger = self.retired_snapshot_dirs.lock();
-            let before = ledger.len();
-            for id in ids {
-                ledger.entry(id.to_string()).or_insert(now);
-            }
-            ledger.len() > before
+            ids.into_iter()
+                .filter(|id| {
+                    if ledger.contains_key(*id) {
+                        return false;
+                    }
+                    ledger.insert((*id).to_string(), now);
+                    true
+                })
+                .map(str::to_string)
+                .collect()
         };
-        if retired {
+        if !newly_retired.is_empty() {
             self.retired_snapshot_generation
                 .fetch_add(1, Ordering::AcqRel);
             self.follow_up_retired_snapshot_dirs(Self::SNAPSHOT_CLEANUP_GRACE);
+            self.release_retired_snapshot_dirs_from_caches(newly_retired);
+        }
+    }
+
+    /// Release what the Vortex caches hold for the data files of snapshot
+    /// directories just retired once no scan planned before the retirement
+    /// runs ([`Self::release_after_stale_scans`]), without waiting for the
+    /// sweep that deletes them after [`Self::SNAPSHOT_CLEANUP_GRACE`]. A file a
+    /// live snapshot references in place stays cached. Spawned, so the
+    /// retiring caller never waits on the manifest read or the directory
+    /// listing.
+    ///
+    /// Only for data on local disk. A table whose data is in a store and whose
+    /// catalog keeps the retirement record retires files by name, and
+    /// [`Self::observe_retired_files`] releases those; one whose catalog keeps
+    /// no record has them released when the sweep deletes them.
+    fn release_retired_snapshot_dirs_from_caches(&self, ids: Vec<String>) {
+        // An instance out of maintenance starts no release; the segments of
+        // what it retired leave when the sweep deletes the files.
+        if self.data_in_store() || !self.maintenance_still_admitted() {
+            return;
+        }
+        let table = self.clone_for_write();
+        tokio::spawn(async move {
+            table.release_retired_snapshot_dirs_now(ids).await;
+        });
+    }
+
+    async fn release_retired_snapshot_dirs_now(&self, ids: Vec<String>) {
+        // Re-checked on the task: the instance may have left maintenance since
+        // the spawn.
+        if !self.maintenance_still_admitted() {
+            return;
+        }
+        let table_name = self.table_metadata.table_name.as_str();
+        // The same live-reference set the sweep deletes against: a file of a
+        // retired directory that the current or a protected snapshot names in
+        // place is still read by new scans. The live snapshots are read before
+        // the manifest, as the sweep reads them: a snapshot that became live
+        // in between has its rows in the manifest read after it.
+        let current = self.get_current_snapshot_id();
+        let mut live_snapshot_ids: HashSet<String> =
+            self.protected_snapshots.load().keys().cloned().collect();
+        live_snapshot_ids.insert(current);
+        let all_rows = match self
+            .catalog
+            .get_all_snapshot_files(&self.table_metadata.table_id)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                // The files stay cached until the sweep deletes them.
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = table_name,
+                    %error,
+                    "Did not release the cached segments of retired snapshot directories"
+                );
+                return;
+            }
+        };
+        let live_referenced = Self::live_referenced_relative_paths(&all_rows, &live_snapshot_ids);
+        // A retired directory can return to service (a restore can make one
+        // current again); its files are live, so they stay cached.
+        let dirs: Vec<(std::path::PathBuf, String)> = ids
+            .into_iter()
+            .filter(|id| !live_snapshot_ids.contains(id))
+            .map(|id| (self.snapshot_dir_path_for(&id), id))
+            .collect();
+        if dirs.is_empty() {
+            return;
+        }
+        let listing_table = table_name.to_string();
+        let listed = tokio::task::spawn_blocking(move || {
+            let mut listed = Vec::with_capacity(dirs.len());
+            for (dir, id) in dirs {
+                let in_place = |name: &str| {
+                    live_referenced.contains(&Self::manifest_file_relative_path(&id, name))
+                };
+                match Self::segment_cache_paths_in_dir_except(&dir, in_place) {
+                    Ok(dir_paths) => listed.push((id, dir_paths)),
+                    // This directory's files stay cached until the sweep
+                    // deletes them; the other directories are still released.
+                    Err(error) => tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = listing_table.as_str(),
+                        dir = %dir.display(),
+                        %error,
+                        "Did not release the cached segments of a retired snapshot directory"
+                    ),
+                }
+            }
+            listed
+        })
+        .await;
+        match listed {
+            Ok(listed) => {
+                for (id, paths) in listed {
+                    self.release_after_stale_scans(paths, Some(id));
+                }
+            }
+            Err(error) => tracing::debug!(
+                target: "cayenne::compaction",
+                table = table_name,
+                %error,
+                "Did not release the cached segments of retired snapshot directories"
+            ),
         }
     }
 
@@ -11313,7 +11483,7 @@ impl CayenneTableProvider {
             .await
         {
             Ok(Some(keys)) => {
-                self.observe_retired_files(&keys);
+                self.observe_retired_files(&keys).await;
             }
             Ok(None) => {}
             Err(error) => {
@@ -11880,6 +12050,15 @@ impl CayenneTableProvider {
     fn segment_cache_paths_in_dir(
         snapshot_dir: &std::path::Path,
     ) -> std::io::Result<HashSet<ObjectStorePath>> {
+        Self::segment_cache_paths_in_dir_except(snapshot_dir, |_| false)
+    }
+
+    /// [`Self::segment_cache_paths_in_dir`] without the data files whose name
+    /// `keep` accepts.
+    fn segment_cache_paths_in_dir_except(
+        snapshot_dir: &std::path::Path,
+        keep: impl Fn(&str) -> bool,
+    ) -> std::io::Result<HashSet<ObjectStorePath>> {
         let entries = match std::fs::read_dir(snapshot_dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -11894,7 +12073,7 @@ impl CayenneTableProvider {
                 && entry
                     .file_name()
                     .to_str()
-                    .is_some_and(Self::is_compactable_data_file)
+                    .is_some_and(|name| Self::is_compactable_data_file(name) && !keep(name))
             {
                 let path = entry.path();
                 match Self::local_segment_cache_path(&path) {
@@ -12615,7 +12794,9 @@ impl CayenneTableProvider {
     /// Releases everything the Vortex caches still hold for files this table has
     /// retired: their decoded segments and their footers.
     ///
-    /// Callers pass paths whose objects are confirmed absent. The footer cache
+    /// Callers pass paths no committed snapshot reads any more: files just
+    /// retired, which readers already running may still open, or objects
+    /// confirmed absent. The footer cache
     /// tracks the live file set only because retirement tells it to — nothing
     /// else does, so a path that skips this call keeps its footer resident for
     /// the life of the process.
@@ -13082,16 +13263,433 @@ impl CayenneTableProvider {
         self.data_in_store() && self.catalog.keeps_retirement_record()
     }
 
-    /// Start the retention of each of `keys` (the committed retired set) this
-    /// process has not observed yet, and stop timing the files the record no
-    /// longer names: forgotten, by this process or another.
-    fn observe_retired_files(&self, keys: &[String]) {
+    /// Stop timing the files the record (`keys`, the committed retired set)
+    /// no longer names: forgotten, by this process or another. Then queue the
+    /// release of what the Vortex caches hold for the files this process has
+    /// not observed yet, and start their retention from when this call saw
+    /// them.
+    ///
+    /// No committed snapshot names a retired file, so only a scan that was
+    /// already reading an older snapshot can still open one, and it reads the
+    /// file from the store, where the retention keeps it. The cached segments
+    /// and footer are released once those scans end (see
+    /// [`Self::release_after_stale_scans`]) rather than when the retention
+    /// ends and the file is deleted: the retention is an hour
+    /// ([`crate::metastore_layout::DATA_FILE_RETENTION`]), and a table that
+    /// takes a commit per small write retires files as fast as compaction
+    /// merges them, so their segments would fill the shared cache (#17365).
+    ///
+    /// The release runs on the queue's task, so a sweep never waits on it and
+    /// a caller dropped after this returns does not cancel it. Each file is
+    /// timed before it is queued, so of the paths that observe retirements
+    /// (the sweep, the disk-cache reconcile, a replica following the head)
+    /// only the first to see a file queues it.
+    async fn observe_retired_files(&self, keys: &[String]) {
         let now = Instant::now();
-        let mut timers = self.retired_file_timers.lock();
-        let named: HashSet<&str> = keys.iter().map(String::as_str).collect();
-        timers.retain(|key, _| named.contains(key.as_str()));
-        for key in keys {
-            timers.entry(key.clone()).or_insert(now);
+        let newly_retired: Vec<String> = {
+            let mut timers = self.retired_file_timers.lock();
+            let named: HashSet<&str> = keys.iter().map(String::as_str).collect();
+            timers.retain(|key, _| named.contains(key.as_str()));
+            let newly_retired: Vec<String> = keys
+                .iter()
+                .filter(|key| !timers.contains_key(key.as_str()))
+                .cloned()
+                .collect();
+            for key in &newly_retired {
+                timers.insert(key.clone(), now);
+            }
+            newly_retired
+        };
+        if newly_retired.is_empty() {
+            return;
+        }
+        let root = match self.snapshot_root_key_prefix() {
+            Ok(root) => root,
+            Err(error) => {
+                // The files stay cached until their deletion releases them.
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    %error,
+                    "Did not release the cached segments of newly retired files"
+                );
+                return;
+            }
+        };
+        let paths: HashSet<ObjectStorePath> = newly_retired
+            .iter()
+            .map(|key| Self::retired_file_location(&root, key))
+            .collect();
+        if self.weak_self.get().is_some() {
+            self.release_after_stale_scans(paths, None);
+        } else {
+            // A provider never wrapped in an `Arc` (a unit-test path) releases
+            // inline; it has no task to wait from.
+            self.invalidate_retired_paths(paths).await;
+        }
+    }
+
+    /// How often a scan that outlives a retirement is checked for, while the
+    /// files it retired wait to be released.
+    const OLD_SCAN_POLL: Duration = Duration::from_secs(1);
+    /// How long a queued release tries for the listing fence before the
+    /// queue's check waits for it.
+    const PIN_BOUNDARY_TRY_FOR: Duration = Duration::from_secs(10);
+    /// The longest the queue's check waits for the listing fence.
+    const PIN_BOUNDARY_FENCE_WAIT: Duration = Duration::from_millis(100);
+    /// The longest the queue's check backs off between waits for the listing
+    /// fence that time out.
+    const PIN_BOUNDARY_WAIT_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+    /// Whether a live scan pin names a snapshot that is neither current nor
+    /// protected now (see [`Self::oldest_stale_scan_pin`]).
+    #[cfg(test)]
+    fn stale_scans_running(&self) -> bool {
+        self.oldest_stale_scan_pin().1.is_some()
+    }
+
+    /// Release `paths` once no scan that may still open them is running.
+    /// No committed snapshot names a retired file, so only a scan planned
+    /// before the retirement can open one. Released while such a scan runs, a
+    /// file is read from the store again and its segments cached again, the
+    /// scan paying the misses on the query path. Such a scan pins a snapshot
+    /// the retirement took out of the current and protected set, and so does
+    /// a cached scan view built before it. So the release waits for the pins
+    /// taken before the retirement was in effect that name such a snapshot,
+    /// and only for those: scans planned later do not hold it, so a steady
+    /// query load, or a long scan planned after it, does not defer it.
+    ///
+    /// Which pins came before is fixed after the release was queued (see
+    /// [`Self::take_due_releases`]): the writer commits a compaction before it
+    /// takes the inputs out of its in-memory protected set, and a scan planned
+    /// in between pins inputs that still look protected. A publish that has
+    /// not even reached the listing fence a poll after its commit can still let
+    /// such a scan read the files after their release; it then reads them from
+    /// the store, what it caches stays until the sweep deletes the files, and
+    /// query results are unaffected either way. Waiting stops at the data-file
+    /// retention, when that sweep releases whatever is still cached.
+    ///
+    /// `snapshot_dir` names the retired snapshot directory on local disk the
+    /// paths were listed from: a restore can return it to service, so its
+    /// files are released only while it is neither current nor protected, and
+    /// left to their deletion once this instance leaves maintenance.
+    ///
+    /// Every retirement waiting on a table is queued for one task, which
+    /// checks the queue each [`Self::OLD_SCAN_POLL`] and releases everything
+    /// due in one call, so a long scan that outlives many retirements costs
+    /// one task and one walk of the cache per poll that finds work, however
+    /// many retirements it outlived.
+    fn release_after_stale_scans(
+        &self,
+        paths: HashSet<ObjectStorePath>,
+        snapshot_dir: Option<String>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let context = Arc::clone(&self.context);
+        let table_id = self.table_metadata.table_id.clone();
+        // A clone that outlives the provider has no task to wait from, and
+        // nothing of it plans new scans: release now. A retired directory's
+        // files are left to their deletion instead, since the instance
+        // replacing this one may have returned the directory to service.
+        let Some(weak) = self
+            .weak_self
+            .get()
+            .filter(|weak| weak.strong_count() > 0)
+            .cloned()
+        else {
+            if snapshot_dir.is_none() {
+                tokio::spawn(Self::release_now(context, table_id, paths));
+            }
+            return;
+        };
+        let deadline = Instant::now() + crate::metastore_layout::data_file_retention();
+        let queue = Arc::clone(&self.retired_releases);
+        {
+            let mut releases = queue.lock();
+            releases.waiting.push(RetiredRelease {
+                paths,
+                deadline,
+                queued_at: Instant::now(),
+                first_later_pin: None,
+                snapshot_dir,
+            });
+            if releases.draining {
+                return;
+            }
+            releases.draining = true;
+        }
+        let task = DrainingTask {
+            queue: Arc::clone(&queue),
+            cleared: false,
+        };
+        tokio::spawn(async move {
+            // Bound whole, so the task owns the guard: assigning only its
+            // field would capture a copy of the field and drop the guard here.
+            let mut task = task;
+            loop {
+                tokio::time::sleep(Self::OLD_SCAN_POLL).await;
+                // Once the provider is gone, or out of maintenance (the
+                // dataset was unloaded or replaced), this queue has no later
+                // check to wait for: release what it holds now rather than
+                // leave it cached until capacity evicts it. Releasing early
+                // only costs a scan still reading those files a read from the
+                // store.
+                let table = weak
+                    .upgrade()
+                    .filter(|table| table.maintenance_still_admitted());
+                let Some(table) = table else {
+                    let left: HashSet<ObjectStorePath> = {
+                        let mut releases = queue.lock();
+                        releases.draining = false;
+                        task.cleared = true;
+                        // A retired directory's files are left to their
+                        // deletion: the instance replacing this one may have
+                        // returned the directory to service.
+                        releases
+                            .waiting
+                            .drain(..)
+                            .filter(|waiting| waiting.snapshot_dir.is_none())
+                            .flat_map(|waiting| waiting.paths)
+                            .collect()
+                    };
+                    Self::release_now(context, table_id, left).await;
+                    return;
+                };
+                let fence = match table.pin_boundary_wanted() {
+                    None => None,
+                    Some(PinBoundaryWait::Try) => table.listing_fence.try_write().ok(),
+                    Some(PinBoundaryWait::Wait) => {
+                        let fence = tokio::time::timeout(
+                            Self::PIN_BOUNDARY_FENCE_WAIT,
+                            table.listing_fence.write(),
+                        )
+                        .await
+                        .ok();
+                        table.fence_wait_finished(fence.is_some());
+                        fence
+                    }
+                };
+                let due = table.take_due_releases(fence.is_some());
+                drop(fence);
+                let Some(due) = due else {
+                    task.cleared = true;
+                    return;
+                };
+                if !due.is_empty() {
+                    table.invalidate_retired_paths(due).await;
+                }
+            }
+        });
+    }
+
+    /// [`Self::invalidate_retired_paths`] without a provider: the file caches
+    /// are the context's, keyed by table.
+    async fn release_now(
+        context: Arc<CayenneContext>,
+        table_id: String,
+        paths: HashSet<ObjectStorePath>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        context
+            .file_format()
+            .invalidate_cached_paths(context.runtime_env(), &table_id, paths)
+            .await;
+    }
+
+    /// The paths of every queued release that is due, removed from the
+    /// queue: a release is due once no scan pin taken before it was in effect
+    /// names a snapshot that is neither current nor protected now, or once
+    /// its deadline has passed. Files of a retired directory that is current
+    /// or protected again are dropped from the queue without being released.
+    /// `None` once the queue is empty, which also ends the draining task.
+    ///
+    /// Which pins a release waits for is fixed at a later check than the one
+    /// that finds it queued, at least [`Self::OLD_SCAN_POLL`] after it was
+    /// queued, and only while the caller holds the listing fence exclusively
+    /// (`fence_held`). A scan takes its pin at the end of a capture that holds
+    /// the fence shared, so no capture is part-way through: every scan that
+    /// captured the state before the retirement holds a pin taken earlier.
+    /// And the writer commits a compaction before it publishes it in memory
+    /// under the same fence, so a scan planned in between pins inputs that
+    /// still look protected; the fence is fair, so a publish waiting on it
+    /// takes it first, and a poll after the commit the publish has almost
+    /// always had its turn. A replica queues a retirement only after the
+    /// reload that applied it, under `write_lock`, so its releases have no
+    /// such window. A check without the fence fixes them at a later check
+    /// (see [`Self::pin_boundary_wanted`]); the deadline applies either way.
+    fn take_due_releases(&self, fence_held: bool) -> Option<HashSet<ObjectStorePath>> {
+        let mut releases = self.retired_releases.lock();
+        if releases.waiting.is_empty() {
+            releases.draining = false;
+            return None;
+        }
+        let now = Instant::now();
+        // Judged under the queue's lock, so no entry queued after the check is
+        // released by it.
+        let (next_pin, oldest_stale_pin) = self.oldest_stale_scan_pin();
+        if fence_held {
+            for waiting in &mut releases.waiting {
+                if waiting.first_later_pin.is_none()
+                    && now.duration_since(waiting.queued_at) >= Self::OLD_SCAN_POLL
+                {
+                    waiting.first_later_pin = Some(next_pin);
+                }
+            }
+        }
+        let protected = self.protected_snapshots.load();
+        let current = self.get_current_snapshot_id();
+        let mut due = HashSet::new();
+        releases.waiting.retain_mut(|waiting| {
+            let held = match waiting.first_later_pin {
+                None => true,
+                Some(first_later_pin) => {
+                    oldest_stale_pin.is_some_and(|oldest| oldest < first_later_pin)
+                }
+            };
+            let ended = !held || now >= waiting.deadline;
+            if ended {
+                let in_service = waiting
+                    .snapshot_dir
+                    .as_ref()
+                    .is_some_and(|id| *id == current || protected.contains_key(id));
+                if !in_service {
+                    due.extend(waiting.paths.drain());
+                }
+            }
+            !ended
+        });
+        Some(due)
+    }
+
+    /// Whether a queued release is ready to have its pin boundary fixed (see
+    /// [`Self::take_due_releases`]), and how the check should take the
+    /// listing fence for it: try it, or, once a release has waited
+    /// [`Self::PIN_BOUNDARY_TRY_FOR`] for a turn that continuous scan captures
+    /// keep taking, wait for it up to [`Self::PIN_BOUNDARY_FENCE_WAIT`], as a
+    /// compaction's publish waits for it. A waiting writer holds back scans
+    /// that would start capturing meanwhile, so after a wait that timed out
+    /// the check only tries again, until a backoff that doubles with each
+    /// timeout, up to [`Self::PIN_BOUNDARY_WAIT_BACKOFF_MAX`], has passed.
+    fn pin_boundary_wanted(&self) -> Option<PinBoundaryWait> {
+        let releases = self.retired_releases.lock();
+        let now = Instant::now();
+        let may_wait = releases.next_fence_wait.is_none_or(|at| now >= at);
+        let mut wanted = None;
+        for waiting in releases
+            .waiting
+            .iter()
+            .filter(|waiting| waiting.first_later_pin.is_none())
+        {
+            let queued_for = now.duration_since(waiting.queued_at);
+            if may_wait && queued_for >= Self::PIN_BOUNDARY_TRY_FOR {
+                return Some(PinBoundaryWait::Wait);
+            }
+            if queued_for >= Self::OLD_SCAN_POLL {
+                wanted = Some(PinBoundaryWait::Try);
+            }
+        }
+        wanted
+    }
+
+    /// Record how a wait for the listing fence ended: a timeout doubles the
+    /// backoff before the next wait, and taking the fence resets it.
+    fn fence_wait_finished(&self, took_fence: bool) {
+        let mut releases = self.retired_releases.lock();
+        if took_fence {
+            releases.next_fence_wait = None;
+            releases.fence_wait_backoff = Duration::ZERO;
+        } else {
+            let backoff = (releases.fence_wait_backoff * 2)
+                .clamp(Self::OLD_SCAN_POLL, Self::PIN_BOUNDARY_WAIT_BACKOFF_MAX);
+            releases.fence_wait_backoff = backoff;
+            releases.next_fence_wait = Some(Instant::now() + backoff);
+        }
+    }
+
+    /// The place the next scan pin will take, and the place of the oldest
+    /// live pin that names a snapshot neither current nor protected now: a
+    /// scan, or a cached scan view, planned before a retirement the in-memory
+    /// state has since applied.
+    fn oldest_stale_scan_pin(&self) -> (u64, Option<u64>) {
+        let (next_pin, pins): (u64, Vec<(u64, Vec<String>)>) = {
+            let refs = self.snapshot_scan_refs.lock();
+            (
+                refs.next_pin(),
+                refs.pins().map(|(pin, ids)| (pin, ids.to_vec())).collect(),
+            )
+        };
+        let protected = self.protected_snapshots.load();
+        let current = self.get_current_snapshot_id();
+        let oldest = pins
+            .iter()
+            .find(|(_, ids)| {
+                ids.iter()
+                    .any(|id| *id != current && !protected.contains_key(id))
+            })
+            .map(|(pin, _)| *pin);
+        (next_pin, oldest)
+    }
+
+    /// On a replica, release what the Vortex caches hold of the files the head
+    /// it just followed retired, once its scans of older snapshots end. The
+    /// writer releases files it retires the same way, but a replica neither
+    /// compacts nor deletes files: following the head is when it learns of a
+    /// retirement. Spawned, since the caller holds the write lock.
+    fn schedule_followed_retirement_release(&self) {
+        if !self.serves_from_writer() {
+            return;
+        }
+        let table = self.clone_for_write();
+        tokio::spawn(async move {
+            table.release_followed_retirements().await;
+        });
+    }
+
+    async fn release_followed_retirements(&self) {
+        // An instance out of maintenance reads no more of the catalog; the
+        // instance replacing it follows the head from here.
+        if !self.maintenance_still_admitted() {
+            return;
+        }
+        let Some(native) = self
+            .catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        else {
+            return;
+        };
+        // A replica follows the head and reloads under `write_lock`, and
+        // `loaded_revision` names the revision its current snapshot came from.
+        // Under the lock, a retired set read at that revision is of the state
+        // scans plan from; a reload in progress, or another table on the log
+        // that followed further, would otherwise pair a later head's
+        // retirements with snapshots that still name those files. Only the
+        // read holds it.
+        let read = {
+            let _reload_guard = self.write_lock.lock().await;
+            let revision = self.loaded_revision.load(Ordering::Acquire);
+            native
+                .retired_files_to_release(&self.table_metadata.table_id, revision)
+                .await
+        };
+        match read {
+            Ok(Some(keys)) => self.observe_retired_files(&keys).await,
+            // The head is not settled, or the log is past what this table
+            // loaded; the next head this table follows releases them.
+            Ok(None) => {}
+            Err(error) => {
+                // The files stay cached until capacity evicts them.
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    %error,
+                    "Did not release the cached segments of files the followed head retired"
+                );
+            }
         }
     }
 
@@ -13131,8 +13729,14 @@ impl CayenneTableProvider {
             return;
         };
         // Starts the retired files' store-side retention as early as the
-        // sweep would; the cache itself keeps none of them.
-        self.observe_retired_files(&files.retired);
+        // sweep would; the cache itself keeps none of them. A replica leaves
+        // its retired files to [`Self::release_followed_retirements`], which
+        // reads them in step with the snapshot its scans plan from: read here,
+        // without `write_lock`, a reload in progress could pair the next head's
+        // retirements with the previous head's current snapshot.
+        if !self.serves_from_writer() {
+            self.observe_retired_files(&files.retired).await;
+        }
         let cache = disk_cache.binding.cache();
         let namespace = disk_cache.binding.namespace();
         let keep: HashSet<ObjectStorePath> = files
@@ -13319,7 +13923,7 @@ impl CayenneTableProvider {
                 return;
             }
         };
-        self.observe_retired_files(&keys);
+        self.observe_retired_files(&keys).await;
         if keys.is_empty() {
             maintenance_metrics::track_maintenance(
                 table_name,
@@ -15730,6 +16334,7 @@ impl CayenneTableProvider {
             inlined_structural_epoch: Arc::new(AtomicU64::new(0)),
             scan_view_cache: Arc::new(ScanViewCache::default()),
             weak_self: Arc::new(std::sync::OnceLock::new()),
+            retired_releases: Arc::new(ParkingMutex::new(RetiredReleases::default())),
             scan_input_version,
             structural_version: Arc::new(
                 crate::provider::structural_version::StructuralVersion::new(),
@@ -18510,6 +19115,7 @@ impl CayenneTableProvider {
             inlined_structural_epoch: Arc::clone(&self.inlined_structural_epoch),
             scan_view_cache: Arc::clone(&self.scan_view_cache),
             weak_self: Arc::clone(&self.weak_self),
+            retired_releases: Arc::clone(&self.retired_releases),
             scan_input_version: Arc::clone(&self.scan_input_version),
             structural_version: Arc::clone(&self.structural_version),
             pending_inline_tombstones: Arc::clone(&self.pending_inline_tombstones),
@@ -42257,6 +42863,7 @@ impl CayenneTableProvider {
         if let Some(disk_cache) = &self.disk_cache {
             disk_cache.wake.notify_one();
         }
+        self.schedule_followed_retirement_release();
 
         Ok(())
     }
@@ -105043,6 +105650,7 @@ mod tests {
     mod partitioned_encode_budget;
     mod repeated_keys;
     mod replica_read_deadline;
+    mod retired_segment_release;
     mod scan_deletes_across_compaction;
     mod staged_publish_drain;
     mod update_visibility;
