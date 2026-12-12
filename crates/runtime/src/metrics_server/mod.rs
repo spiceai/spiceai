@@ -16,6 +16,7 @@ limitations under the License.
 
 pub mod cluster;
 
+use crate::flight::RateLimits;
 use bytes::Bytes;
 use cluster::ClusterMetricsCollector;
 use governor::{
@@ -49,6 +50,22 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
 type DirectRateLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock, NoOpMiddleware>;
+
+/// Limits `/metrics` requests. Each scope has its own budget, so neither can
+/// use up the other's.
+pub(crate) struct MetricsRateLimiter {
+    instance: DirectRateLimiter,
+    cluster: DirectRateLimiter,
+}
+
+impl MetricsRateLimiter {
+    pub(crate) fn new(rate_limits: &RateLimits) -> Self {
+        Self {
+            instance: RateLimiter::direct(rate_limits.metrics_endpoint_limit),
+            cluster: RateLimiter::direct(rate_limits.cluster_metrics_limit),
+        }
+    }
+}
 
 const PERCENTILES: [f64; 4] = [50.0, 90.0, 95.0, 99.0];
 
@@ -97,7 +114,7 @@ pub(crate) async fn start<A>(
     prometheus_registry: Option<prometheus::Registry>,
     tls_config: Option<Arc<TlsConfig>>,
     cluster_collector: Option<Arc<ClusterMetricsCollector>>,
-    rate_limiter: Option<Arc<DirectRateLimiter>>,
+    rate_limiter: Option<Arc<MetricsRateLimiter>>,
 ) -> Result<()>
 where
     A: ToSocketAddrs + Debug + Clone + Copy,
@@ -158,7 +175,7 @@ fn process_tls_tcp_stream(
     client_auth: ClientAuthEnforcement,
     prometheus_registry: prometheus::Registry,
     cluster_collector: Option<Arc<ClusterMetricsCollector>>,
-    rate_limiter: Option<Arc<DirectRateLimiter>>,
+    rate_limiter: Option<Arc<MetricsRateLimiter>>,
     handshake_timeout: Duration,
 ) {
     tokio::spawn(async move {
@@ -199,7 +216,7 @@ fn process_tcp_stream(
     stream: TcpStream,
     prometheus_registry: prometheus::Registry,
     cluster_collector: Option<Arc<ClusterMetricsCollector>>,
-    rate_limiter: Option<Arc<DirectRateLimiter>>,
+    rate_limiter: Option<Arc<MetricsRateLimiter>>,
 ) {
     tokio::spawn(serve_connection(
         stream,
@@ -224,7 +241,7 @@ async fn serve_connection<S>(
     client: Client,
     prometheus_registry: prometheus::Registry,
     cluster_collector: Option<Arc<ClusterMetricsCollector>>,
-    rate_limiter: Option<Arc<DirectRateLimiter>>,
+    rate_limiter: Option<Arc<MetricsRateLimiter>>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -273,7 +290,7 @@ fn parse_query_string(query: &str) -> HashMap<String, String> {
 async fn handle_http_request<B>(
     prometheus_registry: &prometheus::Registry,
     cluster_collector: Option<&ClusterMetricsCollector>,
-    rate_limiter: Option<&DirectRateLimiter>,
+    rate_limiter: Option<&MetricsRateLimiter>,
     client: Client,
     req: &Request<B>,
 ) -> Response<Full<Bytes>> {
@@ -306,7 +323,26 @@ async fn handle_http_request<B>(
         return resp;
     }
 
-    if let Some(Err(wait_time)) = rate_limiter.map(DirectRateLimiter::check) {
+    // Check for ?scope=cluster query parameter
+    let query_params = req
+        .uri()
+        .query()
+        .map(parse_query_string)
+        .unwrap_or_default();
+
+    let is_cluster_scope = query_params
+        .get(SCOPE_PARAM)
+        .is_some_and(|v| v == SCOPE_CLUSTER);
+
+    let scope_limiter = rate_limiter.map(|limiter| {
+        if is_cluster_scope {
+            &limiter.cluster
+        } else {
+            &limiter.instance
+        }
+    });
+
+    if let Some(Err(wait_time)) = scope_limiter.map(DirectRateLimiter::check) {
         let retry_after =
             retry_after_seconds(wait_time.wait_time_from(DefaultClock::default().now()));
         let mut resp = Response::new(Full::from(format!(
@@ -320,17 +356,6 @@ async fn handle_http_request<B>(
         }
         return resp;
     }
-
-    // Check for ?scope=cluster query parameter
-    let query_params = req
-        .uri()
-        .query()
-        .map(parse_query_string)
-        .unwrap_or_default();
-
-    let is_cluster_scope = query_params
-        .get(SCOPE_PARAM)
-        .is_some_and(|v| v == SCOPE_CLUSTER);
 
     let body: Bytes = if is_cluster_scope {
         // Cluster-wide metrics requested
@@ -1853,12 +1878,46 @@ mod tests {
         );
     }
 
+    /// Allows one `/metrics` request a minute in each scope.
+    fn one_request_a_minute() -> MetricsRateLimiter {
+        let quota = Quota::per_minute(NonZeroU32::new(1).expect("test quota must be non-zero"));
+        MetricsRateLimiter {
+            instance: RateLimiter::direct(quota),
+            cluster: RateLimiter::direct(quota),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handle_http_request_limits_each_scope_separately() {
+        let registry = prometheus::Registry::new();
+        let rate_limiter = one_request_a_minute();
+
+        for (uri, expected) in [
+            ("/metrics?scope=cluster", StatusCode::OK),
+            ("/metrics?scope=cluster", StatusCode::TOO_MANY_REQUESTS),
+            ("/metrics", StatusCode::OK),
+            ("/metrics", StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let request = Request::builder()
+                .uri(uri)
+                .body(())
+                .expect("test request should build");
+            let response = handle_http_request(
+                &registry,
+                None,
+                Some(&rate_limiter),
+                Client::Admitted,
+                &request,
+            )
+            .await;
+            assert_eq!(response.status(), expected, "{uri}");
+        }
+    }
+
     #[tokio::test]
     async fn test_handle_http_request_rate_limit_returns_retry_after() {
         let registry = prometheus::Registry::new();
-        let rate_limiter = RateLimiter::direct(Quota::per_minute(
-            NonZeroU32::new(1).expect("test quota must be non-zero"),
-        ));
+        let rate_limiter = one_request_a_minute();
         let request = Request::builder()
             .uri("/metrics")
             .body(())
@@ -1900,9 +1959,7 @@ mod tests {
         // Health probes (used by readiness checks) must never be subject to the /metrics
         // bucket — otherwise an exhausted limiter would also fail liveness.
         let registry = prometheus::Registry::new();
-        let rate_limiter = RateLimiter::direct(Quota::per_minute(
-            NonZeroU32::new(1).expect("test quota must be non-zero"),
-        ));
+        let rate_limiter = one_request_a_minute();
         let metrics_request = Request::builder()
             .uri("/metrics")
             .body(())
@@ -1949,9 +2006,7 @@ mod tests {
     #[tokio::test]
     async fn test_handle_http_request_non_metrics_paths_return_not_found() {
         let registry = prometheus::Registry::new();
-        let rate_limiter = RateLimiter::direct(Quota::per_minute(
-            NonZeroU32::new(1).expect("test quota must be non-zero"),
-        ));
+        let rate_limiter = one_request_a_minute();
 
         // Paths other than /health and /metrics must return 404 and must NOT consume the
         // rate-limit bucket — otherwise the limiter could be bypassed by scraping `/`,
