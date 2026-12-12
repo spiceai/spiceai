@@ -227,7 +227,7 @@ NO_RESPONSE=0
 # The cases whose status differs from SKILL.md's table, one line each.
 MISMATCH=""
 # $1 = label, $2 = the statuses SKILL.md expects, then curl's arguments. Statuses are
-# separated by |, and one written 400:TEXT counts only when the response body contains TEXT.
+# separated by |, and one written CODE:TEXT counts only when the response body contains TEXT.
 run() {
   local label="$1" want="$2"; shift 2
   local out rc=0 code body alt rest ok="" expected
@@ -262,7 +262,7 @@ run "{\"refresh_mode\":\"full\"} with application/json" 201 -H 'Content-Type: ap
 run "{\"refresh_mode\":\"bogus\"} via curl -d (form Content-Type)" 415 -d '{"refresh_mode":"bogus"}'
 run "{\"refresh_mode\":\"bogus\"} with no Content-Type" 201 -H 'Content-Type:' --data-binary '{"refresh_mode":"bogus"}'
 run "malformed {not json, application/json" '400:Failed to parse the request body as JSON' -H 'Content-Type: application/json' -d '{not json'
-run "{\"refresh_mode\":\"bogus\"} with application/json" "422:refresh_mode 'bogus'|400:refresh_mode 'bogus'" -H 'Content-Type: application/json' -d '{"refresh_mode":"bogus"}'
+run "{\"refresh_mode\":\"bogus\"} with application/json" "422:refresh_mode 'bogus'|422:unknown variant \`bogus\`, expected one of \`disabled\`" -H 'Content-Type: application/json' -d '{"refresh_mode":"bogus"}'
 if [[ -n "$PID" ]] && ! { spiced_running && owns_listener "$PID" "$HTTP_ADDR"; }; then
   echo "error: spiced pid $PID exited or released $HTTP_ADDR during the run, so the rows above may not be its own"
   exit 1

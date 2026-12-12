@@ -272,26 +272,29 @@ for m in $MODES; do for c in ts_iso ts_iso_off ts_iso_naive; do
   # ends, so a query that may have scanned after the cutoff's moment is reported as
   # unchecked, never compared: one that may have run past that moment by a monotonic clock,
   # or one during which the wall clock (spiced's too) was set.
-  read -r w0 m0 _ <<<"$(clocks)"
+  read -r w0 m0 h0 <<<"$(clocks)"
   [ -n "${m0:-}" ] || { fail "$t: could not read the clocks"; continue; }
   q_start=${w0%.*}
   LIVE_FROM=$($PY -c "import datetime as d, sys; print((d.datetime.fromtimestamp(int(sys.argv[1]) + int(sys.argv[2]), d.timezone.utc) - d.timedelta(hours=24)).strftime('%Y-%m-%d %H:%M:%S'))" "$q_start" "$LIVE_MARGIN")
   out=$(q "select count(*) filter (where ts < TIMESTAMP '$EXPIRED_BEFORE'), count(*) filter (where ts >= TIMESTAMP '$LIVE_FROM'), count(*) filter (where ts is null) from $t") \
     || { fail "$t: query failed"; continue; }
-  read -r w1 m1 _ <<<"$(clocks)"
+  read -r w1 m1 h1 <<<"$(clocks)"
   # The cutoff's moment is q_start + LIVE_MARGIN, which is w0 + LIVE_MARGIN - (w0 - q_start).
   why=$($PY -c 'import math, sys
-w0, m0, w1, m1, margin, wl, ml = map(float, sys.argv[1:8])
+w0, m0, w1, m1, margin, wl, ml, h0, h1 = map(float, sys.argv[1:10])
 ran, moved = m1 - m0, (w1 - w0) - (m1 - m0)
-# Since the loads began; besides a step, NTP slews the wall clock by at most 0.5 ms a second.
+# Since the loads began. Besides a step, NTP slews the wall clock against the monotonic one
+# (ntpd by at most 0.5 ms a second): 1 ms a second is allowed on top of 0.5 s, and a faster
+# slew fails as unchecked.
 since = (w1 - wl) - (m1 - ml)
 if abs(moved) > 0.5:
     print("the clock was set %+.0f s while the query ran; run it again" % moved)
 elif abs(since) > 0.5 + 0.001 * (m1 - ml):
     print("the clock was set %+.0f s after the datasets began loading; run it again" % since)
-# A smaller step forward moves the cutoff spiced scans with forward too: it counts as time run.
-elif ran + max(moved, 0) + (w0 - math.floor(w0)) > margin:
-    print("the query may have run %.1f s past its live cutoff, %.0f s after its start; run it on a less loaded host" % (ran + max(moved, 0) + (w0 - math.floor(w0)) - margin, margin))' "$w0" "$m0" "$w1" "$m1" "$LIVE_MARGIN" "$LOAD_W" "$LOAD_M") \
+# A smaller step forward moves the cutoff spiced scans with forward too: it counts as time
+# run, as does how far each monotonic reading may be off (h0, h1, from clocks()).
+elif max(ran + h0 + h1, w1 - w0) + (w0 - math.floor(w0)) > margin:
+    print("the query may have run %.2f s past its live cutoff, %.0f s after its start; run it on a less loaded host" % (max(ran + h0 + h1, w1 - w0) + (w0 - math.floor(w0)) - margin, margin))' "$w0" "$m0" "$w1" "$m1" "$LIVE_MARGIN" "$LOAD_W" "$LOAD_M" "$h0" "$h1") \
     || { fail "$t: could not read the clocks"; continue; }
   if [ -n "$why" ]; then
     fail "$t: its counts cannot be checked: $why"
