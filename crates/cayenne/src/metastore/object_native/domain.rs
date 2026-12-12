@@ -1105,6 +1105,35 @@ impl Domain {
         }))
     }
 
+    /// The keys of `table_id`'s retired files that are not deleted yet, for
+    /// releasing what the caches hold of them. Answers on a replica too, which
+    /// `retired_files` does not: that read licenses deletes, while a release
+    /// only drops cached copies of files no committed snapshot names. `None`
+    /// under the same conditions as [`Self::cacheable_files`], and when the
+    /// log is no longer at `revision`, the revision the caller's table has
+    /// loaded: another table on the log can follow the writer further, and the
+    /// retired set of a later revision names files the caller's current
+    /// snapshot may still read.
+    pub(super) async fn retired_files_to_release(
+        &self,
+        table_id: &str,
+        revision: u64,
+    ) -> CatalogResult<Option<Vec<String>>> {
+        let inner = self.inner.take().await;
+        let stopped = !matches!(inner.stop, None | Some(Stop::Replica));
+        if stopped
+            || inner.reread
+            || inner.revision != revision
+            || inner.has_uncommitted(table_id)
+            || inner.reserved(table_id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            inner.table(table_id)?.retired.iter().cloned().collect(),
+        ))
+    }
+
     /// The runtime's bookkeeping value under `key` (a CDC position, a dataset
     /// checkpoint), kept in the catalog beside the data it describes. On a
     /// replica, the value as of the writer's latest commit: the log follows
