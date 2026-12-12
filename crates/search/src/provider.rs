@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use datafusion::{
     catalog::{Session, TableProvider},
     common::TableReference,
-    common::{Column, Constraint, Constraints, DFSchemaRef, JoinType},
+    common::{Column, Constraint, Constraints, DFSchemaRef, JoinType, NullEquality},
     datasource::{DefaultTableSource, TableType},
     error::DataFusionError,
     logical_expr::{
@@ -327,7 +327,7 @@ impl SearchQueryProvider {
         let mut bldr = search_index_table
             // Add subquery so that we can uniquely identify columns between search index and underlying table scan.
             .alias("search_index")?
-            .join(
+            .join_detailed(
                 self.underlying_table_scan(projection_column_names, filters, &search_index_schema)?,
                 // The base table decides which rows exist, so a hit whose primary key is
                 // not there is a stale index entry rather than a result. An outer join
@@ -353,6 +353,10 @@ impl SearchQueryProvider {
                     })
                     .cloned()
                     .reduce(Expr::and),
+                // A NULL key component is part of the key, as it is in the index, which holds
+                // one document per key with NULL equal to NULL. A join where NULL equals
+                // nothing would drop every hit whose key has a NULL component.
+                NullEquality::NullEqualsNull,
             )?;
         let join_schema = Arc::clone(bldr.schema());
 

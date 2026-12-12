@@ -504,9 +504,8 @@ fn structural_search_response_accepts_additional_columns_in_primary_key() {
     );
 }
 
-// Regression guard for `s3vectors_composite_with_where_response`, whose two results at 0.62 swapped
-// places between runs while the server wrote each result's `primary_key` object in a per-row hash
-// order. JSON object members are unordered, so the tie-break must not depend on their order.
+// Guards the tie order in `s3vectors_composite_with_where_response`, whose two results score 0.62.
+// JSON object members are unordered, so the tie-break must not depend on their order.
 #[test]
 fn normalized_tie_order_ignores_primary_key_field_order() {
     let dermatomycosis = (
@@ -575,9 +574,9 @@ fn normalize_search_response_json(
     if let Some(duration) = json.get_mut("duration_ms") {
         *duration = json!("duration_ms_val");
     }
-    // JSON object members are unordered, and some of a result's objects (`data`, `matches`)
-    // come out of a per-row hash map. Sort every object's keys before the tie-breaks below
-    // compare them, so equal scores order the same way in every run.
+    // JSON object members are unordered, so sort every object's keys before the tie-breaks below
+    // compare them: equal scores then order the same way whatever order the server writes a
+    // result's members in.
     sort_json_keys(&mut json);
     if let Some(matches) = json.get_mut("results").and_then(|m| m.as_array_mut()) {
         // To avoid inconsistent snapshots when scores are equal (common when using RRF)
