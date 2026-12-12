@@ -1,15 +1,24 @@
 ---
-source: crates/runtime/tests/models/hf.rs
+source: crates/runtime-http/tests/models/hf.rs
 expression: "normalize_chat_completion_response(response, true)"
 ---
 {
   "choices": [
     {
-      "finish_reason": "stop",
+      "finish_reason": "tool_calls",
       "index": 0,
       "message": {
-        "content": "content_val",
-        "role": "assistant"
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "function": {
+              "arguments": "{\"tables\":\"spice.public.taxi_trips\",\"search\":\"\"}",
+              "name": "table_schema"
+            },
+            "id": "call-7e0188a7-02d3-4391-9c18-2059ad39468a",
+            "type": "function"
+          }
+        ]
       }
     }
   ],
