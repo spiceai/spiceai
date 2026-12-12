@@ -131,18 +131,47 @@ pub struct LeaseSettings {
     pub identity: Option<&'static str>,
     /// The process the lease names; `None` for this process's
     /// [`util::instance_id::process_id`]. Tests that simulate two OS processes
-    /// of one identity give each its own.
+    /// of one identity give each its own, unique in the test binary: whether a
+    /// process has seen a lease before is recorded per process name for the
+    /// whole binary.
     pub process: Option<&'static str>,
 }
 
 impl Default for LeaseSettings {
     fn default() -> Self {
         Self {
-            duration: std::time::Duration::from_secs(30),
+            duration: writer_lease_duration(),
             identity: None,
             process: None,
         }
     }
+}
+
+/// How long a writer lease lasts without renewal, unless an end-to-end test
+/// shortens it.
+pub const WRITER_LEASE_DURATION: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Replaces [`WRITER_LEASE_DURATION`], in seconds, for end-to-end tests that
+/// wait for writing to move between instances; it only shortens the lease.
+/// Every timing of the lease derives from it: renewal, the writer's gate, the
+/// lapse, balancing and the wait for another instance's registration. Not a
+/// setting: the lease is fixed.
+const TEST_WRITER_LEASE_ENV: &str = "SPICE_TEST_CAYENNE_WRITER_LEASE_SECS";
+
+/// The writer lease duration: [`WRITER_LEASE_DURATION`], unless an end-to-end
+/// test shortens it. Every instance on one location should use the same value:
+/// another instance judges the lease lapsed after the duration its holder
+/// wrote into it, so a mismatch changes only how soon writing moves.
+#[must_use]
+pub fn writer_lease_duration() -> std::time::Duration {
+    static DURATION: std::sync::LazyLock<std::time::Duration> = std::sync::LazyLock::new(|| {
+        std::env::var(TEST_WRITER_LEASE_ENV)
+            .ok()
+            .and_then(|secs| secs.parse::<u64>().ok())
+            .filter(|secs| *secs > 0 && *secs < WRITER_LEASE_DURATION.as_secs())
+            .map_or(WRITER_LEASE_DURATION, std::time::Duration::from_secs)
+    });
+    *DURATION
 }
 
 /// A commit whose outcome is unknown: the prepared attempt, whose bytes and
@@ -474,6 +503,15 @@ pub(crate) fn fenced_message(dataset: &str) -> String {
 pub(crate) fn not_writer_message(dataset: &str) -> String {
     format!(
         "{} accepts no change from this table: either another Spice instance writes the dataset, or this instance took it over after the table opened and reloads it before writing. Retry the change.",
+        subject(dataset)
+    )
+}
+
+/// The refusal of a write while the renewal of this instance's writer lease
+/// has not landed before the lease could lapse.
+pub(crate) fn late_renewal_message(dataset: &str) -> String {
+    format!(
+        "{} accepts no change for now: the renewal of this instance's writer lease is late (the state location answered slowly or not at all), so this instance stops writing until the renewal lands. Retry the change.",
         subject(dataset)
     )
 }

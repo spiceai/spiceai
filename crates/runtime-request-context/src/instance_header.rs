@@ -15,8 +15,9 @@ limitations under the License.
 */
 
 //! The instance that served a response, named on HTTP and Arrow Flight responses
-//! to callers that were not refused by authentication or the request-origin
-//! check, so a caller behind a load balancer can tell which replica answered.
+//! to callers that authentication admitted (never on the open probe routes
+//! `/health` and `/v1/ready`), so a caller behind a load balancer can tell which
+//! replica answered.
 
 use std::sync::LazyLock;
 

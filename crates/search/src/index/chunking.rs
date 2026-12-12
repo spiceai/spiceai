@@ -33,7 +33,7 @@ use datafusion::{
     error::{DataFusionError, Result as DataFusionResult},
     functions_aggregate::expr_fn::{array_agg, first_value},
     logical_expr::{Aggregate, LogicalPlan, LogicalPlanBuilder, Sort, SortExpr, expr::Alias},
-    prelude::{Expr, ExprFunctionExt, col},
+    prelude::{Expr, ExprFunctionExt},
 };
 use datafusion_expr::ident;
 use itertools::Itertools;
@@ -1066,7 +1066,7 @@ impl SearchIndex for ChunkedSearchIndex {
         let tbl = self.inner.query_table_provider(query)?;
         let schema = tbl.schema();
 
-        let mut sort_order_by = vec![SortExpr::new(col(SEARCH_SCORE_COLUMN_NAME), false, false)];
+        let mut sort_order_by = vec![SortExpr::new(ident(SEARCH_SCORE_COLUMN_NAME), false, false)];
 
         let pk_order_by: Vec<SortExpr> = pk_expr
             .iter()
@@ -1110,7 +1110,7 @@ impl SearchIndex for ChunkedSearchIndex {
         let agg = LogicalPlan::Aggregate(Aggregate::try_new(tbl, pk_expr, aggr_expr.clone())?);
 
         let final_sort = LogicalPlan::Sort(Sort {
-            expr: vec![SortExpr::new(col(SEARCH_SCORE_COLUMN_NAME), false, false)],
+            expr: vec![SortExpr::new(ident(SEARCH_SCORE_COLUMN_NAME), false, false)],
             input: agg.into(),
             fetch: None,
         });

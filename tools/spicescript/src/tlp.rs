@@ -25,6 +25,12 @@ limitations under the License.
 
 use crate::generate::SplitMix64;
 
+/// An identifier in double quotes, which `DataFusion` and `PostgreSQL` both
+/// read case-sensitively, so mixed-case column names keep their case.
+pub fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
     Int,
@@ -227,7 +233,7 @@ impl<'a> Generator<'a> {
     }
 
     fn numeric_expr(&mut self, column: &Column) -> String {
-        let c = &column.name;
+        let c = quote(&column.name);
         match self.rng.int(0, 5) {
             0 => format!("abs({c})"),
             1 => format!("({c} + {})", self.numeric_literal(column.family)),
@@ -242,7 +248,7 @@ impl<'a> Generator<'a> {
             }
             3 => format!("coalesce({c}, {})", self.numeric_literal(column.family)),
             4 => format!("(- {c})"),
-            _ => c.clone(),
+            _ => c,
         }
     }
 
@@ -251,7 +257,8 @@ impl<'a> Generator<'a> {
             return (*self.pick(&["NULL", "TRUE", "FALSE", "(1 = NULL)"])).to_string();
         }
         let column = self.pick(self.columns).clone();
-        let col = column.name.as_str();
+        let col = quote(&column.name);
+        let col = col.as_str();
         if self.chance(0.12) {
             return format!(
                 "({col} IS {}NULL)",
@@ -282,7 +289,7 @@ impl<'a> Generator<'a> {
                             .filter(|o| o.family.numeric())
                             .cloned()
                             .collect();
-                        let o = self.pick(&other).name.clone();
+                        let o = quote(&self.pick(&other).name);
                         let op = *self.pick(&["=", "<>", "<", "<=", ">", ">="]);
                         format!("({e} {op} {o})")
                     }

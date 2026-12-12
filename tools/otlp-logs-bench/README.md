@@ -58,7 +58,7 @@ cargo run -p otlp-logs-bench -- compare results-20261208-e97c439b.json results-2
 
 `otlp-logs-bench` can harvest real logs into sanitized, zstd-compressed OTLP protobuf chunks (`.otlp.zst`) with incremental watermarks, and replay them with timestamp restamping instead of synthetic log generation.
 
-- **Sources**: `github-actions` (GitHub Actions workflow logs across configured repositories, defaulting to public `spiceai/*` repos), `github-artifacts` (log files extracted from artifacts in `--artifacts-repo <owner/name>`), `spice-sql` (live rows from a Spice `/v1/sql` endpoint, excluding `cloud_replay`), and `local-files` (local `.log`/`.txt`/`.jsonl`/`.ndjson`/`.zst` files).
+- **Sources**: `github-actions` (GitHub Actions workflow logs across configured repositories, defaulting to public `spiceai/*` repos), `github-artifacts` (log files extracted from artifacts in `--artifacts-repo <owner/name>`), `spice-sql` (live rows from a Spice `/v1/sql` endpoint, excluding `cloud_replay`), `local-files` (local `.log`/`.txt`/`.jsonl`/`.ndjson`/`.zst` files), and `cayenne-vnext` (direct read-only replica scan of an object-native Cayenne `runtime.state.location` in S3/RustFS or local storage; requires `--features cayenne`).
 - **Sanitization**: tokens, AWS/Slack/Google/Azure/API keys, JWTs, URL userinfo credentials, `Authorization` / `X-API-Key` headers, single- and multi-line PEM private keys, signed URL parameters, inline/JSON secret assignments, and ANSI escapes are scrubbed before writing chunks. A corpus built from private repositories or internal environments can still contain internal metadata or PII and must never be committed or uploaded to public issues or PRs.
 - **Queries**: replaying `--corpus` runs four SQL queries modeled on the Hippodrome log search categories (recent log fetch, multi-term count, exact trace lookup, and minute/service group-by histogram) using services and error tokens extracted from the corpus. Synthetic mode keeps the original Q1–Q4 definitions unchanged.
 
@@ -69,6 +69,14 @@ cargo run --release -p otlp-logs-bench -- corpus harvest \
   --sources github-actions \
   --target-raw-mib 1024
 
+# Harvest directly from an object-native Cayenne state location (read-only replica, requires --features cayenne)
+cargo run --release -p otlp-logs-bench --features cayenne -- corpus harvest \
+  --out ./log-corpus \
+  --sources cayenne-vnext \
+  --cayenne-state-location s3://log-ingest-query/state \
+  --cayenne-s3-endpoint http://rustfs-svc.dataplatform.svc.cluster.local:9000 \
+  --target-raw-mib 0
+
 # Inspect corpus chunks, compression ratio, and extracted query targets
 cargo run --release -p otlp-logs-bench -- corpus inspect ./log-corpus
 
@@ -78,4 +86,22 @@ cargo run --release -p otlp-logs-bench -- run \
   --corpus ./log-corpus \
   --corpus-max-date 2026-12-10 \
   --label real-corpus
+```
+
+## Cluster Scenario (`scenario`)
+
+`otlp-logs-bench scenario` drives an external Spice runtime with adaptive raw-MiB/s ramp steps followed by a sustained soak using real `.otlp.zst` corpus chunks from S3/RustFS or local disk, concurrent log-analytics SQL queries, end-to-end freshness probes, and periodic OTLP/HTTP protobuf metrics export. Passing `--tenants <N>` enables multi-tenant mode: each OTLP export batch and freshness probe stamps tenant identity onto the configured `--tenant-column` (default `scope_name`, via `ScopeLogs.scope.name`) using `--tenant-distribution` (`zipf` or `uniform`), scopes every SQL query and freshness probe to a single tenant, and verifies returned fetch rows for zero `cross_tenant_leaks`. On `SIGTERM`/`SIGINT`, it flushes final metrics with `cancelled=true`, writes `headline.json` and `summary.json`, and exits `130`.
+
+```bash
+otlp-logs-bench scenario \
+  --flight-endpoint spice-sink:50051 \
+  --http-endpoint http://spice-sink:8090 \
+  --otel-metrics-endpoint http://otel-collector:4318/v1/metrics \
+  --corpus-s3-endpoint http://rustfs:9000 \
+  --corpus-s3-bucket log-corpus \
+  --tenants 32 \
+  --tenant-column scope_name \
+  --tenant-distribution zipf \
+  --headline-path /results/headline.json \
+  --summary-path /results/summary.json
 ```

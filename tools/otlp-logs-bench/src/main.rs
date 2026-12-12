@@ -14,12 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+mod cayenne_harvest;
 mod cluster;
 mod corpus;
 mod generator;
 mod harvest;
 mod metrics;
 mod s3_proxy;
+mod scenario;
 mod scorecard;
 mod workload;
 
@@ -73,6 +75,8 @@ enum Commands {
         #[command(subcommand)]
         command: CorpusCommands,
     },
+    /// Drive an external Spice runtime with adaptive ramp/soak corpus replay, concurrent SQL queries, freshness probes, and OTLP metrics export.
+    Scenario(Box<scenario::ScenarioArgs>),
 }
 
 #[derive(Subcommand)]
@@ -92,7 +96,7 @@ struct HarvestArgs {
     #[arg(long)]
     out: PathBuf,
 
-    /// Comma-separated sources: `github-actions`, `github-artifacts`, `spice-sql`, `local-files`.
+    /// Comma-separated sources: `github-actions`, `github-artifacts`, `spice-sql`, `local-files`, `cayenne-vnext`.
     #[arg(long, value_delimiter = ',', default_values_t = vec![
         "github-actions".to_string(),
     ])]
@@ -149,6 +153,42 @@ struct HarvestArgs {
     /// Source partition name used when ingesting `--local-logs`.
     #[arg(long, default_value = "k8s_local")]
     local_source_name: String,
+
+    /// Object-native Cayenne `runtime.state.location` (`s3://<bucket>/<prefix>`, `file:///path`, or local path) for `cayenne-vnext`.
+    #[arg(long)]
+    cayenne_state_location: Option<String>,
+
+    /// Dataset name inside the Cayenne catalog to read when `cayenne-vnext` is enabled.
+    #[arg(long, default_value = "otel_logs")]
+    cayenne_dataset: String,
+
+    /// Output corpus source partition (`chunks/source=<name>/...`) for `cayenne-vnext`.
+    #[arg(long, default_value = "live_cluster")]
+    cayenne_source_name: String,
+
+    /// Optional S3-compatible endpoint URL (e.g. `http://rustfs.spiceai-testing:9000`) for `cayenne-vnext`.
+    #[arg(long)]
+    cayenne_s3_endpoint: Option<String>,
+
+    /// AWS region for S3-compatible `cayenne-vnext` state locations.
+    #[arg(long, default_value = "us-east-1")]
+    cayenne_s3_region: String,
+
+    /// Comma-separated `log.source` values to skip when harvesting `cayenne-vnext` (prevents replay loops).
+    #[arg(long, value_delimiter = ',', default_values_t = cayenne_harvest::DEFAULT_EXCLUDE_LOG_SOURCES.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())]
+    cayenne_exclude_sources: Vec<String>,
+
+    /// When set, keep only `cayenne-vnext` rows whose `log.source` equals this value.
+    #[arg(long)]
+    cayenne_include_source: Option<String>,
+
+    /// Chronological time-window size in minutes per `cayenne-vnext` scan.
+    #[arg(long, default_value_t = 10)]
+    cayenne_window_minutes: u64,
+
+    /// Safety lag in seconds behind current UTC time when scanning a live `cayenne-vnext` store.
+    #[arg(long, default_value_t = 5)]
+    cayenne_safety_lag_seconds: u64,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -298,6 +338,22 @@ async fn main() -> Result<()> {
                 } else {
                     h.repos
                 };
+                let cayenne_options = h.cayenne_state_location.map(|state_location| {
+                    cayenne_harvest::CayenneHarvestOptions {
+                        state_location,
+                        dataset: h.cayenne_dataset,
+                        s3_endpoint: h.cayenne_s3_endpoint,
+                        s3_region: h.cayenne_s3_region,
+                        exclude_sources: h
+                            .cayenne_exclude_sources
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect(),
+                        include_source: h.cayenne_include_source,
+                        window_minutes: h.cayenne_window_minutes,
+                        safety_lag_seconds: h.cayenne_safety_lag_seconds,
+                    }
+                });
                 harvest::run_harvest(&harvest::HarvestConfig {
                     out_dir: h.out,
                     sources: h.sources,
@@ -314,6 +370,8 @@ async fn main() -> Result<()> {
                     spice_sql_api_key: h.spice_sql_api_key,
                     local_logs_dir: h.local_logs,
                     local_source_name: h.local_source_name,
+                    cayenne_options,
+                    cayenne_source_name: h.cayenne_source_name,
                 })
                 .await?;
             }
@@ -339,6 +397,12 @@ async fn main() -> Result<()> {
             std::fs::write(&out_path, serde_json::to_vec_pretty(&result)?)?;
             println!("\n{}", scorecard::render_single(&result, use_color));
             println!("Saved {}", out_path.display());
+        }
+        Commands::Scenario(args) => {
+            let cancelled = scenario::run_scenario(&args).await?;
+            if cancelled {
+                std::process::exit(130);
+            }
         }
     }
 

@@ -413,10 +413,24 @@ struct WriteOutputOptions<'a> {
     encode_lease: Option<&'a EncodeLease>,
 }
 
+/// Length of the Vortex file header magic written before any data segment.
+const VORTEX_MAGIC_BYTES_LEN: u64 = 4;
+
+/// Below this target size, Vortex's internal block buffering may hold the
+/// entire file until EOF without flushing a segment, so an uncalibrated first
+/// file falls back to the uncompressed byte estimate until a segment flushes.
+const SMALL_TARGET_UNCOMPRESSED_FALLBACK_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum uncompressed-to-target multiplier tolerated on an uncalibrated first
+/// file before forcing rotation, bounding in-flight memory if object-store
+/// uploads stall behind the encoder.
+const MAX_FIRST_FILE_UNCOMPRESSED_MULTIPLIER: u64 = 8;
+
 #[derive(Clone, Copy)]
 struct CompressionEstimate {
     prev_compressed_bytes: u64,
     prev_uncompressed_bytes: u64,
+    learned: bool,
 }
 
 impl CompressionEstimate {
@@ -424,6 +438,7 @@ impl CompressionEstimate {
         Self {
             prev_compressed_bytes: 1,
             prev_uncompressed_bytes: 1,
+            learned: false,
         }
     }
 
@@ -437,6 +452,7 @@ impl CompressionEstimate {
         Ok(Self {
             prev_compressed_bytes: compressed_bytes,
             prev_uncompressed_bytes: uncompressed_bytes,
+            learned: true,
         })
     }
 
@@ -462,15 +478,58 @@ impl CompressionEstimate {
             exec_datafusion_err!("Compressed size estimate does not fit in u64: {estimated}")
         })
     }
+
+    /// Whether the active file has reached `target` compressed bytes.
+    ///
+    /// Combines live compressed bytes (`bytes_written + buffered_bytes`) with
+    /// the learned compression ratio once a prior file has finished. On the
+    /// uncalibrated first file, once Vortex accounts for compressed bytes past
+    /// the 4-byte file header, live compressed bytes govern rotation so
+    /// compressible inputs do not rotate prematurely at 1:1 raw Arrow bytes,
+    /// bounded by a `MAX_FIRST_FILE_UNCOMPRESSED_MULTIPLIER * target` raw-byte
+    /// backstop.
+    fn should_rotate(
+        self,
+        observed_compressed_bytes: u64,
+        uncompressed_bytes_in_file: u64,
+        target: u64,
+    ) -> DFResult<bool> {
+        if observed_compressed_bytes >= target {
+            return Ok(true);
+        }
+        if self.learned {
+            return Ok(self.estimate_compressed_size(uncompressed_bytes_in_file)? >= target);
+        }
+        if uncompressed_bytes_in_file
+            >= target.saturating_mul(MAX_FIRST_FILE_UNCOMPRESSED_MULTIPLIER)
+        {
+            return Ok(true);
+        }
+        if observed_compressed_bytes > VORTEX_MAGIC_BYTES_LEN {
+            return Ok(false);
+        }
+        Ok(target < SMALL_TARGET_UNCOMPRESSED_FALLBACK_BYTES
+            && uncompressed_bytes_in_file >= target)
+    }
 }
 
 struct ActiveFileWriter {
     path: Path,
     sender: futures::channel::mpsc::Sender<RecordBatch>,
+    bytes_written: Arc<std::sync::atomic::AtomicU64>,
+    buffered_bytes: vortex::layout::BufferedBytesTracker,
     task: JoinHandle<DFResult<StagedFile>>,
     /// Fires once the file is encoded, before its last upload step; dropped
     /// unfired when the task ends without encoding it.
     encoded: futures::channel::oneshot::Receiver<()>,
+}
+
+impl ActiveFileWriter {
+    fn observed_compressed_bytes(&self) -> u64 {
+        self.bytes_written
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(self.buffered_bytes.buffered_bytes())
+    }
 }
 
 /// A fully written, staged output file that is not yet visible at `path`.
@@ -1853,11 +1912,13 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
                 .ok_or_else(|| exec_datafusion_err!("Missing the open file of a partition key"))?;
             return Err(failed_send_error(failed.writer).await);
         }
+        let observed_compressed_bytes = file.writer.observed_compressed_bytes();
         if let Some(target) = self.write.target
-            && self
-                .compression_estimate
-                .estimate_compressed_size(file.uncompressed_bytes)?
-                >= target
+            && self.compression_estimate.should_rotate(
+                observed_compressed_bytes,
+                file.uncompressed_bytes,
+                target,
+            )?
             && let Some(file) = self.open.remove(row)
         {
             self.finishing.push(finish_partition_file(file).boxed());
@@ -2304,7 +2365,8 @@ fn run_order(columns: &[ArrowArrayRef]) -> DFResult<UInt32Array> {
 }
 
 /// A single shard writer: drains its receiver, rolling output files by
-/// estimated compressed size (independent per shard), and returns the files it
+/// compressed size (tracked live on the first file, and combined with the
+/// learned ratio thereafter, independent per shard), and returns the files it
 /// wrote. On error it cleans up its own active + finished files before
 /// returning; the caller aggregates across shards.
 #[expect(clippy::too_many_arguments)]
@@ -2405,9 +2467,14 @@ async fn run_shard_writer(
                     })?;
 
                 if let Some(target) = target {
-                    let estimated_compressed = compression_estimate
-                        .estimate_compressed_size(uncompressed_bytes_in_file)?;
-                    if estimated_compressed >= target {
+                    let observed_compressed_bytes = active_writer
+                        .as_ref()
+                        .map_or(0, ActiveFileWriter::observed_compressed_bytes);
+                    if compression_estimate.should_rotate(
+                        observed_compressed_bytes,
+                        uncompressed_bytes_in_file,
+                        target,
+                    )? {
                         let writer = active_writer.take().ok_or_else(|| {
                             exec_datafusion_err!(
                                 "Missing active file writer while finalizing rotated output file"
@@ -2487,6 +2554,10 @@ fn start_file_writer(
     let writer = writer.clone();
     let path_for_task = path.clone();
     let (encoded_tx, encoded) = futures::channel::oneshot::channel::<()>();
+    let bytes_written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let bytes_written_for_task = Arc::clone(&bytes_written);
+    let write_options = writer.write_options();
+    let buffered_bytes = write_options.buffered_bytes_tracker();
 
     let task = tokio::spawn(async move {
         let mut object_writer =
@@ -2495,7 +2566,8 @@ fn start_file_writer(
                 .map_err(|e| {
                     exec_datafusion_err!("Failed to start the upload for '{}': {e}", path_for_task)
                 })?
-                .with_staging_budget(writer.staging_budget.clone());
+                .with_staging_budget(writer.staging_budget.clone())
+                .with_bytes_written(bytes_written_for_task);
 
         let array_session = writer.session.clone();
         // A sorted write checks this file's rows as they pass to the encoder;
@@ -2518,8 +2590,7 @@ fn start_file_writer(
         });
         let stream_adapter = ArrayStreamAdapter::new(dtype, stream);
 
-        let summary = writer
-            .write_options()
+        let summary = write_options
             .write(&mut object_writer, stream_adapter)
             .await
             .map_err(|e| {
@@ -2547,6 +2618,8 @@ fn start_file_writer(
     ActiveFileWriter {
         path,
         sender,
+        bytes_written,
+        buffered_bytes,
         task,
         encoded,
     }
@@ -3358,6 +3431,8 @@ mod tests {
         let writer = ActiveFileWriter {
             path: object_store::path::Path::from("table/pending.vortex"),
             sender,
+            bytes_written: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            buffered_bytes: vortex::layout::BufferedBytesTracker::default(),
             task: tokio::spawn(async move {
                 let _ = gate_rx.await;
                 Err(exec_datafusion_err!(
@@ -8569,6 +8644,254 @@ mod tests {
             .try_collect::<Vec<_>>()
             .await?;
         assert!(files.is_empty(), "found {files:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn compression_estimate_uses_live_bytes_before_learning() -> anyhow::Result<()> {
+        let est = super::CompressionEstimate::identity();
+        let target = 64 * 1024 * 1024_u64;
+
+        // Before compressed bytes are observed past the 4-byte Vortex header, a large target
+        // does not rotate on 1:1 raw Arrow bytes, but still enforces the raw-byte backstop.
+        assert!(!est.should_rotate(4, 128 * 1024 * 1024, target)?);
+        assert!(est.should_rotate(
+            4,
+            target * super::MAX_FIRST_FILE_UNCOMPRESSED_MULTIPLIER,
+            target,
+        )?);
+
+        // Once compressed bytes are observed (buffered or flushed), live bytes control rotation,
+        // and the raw-byte backstop still bounds the first file if uploads stall.
+        assert!(!est.should_rotate(8 * 1024 * 1024, 128 * 1024 * 1024, target)?);
+        assert!(est.should_rotate(
+            8 * 1024 * 1024,
+            target * super::MAX_FIRST_FILE_UNCOMPRESSED_MULTIPLIER,
+            target,
+        )?);
+        assert!(est.should_rotate(target, 128 * 1024 * 1024, target)?);
+
+        // Small targets below segment flush granularity still rotate on uncompressed bytes
+        // when no compressed chunk has been observed yet.
+        let small_target = 1024 * 1024_u64;
+        assert!(!est.should_rotate(4, small_target - 1, small_target)?);
+        assert!(est.should_rotate(4, small_target, small_target)?);
+
+        // Subsequent files use both the learned compression ratio and live compressed bytes.
+        let learned =
+            super::CompressionEstimate::from_file_sizes(16 * 1024 * 1024, 128 * 1024 * 1024)?;
+        assert!(!learned.should_rotate(4, 256 * 1024 * 1024, target)?);
+        assert!(learned.should_rotate(4, 512 * 1024 * 1024, target)?);
+        assert!(learned.should_rotate(16 * 1024 * 1024, 512 * 1024 * 1024, target)?);
+        assert!(learned.should_rotate(target, 64 * 1024 * 1024, target)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn first_file_with_compressible_rows_does_not_split_at_uncompressed_target()
+    -> anyhow::Result<()> {
+        use datafusion::arrow::array::StringArray;
+
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let repeated = "repetitive-log-line-payload-for-compression-ratio-check-".repeat(8);
+        let rows_per_batch = 2_048_usize;
+        let rows_per_batch_i64 = i64::try_from(rows_per_batch)?;
+        let batches: Vec<RecordBatch> = (0_i64..12)
+            .map(|batch_idx| {
+                let start = batch_idx * rows_per_batch_i64;
+                let ids: Vec<i64> = (start..start + rows_per_batch_i64).collect();
+                let values: Vec<&str> = vec![repeated.as_str(); rows_per_batch];
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(ids)),
+                        Arc::new(StringArray::from(values)),
+                    ],
+                )
+                .expect("valid batch")
+            })
+            .collect();
+        let uncompressed_total: usize =
+            batches.iter().map(RecordBatch::get_array_memory_size).sum();
+        let target_bytes = 8 * 1024 * 1024_u64;
+        assert!(
+            u64::try_from(uncompressed_total)? > target_bytes,
+            "fixture must exceed target uncompressed ({uncompressed_total} <= {target_bytes})"
+        );
+
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter(batches.into_iter().map(Ok)),
+        ));
+        let memory_pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let files = run_sharded_write_uploading(
+            Arc::clone(&store),
+            schema,
+            stream,
+            Some(target_bytes),
+            ShardSpec::Single,
+            &memory_pool,
+            FileUpload::default(),
+        )
+        .await?;
+
+        assert_eq!(
+            files.len(),
+            1,
+            "compressible data below the compressed target stays in one file instead of rotating on raw Arrow bytes"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn first_file_with_incompressible_rows_rotates_at_compressed_target() -> anyhow::Result<()>
+    {
+        use datafusion::arrow::array::BinaryArray;
+
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Binary, false),
+        ]));
+        // Stream 32 batches x 2,048 rows (8 full 8,192-row blocks, ~32 MiB incompressible)
+        // against a 6 MiB target so live compressed bytes trigger rotation well before EOF.
+        let rows_per_batch = 2_048_i64;
+        let schema_for_stream = Arc::clone(&schema);
+        let batches = (0_i64..32).map(move |batch_idx| {
+            let start = batch_idx * rows_per_batch;
+            let ids: Vec<i64> = (start..start + rows_per_batch).collect();
+            let values: Vec<Vec<u8>> = ids
+                .iter()
+                .map(|&id| {
+                    let mut state = u64::from_ne_bytes(id.to_ne_bytes())
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ 0xA076_1D64_78BD_642F;
+                    let mut buf = Vec::with_capacity(512);
+                    for _ in 0..64 {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        buf.extend_from_slice(&state.to_le_bytes());
+                    }
+                    buf
+                })
+                .collect();
+            let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
+            Ok(RecordBatch::try_new(
+                Arc::clone(&schema_for_stream),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(BinaryArray::from_vec(refs)),
+                ],
+            )
+            .expect("valid batch"))
+        });
+
+        let target_bytes = 6 * 1024 * 1024_u64;
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter(batches),
+        ));
+        let memory_pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let files = run_sharded_write_uploading(
+            Arc::clone(&store),
+            schema,
+            stream,
+            Some(target_bytes),
+            ShardSpec::Single,
+            &memory_pool,
+            FileUpload::default(),
+        )
+        .await?;
+
+        assert!(
+            (2..=8).contains(&files.len()),
+            "incompressible data (~32 MiB) with a 6 MiB compressed target must rotate into 2..=8 files, got {}",
+            files.len()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn first_file_rotates_at_uncompressed_cap_for_highly_compressible_input()
+    -> anyhow::Result<()> {
+        use datafusion::arrow::array::StringArray;
+
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        // Write ~40 MiB of repeated strings (tiny compressed size << 4 MiB target)
+        // against a 4 MiB target (raw-byte backstop = 8 * 4 MiB = 32 MiB).
+        // Rotation triggers once the first file reaches the 32 MiB raw backstop,
+        // placing the remaining rows into the second file.
+        let repeated =
+            "constant-log-payload-for-raw-byte-backstop-check-0123456789abcde".repeat(16);
+        let rows_per_batch = 1_024_usize;
+        let rows_per_batch_i64 = i64::try_from(rows_per_batch)?;
+        let batches: Vec<RecordBatch> = (0_i64..40)
+            .map(|batch_idx| {
+                let start = batch_idx * rows_per_batch_i64;
+                let ids: Vec<i64> = (start..start + rows_per_batch_i64).collect();
+                let values: Vec<&str> = vec![repeated.as_str(); rows_per_batch];
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(ids)),
+                        Arc::new(StringArray::from(values)),
+                    ],
+                )
+                .expect("valid batch")
+            })
+            .collect();
+        let target_bytes = 4 * 1024 * 1024_u64;
+        let uncompressed_total: u64 = u64::try_from(
+            batches
+                .iter()
+                .map(RecordBatch::get_array_memory_size)
+                .sum::<usize>(),
+        )?;
+        assert!(
+            uncompressed_total > target_bytes * super::MAX_FIRST_FILE_UNCOMPRESSED_MULTIPLIER,
+            "fixture must exceed 8x raw cap ({uncompressed_total})"
+        );
+
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter(batches.into_iter().map(Ok)),
+        ));
+        let memory_pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let files = run_sharded_write_uploading(
+            Arc::clone(&store),
+            schema,
+            stream,
+            Some(target_bytes),
+            ShardSpec::Single,
+            &memory_pool,
+            FileUpload::default(),
+        )
+        .await?;
+
+        assert_eq!(
+            files.len(),
+            2,
+            "40 MiB of highly compressible rows against a 4 MiB target (32 MiB raw cap) must produce 2 files"
+        );
+        let first_file_rows = files[0].1.row_count();
+        let second_file_rows = files[1].1.row_count();
+        assert_eq!(first_file_rows + second_file_rows, 40 * 1_024);
+        assert!(
+            first_file_rows >= 30 * 1_024 && second_file_rows <= 10 * 1_024,
+            "first file must reach the 32 MiB raw backstop before rotating, got [{first_file_rows}, {second_file_rows}]"
+        );
         Ok(())
     }
 }

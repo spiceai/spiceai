@@ -72,6 +72,7 @@ struct Instance {
     requests: Arc<FaultStore>,
     store: Arc<dyn ObjectStore>,
     catalog: Arc<dyn MetadataCatalog>,
+    native: Arc<ObjectNativeCatalog>,
     ctx: SessionContext,
     data_url: String,
 }
@@ -101,13 +102,25 @@ impl Instance {
         .expect("open the object-native catalog");
         catalog.init().await.expect("init");
         let data_url = crate::common::location_data_url(&catalog, TABLE);
+        let native = Arc::new(catalog);
         Self {
             requests,
             store,
-            catalog: Arc::new(catalog),
+            catalog: Arc::clone(&native) as Arc<dyn MetadataCatalog>,
+            native,
             ctx: SessionContext::new(),
             data_url,
         }
+    }
+
+    /// The writer generation in the dataset log's head, read straight from
+    /// `objects`: what every commit's publication is checked against.
+    async fn head_generation(&self, objects: &Arc<dyn ObjectStore>) -> u64 {
+        let log = self.native.dataset_log(TABLE).expect("a log");
+        object_store_occ::headlog::head_generation(objects.as_ref(), &log)
+            .await
+            .expect("read the head")
+            .expect("a head")
     }
 
     fn builder(&self, data_url: &str) -> CayenneTableProviderBuilder {
@@ -419,62 +432,67 @@ async fn the_first_instance_writes_and_a_second_follows() {
     assert_eq!(b.writes(), Vec::<String>::new(), "a replica writes nothing");
 }
 
-/// Two live processes of one identity: the first keeps writing, the second
-/// serves as a replica and never takes the lease.
+/// Two live processes of one identity, as when two instances are given one
+/// `SPICE_INSTANCE_ID`: the second takes writing over from the first while the
+/// first's lease is live, raising the generation in the head. The lease lasts
+/// a minute, so neither a lapse nor a stalled renewal hands the second the
+/// lease within `insert_once_writer`'s 15 s deadline, and the first, which
+/// does not renew again within the test, still believes it writes: its write
+/// is refused by the head's generation, and commits nothing. That the first
+/// then stands by rather than take the lease back is checked, renewal by
+/// renewal, by the `unit` tests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_live_processes_of_one_identity_do_not_both_write() {
+async fn two_live_processes_of_one_identity_never_both_commit() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let first = Instance::start(&objects, "a", LEASE).await;
+    let lease = Duration::from_secs(60);
+    let first = Instance::start(&objects, "a", lease).await;
     let data_url = first.create().await;
     first
         .insert(1, 100)
         .await
         .expect("the first process writes");
+    let first_generation = first.head_generation(&objects).await;
 
-    let second = Instance::start(&objects, "a", LEASE).await;
-    second.open_table(&data_url).await;
-    assert_eq!(second.count_and_sum().await, expected(1..=100));
-    let refused = second
+    let second = Instance::start(&objects, "a", lease).await;
+    second.insert_once_writer(&data_url, 101, 200).await;
+    let taken_at = second.head_generation(&objects).await;
+    assert!(
+        taken_at > first_generation,
+        "the takeover raises the head's generation: {taken_at} after {first_generation}"
+    );
+    first
         .insert(1_000, 1_000)
         .await
-        .expect_err("the second process is a replica");
-    assert!(
-        refused
-            .to_string()
-            .contains("accepts no change from this table"),
-        "{refused}"
-    );
-    // Several renewals (every third of the short lease) and lapse windows.
-    tokio::time::sleep(LEASE * 5).await;
-    first
-        .insert(101, 200)
+        .expect_err("the first process is fenced");
+    second
+        .insert(201, 300)
         .await
-        .expect("the first process still writes");
-    assert_eq!(second.count_and_sum().await, expected(1..=200));
+        .expect("the second process still writes");
+    assert_eq!(second.count_and_sum().await, expected(1..=300));
     assert_eq!(
-        second.writes(),
-        Vec::<String>::new(),
-        "the second process of the same identity writes nothing"
+        second.head_generation(&objects).await,
+        taken_at,
+        "the fenced process did not take the head back"
     );
 }
 
-/// A restarted instance, with the same identity, waits out its previous run's
-/// lease, then takes over; the previous run's next write is refused, and it
-/// then follows the new one.
+/// A restarted instance, with the same identity, takes its previous run's
+/// lease over at once, raising the head's generation, and writes on from every
+/// committed row (#17298). The lease lasts a minute, so waiting for it to
+/// lapse would fail `insert_once_writer`'s 15 s deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restarted_instance_takes_over_after_the_previous_run_lapses() {
+async fn a_restarted_instance_takes_over_at_once_from_the_previous_run() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let old = Instance::start(&objects, "a", LEASE).await;
+    let lease = Duration::from_secs(60);
+    let old = Instance::start(&objects, "a", lease).await;
     let data_url = old.create().await;
     old.insert(1, 100).await.expect("the first run writes");
+    let previous_generation = old.head_generation(&objects).await;
 
     drop(old);
-    let new = Instance::start(&objects, "a", LEASE).await;
-    let waited = new.insert_once_writer(&data_url, 101, 200).await;
-    assert!(
-        waited >= LEASE / 2,
-        "took over {waited:?} after the previous run stopped, before its lease could lapse"
-    );
+    let new = Instance::start(&objects, "a", lease).await;
+    new.insert_once_writer(&data_url, 101, 200).await;
+    assert!(new.head_generation(&objects).await > previous_generation);
     assert_eq!(new.count_and_sum().await, expected(1..=200));
 }
 
@@ -705,9 +723,7 @@ async fn a_writer_whose_lease_requests_recover_writes_again() {
         .await
         .expect_err("past its lease's deadline, A sends no write");
     assert!(
-        refused
-            .to_string()
-            .contains("accepts no change from this table"),
+        refused.to_string().contains("writer lease is late"),
         "{refused}"
     );
 
@@ -723,6 +739,70 @@ async fn a_writer_whose_lease_requests_recover_writes_again() {
         }
     }
     assert_eq!(a.count_and_sum().await, expected(1..=200));
+}
+
+/// A renewal that lands late, at the generation A already holds, refuses
+/// writes only until it lands and never tells the runtime A stopped writing,
+/// which would reload the dataset (#17390).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_renewal_at_the_same_generation_is_not_a_change_of_writer() {
+    // Longer than `LEASE`, so the stop is published well after the reads
+    // resume: a renewal held from its start has a deadline at most 2.75 s
+    // later, and the publication comes a lease duration after that.
+    let lease = Duration::from_secs(3);
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", lease).await;
+    a.create().await;
+    a.insert(1, 100).await.expect("A writes");
+
+    let mut writes = a
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .and_then(|catalog| catalog.writer_watch(TABLE))
+        .expect("the dataset has a writer watch");
+    assert!(*writes.borrow_and_update(), "A writes the dataset");
+    let stopped = tokio::spawn(async move {
+        while writes.changed().await.is_ok() {
+            if !*writes.borrow_and_update() {
+                return true;
+            }
+        }
+        false
+    });
+
+    // The renewal's read of the lease waits, so the renewal is late, not failed.
+    a.requests
+        .gate_reads(|path| path.as_ref().ends_with("/leases/writer.json"));
+    tokio::time::timeout(lease * 2, a.requests.wait_gated(1))
+        .await
+        .expect("a renewal reads the lease");
+    tokio::time::sleep(lease).await;
+    let refused = a
+        .insert(101, 200)
+        .await
+        .expect_err("past its lease's deadline, A sends no write")
+        .to_string();
+    assert!(refused.contains("writer lease is late"), "{refused}");
+    assert!(!refused.contains("another Spice instance"), "{refused}");
+
+    a.requests.open_reads();
+    let deadline = Instant::now() + lease;
+    loop {
+        match a.insert(101, 200).await {
+            Ok(()) => break,
+            Err(error) => {
+                assert!(Instant::now() < deadline, "A never wrote again: {error}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    assert_eq!(a.count_and_sum().await, expected(1..=200));
+    stopped.abort();
+    assert!(
+        !stopped.await.unwrap_or(false),
+        "a late renewal at the same generation is not a change of writer"
+    );
 }
 
 /// Batches sent to a streaming insert, one at a time, as a long-lived client
