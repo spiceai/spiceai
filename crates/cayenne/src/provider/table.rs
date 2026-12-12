@@ -5998,7 +5998,8 @@ impl Drop for OwedSupersedes<'_> {
     }
 }
 
-pub(crate) fn record_cayenne_write_phase(table_name: &str, phase: &'static str, start: Instant) {
+/// Record one write phase's elapsed time in `cayenne_write_phase_duration_ms`.
+pub fn record_cayenne_write_phase(table_name: &str, phase: &'static str, start: Instant) {
     let elapsed = start.elapsed();
     tracing::debug!(
         table = table_name,
@@ -44275,7 +44276,9 @@ impl CayenneTableProvider {
 
         // The rewrite below reads the inline view readers see, so an inline
         // write whose publish still waits for its commit must publish first.
+        let wait_start = Instant::now();
         self.wait_for_held_publishes().await?;
+        record_cayenne_write_phase(self.table_name(), "inline_wait_held_publishes", wait_start);
 
         let has_file_deletions =
             !file_deleted_pk_i64.is_empty() || !file_deleted_row_keys.is_empty();
@@ -44322,6 +44325,7 @@ impl CayenneTableProvider {
         // `delete_seq`) is passed in; `commit_inlined_mutation` no longer mutates
         // the DB counter. Until the publish, readers see the entries the rewrite
         // replaces as they were (`inlined_entries_awaiting_publish`).
+        let durable_start = Instant::now();
         let durable = async {
             let inlined_commit = self
                 .commit_inlined_data_durable(
@@ -44351,6 +44355,7 @@ impl CayenneTableProvider {
             Ok::<_, Error>(inlined_commit)
         }
         .await;
+        record_cayenne_write_phase(self.table_name(), "inline_commit_durable", durable_start);
         let inlined_commit = match durable {
             Ok(commit) => commit,
             Err(error) => {

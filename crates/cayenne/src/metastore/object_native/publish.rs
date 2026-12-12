@@ -140,7 +140,14 @@ impl Inner {
             .into_iter()
             .partition(|buffer| buffer.tables.contains(table_id) || buffer.tables.contains(""));
         self.pending = kept;
-        self.publish_buffers(due).await
+        let commit_start = std::time::Instant::now();
+        let committed = self.publish_buffers(due).await;
+        crate::provider::record_cayenne_write_phase(
+            &self.dataset,
+            "object_native_commit",
+            commit_start,
+        );
+        committed
     }
 
     /// Commit every buffered change as one record. Nothing that depends on a

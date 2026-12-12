@@ -815,7 +815,14 @@ impl Inner {
         at: u64,
         upload: tokio::task::JoinHandle<object_store_occ::headlog::Result<()>>,
     ) -> CatalogResult<()> {
-        upload.await.map_err(invalid)?.map_err(invalid)?;
+        let wait_start = std::time::Instant::now();
+        let uploaded = upload.await;
+        crate::provider::record_cayenne_write_phase(
+            &self.dataset,
+            "checkpoint_upload_wait",
+            wait_start,
+        );
+        uploaded.map_err(invalid)?.map_err(invalid)?;
         self.writer_mut()?.record_checkpoint(at).map_err(invalid)?;
         self.staged_checkpoint = at;
         self.collect();
