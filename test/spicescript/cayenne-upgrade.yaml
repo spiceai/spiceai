@@ -93,13 +93,15 @@ defaults:
   expect: { oracle: src }
 
 steps:
+  # `orders` has autovacuum off, so it has no table statistics until the ANALYZE
+  # below and the release always tunes its sort key from the primary key alone.
   - source-exec:
       src: |
         CREATE TABLE items (id int PRIMARY KEY, kind text, price numeric(10, 2));
         INSERT INTO items SELECT g, CASE WHEN g % 3 = 0 THEN 'a' ELSE 'b' END, g * 1.5 FROM generate_series(1, 3000) g;
         CREATE TABLE events (id int PRIMARY KEY, ts timestamptz NOT NULL, v int);
         INSERT INTO events SELECT g, TIMESTAMPTZ '2100-01-01 00:00Z' + g * INTERVAL '1 minute', g FROM generate_series(1, 1000) g;
-        CREATE TABLE orders (id bigint PRIMARY KEY, status text NOT NULL, updated_at timestamptz NOT NULL);
+        CREATE TABLE orders (id bigint PRIMARY KEY, status text NOT NULL, updated_at timestamptz NOT NULL) WITH (autovacuum_enabled = false);
         INSERT INTO orders SELECT g, 'new', TIMESTAMPTZ '2026-01-01 00:00Z' + g * INTERVAL '1 second' FROM generate_series(1, 1000) g;
   - start: {}
   - query: SELECT * FROM part

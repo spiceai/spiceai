@@ -64,10 +64,11 @@ use std::ops::ControlFlow;
 
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Decimal256Type};
 use datafusion::common::metadata::FieldMetadata;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::config::ConfigOptions;
-use datafusion::logical_expr::expr::{Alias, Cast, TryCast};
+use datafusion::logical_expr::expr::{AggregateFunction, Alias, Cast, TryCast};
+use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::sql::parser::{CopyToSource, Statement as DFStatement};
@@ -94,9 +95,14 @@ impl ExactFloatLiteralDecimalCast {
 impl AnalyzerRule for ExactFloatLiteralDecimalCast {
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
         plan.transform_up_with_subqueries(|plan| {
-            // Top down, so a cast sees its literal's spelling before the literal
-            // itself is visited and has the spelling removed.
-            plan.map_expressions(|expr| expr.transform_down(|expr| Ok(rewrite_expr(expr))))
+            // Rewriting `CAST(1.5 AS DECIMAL(18, 2))` into a decimal literal
+            // changes the expression's derived name (`Float64(1.5)` becomes
+            // `Decimal128(1.50,18,2)`), so keep each output column's name.
+            map_expressions_keeping_names(plan, |expr| {
+                // Top down, so a cast sees its literal's spelling before the
+                // literal itself is visited and has the spelling removed.
+                expr.transform_down(|expr| Ok(rewrite_expr(expr)))
+            })
         })
         .map(|transformed| transformed.data)
     }
@@ -104,6 +110,30 @@ impl AnalyzerRule for ExactFloatLiteralDecimalCast {
     fn name(&self) -> &'static str {
         "exact_float_literal_decimal_cast"
     }
+}
+
+/// `plan.map_expressions(f)`, keeping the name of every expression that names
+/// an output column (a projection, aggregate or window expression).
+///
+/// An unaliased expression names its column by its display, so a rewrite
+/// that changes the display renames the column, and the analyzer's schema
+/// check then fails the query ("difference in schemas"). A grouping set is
+/// recognized only as the whole group expression, so aliasing it would hide
+/// its keys from the aggregate: the name of each key is kept instead, as
+/// `DataFusion`'s `SimplifyExpressions` does.
+fn map_expressions_keeping_names(
+    plan: LogicalPlan,
+    mut f: impl FnMut(Expr) -> Result<Transformed<Expr>>,
+) -> Result<Transformed<LogicalPlan>> {
+    let name_preserver = NamePreserver::new(&plan);
+    let mut rewrite_named = |expr: Expr| {
+        let saved_name = name_preserver.save(&expr);
+        f(expr).map(|transformed| transformed.update_data(|expr| saved_name.restore(expr)))
+    };
+    plan.map_expressions(|expr| match expr {
+        Expr::GroupingSet(_) => expr.map_children(&mut rewrite_named),
+        expr => rewrite_named(expr),
+    })
 }
 
 fn rewrite_expr(expr: Expr) -> Transformed<Expr> {
@@ -323,17 +353,58 @@ impl FloatLiteralSpellings {
         if self.is_empty() {
             return Ok(plan);
         }
+        // The spelling is literal metadata, which is part of the literal's
+        // display, so marking a literal inside an unaliased projected cast
+        // would rename its column: keep the names.
         plan.transform_up_with_subqueries(|plan| match plan {
-            LogicalPlan::Values(_) | LogicalPlan::Projection(_) => plan.map_expressions(|expr| {
-                if is_bare_literal(&expr) {
-                    Ok(Transformed::no(expr))
-                } else {
-                    expr.transform_up(|expr| Ok(self.mark(expr)))
-                }
+            LogicalPlan::Values(_) | LogicalPlan::Projection(_) => {
+                map_expressions_keeping_names(plan, |expr| {
+                    if is_bare_literal(&expr) {
+                        Ok(Transformed::no(expr))
+                    } else {
+                        expr.transform_up(|expr| Ok(self.mark(expr)))
+                    }
+                })
+            }
+            plan => map_expressions_keeping_names(plan, |expr| {
+                expr.transform_down(|expr| self.mark_grouping_arguments_or_literal(expr))
             }),
-            plan => plan.map_expressions(|expr| expr.transform_up(|expr| Ok(self.mark(expr)))),
         })
         .map(|transformed| transformed.data)
+    }
+
+    /// Marks `expr` when it is a float literal. A `GROUPING(...)` call instead
+    /// has each argument marked under its old name: its grouping-set key keeps
+    /// its name the same way ([`map_expressions_keeping_names`]), and
+    /// `GROUPING` finds its key by exact expression equality.
+    fn mark_grouping_arguments_or_literal(&self, expr: Expr) -> Result<Transformed<Expr>> {
+        let Expr::AggregateFunction(AggregateFunction { func, mut params }) = expr else {
+            return Ok(self.mark(expr));
+        };
+        if func.name() != "grouping" {
+            return Ok(Transformed::no(Expr::AggregateFunction(
+                AggregateFunction { func, params },
+            )));
+        }
+        let mut transformed = false;
+        let mut args = Vec::with_capacity(params.args.len());
+        for arg in params.args {
+            let name = arg.schema_name().to_string();
+            let marked = arg.transform_up(|expr| Ok(self.mark(expr)))?;
+            transformed |= marked.transformed;
+            args.push(if marked.transformed {
+                marked.data.alias(name)
+            } else {
+                marked.data
+            });
+        }
+        params.args = args;
+        // The arguments are done; do not visit them again.
+        Ok(Transformed::new(
+            Expr::AggregateFunction(AggregateFunction { func, params }),
+            transformed,
+            TreeNodeRecursion::Jump,
+        ))
     }
 
     fn mark(&self, expr: Expr) -> Transformed<Expr> {
@@ -1024,5 +1095,193 @@ mod tests {
                 assert_eq!(count, 1, "$1 = {value}, scale {scale}");
             }
         }
+    }
+
+    /// Runs `sql` against a table `t(id)` holding 1 and 2, planned the way the
+    /// runtime plans SQL, with or without this rule. Returns the output field
+    /// names and the rows rendered as strings.
+    async fn run_with_t(sql: &str, exact: bool) -> (Vec<String>, Vec<Vec<String>>) {
+        use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )
+        .expect("valid batch");
+        let ctx = SessionContext::new();
+        if exact {
+            ctx.add_analyzer_rule(Arc::new(ExactFloatLiteralDecimalCast::new()));
+        }
+        ctx.register_batch("t", batch).expect("register");
+        let state = ctx.state();
+        let statement = state
+            .sql_to_statement(sql, &datafusion::common::config::Dialect::PostgreSQL)
+            .expect("parse");
+        // Without the rule, plain DataFusion plans it: no spellings either.
+        let spellings = if exact {
+            FloatLiteralSpellings::collect(&statement)
+        } else {
+            FloatLiteralSpellings::default()
+        };
+        let plan = spellings
+            .retain(state.statement_to_plan(statement).await.expect("plan"))
+            .expect("retain");
+        let df = ctx.execute_logical_plan(plan).await.expect(sql);
+        let names = df
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        let batches = df.collect().await.expect(sql);
+        let options = FormatOptions::default();
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let formatters: Vec<_> = batch
+                .columns()
+                .iter()
+                .map(|column| ArrayFormatter::try_new(column, &options).expect("formatter"))
+                .collect();
+            for row in 0..batch.num_rows() {
+                rows.push(
+                    formatters
+                        .iter()
+                        .map(|formatter| formatter.value(row).to_string())
+                        .collect(),
+                );
+            }
+        }
+        (names, rows)
+    }
+
+    fn rows(rows: &[&[&str]]) -> Vec<Vec<String>> {
+        rows.iter()
+            .map(|row| row.iter().map(ToString::to_string).collect())
+            .collect()
+    }
+
+    /// An unaliased cast names its output column. Rewriting it into a decimal
+    /// literal must not rename the column, or the analyzer's schema check
+    /// fails the query with "difference in schemas".
+    #[tokio::test]
+    async fn an_unaliased_projected_cast_keeps_its_column_name() {
+        for (sql, expected) in [
+            ("SELECT CAST(1.5 AS DECIMAL(18, 2))", rows(&[&["1.50"]])),
+            (
+                "SELECT CAST(1.5 AS DECIMAL(18, 2)) AS d",
+                rows(&[&["1.50"]]),
+            ),
+            (
+                "SELECT id, CAST(0.05 AS DECIMAL(5, 2)) FROM t ORDER BY id",
+                rows(&[&["1", "0.05"], &["2", "0.05"]]),
+            ),
+            (
+                "SELECT CAST(1.5 AS DECIMAL(18, 2)) + CAST(0.5 AS DECIMAL(18, 2))",
+                rows(&[&["2.00"]]),
+            ),
+            (
+                "SELECT id, CAST(1.5 AS DECIMAL(18, 2)) * id FROM t ORDER BY id",
+                rows(&[&["1", "1.50"], &["2", "3.00"]]),
+            ),
+            ("SELECT TRY_CAST(1.5 AS DECIMAL(18, 2))", rows(&[&["1.50"]])),
+            (
+                "SELECT CAST(1.5 AS DECIMAL(18, 2)), CAST(0.25 AS DECIMAL(10, 2))",
+                rows(&[&["1.50", "0.25"]]),
+            ),
+            (
+                "SELECT id FROM t WHERE CAST(id AS DECIMAL(5, 2)) > CAST(1.5 AS DECIMAL(5, 2))",
+                rows(&[&["2"]]),
+            ),
+            (
+                "SELECT * FROM (SELECT id, CAST(0.05 AS DECIMAL(5, 2)) FROM t) s ORDER BY id",
+                rows(&[&["1", "0.05"], &["2", "0.05"]]),
+            ),
+            (
+                "WITH c AS (SELECT CAST(1.5 AS DECIMAL(18, 2)) AS v) SELECT v, CAST(0.05 AS DECIMAL(5, 2)) FROM c",
+                rows(&[&["1.50", "0.05"]]),
+            ),
+            (
+                "SELECT id FROM t WHERE id IN (SELECT CAST(1.5 AS DECIMAL(18, 2)) + id - 0.5 FROM t)",
+                rows(&[&["2"]]),
+            ),
+            (
+                "SELECT sum(CAST(1.5 AS DECIMAL(18, 2))) FROM t",
+                rows(&[&["3.00"]]),
+            ),
+            (
+                "SELECT id, count(CAST(0.05 AS DECIMAL(5, 2))) FROM t GROUP BY id ORDER BY id",
+                rows(&[&["1", "1"], &["2", "1"]]),
+            ),
+            (
+                "SELECT id, sum(CAST(1.5 AS DECIMAL(18, 2))) OVER (ORDER BY id) FROM t ORDER BY id",
+                rows(&[&["1", "1.50"], &["2", "3.00"]]),
+            ),
+            ("VALUES (CAST(1.5 AS DECIMAL(18, 2)))", rows(&[&["1.50"]])),
+            (
+                "SELECT GROUPING(CAST(1.5 AS DECIMAL(18, 2))), count(*) FROM t \
+                 GROUP BY ROLLUP (CAST(1.5 AS DECIMAL(18, 2))) ORDER BY 1",
+                rows(&[&["0", "2"], &["1", "2"]]),
+            ),
+            (
+                "SELECT GROUPING(CAST(4.0700000000000003 AS DECIMAL(38, 17))), count(*) FROM t \
+                 GROUP BY ROLLUP (CAST(4.0700000000000003 AS DECIMAL(38, 17))) ORDER BY 1",
+                rows(&[&["0", "2"], &["1", "2"]]),
+            ),
+            (
+                "SELECT CAST(4.0700000000000003 AS DECIMAL(38, 17)), count(*) FROM t \
+                 GROUP BY CAST(4.0700000000000003 AS DECIMAL(38, 17))",
+                rows(&[&["4.07000000000000030", "2"]]),
+            ),
+            (
+                "SELECT count(*) FROM t GROUP BY ROLLUP (id, CAST(1.5 AS DECIMAL(18, 2))) ORDER BY 1",
+                rows(&[&["1"], &["1"], &["1"], &["1"], &["2"]]),
+            ),
+            (
+                "SELECT count(*) FROM t GROUP BY CUBE (id, CAST(1.5 AS DECIMAL(18, 2))) ORDER BY 1",
+                rows(&[&["1"], &["1"], &["1"], &["1"], &["2"], &["2"]]),
+            ),
+            (
+                "SELECT CAST(1.5 AS DECIMAL(18, 2)), count(*) FROM t \
+                 GROUP BY GROUPING SETS ((CAST(1.5 AS DECIMAL(18, 2))), ()) ORDER BY 2, 1",
+                rows(&[&["1.50", "2"], &["", "2"]]),
+            ),
+        ] {
+            let (names, actual) = run_with_t(sql, true).await;
+            assert_eq!(actual, expected, "{sql}");
+            // The rewrite is invisible: the output columns are named as
+            // DataFusion names them without the rule.
+            let (plain_names, _) = run_with_t(sql, false).await;
+            assert_eq!(names, plain_names, "{sql}");
+        }
+    }
+
+    /// A literal whose token the `f64` cannot recover (`retain` marks it) keeps
+    /// its exact value and its column name in an unaliased projection.
+    #[tokio::test]
+    async fn an_unaliased_projected_long_literal_cast_keeps_its_column_name() {
+        let sql = "SELECT CAST(4.0700000000000003 AS DECIMAL(38, 17)), \
+                   id, CAST(4.0700000000000003 AS DECIMAL(38, 17)) + 1 FROM t ORDER BY id";
+        let (names, actual) = run_with_t(sql, true).await;
+        assert_eq!(
+            actual,
+            rows(&[
+                &["4.07000000000000030", "1", "5.07000000000000030"],
+                &["4.07000000000000030", "2", "5.07000000000000030"],
+            ])
+        );
+        let (plain_names, _) = run_with_t(sql, false).await;
+        assert_eq!(names, plain_names);
+
+        // A subquery's column keeps its name, so the outer query still finds it.
+        let sql = "SELECT * FROM (SELECT id, CAST(4.0700000000000003 AS DECIMAL(38, 17)) FROM t) s \
+                   ORDER BY id";
+        let (names, actual) = run_with_t(sql, true).await;
+        assert_eq!(
+            actual,
+            rows(&[&["1", "4.07000000000000030"], &["2", "4.07000000000000030"]])
+        );
+        let (plain_names, _) = run_with_t(sql, false).await;
+        assert_eq!(names, plain_names);
     }
 }

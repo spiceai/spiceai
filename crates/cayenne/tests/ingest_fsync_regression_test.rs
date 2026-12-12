@@ -1081,8 +1081,8 @@ fn position_based_sink_rebuilds_only_changed_deletion_vectors() {
 
 #[test]
 fn checkpoint_inlined_pressure_has_cached_fast_path() {
-    // The fast path itself: the cached row count against the bytes-implied
-    // bound.
+    // The fast path itself: the cached row count against the bound the
+    // configured flush limits (rows, segments, bytes) imply.
     let fast_path = extract_fn_body(TABLE_SRC, "inline_corpus_provably_under_caps")
         .expect("inline_corpus_provably_under_caps function not found in table.rs");
     assert!(
@@ -1094,12 +1094,14 @@ fn checkpoint_inlined_pressure_has_cached_fast_path() {
          atomic counter is accurate within a single Cayenne writer."
     );
     assert!(
-        fast_path.contains("inline_flush_max_bytes()") && fast_path.contains("inline_max_bytes()"),
-        "inline_corpus_provably_under_caps must compare the cached row count \
-         against the bound the flush and admission byte caps imply \
-         (`inline_flush_max_bytes / inline_max_bytes`). A bare numeric literal \
-         decouples the fast path from the threshold definitions and risks \
-         silent drift."
+        fast_path.contains("inline_checkpoint_safe_skip_rows(")
+            && fast_path.contains("inline_flush_max_rows()")
+            && fast_path.contains("inline_flush_max_segments()")
+            && fast_path.contains("inline_flush_max_bytes()"),
+        "inline_corpus_provably_under_caps must derive its bound from the \
+         configured inline flush row, segment and byte limits via \
+         `inline_checkpoint_safe_skip_rows`. A bare numeric literal decouples \
+         the fast path from the limits and risks silent drift."
     );
 
     // Both places that read the corpus stats — the pass's check before it
