@@ -1,0 +1,165 @@
+name: object-native-store-faults
+duration: 33s
+description: >
+  An object-native Cayenne acceleration whose S3 state location is cut while
+  it writes serves every source row exactly once. Ten times, an append refresh
+  of 500 new rows starts and the store is cut for 100 ms, 300 ms or 1 s; the
+  refreshes on the schedule then load what was cut, without a restart, and
+  `count(*)` equals `count(DISTINCT id)` and the source, also after a restart.
+  An `INSERT INTO` an acceleration-only dataset while the store is cut fails,
+  and leaves the dataset empty with no data file; with the store back, an
+  insert writes its rows and files.
+
+sources:
+  src: { kind: postgres }
+  slow-lake: { kind: rustfs, latency: 20ms }
+
+variants:
+  # The state location goes through a proxy the steps cut.
+  object-native-s3-latency: object-native-s3-latency
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-store-faults
+  datasets:
+    - from: postgres:public.facts
+      name: facts
+      params: ${sources.src.params}
+      time_column: ts
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        # Loads the rows of a refresh the store cut.
+        refresh_check_interval: 2s
+        params: { cayenne_inline_max_rows: '0' }
+    - from: postgres:public.w
+      name: w
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_on_startup: auto
+        write_mode: acceleration
+        params: { cayenne_inline_max_rows: '0' }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE facts (id integer PRIMARY KEY, ts timestamp, v bigint);
+        INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(1, 1000) i;
+        CREATE TABLE w (id bigint PRIMARY KEY, v bigint);
+  - start: {}
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s FROM facts
+    eventually: 60s
+  - query: SELECT count(*) AS n FROM w
+    eventually: 60s
+
+  # Round 1: the store is cut for 100ms while a refresh appends.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(1001, 1500) i" }
+  - refresh: { dataset: facts, wait: false }
+  - source-exec: { slow-lake: proxy-disable }
+  - sleep: 100ms
+  - source-exec: { slow-lake: proxy-enable }
+
+  # Round 2: the store is cut for 300ms while a refresh appends.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(1501, 2000) i" }
+  - refresh: { dataset: facts, wait: false }
+  - source-exec: { slow-lake: proxy-disable }
+  - sleep: 300ms
+  - source-exec: { slow-lake: proxy-enable }
+
+  # Round 3: the store is cut for 1s while a refresh appends.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(2001, 2500) i" }
+  - refresh: { dataset: facts, wait: false }
+  - source-exec: { slow-lake: proxy-disable }
+  - sleep: 1s
+  - source-exec: { slow-lake: proxy-enable }
+
+  # Round 4: the store is cut for 100ms while a refresh appends.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(2501, 3000) i" }
+  - refresh: { dataset: facts, wait: false }
+  - source-exec: { slow-lake: proxy-disable }
+  - sleep: 100ms
+  - source-exec: { slow-lake: proxy-enable }
+
+  # Round 5: the store is cut for 300ms while a refresh appends.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(3001, 3500) i" }
+  - refresh: { dataset: facts, wait: false }
+  - source-exec: { slow-lake: proxy-disable }
+  - sleep: 300ms
+  - source-exec: { slow-lake: proxy-enable }
+
+  # Round 6: the store is cut for 1s while a refresh appends.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(3501, 4000) i" }
+  - refresh: { dataset: facts, wait: false }
+  - source-exec: { slow-lake: proxy-disable }
+  - sleep: 1s
+  - source-exec: { slow-lake: proxy-enable }
+
+  # Round 7: the store is cut for 100ms while a refresh appends.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(4001, 4500) i" }
+  - refresh: { dataset: facts, wait: false }
+  - source-exec: { slow-lake: proxy-disable }
+  - sleep: 100ms
+  - source-exec: { slow-lake: proxy-enable }
+
+  # Round 8: the store is cut for 300ms while a refresh appends.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(4501, 5000) i" }
+  - refresh: { dataset: facts, wait: false }
+  - source-exec: { slow-lake: proxy-disable }
+  - sleep: 300ms
+  - source-exec: { slow-lake: proxy-enable }
+
+  # Round 9: the store is cut for 1s while a refresh appends.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(5001, 5500) i" }
+  - refresh: { dataset: facts, wait: false }
+  - source-exec: { slow-lake: proxy-disable }
+  - sleep: 1s
+  - source-exec: { slow-lake: proxy-enable }
+
+  # Round 10: the store is cut for 100ms while a refresh appends.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(5501, 6000) i" }
+  - refresh: { dataset: facts, wait: false }
+  - source-exec: { slow-lake: proxy-disable }
+  - sleep: 100ms
+  - source-exec: { slow-lake: proxy-enable }
+
+  # Without a restart, the scheduled refreshes load every row once.
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s FROM facts
+    eventually: 180s
+  - query: SELECT * FROM facts
+    eventually: 30s
+
+  # An INSERT INTO the acceleration-only dataset w, which is empty, fails
+  # while the store is cut, and publishes no data file.
+  - assert-objects: { source: slow-lake, prefix: state/cayenne/v1/datasets/w-, contains: .vortex, max: 0 }
+  - source-exec: { slow-lake: proxy-disable }
+  - spice-exec: INSERT INTO w SELECT value, value * 2 FROM generate_series(1000, 200999)
+    expect-error: true
+  - source-exec: { slow-lake: proxy-enable }
+  - query: SELECT count(*) AS n FROM w
+    expect: { rows: [['0']] }
+    eventually: 60s
+  - assert-objects: { source: slow-lake, prefix: state/cayenne/v1/datasets/w-, contains: .vortex, max: 0 }
+  # With the store back, the same kind of INSERT writes its data files there.
+  - spice-exec: INSERT INTO w SELECT value, value * 2 FROM generate_series(1, 10)
+  - query: SELECT count(*) AS n, sum(v) AS s FROM w
+    expect: { rows: [['10', '110']] }
+  - assert-objects: { source: slow-lake, prefix: state/cayenne/v1/datasets/w-, contains: .vortex, min: 1 }
+
+  # The same answers after a restart.
+  - restart: {}
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s FROM facts
+    eventually: 60s
+  - query: SELECT count(*) AS n, sum(v) AS s FROM w
+    expect: { rows: [['10', '110']] }
+  - assert-status: { dataset: facts, status: Ready }

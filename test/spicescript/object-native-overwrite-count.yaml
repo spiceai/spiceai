@@ -1,0 +1,134 @@
+name: object-native-overwrite-count
+duration: 456s
+tags: [long]
+description: >
+  After a full refresh overwrites a Cayenne acceleration and Spice is killed,
+  the restarted runtime answers `count(*)` with the overwrite's row count.
+  Five rounds change the source row count by a different amount, refresh,
+  kill and start again; each count equals the source's. The plan answers the
+  count from the table's statistics, without a Cayenne scan, so the check
+  reads the stored row count and not the data. `object-native-s3` keeps the
+  acceleration in an S3 state location; `today` uses the SQLite metastore.
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs }
+
+variants:
+  object-native-s3: object-native-s3
+  today: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-overwrite-count
+  datasets:
+    # No refresh schedule, and `refresh_on_startup: auto`: a start that finds
+    # the acceleration serves it, with the row count it stored.
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_on_startup: auto }
+
+defaults:
+  expect: { oracle: src }
+
+# After a kill, the object-native instance writes the dataset again only once the
+# 60 s writer lease the killed process held has lapsed; before that it refuses a
+# refresh. So each start after a kill waits out the lease, and each refresh after
+# a restart waits until the instance has taken the writer role back and loaded
+# the dataset again as its writer, which it logs once per takeover.
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE items (id integer PRIMARY KEY, v text);
+        INSERT INTO items SELECT i, 'v' || i FROM generate_series(1, 1500) i;
+  - start: {}
+  - query: SELECT count(*) AS n FROM items
+    eventually: 60s
+  # The count comes from statistics: no Cayenne scan is in the plan.
+  - explain: SELECT count(*) AS n FROM items
+    contains: [PlaceholderRowExec]
+    omits: [CayenneAccelerationExec]
+
+  # Round 1: Remove a third of the rows.
+  - source-exec: { src: "DELETE FROM items WHERE id % 3 = 0" }
+  - refresh: items
+  - kill-spiced: {}
+  - sleep: 65s
+    only: object-native-s3
+  - start: {}
+  - query: SELECT count(*) AS n FROM items
+  - explain: SELECT count(*) AS n FROM items
+    contains: [PlaceholderRowExec]
+    omits: [CayenneAccelerationExec]
+  - query: SELECT * FROM items
+
+  # Round 2: Add 250 rows.
+  - source-exec: { src: "INSERT INTO items SELECT i, 'v' || i FROM generate_series(2001, 2250) i" }
+  - assert-log:
+      count: { "Dataset 'items' keeps one row per 'id'": '>=1' }
+    eventually: 180s
+    only: object-native-s3
+  - refresh: items
+  - kill-spiced: {}
+  - sleep: 65s
+    only: object-native-s3
+  - start: {}
+  - query: SELECT count(*) AS n FROM items
+  - explain: SELECT count(*) AS n FROM items
+    contains: [PlaceholderRowExec]
+    omits: [CayenneAccelerationExec]
+  - query: SELECT * FROM items
+
+  # Round 3: Keep 10 rows, the case that kept a stale count of 1,500.
+  - source-exec: { src: "DELETE FROM items WHERE id > 10" }
+  - assert-log:
+      count: { "Dataset 'items' keeps one row per 'id'": '>=2' }
+    eventually: 180s
+    only: object-native-s3
+  - refresh: items
+  - kill-spiced: {}
+  - sleep: 65s
+    only: object-native-s3
+  - start: {}
+  - query: SELECT count(*) AS n FROM items
+  - explain: SELECT count(*) AS n FROM items
+    contains: [PlaceholderRowExec]
+    omits: [CayenneAccelerationExec]
+  - query: SELECT * FROM items
+
+  # Round 4: Add 7 rows.
+  - source-exec: { src: "INSERT INTO items SELECT i, 'v' || i FROM generate_series(3001, 3007) i" }
+  - assert-log:
+      count: { "Dataset 'items' keeps one row per 'id'": '>=3' }
+    eventually: 180s
+    only: object-native-s3
+  - refresh: items
+  - kill-spiced: {}
+  - sleep: 65s
+    only: object-native-s3
+  - start: {}
+  - query: SELECT count(*) AS n FROM items
+  - explain: SELECT count(*) AS n FROM items
+    contains: [PlaceholderRowExec]
+    omits: [CayenneAccelerationExec]
+  - query: SELECT * FROM items
+
+  # Round 5: Remove every row.
+  - source-exec: { src: "DELETE FROM items" }
+  - assert-log:
+      count: { "Dataset 'items' keeps one row per 'id'": '>=4' }
+    eventually: 180s
+    only: object-native-s3
+  - refresh: items
+  - kill-spiced: {}
+  - sleep: 65s
+    only: object-native-s3
+  - start: {}
+  - query: SELECT count(*) AS n FROM items
+    expect: { rows: [['0']] }
+  - explain: SELECT count(*) AS n FROM items
+    contains: [PlaceholderRowExec]
+    omits: [CayenneAccelerationExec]
