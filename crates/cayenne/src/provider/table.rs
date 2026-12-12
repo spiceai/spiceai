@@ -54991,8 +54991,8 @@ impl CayenneTableProvider {
 
         // A transaction decides its writes from what it reads, so its reads are
         // as of now, never a replica's lagged view.
-        let current = state.config().get_extension::<CurrentScanView>().is_some()
-            || in_transaction.is_some();
+        let current =
+            state.config().get_extension::<CurrentScanView>().is_some() || in_transaction.is_some();
         let follows = self.serves_from_writer();
         let reuse = if follows {
             // No write of this instance invalidates a replica's view: it is
