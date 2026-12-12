@@ -2573,6 +2573,29 @@ mod tests {
             )
         };
         assert_eq!(current(&replayed), current(&written.state));
+
+        // A commit that publishes first for its table is still carried.
+        domain
+            .commit_actions(vec![add("s4", files(1), false), set_current("s4")])
+            .await
+            .expect("commit s4");
+        let written = domain.read().await.expect("the writer's state");
+        let (_, opened) = Reader::open(Arc::clone(&store), Path::from("catalog"))
+            .await
+            .expect("open the log from storage");
+        let replayed = replay_state(opened).expect("replay the log");
+        let last = replayed
+            .since_floor
+            .last()
+            .and_then(|(_, records)| records.last())
+            .expect("s4's record follows the floor");
+        assert!(
+            last.actions
+                .iter()
+                .any(|action| matches!(action.kind, Some(Kind::AddFilesFrom(_)))),
+            "s4 shares every file with s3, so its record carries them: {last:?}"
+        );
+        assert_eq!(current(&replayed.state), current(&written.state));
     }
 
     #[tokio::test]

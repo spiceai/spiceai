@@ -1372,7 +1372,7 @@ nothing ever forgot a replaced snapshot's entries for files still live.
   a replaced snapshot made current, rebasing deltas) run once around the whole
   record, so a later commit could resolve its source otherwise on replay than
   where the writer encoded it: only a commit that publishes first for its
-  tables is carried. So a compaction record holds only what changed. A build
+  tables is carried. So a carried compaction record holds only what changed. A build
   that does not know the action refuses the record.
 - **Next: a carry planned on another node.** A compaction planned remotely
   publishes `AddFiles` today. A carry it builds would name the source's

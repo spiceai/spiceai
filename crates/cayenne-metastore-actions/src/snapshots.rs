@@ -757,7 +757,7 @@ mod tests {
 
     thread_local! {
         static CARRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        /// Joined runs checked whose first record carried files.
+        /// Joined runs compared whose first record carried files.
         static JOINED_CARRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -842,13 +842,6 @@ mod tests {
                     )
                     .chain(record.actions.iter().cloned())
                     .collect();
-                if first_carried
-                    .actions
-                    .iter()
-                    .any(|a| matches!(a.kind, Some(Kind::AddFilesFrom(_))))
-                {
-                    JOINED_CARRIED.with(|c| c.set(c.get() + 1));
-                }
                 let replay = |actions: Vec<Action>| {
                     let mut state = before.clone();
                     let outcome = state.apply(&Record {
@@ -869,6 +862,13 @@ mod tests {
                         as_published, as_written,
                         "records joined after a carried one change the state as written"
                     );
+                    if first_carried
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a.kind, Some(Kind::AddFilesFrom(_))))
+                    {
+                        JOINED_CARRIED.with(|c| c.set(c.get() + 1));
+                    }
                 }
             }
         });
@@ -1022,7 +1022,7 @@ mod tests {
             let last = state.clone();
             let current = oracle.current.clone();
             let files = oracle.live[&current].clone();
-            match rng.below(15) {
+            match rng.below(16) {
                 // Append in place.
                 0..=2 => {
                     let path = format!("f{next_file}");
@@ -1367,6 +1367,49 @@ mod tests {
                     if let Some((snapshot, files, generation)) = kept {
                         oracle.generations.insert(snapshot.clone(), generation);
                         oracle.replaced.insert(snapshot, (files, current));
+                    }
+                }
+                // Make a replaced snapshot current again (a rollback): refused
+                // while it names a retired file, else it is current with the
+                // manifest it had, and the snapshot it replaces departs.
+                15 if !oracle.replaced.is_empty() => {
+                    let snapshot = oracle
+                        .replaced
+                        .keys()
+                        .nth(rng.below(oracle.replaced.len()))
+                        .expect("some")
+                        .clone();
+                    let names_retired = oracle.replaced[&snapshot]
+                        .0
+                        .keys()
+                        .any(|path| state.tables[TABLE].retired.contains(path));
+                    let outcome = apply(
+                        &mut state,
+                        &Record {
+                            actions: vec![set_current(&snapshot)],
+                            committed_unix_ms: 0,
+                        },
+                    );
+                    match outcome {
+                        Ok(()) => {
+                            assert!(
+                                !names_retired,
+                                "seed {seed} step {step}: made a retired file current"
+                            );
+                            revived += 1;
+                            let (files, _) = oracle.replaced.remove(&snapshot).expect("kept");
+                            oracle.generations.remove(&snapshot);
+                            oracle.live.insert(snapshot.clone(), files);
+                            oracle.current = snapshot;
+                            oracle.depart(&current);
+                        }
+                        Err(error) => {
+                            assert!(
+                                names_retired,
+                                "seed {seed} step {step}: rollback refused: {error:?}"
+                            );
+                            state = last.clone();
+                        }
                     }
                 }
                 // The sweep: forget retired files no live snapshot names, and
