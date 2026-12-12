@@ -1,0 +1,200 @@
+name: delta-lake-coverage
+duration: 307s
+tags: [long]
+description: >
+  Delta Lake tables that Spark writes to an S3 store answer through the
+  `delta_lake` connector as Spark reads them, federated and accelerated into
+  Cayenne: deletion vectors (single rows, and every row of a row group),
+  INT96 timestamps outside 1677-2262, a column-mapped partitioned table under
+  a filter that mixes the partition column with a data column, and a shallow
+  clone whose data file paths are absolute `s3a://` URLs. After Spark
+  changes a loaded column, a federated scan that reads it fails with an
+  error that names the column, instead of returning wrong values.
+
+sources:
+  store: { kind: rustfs }
+  # Spark 3.5 with Delta Lake 3.2, writing to the store over s3a.
+  spark:
+    kind: docker
+    image: apache/spark:3.5.1-scala2.12-java17-python3-ubuntu
+    host-network: true
+    command: [sleep, infinity]
+    ready: 'true'
+
+variants:
+  federated: {}
+  cayenne:
+    datasets:
+      dv: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+      ts96: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+      cm: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+      clone: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: delta-lake-coverage
+  datasets:
+    - from: delta_lake:s3://${sources.store.bucket}/dv/
+      name: dv
+      params: &delta
+        delta_lake_aws_endpoint: ${sources.store.endpoint}
+        delta_lake_aws_allow_http: 'true'
+        delta_lake_aws_region: us-east-1
+        delta_lake_aws_access_key_id: ${sources.store.key}
+        delta_lake_aws_secret_access_key: ${sources.store.secret}
+    - { from: 'delta_lake:s3://${sources.store.bucket}/ts96/', name: ts96, params: *delta }
+    - { from: 'delta_lake:s3://${sources.store.bucket}/cm/', name: cm, params: *delta }
+    - { from: 'delta_lake:s3://${sources.store.bucket}/clone/', name: clone, params: *delta }
+    - { from: 'delta_lake:s3://${sources.store.bucket}/evolve/', name: evolve, params: *delta }
+    - { from: 'delta_lake:s3://${sources.store.bucket}/evolve_cm/', name: evolve_cm, params: *delta }
+
+defaults:
+  query-timeout: 60s
+
+steps:
+  # `sql <file>` runs a Spark SQL file against the store; the first run
+  # downloads the Delta Lake and S3A jars.
+  - source-exec:
+      spark: |
+        cat > /tmp/sql <<'SH'
+        #!/bin/sh
+        exec /opt/spark/bin/spark-sql -S \
+          --packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4 \
+          --conf spark.jars.ivy=/tmp/ivy \
+          --conf spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension \
+          --conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog \
+          --conf spark.sql.session.timeZone=UTC \
+          --conf spark.sql.warehouse.dir=/tmp/warehouse \
+          --conf spark.driver.extraJavaOptions=-Dderby.system.home=/tmp/derby \
+          --conf spark.hadoop.fs.s3a.endpoint=$(echo '${sources.store.endpoint}' | sed 's/127.0.0.1/${sources.spark.host_from_container}/') \
+          --conf spark.hadoop.fs.s3a.path.style.access=true \
+          --conf spark.hadoop.fs.s3a.connection.ssl.enabled=false \
+          --conf spark.hadoop.fs.s3a.access.key=${sources.store.key} \
+          --conf spark.hadoop.fs.s3a.secret.key=${sources.store.secret} \
+          --conf spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem \
+          --conf spark.hadoop.parquet.block.size=1024 \
+          --conf spark.sql.parquet.int96RebaseModeInWrite=CORRECTED \
+          --conf spark.sql.parquet.datetimeRebaseModeInWrite=CORRECTED \
+          -f "$1" 2>/tmp/spark-err.log
+        SH
+        chmod +x /tmp/sql
+  - source-exec:
+      spark: |
+        cat > /tmp/create.sql <<'SQL'
+        -- Deletion vectors over one file of several row groups (at least 100
+        -- rows each): single rows, then a run that covers whole row groups.
+        CREATE TABLE delta.`s3a://${sources.store.bucket}/dv` (id BIGINT, v STRING) USING delta
+          TBLPROPERTIES ('delta.enableDeletionVectors' = 'true');
+        INSERT INTO delta.`s3a://${sources.store.bucket}/dv`
+          SELECT /*+ COALESCE(1) */ id, concat('row-', id) FROM range(0, 1000);
+        DELETE FROM delta.`s3a://${sources.store.bucket}/dv` WHERE id IN (5, 150, 951);
+        DELETE FROM delta.`s3a://${sources.store.bucket}/dv` WHERE id BETWEEN 300 AND 599;
+        -- INT96 timestamps, outside the range of nanoseconds since 1970.
+        SET spark.sql.parquet.outputTimestampType = INT96;
+        CREATE TABLE delta.`s3a://${sources.store.bucket}/ts96` (id INT, ts TIMESTAMP) USING delta;
+        INSERT INTO delta.`s3a://${sources.store.bucket}/ts96` VALUES
+          (1, TIMESTAMP '1500-01-01 00:00:00'), (2, TIMESTAMP '2300-06-01 12:30:00'),
+          (3, TIMESTAMP '9999-12-31 23:59:59'), (4, TIMESTAMP '2024-05-06 07:08:09');
+        SET spark.sql.parquet.outputTimestampType = TIMESTAMP_MICROS;
+        -- Column mapping by name, partitioned.
+        CREATE TABLE delta.`s3a://${sources.store.bucket}/cm` (id INT, v INT, p INT) USING delta
+          PARTITIONED BY (p)
+          TBLPROPERTIES ('delta.columnMapping.mode' = 'name', 'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5');
+        INSERT INTO delta.`s3a://${sources.store.bucket}/cm` VALUES
+          (1, 5, 1), (2, 11, 1), (3, 20, 1), (4, 5, 2), (5, 30, 2), (6, 1, 3), (7, 12, 3);
+        -- A shallow clone: its log names the source's files by absolute URL.
+        CREATE TABLE delta.`s3a://${sources.store.bucket}/src` (id INT, s STRING) USING delta;
+        INSERT INTO delta.`s3a://${sources.store.bucket}/src` VALUES (1, 'a'), (2, 'b'), (3, 'c');
+        CREATE TABLE delta.`s3a://${sources.store.bucket}/clone` SHALLOW CLONE delta.`s3a://${sources.store.bucket}/src`;
+        -- Tables whose loaded columns change after Spice starts.
+        CREATE TABLE delta.`s3a://${sources.store.bucket}/evolve` (id INT, c INT NOT NULL) USING delta;
+        INSERT INTO delta.`s3a://${sources.store.bucket}/evolve` VALUES (1, 10), (2, 20);
+        CREATE TABLE delta.`s3a://${sources.store.bucket}/evolve_cm` (id INT, s STRING) USING delta
+          TBLPROPERTIES ('delta.columnMapping.mode' = 'name', 'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5');
+        INSERT INTO delta.`s3a://${sources.store.bucket}/evolve_cm` VALUES (1, 'old-a'), (2, 'old-b');
+        SQL
+        /tmp/sql /tmp/create.sql || { tail -50 /tmp/spark-err.log; exit 1; }
+
+  # Spark's own answers, which Spice must match.
+  - source-query:
+      spark: |
+        cat > /tmp/read.sql <<'SQL'
+        SELECT count(*), sum(id) FROM delta.`s3a://${sources.store.bucket}/dv`;
+        SELECT id, CAST(ts AS STRING) FROM delta.`s3a://${sources.store.bucket}/ts96` ORDER BY id;
+        SELECT id FROM delta.`s3a://${sources.store.bucket}/cm` WHERE p = 1 AND v > 10 ORDER BY id;
+        SELECT id FROM delta.`s3a://${sources.store.bucket}/cm` WHERE p = 3 OR v = 5 ORDER BY id;
+        SELECT id, s FROM delta.`s3a://${sources.store.bucket}/clone` ORDER BY id;
+        SQL
+        # Ivy prints its settings line to standard output.
+        /tmp/sql /tmp/read.sql > /tmp/read.out || { tail -50 /tmp/spark-err.log; exit 1; }
+        grep -v '^:: loading settings' /tmp/read.out
+    expect:
+      rows:
+        - ["697\t363544"]
+        - ["1\t1500-01-01 00:00:00"]
+        - ["2\t2300-06-01 12:30:00"]
+        - ["3\t9999-12-31 23:59:59"]
+        - ["4\t2024-05-06 07:08:09"]
+        - ["2"]
+        - ["3"]
+        - ["1"]
+        - ["4"]
+        - ["6"]
+        - ["7"]
+        - ["1\ta"]
+        - ["2\tb"]
+        - ["3\tc"]
+  - start: {}
+
+  # Deletion vectors: no deleted row, from a row or a whole row group.
+  - query: SELECT count(*) AS n, sum(id) AS s FROM dv
+    expect: { rows: [['697', '363544']] }
+  - query: SELECT id FROM dv WHERE id IN (4, 5, 6, 150, 299, 300, 450, 599, 600, 951) ORDER BY id
+    expect: { rows: [['4'], ['6'], ['299'], ['600']] }
+  - query: SELECT count(*) AS n FROM dv WHERE id BETWEEN 300 AND 599
+    expect: { rows: [['0']] }
+  # INT96 timestamps read at microseconds, in UTC.
+  - query: SELECT id, CAST(ts AS VARCHAR) AS ts FROM ts96 ORDER BY id
+    expect: { rows: [['1', '1500-01-01T00:00:00Z'], ['2', '2300-06-01T12:30:00Z'], ['3', '9999-12-31T23:59:59Z'], ['4', '2024-05-06T07:08:09Z']] }
+  - query: SELECT id FROM ts96 WHERE ts > TIMESTAMP '2200-01-01 00:00:00' ORDER BY id
+    expect: { rows: [['2'], ['3']] }
+  # A timestamp literal is nanoseconds, so compare years below 1677.
+  - query: SELECT id, extract(year FROM ts) AS y FROM ts96 WHERE extract(year FROM ts) < 1677
+    expect: { rows: [['1', '1500']] }
+  # Column mapping: a filter on the partition column and a data column.
+  - query: SELECT id FROM cm WHERE p = 1 AND v > 10 ORDER BY id
+    expect: { rows: [['2'], ['3']] }
+  - query: SELECT id FROM cm WHERE p = 3 OR v = 5 ORDER BY id
+    expect: { rows: [['1'], ['4'], ['6'], ['7']] }
+  - query: SELECT p, count(*) AS n, sum(v) AS v FROM cm GROUP BY p ORDER BY p
+    expect: { rows: [['1', '3', '36'], ['2', '2', '35'], ['3', '2', '13']] }
+  # A shallow clone reads the source's files.
+  - query: SELECT id, s FROM clone ORDER BY id
+    expect: { rows: [['1', a], ['2', b], ['3', c]] }
+
+  - query: SELECT id, c FROM evolve ORDER BY id
+    expect: { rows: [['1', '10'], ['2', '20']] }
+  - query: SELECT id, s FROM evolve_cm ORDER BY id
+    expect: { rows: [['1', old-a], ['2', old-b]] }
+  # Spark drops the NOT NULL of a loaded column, and drops and adds back a
+  # column of a column-mapped table (a new physical name, no old values).
+  - source-exec:
+      spark: |
+        cat > /tmp/evolve.sql <<'SQL'
+        ALTER TABLE delta.`s3a://${sources.store.bucket}/evolve` ALTER COLUMN c DROP NOT NULL;
+        INSERT INTO delta.`s3a://${sources.store.bucket}/evolve` VALUES (3, NULL);
+        ALTER TABLE delta.`s3a://${sources.store.bucket}/evolve_cm` DROP COLUMN s;
+        ALTER TABLE delta.`s3a://${sources.store.bucket}/evolve_cm` ADD COLUMN s STRING;
+        INSERT INTO delta.`s3a://${sources.store.bucket}/evolve_cm` VALUES (3, 'new-c');
+        SQL
+        /tmp/sql /tmp/evolve.sql || { tail -50 /tmp/spark-err.log; exit 1; }
+  - query: SELECT id, c FROM evolve ORDER BY id
+    expect-error: "changed column 'c' after Spice loaded it"
+  - query: SELECT count(*) AS n FROM evolve WHERE c IS NOT NULL
+    expect-error: Restart Spice to load the new schema
+  - query: SELECT id, s FROM evolve_cm ORDER BY id
+    expect-error: "changed column 's' after Spice loaded it"
+  # A column that did not change still reads.
+  - query: SELECT id FROM evolve_cm ORDER BY id
+    expect: { rows: [['1'], ['2'], ['3']] }

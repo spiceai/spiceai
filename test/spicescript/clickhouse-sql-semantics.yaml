@@ -1,10 +1,15 @@
 name: clickhouse-sql-semantics
-duration: 6s
+duration: 13s
 tags: [long]
 description: >
   ClickHouse federation preserves SQL NULL, Unicode, decimal aggregation and
   correlation semantics, checked against PostgreSQL holding the same rows.
-  Ordinary filters still execute on the source.
+  Sorts, comparisons and min/max on Enum, UUID and IP columns, outer joins
+  that fill an Array, a sort or limit over a UNION, grouping sets, string
+  functions that ClickHouse counts in bytes, backslashes in values and LIKE
+  escapes, and functions and aggregates ClickHouse evaluates differently run
+  in Spice and answer as PostgreSQL does. Ordinary filters still execute on
+  the source.
 
 sources:
   ch: { kind: clickhouse }
@@ -20,6 +25,12 @@ spicepod:
       params: ${sources.ch.params}
     - from: clickhouse:u
       name: u
+      params: ${sources.ch.params}
+    - from: clickhouse:k
+      name: k
+      params: ${sources.ch.params}
+    - from: clickhouse:l
+      name: l
       params: ${sources.ch.params}
 
 defaults:
@@ -38,6 +49,22 @@ steps:
         INSERT INTO e VALUES (1,1,'naïve',9007199254740993.01,'2024-01-01',0.05),(2,1,'漢字',9007199254740993.01,'2024-02-03',0.06),(3,2,'😀',NULL,'2024-05-06',0.07),(4,NULL,NULL,NULL,'2024-12-31',NULL);
         CREATE TABLE u (id int, label text);
         INSERT INTO u VALUES (2,'blue');
+  # Types that ClickHouse orders by their stored value, which Spice reads as
+  # text: the PostgreSQL copy holds them as text in byte order (`COLLATE "C"`).
+  # `s` holds a backslash, `%`, `_` and multi-byte characters; `v` is numeric
+  # in PostgreSQL so that `round` rounds half away from zero, as Spice does.
+  - source-exec:
+      ch: |
+        CREATE TABLE k (id Int32, en Enum8('b' = 1, 'a' = 2, 'C' = 3), u UUID, ip Nullable(IPv4), s String, v Float64, i Int64, n Nullable(Int32)) ENGINE=Memory;
+        INSERT INTO k VALUES (1,'b','ffffffff-0000-0000-0000-000000000001','10.0.0.2','a\\b',2.5,7,1),(2,'a','00000000-0000-0000-ffff-000000000000','9.0.0.1','a%b',-2.5,-3,NULL),(3,'C','80000000-0000-0000-0000-00000000000f','192.168.0.1','éab',100,0,2),(4,'b','0000000f-0000-0000-0000-000000000000',NULL,'漢字',0.125,12,NULL),(5,'a','7fffffff-ffff-0000-0000-000000000000','2.0.0.0','a_b',0.5,5,2);
+        CREATE TABLE l (id Int32, arr Array(Int32)) ENGINE=Memory;
+        INSERT INTO l VALUES (1,[1,2]),(9,[3]);
+  - source-exec:
+      pg: |
+        CREATE TABLE k (id int, en text COLLATE "C", u text COLLATE "C", ip text COLLATE "C", s text, v numeric, i bigint, n int);
+        INSERT INTO k VALUES (1,'b','ffffffff-0000-0000-0000-000000000001','10.0.0.2','a\b',2.5,7,1),(2,'a','00000000-0000-0000-ffff-000000000000','9.0.0.1','a%b',-2.5,-3,NULL),(3,'C','80000000-0000-0000-0000-00000000000f','192.168.0.1','éab',100,0,2),(4,'b','0000000f-0000-0000-0000-000000000000',NULL,'漢字',0.125,12,NULL),(5,'a','7fffffff-ffff-0000-0000-000000000000','2.0.0.0','a_b',0.5,5,2);
+        CREATE TABLE l (id int, arr int[]);
+        INSERT INTO l VALUES (1,'{1,2}'),(9,'{3}');
   - start: {}
   - query: SELECT id FROM e WHERE v NOT IN (1,NULL)
     expect-empty: true
@@ -69,3 +96,62 @@ steps:
     contains: [AggregateExec, VirtualExecutionPlan]
   - query: SELECT l1.id FROM e l1 WHERE EXISTS (SELECT 1 FROM e l2 WHERE l2.v = l1.v AND l2.id <> l1.id) AND NOT EXISTS (SELECT 1 FROM e l3 WHERE l3.v = l1.v AND l3.id <> l1.id AND l3.id > l1.id)
   - query: SELECT u.label, count(*) AS n FROM u JOIN e l1 ON u.id = l1.id WHERE EXISTS (SELECT 1 FROM e l2 WHERE l2.v = l1.v AND l2.id <> l1.id) AND NOT EXISTS (SELECT 1 FROM e l3 WHERE l3.v = l1.v AND l3.id <> l1.id AND l3.id > l1.id) GROUP BY u.label
+
+  # Sorts, comparisons and min/max on Enum, UUID and IP columns stay in Spice,
+  # which compares their text; ClickHouse compares the stored values.
+  - query: SELECT id, en FROM k ORDER BY en, id
+    sent: [{ place: [], fragment: ORDER BY, sent: false }]
+  - query: SELECT id FROM k WHERE en < 'b' ORDER BY id
+    sent: [{ place: [], fragment: '<', sent: false }]
+  - query: SELECT id, u FROM k ORDER BY u LIMIT 3
+    sent: [{ place: [], fragment: ORDER BY, sent: false }]
+  - query: SELECT id FROM k WHERE u > '7fffffff-0000-0000-0000-000000000000' ORDER BY id
+    sent: [{ place: [], fragment: '>', sent: false }]
+  - query: SELECT min(u) AS lo, max(ip) AS hi FROM k
+    sent: [{ place: [], fragment: max, sent: false }]
+  - query: SELECT id, ip FROM k WHERE ip > '5.0.0.0' ORDER BY ip
+    sent: [{ place: [], fragment: '>', sent: false }]
+  # Equality on such a column still goes to ClickHouse.
+  - query: SELECT id FROM k WHERE en = 'a' ORDER BY id
+    sent: [{ place: [], fragment: '=', sent: true }]
+  # An outer join whose unmatched side has an Array is NULL there, not `[]`.
+  - query: SELECT k.id, l.arr IS NULL AS missing FROM k LEFT JOIN l ON k.id = l.id ORDER BY k.id
+    sent: [{ place: [], fragment: JOIN, sent: false }]
+  # ORDER BY and LIMIT over a UNION apply to the whole UNION: ClickHouse gets
+  # the UNION as a subquery under them, never a bare UNION followed by them
+  # (which ClickHouse applies to its last SELECT only).
+  - query: SELECT id FROM k UNION ALL SELECT id FROM l ORDER BY id DESC LIMIT 3
+    sent: [{ place: [], fragment: 'FROM l ORDER BY', sent: false }]
+  - query: SELECT id FROM (SELECT id FROM k UNION ALL SELECT id FROM l) AS x ORDER BY id
+  # A grouping set leaves its other keys NULL, and the total row stays.
+  - query: SELECT en, i > 0 AS pos, count(*) AS c FROM k GROUP BY GROUPING SETS ((en), (i > 0), ())
+    sent: [{ place: [], fragment: GROUPING, sent: false }]
+  - query: SELECT en, count(*) AS c FROM k WHERE i > 100 GROUP BY ROLLUP (en)
+
+  # String functions count characters, not bytes.
+  - query: >-
+      SELECT id, length(s) AS len, char_length(s) AS cl, upper(s) AS up, lower(s) AS lo,
+      substr(s, 2, 2) AS sub, reverse(s) AS rev, left(s, 1) AS l1, right(s, 1) AS r1 FROM k ORDER BY id
+  - query: SELECT id FROM k WHERE left(s, 1) = 'é'
+    sent: [{ place: [], fragment: left, sent: false }]
+  # A backslash in a value is a plain character, and `ESCAPE '\'` makes `\%` a literal `%`.
+  - query: SELECT id FROM k WHERE s = 'a\b'
+    sent: [{ place: [], fragment: '\\', sent: true }]
+  - query: SELECT id FROM k WHERE s LIKE 'a\%%' ESCAPE '\'
+  - query: SELECT id FROM k WHERE s LIKE 'a\_%' ESCAPE '\'
+  - query: SELECT 'C:\new' AS v
+
+  # Aggregates and functions that ClickHouse evaluates differently.
+  - query: SELECT sum(i + 1) AS a, sum(n + 1) AS b, count(DISTINCT n) AS c, count(n) AS d FROM k
+  - query: SELECT count(DISTINCT x) AS c FROM (SELECT n AS x FROM k GROUP BY n) AS g
+  - query: SELECT sum(CASE WHEN n > 1 THEN NULL ELSE v END) AS t FROM k
+  - query: SELECT id, round(v) AS r, log(abs(v)) AS lg FROM k ORDER BY id
+    sent: [{ place: [], fragment: round, sent: false }]
+  - query: SELECT id, rank() OVER () AS rk FROM k ORDER BY id
+  - query: SELECT id, i / 0 AS q FROM k
+    expect-error: true
+  - query: SELECT id, i % 0 AS q FROM k
+    expect-error: true
+  # An ordinary filter still reaches ClickHouse.
+  - query: SELECT id, s FROM k WHERE id > 2 AND i < 10 ORDER BY id
+    sent: [{ place: [], fragment: '> 2', sent: true }]
