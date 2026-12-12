@@ -186,7 +186,7 @@ impl MetricsService for Service {
         let mut rejected_data_points = 0;
         let mut total_data_points = 0;
         // A failed write makes the export retryable only while nothing of it is stored, so a
-        // retry cannot write a row twice: per-metric tables have no key to deduplicate on.
+        // retry cannot write a row twice: a per-metric dataset may have no key to deduplicate on.
         let mut per_metric_write_failed = false;
         let mut per_metric_write_stored = false;
         let request = request.into_inner();
@@ -3500,8 +3500,8 @@ mod tests {
         assert_eq!(engine.rows_written(), 0);
     }
 
-    /// Once another metric of the export is written, a retry would write it twice into a table
-    /// with no key, so the failed metric's points are reported as rejected instead.
+    /// Once another metric of the export is written, a retry would store it twice in a table
+    /// without a primary key, so the failed metric's points are reported as rejected instead.
     #[tokio::test]
     async fn failed_per_metric_write_next_to_a_written_metric_is_rejected() {
         let engine = Arc::new(FakeQueryEngine::unregistered().failing_on(&["svc_requests"]));
