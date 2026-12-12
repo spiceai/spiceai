@@ -375,7 +375,10 @@ mod tests {
     #[test]
     fn a_naive_literal_stays_timestamp() {
         let expr = col("ts").lt(instant(None));
-        assert_eq!(unparse(&expr), "(\"ts\" < CAST('2025-12-10 17:00:00' AS TIMESTAMP))");
+        assert_eq!(
+            unparse(&expr),
+            "(\"ts\" < CAST('2025-12-10 17:00:00' AS TIMESTAMP))"
+        );
         assert_eq!(unparse(&expr), unparse_inherited(&expr));
     }
 

@@ -46,7 +46,10 @@ use spicepod::{
 use crate::{
     configure_test_datafusion, init_tracing,
     postgres::common::{self, get_pg_params},
-    utils::{pushed_down_sql, register_test_connectors, run_query, runtime_ready_check, test_request_context},
+    utils::{
+        pushed_down_sql, register_test_connectors, run_query, runtime_ready_check,
+        test_request_context,
+    },
 };
 
 /// The database the table lives in. Its sessions default to [`TIME_ZONE`].
@@ -105,7 +108,10 @@ fn single_count(batches: &[RecordBatch]) -> Result<i64, anyhow::Error> {
         .as_any()
         .downcast_ref::<Int64Array>()
         .ok_or_else(|| anyhow::anyhow!("count(*) is not Int64"))?;
-    anyhow::ensure!(counts.len() == 1 && !counts.is_null(0), "expected one count");
+    anyhow::ensure!(
+        counts.len() == 1 && !counts.is_null(0),
+        "expected one count"
+    );
     Ok(counts.value(0))
 }
 
