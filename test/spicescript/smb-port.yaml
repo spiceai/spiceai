@@ -1,0 +1,51 @@
+name: smb-port
+duration: 3s
+description: >
+  An SMB dataset connects to the port in its URL. The Samba server is
+  published on a free host port, not 445. A dataset whose URL names that port
+  reads the CSV file with or without an equal `smb_port`, and a dataset whose
+  `smb_port` differs from the URL port is in Error with a message that names
+  both ports.
+
+sources:
+  smb:
+    kind: docker
+    image: docker.io/dockurr/samba:4.23.10
+    ports: [445]
+    # One share, `Shared`, at /shared, for user `samba`.
+    env: { NAME: Shared, USER: samba, PASS: secret }
+    ready: smbclient -U samba%secret //127.0.0.1/Shared -c ls
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: smb-port
+  datasets:
+    - from: smb://127.0.0.1:${sources.smb.port.445}/Shared/${variant.name}/t.csv
+      name: url_port
+      params: { file_format: csv, smb_user: samba, smb_pass: secret }
+    - from: smb://127.0.0.1:${sources.smb.port.445}/Shared/${variant.name}/t.csv
+      name: equal_port
+      params: { file_format: csv, smb_user: samba, smb_pass: secret, smb_port: '${sources.smb.port.445}' }
+    - from: smb://127.0.0.1:${sources.smb.port.445}/Shared/${variant.name}/t.csv
+      name: other_port
+      params: { file_format: csv, smb_user: samba, smb_pass: secret, smb_port: '445' }
+
+steps:
+  - source-exec:
+      smb: >-
+        mkdir -p /shared/${variant.name} &&
+        printf 'id,name\n1,alpha\n2,beta\n' > /shared/${variant.name}/t.csv &&
+        chmod -R a+rwX /shared/${variant.name}
+  - start: { ready: false }
+  - query: SELECT id, name FROM url_port
+    expect: { rows: [['1', alpha], ['2', beta]] }
+    eventually: 60s
+  - query: SELECT id, name FROM equal_port
+    expect: { rows: [['1', alpha], ['2', beta]] }
+    eventually: 60s
+  - assert-status:
+      dataset: other_port
+      status: Error
+      message-contains: 'conflicts with smb_port (445). Set the port in one place.'
+    eventually: 60s
