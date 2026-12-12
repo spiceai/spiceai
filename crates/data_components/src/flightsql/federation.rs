@@ -99,18 +99,15 @@ impl SQLExecutor for FlightSQLTable {
         schema: SchemaRef,
         _filters: &[Arc<dyn datafusion::physical_plan::PhysicalExpr>],
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let mut client = self.client.clone();
-        if let Some(token) = &self.token {
-            client.set_token(token.clone());
-        }
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             schema,
             query_to_stream(
-                client,
+                self.client.clone(),
                 query.to_string(),
                 Arc::clone(&self.cookie_store),
                 self.table_reference.to_quoted_string(),
                 self.endpoint_locations.clone(),
+                Arc::clone(&self.auth),
             ),
         )))
     }
@@ -122,8 +119,12 @@ impl SQLExecutor for FlightSQLTable {
     }
 
     async fn get_table_schema(&self, table_name: &str) -> DataFusionResult<SchemaRef> {
-        FlightSQLTable::get_schema(self.client.clone(), TableReference::bare(table_name))
-            .await
-            .map_err(|e| DataFusionError::Execution(e.to_string()))
+        FlightSQLTable::get_schema_with_auth(
+            self.client.clone(),
+            TableReference::bare(table_name),
+            &self.auth,
+        )
+        .await
+        .map_err(|e| DataFusionError::Execution(e.to_string()))
     }
 }

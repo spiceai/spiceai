@@ -228,9 +228,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// then part of the question.
 #[cfg(all(test, any(feature = "adbc", feature = "snowflake")))]
 pub(crate) fn stub_udf(name: &str, arity: usize) -> datafusion::logical_expr::Expr {
-    use datafusion::prelude::col;
+    use datafusion::prelude::ident;
 
-    stub_udf_called_with(name, (0..arity).map(|i| col(format!("c{i}"))).collect())
+    stub_udf_called_with(name, (0..arity).map(|i| ident(format!("c{i}"))).collect())
 }
 
 /// The same stub called with `args` instead of bare columns, for a backend whose

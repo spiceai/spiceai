@@ -14,8 +14,9 @@ sources:
   # One database for both instances: the datasets load from it once, and its
   # model tables are the oracle for the writes.
   src: { kind: postgres, shared: true }
-  # Its shared bucket holds the state location both instances use.
-  lake: { kind: rustfs }
+  # One bucket for both instances: it holds the state location they share, and
+  # `assert-objects` reads the same bucket.
+  lake: { kind: rustfs, shared: true }
 
 variants:
   a: {}
@@ -30,7 +31,7 @@ spicepod:
     # A cached answer must not hide whether a write changed anything.
     caching: { sql_results: { enabled: false } }
     state:
-      location: s3://${sources.lake.shared_bucket}/state/
+      location: s3://${sources.lake.bucket}/state/
       params:
         s3_endpoint: ${sources.lake.direct_endpoint}
         s3_region: us-east-1
@@ -45,7 +46,12 @@ spicepod:
       name: aa1
       params: ${sources.src.params}
       access: read_write
-      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration, primary_key: k }
+      # Its at most 101 rows stay inline: each write is under the inline limit,
+      # and the corpus stays far below every inline flush threshold, so no
+      # checkpoint moves them to a data file (the steps below check this).
+      acceleration:
+        { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration, primary_key: k,
+          params: { cayenne_inline_max_rows: '1024', cayenne_inline_flush_max_rows: '10000', cayenne_inline_flush_max_segments: '64', cayenne_inline_flush_max_bytes: '8388608' } }
     # A write-back write reads its whole input before it reaches the
     # acceleration; on an instance that does not write it, it is refused first.
     - from: postgres:public.ab
@@ -93,7 +99,7 @@ steps:
     only: a
   - start: {}
     only: b
-  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.bucket} state/cayenne/v1" }
     expect: { rows: [['2'], ['2']] }
     eventually: 240s
     only: a
@@ -190,13 +196,35 @@ steps:
     oracle-sql: SELECT id, v FROM events_model
     eventually: 2s
 
-  # The transaction refused on A commits on B. Read on B only: a replica's read
-  # right after an UPDATE can serve two rows for its key (#17121), and that
-  # bug's repro covers it.
-  - spice-exec: 'BEGIN; SELECT assert((SELECT v FROM aa1 WHERE k = 1) > 0); UPDATE aa1 SET v = 0 WHERE k = 1; COMMIT;'
-    only: b
+  # The transaction refused on A commits on B, and a query either instance
+  # starts once B acknowledged it serves one row per key, the new one. Each
+  # transaction replaces a row that is inline in the dataset's log: until the
+  # first transaction, `aa1` has no data file at all. A transaction writes its
+  # rows to a data file of its own, so one exists after the first. A query
+  # straight after the COMMIT reads the transaction's commit before anything
+  # later could have changed it (regression for #17121). The model is updated
+  # first so the query can follow the COMMIT at once.
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/aa1-, contains: .vortex, max: 0 }
+    only: a
   - source-exec: { src: "UPDATE aa1_model SET v = 0 WHERE k = 1" }
     only: a
+  - spice-exec: 'BEGIN; SELECT assert((SELECT v FROM aa1 WHERE k = 1) > 0); UPDATE aa1 SET v = 0 WHERE k = 1; COMMIT;'
+    only: b
+  - query: &one_row_per_key SELECT count(*) AS n, count(DISTINCT k) AS d, sum(v) AS s FROM aa1
+    oracle-sql: &model_one_row_per_key SELECT count(*) AS n, count(DISTINCT k) AS d, sum(v) AS s FROM aa1_model
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/aa1-, contains: .vortex, min: 1 }
+    only: a
+  - source-exec: { src: "UPDATE aa1_model SET v = 0 WHERE k = 2" }
+    only: a
+  - spice-exec: 'BEGIN; SELECT assert((SELECT v FROM aa1 WHERE k = 2) > 0); UPDATE aa1 SET v = 0 WHERE k = 2; COMMIT;'
+    only: b
+  - query: *one_row_per_key
+    oracle-sql: *model_one_row_per_key
+  - source-exec: { src: "UPDATE aa1_model SET v = 0 WHERE k = 3" }
+    only: a
+  - spice-exec: 'BEGIN; SELECT assert((SELECT v FROM aa1 WHERE k = 3) > 0); UPDATE aa1 SET v = 0 WHERE k = 3; COMMIT;'
+    only: b
+  - query: *one_row_per_key
+    oracle-sql: *model_one_row_per_key
   - query: SELECT k, v FROM aa1
     oracle-sql: SELECT k, v FROM aa1_model
-    only: b

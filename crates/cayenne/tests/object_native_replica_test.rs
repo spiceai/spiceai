@@ -454,6 +454,118 @@ async fn a_replica_follows_keyed_inlined_upserts_and_deletes() {
     .await;
 }
 
+/// A transaction that replaces an inline row commits the replacement and the
+/// tombstone that hides the old row in one record, so a replica query started
+/// once the writer acknowledged the COMMIT serves exactly one row for the key:
+/// the new one (regression test for #17121).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_serves_one_row_per_key_after_a_transaction_replaces_an_inline_row() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (a, data_url) = Instance::open(&objects, Access::Writer).await;
+    let table = Arc::new(
+        a.builder(&objects, &data_url)
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: schema(),
+                primary_key: vec!["id".to_string()],
+                on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                    "id".to_string(),
+                ]))),
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 1_000,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create the table on A"),
+    );
+    a.ctx
+        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    a.insert(1, 100).await.expect("A writes 1..=100 inline");
+    assert_eq!(
+        a.catalog
+            .get_inlined_data_stats(table.table_id())
+            .await
+            .expect("inline stats")
+            .record_count,
+        100,
+        "precondition: every row the transactions replace is inline"
+    );
+
+    let (b, _) = Instance::open(&objects, Access::Replica).await;
+    b.register(
+        b.builder(&objects, &data_url)
+            .open(TABLE)
+            .await
+            .expect("open the table on B"),
+    );
+    let one_row_per_key = |instance: &Instance| {
+        let ctx = instance.ctx.clone();
+        async move {
+            let batches = ctx
+                .sql(&format!(
+                    "SELECT count(*), count(DISTINCT id), sum(v) FROM {TABLE}"
+                ))
+                .await
+                .expect("plan")
+                .collect()
+                .await
+                .expect("execute");
+            let value = |column: usize| {
+                batches[0]
+                    .column(column)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64")
+                    .value(0)
+            };
+            (value(0), value(1), value(2))
+        }
+    };
+    let (count, sum) = expected(1..=100);
+    assert_eq!(one_row_per_key(&b).await, (count, count, sum), "B before");
+
+    for id in 1..=3_i64 {
+        let txn = cayenne::CayenneTransaction::new();
+        let token = table.transaction_write_token().await;
+        txn.register(
+            table.table_id().to_string(),
+            token,
+            table.clone_for_write_operations(),
+        );
+        let batch = arrow::array::RecordBatch::try_new(
+            schema(),
+            vec![
+                Arc::new(Int64Array::from(vec![id])),
+                Arc::new(Int64Array::from(vec![0_i64])),
+            ],
+        )
+        .expect("batch");
+        let staged = table
+            .begin_staged_upsert_occ(token, crate::common::single_batch_stream(batch), 1)
+            .await
+            .expect("stage the upsert");
+        txn.set_staged(table.table_id(), staged);
+        txn.commit().await.expect("the transaction commits");
+
+        // Rows 1..=id now hold 0.
+        let sum = sum - (1..=id).map(|replaced| replaced * 10).sum::<i64>();
+        assert_eq!(
+            one_row_per_key(&b).await,
+            (count, count, sum),
+            "B after the transaction that replaced id {id}"
+        );
+        assert_eq!(
+            one_row_per_key(&a).await,
+            (count, count, sum),
+            "A after the transaction that replaced id {id}"
+        );
+    }
+}
+
 /// Concurrent queries on a replica share one read of the dataset head, and a
 /// query only shares a read sent after it started. One query's read is held in
 /// flight while A commits and sixteen more queries start: those sixteen cannot

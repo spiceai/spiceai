@@ -79,7 +79,7 @@ use datafusion::physical_plan::{
 use futures::StreamExt;
 
 use data_components::flightsql::{
-    EndpointLocationGuard, FlightSqlClient, FlightSqlExec, query_to_stream,
+    EndpointLocationGuard, FlightSqlClient, FlightSqlExec, auth::FlightSqlAuth, query_to_stream,
 };
 use flight_client::cookie::CookieStore;
 
@@ -111,6 +111,8 @@ pub struct BroadcastJoinFlightSqlExec {
     client: FlightSqlClient,
     cookie_store: Arc<CookieStore>,
     endpoint_locations: EndpointLocationGuard,
+    /// Credentials and current bearer token of the scan this replaces.
+    auth: Arc<FlightSqlAuth>,
     output_schema: SchemaRef,
     trace_parent: Option<String>,
     properties: Arc<PlanProperties>,
@@ -138,6 +140,7 @@ impl BroadcastJoinFlightSqlExec {
             client: scan.client().clone(),
             cookie_store: Arc::clone(scan.cookie_store()),
             endpoint_locations: scan.endpoint_locations().clone(),
+            auth: Arc::clone(scan.auth()),
             output_schema,
             trace_parent: scan.trace_parent().map(str::to_string),
             properties,
@@ -210,6 +213,7 @@ impl ExecutionPlan for BroadcastJoinFlightSqlExec {
             Arc::clone(&self.cookie_store),
             self.source_tables.clone(),
             self.endpoint_locations.clone(),
+            Arc::clone(&self.auth),
         )
         .map(move |res| res.and_then(|batch| coerce_batch(batch, &target_for_map)));
         Ok(Box::pin(RecordBatchStreamAdapter::new(target, stream)))

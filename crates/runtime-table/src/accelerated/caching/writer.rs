@@ -40,7 +40,7 @@ use datafusion::execution::{
     memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation},
     runtime_env::RuntimeEnv,
 };
-use datafusion::logical_expr::{Expr, Operator, col, lit};
+use datafusion::logical_expr::{Expr, Operator, ident, lit};
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions,
     coalesce_partitions::CoalescePartitionsExec, projection::ProjectionExec,
@@ -830,7 +830,7 @@ impl CacheSinkWriter {
             // replacements. Dimensional overlap between responses cannot make
             // one entry's publication delete another entry's pages.
             return self.scoped_batch(
-                vec![col(CACHE_REQUEST_COLUMN).eq(lit(key))],
+                vec![ident(CACHE_REQUEST_COLUMN).eq(lit(key))],
                 &request.namespace_id,
                 request.replaces_existing,
                 batches,
@@ -1145,8 +1145,8 @@ pub(super) fn canonical_request_filters(filters: &[Expr]) -> Option<Vec<Expr>> {
         values
             .into_iter()
             .map(|(index, value)| match value {
-                Some(value) => col(REQUEST_KEY_COLUMNS[index]).eq(lit(value)),
-                None => col(REQUEST_KEY_COLUMNS[index]).is_null(),
+                Some(value) => ident(REQUEST_KEY_COLUMNS[index]).eq(lit(value)),
+                None => ident(REQUEST_KEY_COLUMNS[index]).is_null(),
             })
             .collect(),
     )
@@ -1167,7 +1167,7 @@ fn unsent_request_key_filters(filters: &[Expr], schema: &Schema) -> Vec<Expr> {
                     .flat_map(Expr::column_refs)
                     .any(|column| column.name == *name)
         })
-        .map(|name| col(name).eq(lit("")))
+        .map(|name| ident(name).eq(lit("")))
         .collect()
 }
 
@@ -1678,6 +1678,7 @@ mod tests {
     use super::super::{ClaimOutcome, FetchState};
     use super::*;
     use datafusion::execution::memory_pool::UnboundedMemoryPool;
+    use datafusion::logical_expr::col;
 
     fn claim(map: &InFlightRevalidations, key: &str) -> CacheKeyClaim {
         match CacheKeyClaim::acquire(map, key.into(), None) {

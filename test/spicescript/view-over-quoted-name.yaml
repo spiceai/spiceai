@@ -1,11 +1,9 @@
 name: view-over-quoted-name
-duration: 91s
+duration: 1s
 description: >
   A Spicepod view that reads a dataset whose quoted name holds capitals
   (`name: '"Orders"'`) answers the dataset's rows, and the runtime becomes
-  ready. Known failing: the view is never registered after `Initializing
-  view`, so it is not found, and `/v1/ready` never reports ready. Neither the
-  dataset nor the view is accelerated.
+  ready. Neither the dataset nor the view is accelerated.
 
 sources:
   lake: { kind: files }

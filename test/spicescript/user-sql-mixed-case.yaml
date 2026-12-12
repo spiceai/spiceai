@@ -1,0 +1,81 @@
+name: user-sql-mixed-case
+duration: 10s
+description: >
+  SQL a user writes in a Spicepod names a mixed-case column or argument
+  unquoted, as Spice SQL does: a Cayenne maintained aggregate filtered on
+  `Amount > 50` loads and its table answers as PostgreSQL does, a SQL function
+  whose body reads its argument `Lat` registers and returns the value one
+  reading `lat` does, and a SQL table function returning a column `Total`
+  registers, in Cayenne file and object-native mode. A function body reads
+  operators as Spice SQL does: `x ^ y` is exponentiation, as in PostgreSQL.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  cayenne-file: {}
+  cayenne-file-object-native: { spicepod: { runtime: { params: { cayenne_vnext: enabled } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: user-sql-mixed-case
+  runtime:
+    functions: { enabled: true }
+  datasets:
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        primary_key: Id
+        maintained_aggregates:
+          - group_by: [Region]
+            filter_sql: Amount > 50
+            aggregates:
+              - { function: sum, column: Amount }
+              - { function: count }
+  functions:
+    - name: double_lower
+      from: sql
+      body: lat * 2
+      signature: { args: [{ name: lat, type: int64 }], returns: int64 }
+    - name: double_mixed
+      from: sql
+      body: Lat * 2
+      signature: { args: [{ name: Lat, type: int64 }], returns: int64 }
+    - name: total_mixed
+      from: sql
+      kind: table
+      body: SELECT x * 2 AS Total FROM args
+      signature: { args: [{ name: x, type: int64 }], returns: [{ name: Total, type: int64 }] }
+    - name: caret
+      from: sql
+      body: x ^ y
+      signature: { args: [{ name: x, type: int64 }, { name: y, type: int64 }], returns: float64 }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders ("Id" bigint PRIMARY KEY, "Region" text NOT NULL, "Amount" bigint NOT NULL);
+        INSERT INTO orders SELECT g, (ARRAY['us', 'eu', 'asia'])[g % 3 + 1], (g * 37) % 101 FROM generate_series(1, 2000) g;
+  - start: {}
+  - query: 'SELECT "Region", sum("Amount") AS s, count(*) AS n FROM orders WHERE Amount > 50 GROUP BY "Region" ORDER BY 1'
+    oracle-sql: 'SELECT "Region", sum("Amount") AS s, count(*) AS n FROM orders WHERE "Amount" > 50 GROUP BY "Region" ORDER BY 1'
+    eventually: 30s
+  - query: SELECT double_lower(21) AS v
+    expect: { rows: [['42']] }
+  - query: SELECT double_mixed(21) AS v
+    expect: { rows: [['42']] }
+  - query: SELECT "Total" FROM total_mixed(21)
+    expect: { rows: [['42']] }
+  - query: SELECT 3 ^ 2 AS v
+    expect: { rows: [['9']] }
+  - query: SELECT caret(3, 2) AS v
+    expect: { rows: [['9']] }

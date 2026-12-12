@@ -44,7 +44,7 @@ use datafusion::physical_plan::{
 };
 
 use data_components::flightsql::{
-    EndpointLocationGuard, FlightSqlClient, FlightSqlExec, query_to_stream,
+    EndpointLocationGuard, FlightSqlClient, FlightSqlExec, auth::FlightSqlAuth, query_to_stream,
     trace_parent_from_task_context,
 };
 use data_components::sql_expr::{
@@ -165,6 +165,8 @@ pub struct PartialAggregationFlightSqlExec {
     cookie_store: Arc<CookieStore>,
     /// Endpoint locations inherited from the source `FlightSqlExec`.
     endpoint_locations: EndpointLocationGuard,
+    /// Credentials and current bearer token of the scan this replaces.
+    auth: Arc<FlightSqlAuth>,
     /// Cached plan properties.
     properties: Arc<PlanProperties>,
     /// Optional W3C `traceparent` value inherited from the source
@@ -206,6 +208,7 @@ impl PartialAggregationFlightSqlExec {
             client: source.client().clone(),
             cookie_store: Arc::clone(source.cookie_store()),
             endpoint_locations: source.endpoint_locations().clone(),
+            auth: Arc::clone(source.auth()),
             properties,
             trace_parent: source.trace_parent().map(str::to_string),
             statistics,
@@ -354,6 +357,7 @@ impl ExecutionPlan for PartialAggregationFlightSqlExec {
             Arc::clone(&self.cookie_store),
             self.table_reference.to_quoted_string(),
             self.endpoint_locations.clone(),
+            Arc::clone(&self.auth),
         )
         .map(move |result: std::result::Result<_, DataFusionError>| {
             result.and_then(|batch| remap_batch(&batch, &column_mapping, &target_schema))

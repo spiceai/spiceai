@@ -171,7 +171,9 @@ mod tests {
 
     fn catalog(app: App) -> MemoryToolCatalog {
         MemoryToolCatalog::new(
-            Arc::new(QuerySession::default_session()),
+            Arc::new(QuerySession::new(Arc::new(
+                util::session_state::session_context(),
+            ))),
             Arc::new(RwLock::new(Some(Arc::new(app)))),
         )
     }
