@@ -306,7 +306,8 @@ experimental Turso metastore is removed. Keep migration readers where required. 
 must not need object storage merely to leave a legacy metastore behind.
 
 Retire every non-Cayenne accelerator: DuckDB, Arrow/partitioned Arrow, SQLite,
-Turso, and PostgreSQL. Inventory their supported types, SQL semantics, refresh and
+Turso, and PostgreSQL. (All five were removed in v2.5: `REMOVED_ENGINES` in
+`crates/runtime-acceleration/src/engine.rs`.) Inventory their supported types, SQL semantics, refresh and
 write modes, indexes/constraints, snapshots, resource controls, and existing files.
 Demonstrate equivalent supported behavior or an explicitly reviewed migration
 before removal; source reload is allowed only where replayability is established.
@@ -314,7 +315,7 @@ Make Cayenne's memory path a prerequisite for retiring Arrow acceleration and it
 file path a prerequisite for object-free on-prem migration. Keep connectors,
 Arrow buffers/kernels, and test oracles. Delete dependencies only when no retained
 capability uses them. SQLite as Cayenne's internal metastore is separate from the
-standalone SQLite accelerator being retired.
+standalone SQLite accelerator, removed in v2.5.
 
 Consolidate scheduler, shared job, rate-control, cache-warming, and snapshot
 coordination storage one consumer at a time, with explicit format migration.

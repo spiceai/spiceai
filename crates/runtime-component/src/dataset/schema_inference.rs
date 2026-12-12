@@ -176,14 +176,10 @@ pub fn apply_inferred_schema(
         }
     }
 
-    // 3) Sort columns — only when no engine sort param is configured. Whether a
-    // change-stream dataset gets one is engine-dependent (decided inside
-    // `apply_inferred_sort`): for Arrow the inferred sort drives the
-    // refresh itself, which is a no-op for a change stream and risks perturbing
-    // its initial snapshot, so it stays disabled. Cayenne is the exception — its
-    // `cayenne_sort_columns` sorts the background COMPACTION rewrite, not the
-    // change stream, so it applies even in changes mode and is what keeps
-    // per-file zone maps tight for listing-time pruning on heavy CDC tables.
+    // 3) Sort columns — only when no sort param is configured. A change-stream
+    // dataset gets one too: `cayenne_sort_columns` sorts the background COMPACTION
+    // rewrite, not the change stream, and is what keeps per-file zone maps tight
+    // for listing-time pruning on heavy CDC tables.
     let applied_sort = apply_inferred_sort(acceleration, inferred, effective_schema);
 
     // 4) Shard key — Cayenne only: route the source's declared distribution key

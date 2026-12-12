@@ -17,7 +17,7 @@ They measure correctness only. Numeric compare uses existing float tolerance.
 | Label | What it is | How it is linked |
 |-------|------------|------------------|
 | `standalone-duckdb` | DuckDB **outside** Spice | installed libduckdb via `duckdb-oracle` (ADBC) |
-| `standalone-sqlite` | SQLite **outside** Spice | `rusqlite` (not Spice SQLite accel) |
+| `standalone-sqlite` | SQLite **outside** Spice | `rusqlite` |
 | `standalone-chdb` | chDB **outside** Spice | `chdb-rust` |
 | `spice-cayenne` | Cayenne accelerator | `CayenneTableProvider` |
 
@@ -119,13 +119,13 @@ better data, not coverage.
 | `result_correctness_vs_chdb_test` | `result-correctness-chdb` | Cayenne ↔ standalone chDB | TPC-H/DS SF1, ClickBench, CH-benCH × modes, SQLLancer, micro |
 | `result_correctness_vs_sqlite_test` | (none) | Cayenne ↔ standalone SQLite | TPC-H/DS SF 0.1, ClickBench, CH-benCH full load, SSB, SQLLancer, micro |
 
-### Runtime crate (`crates/runtime-http/tests/result_correctness.rs`)
+### Runtime HTTP crate (`crates/runtime-http/tests/result_correctness.rs`)
 
-Dedicated binary (not the full `integration` suite):
+A module of the crate's `integration` test binary:
 
 | Test | Features | Engines | Suites |
 |------|----------|---------|--------|
-| `spice_sqlite_accel_vs_standalone_sqlite_micro` | `sqlite` | Spice SQLite accel ↔ standalone SQLite | micro shapes |
+| `cayenne_surfaces_vs_standalone_engines`, `cayenne_memory_surfaces_vs_standalone_engines`, `cayenne_bucket_partitioned_surfaces_vs_standalone_engines` | (none) | Spice Cayenne (file, memory, bucket-partitioned file), in process and over HTTP and Flight SQL ↔ standalone SQLite and DuckDB | micro shapes |
 
 ### CH-benCHmark load-mode matrix (Cayenne only)
 
@@ -171,7 +171,7 @@ cargo test -p cayenne --features result-correctness-chdb \
 cargo test -p cayenne --test integration result_correctness_vs_sqlite_test:: -- --test-threads=1
 
 # Spicepod-built runtimes ↔ standalone oracles
-cargo test -p runtime --test integration result_correctness:: -- --nocapture
+cargo test -p runtime-http --test integration result_correctness:: -- --nocapture
 ```
 
 ## What the gate runs
@@ -190,7 +190,7 @@ that flag the filterset selects them and they silently never run.
 | `result_correctness_standalone_engines_test` | yes |
 | `result_correctness_vs_duckdb_test` | yes |
 | `result_correctness_vs_chdb_test` (its own binary) | no — runs in `.github/workflows/correctness_chdb.yml` |
-| runtime `result_correctness` (a module of runtime's `integration`) | no — runs in `.github/workflows/integration.yml`, see below |
+| runtime-http `result_correctness` (a module of runtime-http's `integration`) | no — runs in `.github/workflows/integration.yml`, see below |
 
 The chDB lane has a job of its own for two reasons. `chdb-rust` fetches libchdb
 at build time, so folding it into the gate would make every sign-off depend on
@@ -202,11 +202,9 @@ conflict, which is also why it is a test binary of its own rather than a module 
 is not in its run, because a target whose `required-features` are unmet is dropped
 by cargo silently, which is how the lanes above once went unbuilt.
 
-The runtime accelerator lane stays out of the fast gate on purpose.
-`runtime/sqlite` flows through the whole `--all` build, so every runtime test
-binary the gate builds relinks with it — a permanent cost on every sign-off for a
-micro-shape comparison. It is a module of runtime's `integration` test binary, so
-the integration workflow, which already builds with `adbc,sqlite`, runs it.
+The runtime-http lane is a module of `runtime-http`'s `integration` test binary,
+which `make nextest` does not select; the integration workflow builds that binary
+and runs it.
 
 Optional env: `CAYENNE_PARITY_SCRATCH`, `CAYENNE_PARITY_*_SF`,
 `CAYENNE_PARITY_SSB_SCALE`, `CLICKBENCH_HITS_PARQUET`, `SQLLANCER_EXTRA_SQL`.

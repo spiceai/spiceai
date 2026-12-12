@@ -17,9 +17,9 @@ limitations under the License.
 //! Differential tests of a connector's filter, sort and limit pushdown.
 //!
 //! Each query runs twice: against the federated dataset, whose filters, sorts
-//! and limits the connector pushes to the source, and against an Arrow
-//! acceleration of the same source, refreshed in full, which `DataFusion`
-//! evaluates without asking the source anything. The accelerated copy holds
+//! and limits the connector pushes to the source, and against an in-memory
+//! Cayenne acceleration of the same source, refreshed in full, which answers
+//! from its own copy without asking the source anything. The accelerated copy holds
 //! exactly the rows the connector's conversion produces, so the two must return
 //! the same rows for every query. A check that each query expected to push down
 //! did keeps a translation that pushes nothing from passing vacuously.

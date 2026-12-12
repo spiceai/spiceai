@@ -12,18 +12,18 @@ A poll chunk that mixes valid Debezium events with one that cannot be decoded mu
 From the repo root, with the Debezium feature (pulls `rdkafka`):
 
 ```bash
-cargo test -p data_components --features debezium --lib \
+cargo test -p data_components --features debezium --lib -- \
   debezium_applies_valid_events_when_a_chunk_contains_a_bad_event \
   skipped_change_event_log_names_location_and_kind_without_payload \
   decoding_each_event_keeps_valid_neighbors_of_a_bad_event \
   vector_to_change_batch_fails_the_whole_chunk_when_one_event_is_bad \
   deserialize_kafka_json_rejects_invalid_payload \
-  -- --nocapture
+  --nocapture
 ```
 
 ```bash
-cargo test -p runtime-status --lib changes_decode_error_stays_error_until_cleared \
-  releasing_held_ready_does_not_clear_a_decode_error -- --nocapture
+cargo test -p runtime-status --lib -- changes_decode_error_stays_error_until_cleared \
+  releasing_held_ready_does_not_clear_a_decode_error --nocapture
 ```
 
 `debezium_applies_valid_events_when_a_chunk_contains_a_bad_event` is the load-bearing check: topic `t` holds create events for `id=1`, a create whose after-image is only `secret: s3cr3t-token-value` (required `id` missing), then `id=3`. After the stream yields data, both valid ids applied in order, the decode-error counter rose by one, dataset status is `Error` with kind `missing_required_field`, and `s3cr3t-token-value` is absent from the status text and any stream error.

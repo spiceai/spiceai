@@ -184,7 +184,7 @@ Built into the default `spiced` distribution; also available as the
 `cosmosdb` Cargo feature for custom builds:
 
 ```bash
-SPICED_CUSTOM_FEATURES="cosmosdb" make build-runtime
+SPICED_CUSTOM_FEATURES="cosmosdb" make build-spiced
 ```
 
 ## Cookbook recipe

@@ -178,7 +178,7 @@ Check if candle patches in `[patch.crates-io]` are still needed:
 cargo check -p llms --features "local_llm,local_embed"
 
 # Full build
-make build-runtime
+make build-spiced
 
 # Run local LLM tests if available
 cargo test -p llms --features "local_llm"

@@ -22,7 +22,7 @@ This document covers the second path: `from: cdc:…` + `POST /v1/datasets/{name
   spiced  POST /v1/datasets/{name}/cdc
            │  decode → ChangeBatch
            ▼
-  accelerator (Cayenne / SQLite / Arrow / …)
+  acceleration (Cayenne)
 ```
 
 Kafka is optional. If you already run Debezium → Kafka, continue using `from: debezium:…`. For greenfield multi-source capture without a bus, use this push path.
@@ -42,7 +42,7 @@ datasets:
         type: float64
     acceleration:
       enabled: true
-      engine: cayenne   # or sqlite, arrow, …
+      engine: cayenne
       mode: file
       refresh_mode: changes
       primary_key: id
@@ -61,7 +61,7 @@ datasets:
 - `acceleration.enabled: true`
 - `refresh_mode: changes`
 - Declared `columns` with types (schema cannot be peeked from a bus)
-- `primary_key` + `on_conflict` upsert (except Arrow append-only)
+- `primary_key` + `on_conflict` upsert
 
 ## HTTP API
 

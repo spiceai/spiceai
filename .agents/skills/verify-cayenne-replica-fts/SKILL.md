@@ -38,7 +38,7 @@ The helper:
    - replica `POST /v1/search` result length at both checkpoints
 4. Stops the pids it started (never `pkill`) and removes the work directory it created unless `KEEP=1`. A `WORK_DIR` you pass is never removed.
 
-Run twice on the same binary for two clean runs. Trunk must show replica `text_search` ids empty (and `/v1/search` length 0) while `count(*)` is 6. The fix must show replica ids `1,3,4` at +5 s and `3,4,7` after the writer refresh, matching the writer, with `/v1/search` length 3.
+Run twice on the same binary for two clean runs. A passing binary shows replica ids `1,3,4` at +5 s and `3,4,7` after the writer refresh, matching the writer, with `/v1/search` length 3. A regression shows replica `text_search` ids empty (and `/v1/search` length 0) while `count(*)` is 6.
 
 ## Pass / fail
 

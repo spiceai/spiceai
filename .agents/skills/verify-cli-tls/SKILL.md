@@ -5,7 +5,7 @@ description: Live-check that the spice CLI's HTTP commands (status, datasets, re
 
 # Verify the spice CLI against a TLS runtime
 
-Unit tests (`cargo test -p spice status_ refresh_reports test_with_args_ registry_client_`) cover this with an
+Unit tests (`cargo test -p spice -- status_ refresh_reports test_with_args_ registry_client_`) cover this with an
 in-process HTTPS server. This skill is the end-to-end check against a real `spiced`.
 
 ## 1. PKI in a scratch dir (never in the repo)
