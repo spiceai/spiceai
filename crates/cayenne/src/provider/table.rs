@@ -2467,6 +2467,10 @@ type RewriteCapture = (
     Option<Vec<String>>,
 );
 
+/// A follow-up of [`CayenneTableProvider::forget_replaced_snapshots`] that
+/// waits: when it runs, and the sender whose drop ends its wait.
+type PendingFollowUp = (Instant, tokio::sync::oneshot::Sender<()>);
+
 /// What a datalake move read of the table, as its commit checks it
 /// ([`DatalakeMoveRead`]): the files of the snapshot it moves, named as the
 /// snapshot's manifest names them, and the protected snapshots and inline
@@ -4252,10 +4256,9 @@ pub struct CayenneTableProvider {
     retired_snapshot_generation: Arc<AtomicU64>,
     /// Guards the single in-flight follow-up of `sweep_retired_snapshot_dirs`.
     retired_snapshot_follow_up: Arc<AtomicBool>,
-    /// Guards the single in-flight follow-up of `forget_replaced_snapshots`,
-    /// which waits for the next replaced snapshot to come due, apart from the
+    /// The waiting follow-up of `forget_replaced_snapshots`, apart from the
     /// retired directories' and files' follow-up.
-    replaced_snapshot_follow_up: Arc<AtomicBool>,
+    replaced_snapshot_follow_up: Arc<ParkingMutex<Option<PendingFollowUp>>>,
     /// Wakes a follow-up waiting out the retention of retired files when
     /// [`Self::elapse_data_file_retention`] ends it, as the clock would.
     retention_elapsed: Arc<tokio::sync::Notify>,
@@ -11477,29 +11480,58 @@ impl CayenneTableProvider {
 
     /// Run [`Self::forget_replaced_snapshots_after_deletes`] after `wait`, when the next
     /// replaced snapshot comes due, or as soon as
-    /// [`Self::elapse_data_file_retention`] ends the retention. One follow-up
-    /// at a time; the pass it runs arms the next while any is left.
+    /// [`Self::elapse_data_file_retention`] ends the retention.
+    ///
+    /// One follow-up waits at a time, the earliest asked for: a sooner request
+    /// ends the waiting one, and a later request is dropped, since the pass the
+    /// waiting one runs arms the next while any is left.
     fn follow_up_replaced_snapshots(&self, wait: std::time::Duration) {
-        if !self.maintenance_still_admitted()
-            || self
-                .replaced_snapshot_follow_up
-                .swap(true, Ordering::AcqRel)
-        {
+        if !self.maintenance_still_admitted() {
             return;
+        }
+        let at = Instant::now() + wait;
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel::<()>();
+        // Created before this follow-up replaces another: `notify_waiters`
+        // completes it from then on, even before the task first polls it.
+        let elapsed = Arc::clone(&self.retention_elapsed).notified_owned();
+        {
+            let mut armed = self.replaced_snapshot_follow_up.lock();
+            if armed.as_ref().is_some_and(|(pending, _)| *pending <= at) {
+                return;
+            }
+            // Drops the sender of the follow-up this one replaces.
+            *armed = Some((at, cancel));
         }
         let table = self.clone_for_write();
         tokio::spawn(async move {
             tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                () = table.retention_elapsed.notified() => {}
+                biased;
+                () = tokio::time::sleep_until(at.into()) => {}
+                () = elapsed => {}
+                _ = &mut cancelled => return,
             }
-            table
-                .replaced_snapshot_follow_up
-                .store(false, Ordering::Release);
+            {
+                let mut armed = table.replaced_snapshot_follow_up.lock();
+                // The sender lives while this follow-up still holds the slot.
+                if matches!(
+                    cancelled.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ) {
+                    *armed = None;
+                }
+            }
             if !table.is_maintenance_closed() {
                 table.forget_replaced_snapshots_after_deletes().await;
             }
         });
+    }
+
+    /// Follow up when the next replaced snapshot comes due, as
+    /// [`Self::forget_replaced_snapshots`] returns it.
+    fn follow_up_next_replaced_snapshot(&self, next_due: Option<Instant>) {
+        if let Some(at) = next_due {
+            self.follow_up_replaced_snapshots(at.saturating_duration_since(Instant::now()));
+        }
     }
 
     /// Forget the replaced snapshots that are due, after the delete pass that
@@ -11510,11 +11542,16 @@ impl CayenneTableProvider {
     /// grace in case that sweep had already passed its forget.
     async fn forget_replaced_snapshots_after_deletes(&self) {
         if !self.reclaims_retired_files() {
-            self.forget_replaced_snapshots().await;
+            let next_due = self.forget_replaced_snapshots().await;
+            self.follow_up_next_replaced_snapshot(next_due);
             return;
         }
         match self.claim_file_deletions() {
-            Some(_deleting) => self.sweep_retired_files().await,
+            Some(deleting) => {
+                let next_due = self.sweep_retired_files().await;
+                drop(deleting);
+                self.follow_up_next_replaced_snapshot(next_due);
+            }
             None => self.follow_up_replaced_snapshots(Self::SNAPSHOT_CLEANUP_GRACE),
         }
     }
@@ -11888,7 +11925,8 @@ impl CayenneTableProvider {
             // them.
             let table = self.clone_for_write();
             tokio::spawn(async move {
-                table.forget_replaced_snapshots().await;
+                let next_due = table.forget_replaced_snapshots().await;
+                table.follow_up_next_replaced_snapshot(next_due);
             });
         }
         if self.reclaims_retired_files() {
@@ -11897,8 +11935,9 @@ impl CayenneTableProvider {
             };
             let table = self.clone_for_write();
             tokio::spawn(async move {
-                let _deleting = deleting;
-                table.sweep_retired_files().await;
+                let next_due = table.sweep_retired_files().await;
+                drop(deleting);
+                table.follow_up_next_replaced_snapshot(next_due);
             });
             return;
         }
@@ -13135,7 +13174,12 @@ impl CayenneTableProvider {
     /// ([`MetadataCatalog::replaced_snapshots`]); the pass does nothing while it
     /// is not settled. A restart observes every replaced snapshot again, which
     /// only delays a forget.
-    async fn forget_replaced_snapshots(&self) {
+    ///
+    /// Returns when the next replaced snapshot comes due. The caller arms that
+    /// follow-up with [`Self::follow_up_next_replaced_snapshot`] once it holds
+    /// no deletion claim, or the follow-up could find the claim held and wait
+    /// out the grace.
+    async fn forget_replaced_snapshots(&self) -> Option<Instant> {
         let table_name = self.table_metadata.table_name.as_str();
         let table_id = self.table_metadata.table_id.as_str();
         // A pass that cannot read or forget now comes back after the grace,
@@ -13144,7 +13188,7 @@ impl CayenneTableProvider {
             Ok(Some(replaced)) => replaced,
             Ok(None) => {
                 self.follow_up_replaced_snapshots(Self::SNAPSHOT_CLEANUP_GRACE);
-                return;
+                return None;
             }
             Err(error) => {
                 tracing::warn!(
@@ -13154,12 +13198,11 @@ impl CayenneTableProvider {
                     replaced_snapshot_forget_failed(table_name, &error)
                 );
                 self.follow_up_replaced_snapshots(Self::SNAPSHOT_CLEANUP_GRACE);
-                return;
+                return None;
             }
         };
         let now = Instant::now();
         let reclaim_after = crate::metastore_layout::data_file_reclaim_after();
-        let mut next_due: Option<std::time::Duration> = None;
         let due: Vec<(String, u64)> = {
             let mut timers = self.replaced_snapshot_timers.lock();
             let named: HashSet<&(String, u64)> = replaced.iter().collect();
@@ -13168,41 +13211,40 @@ impl CayenneTableProvider {
                 .iter()
                 .filter(|snapshot| {
                     let observed = *timers.entry((*snapshot).clone()).or_insert(now);
-                    let waited = now.duration_since(observed);
-                    if waited < reclaim_after {
-                        let left = reclaim_after.saturating_sub(waited);
-                        next_due = Some(next_due.map_or(left, |due| due.min(left)));
-                        return false;
-                    }
-                    true
+                    now.duration_since(observed) >= reclaim_after
                 })
                 .cloned()
                 .collect()
         };
-        if let Some(wait) = next_due {
-            self.follow_up_replaced_snapshots(wait);
-        }
-        if due.is_empty() {
-            return;
-        }
-        match self.catalog.forget_replaced_snapshots(table_id, &due).await {
-            Ok(true) => {
-                let mut timers = self.replaced_snapshot_timers.lock();
-                for snapshot in &due {
-                    timers.remove(snapshot);
+        if !due.is_empty() {
+            match self.catalog.forget_replaced_snapshots(table_id, &due).await {
+                Ok(true) => {
+                    let mut timers = self.replaced_snapshot_timers.lock();
+                    for snapshot in &due {
+                        timers.remove(snapshot);
+                    }
+                }
+                Ok(false) => self.follow_up_replaced_snapshots(Self::SNAPSHOT_CLEANUP_GRACE),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "cayenne::compaction",
+                        table = table_name,
+                        "{}",
+                        replaced_snapshot_forget_failed(table_name, &error)
+                    );
+                    self.follow_up_replaced_snapshots(Self::SNAPSHOT_CLEANUP_GRACE);
                 }
             }
-            Ok(false) => self.follow_up_replaced_snapshots(Self::SNAPSHOT_CLEANUP_GRACE),
-            Err(error) => {
-                tracing::warn!(
-                    target: "cayenne::compaction",
-                    table = table_name,
-                    "{}",
-                    replaced_snapshot_forget_failed(table_name, &error)
-                );
-                self.follow_up_replaced_snapshots(Self::SNAPSHOT_CLEANUP_GRACE);
-            }
         }
+        // From the timers as they are after the commit:
+        // `elapse_data_file_retention` may have moved one meanwhile.
+        let in_pass: HashSet<&(String, u64)> = due.iter().collect();
+        self.replaced_snapshot_timers
+            .lock()
+            .iter()
+            .filter(|(snapshot, _)| !in_pass.contains(snapshot))
+            .map(|(_, observed)| *observed + reclaim_after)
+            .min()
     }
 
     /// Delete the retired files of this table whose retention has passed, by
@@ -13219,11 +13261,14 @@ impl CayenneTableProvider {
     /// crash between the deletes and the forget leaves the files retired: the
     /// next pass deletes what is left (an object already gone counts as
     /// deleted) and forgets them.
-    async fn sweep_retired_files(&self) {
+    ///
+    /// Returns when the next replaced snapshot comes due, as
+    /// [`Self::forget_replaced_snapshots`] does.
+    async fn sweep_retired_files(&self) -> Option<Instant> {
         self.delete_retired_files().await;
         // After the deletes: the sizes they report come from the entries
         // replaced snapshots keep for the files they retired.
-        self.forget_replaced_snapshots().await;
+        self.forget_replaced_snapshots().await
     }
 
     /// The deleting half of [`Self::sweep_retired_files`].
@@ -15790,7 +15835,7 @@ impl CayenneTableProvider {
             snapshot_cleanup_rearms_left: Arc::new(AtomicU8::new(0)),
             retired_snapshot_generation: Arc::new(AtomicU64::new(0)),
             retired_snapshot_follow_up: Arc::new(AtomicBool::new(false)),
-            replaced_snapshot_follow_up: Arc::new(AtomicBool::new(false)),
+            replaced_snapshot_follow_up: Arc::new(ParkingMutex::new(None)),
             retention_elapsed: Arc::new(tokio::sync::Notify::new()),
             maintained_aggregates,
             filter_column_observations: Arc::new(
