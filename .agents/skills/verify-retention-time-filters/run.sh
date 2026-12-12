@@ -11,13 +11,15 @@ SPICED=${SPICED:-spiced}
 # name is looked up on PATH, and a relative path, given or from a relative PATH entry, is
 # taken from the caller's directory.
 spiced_given=$SPICED
+# type -P finds only a file on PATH, never a shell function or builtin of that name, and cd -P
+# follows each symlink before a .. after it, as the kernel does.
 case "$SPICED" in
   */*) ;;
-  *) SPICED=$(command -v -- "$SPICED" 2>/dev/null) || SPICED= ;;
+  *) SPICED=$(type -P -- "$SPICED" 2>/dev/null) || SPICED= ;;
 esac
 case "$SPICED" in
   /* | "") ;;
-  *) d=$(cd "$(dirname -- "$SPICED")" 2>/dev/null && pwd -P) && SPICED="$d/$(basename -- "$SPICED")" || SPICED= ;;
+  *) d=$(cd -P -- "$(dirname -- "$SPICED")" 2>/dev/null && pwd -P) && SPICED="$d/$(basename -- "$SPICED")" || SPICED= ;;
 esac
 [ -n "$SPICED" ] && [ -f "$SPICED" ] && [ -x "$SPICED" ] || { echo "SPICED '$spiced_given' is not an executable file; set SPICED to the spiced binary"; exit 2; }
 PY=${PY:-python3}                      # needs pyarrow
@@ -27,8 +29,19 @@ MODES=${MODES:-"memory file"}          # Cayenne acceleration modes to cover
 LIVE_MARGIN=30
 # The wall clock and the system's monotonic clock, read together: "WALL MONOTONIC", in
 # seconds. CLOCK_MONOTONIC, not time.monotonic(), which some Pythons (Apple's 3.9) count from
-# each process's own start, so two processes' readings cannot be compared.
-clocks() { $PY -c 'import time; print("%.6f %.6f" % (time.time(), time.clock_gettime(time.CLOCK_MONOTONIC)))'; }
+# each process's own start, so two processes' readings cannot be compared; CLOCK_BOOTTIME on
+# Linux, so time asleep counts as time run there too, as CLOCK_MONOTONIC counts it on macOS.
+# The wall clock is read between two monotonic reads, again until those are within 50 ms of
+# each other, so a pause between the reads is not taken for a step of the clock.
+clocks() { $PY -c 'import time
+clock = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
+for _ in range(20):
+    before = time.clock_gettime(clock); wall = time.time(); after = time.clock_gettime(clock)
+    if after - before < 0.05:
+        print("%.6f %.6f" % (wall, (before + after) / 2))
+        break
+else:
+    raise SystemExit("the wall clock could not be read within 50 ms of the monotonic one")'; }
 # ENGINES selects accelerators, which this script does not run: refuse it, so a caller
 # expecting that matrix is not given the MODES matrix instead.
 [ -z "${ENGINES+set}" ] || { echo "ENGINES is not read: set MODES to the Cayenne modes to cover (memory, file; default \"memory file\")"; exit 2; }
@@ -36,17 +49,19 @@ clocks() { $PY -c 'import time; print("%.6f %.6f" % (time.time(), time.clock_get
 SPICED_TZ=${SPICED_TZ:-Asia/Tokyo}
 # Without /proc, lsof tells which process holds the HTTP port.
 [ -d /proc/self ] || command -v lsof >/dev/null 2>&1 || { echo "missing command: lsof (needed without /proc to check which process holds the HTTP port)"; exit 2; }
-W=$(mktemp -d /tmp/verify-retention-XXXX)
-# From here an exit runs cleanup, so one that comes early, such as a gen.py failure, leaves
-# no work dir behind. stop and alive, below, act only once PID is set.
+# The work directory, made once the traps below are in place: from then on an exit runs
+# cleanup, so one that comes early, such as a gen.py failure, leaves no work dir behind.
+# stop and alive, below, act only once PID is set.
+W=
 PID=
 # Whether the spiced this script started has not exited, from bash's job table: bash lists
-# its child until it reaps it, so the pid cannot name another process, and a ps that fails
-# cannot make a running spiced look exited. Call it from this shell, not from $(...).
+# its child, running or stopped, until it reaps it, so the pid cannot name another process,
+# and a ps that fails cannot make a running spiced look exited. Call it from this shell, not
+# from $(...).
 alive() {
   local p
   [ -n "$PID" ] || return 1
-  for p in $(jobs -rp); do [ "$p" != "$PID" ] || return 0; done
+  for p in $(jobs -rp) $(jobs -sp); do [ "$p" != "$PID" ] || return 0; done
   return 1
 }
 stop() {
@@ -66,7 +81,7 @@ STARTED=0; DONE=0
 # A signal during cleanup must not end it before it stops spiced. It is ignored (''), not
 # handled, so the commands cleanup runs ignore it too: a signal to the whole process group
 # (Ctrl-C, timeout) cannot kill one of them.
-cleanup() { local status=$?; trap '' TERM INT; stop || { status=1; KEEP=1; }; if [ "${KEEP:-0}" = 1 ] || { [ "$STARTED" = 1 ] && { [ "$status" != 0 ] || [ "$DONE" != 1 ]; }; }; then echo "kept $W"; else rm -rf "$W"; fi; exit "$status"; }
+cleanup() { local status=$?; trap '' TERM INT; stop || { status=1; KEEP=1; }; if [ -z "$W" ]; then :; elif [ "${KEEP:-0}" = 1 ] || { [ "$STARTED" = 1 ] && { [ "$status" != 0 ] || [ "$DONE" != 1 ]; }; }; then echo "kept $W"; else rm -rf "$W"; fi; exit "$status"; }
 trap cleanup EXIT
 # A signal exits through the EXIT trap with its own status (without a trap, bash 3.2 runs
 # that trap with status 0), first ignoring any further signal, which could end the trap
@@ -82,6 +97,13 @@ on_signal() {
   exit "$1"
 }
 trap 'on_signal 143' TERM; trap 'on_signal 130' INT
+# A signal while mktemp runs is held until W names the directory. mktemp itself ignores one
+# sent to the whole process group: killed after making the directory and before printing its
+# name, it would leave a directory no one removes.
+HOLD=1
+W=$(trap '' TERM INT; mktemp -d /tmp/verify-retention-XXXX) && [ -n "$W" ] || { HOLD=; echo "cannot create a work directory in /tmp (mktemp failed); check that /tmp is writable"; exit 2; }
+HOLD=
+[ -z "$HELD" ] || on_signal "$HELD"
 FAIL=0
 pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; FAIL=1; }

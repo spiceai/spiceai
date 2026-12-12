@@ -140,11 +140,11 @@ require_claimed_work() {
 LAUNCH_PID=""
 LAUNCH_START=""
 LAUNCH_SUBSHELL=""
-# Whether PID is a child this shell started and has not reaped. Until it is reaped its
-# pid cannot be reused, so it is still the process this shell started.
+# Whether PID is a child this shell started and has not reaped, running or stopped. Until
+# it is reaped its pid cannot be reused, so it is still the process this shell started.
 own_unreaped_child() {
   local p
-  for p in $(jobs -rp); do
+  for p in $(jobs -rp) $(jobs -sp); do
     [[ "$p" != "$1" ]] || return 0
   done
   return 1

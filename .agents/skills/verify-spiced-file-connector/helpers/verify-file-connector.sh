@@ -32,9 +32,9 @@ die() { say_bounded "error: $*"; exit 1; }
 LOCK_DIR=""
 LOCK_SUBSHELL=""
 
-# The side work directories compare (and check) created, one per line. They are removed
-# at exit only when the whole command passed, verdict included, unless KEEP=1; a failed
-# run keeps them, with the full log of each side.
+# The side work directories compare created, one per line. They are removed at exit only
+# when the whole command passed (both sides ran and the report was written; compare checks
+# no expected result), unless KEEP=1; a failed run keeps them, with the full log of each side.
 SIDE_WORKS=""
 # Set when a check or compare has passed every check: only then are its work dirs removed.
 RUN_PASSED=0
@@ -142,11 +142,11 @@ LAUNCH_PID=""
 LAUNCHED_PID=""
 LAUNCH_START=""
 LAUNCH_SUBSHELL=""
-# Whether PID is a child this shell started and has not reaped. Until it is reaped its
-# pid cannot be reused, so it is still the process this shell started.
+# Whether PID is a child this shell started and has not reaped, running or stopped. Until
+# it is reaped its pid cannot be reused, so it is still the process this shell started.
 own_unreaped_child() {
   local p
-  for p in $(jobs -rp); do
+  for p in $(jobs -rp) $(jobs -sp); do
     [[ "$p" != "$1" ]] || return 0
   done
   return 1

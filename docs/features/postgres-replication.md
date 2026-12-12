@@ -476,7 +476,7 @@ Stop Spice and delete the acceleration's storage. You don't need to drop the rep
 
 - **Cayenne** (`mode: file`): delete the metadata directory and the directory of every Cayenne dataset. By default these are `.spice/data/metadata` and `.spice/data/<dataset>`; `cayenne_file_path` moves both, and `cayenne_metadata_dir` moves the metadata directory. Don't delete `.spice/data` itself, which also holds other files. The metadata directory is shared by every Cayenne dataset in the runtime, so all of them are rebuilt. Don't delete one dataset's directory on its own: once changes have been applied, the shared metadata refers to that dataset's files, and the dataset then fails to load with `Deletion vector file is missing`.
 
-Non-persistent accelerations (Cayenne with `mode: memory` or `mode: file_create`) start empty on every boot, so Spice re-reads the table on each start and then resumes streaming from the existing slot.
+Non-persistent accelerations (Cayenne with `mode: memory` or `mode: file_create`) start empty on every boot, so Spice re-reads the table on each start before it streams changes again.
 
 ### Changing the source schema
 

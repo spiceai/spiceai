@@ -44,7 +44,7 @@ To point it at an already-running instance, pass `--url http://host:port` instea
 | `{"refresh_mode":"bogus"}` under `application/x-www-form-urlencoded` (`curl -d`) | 415, unchanged: a form or `text/plain` body is a cross-site simple request and must not carry overrides |
 | `{"refresh_mode":"bogus"}` with no `Content-Type` | 201, unchanged: the body is ignored, as `Option<Json<T>>` did |
 | malformed JSON `{not json` | 400 `Failed to parse the request body as JSON` |
-| `{"refresh_mode":"bogus"}` | 422 (400 on runtimes that validate the mode later, with a body that names `refresh_mode`) |
+| `{"refresh_mode":"bogus"}` | 422 (400 on runtimes that validate the mode later), with a body that names `refresh_mode 'bogus'` |
 
 Before the fix, the empty and whitespace bodies with `Content-Type: application/json` return 400 `Failed to parse the request body as JSON: EOF while parsing a value at line 1 column 0`, and an empty body under a form `Content-Type` returns 415. Every other row is unchanged by the fix.
 

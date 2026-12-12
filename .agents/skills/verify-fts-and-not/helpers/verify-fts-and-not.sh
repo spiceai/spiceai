@@ -255,10 +255,12 @@ else
   }
   trap 'on_signal 143' TERM; trap 'on_signal 130' INT
   # The work directory is made once the traps are in place, so a failure from here on removes
-  # it; a signal while mktemp runs is held until OWN_WORK_DIR records whose it is.
+  # it; a signal while mktemp runs is held until OWN_WORK_DIR records whose it is. mktemp
+  # itself ignores one sent to the whole process group: killed after making the directory and
+  # before printing its name, it would leave a directory no one removes.
   if [[ -z "${WORK_DIR:-}" ]]; then
     HOLD=1
-    WORK_DIR="$(mktemp -d /tmp/verify-fts-and-not-XXXX)"
+    WORK_DIR="$(trap '' TERM INT; mktemp -d /tmp/verify-fts-and-not-XXXX)"
     OWN_WORK_DIR=1
     HOLD=""
     [[ -z "$HELD" ]] || on_signal "$HELD"

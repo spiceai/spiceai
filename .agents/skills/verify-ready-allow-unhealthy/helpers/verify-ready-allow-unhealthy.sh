@@ -43,11 +43,11 @@ track_child() {
   [[ -n "$start" ]] || die "cannot read the start time of pid $1, which this launch just started, so no later check could tell it from another process"
   LAUNCH_CHILDREN="${before}$1|${start}"$'\n'
 }
-# Whether PID is a child this shell started and has not reaped. Until it is reaped its
-# pid cannot be reused, so it is still the process this shell started.
+# Whether PID is a child this shell started and has not reaped, running or stopped. Until
+# it is reaped its pid cannot be reused, so it is still the process this shell started.
 own_unreaped_child() {
   local p
-  for p in $(jobs -rp); do
+  for p in $(jobs -rp) $(jobs -sp); do
     [[ "$p" != "$1" ]] || return 0
   done
   return 1
@@ -684,7 +684,8 @@ process_gone() {
 # TERM, then KILL, each only while CHECK (identity_matches or source_identity_matches)
 # says PID is the process launched here. Returns 0 once PID has exited or names another
 # process; 1, signalling nothing, when CHECK says from the start that it is another
-# process; 3, signalling nothing, when CHECK cannot tell from the start; and 2 when 5 s
+# process; 3, signalling nothing, when CHECK cannot tell from the start; 4 when 5 s after
+# TERM it still runs and CHECK cannot tell then, so it was not sent KILL; and 2 when 5 s
 # after KILL it still runs and is, or may still be, the launched one.
 stop_pid_if_ours() {
   local pid="$1" check="$2" rc=0 i killed=""

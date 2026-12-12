@@ -160,10 +160,12 @@ else
   }
   trap 'on_signal 143' TERM; trap 'on_signal 130' INT
   # The work directory is made once the traps are in place, so a failure from here on removes
-  # it; a signal while mktemp runs is held until OWN_WORK_DIR records whose it is.
+  # it; a signal while mktemp runs is held until OWN_WORK_DIR records whose it is. mktemp
+  # itself ignores one sent to the whole process group: killed after making the directory and
+  # before printing its name, it would leave a directory no one removes.
   if [[ -z "${WORK_DIR:-}" ]]; then
     HOLD=1
-    WORK_DIR="$(mktemp -d /tmp/verify-refresh-body-XXXX)"
+    WORK_DIR="$(trap '' TERM INT; mktemp -d /tmp/verify-refresh-body-XXXX)"
     OWN_WORK_DIR=1
     HOLD=""
     [[ -z "$HELD" ]] || on_signal "$HELD"
@@ -227,6 +229,7 @@ MISMATCH=""
 run() {
   local label="$1" want="$2"; shift 2
   local out rc=0 code body alt ok="" expected
+  local -a alts
   out="$(curl -q --noproxy '*' -sS --max-time 30 -X POST "$EP" "$@" -w $'\n%{http_code}')" || rc=$?
   if (( rc != 0 )); then
     # A transport failure has no status to report: name it, run the rest, and fail at
@@ -238,7 +241,8 @@ run() {
   code="${out##*$'\n'}"
   body="${out%$'\n'*}"
   printf '%-58s | HTTP %s | %s\n' "$label" "$code" "$body"
-  for alt in ${want//|/ }; do
+  IFS='|' read -r -a alts <<<"$want"
+  for alt in "${alts[@]}"; do
     if [[ "$code" == "${alt%%:*}" ]] && { [[ "$alt" != *:* ]] || [[ "$body" == *"${alt#*:}"* ]]; }; then ok=1; fi
   done
   expected="${want//|/ or }"
@@ -254,7 +258,7 @@ run "{\"refresh_mode\":\"full\"} with application/json" 201 -H 'Content-Type: ap
 run "{\"refresh_mode\":\"bogus\"} via curl -d (form Content-Type)" 415 -d '{"refresh_mode":"bogus"}'
 run "{\"refresh_mode\":\"bogus\"} with no Content-Type" 201 -H 'Content-Type:' --data-binary '{"refresh_mode":"bogus"}'
 run "malformed {not json, application/json" 400 -H 'Content-Type: application/json' -d '{not json'
-run "{\"refresh_mode\":\"bogus\"} with application/json" '422|400:refresh_mode' -H 'Content-Type: application/json' -d '{"refresh_mode":"bogus"}'
+run "{\"refresh_mode\":\"bogus\"} with application/json" "422:refresh_mode 'bogus'|400:refresh_mode 'bogus'" -H 'Content-Type: application/json' -d '{"refresh_mode":"bogus"}'
 if [[ -n "$PID" ]] && ! { spiced_running && owns_listener "$PID" "$HTTP_ADDR"; }; then
   echo "error: spiced pid $PID exited or released $HTTP_ADDR during the run, so the rows above may not be its own"
   exit 1
