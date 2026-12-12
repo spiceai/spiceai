@@ -372,7 +372,7 @@ impl SubstraitProducer for SpiceProducer {
 /// writing any other offset as `UNBOUNDED`: `RANGE BETWEEN 2.5 PRECEDING AND
 /// CURRENT ROW` would reach the upstream as `RANGE BETWEEN UNBOUNDED PRECEDING
 /// AND CURRENT ROW`, and a zero offset is refused by the upstream's decoder.
-/// A `RANGE` frame keeps no offset at all: DataFusion's decoder rebuilds one
+/// A `RANGE` frame keeps no offset at all: `DataFusion`'s decoder rebuilds one
 /// with a `UInt64` offset, and that frame covers the whole partition, so
 /// `count(*) OVER (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING)`
 /// counts every row.

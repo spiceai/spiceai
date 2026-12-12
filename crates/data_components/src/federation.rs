@@ -1754,7 +1754,7 @@ mod tests {
         use datafusion::datasource::{MemTable, provider_as_source};
 
         let ctx = SessionContext::new();
-        let mut source = |name: &str, columns: &[&str]| {
+        let source = |name: &str, columns: &[&str]| {
             let schema = Arc::new(Schema::new(
                 columns
                     .iter()
