@@ -3843,18 +3843,21 @@ pub struct CayenneTableProvider {
     /// Shared across writer clones (like `pending_inline_tombstones`).
     inlined_locally_published: Arc<ParkingMutex<HashSet<String>>>,
     /// Active inline tombstones whose replacement rows are not yet published in
-    /// memory: a keyed write into a new protected snapshot at final keys
-    /// commits its tombstone active in the record that names the replacement's
-    /// files ([`CayenneCdcWrite::finish`]). The catalog serves that record to
-    /// readers from when it is buffered, before its head write, and the write's
-    /// publish adds the replacement to the scanned snapshots only after the
-    /// commit. `load_inlined_deletion_maps` skips these, so an inline-view
+    /// memory: a write into a new protected snapshot (a keyed CDC write at
+    /// final keys, [`CayenneCdcWrite::finish`]; a resolved append; a
+    /// transaction) commits its tombstone active in the record that names the
+    /// replacement's files, and its publish adds the replacement to the
+    /// scanned snapshots only after the commit. The catalog may serve that
+    /// record to readers before then (a buffered CDC record before its head
+    /// write). `load_inlined_deletion_maps` skips these, so an inline-view
     /// rebuild in that gap does not hide the old inline row before its
-    /// replacement is scanned. An id is added before the record is buffered and
-    /// removed by the publish, under the listing fence, with the tombstone's
-    /// removal delta and the generation bump. An id whose publish never runs
-    /// stays: if its record committed, the table refuses writes until it is
-    /// reloaded, and until then readers see the rows from before the write.
+    /// replacement is scanned. An id is added before the record is buffered or
+    /// committed ([`Self::hold_tombstone_until_publish`]) and removed by the
+    /// publish, under the listing fence, with the tombstone's removal delta and
+    /// the generation bump, or when the write did not commit
+    /// ([`Self::release_uncommitted_tombstone`]). An id whose publish never
+    /// runs stays: if its record committed, the table refuses writes until it
+    /// is reloaded, and until then readers see the rows from before the write.
     ///
     /// Shared across writer clones.
     inlined_tombstones_awaiting_publish: Arc<ParkingMutex<HashSet<String>>>,
@@ -4235,6 +4238,13 @@ pub struct CayenneTableProvider {
     /// In memory: a restart or a takeover observes every file again, which only
     /// delays its deletion.
     retired_file_timers: Arc<ParkingMutex<HashMap<String, Instant>>>,
+    /// The same timers for the snapshots a committed record replaced, which the
+    /// state keeps so a query that captured one can still resolve its files:
+    /// (replaced snapshot, generation) → when this process's sweep first
+    /// observed it. The
+    /// sweep forgets a snapshot once
+    /// [`crate::metastore_layout::data_file_reclaim_after`] has passed.
+    replaced_snapshot_timers: Arc<ParkingMutex<HashMap<(String, u64), Instant>>>,
     /// Retired file key → size, for the objects this process's orphan sweep
     /// retired, so the retirement sweep counts their deletion under the orphan
     /// sweep's operation. In memory: after a restart they count under the
@@ -4245,6 +4255,10 @@ pub struct CayenneTableProvider {
     retired_snapshot_generation: Arc<AtomicU64>,
     /// Guards the single in-flight follow-up of `sweep_retired_snapshot_dirs`.
     retired_snapshot_follow_up: Arc<AtomicBool>,
+    /// Guards the single in-flight follow-up of `forget_replaced_snapshots`,
+    /// which waits for the next replaced snapshot to come due, apart from the
+    /// retired directories' and files' follow-up.
+    replaced_snapshot_follow_up: Arc<AtomicBool>,
     /// Wakes a follow-up waiting out the retention of retired files when
     /// [`Self::elapse_data_file_retention`] ends it, as the clock would.
     retention_elapsed: Arc<tokio::sync::Notify>,
@@ -4844,6 +4858,7 @@ pub struct SnapshotDirPins {
     last_listed: Arc<ParkingMutex<HashMap<String, Instant>>>,
     retired: Arc<ParkingMutex<HashMap<String, Instant>>>,
     retired_files: Arc<ParkingMutex<HashMap<String, Instant>>>,
+    replaced_snapshots: Arc<ParkingMutex<HashMap<(String, u64), Instant>>>,
     retired_orphans: Arc<ParkingMutex<HashMap<String, u64>>>,
     /// The files the table's writes have uploaded and no commit names yet,
     /// shared with a provider opened over these pins: a replaced provider's
@@ -4864,6 +4879,7 @@ impl SnapshotDirPins {
             && Arc::ptr_eq(&self.last_listed, &other.last_listed)
             && Arc::ptr_eq(&self.retired, &other.retired)
             && Arc::ptr_eq(&self.retired_files, &other.retired_files)
+            && Arc::ptr_eq(&self.replaced_snapshots, &other.replaced_snapshots)
             && Arc::ptr_eq(&self.retired_orphans, &other.retired_orphans)
             && Arc::ptr_eq(&self.uncommitted, &other.uncommitted)
             && Arc::ptr_eq(&self.hand_over, &other.hand_over)
@@ -5266,6 +5282,16 @@ fn retention_deferred_transient_message(table_name: &str) -> String {
 fn retention_deleted_message(table_name: &str, deleted: u64) -> String {
     format!(
         "Retention deleted {deleted} row(s) matching `retention_sql` from accelerated dataset '{table_name}'"
+    )
+}
+
+/// The line an operator reads when a pass could not release what accelerated
+/// dataset `table_name` keeps of versions no query reads any more. Nothing is
+/// lost and the next pass retries on its own, so it names the impact (larger
+/// saved state, slower reloads) and no action beyond the cause.
+fn replaced_snapshot_forget_failed(table_name: &str, error: &impl std::fmt::Display) -> String {
+    format!(
+        "Failed to release the earlier versions of accelerated dataset '{table_name}' that no query reads any more, so its saved state stays larger and reloads take longer until the next pass retries on its own; no data is lost. Cause: {error}. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     )
 }
 
@@ -11313,6 +11339,7 @@ impl CayenneTableProvider {
             last_listed: Arc::clone(&self.snapshot_last_listed),
             retired: Arc::clone(&self.retired_snapshot_dirs),
             retired_files: Arc::clone(&self.retired_file_timers),
+            replaced_snapshots: Arc::clone(&self.replaced_snapshot_timers),
             retired_orphans: Arc::clone(&self.retired_orphan_sizes),
             uncommitted: Arc::clone(&self.uncommitted_files),
             hand_over: Arc::clone(&self.hand_over),
@@ -11465,6 +11492,50 @@ impl CayenneTableProvider {
                 table.follow_up_retired_snapshot_dirs(wait);
             }
         });
+    }
+
+    /// Run [`Self::forget_replaced_snapshots_after_deletes`] after `wait`, when the next
+    /// replaced snapshot comes due, or as soon as
+    /// [`Self::elapse_data_file_retention`] ends the retention. One follow-up
+    /// at a time; the pass it runs arms the next while any is left.
+    fn follow_up_replaced_snapshots(&self, wait: std::time::Duration) {
+        if !self.maintenance_still_admitted()
+            || self
+                .replaced_snapshot_follow_up
+                .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let table = self.clone_for_write();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = table.retention_elapsed.notified() => {}
+            }
+            table
+                .replaced_snapshot_follow_up
+                .store(false, Ordering::Release);
+            if !table.is_maintenance_closed() {
+                table.forget_replaced_snapshots_after_deletes().await;
+            }
+        });
+    }
+
+    /// Forget the replaced snapshots that are due, after the delete pass that
+    /// reads the sizes of retired files from the entries those snapshots keep:
+    /// a forget that ran during that pass would leave it no sizes to report.
+    /// It runs the whole sweep under the deletion claim; a sweep holding the
+    /// claim forgets after its own deletes, and the pass comes back after the
+    /// grace in case that sweep had already passed its forget.
+    async fn forget_replaced_snapshots_after_deletes(&self) {
+        if !self.reclaims_retired_files() {
+            self.forget_replaced_snapshots().await;
+            return;
+        }
+        match self.claim_file_deletions() {
+            Some(_deleting) => self.sweep_retired_files().await,
+            None => self.follow_up_replaced_snapshots(Self::SNAPSHOT_CLEANUP_GRACE),
+        }
     }
 
     /// Note that a scan resolved a file listing for `snapshot_id`; the sweep
@@ -11829,6 +11900,15 @@ impl CayenneTableProvider {
         // instance that replaced it, so it must not judge any directory unused.
         if self.is_maintenance_closed() {
             return;
+        }
+        if !self.reclaims_retired_files() && self.catalog.keeps_retirement_record() {
+            // No file of this table is deleted by name here, but the replaced
+            // snapshots its state keeps are still forgotten once no query reads
+            // them.
+            let table = self.clone_for_write();
+            tokio::spawn(async move {
+                table.forget_replaced_snapshots().await;
+            });
         }
         if self.reclaims_retired_files() {
             let Some(deleting) = self.claim_file_deletions() else {
@@ -13065,6 +13145,85 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Forget the snapshots committed records replaced once
+    /// [`crate::metastore_layout::data_file_reclaim_after`] has passed since
+    /// this process first observed each, so the state keeps a replaced snapshot
+    /// only while a query may still resolve its files: a query stops reading at
+    /// the retention itself (see [`crate::provider::scan::ReadDeadline`]). The
+    /// replaced set is read from committed state only
+    /// ([`MetadataCatalog::replaced_snapshots`]); the pass does nothing while it
+    /// is not settled. A restart observes every replaced snapshot again, which
+    /// only delays a forget.
+    async fn forget_replaced_snapshots(&self) {
+        let table_name = self.table_metadata.table_name.as_str();
+        let table_id = self.table_metadata.table_id.as_str();
+        // A pass that cannot read or forget now comes back after the grace,
+        // so a table that goes idle still forgets what it keeps.
+        let replaced = match self.catalog.replaced_snapshots(table_id).await {
+            Ok(Some(replaced)) => replaced,
+            Ok(None) => {
+                self.follow_up_replaced_snapshots(Self::SNAPSHOT_CLEANUP_GRACE);
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "cayenne::compaction",
+                    table = table_name,
+                    "{}",
+                    replaced_snapshot_forget_failed(table_name, &error)
+                );
+                self.follow_up_replaced_snapshots(Self::SNAPSHOT_CLEANUP_GRACE);
+                return;
+            }
+        };
+        let now = Instant::now();
+        let reclaim_after = crate::metastore_layout::data_file_reclaim_after();
+        let mut next_due: Option<std::time::Duration> = None;
+        let due: Vec<(String, u64)> = {
+            let mut timers = self.replaced_snapshot_timers.lock();
+            let named: HashSet<&(String, u64)> = replaced.iter().collect();
+            timers.retain(|snapshot, _| named.contains(snapshot));
+            replaced
+                .iter()
+                .filter(|snapshot| {
+                    let observed = *timers.entry((*snapshot).clone()).or_insert(now);
+                    let waited = now.duration_since(observed);
+                    if waited < reclaim_after {
+                        let left = reclaim_after.saturating_sub(waited);
+                        next_due = Some(next_due.map_or(left, |due| due.min(left)));
+                        return false;
+                    }
+                    true
+                })
+                .cloned()
+                .collect()
+        };
+        if let Some(wait) = next_due {
+            self.follow_up_replaced_snapshots(wait);
+        }
+        if due.is_empty() {
+            return;
+        }
+        match self.catalog.forget_replaced_snapshots(table_id, &due).await {
+            Ok(true) => {
+                let mut timers = self.replaced_snapshot_timers.lock();
+                for snapshot in &due {
+                    timers.remove(snapshot);
+                }
+            }
+            Ok(false) => self.follow_up_replaced_snapshots(Self::SNAPSHOT_CLEANUP_GRACE),
+            Err(error) => {
+                tracing::warn!(
+                    target: "cayenne::compaction",
+                    table = table_name,
+                    "{}",
+                    replaced_snapshot_forget_failed(table_name, &error)
+                );
+                self.follow_up_replaced_snapshots(Self::SNAPSHOT_CLEANUP_GRACE);
+            }
+        }
+    }
+
     /// Delete the retired files of this table whose retention has passed, by
     /// name, in batches of at most [`crate::dataset_storage::DELETE_BATCH`], and
     /// forget each batch in one commit once its deletes returned.
@@ -13080,6 +13239,14 @@ impl CayenneTableProvider {
     /// next pass deletes what is left (an object already gone counts as
     /// deleted) and forgets them.
     async fn sweep_retired_files(&self) {
+        self.delete_retired_files().await;
+        // After the deletes: the sizes they report come from the entries
+        // replaced snapshots keep for the files they retired.
+        self.forget_replaced_snapshots().await;
+    }
+
+    /// The deleting half of [`Self::sweep_retired_files`].
+    async fn delete_retired_files(&self) {
         let table_name = self.table_metadata.table_name.as_str();
         let table_id = self.table_metadata.table_id.as_str();
         let keys = match self.catalog.retired_files(table_id).await {
@@ -13307,6 +13474,9 @@ impl CayenneTableProvider {
             return;
         };
         for observed in self.retired_file_timers.lock().values_mut() {
+            *observed = past;
+        }
+        for observed in self.replaced_snapshot_timers.lock().values_mut() {
             *observed = past;
         }
         self.retention_elapsed.notify_waiters();
@@ -15603,6 +15773,7 @@ impl CayenneTableProvider {
             hand_over: snapshot_dir_pins.hand_over,
             retired_snapshot_dirs: snapshot_dir_pins.retired,
             retired_file_timers: snapshot_dir_pins.retired_files,
+            replaced_snapshot_timers: snapshot_dir_pins.replaced_snapshots,
             retired_orphan_sizes: snapshot_dir_pins.retired_orphans,
             snapshot_last_listed: snapshot_dir_pins.last_listed,
             snapshot_scan_refs: snapshot_dir_pins.scan_refs,
@@ -15641,6 +15812,7 @@ impl CayenneTableProvider {
             snapshot_cleanup_rearms_left: Arc::new(AtomicU8::new(0)),
             retired_snapshot_generation: Arc::new(AtomicU64::new(0)),
             retired_snapshot_follow_up: Arc::new(AtomicBool::new(false)),
+            replaced_snapshot_follow_up: Arc::new(AtomicBool::new(false)),
             retention_elapsed: Arc::new(tokio::sync::Notify::new()),
             maintained_aggregates,
             filter_column_observations: Arc::new(
@@ -18359,6 +18531,7 @@ impl CayenneTableProvider {
             append_admission: Arc::clone(&self.append_admission),
             retired_snapshot_dirs: Arc::clone(&self.retired_snapshot_dirs),
             retired_file_timers: Arc::clone(&self.retired_file_timers),
+            replaced_snapshot_timers: Arc::clone(&self.replaced_snapshot_timers),
             retired_orphan_sizes: Arc::clone(&self.retired_orphan_sizes),
             snapshot_last_listed: Arc::clone(&self.snapshot_last_listed),
             snapshot_scan_refs: Arc::clone(&self.snapshot_scan_refs),
@@ -18397,6 +18570,7 @@ impl CayenneTableProvider {
             snapshot_cleanup_rearms_left: Arc::clone(&self.snapshot_cleanup_rearms_left),
             retired_snapshot_generation: Arc::clone(&self.retired_snapshot_generation),
             retired_snapshot_follow_up: Arc::clone(&self.retired_snapshot_follow_up),
+            replaced_snapshot_follow_up: Arc::clone(&self.replaced_snapshot_follow_up),
             retention_elapsed: Arc::clone(&self.retention_elapsed),
             maintained_aggregates: Arc::clone(&self.maintained_aggregates),
             filter_column_observations: Arc::clone(&self.filter_column_observations),
@@ -24768,6 +24942,25 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Keep the inline tombstone `inlined_id` out of readers' inline views
+    /// until the publish of the write that commits it active: from its commit
+    /// until that publish, or for good when the commit's outcome is unknown,
+    /// the replacement is not in the scanned snapshots, so applying it would
+    /// drop the key. The publish removes it ([`TombstoneActivation::Committed`]).
+    pub(crate) fn hold_tombstone_until_publish(&self, inlined_id: &str) {
+        self.inlined_tombstones_awaiting_publish
+            .lock()
+            .insert(inlined_id.to_string());
+    }
+
+    /// Drop the hold of [`Self::hold_tombstone_until_publish`] for a write that
+    /// did not commit, whose tombstone the catalog therefore never held.
+    pub(crate) fn release_uncommitted_tombstone(&self, inlined_id: &str) {
+        self.inlined_tombstones_awaiting_publish
+            .lock()
+            .remove(inlined_id);
+    }
+
     pub(crate) fn publish_prepared_on_conflict_deletions(
         &self,
         mut prepared: PreparedOnConflictDeletionPublish,
@@ -24864,7 +25057,7 @@ impl CayenneTableProvider {
                     .lock()
                     .remove(&inlined_id);
             } else {
-                // The shared catalog transaction inserted THIS tombstone as
+                // The catalog commit inserted THIS tombstone as
                 // `published = 0`; committing its row does not activate it.
                 // Publish it locally now, atomically with the replacement
                 // snapshot, and queue the durable flip exactly like the
@@ -28173,37 +28366,46 @@ impl CayenneTableProvider {
         // any it carries into its snapshot. Its commit lands only while the
         // source snapshot names no other file with rows.
         let mut read_files: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
-        let (writer_guards, carried_files, generation_before) = if append_only {
-            match self
-                .hold_writers_and_carry_appends(
-                    files,
-                    source_snapshot_id,
-                    &new_snapshot_id,
-                    is_s3,
-                    &positions_at_capture,
-                )
-                .await
-            {
-                Ok(Some(carry)) => {
-                    let count = carry.files.len();
-                    read_files.extend(carry.files.iter().map(|(path, _)| path.clone()));
-                    carried.extend(carry.rows);
-                    (Some(carry.guards), count, carry.generation)
+        let (writer_guards, carried_files, carried_compaction_eligible, generation_before) =
+            if append_only {
+                match self
+                    .hold_writers_and_carry_appends(
+                        files,
+                        source_snapshot_id,
+                        &new_snapshot_id,
+                        is_s3,
+                        &positions_at_capture,
+                    )
+                    .await
+                {
+                    Ok(Some(carry)) => {
+                        let tiers = self.context.compaction_picker_config().tiers;
+                        let count = carry.files.len();
+                        let eligible = carry
+                            .files
+                            .iter()
+                            .filter(|(_, size)| {
+                                super::compaction::Tier::classify(*size, &tiers).is_some()
+                            })
+                            .count();
+                        read_files.extend(carry.files.iter().map(|(path, _)| path.clone()));
+                        carried.extend(carry.rows);
+                        (Some(carry.guards), count, eligible, carry.generation)
+                    }
+                    Ok(None) => {
+                        self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                            .await;
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                            .await;
+                        return Err(e);
+                    }
                 }
-                Ok(None) => {
-                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
-                        .await;
-                    return Ok(false);
-                }
-                Err(e) => {
-                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
-                        .await;
-                    return Err(e);
-                }
-            }
-        } else {
-            (None, 0, generation_before)
-        };
+            } else {
+                (None, 0, 0, generation_before)
+            };
         // Built after the guards, so a schema change that landed during the encode is in it.
         let new_listing_table = {
             let snapshot_dir_url = Self::snapshot_dir_url(
@@ -28445,11 +28647,21 @@ impl CayenneTableProvider {
             // the reclaim that takes them out counts the rows they hid here.
             self.reclaim_yield_inputs
                 .record_rows_removed_before_reclaim(rows_deleted_by(&with_deletes_for_metrics));
-            // An append-only table keeps the files this pass left unmerged on the trigger
-            // counter, so the next trigger takes them on rather than waiting for as many new
-            // files as the trigger asks for; every other table counts afresh.
+            // An append-only table keeps the compaction-eligible files this pass left
+            // unmerged (excluding settled files at or above `mid_max_bytes` and newly
+            // written outputs) on the trigger counter so remaining Small/Mid backlogs
+            // still trigger without settled files re-triggering empty passes; every
+            // other table counts afresh.
             let unmerged = if append_only {
-                unpicked.len() + carried_files
+                let tiers = self.context.compaction_picker_config().tiers;
+                let unpicked_compaction_eligible = files
+                    .iter()
+                    .filter(|(path, size)| {
+                        !picked.contains(path.as_str())
+                            && super::compaction::Tier::classify(*size, &tiers).is_some()
+                    })
+                    .count();
+                unpicked_compaction_eligible + carried_compaction_eligible
             } else {
                 0
             };
@@ -55741,7 +55953,7 @@ impl TableProvider for CayenneTableProvider {
             if let Some(expr) = assignment_by_col.get(col_name.as_str()) {
                 proj_exprs.push((*expr).clone().alias(col_name));
             } else {
-                proj_exprs.push(datafusion_expr::col(col_name));
+                proj_exprs.push(datafusion_expr::ident(col_name));
             }
         }
         plan = datafusion_expr::LogicalPlanBuilder::from(plan)
@@ -90571,6 +90783,14 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_release_of_earlier_versions_names_the_dataset_and_says_nothing_is_lost() {
+        assert_eq!(
+            replaced_snapshot_forget_failed("events", &"the state location timed out"),
+            "Failed to release the earlier versions of accelerated dataset 'events' that no query reads any more, so its saved state stays larger and reloads take longer until the next pass retries on its own; no data is lost. Cause: the state location timed out. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    #[test]
     fn retention_deleted_message_names_the_dataset_predicate_and_count() {
         let message = retention_deleted_message("events", 7);
 
@@ -104759,6 +104979,7 @@ mod tests {
     mod object_native_append_during_compaction;
     mod object_native_index_run_reload;
     mod object_native_scan_consistency;
+    mod object_native_transaction_publish_window;
     mod object_native_unknown_outcome_reopen;
     mod partitioned_compaction_path;
     mod partitioned_compaction_trigger;

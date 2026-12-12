@@ -1,5 +1,5 @@
 name: object-native-replicas
-duration: 672s
+duration: 365s
 tags: [long]
 description: >
   Three instances run the same Spicepod against one state location and one
@@ -36,8 +36,9 @@ sources:
   lake: { kind: rustfs, latency: 1ms }
 
 # Files a commit removes stay for 20 seconds rather than an hour, so a replica
-# query can outlive them within the run. Every instance on one location must
-# agree on it.
+# query can outlive them within the run, and a writer lease lasts 10 seconds
+# rather than 30, so writing moves between instances three times as fast.
+# Every instance on one location must agree on both.
 variants:
   a:
     spicepod:
@@ -46,9 +47,10 @@ variants:
     # below looks for.
     env:
       SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20'
+      SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10'
       SPICED_LOG: 'info,cayenne::metastore::object_native::unit=debug'
-  b: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
-  c: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
+  b: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20', SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10' } }
+  c: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20', SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10' } }
 
 spicepod:
   version: v1
@@ -243,7 +245,7 @@ steps:
   # B must not take writing `orders` while A is alive. spicescript gives each
   # instance its own `SPICE_INSTANCE_ID`, so this covers distinct identities
   # only; two live processes sharing one identity are covered by the Cayenne
-  # test `two_live_processes_of_one_identity_do_not_both_write`. Only
+  # test `two_live_processes_of_one_identity_never_both_commit`. Only
   # `orders` is checked: the balancing below hands B four other units from
   # live A, and those handoffs log the same phrase, so a balancing round that
   # overlaps this step must not fail it. B never takes `orders` (see below).
@@ -256,10 +258,12 @@ steps:
 
   # B writes fewer units than its share, so it asks A for them one at a time,
   # through the location, until the nine units are split five and four. No
-  # instance is killed.
+  # instance is killed. Four units move at most one per lease, so this takes
+  # about 45 s with the 10 s lease and over 120 s with the 30 s one: the limit
+  # fails if the shorter lease did not take effect.
   - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1 postgres-slot-onr-shared=s1,s2" }
     expect: { rows: [['5'], ['4']] }
-    eventually: 240s
+    eventually: 90s
     only: a
   # A never loaded `unloaded`, so B answers it from the source rather than from
   # its empty acceleration.
@@ -339,7 +343,7 @@ steps:
     only: c
   - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1 postgres-slot-onr-shared=s1,s2" }
     expect: { rows: [['3'], ['3'], ['3']] }
-    eventually: 300s
+    eventually: 120s
     only: a
   - query: SELECT o_status, count(*) AS n, sum(o_total) AS total FROM orders GROUP BY o_status ORDER BY o_status
     eventually: 60s
@@ -369,7 +373,7 @@ steps:
     only: a
 
   # A graceful shutdown hands C's units to A and B before anything else stops:
-  # ingest pauses for less than one lease (30s). B measures how far behind the
+  # ingest pauses for less than one lease (10s). B measures how far behind the
   # source the six tables written every 200 ms are, every 100 ms, across the
   # shutdown and the takeovers.
   - background:
@@ -385,7 +389,7 @@ steps:
       id: lag
       query: "SELECT (CAST(now() AS BIGINT) - CAST(min(latest) AS BIGINT)) / 1000000 AS lag_ms FROM (SELECT max(at) AS latest FROM d1 UNION ALL SELECT max(at) AS latest FROM d2 UNION ALL SELECT max(at) AS latest FROM d3 UNION ALL SELECT max(at) AS latest FROM d4 UNION ALL SELECT max(at) AS latest FROM d5 UNION ALL SELECT max(at) AS latest FROM d6) AS x"
       every: 100ms
-      measure: { column: lag_ms, below: 30000 }
+      measure: { column: lag_ms, below: 10000 }
     only: b
   - stop: {}
     only: c
@@ -395,7 +399,7 @@ steps:
     only: a
   # Keep sampling for a whole lease after the handoff: the lag is the thing
   # under test, so the wait is time itself, not a readiness poll.
-  - sleep: 30s
+  - sleep: 10s
     only: b
   - stop-background: lag
     only: b
@@ -410,7 +414,7 @@ steps:
     only: c
   - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1 postgres-slot-onr-shared=s1,s2" }
     expect: { rows: [['3'], ['3'], ['3']] }
-    eventually: 300s
+    eventually: 120s
     only: a
 
   # A loses the state location but keeps its source. Its writer leases lapse,
@@ -462,7 +466,7 @@ steps:
     only: a
   - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1 postgres-slot-onr-shared=s1,s2" }
     expect: { rows: [['3'], ['3'], ['3']] }
-    eventually: 300s
+    eventually: 120s
     only: a
   - query: "SELECT t, n, last FROM (SELECT 'd1' AS t, count(*) AS n, max(id) AS last FROM d1 UNION ALL SELECT 'd2' AS t, count(*) AS n, max(id) AS last FROM d2 UNION ALL SELECT 'd3' AS t, count(*) AS n, max(id) AS last FROM d3 UNION ALL SELECT 'd4' AS t, count(*) AS n, max(id) AS last FROM d4 UNION ALL SELECT 'd5' AS t, count(*) AS n, max(id) AS last FROM d5 UNION ALL SELECT 'd6' AS t, count(*) AS n, max(id) AS last FROM d6 UNION ALL SELECT 's1' AS t, count(*) AS n, sum(v) AS last FROM s1 UNION ALL SELECT 's2' AS t, count(*) AS n, sum(v) AS last FROM s2) AS x ORDER BY t"
     eventually: 60s

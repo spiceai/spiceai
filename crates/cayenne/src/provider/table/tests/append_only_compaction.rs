@@ -1504,3 +1504,234 @@ async fn a_late_append_during_compaction_is_carried_without_a_copy() {
         "committed, the append raced the pass, copies, the late file named in the new snapshot {named:?}, the unpicked files named, rows now and after a reopen"
     );
 }
+
+/// Build a batch with pseudo-random high-entropy strings sized to survive Zstd
+/// compression at roughly `rows * bytes_per_row * 0.75` bytes on disk.
+fn high_entropy_rows(
+    schema: &SchemaRef,
+    start: i64,
+    rows: i64,
+    bytes_per_row: usize,
+) -> RecordBatch {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let ids: Vec<i64> = (start..start + rows).collect();
+    let values: Vec<String> = ids
+        .iter()
+        .map(|&id| {
+            let mut state = u64::from_ne_bytes(id.to_ne_bytes())
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ 0xA076_1D64_78BD_642F;
+            let mut out = String::with_capacity(bytes_per_row);
+            while out.len() < bytes_per_row {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let mut v = state;
+                for _ in 0..10 {
+                    if out.len() == bytes_per_row {
+                        break;
+                    }
+                    let idx = usize::try_from(v & 63).unwrap_or(0);
+                    out.push(char::from(ALPHABET[idx]));
+                    v >>= 6;
+                }
+            }
+            out
+        })
+        .collect();
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(values)),
+        ],
+    )
+    .expect("high-entropy batch")
+}
+
+/// Settled files (`size >= mid_max_bytes`) left unpicked by a subset compaction
+/// and newly written compaction outputs do not credit `new_files_since_last_compaction`.
+#[tokio::test]
+async fn subset_compaction_excludes_settled_unpicked_files_from_trigger_credit() {
+    const NAME: &str = "subset_excludes_settled_credit";
+    let schema = id_value_schema();
+    let ctx = SessionContext::new();
+    let config = VortexConfig {
+        target_vortex_file_size_mb: 1,
+        ..four_file_count_trigger()
+    };
+    let (provider, _temp_dir) = create_cayenne_table_with_config(
+        NAME,
+        Arc::clone(&schema),
+        config,
+        Vec::new(),
+        ctx.runtime_env(),
+    )
+    .await;
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+
+    // Two small files plus five settled files (`>= 1 MiB` each even under Zstd).
+    insert_batch(&provider, id_value_rows(&schema, 0, 50)).await;
+    insert_batch(&provider, id_value_rows(&schema, 50, 50)).await;
+    for i in 0_i64..5 {
+        insert_batch(
+            &provider,
+            high_entropy_rows(&schema, 10_000 + i * 6_000, 6_000, 320),
+        )
+        .await;
+    }
+
+    let listed = list_current(&provider).await;
+    assert_eq!(
+        listed.files.len(),
+        7,
+        "fixture: two small + five settled files"
+    );
+    let target_bytes =
+        u64::try_from(provider.context.target_file_size_bytes()).expect("target bytes fit in u64");
+    let tiers =
+        crate::provider::compaction::CompactionTiers::from_target_file_size_bytes(target_bytes);
+    let mut small_files: Vec<(String, u64)> = listed
+        .files
+        .iter()
+        .filter(|(_, size)| crate::provider::compaction::Tier::classify(*size, &tiers).is_some())
+        .cloned()
+        .collect();
+    let settled_count = listed.files.len() - small_files.len();
+    assert_eq!(
+        settled_count, 5,
+        "fixture: five files must exceed mid_max_bytes"
+    );
+    assert_eq!(small_files.len(), 2, "fixture: two files must be small");
+    small_files.sort_by_key(|(_, size)| *size);
+
+    let candidate = CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: small_files.iter().map(|(path, _)| path.as_str()).collect(),
+        total_bytes: small_files.iter().map(|(_, size)| *size).sum(),
+    };
+    assert!(
+        provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("subset rewrite runs"),
+        "subset rewrite commits"
+    );
+    assert_eq!(
+        provider
+            .new_files_since_last_compaction
+            .load(Ordering::Relaxed),
+        0,
+        "neither settled unpicked files nor the newly written merged output are credited"
+    );
+}
+
+/// Unpicked compaction-eligible (`Small` or `Mid`) files stay credited on
+/// `new_files_since_last_compaction`, while settled unpicked files and newly
+/// written compaction outputs are excluded.
+#[tokio::test]
+async fn subset_compaction_retains_unpicked_compaction_eligible_files() {
+    const NAME: &str = "subset_retains_unpicked_mid";
+    let schema = id_value_schema();
+    let ctx = SessionContext::new();
+    let config = VortexConfig {
+        target_vortex_file_size_mb: 1,
+        ..four_file_count_trigger()
+    };
+    let (provider, _temp_dir) = create_cayenne_table_with_config(
+        NAME,
+        Arc::clone(&schema),
+        config,
+        Vec::new(),
+        ctx.runtime_env(),
+    )
+    .await;
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+
+    // 3 Mid files (~400-600 KiB each), 4 Small files (~100 KiB each -> merge into 1 Mid),
+    // plus 2 settled files (`>= 1 MiB` each).
+    for i in 0_i64..3 {
+        insert_batch(&provider, high_entropy_rows(&schema, i * 2_000, 2_000, 320)).await;
+    }
+    for i in 0_i64..4 {
+        insert_batch(
+            &provider,
+            high_entropy_rows(&schema, 20_000 + i * 500, 500, 320),
+        )
+        .await;
+    }
+    for i in 0_i64..2 {
+        insert_batch(
+            &provider,
+            high_entropy_rows(&schema, 40_000 + i * 6_000, 6_000, 320),
+        )
+        .await;
+    }
+
+    let listed = list_current(&provider).await;
+    assert_eq!(
+        listed.files.len(),
+        9,
+        "fixture: 3 Mid + 4 Small + 2 settled"
+    );
+    let target_bytes =
+        u64::try_from(provider.context.target_file_size_bytes()).expect("target bytes fit in u64");
+    let tiers =
+        crate::provider::compaction::CompactionTiers::from_target_file_size_bytes(target_bytes);
+    let mut small_files: Vec<(String, u64)> = listed
+        .files
+        .iter()
+        .filter(|(_, size)| {
+            crate::provider::compaction::Tier::classify(*size, &tiers)
+                == Some(crate::provider::compaction::Tier::Small)
+        })
+        .cloned()
+        .collect();
+    let mid_count = listed
+        .files
+        .iter()
+        .filter(|(_, size)| {
+            crate::provider::compaction::Tier::classify(*size, &tiers)
+                == Some(crate::provider::compaction::Tier::Mid)
+        })
+        .count();
+    let settled_count = listed.files.len() - small_files.len() - mid_count;
+    assert_eq!(mid_count, 3, "fixture: 3 Mid files");
+    assert_eq!(small_files.len(), 4, "fixture: 4 Small files");
+    assert_eq!(settled_count, 2, "fixture: 2 settled files");
+    small_files.sort_by_key(|(_, size)| *size);
+
+    let candidate = CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: small_files.iter().map(|(path, _)| path.as_str()).collect(),
+        total_bytes: small_files.iter().map(|(_, size)| *size).sum(),
+    };
+    assert!(
+        provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("subset rewrite runs"),
+        "subset rewrite commits"
+    );
+    assert_eq!(
+        provider
+            .new_files_since_last_compaction
+            .load(Ordering::Relaxed),
+        3,
+        "only the 3 unpicked Mid files stay credited (excluding the 2 settled files and the newly written output)"
+    );
+}

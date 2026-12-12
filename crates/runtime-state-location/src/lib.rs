@@ -229,13 +229,13 @@ impl StateFeature {
         !matches!(self, Self::CayenneData | Self::StartupCheck)
     }
 
-    /// Whether the feature's conflict and cleanup counters are published at zero only
-    /// once its store is opened, rather than at startup. The Cayenne metastore is in
-    /// the location only when a dataset opens the object-native metastore there; until
-    /// then the counters do not apply to it and it has no series.
+    /// Whether the feature's counters are published at zero only once its store is
+    /// opened, rather than at startup. The Cayenne metastore and data files are in
+    /// the location only when a dataset opens the object-native metastore there;
+    /// until then the counters do not apply to them and they have no series.
     #[must_use]
     pub fn publishes_counters_when_used(self) -> bool {
-        matches!(self, Self::CayenneMetastore)
+        matches!(self, Self::CayenneMetastore | Self::CayenneData)
     }
 
     /// The folder the feature writes under in a `runtime.state` location.

@@ -1367,7 +1367,12 @@ mod tests {
     }
 
     async fn load_error(decl: &Function) -> String {
-        match crate::user_functions::build_function(decl).await {
+        match crate::user_functions::build_function(
+            decl,
+            &crate::user_functions::sql::test_session_config(),
+        )
+        .await
+        {
             Ok(_) => panic!("function '{}' must not load", decl.name),
             Err(error) => error.to_string(),
         }
