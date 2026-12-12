@@ -1471,9 +1471,13 @@ impl Default for RateLimits {
                 NonZeroU32::new(100).unwrap_or_else(|| unreachable!("100 is always non-zero")),
             ),
             flight_write_enabled: AtomicBool::new(true),
-            // Allow 1,200 /metrics HTTP requests every 60 seconds by default
+            // Allow 1,200 /metrics HTTP requests every 60 seconds by default, in
+            // bursts of at most 100
             metrics_endpoint_limit: Quota::per_minute(
                 NonZeroU32::new(1_200).unwrap_or_else(|| unreachable!("1,200 is always non-zero")),
+            )
+            .allow_burst(
+                NonZeroU32::new(100).unwrap_or_else(|| unreachable!("100 is always non-zero")),
             ),
             // Allow 100 /metrics?scope=cluster HTTP requests every 60 seconds by default
             cluster_metrics_limit: Quota::per_minute(

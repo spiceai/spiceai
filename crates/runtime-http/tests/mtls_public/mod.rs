@@ -39,6 +39,7 @@ limitations under the License.
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroU32,
     sync::Arc,
     time::Duration,
 };
@@ -49,12 +50,13 @@ use arrow_flight::{
     flight_service_client::FlightServiceClient,
     sql::{CommandStatementQuery, CommandStatementUpdate, ProstMessageExt},
 };
+use governor::Quota;
 use prost::Message;
 use rand::RngExt;
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
-use runtime::{Runtime, auth::EndpointAuth, config::Config};
+use runtime::{Runtime, auth::EndpointAuth, config::Config, flight::RateLimits};
 use runtime_auth::IdentitySource;
 use runtime_tls::{ClientTrustPem, TlsConfig};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
@@ -175,6 +177,11 @@ async fn start_runtime_with_mtls(
         Runtime::builder()
             .with_http_api(std::sync::Arc::new(runtime_http::SpiceHttpApi))
             .with_metrics_server(SocketAddr::new(LOCALHOST, metrics_port), registry)
+            .with_rate_limits(
+                RateLimits::new().with_metrics_endpoint_limit(Quota::per_minute(
+                    NonZeroU32::new(SCRAPE_LIMIT).expect("SCRAPE_LIMIT is non-zero"),
+                )),
+            )
             .with_app(app)
             .build()
             .await,
@@ -265,6 +272,10 @@ async fn flight_statement_update(
 
 /// The one series the test registry holds.
 const SCRAPE_PROBE: &str = "mtls_public_scrape_probe";
+
+/// The test runtimes' `/metrics` scrape limit, per minute. It is small so a
+/// test can send more refused requests than the limit allows.
+const SCRAPE_LIMIT: u32 = 10;
 
 /// The `error` of the 401 that the HTTP and metrics listeners answer under
 /// `client_auth: required` to a request whose connection has no client cert.
@@ -569,10 +580,10 @@ async fn test_public_mtls_required_anonymous_mode() -> Result<(), anyhow::Error>
                 assert_client_certificate_required(resp, &format!("no-cert metrics {path}")).await;
             }
 
-            // Refused requests do not use the scrape rate limit (100 per
-            // minute): a client with a cert still scrapes after more than
-            // 100 of them.
-            for _ in 0..110 {
+            // Refused requests do not use the scrape rate limit: a client
+            // with a cert still scrapes after more of them than the limit
+            // allows.
+            for _ in 0..SCRAPE_LIMIT + 10 {
                 let resp = no_cert
                     .get(format!("https://localhost:{metrics_port}/metrics"))
                     .send()
