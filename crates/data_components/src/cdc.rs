@@ -515,6 +515,15 @@ pub trait CommitChange {
     ) -> Option<futures::future::BoxFuture<'static, Result<(), CommitError>>> {
         None
     }
+
+    /// Whether [`Self::record_position`] stores the source's whole cursor, which
+    /// only moves forward, so a later change's position write from the same source
+    /// makes this one redundant when both commit in one record. Defaults to `false`:
+    /// every write runs (per-partition offsets are not redundant). A wrapper that
+    /// forwards `record_position` forwards this too.
+    fn position_superseded_by_later(&self) -> bool {
+        false
+    }
 }
 
 /// Destination-passing-style source of the change rows carried by a
