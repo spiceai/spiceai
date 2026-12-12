@@ -41993,6 +41993,21 @@ impl CayenneTableProvider {
         !self.table_writes.allows() && self.data_in_object_native_location()
     }
 
+    /// Whether `error` is this table's refusal of a write while the renewal of
+    /// this instance's writer lease is late ([`Self::ensure_writes_allowed`]):
+    /// the write changed nothing, and succeeds if sent again once the renewal
+    /// lands.
+    #[must_use]
+    pub fn refused_until_renewal(&self, error: &DataFusionError) -> bool {
+        matches!(
+            error.find_root(),
+            DataFusionError::Execution(message)
+                if *message == crate::metastore::object_native::late_renewal_message(
+                    &self.table_metadata.table_name,
+                )
+        )
+    }
+
     /// Refuse a write this table may not make now, before any of it is
     /// planned: another instance writes the dataset, or this one may not write
     /// from this table yet (see [`crate::catalog::DataWriteGate::refusal`]).
