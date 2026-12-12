@@ -257,6 +257,19 @@ impl CayenneTransaction {
     /// cross-database participant set; or the underlying catalog / object-store
     /// error if preparing or committing the fused write fails.
     pub async fn commit(&self) -> Result<TransactionCommit> {
+        // A task of its own, so a caller that goes away (a client disconnect)
+        // cannot drop the commit between its durable catalog commit and the
+        // publish that makes it visible on this instance.
+        let txn = self.clone();
+        tokio::spawn(async move { txn.commit_in_task().await })
+            .await
+            .map_err(|source| Error::TaskPanicked {
+                table: "<transaction>".to_string(),
+                source,
+            })?
+    }
+
+    async fn commit_in_task(&self) -> Result<TransactionCommit> {
         if self.has_unregistered_read() {
             rollback_staged(self.take_all()).await;
             return Err(Error::Internal {
@@ -430,6 +443,13 @@ impl CayenneTransaction {
             }
             // The catalog may reference the staged files: keep them.
             Err(FusedFailure::Unknown(e)) => return Err(e),
+        }
+        #[cfg(test)]
+        if let Some(pause) = prepared
+            .iter()
+            .find_map(|pc| test_seams::take_pause_after_commit(pc.table_id()))
+        {
+            pause().await;
         }
 
         // 5. Flip in-memory visibility under the held fences. The durable write
@@ -701,6 +721,29 @@ impl TransactionCommit {
 impl runtime_request_context::Extension for CayenneTransaction {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_seams {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+
+    use parking_lot::Mutex;
+
+    pub(crate) type Pause = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
+
+    static PAUSES: LazyLock<Mutex<HashMap<String, Pause>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// Run `pause` in the next transaction that writes `table_id`, after its
+    /// catalog commit and before its publish, with its locks held.
+    pub(crate) fn pause_after_commit(table_id: &str, pause: Pause) {
+        PAUSES.lock().insert(table_id.to_string(), pause);
+    }
+
+    pub(super) fn take_pause_after_commit(table_id: &str) -> Option<Pause> {
+        PAUSES.lock().remove(table_id)
     }
 }
 

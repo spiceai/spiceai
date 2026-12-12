@@ -105,6 +105,11 @@ async fn test_http_auth() -> Result<(), anyhow::Error> {
                 .await
                 .expect("valid response");
             assert!(response.status().is_success());
+            assert_eq!(
+                response.headers().get(SPICE_INSTANCE_ID_HEADER),
+                None,
+                "an open probe route must not name the instance"
+            );
             tracing::info!("HTTP health check passed");
 
             // Ready API is not authenticated
@@ -115,6 +120,11 @@ async fn test_http_auth() -> Result<(), anyhow::Error> {
                 .await
                 .expect("valid response");
             assert!(response.status().is_success());
+            assert_eq!(
+                response.headers().get(SPICE_INSTANCE_ID_HEADER),
+                None,
+                "an open probe route must not name the instance"
+            );
             tracing::info!("HTTP health check passed");
 
             // Metrics API is not authenticated

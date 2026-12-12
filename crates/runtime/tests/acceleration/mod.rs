@@ -37,6 +37,7 @@ mod pk_insert_semantics;
 mod newest_by_time;
 mod on_conflict_cayenne;
 mod on_conflict_options;
+mod on_zero_results_projection;
 mod on_zero_results_retention;
 mod on_zero_results_subqueries;
 mod partition_by_cayenne;

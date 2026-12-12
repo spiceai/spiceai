@@ -1,5 +1,5 @@
 name: state-location-down-at-start
-duration: 124s
+duration: 156s
 description: >
   With `runtime.params.cayenne_vnext` enabled, a Cayenne dataset reads its
   metastore from `runtime.state.location` while its accelerator initializes.
@@ -87,6 +87,9 @@ steps:
     eventually: 60s
   - assert-status: { dataset: items, status: Error }
     eventually: 60s
+  # Down past the writer lease (30 s), so the replacement's first refresh can
+  # come before the late renewal lands, and must then be retried.
+  - sleep: 32s
   - edit-spicepod:
       spicepod: { name: pending-latest }
       datasets:
