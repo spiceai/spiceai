@@ -185,6 +185,10 @@ impl MetricsService for Service {
         crate::auth::write_access::ensure_otlp_grpc_write_access().await?;
         let mut rejected_data_points = 0;
         let mut total_data_points = 0;
+        // A failed write makes the export retryable only while nothing of it is stored, so a
+        // retry cannot write a row twice: per-metric tables have no key to deduplicate on.
+        let mut per_metric_write_failed = false;
+        let mut per_metric_write_stored = false;
         let request = request.into_inner();
         // Write the whole export to every metrics store table first (#15060). When that
         // succeeds every data point is stored, so a metric without its own dataset is not
@@ -224,27 +228,25 @@ impl MetricsService for Service {
                         metric_data_type_name(&data),
                         data_points_count
                     );
-                    if stored_in_metrics_store {
-                        // Stored already; a per-metric dataset is optional in this mode, but
-                        // when one exists a failed write to it still rejects those points.
-                        if self
+                    // Stored already; a per-metric dataset is optional in this mode, but
+                    // when one exists a failed write to it still rejects those points.
+                    if stored_in_metrics_store
+                        && !self
                             .datafusion
                             .is_writable(&TableReference::bare(metric.name.clone()))
-                        {
-                            rejected_data_points += self
-                                .ingest_metric(
-                                    &metric.name,
-                                    &data,
-                                    resource_attrs,
-                                    data_points_count,
-                                )
-                                .await;
-                        }
+                    {
                         continue;
                     }
-                    rejected_data_points += self
+                    if let Ok(rejected) = self
                         .ingest_metric(&metric.name, &data, resource_attrs, data_points_count)
-                        .await;
+                        .await
+                    {
+                        rejected_data_points += rejected;
+                        per_metric_write_stored |= rejected < data_points_count;
+                    } else {
+                        rejected_data_points += data_points_count;
+                        per_metric_write_failed = true;
+                    }
                 }
             }
         }
@@ -259,6 +261,17 @@ impl MetricsService for Service {
             // a duplicate is preferable to a silent gap in the all-metrics store.
             return Err(Status::unavailable(
                 "Failed to write to the OpenTelemetry metrics store; retry the export",
+            ));
+        }
+        if per_metric_write_failed
+            && !per_metric_write_stored
+            && store_outcome != StoreOutcome::Stored
+        {
+            // A dataset that could not take a valid batch is not the client's fault, and
+            // INVALID_ARGUMENT would make the exporter drop the batch. Retry only when the
+            // export stored nothing; otherwise the failed points are reported as rejected.
+            return Err(Status::unavailable(
+                "Failed to write OpenTelemetry metrics to a dataset; retry the export",
             ));
         }
         if total_data_points > 0 && rejected_data_points >= total_data_points {
@@ -292,6 +305,10 @@ enum StoreOutcome {
     Rejected(String),
 }
 
+/// A metric's batch was valid for its table but the write failed. The export is retryable if
+/// it stored nothing else, so a retry cannot duplicate rows.
+struct WriteFailed;
+
 /// Outcome of one attempt to build and write a metric's batch.
 enum MetricWriteOutcome {
     /// The batch was written. `rejected` counts data points the batch could not hold, such
@@ -299,6 +316,8 @@ enum MetricWriteOutcome {
     Written { rejected: u64 },
     /// Nothing was written; every data point of the metric is rejected.
     Rejected,
+    /// The batch matches the table but the write failed, for a reason other than the data.
+    Failed,
     /// The write was refused because the batch no longer matches the table: another export
     /// added a column between this batch being built and written. Nothing was inserted, so
     /// rebuilding and retrying is safe. `built_against` is the schema the rejected batch was
@@ -422,7 +441,8 @@ impl Service {
         StoreOutcome::Stored
     }
 
-    /// Ingests one metric of an export, returning how many of its data points were rejected.
+    /// Ingests one metric of an export, returning how many of its data points were rejected,
+    /// or [`WriteFailed`] when the write failed for a reason other than the data.
     ///
     /// A write rejected by the schema check is retried, because another export adding a
     /// column between this batch being built and written is a race, not bad data. Any number
@@ -436,28 +456,29 @@ impl Service {
         data: &Data,
         resource_attrs: &[KeyValue],
         data_points_count: u64,
-    ) -> u64 {
+    ) -> std::result::Result<u64, WriteFailed> {
         let mut previous_schema: Option<Schema> = None;
         for attempt in 1..=MAX_METRIC_WRITE_ATTEMPTS {
             match self
                 .try_write_metric(metric, data, resource_attrs, data_points_count)
                 .await
             {
-                MetricWriteOutcome::Written { rejected } => return rejected,
-                MetricWriteOutcome::Rejected => return data_points_count,
+                MetricWriteOutcome::Written { rejected } => return Ok(rejected),
+                MetricWriteOutcome::Rejected => return Ok(data_points_count),
+                MetricWriteOutcome::Failed => return Err(WriteFailed),
                 MetricWriteOutcome::SchemaMismatch { built_against } => {
                     if attempt > 1 && previous_schema == built_against {
                         // Same schema as the last attempt, so a rebuild changes nothing.
                         tracing::warn!(
                             "Failed to write OpenTelemetry data for metric {metric}: the batch no longer matches the table, so its data points were rejected"
                         );
-                        return data_points_count;
+                        return Ok(data_points_count);
                     }
                     if attempt == MAX_METRIC_WRITE_ATTEMPTS {
                         tracing::warn!(
                             "Failed to write OpenTelemetry data for metric {metric}: the table schema changed during every one of {MAX_METRIC_WRITE_ATTEMPTS} write attempts, so its data points were rejected"
                         );
-                        return data_points_count;
+                        return Ok(data_points_count);
                     }
                     previous_schema = built_against;
                     tracing::debug!(
@@ -466,7 +487,7 @@ impl Service {
                 }
             }
         }
-        data_points_count
+        Ok(data_points_count)
     }
 
     /// One attempt at ingesting a metric: build its batch against the stored schema, add any
@@ -588,10 +609,12 @@ impl Service {
                     built_against: existing_schema,
                 };
             }
-            // Warn, not debug: this drops data points, and the underlying error is the only
-            // explanation the operator gets.
+            // The batch was built for this table and passed its schema check, so the failure
+            // is the write's (dataset not loaded, storage unreachable, a writer that may not
+            // write yet), not the data's; no error type marks a cause the data could fix.
+            // Warn, not debug: the underlying error is the only explanation the operator gets.
             tracing::warn!("Failed to write OpenTelemetry data for metric {metric}: {e}");
-            return MetricWriteOutcome::Rejected;
+            return MetricWriteOutcome::Failed;
         }
         tracing::debug!(
             "OpenTelemetry export: wrote {batch_rows} data point(s) for metric {metric}"
@@ -3450,6 +3473,60 @@ mod tests {
         );
     }
 
+    /// A per-metric write that fails for a reason other than the data, such as storage that is
+    /// briefly unwritable, asks the exporter to retry when the export stored nothing.
+    /// `INVALID_ARGUMENT` would make it drop the batch.
+    #[tokio::test]
+    async fn failed_per_metric_write_asks_the_exporter_to_retry() {
+        let engine =
+            Arc::new(FakeQueryEngine::unregistered().failing_on(&["svc_requests", "svc_latency"]));
+        let service = build_metrics_service(Arc::clone(&engine) as Arc<dyn QueryEngine>, None);
+
+        let request = otlp_request(vec![
+            otlp_metric("svc_requests", Some(gauge(1.0))),
+            otlp_metric("svc_latency", Some(gauge(2.0))),
+            otlp_metric("gc_pause_seconds", Some(summary(3))),
+        ]);
+        let status = local_operator()
+            .scope(service.export(Request::new(request)))
+            .await
+            .expect_err("nothing was stored");
+
+        assert_eq!(
+            status.code(),
+            tonic::Code::Unavailable,
+            "a failed write is retryable, not an invalid export"
+        );
+        assert_eq!(engine.rows_written(), 0);
+    }
+
+    /// Once another metric of the export is written, a retry would write it twice into a table
+    /// with no key, so the failed metric's points are reported as rejected instead.
+    #[tokio::test]
+    async fn failed_per_metric_write_next_to_a_written_metric_is_rejected() {
+        let engine = Arc::new(FakeQueryEngine::unregistered().failing_on(&["svc_requests"]));
+        let service = build_metrics_service(Arc::clone(&engine) as Arc<dyn QueryEngine>, None);
+
+        let request = otlp_request(vec![
+            otlp_metric("svc_requests", Some(gauge(1.0))),
+            otlp_metric("other", Some(gauge(2.0))),
+        ]);
+        let response = local_operator()
+            .scope(service.export(Request::new(request)))
+            .await
+            .expect("a retry would duplicate the written metric")
+            .into_inner();
+
+        assert_eq!(engine.tables_written(), vec!["other".to_string()]);
+        assert_eq!(
+            response
+                .partial_success
+                .expect("the failed metric's point is rejected")
+                .rejected_data_points,
+            1
+        );
+    }
+
     /// A store dataset that is not writable is ignored, so per-metric routing decides.
     #[tokio::test]
     async fn unwritable_metrics_store_falls_back_to_per_metric_routing() {
@@ -4063,7 +4140,7 @@ mod tests {
             .scope(service.export(Request::new(request)))
             .await
             .expect_err("an export that lost every data point must fail");
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.code(), tonic::Code::Unavailable);
         assert_eq!(
             engine.write_calls(),
             1,
