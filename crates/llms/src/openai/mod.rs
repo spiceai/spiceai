@@ -779,6 +779,52 @@ mod allowed_tools_wire_tests {
 
         assert_eq!(sent["tool_choice"], tool_choice, "{sent}");
     }
+
+    /// OpenAI's API reference lists no `reasoning_content` on an assistant message, so the
+    /// reasoning a client sends back on an earlier turn does not reach the provider. The
+    /// message's text does.
+    #[tokio::test]
+    async fn an_earlier_turns_reasoning_does_not_reach_the_provider() {
+        let request: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-4o-mini",
+            "messages": [
+                { "role": "user", "content": "What is the capital of France?" },
+                {
+                    "role": "assistant",
+                    "content": "Paris.",
+                    "reasoning_content": "The user asks for a capital."
+                },
+                { "role": "user", "content": "And of Spain?" }
+            ]
+        }))
+        .expect("a request with an earlier turn's reasoning deserializes");
+
+        let (api_base, rx) = capture_one_request_body();
+        let client = new_openai_client_with_chat_backend(
+            "gpt-4o-mini".to_string(),
+            Some(&api_base),
+            Some("sk-test"),
+            None,
+            None,
+            None,
+            ChatBackend::ChatCompletions,
+        )
+        .expect("the client builds");
+        // The reply is not a chat completion, so this fails; the request it sent
+        // first is what the assertion reads.
+        let _ = tokio::time::timeout(Duration::from_secs(20), client.chat_request(request)).await;
+        let body = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the endpoint received a request");
+        let sent: serde_json::Value =
+            serde_json::from_slice(&body).expect("the request body is JSON");
+
+        assert_eq!(sent["messages"][1]["content"], "Paris.", "{sent}");
+        assert!(
+            !String::from_utf8_lossy(&body).contains("reasoning_content"),
+            "{sent}"
+        );
+    }
 }
 
 #[cfg(test)]

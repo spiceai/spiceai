@@ -1161,7 +1161,7 @@ dependencies = [
 [[package]]
 name = "async-openai"
 version = "0.32.0"
-source = "git+https://github.com/spiceai/async-openai?rev=e92cdef14c1e1c027f4e18cdbd5a957148462889#e92cdef14c1e1c027f4e18cdbd5a957148462889"
+source = "git+https://github.com/spiceai/async-openai?rev=5dba7b2819e0fda9df1215726fd814203abe0e06#5dba7b2819e0fda9df1215726fd814203abe0e06"
 dependencies = [
  "async-openai-macros",
  "base64 0.22.1",
@@ -1189,7 +1189,7 @@ dependencies = [
 [[package]]
 name = "async-openai-macros"
 version = "0.3.0"
-source = "git+https://github.com/spiceai/async-openai?rev=e92cdef14c1e1c027f4e18cdbd5a957148462889#e92cdef14c1e1c027f4e18cdbd5a957148462889"
+source = "git+https://github.com/spiceai/async-openai?rev=5dba7b2819e0fda9df1215726fd814203abe0e06#5dba7b2819e0fda9df1215726fd814203abe0e06"
 dependencies = [
  "proc-macro2",
  "quote",
