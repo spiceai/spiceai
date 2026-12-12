@@ -21,7 +21,14 @@ variants:
   # Files a commit removes stay for 20 seconds rather than an hour, so a
   # replica query can outlive them within the run. Both instances on one
   # location must agree on it.
-  a: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
+  a:
+    env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' }
+    # A writes each change to `orders` as a data file, so while it writes
+    # `orders` it retires and reclaims files within the run. B keeps the
+    # default, under which changes stay inline in the dataset's log until
+    # hundreds wait there: once it takes `orders` over, it writes inline
+    # changes and deletions over A's files, and A reads them as a replica.
+    datasets: { orders: { acceleration: { params: { cayenne_inline_flush_max_segments: '1' } } } }
   b: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
 
 spicepod:
@@ -139,9 +146,7 @@ steps:
     only: b
   - stop-background: { id: churn }
     only: a
-  # A reclaimed files while B's scan was held. Expected to fail until #17095:
-  # with file CDC durability, the only mode in the state location, A reclaims
-  # none within the minute.
+  # A reclaimed files while B's scan was held.
   - wait-metric: { name: cayenne_maintenance_reclaimed_files_total, labels: { table: orders, op: retired_dir_sweep }, above: 0, timeout: 60s }
     only: a
   - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
