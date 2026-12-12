@@ -69,8 +69,8 @@ pub mod planning;
 pub mod store;
 pub use catalog::MetadataSchema;
 pub use planning::{
-    CayenneOptimizerRules, EnginePhysicalCodec, LocalMergePlanInput, OptimizerConfigSettings,
-    TableProviderPredicate,
+    AccelerationRead, AccelerationReadLookup, CayenneOptimizerRules, EnginePhysicalCodec,
+    LocalMergePlanInput, OptimizerConfigSettings, TableProviderPredicate,
 };
 pub use store::{AcceleratedStore, EngineTransaction, StagedAppend, TransactionCommitError};
 
@@ -632,12 +632,6 @@ pub trait DataAccelerator: Send + Sync {
     /// engine table, including ones created later through DDL.
     fn install_budgets(&self, budgets: &EngineBudgets);
 
-    /// The engine's default inline limits, in bytes, as
-    /// `(inline_max_bytes, inline_max_buffer_bytes)`: the largest serialized
-    /// entry kept inline, and the most memory one inline write stream may
-    /// buffer.
-    fn inline_buffer_defaults(&self) -> (u64, u64);
-
     /// The Tokio runtime (and optional `DataFusion` runtime environment) the
     /// engine's background maintenance runs on.
     fn set_compaction_runtime(&self, handle: tokio::runtime::Handle, env: Option<Arc<RuntimeEnv>>);
@@ -692,12 +686,17 @@ pub trait DataAccelerator: Send + Sync {
         on_keys: &[(String, String)],
         assignment_sql: &[(String, String)],
     ) -> datafusion::error::Result<LocalMergePlanInput>;
+    /// Adds the engine's logical rules to `rules`. `is_engine_table` tells a
+    /// rule whether a scan reads one of the engine's tables, and
+    /// `acceleration_read` finds the accelerated table a scan reads through,
+    /// whose acceleration a rule may then plan against directly.
     fn install_logical_rules(
         &self,
         rules: &mut Vec<Arc<dyn datafusion::optimizer::OptimizerRule + Send + Sync>>,
         flags: CayenneOptimizerRules,
         cte: spicepod::component::runtime::CteMaterialization,
         is_engine_table: TableProviderPredicate,
+        acceleration_read: AccelerationReadLookup,
     );
     fn install_physical_rules(
         &self,
@@ -709,6 +708,14 @@ pub trait DataAccelerator: Send + Sync {
         &self,
     ) -> Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>>;
     fn physical_codec(&self) -> Arc<dyn EnginePhysicalCodec>;
+
+    /// Starts, off the async runtime, the CPU work an append of `batches` to
+    /// one of the engine's tables does inside that table's serialized write, so
+    /// the append finds it done while it waits its turn. The append matches
+    /// the work by the batches' buffers: one handed other batches, or that
+    /// takes another write path, does the work itself and leaves this unused.
+    /// An engine with no such work does nothing.
+    fn prepare_append(&self, batches: &[arrow::array::RecordBatch]);
 
     /// Starts a multi-statement transaction over this engine's tables.
     fn begin_transaction(&self) -> Arc<dyn EngineTransaction>;
@@ -909,7 +916,9 @@ pub trait DataAccelerator: Send + Sync {
     ///
     /// `unset_refresh_mode` is what an absent `refresh_mode` resolves to for the source's
     /// connector, which the caller resolves because only it knows the `from:` value (see
-    /// `runtime_acceleration::acceleration::unset_refresh_mode_for_connector`).
+    /// `runtime_acceleration::acceleration::unset_refresh_mode_for_connector`), and
+    /// `connector` is that connector's name (`sink`, `postgres`, …), or `None` for an
+    /// acceleration with no `from:` of its own (a catalog's).
     ///
     /// Asked of the engine rather than recomputed by the runtime so the budget cannot
     /// disagree with the tables it is budgeting for: the same classification configures
@@ -918,6 +927,7 @@ pub trait DataAccelerator: Send + Sync {
         &self,
         _acceleration: &spicepod::acceleration::Acceleration,
         _unset_refresh_mode: runtime_acceleration::acceleration::RefreshMode,
+        _connector: Option<&str>,
     ) -> Option<SpicepodWriteProfile> {
         None
     }
@@ -1568,6 +1578,12 @@ pub struct SpicepodWriteProfile {
     /// Small writes are inlined rather than written straight through, which needs a write
     /// buffer sized per table.
     pub inlines_small_writes: bool,
+    /// The largest inline entry, in serialized bytes, the engine admits when no param
+    /// sets it; 0 when it inlines nothing.
+    pub inline_max_bytes: usize,
+    /// The most bytes the engine buffers while deciding whether to inline a write, when no
+    /// param sets it; 0 when it inlines nothing.
+    pub inline_max_buffer_bytes: usize,
 }
 
 #[cfg(test)]

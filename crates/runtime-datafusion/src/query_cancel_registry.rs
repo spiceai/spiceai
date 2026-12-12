@@ -26,7 +26,10 @@ limitations under the License.
 //! cancellation token plus lightweight metadata to support listing.
 
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -34,6 +37,21 @@ use dashmap::DashMap;
 use runtime_request_context::Protocol;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+/// Queries registered in any [`QueryCancelRegistry`] of this process: each
+/// [`ActiveQueryGuard`] counts one from its creation to its drop.
+static ACTIVE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+
+/// The number of queries this process has started and not yet finished, across
+/// every [`QueryCancelRegistry`]. A query counts from the moment it is received,
+/// before it waits for a query runtime worker, until its results are dropped.
+///
+/// Work that would give its worker to other queries (a long scan's time slice)
+/// reads it to do so only when another query is there to take the worker.
+#[must_use]
+pub fn active_query_count() -> usize {
+    ACTIVE_QUERIES.load(Ordering::Relaxed)
+}
 
 const SQL_PREVIEW_MAX_CHARS: usize = 100;
 const SQL_PREVIEW_ELLIPSIS: &str = "...";
@@ -104,6 +122,7 @@ impl QueryCancelRegistry {
                 token,
             },
         );
+        ACTIVE_QUERIES.fetch_add(1, Ordering::Relaxed);
         ActiveQueryGuard {
             registry: Arc::clone(self),
             query_id,
@@ -230,6 +249,7 @@ impl ActiveQueryGuard {
 impl Drop for ActiveQueryGuard {
     fn drop(&mut self) {
         self.registry.remove(self.query_id);
+        ACTIVE_QUERIES.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

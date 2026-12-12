@@ -453,10 +453,17 @@ pub struct AppendGrouping {
     /// The columns the accelerator keeps one row per value of; empty when it
     /// keeps every row. No two appends written together share a value of them.
     pub key: Arc<[String]>,
-    /// Every column the accelerator may refuse a null in, `key` among them. An
-    /// append with a null in one is written alone: in a group, the accelerator
-    /// refusing it would fail every member.
+    /// Every column the accelerator may refuse a null in although its schema
+    /// allows one: the columns of `key`, and of the other keys it may resolve.
+    /// An append with a null in one is written alone: in a group, the
+    /// accelerator refusing it would fail every member.
     pub non_null: Arc<[String]>,
+    /// The partition key the accelerator computes for every row it writes,
+    /// one expression per `partition_by` entry; empty when it is not
+    /// partitioned. An append whose rows one of them fails on, as a cast of a
+    /// value that does not convert does, is written alone: in a group, the
+    /// write failing on it would fail every member.
+    pub partition_key: Arc<[datafusion::logical_expr::Expr]>,
 }
 
 impl std::fmt::Debug for AcceleratedTable {
@@ -2956,6 +2963,26 @@ impl AcceleratedTable {
                 metadata,
             )),
         }
+    }
+}
+
+/// A scan of an accelerated table reads its acceleration in its place while the
+/// acceleration has loaded, is not a cache, and answers an empty result itself;
+/// while it reads the source (before the first load, on a scheduler) or may fall
+/// back to it, it does not.
+impl data_accelerator_api::AccelerationRead for AcceleratedTable {
+    fn acceleration_read_in_place(&self) -> Option<&Arc<dyn TableProvider>> {
+        if self.refresh_mode == RefreshMode::Caching
+            || !matches!(self.zero_results_action, ZeroResultsAction::ReturnEmpty)
+            || self.scan_readiness() != ScanReadiness::Accelerated
+        {
+            return None;
+        }
+        Some(&self.accelerator)
+    }
+
+    fn scan_output_schema(&self, projection: &[usize]) -> SchemaRef {
+        AcceleratedTable::scan_output_schema(self, Some(&projection.to_vec()))
     }
 }
 

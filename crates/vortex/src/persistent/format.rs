@@ -317,11 +317,20 @@ pub struct WriteShardConfig {
     /// `write_concurrency`, is the write's encode fan-out, and the shard key
     /// does not apply.
     pub partition_by: Vec<datafusion_expr::Expr>,
-    /// Most partition files a write keeps open or finishing at once: its
-    /// concurrent encoders, which bound its encode and upload buffers. A caller
-    /// that budgets encoders across writes sets it to the encoders this write
-    /// was granted. At least 1; read only with `partition_by`.
+    /// Most partition files a write keeps open or finishing at once with the
+    /// encoders it starts with, which bound its encode and upload buffers. A
+    /// caller that budgets encoders across writes sets it to the encoders this
+    /// write was granted. At least 1; read only with `partition_by`.
     pub max_open_partition_files: usize,
+    /// Most partition files a write keeps open or finishing at once in all,
+    /// counting one more for each encoder it takes from `partition_encoders`
+    /// for a key that arrives when the files it started with are all open.
+    /// Read only with `partition_by` and `partition_encoders`.
+    pub max_partition_encoders: usize,
+    /// Where a write split by partition key takes encoders beyond the files it
+    /// starts with (see [`crate::PartitionEncoders`]). `None` takes
+    /// none. Read only with `partition_by`.
+    pub partition_encoders: Option<Arc<dyn super::sink::PartitionEncoders>>,
     /// Most bytes of rows a write holds in memory, reserved from its memory
     /// pool, for keys that arrive when `max_open_partition_files` are open, so a
     /// write that interleaves more keys than that still writes each key in
@@ -565,6 +574,54 @@ impl VortexFormat {
     #[must_use]
     pub fn options(&self) -> &VortexTableOptions {
         &self.opts
+    }
+
+    /// The footer of the Vortex file `object`: the one `DataFusion`'s file
+    /// metadata cache in `runtime_env` holds for it when that entry is valid for
+    /// `object`, else read from the file in `store`. A footer read here is not
+    /// put in the cache: the caller reads a fact from it, and whether a scan
+    /// keeps a footer is the scan's own decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be opened.
+    pub async fn file_footer(
+        &self,
+        runtime_env: &RuntimeEnv,
+        store: &Arc<dyn ObjectStore>,
+        object: &ObjectMeta,
+    ) -> DFResult<Footer> {
+        if let Some(entry) = runtime_env
+            .cache_manager
+            .get_file_metadata_cache()
+            .get(&object.location)
+            && entry.is_valid_for(object)
+            && let Some(cached) = entry
+                .file_metadata
+                .as_any()
+                .downcast_ref::<CachedVortexMetadata>()
+        {
+            return Ok(cached.footer().clone());
+        }
+        let reader = Arc::new(ObjectStoreReadAt::new(
+            Arc::clone(store),
+            object.location.clone(),
+            self.session.handle(),
+        ));
+        let file = self
+            .session
+            .open_options()
+            .with_initial_read_size(self.opts.footer_initial_read_size_bytes)
+            .with_file_size(object.size)
+            .open_read(reader)
+            .await
+            .map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "Failed to open Vortex file {}: {e}",
+                    object.location
+                ))
+            })?;
+        Ok(file.footer().clone())
     }
 
     /// Invalidates every cached artifact Vortex holds for the exact object-store
@@ -959,9 +1016,12 @@ impl VortexFormat {
                     })
                 })
                 .collect::<DFResult<Vec<_>>>()?;
+            let max_open_files = write_shard.max_open_partition_files.max(1);
             return Ok(ShardSpec::Partitioned {
                 exprs,
-                max_open_files: write_shard.max_open_partition_files.max(1),
+                max_open_files,
+                max_encoders: write_shard.max_partition_encoders.max(max_open_files),
+                encoders: write_shard.partition_encoders.clone(),
                 max_buffered_bytes: write_shard.max_buffered_partition_bytes,
             });
         }
@@ -1376,7 +1436,7 @@ pub fn file_with_footer_bounds_for_pruning(file: &PartitionedFile) -> Partitione
 /// payload. Decimal bounds also use the column's Arrow storage width: Vortex
 /// chooses their width from precision, independently of the Arrow field's width.
 /// A value that cannot carry the column's type is reported as no bound.
-fn stat_bound_to_df(
+pub(crate) fn stat_bound_to_df(
     stat: Stat,
     value: stats::Precision<VortexScalarValue>,
     stats_dtype: &DType,
@@ -2350,8 +2410,12 @@ mod tests {
             ShardSpec::Partitioned {
                 exprs,
                 max_open_files,
+                max_encoders,
+                encoders,
                 max_buffered_bytes: _,
             } => {
+                assert_eq!(max_encoders, 1, "no more files than it starts with");
+                assert!(encoders.is_none(), "no encoders to take");
                 assert_eq!(exprs.len(), 1);
                 assert_eq!(exprs[0].to_string(), "tenant@1");
                 assert_eq!(max_open_files, 1, "the bound is at least one file");

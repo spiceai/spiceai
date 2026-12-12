@@ -603,6 +603,18 @@ impl CayenneTableProvider {
             ));
         }
 
+        // Rows whose partition key cannot be computed are never kept inline (see
+        // `try_inline_batches_with_inlined_deletions`): the overwrite writes them
+        // to files, where computing the key fails it.
+        if !self
+            .partition_keys_compute(buffer.batches(), buffer.total_rows())
+            .await
+        {
+            return Ok(OverwriteAdmission::Fallback(
+                buffer.into_chained_stream(stream),
+            ));
+        }
+
         let ipc_bytes = serialize_batches_to_ipc(buffer.batches())
             .map_err(|e| super::Error::Arrow { source: e })?;
         if ipc_bytes.len() > inline_max_bytes {
@@ -1343,9 +1355,10 @@ impl vortex_datafusion::VortexWriteObserver for FileStatsObserver {
         size: u64,
         footer: &vortex::file::Footer,
         partition: Option<&[datafusion::scalar::ScalarValue]>,
+        digest: Option<u128>,
     ) {
         if let Some(inner) = &self.inner {
-            inner.file_written(file_path, size, footer, partition);
+            inner.file_written(file_path, size, footer, partition, digest);
         }
     }
 

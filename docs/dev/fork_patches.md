@@ -445,6 +445,8 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | `approx_percentile_cont` and `approx_median` sort each batch with a radix sort where one can pay (`tdigest::sort_total_order`; spiceai/datafusion#325) | Each batch update falls back to the comparison sort | silent (perf) | **GAP** — a perf-only row; in the fork, the comparison-sort reference test checks the answers match |
 | `GroupValuesColumn`'s `EmitTo::First` keeps every remaining group findable (fork fix for apache/datafusion#25233, which upstream has not fixed; spiceai/datafusion#325) | Compacting the collision lists after an emit can overwrite a list not yet visited, so two keys claim one group and later rows are aggregated into the wrong group | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::group_values_column_keeps_every_group_after_emitting_its_first_groups`; in the fork, `emit_first_keeps_groups_that_share_a_hash` |
 | Statistics through a cast that only changes dictionary encoding keep NULL and distinct counts, bounds and a byte-size estimate, exact only where the keys index every value; projection statistics recognise a lossless cast by the input schema (backport of apache/datafusion#25517, in `56.0.0`; spiceai/datafusion#325) | Losing all of it drops a column's statistics at such a cast, so plans that read them get worse. Losing only the exactness restriction would let an exact statistic answer a `COUNT` over a cast that runs out of keys | silent (perf) | **GAP** — a perf-only row; see [Open gaps](#open-gaps) |
+| `HashTableAllocExt::insert_accounted` is `#[inline]` (spiceai/datafusion#325; not upstream) | Whether it inlines into the group-by hash tables that call it once per new group (`ArrowBytesMap::insert_if_new` for `GroupValuesBytes` and `GroupValuesBytesView`, `GroupValuesRows::intern`) depends again on how `datafusion-physical-plan` is split into codegen units: a release `spiced` at fork `27290ffca` called it out of line from all of those, where one at `1fbad07b10` inlined it, so a single-column string `GROUP BY` makes a call per new group: the same rows at more CPU | silent (perf) | **GAP** — performance only, see [Open gaps](#open-gaps): the symbol table of a release `spiced` (`nm -C` lists no `insert_accounted` instantiated for `ArrowBytesMap` or `ArrowBytesViewMap`) and ClickBench q13 |
+| `GroupValuesPacked::intern` inserts a new group through `insert_group`, which is `#[cold]` and `#[inline(never)]` (spiceai/datafusion#325; not upstream) | With `insert_accounted` `#[inline]` (row above), the insert and its table growth inline into the per-row lookup loop, which grows (`GroupValuesPacked<u64>::intern` 484 → 820 bytes) and runs slower for every row that finds its group, so a packed `GROUP BY` of few groups over many rows costs more CPU: the same rows at more CPU | silent (perf) | **GAP** — performance only, see [Open gaps](#open-gaps): the symbol table (an out-of-line `insert_group` instantiated for the packed keys) and the `status by path` query of `crates/cayenne/benches/json_key_logs_queries.rs` |
 | A spilling `RepartitionExec` whose spill pool holds two open files reads whichever file has the next batch (`SpillPoolReader` in `physical-plan/src/spill/spill_pool.rs`; backport of apache/datafusion#24891; spiceai/datafusion#326) | When two input tasks spill to one output partition at once, the reader waits on the oldest file for a batch that sits in the newer one, and the writers wait for the reader: the query or Cayenne compaction pass never finishes and returns no error, and the refreshes queued behind a compaction pass stop with it | silent (hang) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_spilling_repartition_finishes_when_two_inputs_spill_at_once`; in the fork, `memory_limit::repartition_mem_limit` and `spill_pool.rs`'s scenario fuzzer |
 
 ## arrow-rs
@@ -1047,7 +1049,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**81 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**83 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1247,7 +1249,13 @@ without becoming a flaky timing test:
     with one `EmitTo::All` (spiceai/datafusion#277; its partial half is upstream from
     `55.3.0`), whose loss shows as TPC-DS Q78's runtime (`emitting_time`);
     `datafusion`'s GROUP BY on dictionary keys, `approx_percentile_cont`'s radix sort, and the
-    statistics kept through a cast that only changes dictionary encoding (spiceai/datafusion#325).
+    statistics kept through a cast that only changes dictionary encoding (spiceai/datafusion#325);
+    `datafusion`'s `#[inline]` on `HashTableAllocExt::insert_accounted`, whose loss shows in
+    a release `spiced`'s symbol table and as more aggregation CPU on a string `GROUP BY` of many
+    groups (ClickBench q13), and its packed group values' new-group insert kept out of the lookup
+    loop, whose loss shows in the symbol table and as more CPU on a packed `GROUP BY` of few groups
+    (the `status by path` query of `crates/cayenne/benches/json_key_logs_queries.rs`;
+    spiceai/datafusion#325).
 
 **Unoptimised builds only.** No query answers anything differently; what is lost
 is stack headroom in a debug build (release builds were not measured):

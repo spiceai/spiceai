@@ -638,6 +638,16 @@ async fn execute_merge(
     // would fail, leaving permanently missing rows.
     let matched_keys = validate_no_duplicate_target_keys(&normalized_batches, &target_key_columns)?;
 
+    // For the same reason, a replacement row whose partition key cannot be
+    // computed is refused before any mutation: the insert would refuse it only
+    // after the delete had committed.
+    if let Some(table) = target_provider.downcast_ref::<CayenneTableProvider>() {
+        table
+            .check_partition_key_computes(&normalized_batches)
+            .await
+            .map_err(DataFusionError::from)?;
+    }
+
     let legs = async {
         // Step 3+4: Delete matched rows from the target.
         //

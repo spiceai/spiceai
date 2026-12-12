@@ -112,7 +112,7 @@ impl PreparableUpdate for CayenneUpdateExec {
     async fn prepare(&self, context: Arc<TaskContext>) -> Result<(), DataFusionError> {
         // Validate only. The next execution rematerializes under `write_lock`
         // so a partitioned prepare-then-apply does not write a stale capture.
-        materialize_from_logical(
+        let rows = materialize_from_logical(
             &self.logical_plan,
             &self.session_state,
             &self.table,
@@ -120,6 +120,12 @@ impl PreparableUpdate for CayenneUpdateExec {
             context,
         )
         .await?;
+        // A row whose partition key cannot be computed refuses the statement
+        // here, before any table it updates is written.
+        self.table
+            .check_partition_key_computes(&rows)
+            .await
+            .map_err(DataFusionError::from)?;
         Ok(())
     }
 }
@@ -264,6 +270,14 @@ async fn apply_update(
     // what the deletion sink newly tombstoned, which misses a key an earlier
     // UPDATE already re-inserted.
     let matched: u64 = rows.iter().map(|b| b.num_rows() as u64).sum();
+    // A replacement row whose partition key cannot be computed is refused
+    // before the rows it replaces are deleted: the insert leg would refuse it
+    // only after the delete leg had committed, and the statement would have
+    // removed rows without storing their replacements.
+    table
+        .check_partition_key_computes(&rows)
+        .await
+        .map_err(DataFusionError::from)?;
     let provider: Arc<dyn TableProvider> = Arc::new(table.clone_for_write());
     let target_schema = provider.schema();
 

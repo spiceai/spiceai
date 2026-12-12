@@ -241,7 +241,8 @@ fn is_overflow_error(e: &ArrowError) -> bool {
 /// declared over one storage layout, nullability included, so [`relabel_array_data`] refuses a
 /// storage change beneath a kept label. Such a pair keeps its cast path, which converts the
 /// values rather than republishing them under a label their storage no longer satisfies.
-fn is_nullability_relaxing_relabel(source: &DataType, target: &DataType) -> bool {
+#[must_use]
+pub fn is_nullability_relaxing_relabel(source: &DataType, target: &DataType) -> bool {
     match (source, target) {
         (DataType::List(source_item), DataType::List(target_item))
         | (DataType::LargeList(source_item), DataType::LargeList(target_item))

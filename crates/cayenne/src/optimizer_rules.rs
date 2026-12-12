@@ -246,6 +246,66 @@ impl std::fmt::Debug for CayenneDynamicFilterSharing {
     }
 }
 
+/// Lets a partial aggregate over a Cayenne table take the partial states of
+/// data files it aggregated in earlier runs from the table's per-file aggregate
+/// cache, and aggregate only the files that changed: new files, the file a
+/// moving time window cuts through, and the unflushed in-memory rows. Wraps
+/// each such partial `AggregateExec` in a `CayenneFileAggregateExec`; see
+/// `crate::provider::file_aggregate_cache` for what is cached and why the
+/// answer is exact.
+#[derive(Default)]
+pub struct CayenneFileAggregateCacheRewriter;
+
+impl CayenneFileAggregateCacheRewriter {
+    /// Create a new `CayenneFileAggregateCacheRewriter` optimizer rule.
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl std::fmt::Debug for CayenneFileAggregateCacheRewriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CayenneFileAggregateCacheRewriter").finish()
+    }
+}
+
+impl PhysicalOptimizerRule for CayenneFileAggregateCacheRewriter {
+    fn name(&self) -> &'static str {
+        "CayenneFileAggregateCacheRewriter"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+        plan.transform_down(|node| {
+            // Already wrapped: never wrap the aggregate beneath again.
+            if node.is::<crate::provider::file_aggregate_exec::CayenneFileAggregateExec>() {
+                return Ok(Transformed::new(
+                    node,
+                    false,
+                    datafusion::common::tree_node::TreeNodeRecursion::Jump,
+                ));
+            }
+            match crate::provider::file_aggregate_exec::wrap_partial_aggregate(&node) {
+                Some(wrapped) => Ok(Transformed::new(
+                    wrapped,
+                    true,
+                    datafusion::common::tree_node::TreeNodeRecursion::Jump,
+                )),
+                None => Ok(Transformed::no(node)),
+            }
+        })
+        .data()
+    }
+}
+
 /// Rewrites large Cayenne hash joins to sort-merge joins when the build side is
 /// large enough to risk exhausting the query memory pool.
 ///
