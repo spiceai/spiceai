@@ -131,8 +131,8 @@ steps:
     eventually: 60s
     only: b
 
-  # A query on B plans its scan of `orders` from a head confirmed when it
-  # starts, then waits a minute for `slow` before it reads a file. Meanwhile A
+  # A query on B plans its scan of `orders` from a head confirmed within a
+  # second of its start, then waits a minute for `slow` before it reads a file. Meanwhile A
   # applies a change every second, compacts the files B's scan captured and,
   # 20 seconds later, deletes them. B's scan stops at the retention with an
   # error naming it, rather than read a deleted file.

@@ -46,6 +46,13 @@ pub fn session_context() -> SessionContext {
     SessionContext::new_with_config(session_config())
 }
 
+/// Session config extension asking each accelerated scan for its table as it is
+/// now, not a view cached across later writes or reused within a lag. The
+/// runtime sets it for a write statement, so a write is never made from state
+/// older than a commit acknowledged before it started.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CurrentScanView;
+
 /// Why a write did not keep a row it received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupersededReason {

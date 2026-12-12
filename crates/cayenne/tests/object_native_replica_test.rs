@@ -635,8 +635,8 @@ async fn concurrent_replica_queries_share_one_head_read_sent_after_they_start() 
 }
 
 /// A writer and a replica of an unkeyed table with rows 1..=100, the replica's
-/// table built with `reuse`, serving views up to `lag` old (`None`: the
-/// default), its requests recorded.
+/// table built with `reuse` and serving views up to `lag` old (`None`: the
+/// builder's default), its requests recorded.
 async fn writer_and_replica_with(
     reuse: ScanViewReuse,
     lag: Option<std::time::Duration>,
@@ -668,16 +668,13 @@ async fn writer_and_replica_with(
     a.insert(1, 100).await.expect("A writes 1..=100");
 
     let (b, _) = Instance::open(&replica_store, Access::Replica).await;
-    let table = Arc::new(
-        b.builder(&replica_store, &data_url)
-            .with_scan_view_reuse(reuse)
-            .open(TABLE)
-            .await
-            .expect("open the table on B"),
-    );
+    let mut builder = b
+        .builder(&replica_store, &data_url)
+        .with_scan_view_reuse(reuse);
     if let Some(lag) = lag {
-        table.set_replica_view_lag(lag);
+        builder = builder.with_replica_view_lag(lag);
     }
+    let table = Arc::new(builder.open(TABLE).await.expect("open the table on B"));
     b.ctx
         .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register");
@@ -696,7 +693,9 @@ fn head_polls(requests: &FaultStore, from: usize) -> usize {
 
 /// A replica's query serves its cached view for the replica's lag without
 /// reading the location, so a commit made meanwhile shows only once the view
-/// is older than the lag and a query confirms the head again.
+/// is older than the lag and a query confirms the head again. The lag applies
+/// whatever the table's own reuse mode: here a `full` dataset's
+/// (`UntilInvalidated`), which a commit on its writer would invalidate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_serves_its_view_for_its_lag_then_confirms_the_head() {
     let lag = std::time::Duration::from_secs(2);
@@ -777,31 +776,40 @@ async fn a_replica_refreshes_its_view_in_the_background_while_queried() {
     assert_eq!(head_polls(&requests, before), 0, "and reads nothing itself");
 }
 
-/// A replica is strict by default, whatever view lag the table allows its
-/// writer: a query serves every commit acknowledged before it started.
+/// A replica built without a view lag, or with a zero one
+/// (`CAYENNE_SCAN_VIEW_FRESHNESS_MS=0`), is strict whatever view lag the table
+/// allows its writer: a query serves every commit acknowledged before it
+/// started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replica_serves_every_commit_acknowledged_before_a_query_by_default() {
-    for reuse in [
-        ScanViewReuse::UntilInvalidated,
-        ScanViewReuse::WithinLag(std::time::Duration::from_secs(3_600)),
+async fn a_replica_with_no_view_lag_serves_every_commit_acknowledged_before_a_query() {
+    for (reuse, lag) in [
+        (ScanViewReuse::UntilInvalidated, None),
+        (
+            ScanViewReuse::WithinLag(std::time::Duration::from_secs(3_600)),
+            None,
+        ),
+        (
+            ScanViewReuse::UntilInvalidated,
+            Some(std::time::Duration::ZERO),
+        ),
     ] {
-        let (a, b, _table, requests) = writer_and_replica_with(reuse, None).await;
+        let (a, b, _table, requests) = writer_and_replica_with(reuse, lag).await;
         assert_eq!(
             b.count_and_sum().await,
             expected(1..=100),
-            "{reuse:?}: B before"
+            "{reuse:?}, lag {lag:?}: B before"
         );
         a.insert(101, 200).await.expect("A writes 101..=200");
         let from = requests.log().len();
         assert_eq!(
             b.count_and_sum().await,
             expected(1..=200),
-            "{reuse:?}: B's next query returns A's commit"
+            "{reuse:?}, lag {lag:?}: B's next query returns A's commit"
         );
         assert_eq!(
             head_polls(&requests, from),
             1,
-            "{reuse:?}: after one read of the head"
+            "{reuse:?}, lag {lag:?}: after one read of the head"
         );
     }
 }
