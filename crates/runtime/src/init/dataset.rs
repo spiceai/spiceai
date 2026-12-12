@@ -1287,7 +1287,15 @@ impl Runtime {
         // of any throttling. The permit is held ONLY around init and dropped before
         // `load_dataset` (which acquires its own permit) -- holding both at once
         // would deadlock once `dataset_load_parallelism` tasks each await a second.
-        let bootstrap_status = {
+        // Registered before the permit is awaited, so a catalog that retires the
+        // table while this load is still queued or initializing stops it here
+        // (`DatasetLoads::supersede`), rather than finding no load to stop and
+        // having this one register the dataset after it was unloaded.
+        let load = self.dataset_loads.begin(&ds.name);
+        let initialize = async {
+            // Held through initialization, so a supersede waits for an
+            // initialization under way to finish or be dropped.
+            let _attempt = load.start_attempt().await?;
             let Ok(_init_permit) = self.dataset_load_semaphore.acquire().await else {
                 unreachable!("Semaphore is never closed.");
             };
@@ -1299,14 +1307,11 @@ impl Runtime {
                 Some(Ok(status)) => {
                     self.status
                         .update_dataset(&ds.name, status::ComponentStatus::Initializing);
-                    status
+                    Some(status)
                 }
                 // Error already logged in initialize_datasets_accelerators. The
                 // table keeps its error status while its load task retries.
-                Some(Err(err)) => match self.retried_initialization(&ds, &err) {
-                    Some(bootstrap) => bootstrap,
-                    None => return,
-                },
+                Some(Err(err)) => self.retried_initialization(&ds, &err),
                 None => {
                     let message = format!(
                         "Dataset {} missing from accelerator initialization results",
@@ -1317,14 +1322,58 @@ impl Runtime {
                         &ds.name,
                         status::ComponentStatus::error_with_message(message),
                     );
-                    return;
+                    None
                 }
             }
         };
+        let bootstrap_status = tokio::select! {
+            status = initialize => status,
+            () = load.superseded() => None,
+        };
+        let Some(bootstrap_status) = bootstrap_status else {
+            return;
+        };
 
         let semaphore = Arc::clone(&self.dataset_load_semaphore);
-        let load = self.dataset_loads.begin(&ds.name);
         self.load_dataset(ds, bootstrap_status, semaphore, load)
+            .await;
+    }
+
+    /// Unloads a dataset [`Self::load_synthesized_dataset`] loaded, because the
+    /// catalog that synthesized it no longer has its source table: stops a load
+    /// still retrying, then unregisters the dataset, which stops its refresh and
+    /// change capture.
+    ///
+    /// Returns once nothing of the dataset is running, so the catalog can load a
+    /// table created again under the same name without the two overlapping.
+    ///
+    /// `installed` is whether the dataset finished loading and was installed in
+    /// its catalog, which is where it is served from instead of the default
+    /// catalog.
+    #[cfg(feature = "postgres")]
+    pub(crate) async fn unload_synthesized_dataset(
+        self: Arc<Self>,
+        name: &TableReference,
+        installed: bool,
+    ) {
+        // A load still retrying would otherwise register the dataset after it is
+        // removed below.
+        self.dataset_loads.supersede(name).await;
+        // Its change source then releases what it holds for the dataset rather
+        // than waiting for it to rejoin (see `data_components::cdc::retire_dataset`).
+        data_components::cdc::retire_dataset(&name.to_string());
+        let ds = self.synthesized_datasets.write().remove(name);
+        self.status
+            .update_dataset(name, status::ComponentStatus::Disabled);
+        let acceleration = ds.as_ref().and_then(|ds| ds.acceleration.as_ref());
+        Arc::clone(&self)
+            .remove_registered_dataset(
+                name.clone(),
+                acceleration,
+                CacheInvalidation::Unload,
+                &BootstrapStatus::None.into(),
+                installed,
+            )
             .await;
     }
 
@@ -2011,6 +2060,24 @@ impl Runtime {
         bootstrap: &AcceleratorBootstrap,
     ) -> bool {
         let was_registered = self.df.table_exists(&ds_name);
+        self.remove_registered_dataset(ds_name, ds_acceleration, cause, bootstrap, was_registered)
+            .await
+    }
+
+    /// [`Self::remove_dataset_with_bootstrap`] for a dataset the caller knows was
+    /// or was not registered: a dataset installed through a
+    /// [`DatasetPlacement`](crate::datafusion::DatasetPlacement) is served from
+    /// its placement rather than the default catalog, where
+    /// [`DataFusion::table_exists`](crate::datafusion::DataFusion::table_exists)
+    /// looks.
+    async fn remove_registered_dataset(
+        self: Arc<Self>,
+        ds_name: TableReference,
+        ds_acceleration: Option<&Acceleration>,
+        cause: CacheInvalidation,
+        bootstrap: &AcceleratorBootstrap,
+        was_registered: bool,
+    ) -> bool {
         if was_registered && let Some(datasets_health_monitor) = &self.datasets_health_monitor {
             datasets_health_monitor
                 .deregister_dataset(&ds_name.to_string())
