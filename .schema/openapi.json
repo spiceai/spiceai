@@ -546,6 +546,9 @@
           "404": {
             "description": "Dataset not registered for CDC ingest"
           },
+          "409": {
+            "description": "Another instance writes the dataset; send the push to it"
+          },
           "501": {
             "description": "CDC ingest requires the debezium feature in this build"
           },
@@ -665,6 +668,17 @@
               }
             }
           },
+          "400": {
+            "description": "The request has more than 2048 inputs",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "`input` has 2049 items, and a request may embed at most 2048. Split the input across requests."
+              }
+            }
+          },
           "404": {
             "description": "Model not found",
             "content": {
@@ -755,13 +769,13 @@
           "mcp"
         ],
         "summary": "Open an MCP server-to-client SSE stream",
-        "description": "Legacy-era only (`2025-11-25` and earlier). Open a long-lived server-to-client SSE stream for an MCP session created via `POST /v1/mcp`. `2026-07-28` clients do not use GET; they POST `subscriptions/listen` instead. The `Mcp-Session-Id` header must identify an existing legacy session.",
+        "description": "Legacy-era only (`2025-11-25` and earlier). Open a long-lived server-to-client SSE stream for an MCP session created via `POST /v1/mcp`. `2026-07-28` clients do not use GET; they POST `subscriptions/listen` instead. The `Mcp-Session-Id` header must identify an existing legacy session that the caller's principal created.",
         "operationId": "mcp_stream",
         "parameters": [
           {
             "name": "Mcp-Session-Id",
             "in": "header",
-            "description": "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session. Ignored for `2026-07-28` requests, which are sessionless.",
+            "description": "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session, which must come from the principal that created it. Ignored for `2026-07-28` requests, which are sessionless.",
             "required": false
           }
         ],
@@ -776,7 +790,7 @@
             "description": "Forbidden. The `Host` header names a host the runtime does not answer to (see `runtime.allowed_hosts`), or the `Origin` header is not in `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin."
           },
           "404": {
-            "description": "Unknown or expired `Mcp-Session-Id`."
+            "description": "Unknown or expired `Mcp-Session-Id`, or a session that another principal created."
           }
         }
       },
@@ -815,7 +829,7 @@
           {
             "name": "Mcp-Session-Id",
             "in": "header",
-            "description": "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session. Ignored for `2026-07-28` requests, which are sessionless.",
+            "description": "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session, which must come from the principal that created it. Ignored for `2026-07-28` requests, which are sessionless.",
             "required": false
           }
         ],
@@ -836,7 +850,7 @@
             "description": "Forbidden. The `Host` header names a host the runtime does not answer to (see `runtime.allowed_hosts`), or the `Origin` header is not in `runtime.cors.allowed_origins`. Configure `runtime.allowed_hosts` or `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin. A concrete Origin list 403s a mismatched `Origin`."
           },
           "404": {
-            "description": "Unknown method, or unknown/expired `Mcp-Session-Id` on a legacy-era request."
+            "description": "Unknown method, or unknown/expired `Mcp-Session-Id` on a legacy-era request. A session that another principal created is unknown to the caller."
           },
           "413": {
             "description": "Payload too large. Maximum allowed size is 32 MiB."
@@ -854,7 +868,7 @@
           {
             "name": "Mcp-Session-Id",
             "in": "header",
-            "description": "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session. Ignored for `2026-07-28` requests, which are sessionless.",
+            "description": "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session, which must come from the principal that created it. Ignored for `2026-07-28` requests, which are sessionless.",
             "required": false
           }
         ],
@@ -869,7 +883,7 @@
             "description": "Forbidden. The `Host` header names a host the runtime does not answer to (see `runtime.allowed_hosts`), or the `Origin` header is not in `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin."
           },
           "404": {
-            "description": "Unknown or already-terminated `Mcp-Session-Id`."
+            "description": "Unknown or already-terminated `Mcp-Session-Id`, or a session that another principal created."
           }
         }
       }
@@ -7416,6 +7430,13 @@
                 "type": "null"
               }
             ]
+          },
+          "writer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The instance that writes the dataset's acceleration, by its instance ID\n(`SPICE_INSTANCE_ID`, which defaults to the host name). With several\ninstances on one state location this is the one instance writing the\ndataset; otherwise it is this instance. Only included when\n`status=true`, for an accelerated dataset whose writer is known."
           }
         }
       },
