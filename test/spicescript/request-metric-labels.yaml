@@ -1,0 +1,97 @@
+name: request-metric-labels
+duration: 1s
+description: >
+  HTTP request metrics take no label values from the headers of a request
+  that the auth layer refused. Twenty 401 responses, each with its own
+  User-Agent, add to one series that has only method, path, status and
+  protocol: it has no client or cache-namespace label. A request with a valid
+  key keeps those labels, so the path that adds them ran.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: request-metric-labels
+  runtime:
+    auth:
+      api-key:
+        enabled: true
+        keys: [metric-key]
+
+defaults:
+  api-key: metric-key
+
+steps:
+  - start: {}
+  - mark-metrics: before
+
+  # Refused: no key, a different User-Agent each time.
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/1 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/2 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/3 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/4 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/5 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/6 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/7 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/8 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/9 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/10 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/11 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/12 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/13 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/14 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/15 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/16 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/17 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/18 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/19 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/20 } }
+    expect: { status: 401 }
+
+  # The 20 refused requests count in the series without client labels.
+  - wait-metric:
+      name: http_requests_total
+      labels: { method: GET, path: /v1/datasets, status: '401', protocol: http }
+      increased-by: 20
+      since: before
+      timeout: 30s
+  # No 401 series carries a label derived from the request headers. Before,
+  # each refused request was labeled `client` and `cache_namespace_kind` as an
+  # accepted one is.
+  - wait-metric:
+      name: http_requests_total
+      labels: { path: /v1/datasets, status: '401', client: other }
+      absent: true
+      timeout: 10s
+  - wait-metric:
+      name: http_requests_total
+      labels: { path: /v1/datasets, status: '401', cache_namespace_kind: public }
+      absent: true
+      timeout: 10s
+
+  # An accepted request keeps its client labels.
+  - http: { path: /v1/datasets, headers: { user-agent: probe-ua/21 } }
+    expect: { status: 200 }
+  - wait-metric:
+      name: http_requests_total
+      labels: { method: GET, path: /v1/datasets, status: '200', protocol: http, client: other }
+      above: 0
+      timeout: 30s
