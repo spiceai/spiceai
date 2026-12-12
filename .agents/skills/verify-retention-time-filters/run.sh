@@ -45,26 +45,45 @@ LIVE_MARGIN=30
 # seconds. CLOCK_MONOTONIC, not time.monotonic(), which some Pythons (Apple's 3.9) count from
 # each process's own start, so two processes' readings cannot be compared; CLOCK_BOOTTIME on
 # Linux, so time asleep counts as time run there too, as CLOCK_MONOTONIC counts it on macOS.
-# The wall clock is read between two monotonic reads, again until those are within 1 ms of
-# each other, so a pause between the reads is not taken for a step of the clock, and the
-# monotonic reading given with the wall one is off by at most 0.5 ms.
+# The wall clock is read between two monotonic reads, up to 200 times until those are within
+# 1 ms of each other, keeping the closest pair, so a pause between the reads is not taken for a
+# step of the clock. It prints the wall reading, the pair's midpoint as the monotonic reading,
+# and half the pair's gap, which is how far that may be off; a gap of 50 ms or more fails.
 clocks() { $PY -c 'import time
 clock = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
+best = None
 for _ in range(200):
     before = time.clock_gettime(clock); wall = time.time(); after = time.clock_gettime(clock)
+    if best is None or after - before < best[2] - best[1]:
+        best = (wall, before, after)
     if after - before < 0.001:
-        print("%.6f %.6f" % (wall, (before + after) / 2))
         break
-else:
-    raise SystemExit("the wall clock could not be read within 1 ms of the monotonic one")'; }
-# ENGINES selected accelerators, which this script does not run: refuse a non-empty one, so a
-# caller expecting that matrix is not given the MODES matrix instead. An empty one meant the
-# default matrix, as an unset one did.
+wall, before, after = best
+if after - before >= 0.05:
+    raise SystemExit("the wall clock could not be read within 50 ms of the monotonic one")
+print("%.6f %.6f %.6f" % (wall, (before + after) / 2, (after - before) / 2))'; }
+# ENGINES is not read (the accelerators it named are removed): a non-empty one is refused, so a
+# caller who sets it learns that MODES chooses what runs.
 [ -z "${ENGINES:-}" ] || { echo "ENGINES is not read: unset it, and set MODES to the Cayenne modes to cover (memory, file; default \"memory file\")"; exit 2; }
+# Each word of MODES is a Cayenne mode; a MODES with no word would run no check and pass.
+n_modes=0
+for m in $MODES; do
+  case "$m" in
+    memory|file) n_modes=$((n_modes + 1)) ;;
+    *) echo "MODES: unknown mode '$m'; set it to memory, file or both (default \"memory file\")"; exit 2 ;;
+  esac
+done
+[ "$n_modes" -gt 0 ] || { echo "MODES names no mode; set it to memory, file or both (default \"memory file\")"; exit 2; }
 # A non-UTC zone, so a read of an offset-free string in the host zone shows up.
 SPICED_TZ=${SPICED_TZ:-Asia/Tokyo}
-# Without /proc, lsof tells which process holds the HTTP port.
-[ -d /proc/self ] || command -v lsof >/dev/null 2>&1 || { echo "missing command: lsof (needed without /proc to check which process holds the HTTP port)"; exit 2; }
+# Without /proc, lsof tells which process holds the HTTP port. It is also looked for in
+# /usr/sbin, where macOS keeps it: bash's own PATH, used when none is exported, leaves it out.
+LSOF=
+if [ ! -d /proc/self ]; then
+  LSOF=$(type -P lsof 2>/dev/null) || LSOF=
+  [ -n "$LSOF" ] || { [ -x /usr/sbin/lsof ] && LSOF=/usr/sbin/lsof; } \
+    || { echo "missing command: lsof (needed without /proc to check which process holds the HTTP port)"; exit 2; }
+fi
 # The work directory, made once the traps below are in place: from then on an exit runs
 # cleanup, so one that comes early, such as a gen.py failure, leaves no work dir behind.
 # stop and alive, below, act only once PID is set.
@@ -184,7 +203,7 @@ for name in names:
 sys.exit(1)
 PY
   else
-    [ "$(lsof -a -nP -p "$pid" -iTCP@"$addr" -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)" = "$addr" ]
+    [ "$("$LSOF" -a -nP -p "$pid" -iTCP@"$addr" -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)" = "$addr" ]
   fi
 }
 # The spiced started here runs and holds the HTTP port, so what answers there is it.
@@ -237,7 +256,7 @@ Y
 # not the time of the query. The clocks are read here as around each query, so a step
 # of the wall clock between here and a query, which moves spiced's loads and scans against
 # this moment, makes that query's counts unchecked.
-read -r LOAD_W LOAD_M <<<"$(clocks)"
+read -r LOAD_W LOAD_M _ <<<"$(clocks)"
 [ -n "${LOAD_M:-}" ] || { echo "could not read the clocks with $PY"; exit 2; }
 LOAD_START=${LOAD_W%.*}
 # A fixed timestamp literal taken from LOAD_START, not now().
@@ -253,13 +272,13 @@ for m in $MODES; do for c in ts_iso ts_iso_off ts_iso_naive; do
   # ends, so a query that may have scanned after the cutoff's moment is reported as
   # unchecked, never compared: one that may have run past that moment by a monotonic clock,
   # or one during which the wall clock (spiced's too) was set.
-  read -r w0 m0 <<<"$(clocks)"
+  read -r w0 m0 _ <<<"$(clocks)"
   [ -n "${m0:-}" ] || { fail "$t: could not read the clocks"; continue; }
   q_start=${w0%.*}
   LIVE_FROM=$($PY -c "import datetime as d, sys; print((d.datetime.fromtimestamp(int(sys.argv[1]) + int(sys.argv[2]), d.timezone.utc) - d.timedelta(hours=24)).strftime('%Y-%m-%d %H:%M:%S'))" "$q_start" "$LIVE_MARGIN")
   out=$(q "select count(*) filter (where ts < TIMESTAMP '$EXPIRED_BEFORE'), count(*) filter (where ts >= TIMESTAMP '$LIVE_FROM'), count(*) filter (where ts is null) from $t") \
     || { fail "$t: query failed"; continue; }
-  read -r w1 m1 <<<"$(clocks)"
+  read -r w1 m1 _ <<<"$(clocks)"
   # The cutoff's moment is q_start + LIVE_MARGIN, which is w0 + LIVE_MARGIN - (w0 - q_start).
   why=$($PY -c 'import math, sys
 w0, m0, w1, m1, margin, wl, ml = map(float, sys.argv[1:8])
@@ -334,9 +353,11 @@ Y
 # the run proves nothing about the partition filter and is reported as inconclusive.
 # The clocks are read around the load as around each query above: a step of the wall clock
 # while the window loads moves its cut out of this range, so its rows are then unchecked.
-read -r WS_W WS_M <<<"$(clocks)"
+# The previous pod is stopped first, so the time it takes to stop does not widen the range.
+stop || { fail "spiced for the previous pod did not stop, so pod 'window' did not start; its checks did not run"; echo "SOME CHECKS FAILED"; exit 1; }
+read -r WS_W WS_M WS_H <<<"$(clocks)"
 start_pod window
-read -r WE_W WE_M <<<"$(clocks)"
+read -r WE_W WE_M WE_H <<<"$(clocks)"
 WIN_WHY=$($PY -c 'import sys
 ws, ms, we, me = map(float, sys.argv[1:5])
 moved = (we - ws) - (me - ms)
@@ -345,10 +366,11 @@ if abs(moved) > 0.5:
 # The load reads its clock between these two readings, so its cut lies between them, less
 # 24 h, kept to the microsecond: whole seconds would let a cut up to a second off pass. A
 # movement of the wall clock against the monotonic one, which the check above lets pass up
-# to 0.5 s, widens the range by that movement on the side it went, and by 1 ms each side, as
-# each monotonic reading clocks() gives may be 0.5 ms off.
-WIN_START=$($PY -c 'import sys; ws, ms, we, me = map(float, sys.argv[1:5]); print("%.6f" % (ws + min((we - ws) - (me - ms), 0) - 0.001))' "$WS_W" "$WS_M" "$WE_W" "$WE_M" 2>/dev/null)
-WIN_END=$($PY -c 'import sys; ws, ms, we, me = map(float, sys.argv[1:5]); print("%.6f" % (we + max((me - ms) - (we - ws), 0) + 0.001))' "$WS_W" "$WS_M" "$WE_W" "$WE_M" 2>/dev/null)
+# to 0.5 s, widens the range by that movement on the side it went, and each side by how far
+# the two monotonic readings may be off (the third value clocks() prints), as the measured
+# movement may be off by that much.
+WIN_START=$($PY -c 'import sys; ws, ms, hs, we, me, he = map(float, sys.argv[1:7]); print("%.6f" % (ws + min((we - ws) - (me - ms), 0) - hs - he))' "$WS_W" "$WS_M" "$WS_H" "$WE_W" "$WE_M" "$WE_H" 2>/dev/null)
+WIN_END=$($PY -c 'import sys; ws, ms, hs, we, me, he = map(float, sys.argv[1:7]); print("%.6f" % (we + max((me - ms) - (we - ws), 0) + hs + he))' "$WS_W" "$WS_M" "$WS_H" "$WE_W" "$WE_M" "$WE_H" 2>/dev/null)
 for m in $MODES; do
   [ -z "$WIN_WHY" ] || { fail "w_$m: its rows cannot be checked: $WIN_WHY"; continue; }
   nulls=$(q "select count(*) from w_$m where ts is null") || { fail "w_$m: query failed"; continue; }

@@ -38,14 +38,17 @@ the host zone shows up):
    file: none at or before the earliest possible cut (`24h` before the load starts;
    the load keeps `ts > cut`), and exactly the parquet's rows after the latest one
    (`24h` before `spiced` is ready). A load cuts once, so the rows it keeps are
-   every source row from one time between the two cuts onward, ties included. Every
+   every source row from one time between the two cuts onward, ties included. The cut
+   is bounded only by the clocks read around the load: a cut anywhere in that span
+   passes, so one off by less than the load's length is not caught. Every
    loaded row is matched to the parquet file by `id` and time to the microsecond, so
    a duplicate, a changed time, a gap, or a row from outside the window fails, and no
    NULL-time row may load: an explicit `refresh_data_window` excludes them (#15646).
    At least one required row must be dated before the load's UTC day, or a filter
    that loads only rows since that midnight would pass; within a minute of UTC
    midnight there is none, and the check fails as inconclusive (run it again). A load
-   during which the clock is set fails as unchecked.
+   during which the clock is set by more than 0.5 s, net, fails as unchecked; steps
+   that cancel out during it are not seen.
 
 ## Run
 
@@ -67,7 +70,7 @@ SPICED=/path/to/spiced .agents/skills/verify-retention-time-filters/run.sh
 | `SPICED` | `spiced` | binary under test |
 | `PY` | `python3` | interpreter with `pyarrow` |
 | `HP` / `FP` | `18190` / `50161` | HTTP / Flight ports (metrics at `HP+1000`) |
-| `MODES` | `memory file` | Cayenne acceleration modes to cover (a non-empty `ENGINES`, which named accelerators, is refused with exit 2) |
+| `MODES` | `memory file` | Cayenne acceleration modes to cover: `memory`, `file`, or both. Any other word, or none, is refused with exit 2, as is a non-empty `ENGINES`, which named accelerators |
 | `SPICED_TZ` | `Asia/Tokyo` | `TZ` for `spiced` |
 | `KEEP` | `0` | `1` keeps the workdir with each `spiced.log`; a run that started `spiced` and did not pass (it failed or was interrupted) keeps it too |
 
