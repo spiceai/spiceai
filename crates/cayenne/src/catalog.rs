@@ -486,7 +486,8 @@ struct GateState {
     /// lease early; the clock counts through host suspend on Linux and macOS.
     /// `u64::MAX` means no deadline.
     valid_until_ns: std::sync::atomic::AtomicU64,
-    /// Whether writes are allowed, for whoever waits for a change of writer.
+    /// Whether this instance writes the table, for whoever waits for a change
+    /// of writer. A suspension shows here only once it is published.
     changes: tokio::sync::watch::Sender<bool>,
     /// Which instance writes the table and which this one is, for a leased
     /// log ([`DataWriteGate::name_writers`]), so a refusal can name the writer.
@@ -543,7 +544,8 @@ impl DataWriteGate {
     }
 
     /// Follow whether this instance writes the table: `true` while it does.
-    /// Changes when another instance takes it over, or this one does.
+    /// Changes when another instance takes it over, this one does, or a
+    /// suspension is published ([`Self::publish_suspension`]).
     #[must_use]
     pub fn watch(&self) -> tokio::sync::watch::Receiver<bool> {
         self.state.changes.subscribe()
@@ -594,17 +596,39 @@ impl DataWriteGate {
     ///
     /// While another instance writes the dataset, it names that instance: the
     /// write never runs here, so the caller sends it there. Otherwise this
-    /// instance is the writer but may not write from this table now: it took
-    /// the dataset over after the table opened, or its lease could have lapsed
-    /// and it has not renewed it yet. A retry then succeeds once the table
-    /// reloads or the lease renews.
+    /// instance is the writer but may not write from this table now: its lease
+    /// could have lapsed and it has not renewed it yet, or it took the dataset
+    /// over after the table opened. A retry then succeeds once the lease renews
+    /// or the table reloads.
     #[must_use]
     pub fn refusal(&self, dataset: &str) -> String {
+        if self.lease_late() {
+            return crate::metastore::object_native::late_renewal_message(dataset);
+        }
         self.refusal_with(
             dataset,
             runtime_status::write_refused_off_writer_message,
             crate::metastore::object_native::not_writer_message,
         )
+    }
+
+    /// Whether writes stop only because the lease could have lapsed before a
+    /// renewal landed: suspended, or past the deadline before the suspension.
+    /// A table opened before a takeover is not: it must reload whatever lands.
+    fn lease_late(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        if self
+            .bound
+            .is_some_and(|bound| bound != self.state.generation.load(Ordering::Acquire))
+        {
+            return false;
+        }
+        if self.state.suspended.load(Ordering::Acquire) {
+            return true;
+        }
+        self.state.allowed.load(Ordering::Acquire)
+            && crate::boot_clock::now_ns()
+                .is_none_or(|now| now >= self.state.valid_until_ns.load(Ordering::Acquire))
     }
 
     /// The error for a write this gate stopped while it ran, to `dataset`: a
@@ -688,9 +712,15 @@ impl DataWriteGate {
     /// meanwhile, so the tables it opened may write on. A refusal that ends
     /// the writer's generation ([`Self::set`]`(false)`) overrides it, in
     /// whichever order the two run.
-    pub fn suspend(&self) {
+    ///
+    /// The watch keeps showing this instance as the writer: a renewal that
+    /// lands soon is no change of writer. [`Self::publish_suspension`] shows it.
+    /// Returns whether this call suspended an open gate.
+    #[must_use]
+    pub fn suspend(&self) -> bool {
         use std::sync::atomic::Ordering;
-        self.state.changes.send_if_modified(|published| {
+        let mut suspended = false;
+        self.state.changes.send_if_modified(|_| {
             if !self.state.allowed.load(Ordering::Acquire) {
                 return false;
             }
@@ -698,8 +728,31 @@ impl DataWriteGate {
             gate_tests::run_suspend_hook();
             self.state.suspended.store(true, Ordering::Release);
             self.state.allowed.store(false, Ordering::Release);
+            suspended = true;
+            false
+        });
+        suspended
+    }
+
+    /// Show a suspension on the watch, if the gate is still suspended, for a
+    /// writer whose renewal stayed late long enough that the instance should
+    /// stop what writes for it, such as a change stream.
+    pub fn publish_suspension(&self) {
+        use std::sync::atomic::Ordering;
+        self.state.changes.send_if_modified(|published| {
+            if !self.state.suspended.load(Ordering::Acquire) {
+                return false;
+            }
             std::mem::replace(published, false)
         });
+    }
+
+    /// Whether writes are suspended ([`Self::suspend`]) and not resumed or closed since.
+    #[must_use]
+    pub fn is_suspended(&self) -> bool {
+        self.state
+            .suspended
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -2664,7 +2717,7 @@ mod gate_tests {
                 let _ = closed_rx.recv_timeout(Duration::from_millis(500));
             }));
         });
-        gate.suspend();
+        let _ = gate.suspend();
         close.join().expect("the close finishes");
 
         gate.set(true);
@@ -2685,9 +2738,30 @@ mod gate_tests {
     fn a_suspension_keeps_the_generation() {
         let gate = DataWriteGate::open();
         let table = gate.for_table();
-        gate.suspend();
+        let mut watch = gate.watch();
+        assert!(gate.suspend(), "an open gate is suspended");
         assert!(!table.allows(), "a suspended gate refuses writes");
-        assert!(!*gate.watch().borrow(), "a suspension is published");
+        assert!(
+            *watch.borrow_and_update(),
+            "a suspension is not a change of writer"
+        );
+        gate.set(true);
+        assert!(table.allows(), "the table writes on after the renewal");
+        assert!(
+            !watch.has_changed().expect("the gate is alive"),
+            "a resumed suspension was never published"
+        );
+    }
+
+    /// A published suspension shows on the watch, and a renewal that lands
+    /// after it still resumes the tables opened before it.
+    #[test]
+    fn publish_suspension_is_seen_and_resumption_keeps_the_generation() {
+        let gate = DataWriteGate::open();
+        let table = gate.for_table();
+        assert!(gate.suspend(), "an open gate is suspended");
+        gate.publish_suspension();
+        assert!(!*gate.watch().borrow(), "the suspension is published");
         gate.set(true);
         assert!(table.allows(), "the table writes on after the renewal");
         assert!(*gate.watch().borrow(), "the resumption is published");
@@ -2700,7 +2774,7 @@ mod gate_tests {
         let gate = DataWriteGate::open();
         let table = gate.for_table();
         gate.set(false);
-        gate.suspend();
+        assert!(!gate.suspend(), "a closed gate is not suspended");
         gate.set(true);
         assert!(!table.allows(), "the close ended the generation");
     }
