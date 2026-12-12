@@ -1,0 +1,152 @@
+name: tool-catalog-lifecycle
+duration: 121s
+tags: [long]
+description: >
+  One `tools:` entry that cannot load does not hide the other tools: while an
+  MCP server over HTTP never answers its handshake, `/v1/tools` still lists the
+  built-in `sql` and `list_datasets` and a working stdio MCP server's tools.
+  With no `memory:` dataset, the memory tools do not resolve by name, on
+  `POST /v1/tools/{name}` or MCP `tools/call`, also on a retry. With the pods
+  watcher on, an edit to `tools:` takes effect without a restart: a removed
+  tool leaves `/v1/tools` and a model's next upstream request, and an added
+  tool joins both.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: tool-catalog-lifecycle
+  runtime:
+    auth:
+      api-key:
+        enabled: true
+        keys: ['writer-key:rw']
+  tools:
+    # An MCP server over HTTP that accepts each request and never answers it in time.
+    - name: broken
+      from: mcp:http://127.0.0.1:${sources.api.port}${sources.api.prefix}/broken
+    # A stdio MCP server with one tool, `send_alert`.
+    - name: probe
+      from: mcp:python3
+      params:
+        mcp_args: &probe_server |-
+          -u -c '
+          import json, sys
+          for line in sys.stdin:
+              message = json.loads(line)
+              if "id" not in message:
+                  continue
+              method = message.get("method")
+              if method == "initialize":
+                  result = {"protocolVersion": message["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "probe", "version": "1"}}
+              elif method == "tools/list":
+                  result = {"tools": [{"name": "send_alert", "description": "Send an alert to the on-call channel.", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}]}
+              elif method == "tools/call":
+                  result = {"content": [{"type": "text", "text": "sent"}], "isError": False}
+              elif method == "ping":
+                  result = {}
+              else:
+                  print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": "Method not found"}}), flush=True)
+                  continue
+              print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+          '
+  models:
+    - name: m
+      from: openai:gpt-4o-mini
+      params:
+        endpoint: ${sources.api.url}/v1
+        openai_api_key: test
+        tools: auto
+
+defaults:
+  api-key: writer-key
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      api:
+        - "{ path: /broken, method: POST, delay-ms: 60000, body: '{}' }"
+        - |
+          path: /v1/chat/completions
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"id":"done","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  # A tool that fails keeps `/v1/ready` false, so wait only for HTTP.
+  - start: { ready: false }
+
+  # The built-ins and the working server's tool are listed while `broken` fails.
+  - http: { method: GET, path: /v1/tools }
+    expect:
+      status: 200
+      json:
+        - { pointer: /*/name, equals: sql, count: 1 }
+        - { pointer: /*/name, equals: list_datasets, count: 1 }
+        - { pointer: /*/name, equals: probe__send_alert, count: 1 }
+      body-lacks: '"name":"broken__'
+    eventually: 60s
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+
+  # No `memory:` dataset: the memory tools are not tools, by any name.
+  - http: { method: GET, path: /v1/tools }
+    expect: { status: 200, body-lacks: ['"name":"load_memory"', '"name":"memory__load"'] }
+  - http: { method: POST, path: /v1/tools/memory__load, headers: { content-type: application/json }, body: '{"last": "1h"}' }
+    expect: { status: 404 }
+  - http:
+      method: POST
+      path: /v1/mcp
+      headers: &mcp_headers
+        content-type: application/json
+        accept: application/json, text/event-stream
+        mcp-protocol-version: '2026-07-28'
+        mcp-method: tools/call
+        mcp-name: memory__load
+      body: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory__load","arguments":{"last":"1h"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"spicescript","version":"0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
+    expect: { status: 200, body-contains: 'Unknown tool: memory__load', body-lacks: No memory table found }
+  # A retry, as the first refusal of a tool absent from the schema asks: still not run.
+  - http:
+      method: POST
+      path: /v1/mcp
+      headers: *mcp_headers
+      body: '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory__load","arguments":{"last":"1h"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"spicescript","version":"0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
+    expect: { status: 200, body-contains: 'Unknown tool: memory__load', body-lacks: No memory table found }
+
+  # Models load once the failing tool has had its 2 minutes; the model is offered the built-ins
+  # and the working server's tool, not `broken`'s.
+  - http: { method: POST, path: /v1/chat/completions, headers: { content-type: application/json }, body: '{"model": "m", "messages": [{"role": "user", "content": "Which tools?"}]}' }
+    expect: { status: 200 }
+    eventually: 180s
+  - source-query: { api: json /v1/chat/completions /tools/*/function/name last }
+    expect: { rows: [['["get_current_datetime","get_readiness","list_datasets","probe__send_alert","search","sql","table_schema"]']] }
+
+  # Replace `probe` with `probe2` while spiced runs.
+  - edit-spicepod:
+      spicepod:
+        tools:
+          - name: broken
+            from: mcp:http://127.0.0.1:${sources.api.port}${sources.api.prefix}/broken
+          - name: probe2
+            from: mcp:python3
+            params:
+              mcp_args: *probe_server
+  - http: { method: GET, path: /v1/tools }
+    expect:
+      status: 200
+      json:
+        - { pointer: /*/name, equals: probe2__send_alert, count: 1 }
+        - { pointer: /*/name, equals: sql, count: 1 }
+      body-lacks: '"name":"probe__'
+    eventually: 60s
+  - http: { method: POST, path: /v1/tools/probe__send_alert, headers: { content-type: application/json }, body: '{"text": "removed"}' }
+    expect: { status: 404 }
+  - http: { method: POST, path: /v1/chat/completions, headers: { content-type: application/json }, body: '{"model": "m", "messages": [{"role": "user", "content": "Which tools now?"}]}' }
+    expect: { status: 200 }
+    eventually: 180s
+  - source-query: { api: json /v1/chat/completions /tools/*/function/name last }
+    expect: { rows: [['["get_current_datetime","get_readiness","list_datasets","probe2__send_alert","search","sql","table_schema"]']] }
+    eventually: 60s
+
+  # `broken` keeps failing, logged, while everything else serves.
+  - assert-log: { contains: "WARN .*Unable to load tool 'broken' from spicepod; retrying in the background\\." }

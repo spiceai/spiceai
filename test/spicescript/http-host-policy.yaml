@@ -1,5 +1,5 @@
 name: http-host-policy
-duration: 6s
+duration: 9s
 description: >
   A runtime without authentication, bound to loopback or to every interface,
   answers only requests whose Host is an IP address, localhost, a name under
@@ -108,6 +108,18 @@ steps:
   - http: { method: POST, path: /v1/sql, api-key: host-key, headers: { host: app.example.com, content-type: text/plain }, body: SELECT count(*) AS n FROM t }
     expect: { status: 200, body-contains: '3' }
     only: api-key
+
+  # /v1/mcp's default allowed origins are the local ones on any port, so a local dev server
+  # (`http://localhost:5173`) reaches MCP (here, its JSON-RPC answer to an unknown tool) and a
+  # foreign origin does not. Spice writes these
+  # defaults with an explicit any-port suffix, so rmcp does not warn about a portless origin.
+  - http: { method: POST, path: /v1/mcp, api-key: host-key, headers: { origin: 'http://localhost:5173', content-type: application/json, accept: 'application/json, text/event-stream', mcp-protocol-version: '2026-07-28', mcp-method: tools/call, mcp-name: no_such_tool }, body: &mcp_unknown_tool '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"no_such_tool","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"spicescript","version":"0"},"io.modelcontextprotocol/clientCapabilities":{}}}}' }
+    expect: { status: 200, body-contains: 'Unknown tool: no_such_tool' }
+    only: api-key
+  - http: { method: POST, path: /v1/mcp, api-key: host-key, headers: { origin: 'http://evil.example', content-type: application/json, accept: 'application/json, text/event-stream', mcp-protocol-version: '2026-07-28', mcp-method: tools/call, mcp-name: no_such_tool }, body: *mcp_unknown_tool }
+    expect: { status: 403 }
+    only: api-key
+  - assert-log: { lacks: 'allowed origin without a port' }
 
   # runtime.allowed_hosts adds names, a leading dot with its subdomains.
   - restart:
