@@ -1412,9 +1412,11 @@ mod tests {
                                 "seed {seed} step {step}: rollback refused: {error:?}"
                             );
                             REFUSED_ROLLBACKS.with(|c| c.set(c.get() + 1));
-                            // Go on from the last committed state, as the
-                            // write arm does after a refusal.
-                            state = last.clone();
+                            // A refused apply leaves the state as it was.
+                            assert_eq!(
+                                state, last,
+                                "seed {seed} step {step}: a refused rollback changed the state"
+                            );
                         }
                     }
                 }
@@ -1497,10 +1499,10 @@ mod tests {
         assert!(joined > 0, "no joined run began with a carried record");
         let reused = PAGES.with(|cell| cell.borrow().2);
         assert!(reused > 0, "no state reused a page");
-        let refused = REFUSED_ROLLBACKS.with(std::cell::Cell::get);
-        assert!(refused > 0, "no rollback was refused for a retired file");
+        let refusals = REFUSED_ROLLBACKS.with(std::cell::Cell::get);
+        assert!(refusals > 0, "no rollback was refused for a retired file");
         eprintln!(
-            "{seeds} seeds, {revived} replaced snapshots made live again, {refused} rollbacks refused, {carried} carried, {joined} joined runs began carried, {reused} pages reused"
+            "{seeds} seeds, {revived} replaced snapshots made live again, {refusals} rollbacks refused, {carried} carried, {joined} joined runs began carried, {reused} pages reused"
         );
     }
 
