@@ -492,6 +492,15 @@ pub(crate) fn not_writer_message(dataset: &str) -> String {
     )
 }
 
+/// The refusal of a write while the renewal of this instance's writer lease
+/// has not landed before the lease could lapse.
+pub(crate) fn late_renewal_message(dataset: &str) -> String {
+    format!(
+        "{} accepts no change for now: the renewal of this instance's writer lease is late (the state location answered slowly or not at all), so this instance stops writing until the renewal lands. Retry the change.",
+        subject(dataset)
+    )
+}
+
 /// *Handed over writing* (#16245).
 pub(crate) fn handed_over_message(dataset: &str, holder: Option<&str>) -> String {
     let writer = holder.map_or_else(
