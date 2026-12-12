@@ -1,0 +1,68 @@
+name: vector-search-flight-schema
+duration: 10s
+description: >
+  The schema Flight SQL `GetFlightInfo` advertises for `vector_search` equals
+  the schema of the `DoGet` stream: `_score` is nullable in both, with and
+  without bound parameters and a filter. ADBC and arrow-go reject a result
+  whose two schemas differ, nullability included; the Flight SQL step checks
+  each answer's advertised schema against its stream.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: vector-search-flight-schema
+  embeddings:
+    - from: model2vec:minishlab/potion-base-2M
+      name: potion
+  datasets:
+    - from: 'file://${sources.lake.path}/docs/'
+      name: docs
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: arrow, refresh_mode: full, primary_key: id }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+          embeddings: [{ from: potion, row_id: [id] }]
+
+steps:
+  - source-exec:
+      lake: |
+        docs/docs.csv: |
+          id,grp,body
+          1,1,fox fox fox jumps over the dog
+          2,1,the quick brown fox
+          3,2,dogs bark loudly at night
+          4,2,a lazy dog sleeps all day
+          5,1,stone and gravel and sand
+  - start: { ready-timeout: 300s }
+
+  - query: SELECT id, _score FROM vector_search(docs, 'fox fox fox', 3)
+    protocols: [flightsql]
+    expect: {}
+    eventually: 60s
+  - query: SELECT id FROM vector_search(docs, 'fox fox fox', 1)
+    protocols: [flightsql]
+    expect: { rows: [['1']] }
+  - query: SELECT id, _score FROM vector_search(docs, $1, 3)
+    protocols: [flightsql]
+    parameters: ['fox fox fox']
+    expect: {}
+  - query: SELECT id, _score FROM vector_search(docs, 'fox fox fox', 5) WHERE grp = $1
+    protocols: [flightsql]
+    parameters: [2]
+    expect: {}
+  - query: SELECT id FROM vector_search(docs, $1, 3)
+    protocols: [flightsql]
+    parameters: ['fox fox fox']
+    expect: {}
+  - query: SELECT id, _score FROM text_search(docs, $1, body, 3)
+    protocols: [flightsql]
+    parameters: ['fox']
+    expect: {}
+  # The advertised and streamed schemas also agree through plain Flight and HTTP.
+  - query: SELECT id, _score FROM vector_search(docs, 'fox fox fox', 3)
+    protocols: [flight, flightsql, http]
+    expect: {}
