@@ -406,11 +406,13 @@ impl<'a> AppendMutationWriter<'a> {
         data: SendableRecordBatchStream,
         write_guard: OwnedMutexGuard<()>,
     ) -> Result<CayenneCdcWrite> {
+        let pre_start = Instant::now();
         self.table.ensure_no_incomplete_write().await?;
         // Empty-table probe: on the very first write of a freshly-created
         // table, install warm empty PK caches so the initial load maintains
         // them and the first upsert never pays the full cold index scan.
         self.table.maybe_install_warm_pk_caches().await;
+        record_cayenne_write_phase(self.table.table_name(), "pre_write_checks", pre_start);
         let write_start = Instant::now();
 
         let pending_pk_deletions = !self.table.pk_deletion_strategy().is_position_based()
@@ -528,12 +530,13 @@ impl<'a> AppendMutationWriter<'a> {
                 } => (stream, write_guard),
             }
         } else if self.table.metadata().partition_column.is_none() {
-            (
-                self.collapse_inline_candidate(data, WriteKind::ChangeStream)
-                    .await?
-                    .0,
-                write_guard,
-            )
+            let collapse_start = Instant::now();
+            let collapsed = self
+                .collapse_inline_candidate(data, WriteKind::ChangeStream)
+                .await?
+                .0;
+            record_cayenne_write_phase(self.table.table_name(), "inline_collapse", collapse_start);
+            (collapsed, write_guard)
         } else {
             (data, write_guard)
         };
@@ -541,11 +544,15 @@ impl<'a> AppendMutationWriter<'a> {
         // decisions about where replaced rows live are published (the synchronous
         // and inline paths) or staged (the pipelined path, which then releases it
         // with `write_lock`).
+        let lock_start = Instant::now();
         let checkpoint_guard = self
             .table
             .lock_mem_tier_checkpoint_for_durable_write()
             .await;
+        record_cayenne_write_phase(self.table.table_name(), "checkpoint_lock_wait", lock_start);
+        let prepare_start = Instant::now();
         let prepared = self.table.prepare_stream_for_insert(data).await?;
+        record_cayenne_write_phase(self.table.table_name(), "prepare_insert", prepare_start);
         let post_validation = prepared.post_validation();
         let may_have_on_conflict_deletions = prepared.may_have_on_conflict_deletions();
         let prepared_stream = prepared.stream;
@@ -641,9 +648,15 @@ impl<'a> AppendMutationWriter<'a> {
                 if self.table.has_retention_delete_filters() {
                     self.table.clear_cached_pk_keyset();
                 } else {
+                    let record_start = Instant::now();
                     let record_seq = self.table.sequence_high_water().await;
                     self.table
                         .record_inlined_pk_keys(&post_validation.validated_keys, record_seq);
+                    record_cayenne_write_phase(
+                        self.table.table_name(),
+                        "inline_record_keys",
+                        record_start,
+                    );
                 }
                 drop(checkpoint_guard);
                 tracing::debug!(
@@ -1864,12 +1877,14 @@ impl<'a> AppendMutationWriter<'a> {
             self.context.inline_max_buffer_bytes(),
         );
 
+        let pull_start = Instant::now();
         while let Some(batch) = StreamExt::next(&mut prepared_stream).await {
             buffer.push(batch?);
             if !buffer.should_continue_buffering() {
                 break;
             }
         }
+        record_cayenne_write_phase(self.table.table_name(), "inline_buffer_pull", pull_start);
 
         if buffer.should_continue_buffering() {
             let state = take_post_validation(post_validation);
