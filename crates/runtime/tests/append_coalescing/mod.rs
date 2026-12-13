@@ -1118,6 +1118,153 @@ async fn only_a_backlog_the_size_of_a_data_file_is_written_as_one_group() {
     rt.shutdown().await;
 }
 
+/// The data files under `dir`, at any depth.
+fn data_files_under(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .map(|path| {
+            if path.is_dir() {
+                data_files_under(&path)
+            } else {
+                usize::from(path.extension().is_some_and(|ext| ext == "vortex"))
+            }
+        })
+        .sum()
+}
+
+/// Rows `ids` wide enough that a data file's worth of them is several encode
+/// shards: `(id, value)` and `payload`, the id as text padded to 160 characters.
+fn wide_batch(ids: std::ops::RangeInclusive<i64>, value: i64) -> RecordBatch {
+    const PAYLOAD_BYTES: usize = 160;
+    let ids: Vec<i64> = ids.collect();
+    let mut payloads =
+        arrow::array::StringBuilder::with_capacity(ids.len(), ids.len() * PAYLOAD_BYTES);
+    for id in &ids {
+        payloads.append_value(format!("{id:0PAYLOAD_BYTES$}"));
+    }
+    let values = Int64Array::from(vec![value; ids.len()]);
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(values),
+            Arc::new(payloads.finish()),
+        ],
+    )
+    .expect("batch")
+}
+
+/// A group the size of a data file tells the accelerator the size of its rows,
+/// and the accelerator writes as many data files, encoded side by side, as the
+/// rows fill, up to the dataset's write concurrency. Sized instead from the rows
+/// one inline write admits, which is all the accelerator has read when it starts
+/// the data files, the same group is one file on one encoder.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_group_the_size_of_a_data_file_is_written_as_the_files_its_rows_fill() {
+    const ROWS_EACH: i64 = 8_000;
+    const APPENDS: i64 = 33;
+    const SEED_ROWS: i64 = 40_000;
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    register_test_connectors().await;
+    let rt = start_runtime_with(
+        Some(object_native_runtime(&dir.path().join("state"))),
+        vec![make_dataset(
+            "sized",
+            dir.path(),
+            false,
+            &[
+                // One encode shard is 16 MiB of rows at this file size, and no
+                // file below is large enough to be split in two.
+                ("cayenne_target_file_size_mb", "256"),
+                ("cayenne_write_concurrency", "2"),
+                // No compaction pass merges the files before they are counted.
+                ("cayenne_compaction_trigger_files", "1000"),
+            ],
+        )],
+    )
+    .await;
+    let table = TableReference::bare("sized");
+    // A sink dataset's table is made by its first append. This one is past the
+    // 32,768 rows an inline write admits, so the table holds no inline rows for
+    // a later write to move into a data file of their own.
+    write_batch(&rt, &table, wide_batch(1..=SEED_ROWS, 0))
+        .await
+        .expect("seed");
+    let files_before = data_files_under(dir.path());
+    assert!(
+        files_before > 0,
+        "premise: the seed append is stored as data files"
+    );
+
+    // 33 appends of 8,000 rows: 264,000 rows, a data file, and about 47 MiB in
+    // memory, which fills two encode shards. The 40,000 rows one inline write
+    // admits before the data files start are about 7 MiB, which fills none.
+    let turn = rt
+        .datafusion()
+        .hold_append_turn(&table)
+        .await
+        .expect("appends to a file-mode Cayenne sink dataset are written together");
+    let mut handles = Vec::new();
+    for append in 0..APPENDS {
+        let first = SEED_ROWS + append * ROWS_EACH + 1;
+        let batch = wide_batch(first..=(first + ROWS_EACH - 1), 1);
+        handles.push(tokio::spawn({
+            let (rt, table) = (Arc::clone(&rt), table.clone());
+            async move { write_batch(&rt, &table, batch).await }
+        }));
+        wait_for_queued(&rt, &table, handles.len()).await;
+    }
+    for result in release(turn, handles).await {
+        result.expect("queued append");
+    }
+    assert_eq!(
+        rt.datafusion().append_queue_counts(&table),
+        (0, 1, 33),
+        "33 appends the size of a data file were written as one group"
+    );
+    assert_eq!(
+        data_files_under(dir.path()) - files_before,
+        2,
+        "the group's rows fill two encode shards, and are written as two data files"
+    );
+
+    let batches = run_query(
+        &rt,
+        "SELECT count(*), count(DISTINCT id), min(id), max(id), \
+         count(*) FILTER (WHERE payload = lpad(CAST(id AS VARCHAR), 160, '0')), \
+         count(*) FILTER (WHERE value = CASE WHEN id <= 40000 THEN 0 ELSE 1 END) FROM sized",
+    )
+    .await
+    .expect("query the dataset");
+    let stored: Vec<i64> = (0..6)
+        .map(|column| {
+            batches[0]
+                .column(column)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("an integer column")
+                .value(0)
+        })
+        .collect();
+    let rows = SEED_ROWS + APPENDS * ROWS_EACH;
+    assert_eq!(
+        stored,
+        vec![rows, rows, 1, rows, rows, rows],
+        "every row of every append is stored once, with its own payload and value"
+    );
+    rt.shutdown().await;
+}
+
 /// A row of a dataset partitioned by month: `(id, value, at)`, `at` in
 /// microseconds since the epoch.
 type TimedRow = (i64, i64, i64);

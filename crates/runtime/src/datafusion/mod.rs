@@ -8390,6 +8390,9 @@ fn partition_expr_from_table_provider(table_provider: &Arc<dyn TableProvider>) -
 /// Insert `batches` into `provider` as one statement, and one write: the rows
 /// are all in hand, and their callers are told one outcome for all of them, so
 /// the table commits them whole or not at all ([`datafusion_dml::InsertAsOneWrite`]).
+/// The insert states the size of those rows too
+/// ([`datafusion_dml::InsertSizeBytes`]), for a table that writes them as data
+/// files.
 async fn insert_batches(
     provider: Arc<dyn TableProvider>,
     mut state: SessionState,
@@ -8401,6 +8404,13 @@ async fn insert_batches(
     state
         .config_mut()
         .set_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
+    // The rows are all in hand, so their size is known before the table reads
+    // the first of them.
+    state
+        .config_mut()
+        .set_extension(Arc::new(datafusion_dml::InsertSizeBytes(
+            arrow_tools::batch_bytes::RetainedBytes::of(&batches),
+        )));
     let task_ctx = Arc::new(TaskContext::from(&state));
     let insert_stream: datafusion::execution::SendableRecordBatchStream = Box::pin(
         datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(

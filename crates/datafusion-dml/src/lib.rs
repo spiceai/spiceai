@@ -58,3 +58,15 @@ pub use planner::DmlExtensionPlanner;
 /// send them again and store that part twice.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InsertAsOneWrite;
+
+/// The size of an insert marked [`InsertAsOneWrite`], carried beside that marker
+/// in its session's configuration: the bytes its batches hold in memory, each
+/// allocation counted once.
+///
+/// A table reads an insert as a stream, so by itself it knows the size of only
+/// the rows it has read. The caller of an insert whose rows are all in hand
+/// knows the size of every row before the table reads the first, and a table
+/// that writes those rows as data files sizes that write from it: how many files
+/// it writes, and so how many of them it encodes side by side.
+#[derive(Debug, Clone, Copy)]
+pub struct InsertSizeBytes(pub u64);

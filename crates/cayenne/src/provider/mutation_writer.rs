@@ -1545,7 +1545,11 @@ impl<'a> AppendMutationWriter<'a> {
             // append commits.
             let permit = self.table.admit_write()?;
             let staged = self
-                .stage_plain_append(prepared_stream, target_size_bytes, estimated_bytes)
+                .stage_plain_append(
+                    prepared_stream,
+                    target_size_bytes,
+                    self.plain_append_size(estimated_bytes),
+                )
                 .await?;
             // Once staged, the append commits: its staging WAL is rolled forward by
             // recovery. So its publish and accounting run to completion in their own
@@ -2010,6 +2014,30 @@ impl<'a> AppendMutationWriter<'a> {
             stream: re_stream,
             estimated_bytes,
         })
+    }
+
+    /// The size a plain append's data-file write is planned from, given
+    /// `buffered`: what the inline admission buffer held when its cap tripped.
+    ///
+    /// An insert whose caller holds every row states their size
+    /// ([`datafusion_dml::InsertSizeBytes`]), and the write is planned from
+    /// that, as a flush of the inline tier is planned from the rows it holds:
+    /// a backlog of appends written as one group encodes as many files side by
+    /// side as its size fills. A stream of unknown size keeps `buffered`, a
+    /// lower bound, which holds a burst that just passed the cap to few files
+    /// (see `try_inline_or_restream`). The stated size never lowers the plan:
+    /// `buffered` counts an allocation once for each batch that points into
+    /// it, so it can exceed a stated size that counts it once.
+    ///
+    /// `None` (a table that never inlines) stays `None`: such a write fans out
+    /// across the table's write concurrency whatever its size.
+    fn plain_append_size(&self, buffered: Option<u64>) -> Option<u64> {
+        let stated = self
+            .task_context
+            .session_config()
+            .get_extension::<datafusion_dml::InsertSizeBytes>()
+            .map(|size| size.0);
+        buffered.map(|buffered| stated.map_or(buffered, |stated| stated.max(buffered)))
     }
 
     /// Write a batch into a private staging directory, invisible to readers.

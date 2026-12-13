@@ -1286,6 +1286,140 @@ mod tests {
         );
     }
 
+    /// The `.vortex` files under `dir`, at any depth.
+    fn data_files_under(dir: &std::path::Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .map(|path| {
+                if path.is_dir() {
+                    data_files_under(&path)
+                } else {
+                    usize::from(path.extension().is_some_and(|ext| ext == "vortex"))
+                }
+            })
+            .sum()
+    }
+
+    /// A plain append whose rows pass the inline admission cap is written as
+    /// data files, planned from the size its insert states
+    /// ([`datafusion_dml::InsertSizeBytes`]): as many files, encoded side by
+    /// side, as that size fills, up to the table's write concurrency. The same
+    /// rows with no stated size are planned from the few the admission buffer
+    /// held when its cap tripped, and go to one file on one encoder.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plain_append_is_planned_from_the_size_its_insert_states() {
+        const BATCHES: i64 = 8;
+        const ROWS_EACH: i64 = 10_000;
+        const WRITE_CONCURRENCY: usize = 2;
+        // No encode budget is installed, so a write encodes on every shard it
+        // plans, and the files it leaves count them.
+        let _serialized = crate::provider::write_budget::GLOBAL_ENCODE_BUDGET_TEST_LOCK
+            .lock()
+            .await;
+        let ctx = SessionContext::new();
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = format!("{}/metadata", temp_dir.path().to_str().expect("path"));
+        let data_dir = format!("{}/data", temp_dir.path().to_str().expect("path"));
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir");
+        let connection_string = format!("sqlite://{metadata_dir}/cayenne.db");
+        let catalog = Arc::new(CayenneCatalog::new(connection_string).expect("catalog"))
+            as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog init");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let vortex_config = VortexConfig {
+            write_concurrency: Some(WRITE_CONCURRENCY),
+            // Two of the eight batches pass the cap, so each append below is
+            // written as data files, with 20,000 of its 80,000 rows buffered.
+            inline_max_rows: 15_000,
+            // No compaction pass merges the files before they are counted.
+            compaction_trigger_files: 1_000,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        };
+        for (name, states_its_size, files) in
+            [("stated", true, WRITE_CONCURRENCY), ("unstated", false, 1)]
+        {
+            let context = CayenneContext::new(&vortex_config, ctx.runtime_env(), name);
+            let provider =
+                CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+                    .with_context(Arc::clone(&context))
+                    .create(CreateTableOptions {
+                        table_name: name.to_string(),
+                        schema: Arc::clone(&schema),
+                        primary_key: vec![],
+                        on_conflict: None,
+                        base_path: format!("{data_dir}/{name}"),
+                        partition_column: None,
+                        vortex_config: vortex_config.clone(),
+                    })
+                    .await
+                    .expect("table created");
+            // A stored row, kept inline: the append below is not a first load.
+            append_rows(
+                &provider,
+                &context,
+                &schema,
+                &ctx,
+                vec![int64_batch(&schema, vec![-1])],
+            )
+            .await
+            .expect("seed");
+            let table_dir = std::path::PathBuf::from(format!("{data_dir}/{name}"));
+            assert_eq!(
+                data_files_under(&table_dir),
+                0,
+                "{name}: premise: the seed row is stored inline"
+            );
+
+            let mut config = ctx
+                .copied_config()
+                .with_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
+            if states_its_size {
+                // Four target files: past the write concurrency whatever the
+                // size of one encode shard, which is at most a target file.
+                let bytes = 4 * context.target_file_size_bytes() as u64;
+                config = config.with_extension(Arc::new(datafusion_dml::InsertSizeBytes(bytes)));
+            }
+            let task_ctx = Arc::new(
+                datafusion_execution::TaskContext::from(&ctx.state()).with_session_config(config),
+            );
+            let batches: Vec<datafusion::error::Result<RecordBatch>> = (0..BATCHES)
+                .map(|batch| {
+                    Ok(int64_batch(
+                        &schema,
+                        (batch * ROWS_EACH..(batch + 1) * ROWS_EACH).collect(),
+                    ))
+                })
+                .collect();
+            let stream = Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                futures::stream::iter(batches),
+            ));
+            let sink = CayenneDataSink::new(
+                provider.clone_for_write(),
+                InsertOp::Append,
+                Arc::clone(&schema),
+                Arc::clone(&context),
+            );
+            let rows = sink.write_all(stream, &task_ctx).await.expect("append");
+            assert_eq!(rows, 80_000, "{name}: the append reports every row");
+            assert_eq!(
+                data_files_under(&table_dir),
+                files,
+                "{name}: the data files the append wrote"
+            );
+            assert_eq!(
+                visible_rows(&ctx, &provider).await,
+                80_001,
+                "{name}: the seed row and every appended row are stored once"
+            );
+        }
+    }
+
     async fn assert_segment_visibility(keyed: bool) {
         let ctx = SessionContext::new();
         let temp_dir = tempfile::tempdir().expect("temp dir");
