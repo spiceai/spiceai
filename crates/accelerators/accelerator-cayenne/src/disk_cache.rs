@@ -47,7 +47,10 @@ pub(crate) fn install(
     state: Option<&spicepod::component::runtime::RuntimeState>,
     cluster_role: Option<&ClusterRole>,
 ) {
-    register_disk_cache_decision(disk_cache_decision(
+    let raw = std::env::var_os(EPHEMERAL_STORAGE_LIMIT_ENV);
+    let storage_limit =
+        parse_ephemeral_storage_limit(raw.as_ref().map(|raw| raw.to_string_lossy()).as_deref());
+    let decision = disk_cache_decision(
         params,
         state,
         cluster_role,
@@ -56,24 +59,26 @@ pub(crate) fn install(
         SizingInputs {
             total_memory: runtime_resources::get_total_memory(),
             container: container_signal(),
-            storage_limit: ephemeral_storage_limit(),
+            storage_limit: storage_limit.clone().unwrap_or(None),
         },
-    ));
+    );
+    if let Some(warning) = storage_limit_warning(&storage_limit, &decision) {
+        tracing::warn!(target: "runtime::builder", "{warning}");
+    }
+    register_disk_cache_decision(decision);
 }
 
-/// The declared ephemeral-storage limit from [`EPHEMERAL_STORAGE_LIMIT_ENV`],
-/// or `None` when it is not declared or not a number of bytes.
-fn ephemeral_storage_limit() -> Option<u64> {
-    let raw = std::env::var_os(EPHEMERAL_STORAGE_LIMIT_ENV);
-    let raw = raw.as_ref().map(|raw| raw.to_string_lossy());
-    match parse_ephemeral_storage_limit(raw.as_deref()) {
-        Ok(limit) => limit,
-        Err(value) => {
-            tracing::debug!(target: "runtime::builder",
-                "`{EPHEMERAL_STORAGE_LIMIT_ENV}` is '{value}', not a number of bytes, so the Cayenne warm tier is sized as if no storage limit were declared"
-            );
-            None
-        }
+/// The WARN line for a declared storage limit that is not a number of bytes,
+/// where the warm tier is to be opened: it is sized as if none were declared.
+fn storage_limit_warning(
+    storage_limit: &Result<Option<u64>, String>,
+    decision: &DiskCacheDecision,
+) -> Option<String> {
+    match (storage_limit, decision) {
+        (Err(value), DiskCacheDecision::Open { .. }) => Some(format!(
+            "`{EPHEMERAL_STORAGE_LIMIT_ENV}` is '{value}', not a number of bytes, so the Cayenne warm tier is sized as if no storage limit were declared. Set it to the pod's ephemeral-storage limit in bytes, as the Helm chart does, or unset it. See: {CAYENNE_DOCS}"
+        )),
+        _ => None,
     }
 }
 
@@ -660,6 +665,14 @@ fn disk_cache_unusable_path_message(
     )
 }
 
+/// The INFO line for a platform the warm tier does not support, with no warm
+/// tier setting given.
+fn disk_cache_unsupported_platform_message(location: &str) -> String {
+    format!(
+        "The Cayenne warm tier for '{location}' holds nothing: it is not supported on this platform, so every read of Cayenne data that misses memory goes to the object store. See: {CAYENNE_DOCS}"
+    )
+}
+
 /// The WARN line for a warm directory another warm tier holds.
 fn disk_cache_locked_message(location: &str, dir: &std::path::Path) -> String {
     format!(
@@ -958,7 +971,7 @@ async fn open_disk_cache(
             return;
         }
         Err(object_store_cache::Error::UnsupportedPlatform) if !explicit => {
-            tracing::debug!(target: "runtime::builder", "The Cayenne warm tier holds nothing: it is not supported on this platform");
+            tracing::info!(target: "runtime::builder", "{}", disk_cache_unsupported_platform_message(&location));
             return;
         }
         Err(error @ object_store_cache::Error::Io { .. }) => {
@@ -1014,8 +1027,9 @@ mod test {
         disk_cache_default_budget_bytes, disk_cache_files_failed_message,
         disk_cache_locked_message, disk_cache_node_disk_message, disk_cache_open_budget,
         disk_cache_open_failed_message, disk_cache_opened_message, disk_cache_reopen_message,
-        disk_cache_unusable_path_message, disk_cache_volume_refused_message,
-        disk_cache_volume_verdict, format_bytes, node_cache_config, parse_ephemeral_storage_limit,
+        disk_cache_unsupported_platform_message, disk_cache_unusable_path_message,
+        disk_cache_volume_refused_message, disk_cache_volume_verdict, format_bytes,
+        node_cache_config, parse_ephemeral_storage_limit, storage_limit_warning,
     };
     use data_accelerator_api::storage::DiskCacheVolumeRefusal;
     use spicepod::component::runtime::RuntimeState;
@@ -1162,6 +1176,51 @@ mod test {
                 "{raw:?}"
             );
         }
+    }
+
+    /// A storage limit that is not a number of bytes is reported only where
+    /// the warm tier is to be opened; unset, empty and `0` are silent.
+    #[test]
+    fn an_unparsable_storage_limit_warns_only_where_the_warm_tier_opens() {
+        let opens = open("/d/warm", false, DiskCacheBudget::HalfOfVolume);
+        let unparsable = Err("20Gi".to_string());
+        assert_eq!(
+            storage_limit_warning(&unparsable, &opens).as_deref(),
+            Some(
+                "`SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES` is '20Gi', not a number of bytes, so the Cayenne warm tier is sized as if no storage limit were declared. Set it to the pod's ephemeral-storage limit in bytes, as the Helm chart does, or unset it. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            )
+        );
+        for raw in [None, Some(""), Some("0"), Some("21474836480")] {
+            assert_eq!(
+                storage_limit_warning(&parse_ephemeral_storage_limit(raw), &opens),
+                None,
+                "{raw:?}"
+            );
+        }
+        for decision in [
+            DiskCacheDecision::NotApplicable,
+            DiskCacheDecision::NotApplicableWarning("not in use".to_string()),
+            DiskCacheDecision::HoldsNothing {
+                message: "holds nothing".to_string(),
+                warn: false,
+            },
+        ] {
+            assert_eq!(
+                storage_limit_warning(&unparsable, &decision),
+                None,
+                "{decision:?}"
+            );
+        }
+    }
+
+    /// With no warm tier setting, a platform the warm tier does not support
+    /// gets the INFO line that it holds nothing.
+    #[test]
+    fn unsupported_platform_line_says_the_warm_tier_holds_nothing() {
+        assert_eq!(
+            disk_cache_unsupported_platform_message("s3://bucket/state/"),
+            "The Cayenne warm tier for 's3://bucket/state/' holds nothing: it is not supported on this platform, so every read of Cayenne data that misses memory goes to the object store. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
     }
 
     fn params(entries: &[(&str, &str)]) -> HashMap<String, String> {
