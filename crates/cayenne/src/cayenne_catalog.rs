@@ -1925,6 +1925,12 @@ impl CayenneCatalog {
     ///   is maintained best-effort beside the directory listing, so a missing file
     ///   alone is not proof of damage for a table that cannot be rebuilt.
     ///
+    /// A recorded file that a flush of the write buffer has staged, and not yet
+    /// moved into its snapshot, is checked where it is and is not missing: the
+    /// flush commits its staged file's record before it moves the file, and the
+    /// table's recovery finishes that move when the table opens. Only a file
+    /// recovery will move counts ([`staged_inline_flush_files`]).
+    ///
     /// Only local data directories are checked; S3 and `mode: memory` tables keep
     /// their data elsewhere.
     async fn verify_stored_data_files(
@@ -7403,11 +7409,22 @@ async fn inspect_stored_data_files(
         return Ok(None);
     }
     let snapshot_dir = stored_snapshot_dir(&table.path, &table.table_id, snapshot_id);
+    let staging_dir = stored_snapshot_dir(
+        &table.path,
+        &table.table_id,
+        crate::provider::constants::STAGING_DIR_NAME,
+    );
+    // A flush stages a file for the current snapshot alone, and recovery
+    // moves one into no other.
+    let stages_files = snapshot_id == table.current_snapshot_id;
+    let snapshot_id = snapshot_id.to_string();
     tokio::task::spawn_blocking(move || {
         let mut damage = StoredFileDamage {
             recorded_files: manifest.len(),
             ..StoredFileDamage::default()
         };
+        // Listed only when a recorded file is not in the snapshot directory.
+        let mut staged: Option<HashMap<String, std::path::PathBuf>> = None;
         match std::fs::metadata(&snapshot_dir) {
             Ok(_) => {}
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
@@ -7417,9 +7434,31 @@ async fn inspect_stored_data_files(
             }
             Err(source) => return Err(CatalogError::Io { source }),
         }
-        for file in manifest {
-            match std::fs::metadata(snapshot_dir.join(&file.file_path)) {
-                Ok(metadata) => {
+        for file in &manifest {
+            // A file a flush has staged and not yet moved in is where the
+            // table's recovery will move it from, and is checked there.
+            let in_snapshot = snapshot_dir.join(&file.file_path);
+            let found = match std::fs::metadata(&in_snapshot) {
+                Err(source)
+                    if stages_files && source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    let staged = match staged.as_ref() {
+                        Some(staged) => staged,
+                        // Staging that cannot be read is not staging without
+                        // the file: the file is not judged missing on it.
+                        None => staged.insert(
+                            staged_inline_flush_files(&staging_dir, &snapshot_id, &manifest)
+                                .map_err(|source| CatalogError::Io { source })?,
+                        ),
+                    };
+                    staged.get(&file.file_path).map_or(Err(source), |staged| {
+                        std::fs::metadata(staged).map(|metadata| (staged.clone(), metadata))
+                    })
+                }
+                found => found.map(|metadata| (in_snapshot, metadata)),
+            };
+            match found {
+                Ok((path, metadata)) => {
                     // A size of 0 is never recorded for a written file; treat it as
                     // "not recorded" rather than as a mismatch.
                     if let Ok(recorded) = u64::try_from(file.file_size_bytes)
@@ -7428,21 +7467,20 @@ async fn inspect_stored_data_files(
                     {
                         damage
                             .resized
-                            .push((file.file_path, metadata.len(), recorded));
+                            .push((file.file_path.clone(), metadata.len(), recorded));
                     } else if verify_digests && let Some(stored) = file.digest.as_deref() {
                         // Same size, so only the bytes can tell: a file whose
                         // contents no longer hash to the digest recorded when it
                         // was written decodes into wrong rows, not an error.
-                        let path = snapshot_dir.join(&file.file_path);
                         match crate::provider::file_digest::check_file(stored, || {
                             std::fs::File::open(&path)
                         }) {
                             Ok(crate::provider::file_digest::DigestCheck::Mismatch) => {
-                                damage.corrupted.push(file.file_path);
+                                damage.corrupted.push(file.file_path.clone());
                             }
                             Ok(_) => {}
                             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                                damage.missing.push(file.file_path);
+                                damage.missing.push(file.file_path.clone());
                             }
                             Err(source) => {
                                 return Err(CatalogError::InvalidOperation {
@@ -7458,7 +7496,7 @@ async fn inspect_stored_data_files(
                     }
                 }
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                    damage.missing.push(file.file_path);
+                    damage.missing.push(file.file_path.clone());
                 }
                 Err(source) => return Err(CatalogError::Io { source }),
             }
@@ -7476,6 +7514,74 @@ async fn inspect_stored_data_files(
     .map_err(|join_error| CatalogError::InvalidOperationNoSource {
         message: format!("Checking the stored data files panicked or was cancelled: {join_error}"),
     })?
+}
+
+/// The data files a flush of the write buffer left staged for `snapshot_id`
+/// under a table's staging directory, by file name, when it was interrupted
+/// between its commit and the move of its files. They are the files the
+/// table's recovery moves into the snapshot when the table opens, by the test
+/// recovery applies: the flush's staging WAL reads, names them for this
+/// snapshot, and `manifest`, the snapshot's, names every file the WAL stages.
+/// Only regular files count, not links, as recovery moves no other. The
+/// caller asks for the table's current snapshot only, the one recovery moves
+/// a flush's files into.
+///
+/// # Errors
+///
+/// Returns the error reading the staging directory, a WAL or a staged file's
+/// metadata. A staging directory that does not exist holds no file.
+fn staged_inline_flush_files(
+    staging_dir: &std::path::Path,
+    snapshot_id: &str,
+    manifest: &[SnapshotFile],
+) -> std::io::Result<HashMap<String, std::path::PathBuf>> {
+    let not_found = |source: &std::io::Error| source.kind() == std::io::ErrorKind::NotFound;
+    let mut staged = HashMap::new();
+    let writes = match std::fs::read_dir(staging_dir) {
+        Ok(writes) => writes,
+        Err(source) if not_found(&source) => return Ok(staged),
+        Err(source) => return Err(source),
+    };
+    let mut recorded: Option<std::collections::HashSet<&str>> = None;
+    for write in writes {
+        let write = write?;
+        if !write.file_type()?.is_dir() {
+            continue;
+        }
+        let write_dir = write.path();
+        let wal =
+            match std::fs::read(write_dir.join(crate::provider::constants::STAGING_WAL_FILENAME)) {
+                Ok(wal) => wal,
+                Err(source) if not_found(&source) => continue,
+                Err(source) => return Err(source),
+            };
+        let Some(names) =
+            crate::provider::staging_wal::inline_flush_files_staged_for(&wal, snapshot_id)
+        else {
+            continue;
+        };
+        let recorded = recorded.get_or_insert_with(|| {
+            manifest
+                .iter()
+                .map(|file| file.file_path.as_str())
+                .collect()
+        });
+        if !names.iter().all(|name| recorded.contains(name.as_str())) {
+            continue;
+        }
+        for name in names {
+            let path = write_dir.join(&name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() => {
+                    staged.insert(name, path);
+                }
+                Ok(_) => {}
+                Err(source) if not_found(&source) => {}
+                Err(source) => return Err(source),
+            }
+        }
+    }
+    Ok(staged)
 }
 
 async fn ensure_snapshot_directory_exists(table: &TableMetadata) -> CatalogResult<()> {

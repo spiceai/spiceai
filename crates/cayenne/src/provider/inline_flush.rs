@@ -50,10 +50,21 @@ pub enum InlineFlushStep {
     /// After an automatic checkpoint pass has finished, whether or not it
     /// flushed, before it frees its slot for the next pass.
     PassEnd,
+    /// Not a flush's step: a rebuild of the current snapshot's manifest that
+    /// found rows whose files its listing of the snapshot's directory did not
+    /// hold, before it decides which of those files are gone. A flush that
+    /// stages its file commits such a row before it moves the file.
+    RebuildUnlisted,
 }
 
 impl InlineFlushStep {
-    const ALL: [Self; 4] = [Self::Encode, Self::Commit, Self::Publish, Self::PassEnd];
+    const ALL: [Self; 5] = [
+        Self::Encode,
+        Self::Commit,
+        Self::Publish,
+        Self::PassEnd,
+        Self::RebuildUnlisted,
+    ];
 
     fn index(self) -> usize {
         match self {
@@ -61,6 +72,7 @@ impl InlineFlushStep {
             Self::Commit => 1,
             Self::Publish => 2,
             Self::PassEnd => 3,
+            Self::RebuildUnlisted => 4,
         }
     }
 }

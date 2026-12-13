@@ -31231,6 +31231,16 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Run the manifest rebuild that follows a write, now, alone under the
+    /// compaction lock as the post-write maintenance pass runs it. Exposed for
+    /// tests of what the rebuild does beside a write-buffer flush, which cannot
+    /// count on that pass still being queued.
+    #[doc(hidden)]
+    pub async fn rebuild_manifests_as_after_a_write(&self) {
+        let _alone = self.compaction_lock_exclusive().await;
+        self.rebuild_live_snapshot_manifests_if_admitted().await;
+    }
+
     /// Quiesce this provider instance before it is dropped or replaced in-process
     /// (a graceful restart, or a test that reopens the table): await every
     /// fire-and-forget maintenance task it may have scheduled — post-write
@@ -32551,7 +32561,7 @@ impl CayenneTableProvider {
         // COALESCED, so listing each snapshot here yields its COMPLETE file set
         // regardless of how many appends folded into this pass.
         //
-        // GC: the append path only UPSERTS (no prune). Stale manifest rows are
+        // GC: this pass removes no row of another snapshot. Those stale rows are
         // removed by compaction's single-keep prune (`prune_snapshot_manifest_to`
         // after `commit_compaction` folds protected snapshots into one current
         // snapshot) and by overwrite/drop. Between those, the current snapshot id
@@ -33684,6 +33694,23 @@ impl CayenneTableProvider {
         tag: ManifestSequenceTag,
         carried: Vec<SnapshotFile>,
     ) -> CatalogResult<(Vec<(String, u64)>, Vec<SnapshotFile>)> {
+        let (files, rows, _recorded) = self
+            .snapshot_manifest_rows_and_recorded(snapshot_id, tag, carried, false)
+            .await?;
+        Ok((files, rows))
+    }
+
+    /// [`Self::snapshot_manifest_rows`], and with `read_recorded` the names of
+    /// the files the snapshot's manifest recorded when it was read, which is
+    /// after the directory was listed. Without it the manifest is read only
+    /// when the rows need it, and the names are those of whatever was read.
+    async fn snapshot_manifest_rows_and_recorded(
+        &self,
+        snapshot_id: &str,
+        tag: ManifestSequenceTag,
+        carried: Vec<SnapshotFile>,
+        read_recorded: bool,
+    ) -> CatalogResult<(Vec<(String, u64)>, Vec<SnapshotFile>, Vec<String>)> {
         let mut files = self
             .list_snapshot_files_with_sizes(snapshot_id)
             .await
@@ -33711,7 +33738,8 @@ impl CayenneTableProvider {
         // A table that records digests reads it too, so a re-listed file keeps
         // the digest of its bytes as written: recomputing one from a file
         // damaged since would record the damage as its true contents.
-        let read_existing = matches!(tag, ManifestSequenceTag::PreserveOrUniform { .. })
+        let read_existing = read_recorded
+            || matches!(tag, ManifestSequenceTag::PreserveOrUniform { .. })
             || self.records_file_statistics()
             || self.records_data_file_digests();
         let existing: std::collections::HashMap<String, SnapshotFile> = if read_existing {
@@ -33813,7 +33841,7 @@ impl CayenneTableProvider {
             });
         }
 
-        Ok((files, replacement))
+        Ok((files, replacement, existing.into_keys().collect()))
     }
 
     /// The manifest row of `file_name` (`size` bytes) in `snapshot_id`, tagged
@@ -34211,9 +34239,14 @@ impl CayenneTableProvider {
     /// `max_sequence`) and why pruning the deletion index at `T` after baking
     /// every `min_sequence <= T` file resurrects nothing.
     ///
-    /// Upsert-only — GC of stale rows is the compaction/overwrite/drop paths' job
-    /// (see the call-site comment). Caller MUST hold `compaction_lock` so the
-    /// live set cannot shift mid-rebuild.
+    /// What it removes: a protected snapshot's manifest is recorded as its
+    /// listing, so a row whose file is not in the directory goes. The current
+    /// snapshot's rows are added, and a row is removed only when its file is
+    /// gone, since a write may commit a row there before it moves the file in
+    /// ([`Self::rebuild_current_snapshot_manifest`]). Rows of snapshots that
+    /// are no longer live are the compaction, overwrite and drop paths' to
+    /// remove (see the call-site comment). Caller MUST hold `compaction_lock`
+    /// so the live set cannot shift mid-rebuild.
     ///
     /// Best-effort: a per-snapshot failure is logged and the rest still run; the
     /// manifest is not yet the scan's file source, so an incomplete manifest
@@ -34256,15 +34289,26 @@ impl CayenneTableProvider {
             ));
         }
 
-        for (snapshot_id, tag) in &live {
-            match self
-                .upsert_snapshot_manifest_from_files(snapshot_id, *tag)
-                .await
-            {
-                Ok(files) => {
+        for (index, (snapshot_id, tag)) in live.iter().enumerate() {
+            // The current snapshot is first, and the only one a write commits
+            // a manifest row to before it moves the file there. A table in the
+            // object-native location stages no file.
+            let rebuilt = if index == 0 && !self.data_in_object_native_location() {
+                self.rebuild_current_snapshot_manifest(snapshot_id, *tag)
+                    .await
+            } else {
+                self.upsert_snapshot_manifest_from_files(snapshot_id, *tag)
+                    .await
+                    .map(Some)
+            };
+            match rebuilt {
+                Ok(Some(files)) => {
                     self.debug_log_manifest_listing_mismatch(snapshot_id, &files)
                         .await;
                 }
+                // Another snapshot is current now: nothing reads this one's
+                // manifest, and the rebuild after that change covers the new one.
+                Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(
                         table = self.table_metadata.table_name.as_str(),
@@ -34276,6 +34320,107 @@ impl CayenneTableProvider {
                 }
             }
         }
+    }
+
+    /// Rebuild the current snapshot's manifest from a listing of its directory,
+    /// for a table that stages a write's files before it moves them there.
+    /// `None`, with nothing written, when the snapshot is no longer the current
+    /// one.
+    ///
+    /// The flush of such a table's inline rows commits its staged file's
+    /// manifest row, and only then moves the file into the snapshot
+    /// ([`Self::publish_inline_flush_staged`]). That row is the proof recovery
+    /// finishes the move on: without it, recovery discards the staged file as
+    /// never committed, though the commit removed the inline entries its rows
+    /// came from. A listing taken between that commit and the move does not
+    /// hold the file, so recording the listing as the snapshot's complete
+    /// manifest would drop the row, and the rows with it at the next reload.
+    ///
+    /// So this never replaces the manifest. It adds the listed files' rows in
+    /// one commit. Then it removes a row only when the manifest, read after the
+    /// listing, recorded the row, the listing did not hold its file, and the
+    /// file is gone ([`Self::unlisted_files_gone`]). A row a commit adds after
+    /// that read is never one of those.
+    async fn rebuild_current_snapshot_manifest(
+        &self,
+        snapshot_id: &str,
+        tag: ManifestSequenceTag,
+    ) -> CatalogResult<Option<Vec<(String, u64)>>> {
+        let table_id = self.table_metadata.table_id.as_str();
+        let (files, rows, recorded) = self
+            .snapshot_manifest_rows_and_recorded(snapshot_id, tag, Vec::new(), true)
+            .await?;
+        if !rows.is_empty() {
+            match self
+                .catalog
+                .upsert_current_snapshot_files(table_id, snapshot_id, &rows)
+                .await
+            {
+                Ok(()) => {}
+                Err(CatalogError::SnapshotReplaced { .. }) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        self.uncommitted_files.forget(snapshot_id);
+        let listed: HashSet<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        let unlisted: Vec<String> = recorded
+            .into_iter()
+            .filter(|name| !listed.contains(name.as_str()))
+            .collect();
+        if !unlisted.is_empty() {
+            let gone = self.unlisted_files_gone(snapshot_id, unlisted).await;
+            self.catalog
+                .remove_snapshot_files(table_id, snapshot_id, &gone)
+                .await?;
+        }
+        Ok(Some(files))
+    }
+
+    /// Of `unlisted`, the names of rows of `snapshot_id`'s manifest whose files
+    /// a listing of its directory did not hold, those whose files are gone.
+    ///
+    /// A file a write has staged for the snapshot is named by the write's
+    /// staging WAL from before its commit until after its move, so it is not
+    /// gone while a WAL names it. One whose WAL has been removed since the
+    /// listing has been moved in, so the directory is listed again for the
+    /// rest: a row is removed only for a file in neither place. When the WALs
+    /// or the directory cannot be read, what is staged or moved in is not
+    /// known, and no file is judged gone: the next rebuild judges again.
+    async fn unlisted_files_gone(&self, snapshot_id: &str, unlisted: Vec<String>) -> Vec<String> {
+        drop(
+            self.inline_flush_gates
+                .enter(super::inline_flush::InlineFlushStep::RebuildUnlisted)
+                .await,
+        );
+        let unknown = |what: &str, error: &Error| {
+            tracing::debug!(
+                table = self.table_metadata.table_name.as_str(),
+                snapshot_id,
+                %error,
+                "Could not {what}, so the manifest rebuild removes no row this time"
+            );
+            Vec::new()
+        };
+        let staged = match self.files_staged_for(snapshot_id).await {
+            Ok(Some(staged)) => staged,
+            Ok(None) => return Vec::new(),
+            Err(error) => return unknown("read the staging WALs", &error),
+        };
+        let unstaged: Vec<String> = unlisted
+            .into_iter()
+            .filter(|name| !staged.contains(name))
+            .collect();
+        if unstaged.is_empty() {
+            return unstaged;
+        }
+        let now: HashSet<String> = match self.list_snapshot_files_with_sizes(snapshot_id).await {
+            Ok(files) => files.into_iter().map(|(name, _)| name).collect(),
+            Err(error) => return unknown("list the snapshot's directory again", &error),
+        };
+        unstaged
+            .into_iter()
+            .filter(|name| !now.contains(name))
+            .collect()
     }
 
     /// The post-write manifest rebuild, under a `compaction_lock` the caller

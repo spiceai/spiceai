@@ -1413,7 +1413,80 @@ async fn a_flush_cancelled_after_its_commit_refuses_writes_until_reopened(
             );
         }
 
+        // A table in the object-native location runs no such rebuild, and its
+        // stored files are not checked against a directory.
+        if !object_native {
+            // The maintenance pass that follows a write rebuilds the current
+            // snapshot's manifest from a listing of its directory, and a process
+            // that keeps serving until its restart runs it. A table that stages
+            // its flush's file has that file's manifest row as the only proof the
+            // flush committed, and the listing does not hold the file: the rebuild
+            // must leave the row. The rebuild is run here itself, since the pass
+            // the appends queued may already have run; the drain then ends this
+            // instance's maintenance before another opens the table.
+            let named_by_the_commit = manifest_file_names(&fixture, &table_id).await?;
+            assert!(
+                !named_by_the_commit.is_empty(),
+                "precondition: the flush's commit named its file in a manifest (keyed: {keyed})"
+            );
+            table.rebuild_manifests_as_after_a_write().await;
+            assert_eq!(
+                manifest_file_names(&fixture, &table_id).await?,
+                named_by_the_commit,
+                "a manifest rebuild after the cancelled publication leaves every row the flush committed (keyed: {keyed})"
+            );
+            table.drain_in_flight_maintenance().await?;
+            assert_eq!(
+                manifest_file_names(&fixture, &table_id).await?,
+                named_by_the_commit,
+                "and so does the rest of the table's maintenance (keyed: {keyed})"
+            );
+        }
+
         drop(table);
+        if !object_native {
+            // A dataset is loaded through the path that checks the stored files
+            // against the manifest before the table opens, here under the rule of
+            // a dataset that is dropped and reloaded from its source on any file
+            // the manifest records and the check does not find. A table that
+            // stages its flush's file has that file recorded and not yet in its
+            // snapshot: the check finds it staged, and recovery moves it in.
+            let loaded = Arc::new(
+                fixture
+                    .data_store
+                    .create(
+                        Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                        Arc::clone(&runtime_env),
+                        CreateTableOptions {
+                            table_name: name.clone(),
+                            schema: logs_schema(),
+                            primary_key: if keyed {
+                                vec!["id".to_string()]
+                            } else {
+                                vec![]
+                            },
+                            on_conflict: keyed.then(|| {
+                                OnConflict::Upsert(ColumnReference::new(vec!["id".to_string()]))
+                            }),
+                            base_path: fixture.data_store.base_path(&name),
+                            partition_column: None,
+                            vortex_config: VortexConfig {
+                                settings_change: cayenne::metadata::SettingsChangeAction::Rebuild,
+                                ..no_background_flush_config()
+                            },
+                        },
+                    )
+                    .await?,
+            );
+            assert_eq!(
+                scan_rows(Arc::clone(&loaded)).await?,
+                expected_rows(0..3_000),
+                "a dataset load reads every row once (keyed: {keyed})"
+            );
+            loaded.drain_in_flight_maintenance().await?;
+            drop(loaded);
+        }
+
         let reopened = reopen_logs_table(&fixture, &name, runtime_env).await?;
         assert_eq!(
             scan_rows(Arc::clone(&reopened)).await?,
@@ -1429,5 +1502,365 @@ async fn a_flush_cancelled_after_its_commit_refuses_writes_until_reopened(
             "and it takes writes again"
         );
     }
+    Ok(())
+}
+
+/// The names of the files the manifests of every snapshot of `table_id`
+/// record, sorted.
+async fn manifest_file_names(
+    fixture: &common::TestFixture,
+    table_id: &str,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut names: Vec<String> = fixture
+        .catalog
+        .get_all_snapshot_files(table_id)
+        .await?
+        .into_iter()
+        .map(|file| file.file_path)
+        .collect();
+    names.sort_unstable();
+    Ok(names)
+}
+
+/// A table of the logs schema, keyed on `id` when `keyed`, that takes every
+/// append inline and flushes only when a test asks, with three appends of
+/// 1,000 rows in its write buffer and no maintenance left to run.
+async fn table_with_three_inline_appends(
+    fixture: &common::TestFixture,
+    name: &str,
+    keyed: bool,
+    runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+) -> Result<Arc<CayenneTableProvider>, Box<dyn std::error::Error>> {
+    use datafusion_table_providers::util::{
+        column_reference::ColumnReference, on_conflict::OnConflict,
+    };
+
+    let schema = logs_schema();
+    let table = Arc::new(
+        fixture
+            .data_store
+            .create(
+                Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                runtime_env,
+                CreateTableOptions {
+                    table_name: name.to_string(),
+                    schema: logs_schema(),
+                    primary_key: if keyed {
+                        vec!["id".to_string()]
+                    } else {
+                        vec![]
+                    },
+                    on_conflict: keyed
+                        .then(|| OnConflict::Upsert(ColumnReference::new(vec!["id".to_string()]))),
+                    base_path: fixture.data_store.base_path(name),
+                    partition_column: None,
+                    vortex_config: no_background_flush_config(),
+                },
+            )
+            .await?,
+    );
+    for append in 0..3 {
+        let start = append * ROWS_PER_APPEND;
+        common::insert_batch(&table, logs_batch(&schema, start..start + ROWS_PER_APPEND)).await?;
+    }
+    // The maintenance the appends queued runs now, so that the only manifest
+    // rebuild beside the flush is the one the test runs.
+    table.drain_in_flight_maintenance().await?;
+    Ok(table)
+}
+
+#[test]
+fn a_manifest_rebuild_during_a_flush_keeps_the_rows_its_commit_wrote_sqlite() -> Result<(), String>
+{
+    common::run_with_backend_blocking(
+        common::BackendType::Sqlite,
+        a_manifest_rebuild_during_a_flush_keeps_the_rows_its_commit_wrote,
+    )
+}
+
+/// The rebuild of the current snapshot's manifest from a listing of its
+/// directory, which the maintenance pass after a write runs, started while a
+/// flush is between its metastore commit and the move of its file, leaves
+/// every manifest row that commit wrote. A table that stages the flush's file
+/// has the file's manifest row as the only proof the flush committed, and the
+/// directory does not hold the file until the move: a manifest rebuilt as that
+/// listing would drop the row, and a flush interrupted before its move would
+/// lose its rows on reload. A rebuild after the move names the same files.
+/// For a table without a primary key and one with, on the SQLite metastore: a
+/// table in the object-native location runs no such rebuild.
+async fn a_manifest_rebuild_during_a_flush_keeps_the_rows_its_commit_wrote(
+    fixture: common::TestFixture,
+) -> TestResult {
+    use cayenne::provider::InlineFlushStep;
+
+    for keyed in [false, true] {
+        let runtime_env = SessionContext::new().runtime_env();
+        let name = format!("rebuild_during_flush_{keyed}");
+        let table =
+            table_with_three_inline_appends(&fixture, &name, keyed, Arc::clone(&runtime_env))
+                .await?;
+        let table_id = table.table_id().to_string();
+
+        let mut hold = table.hold_inline_flush_at(InlineFlushStep::Publish).await;
+        let flush = tokio::spawn({
+            let table = Arc::clone(&table);
+            async move { table.checkpoint_inlined_data().await.map(|_| ()) }
+        });
+        tokio::time::timeout(FLUSH_STEP_WITHIN, hold.wait_until_reached())
+            .await
+            .map_err(|_| "the flush never reached its publish step")??;
+        assert_eq!(
+            fixture.catalog.get_inlined_data_count(&table_id).await?,
+            0,
+            "precondition: the flush's commit has landed"
+        );
+        let named_by_the_commit = manifest_file_names(&fixture, &table_id).await?;
+        assert!(
+            !named_by_the_commit.is_empty(),
+            "precondition: the flush's commit named its file in a manifest (keyed: {keyed})"
+        );
+
+        // The rebuild, run while the flush is between its commit and its move.
+        // It does not wait for the flush.
+        tokio::time::timeout(
+            FLUSH_STEP_WITHIN,
+            table.rebuild_manifests_as_after_a_write(),
+        )
+        .await
+        .map_err(|_| "the rebuild never finished beside the held flush")?;
+        assert_eq!(
+            manifest_file_names(&fixture, &table_id).await?,
+            named_by_the_commit,
+            "a rebuild left every row the flush's commit wrote while the flush had not moved its file (keyed: {keyed})"
+        );
+
+        // The flush moves its file and publishes it.
+        drop(hold);
+        tokio::time::timeout(FLUSH_STEP_WITHIN, flush)
+            .await
+            .map_err(|_| "the flush never finished")?
+            .map_err(|error| format!("the flush task: {error}"))??;
+        table.rebuild_manifests_as_after_a_write().await;
+        assert_eq!(
+            manifest_file_names(&fixture, &table_id).await?,
+            named_by_the_commit,
+            "a rebuild after the flush moved its file names the same files (keyed: {keyed})"
+        );
+        assert_eq!(
+            scan_rows(Arc::clone(&table)).await?,
+            expected_rows(0..3_000),
+            "every row is read once after the flush (keyed: {keyed})"
+        );
+
+        table.drain_in_flight_maintenance().await?;
+        drop(table);
+        let reopened = reopen_logs_table(&fixture, &name, runtime_env).await?;
+        assert_eq!(
+            scan_rows(reopened).await?,
+            expected_rows(0..3_000),
+            "after a reopen every row is read once (keyed: {keyed})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_manifest_rebuild_keeps_the_row_of_a_file_moved_in_after_its_listing_sqlite()
+-> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::Sqlite,
+        a_manifest_rebuild_keeps_the_row_of_a_file_moved_in_after_its_listing,
+    )
+}
+
+/// A manifest rebuild whose listing of the current snapshot's directory came
+/// before a flush moved its file there, and which looks for the file's staging
+/// WAL only after the flush has removed it, keeps the file's manifest row: it
+/// finds the file in the directory. For a table that stages its flush's file,
+/// one without a primary key on the SQLite metastore.
+async fn a_manifest_rebuild_keeps_the_row_of_a_file_moved_in_after_its_listing(
+    fixture: common::TestFixture,
+) -> TestResult {
+    use cayenne::provider::InlineFlushStep;
+
+    let runtime_env = SessionContext::new().runtime_env();
+    let name = "rebuild_overtaken_by_flush";
+    let table =
+        table_with_three_inline_appends(&fixture, name, false, Arc::clone(&runtime_env)).await?;
+    let table_id = table.table_id().to_string();
+
+    let mut publish = table.hold_inline_flush_at(InlineFlushStep::Publish).await;
+    let flush = tokio::spawn({
+        let table = Arc::clone(&table);
+        async move { table.checkpoint_inlined_data().await.map(|_| ()) }
+    });
+    tokio::time::timeout(FLUSH_STEP_WITHIN, publish.wait_until_reached())
+        .await
+        .map_err(|_| "the flush never reached its publish step")??;
+    let named_by_the_commit = manifest_file_names(&fixture, &table_id).await?;
+    assert_eq!(
+        named_by_the_commit.len(),
+        1,
+        "precondition: the flush's commit named its staged file"
+    );
+
+    // The rebuild lists the directory, without the file, and is held once it
+    // has found the row its listing did not hold.
+    let mut unlisted = table
+        .hold_inline_flush_at(InlineFlushStep::RebuildUnlisted)
+        .await;
+    let rebuild = tokio::spawn({
+        let table = Arc::clone(&table);
+        async move { table.rebuild_manifests_as_after_a_write().await }
+    });
+    tokio::time::timeout(FLUSH_STEP_WITHIN, unlisted.wait_until_reached())
+        .await
+        .map_err(|_| "the rebuild never found the row its listing did not hold")??;
+
+    // The flush moves its file in and removes its staging WAL; the rebuild
+    // then finds no WAL that names the file.
+    drop(publish);
+    tokio::time::timeout(FLUSH_STEP_WITHIN, flush)
+        .await
+        .map_err(|_| "the flush never finished")?
+        .map_err(|error| format!("the flush task: {error}"))??;
+    drop(unlisted);
+    tokio::time::timeout(FLUSH_STEP_WITHIN, rebuild)
+        .await
+        .map_err(|_| "the rebuild never finished")?
+        .map_err(|error| format!("the rebuild task: {error}"))?;
+
+    assert_eq!(
+        manifest_file_names(&fixture, &table_id).await?,
+        named_by_the_commit,
+        "the rebuild kept the row of the file the flush moved in after its listing"
+    );
+    assert_eq!(
+        scan_rows(Arc::clone(&table)).await?,
+        expected_rows(0..3_000),
+        "every row is read once"
+    );
+    table.drain_in_flight_maintenance().await?;
+    drop(table);
+    let reopened = reopen_logs_table(&fixture, name, runtime_env).await?;
+    assert_eq!(
+        scan_rows(reopened).await?,
+        expected_rows(0..3_000),
+        "after a reopen every row is read once"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_manifest_rebuild_removes_the_row_of_a_file_that_is_gone_and_keeps_a_staged_one_sqlite()
+-> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::Sqlite,
+        a_manifest_rebuild_removes_the_row_of_a_file_that_is_gone_and_keeps_a_staged_one,
+    )
+}
+
+/// One rebuild of the current snapshot's manifest removes the row of a data
+/// file that is no longer in the snapshot's directory, and keeps the row of a
+/// file a flush has staged and committed and not yet moved there. For a table
+/// that stages its flush's file, one without a primary key on the SQLite
+/// metastore.
+async fn a_manifest_rebuild_removes_the_row_of_a_file_that_is_gone_and_keeps_a_staged_one(
+    fixture: common::TestFixture,
+) -> TestResult {
+    use cayenne::provider::InlineFlushStep;
+
+    let schema = logs_schema();
+    let runtime_env = SessionContext::new().runtime_env();
+    let name = "rebuild_removes_gone_keeps_staged";
+    let table =
+        table_with_three_inline_appends(&fixture, name, false, Arc::clone(&runtime_env)).await?;
+    let table_id = table.table_id().to_string();
+
+    // A first flush, whole: its file is in the snapshot and in the manifest.
+    table.checkpoint_inlined_data().await?;
+    table.rebuild_manifests_as_after_a_write().await;
+    let first = manifest_file_names(&fixture, &table_id).await?;
+    assert_eq!(
+        first.len(),
+        1,
+        "precondition: the first flush's file is recorded"
+    );
+
+    // A second flush, held between its commit and its move.
+    for append in 3..6 {
+        let start = append * ROWS_PER_APPEND;
+        common::insert_batch(&table, logs_batch(&schema, start..start + ROWS_PER_APPEND)).await?;
+    }
+    table.drain_in_flight_maintenance().await?;
+    let mut hold = table.hold_inline_flush_at(InlineFlushStep::Publish).await;
+    let flush = tokio::spawn({
+        let table = Arc::clone(&table);
+        async move { table.checkpoint_inlined_data().await.map(|_| ()) }
+    });
+    tokio::time::timeout(FLUSH_STEP_WITHIN, hold.wait_until_reached())
+        .await
+        .map_err(|_| "the second flush never reached its publish step")??;
+    let staged: Vec<String> = manifest_file_names(&fixture, &table_id)
+        .await?
+        .into_iter()
+        .filter(|file| !first.contains(file))
+        .collect();
+    assert_eq!(
+        staged.len(),
+        1,
+        "precondition: the second flush's commit recorded its staged file"
+    );
+
+    // The first flush's file leaves the snapshot's directory, as a file
+    // removed without its manifest row.
+    let mut removed = 0;
+    let mut directories = vec![std::path::PathBuf::from(fixture.data_store.base_path(name))];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory)?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if path.file_name().and_then(std::ffi::OsStr::to_str) == Some(first[0].as_str())
+            {
+                std::fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+    }
+    assert_eq!(
+        removed, 1,
+        "precondition: the first flush's file was on disk, once"
+    );
+
+    tokio::time::timeout(
+        FLUSH_STEP_WITHIN,
+        table.rebuild_manifests_as_after_a_write(),
+    )
+    .await
+    .map_err(|_| "the rebuild never finished beside the held flush")?;
+    assert_eq!(
+        manifest_file_names(&fixture, &table_id).await?,
+        staged,
+        "the rebuild removed the row of the file that is gone and kept the staged file's"
+    );
+
+    drop(hold);
+    tokio::time::timeout(FLUSH_STEP_WITHIN, flush)
+        .await
+        .map_err(|_| "the second flush never finished")?
+        .map_err(|error| format!("the flush task: {error}"))??;
+    table.rebuild_manifests_as_after_a_write().await;
+    assert_eq!(
+        manifest_file_names(&fixture, &table_id).await?,
+        staged,
+        "a rebuild after the second flush moved its file names that file alone"
+    );
+    assert_eq!(
+        scan_rows(Arc::clone(&table)).await?,
+        expected_rows(3_000..6_000),
+        "the second flush's rows are read once; the removed file's are gone"
+    );
+    table.drain_in_flight_maintenance().await?;
     Ok(())
 }

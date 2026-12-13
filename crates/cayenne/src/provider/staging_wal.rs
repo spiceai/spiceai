@@ -1495,6 +1495,19 @@ struct LocatedStagingWal {
     location: String,
 }
 
+/// The files the staging WAL of an inline flush (`wal`, the bytes of the WAL
+/// file) stages for `snapshot_id`: those recovery moves into the snapshot when
+/// the table opens, provided the snapshot's manifest names every one of them.
+/// `None` for a WAL that fails its checksum, does not parse, is not an inline
+/// flush's, or targets another snapshot. For a check of a table's files that
+/// runs before the table, and so its recovery, exists.
+pub(crate) fn inline_flush_files_staged_for(wal: &[u8], snapshot_id: &str) -> Option<Vec<String>> {
+    let payload = super::wal_checksum::verify(wal).ok()?;
+    let wal = serde_json::from_slice::<StagingWal>(payload.bytes()).ok()?;
+    (wal.target_snapshot == snapshot_id && !wal.replaces_inlined.is_empty())
+        .then_some(wal.staged_files)
+}
+
 /// The result of reading one staging-WAL record on recovery.
 #[derive(Debug)]
 enum StagingWalOutcome {
@@ -3047,6 +3060,32 @@ impl CayenneTableProvider {
             message: format!("Failed to list the table's staging directory: {join_error}"),
         })?
         .map_err(|source| Error::IoError { source })
+    }
+
+    /// The files the staging WALs that target `snapshot_id` name: those a
+    /// write has staged for the snapshot and may not have moved into it yet. A
+    /// write's WAL names its files from before its commit until after its move.
+    /// `None` when a WAL fails its checksum, so what it stages is not known.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the staging WALs cannot be listed, read or parsed.
+    pub(crate) async fn files_staged_for(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<std::collections::HashSet<String>>> {
+        let mut staged = std::collections::HashSet::new();
+        for located in self.read_staging_wals().await? {
+            match located.outcome {
+                StagingWalOutcome::Parsed(wal) => {
+                    if wal.target_snapshot == snapshot_id {
+                        staged.extend(wal.staged_files);
+                    }
+                }
+                StagingWalOutcome::Corrupt(_) => return Ok(None),
+            }
+        }
+        Ok(Some(staged))
     }
 
     async fn read_staging_wals(&self) -> Result<Vec<LocatedStagingWal>> {
