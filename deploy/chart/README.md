@@ -66,7 +66,7 @@ A render that cannot read the cluster, such as `helm template`, `helm install --
 | `livenessProbe`                    | Kubernetes liveness probe configuration                                      | see `values.yaml`                 |
 | `readinessProbe`                   | Kubernetes readiness probe configuration                                     | see `values.yaml`                 |
 | `startupProbe`                     | Kubernetes startup probe configuration                                       | see `values.yaml`                 |
-| `stateful.enabled`                 | Use a StatefulSet with PVC                                                   | `false`                           |
+| `stateful.enabled`                 | Use a StatefulSet with PVC; the Cayenne warm tier is kept on it, sized to half | `false`                           |
 | `stateful.storageClass`            | StorageClass for StatefulSet PVC                                             | `standard`                        |
 | `stateful.size`                    | PVC size                                                                     | `1Gi`                             |
 | `stateful.mountPath`               | Mount path in container                                                      | `/data`                           |
@@ -74,7 +74,7 @@ A render that cannot read the cluster, such as `helm template`, `helm install --
 | `monitoring.podMonitor.tlsConfig`  | Prometheus Operator `SafeTLSConfig` for the scrape; set: scrape over HTTPS   | `{}`                              |
 | `additionalLabels`                 | Labels added to all resources                                                | `{}`                              |
 | `additionalEnv`                    | Extra environment variables                                                  | `[]`                              |
-| `resources`                        | CPU/memory requests and limits                                               | `{}`                              |
+| `resources`                        | CPU/memory requests and limits; an `ephemeral-storage` limit sizes the warm tier to half | `{}`                              |
 | `volumes`                          | Additional volumes                                                           | `[]`                              |
 | `volumeMounts`                     | Additional volume mounts                                                     | `[]`                              |
 | `spicepod`                         | Spicepod configuration (inlined into a ConfigMap)                            | see `values.yaml`                 |

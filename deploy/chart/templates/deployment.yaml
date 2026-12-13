@@ -133,6 +133,19 @@ spec:
                   resource: requests.cpu
                   divisor: 1m
             {{- end }}
+            {{- /*
+              The pod's ephemeral-storage limit in bytes (no divisor), so spiced can
+              size the Cayenne warm tier from it. Guarded on the limit being set: with
+              no limit, resourceFieldRef does not give a value spiced can size from,
+              and the variable must be absent so spiced knows no limit is declared.
+            */}}
+            {{- if and .Values.resources .Values.resources.limits (index .Values.resources.limits "ephemeral-storage") }}
+            - name: SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES
+              valueFrom:
+                resourceFieldRef:
+                  containerName: spiceai
+                  resource: limits.ephemeral-storage
+            {{- end }}
             {{- if .Values.additionalEnv }}
             {{- .Values.additionalEnv | toYaml | nindent 12 }}
             {{- end }}
@@ -168,6 +181,14 @@ spec:
             {{- if .Values.stateful.enabled }}
             - name: {{ .Release.Name }}-data
               mountPath: {{ .Values.stateful.mountPath }}
+            {{- /*
+              The Cayenne warm tier lives on the data volume so it survives a pod
+              restart and is sized from the volume. The working dir is /app and
+              spiced's data directory is <working dir>/.spice/data.
+            */}}
+            - name: {{ .Release.Name }}-data
+              mountPath: /app/.spice/data/warm
+              subPath: warm
             {{- end }}
           {{- if .Values.resources }}
           resources: {{ toYaml .Values.resources | nindent 12 }}
