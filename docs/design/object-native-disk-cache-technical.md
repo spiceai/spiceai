@@ -334,8 +334,9 @@ declares in `SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES`. The deployment sets it
 only when the pod has an ephemeral-storage limit, as the Helm chart does: for
 a container without one, the Kubernetes downward API reports the node's
 allocatable storage. An `emptyDir` with its own `sizeLimit` is not visible to
-Spice; when that limit is below half of the pod's ephemeral-storage limit, set
-`cayenne_warm_tier_mb`. The rules are under
+Spice; when that limit is below the size Spice would pick (half of the pod's
+ephemeral-storage limit, or an eighth of memory for a path with no limit
+declared), set `cayenne_warm_tier_mb`. The rules are under
 [Sizing and mount rules](#sizing-and-mount-rules); the parameters and log
 texts are in [#15971](https://github.com/spiceai/spiceai/issues/15971).
 
@@ -719,8 +720,9 @@ filesystems (tmpfs, ramfs) and network or remote filesystems (NFS, SMB, Ceph,
 Lustre, 9p, virtiofs, and FUSE, `fuse` or `fuse.<subtype>` such as
 `fuse.fuse-overlayfs`, but not `fuseblk`) are refused, with a WARN when the
 cache was configured explicitly. Detection reads `/proc/self/mountinfo` and is
-Linux-only; when it cannot tell the directory's filesystem type, the warm
-tier holds nothing, with a WARN. A
+Linux-only: on other platforms no filesystem is refused and the size comes
+from the volume. On Linux, when it cannot tell the directory's filesystem
+type, the warm tier holds nothing, with a WARN. A
 container is recognised by `KUBERNETES_SERVICE_HOST`, `/.dockerenv`,
 `/run/.containerenv`, or a cgroup memory limit; under a memory limit alone,
 `/` counts as the container's root only when it is an image filesystem, so a
