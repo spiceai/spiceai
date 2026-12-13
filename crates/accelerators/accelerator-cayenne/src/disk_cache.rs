@@ -694,19 +694,31 @@ fn disk_cache_open_failed_message(
     )
 }
 
+/// The folder a failed open names: the blocks folder when the error is an I/O
+/// failure inside it, otherwise the tier's root (the root, its lock file).
+fn disk_cache_failed_folder(
+    root: &std::path::Path,
+    error: &object_store_cache::Error,
+) -> std::path::PathBuf {
+    let blocks = root.join(object_store_cache::BLOCKS_DIR);
+    match error {
+        object_store_cache::Error::Io { path, .. } if path.starts_with(&blocks) => blocks,
+        _ => root.to_path_buf(),
+    }
+}
+
 /// The WARN line for a warm tier whose files could not be read or written at
-/// open; they are kept, so the next start tries again. `dir` is the warm
-/// tier's root; the message names its blocks folder where it talks about files.
+/// open; they are kept, so the next start tries again. `dir` is the tier's
+/// root and `files` the folder (see `disk_cache_failed_folder`) to delete.
 fn disk_cache_files_failed_message(
     location: &str,
     dir: &std::path::Path,
+    files: &std::path::Path,
     cause: &dyn std::fmt::Display,
 ) -> String {
-    let blocks = dir.join(object_store_cache::BLOCKS_DIR);
-    let blocks = blocks.display();
-    let dir = dir.display();
+    let (dir, files) = (dir.display(), files.display());
     format!(
-        "The Cayenne warm tier for '{location}' holds nothing for this run: failed to open its files at '{blocks}', so every read of Cayenne data that misses memory goes to the object store. Check the disk that holds '{dir}', or delete '{blocks}' to start the warm tier empty. Cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier for '{location}' holds nothing for this run: failed to open its files at '{files}', so every read of Cayenne data that misses memory goes to the object store. Check the disk that holds '{dir}', or delete '{files}' to start the warm tier empty. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -1005,7 +1017,12 @@ async fn open_disk_cache(
         Err(error @ object_store_cache::Error::Io { .. }) => {
             tracing::warn!(target: "runtime::builder",
                 "{}",
-                disk_cache_files_failed_message(&location, &dir, &error)
+                disk_cache_files_failed_message(
+                    &location,
+                    &dir,
+                    &disk_cache_failed_folder(&dir, &error),
+                    &error
+                )
             );
             return;
         }
@@ -1052,7 +1069,7 @@ mod test {
         ContainerSignal, DiskCacheBasis, DiskCacheBudget, DiskCacheDecision, DiskCacheMount,
         DiskCacheVolumeChecked, SizingInputs, budget_for_mount, container_signal_from,
         create_disk_cache_dir, disk_cache_budget_bytes, disk_cache_decision,
-        disk_cache_default_budget_bytes, disk_cache_files_failed_message,
+        disk_cache_default_budget_bytes, disk_cache_failed_folder, disk_cache_files_failed_message,
         disk_cache_locked_message, disk_cache_node_disk_message, disk_cache_open_budget,
         disk_cache_open_failed_message, disk_cache_opened_message, disk_cache_reopen_message,
         disk_cache_unsupported_platform_message, disk_cache_unusable_path_message,
@@ -2297,11 +2314,35 @@ mod test {
                 "The Cayenne warm tier for 's3://bucket/state/' holds nothing: failed to open it at '/srv/.spice/data/warm', so every read of Cayenne data that misses memory goes to the object store. Cause: Permission denied (os error 13).{SEE}"
             )
         );
+        let root_files = Path::new("/srv/.spice/data/warm");
         assert_eq!(
-            disk_cache_files_failed_message(location, dir, &cause),
+            disk_cache_files_failed_message(location, dir, root_files, &cause),
+            format!(
+                "The Cayenne warm tier for 's3://bucket/state/' holds nothing for this run: failed to open its files at '/srv/.spice/data/warm', so every read of Cayenne data that misses memory goes to the object store. Check the disk that holds '/srv/.spice/data/warm', or delete '/srv/.spice/data/warm' to start the warm tier empty. Cause: Permission denied (os error 13).{SEE}"
+            )
+        );
+        let blocks = Path::new("/srv/.spice/data/warm/blocks");
+        assert_eq!(
+            disk_cache_files_failed_message(location, dir, blocks, &cause),
             format!(
                 "The Cayenne warm tier for 's3://bucket/state/' holds nothing for this run: failed to open its files at '/srv/.spice/data/warm/blocks', so every read of Cayenne data that misses memory goes to the object store. Check the disk that holds '/srv/.spice/data/warm', or delete '/srv/.spice/data/warm/blocks' to start the warm tier empty. Cause: Permission denied (os error 13).{SEE}"
             )
+        );
+        let io = |path: &str| object_store_cache::Error::Io {
+            action: "open",
+            path: path.into(),
+            source: std::io::Error::other("denied"),
+        };
+        assert_eq!(
+            disk_cache_failed_folder(dir, &io("/srv/.spice/data/warm/lock")),
+            root_files
+        );
+        assert_eq!(
+            disk_cache_failed_folder(
+                dir,
+                &io("/srv/.spice/data/warm/blocks/slabs/slab-00000000.dat")
+            ),
+            blocks
         );
     }
 

@@ -412,8 +412,9 @@ async fn install_warns_about_cache_files_dropped_or_unindexed_at_open() {
     assert_eq!(output.matches(&expected).count(), 1, "{output}");
     let idx = slabs.join("slab-00000001.idx");
     let expected = format!(
-        "WARN cayenne::disk_cache: The Cayenne warm tier failed to write the index of 1 file in '{dir}' at startup, so it serves that file from a scan of its contents, and every start scans it again, which takes longer. Check the disk that holds '{dir}'. Cause: Failed to write cache file {idx}: Is a directory (os error 21). See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        "WARN cayenne::disk_cache: The Cayenne warm tier failed to write the index of 1 file in '{dir}' at startup, so it serves that file from a scan of its contents, and every start scans it again, which takes longer. Check the disk that holds '{root}'. Cause: Failed to write warm tier file {idx}: Is a directory (os error 21). See: https://spiceai.org/docs/components/data-accelerators/cayenne",
         dir = dir.path().join("blocks").display(),
+        root = dir.path().display(),
         idx = idx.display(),
     );
     assert_eq!(output.matches(&expected).count(), 1, "{output}");

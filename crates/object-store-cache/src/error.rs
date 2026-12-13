@@ -24,14 +24,14 @@ use snafu::Snafu;
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum Error {
-    #[snafu(display("Failed to {action} cache file {}: {source}", path.display()))]
+    #[snafu(display("Failed to {action} warm tier file {}: {source}", path.display()))]
     Io {
         action: &'static str,
         path: PathBuf,
         source: std::io::Error,
     },
 
-    #[snafu(display("A blocking cache task failed: {source}"))]
+    #[snafu(display("A blocking warm tier task failed: {source}"))]
     Join { source: tokio::task::JoinError },
 
     #[snafu(display(
@@ -43,12 +43,12 @@ pub enum Error {
     BlockTooLarge { len: usize, max: usize },
 
     #[snafu(display(
-        "The block of '{path}' was not cached: the cache holds blocks of another version of the object"
+        "The block of '{path}' was not kept: the warm tier holds blocks of another version of the object"
     ))]
     OtherVersion { path: String },
 
     #[snafu(display(
-        "Failed to create a slab file in cache directory {}: every slab number is used. Remove the directory's slab files to reset the cache",
+        "Failed to create a slab file in warm tier directory {}: every slab number is used. Remove the directory's slab files to start the warm tier's blocks empty",
         path.display()
     ))]
     NoSlabId { path: PathBuf },
@@ -98,6 +98,33 @@ mod tests {
         assert_eq!(
             Error::UnsupportedPlatform.to_string(),
             "Failed to open the warm tier: it needs Unix file APIs, which this platform does not have. Run without the warm tier on this platform"
+        );
+    }
+
+    #[test]
+    fn file_and_slab_errors_name_the_warm_tier() {
+        assert_eq!(
+            Error::Io {
+                action: "read",
+                path: PathBuf::from("/srv/warm/blocks/slabs/slab-00000000.dat"),
+                source: std::io::Error::other("disk full"),
+            }
+            .to_string(),
+            "Failed to read warm tier file /srv/warm/blocks/slabs/slab-00000000.dat: disk full"
+        );
+        assert_eq!(
+            Error::OtherVersion {
+                path: "a/b".to_string()
+            }
+            .to_string(),
+            "The block of 'a/b' was not kept: the warm tier holds blocks of another version of the object"
+        );
+        assert_eq!(
+            Error::NoSlabId {
+                path: PathBuf::from("/srv/warm/blocks/slabs")
+            }
+            .to_string(),
+            "Failed to create a slab file in warm tier directory /srv/warm/blocks/slabs: every slab number is used. Remove the directory's slab files to start the warm tier's blocks empty"
         );
     }
 }
