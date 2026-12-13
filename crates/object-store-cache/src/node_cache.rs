@@ -3492,28 +3492,22 @@ fn slab_layout(budget: u64, tuning: &Tuning) -> crate::block_store::slab::Layout
     }
 }
 
-/// The slab size of each write stream: `budget / 512`, between 16 MiB and
-/// 256 MiB, at most an eighth of `budget`, at least one entry of
-/// `block_bytes`. A slab stays small against the budget so a reclaim frees
-/// little at a time; the floor keeps a slab file worth its metadata. Both
-/// streams' active slabs count against the budget and cannot be reclaimed
-/// while written, so a budget under 128 MiB takes an eighth, as that leaves
-/// six sealed slabs to reclaim from. Slabs already on disk keep their size
-/// across a budget change: only new slabs take the new one.
+/// The slab size of each write stream: [`SLAB_BYTES`], at most an eighth of
+/// `budget`, at least one entry of `block_bytes`. Both streams' active slabs
+/// count against the budget and cannot be reclaimed while written, so a
+/// budget under 128 MiB takes an eighth, as that leaves six sealed slabs to
+/// reclaim from. Slabs already on disk keep their size: only new slabs take
+/// a new one.
 #[cfg(unix)]
 fn slab_bytes(budget: u64, block_bytes: u64) -> u64 {
-    let scaled = (budget / SLABS_PER_BUDGET)
-        .clamp(MIN_SLAB_BYTES, crate::block_store::slab::DEFAULT_SLAB_BYTES)
-        .min(budget / 8);
-    aligned_slab_bytes(scaled, block_bytes)
+    aligned_slab_bytes(SLAB_BYTES.min(budget / 8), block_bytes)
 }
 
-/// Slabs of one stream that fit the budget, before the clamps.
+/// The same at every budget, so nodes with different volumes evict alike. A
+/// reclaim frees a whole slab: a small one costs few hot blocks, and more
+/// files.
 #[cfg(unix)]
-const SLABS_PER_BUDGET: u64 = 512;
-/// The smallest slab a large budget gets.
-#[cfg(unix)]
-const MIN_SLAB_BYTES: u64 = 16 << 20;
+const SLAB_BYTES: u64 = 16 << 20;
 
 /// `bytes` down to a whole number of 4 KiB pages, at least one entry of
 /// `block_bytes`.
@@ -3560,33 +3554,19 @@ mod tests {
         assert!(!check(1, Some((64 << 20) + 4096), None));
     }
 
-    /// Each stream's slab is `budget / 512` in 16..=256 MiB, at most an
-    /// eighth of the budget, at least one entry, on 4 KiB pages. Expected
-    /// values are worked by hand: 1 GiB / 512 = 2 MiB, raised to 16 MiB;
-    /// 8 GiB / 512 = 16 MiB; 64 GiB / 512 = 128 MiB; 128 GiB / 512 =
-    /// 256 MiB; 1 TiB / 512 = 2 GiB, cut to 256 MiB; 64 MiB / 8 = 8 MiB.
+    /// Each stream's slab is 16 MiB at any budget that holds eight of them
+    /// (128 MiB), an eighth of a smaller budget, at least one entry, on
+    /// 4 KiB pages. Expected values are worked by hand.
     #[test]
-    fn slab_size_scales_with_the_budget() {
+    fn slab_size_is_fixed_unless_the_budget_is_small() {
         let block = 1 << 20;
-        assert_eq!(slab_bytes(512 << 20, block), 16 << 20);
-        assert_eq!(slab_bytes(1 << 30, block), 16 << 20);
-        assert_eq!(slab_bytes(4 << 30, block), 16 << 20);
-        assert_eq!(slab_bytes(6 << 30, block), 16 << 20);
-        assert_eq!(slab_bytes(8 << 30, block), 16 << 20);
-        assert_eq!(slab_bytes(12 << 30, block), 24 << 20);
-        assert_eq!(slab_bytes(64 << 30, block), 128 << 20);
-        assert_eq!(slab_bytes(128 << 30, block), 256 << 20);
-        assert_eq!(slab_bytes(1 << 40, block), 256 << 20);
-        // Under 128 MiB the eighth is below the floor and wins.
+        for budget in [128 << 20, 1 << 30, 6 << 30, 64 << 30, 1 << 40] {
+            assert_eq!(slab_bytes(budget, block), 16 << 20, "budget {budget}");
+        }
+        assert_eq!(slab_bytes((128 << 20) - 1, block), (16 << 20) - 4096);
         assert_eq!(slab_bytes(64 << 20, block), 8 << 20);
         assert_eq!(slab_bytes((64 << 20) + 4095, block), 8 << 20);
         assert_eq!(slab_bytes(1 << 20, block), entry_len(block));
-        // Rounds down to a page: (12 GiB + 51200) / 512 is 24 MiB + 100.
-        assert_eq!(slab_bytes((12 << 30) + 512 * 100, block), 24 << 20);
-        assert_eq!(
-            slab_bytes((12 << 30) + 512 * 4096, block),
-            (24 << 20) + 4096
-        );
         assert_eq!(aligned_slab_bytes((8 << 20) + 4095, block), 8 << 20);
         assert_eq!(aligned_slab_bytes(4096, block), entry_len(block));
     }

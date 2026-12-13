@@ -629,7 +629,7 @@ async fn restart_keeps_the_cache_within_its_budget() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reopen_at_another_budget_keeps_old_slabs_readable_and_evictable() {
     const SMALL: u64 = 64 * MIB; // 8 MiB slabs
-    const LARGE: u64 = 12 * 1024 * MIB; // 24 MiB slabs
+    const LARGE: u64 = 1024 * MIB; // 16 MiB slabs
     let store = Arc::new(TestStore::default());
     let objects = |generation: u64, count: u64| {
         (0..count)
@@ -692,16 +692,16 @@ async fn reopen_at_another_budget_keeps_old_slabs_readable_and_evictable() {
                 .len()
         })
         .collect();
-    // 24 MiB slabs: longer than the small budget's 8 MiB, and none beyond 24.
+    // 16 MiB slabs: longer than the small budget's 8 MiB, and none beyond 16.
     assert!(
-        sizes.iter().any(|len| *len > 8 * MIB) && sizes.iter().all(|len| *len <= 24 * MIB),
+        sizes.iter().any(|len| *len > 8 * MIB) && sizes.iter().all(|len| *len <= 16 * MIB),
         "slab file lengths under the large budget: {sizes:?}"
     );
     assert!(cache.stats().used_bytes > SMALL, "{:?}", cache.stats());
     drop(cached);
     drop(cache);
 
-    // Smaller budget again: the cache starts over budget, the 24 MiB slabs
+    // Smaller budget again: the cache starts over budget, the 16 MiB slabs
     // are reclaimed, and what stays of both older generations is right.
     let cache = open(tmp.path(), SMALL, MIB, roomy()).await;
     assert!(cache.stats().used_bytes > SMALL, "{:?}", cache.stats());
