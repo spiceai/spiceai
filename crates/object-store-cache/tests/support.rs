@@ -131,7 +131,7 @@ impl BlockStore for FaultStore {
             tokio::time::sleep(self.get_delay).await;
         }
         if self.fail_gets.load(Ordering::SeqCst) {
-            return Err(injected("read", "slabs/slab-00000000.dat", "read"));
+            return Err(injected("read", "blocks/slabs/slab-00000000.dat", "read"));
         }
         self.inner.get(key).await
     }
@@ -152,7 +152,7 @@ impl BlockStore for FaultStore {
                 found: vec![None; reads.len()],
                 errors: vec![PartsError {
                     parts: reads.len(),
-                    error: injected("read", "slabs/slab-00000000.dat", "read"),
+                    error: injected("read", "blocks/slabs/slab-00000000.dat", "read"),
                 }],
             };
         }
@@ -166,7 +166,11 @@ impl BlockStore for FaultStore {
     }
     async fn remove_objects(&self, objects: &[ObjectKey]) -> object_store_cache::Result<u64> {
         if self.fail_remove.load(Ordering::SeqCst) {
-            return Err(injected("write", "slabs/slab-00000000.del", "tombstone"));
+            return Err(injected(
+                "write",
+                "blocks/slabs/slab-00000000.del",
+                "tombstone",
+            ));
         }
         self.inner.remove_objects(objects).await
     }
@@ -760,9 +764,15 @@ pub(crate) async fn put(store: &TestStore, path: &str, bytes: &Bytes) {
         .expect("put");
 }
 
-/// The slab directory of the cache or slab store in `dir`.
+/// The slab directory of the slab store in `dir`; a cache's slab store is in
+/// its [`blocks_dir`].
 pub(crate) fn slab_dir(dir: &std::path::Path) -> PathBuf {
     dir.join(testing::SLAB_DIR)
+}
+
+/// The folder of the blocks in the cache directory `dir`.
+pub(crate) fn blocks_dir(dir: &std::path::Path) -> PathBuf {
+    dir.join(testing::BLOCKS_DIR)
 }
 
 /// Sorted names of the entries in `dir`.
