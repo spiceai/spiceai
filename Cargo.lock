@@ -3676,6 +3676,7 @@ dependencies = [
  "paste",
  "prost 0.14.3",
  "range-rescale",
+ "rayon",
  "roaring",
  "rstest 0.26.1",
  "runtime-datafusion",

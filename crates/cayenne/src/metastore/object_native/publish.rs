@@ -308,12 +308,9 @@ impl Inner {
     pub(super) async fn commit_now(&mut self, action: Action) -> CatalogResult<()> {
         self.ensure_accepting()?;
         self.flush().await?;
-        let record = Record {
-            committed_unix_ms: 0,
-            actions: vec![action],
-        };
-        self.revision += 1;
-        self.apply_record(&record, true).map_err(invalid)?;
+        // A `Resolve` that commits applies every prepared action.
+        let (record, applied) = self.apply_next(vec![action], false).await?;
+        applied.map_err(invalid)?;
         self.publish_buffers(vec![Pending {
             tables: std::collections::BTreeSet::new(),
             actions: record.actions,

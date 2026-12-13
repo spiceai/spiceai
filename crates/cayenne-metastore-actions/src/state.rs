@@ -307,6 +307,30 @@ impl DatasetState {
     /// as a record beside the one as written, and kept only if every table it
     /// carries in ends exactly the same; otherwise `actions` is unchanged.
     pub fn carry_files(&self, actions: &mut [Action]) {
+        let _ = self.carry_files_applied(actions);
+    }
+
+    /// The state `actions` leave applied to a copy of this one as the next
+    /// record, restated first as [`Self::carry_files`] does when `carry`. This
+    /// state is unchanged either way, so the work can run away from it and the
+    /// result replace it. Restating applies the record to copies already, so
+    /// when it does, one of those is the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApplyError`] when the record is refused.
+    pub fn applied(&self, actions: &mut [Action], carry: bool) -> Result<Self> {
+        if carry && let Some(state) = self.carry_files_applied(actions) {
+            return Ok(state);
+        }
+        let mut state = self.clone();
+        state.apply_actions(actions)?;
+        Ok(state)
+    }
+
+    /// [`Self::carry_files`], returning the state `actions`, as they are left,
+    /// make applied as one record, when restating built it.
+    fn carry_files_applied(&self, actions: &mut [Action]) -> Option<Self> {
         let mut restated = actions.to_vec();
         let mut working = self.clone();
         let mut tables = BTreeSet::new();
@@ -317,28 +341,25 @@ impl DatasetState {
                 tables.insert(add.table_id.clone());
                 // Applied as written, which is how the copy carries on.
                 let written = std::mem::replace(action, Action::new(Kind::AddFilesFrom(carried)));
-                if working.apply_action(&written).is_err() {
-                    return;
-                }
+                working.apply_action(&written).ok()?;
                 continue;
             }
-            if working.apply_action(action).is_err() {
-                return;
-            }
+            working.apply_action(action).ok()?;
         }
         if tables.is_empty() {
-            return;
+            return None;
         }
         let (mut written, mut carried) = (self.clone(), self.clone());
-        if written.apply_actions(actions).is_err() || carried.apply_actions(&restated).is_err() {
-            return;
-        }
+        written.apply_actions(actions).ok()?;
+        carried.apply_actions(&restated).ok()?;
         if tables
             .iter()
             .all(|table| written.tables.get(table) == carried.tables.get(table))
         {
             actions.clone_from_slice(&restated);
+            return Some(carried);
         }
+        Some(written)
     }
 
     fn carried(&self, add: &crate::proto::AddFiles) -> Option<crate::proto::SnapshotDelta> {
