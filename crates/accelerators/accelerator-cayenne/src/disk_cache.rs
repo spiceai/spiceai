@@ -351,7 +351,7 @@ fn disk_cache_budget_bytes(
 /// container's root only when it is an image filesystem or a container
 /// runtime left its mark: under a memory limit alone it is a host's or VM's
 /// own disk. A mount of its own keeps the budget, and an unknown mount (not
-/// Linux) takes the memory share by default.
+/// Linux) takes half of a declared limit, or else the memory share by default.
 fn budget_for_mount(
     budget: DiskCacheBudget,
     sizing: SizingInputs,
@@ -362,12 +362,16 @@ fn budget_for_mount(
         return Ok(budget);
     }
     let node_disk = match mount {
+        // The volume may be the node's disk: a declared limit bounds it.
         None => {
-            return Ok(match budget {
-                DiskCacheBudget::HalfOfVolume => DiskCacheBudget::EighthOfMemoryMountUnknown(
-                    disk_cache_default_budget_bytes(sizing.total_memory),
-                ),
-                other => other,
+            return Ok(match (sizing.storage_limit, budget) {
+                (Some(limit), _) => DiskCacheBudget::HalfOfStorageLimit(limit),
+                (None, DiskCacheBudget::HalfOfVolume) => {
+                    DiskCacheBudget::EighthOfMemoryMountUnknown(disk_cache_default_budget_bytes(
+                        sizing.total_memory,
+                    ))
+                }
+                (None, other) => other,
             });
         }
         Some(DiskCacheMount::Root { fstype })
@@ -1477,7 +1481,7 @@ mod test {
         let most = Ok(DiskCacheBudget::MostOfVolume);
         let on_root = Err("on the container's root filesystem (overlay)".to_string());
         let on_empty_dir = Err("on a Kubernetes emptyDir volume".to_string());
-        let rows: [Row; 18] = [
+        let rows: [Row; 19] = [
             // Not in a container: the mount and the limit change nothing.
             (
                 "host, no mountinfo",
@@ -1612,23 +1616,32 @@ mod test {
                 on_root,
                 Ok(eighth),
             ),
-            // In a container, mount unknown: the memory share, or most of
-            // the volume for a path, whatever the limit.
+            // In a container, mount unknown: half of a declared limit;
+            // without one, the memory share, or most of the volume for a
+            // path.
             (
                 "container, no mountinfo",
                 RUNTIME,
                 None,
                 None,
                 Ok(DiskCacheBudget::EighthOfMemoryMountUnknown(8 * GIB)),
-                most.clone(),
+                most,
             ),
             (
                 "container, no mountinfo, limit",
                 RUNTIME,
                 Some(LIMIT),
                 None,
-                Ok(DiskCacheBudget::EighthOfMemoryMountUnknown(8 * GIB)),
-                most,
+                Ok(half_limit),
+                Ok(half_limit),
+            ),
+            (
+                "memory limit, no mountinfo, limit",
+                MEMORY_LIMIT,
+                Some(LIMIT),
+                None,
+                Ok(half_limit),
+                Ok(half_limit),
             ),
         ];
         for (row, container, limit, mount, nothing_set, path_only) in rows {
@@ -1765,6 +1778,13 @@ mod test {
             open(DiskCacheBudget::HalfOfVolume, sizing(RUNTIME), None),
             Ok((8 * GIB, DiskCacheBasis::EighthOfMemoryMountUnknown))
         );
+        for budget in [DiskCacheBudget::HalfOfVolume, DiskCacheBudget::MostOfVolume] {
+            assert_eq!(
+                open(budget, sizing_with(RUNTIME, Some(LIMIT)), None),
+                Ok((10 * GIB, DiskCacheBasis::HalfOfStorageLimit(LIMIT))),
+                "{budget:?}, mount unknown"
+            );
+        }
         assert_eq!(
             open(
                 DiskCacheBudget::MostOfVolume,

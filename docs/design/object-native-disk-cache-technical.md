@@ -325,7 +325,8 @@ warm tier hold nothing. Otherwise:
 | In a container, on a volume of its own | Half the volume | The whole volume less the reserve |
 | In a container, on its root filesystem or an `emptyDir`, storage limit declared | Half of the limit | Half of the limit |
 | The same, no storage limit declared | Holds nothing | An eighth of memory, clamped to 2–16 GiB |
-| In a container, mount unknown (not Linux) | An eighth of memory, clamped to 2–16 GiB | The whole volume less the reserve |
+| In a container, mount unknown (not Linux), storage limit declared | Half of the limit | Half of the limit |
+| The same, no storage limit declared | An eighth of memory, clamped to 2–16 GiB | The whole volume less the reserve |
 | Volume size unreadable | An eighth of memory, clamped to 2–16 GiB | An eighth of memory, clamped to 2–16 GiB |
 | In-memory or network filesystem | Holds nothing | Holds nothing |
 
