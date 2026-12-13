@@ -434,16 +434,35 @@ impl CachedObjectStore {
 
     /// Passes a read to the store, its bytes streamed from the store and
     /// none admitted, counted as a bypass. The bytes of a cacheable path are
-    /// counted as read from the store once it answers, by the range it
-    /// reports. Every caller passes a read before handing out any of its
-    /// bytes, so a read is counted here or as served, never both.
+    /// counted as read from the store as its stream yields them. Every caller
+    /// passes a read before handing out any of its bytes, so a read is
+    /// counted here or as served, never both.
     async fn pass(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         self.cache.count_bypass();
-        let result = self.inner.get_opts(location, options).await;
-        if let Ok(got) = &result
+        let mut result = self.inner.get_opts(location, options).await;
+        if let Ok(got) = &mut result
             && (self.cacheable)(location)
         {
-            self.cache.count_passed(got.range.end - got.range.start);
+            let payload = std::mem::replace(
+                &mut got.payload,
+                GetResultPayload::Stream(stream::empty().boxed()),
+            );
+            got.payload = match payload {
+                GetResultPayload::Stream(body) => {
+                    let cache = Arc::clone(&self.cache);
+                    GetResultPayload::Stream(
+                        body.inspect_ok(move |bytes| cache.count_passed(bytes.len() as u64))
+                            .boxed(),
+                    )
+                }
+                // A file body is read by the caller, unobserved: counted by
+                // the range the store reports.
+                file @ GetResultPayload::File(..) => {
+                    self.cache
+                        .count_passed(got.range.end.saturating_sub(got.range.start));
+                    file
+                }
+            };
         }
         result
     }

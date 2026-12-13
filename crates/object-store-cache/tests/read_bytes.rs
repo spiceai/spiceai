@@ -34,7 +34,7 @@ use object_store_cache::{Cacheable, NodeCache, NodeCacheStats};
 use tokio::sync::Notify;
 
 use crate::support::{
-    FaultStore, MIB, TestStore, all_paths, assert_same, config, data, put, slice,
+    BodyShape, FaultStore, MIB, TestStore, all_paths, assert_same, config, data, put, slice,
 };
 
 const PATH: &str = "d/a.vortex";
@@ -496,4 +496,122 @@ async fn stream_evicted_after_its_first_chunk_reads_the_rest_cold() {
         "the last 3 chunks read the store: {after:?}"
     );
     assert_read_bytes(&before, &after, MIB, 3 * MIB, 4 * MIB);
+}
+
+/// A suffix read of an object of unknown size: passed to the store, whose
+/// body arrives in 1,000-byte chunks shaped by `fail_after`.
+async fn chunked_suffix_read(rig: &Rig, fail_after: Option<usize>) -> object_store::GetResult {
+    *rig.store.body.lock() = Some(BodyShape {
+        chunk: 1_000,
+        fail_after,
+    });
+    rig.cached
+        .get_opts(
+            &Path::from(PATH),
+            GetOptions {
+                range: Some(GetRange::Suffix(5_000)),
+                ..GetOptions::default()
+            },
+        )
+        .await
+        .expect("suffix read")
+}
+
+/// A passed read's body that fails after its first chunk counts only the
+/// chunk it yielded.
+#[tokio::test]
+async fn passed_stream_that_fails_counts_only_the_chunks_yielded() {
+    let rig = Rig::plain(2 * MIB).await;
+    let before = rig.cache.stats();
+
+    let mut body = chunked_suffix_read(&rig, Some(1)).await.into_stream();
+    let first = body.next().await.expect("a chunk").expect("first chunk");
+    assert_same(
+        &first,
+        &slice(&rig.object, 2 * MIB - 5_000..2 * MIB - 4_000),
+        "chunk",
+    );
+    body.next()
+        .await
+        .expect("an item")
+        .expect_err("the body fails after its first chunk");
+
+    assert_read_bytes(&before, &rig.cache.stats(), 0, 1_000, 1_000);
+}
+
+/// A passed read's body dropped after one chunk counts only that chunk.
+#[tokio::test]
+async fn passed_stream_dropped_early_counts_only_the_chunks_yielded() {
+    let rig = Rig::plain(2 * MIB).await;
+    let before = rig.cache.stats();
+
+    let mut body = chunked_suffix_read(&rig, None).await.into_stream();
+    body.next().await.expect("a chunk").expect("first chunk");
+    drop(body);
+
+    assert_read_bytes(&before, &rig.cache.stats(), 0, 1_000, 1_000);
+}
+
+/// A passed read's chunked body read to its end counts every byte.
+#[tokio::test]
+async fn passed_stream_read_to_the_end_counts_every_byte() {
+    let rig = Rig::plain(2 * MIB).await;
+    let before = rig.cache.stats();
+
+    let got = chunked_suffix_read(&rig, None)
+        .await
+        .bytes()
+        .await
+        .expect("bytes");
+    assert_same(
+        &got,
+        &slice(&rig.object, 2 * MIB - 5_000..2 * MIB),
+        "suffix",
+    );
+
+    assert_read_bytes(&before, &rig.cache.stats(), 0, 5_000, 5_000);
+}
+
+/// A passed read of a local file store returns a file, which the caller
+/// reads unobserved: it counts the range the store reports.
+#[tokio::test]
+async fn passed_file_body_counts_the_reported_range() {
+    let files = tempfile::tempdir().expect("tempdir");
+    let local = Arc::new(
+        object_store::local::LocalFileSystem::new_with_prefix(files.path()).expect("local"),
+    );
+    let object = data(43, 2 * MIB);
+    local
+        .put(&Path::from(PATH), PutPayload::from_bytes(object.clone()))
+        .await
+        .expect("put");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache = NodeCache::open(config(tmp.path())).await.expect("open");
+    let cached = cache.wrap(
+        "file:///",
+        Arc::clone(&local) as Arc<dyn ObjectStore>,
+        all_paths(),
+    );
+    let before = cache.stats();
+
+    let got = cached
+        .get_opts(
+            &Path::from(PATH),
+            GetOptions {
+                range: Some(GetRange::Suffix(5_000)),
+                ..GetOptions::default()
+            },
+        )
+        .await
+        .expect("suffix read");
+    assert!(
+        matches!(got.payload, object_store::GetResultPayload::File(..)),
+        "a local file store answers with a file"
+    );
+    let got = got.bytes().await.expect("bytes");
+    assert_same(&got, &slice(&object, 2 * MIB - 5_000..2 * MIB), "suffix");
+
+    let after = cache.stats();
+    assert_eq!(after.bypass_reads - before.bypass_reads, 1, "{after:?}");
+    assert_read_bytes(&before, &after, 0, 5_000, 5_000);
 }
