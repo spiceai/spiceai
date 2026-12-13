@@ -44233,7 +44233,7 @@ impl CayenneTableProvider {
 
     /// Write small batches directly to the metastore, optionally atomically
     /// rewriting inline rows they replace. Returns `None` when the batches do
-    /// not fit inline, and otherwise the write's publish, which makes its rows
+    /// not fit inline or must be staged, and otherwise the write's publish, which makes its rows
     /// visible: run it once the write's catalog change has committed
     /// ([`Self::publish_when_committed`]).
     pub(crate) async fn try_inline_batches_with_inlined_deletions(
@@ -44253,6 +44253,13 @@ impl CayenneTableProvider {
         if inline_max_rows == 0 || inline_max_bytes == 0 || total_rows > inline_max_rows {
             return Ok(None);
         }
+        // In the object-native metastore, rewriting inline rows rebuilds the inline view, which
+        // loads every inline tombstone (millions under sustained CDC); staging supersedes them without it.
+        if self.catalog().commits_source_positions()
+            && (!deleted_inlined_pk_i64.is_empty() || !deleted_inlined_row_keys.is_empty())
+        {
+            return Ok(None);
+        }
         // Coalesce before serializing. A CDC write arrives as one RecordBatch per
         // row, and both the IPC stream and the decode are structure-preserving, so
         // without this the entry is stored, decoded and cached as N single-row
@@ -44268,13 +44275,6 @@ impl CayenneTableProvider {
         }
         .map_err(|e| Error::Arrow { source: e })?;
         if ipc_bytes.len() > inline_max_bytes {
-            return Ok(None);
-        }
-        // In the object-native metastore, rewriting inline rows rebuilds the inline view, which
-        // loads every inline tombstone (millions under sustained CDC); staging supersedes them without it.
-        if self.catalog().commits_source_positions()
-            && (!deleted_inlined_pk_i64.is_empty() || !deleted_inlined_row_keys.is_empty())
-        {
             return Ok(None);
         }
 
