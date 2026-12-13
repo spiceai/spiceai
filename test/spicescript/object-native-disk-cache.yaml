@@ -1,5 +1,5 @@
 name: object-native-disk-cache
-duration: 21s
+duration: 18s
 description: >
   spiced keeps a Cayenne warm tier for data in an S3 state location with no
   setting, and its shutdown closes the warm tier: after a clean restart it
