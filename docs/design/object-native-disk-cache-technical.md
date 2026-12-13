@@ -197,8 +197,8 @@ GET. A slow or failing cache disk sends the read to the store.
 6. **Write after return.** Fetched blocks are queued for writing and the read
    returns at once. The queue holds 256 blocks (twice one read's 16 × 8 MiB
    burst) and four writes run at once; a GET's blocks are queued all or none,
-   and a GET with no room is dropped and counted
-   (`dropped_bytes{reason="queue_full"}`). The queue and writers hold at most
+   and a GET with no room is dropped and counted in the cache's statistics
+   (not published as a metric). The queue and writers hold at most
    256 × 1 MiB + 5 × 8 MiB = 296 MiB. A block stays in the in-flight map until
    its write finishes, so a read in between gets it from memory.
 
@@ -342,6 +342,22 @@ at `0` and no other series, and logs one line with the reason: INFO when Spice
 chose it, WARN when a setting the user gave could not be honoured. Where it
 does not apply it publishes and logs nothing, unless a warm tier setting was
 given, which gets one WARN.
+
+Where it holds data it also publishes `cayenne_read_bytes`, all three series
+from `0`: the bytes each read of a data file or deletion vector asked for, by
+the tier that served them. `hot` is what the in-memory segment cache served,
+`warm` what came from resident blocks, and `cold` what came from the store,
+including bytes taken from another read's fetch in flight and reads passed to
+the store. The segment cache is one per process, so `hot` also counts its hits
+on Vortex files outside the location. Two
+numbers judge the warm tier:
+
+1. The hot share, `hot / (hot + warm + cold)`: how much memory already serves.
+2. The cold share of what memory did not serve, `cold / (warm + cold)`. Low
+   means the warm tier holds the working set. If it stays high, compare
+   `cayenne_resident_bytes` with `cayenne_capacity_bytes`: at capacity, the
+   data in use is larger than the warm tier; below capacity and growing, it
+   is still filling.
 
 #### Watermarks
 
