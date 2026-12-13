@@ -907,8 +907,11 @@ pub enum MetricCondition {
     /// Below the sum of another series (for "permits in use" as
     /// `available < total`).
     BelowMetric(String),
-    /// Higher than when the step started.
-    Increases,
+    /// Higher than at `mark-metrics: since`, where an absent series counts as
+    /// 0 (or than when the step started).
+    Increases {
+        since: Option<String>,
+    },
     /// Exactly `amount` higher than at `mark-metrics: since` (or than when
     /// the step started).
     IncreasedBy {
@@ -3130,10 +3133,12 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                     v => MetricCondition::Below(number(v, "below")?),
                 });
             }
-            if inner.bool("increases")? {
-                conditions.push(MetricCondition::Increases);
-            }
             let since = inner.string("since")?;
+            if inner.bool("increases")? {
+                conditions.push(MetricCondition::Increases {
+                    since: since.clone(),
+                });
+            }
             if inner.bool("absent")? {
                 conditions.push(MetricCondition::Absent);
             }
@@ -3189,10 +3194,11 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 since.is_none()
                     || matches!(
                         condition,
-                        MetricCondition::IncreasedBy { .. }
+                        MetricCondition::Increases { .. }
+                            | MetricCondition::IncreasedBy { .. }
                             | MetricCondition::IncreasedAtMost { .. }
                     ),
-                "`since` applies to `increased-by` and `increased-at-most`"
+                "`since` applies to `increases`, `increased-by` and `increased-at-most`"
             );
             ensure!(
                 drive.is_none() || !matches!(condition, MetricCondition::IncreasedAtMost { .. }),
@@ -4849,7 +4855,7 @@ steps:
     #[test]
     fn wait_metric_bounds_a_rise_since_a_mark() {
         let script = Script::parse(
-            "name: m\nspicepod: {}\nsteps:\n  - mark-metrics: before\n  - wait-metric: { name: reads, labels: { op: get }, increased-at-most: 3, since: before }\n  - wait-metric: { name: reads, increased-by: 2, since: before }\n",
+            "name: m\nspicepod: {}\nsteps:\n  - mark-metrics: before\n  - wait-metric: { name: reads, labels: { op: get }, increased-at-most: 3, since: before }\n  - wait-metric: { name: reads, increased-by: 2, since: before }\n  - wait-metric: { name: reads, increases: true, since: before }\n  - wait-metric: { name: reads, increases: true }\n",
         )
         .expect("script parses");
         let Action::WaitMetric(at_most) = &script.steps[1].action else {
@@ -4866,6 +4872,18 @@ steps:
             format!("{:?}", by.condition),
             r#"IncreasedBy { amount: 2.0, since: Some("before") }"#
         );
+        for (step, expected) in [
+            (3, r#"Increases { since: Some("before") }"#),
+            (4, "Increases { since: None }"),
+        ] {
+            let Action::WaitMetric(increases) = &script.steps[step].action else {
+                panic!(
+                    "expected a wait-metric, got {:?}",
+                    script.steps[step].action
+                );
+            };
+            assert_eq!(format!("{:?}", increases.condition), expected);
+        }
         for (step, message) in [
             (
                 "{ name: reads, increased-at-most: 3 }",
@@ -4877,7 +4895,7 @@ steps:
             ),
             (
                 "{ name: reads, above: 3, since: m }",
-                "`since` applies to `increased-by` and `increased-at-most`",
+                "`since` applies to `increases`, `increased-by` and `increased-at-most`",
             ),
             (
                 "{ name: reads, increased-by: 1, increased-at-most: 3, since: m }",
