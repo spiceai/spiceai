@@ -13,7 +13,7 @@ A compile, `cargo test`, or an in-process runtime test is not this proof.
 
 ## Build
 
-File connector, Cayenne, and `text_search` are always linked. `POST /v1/search` is only registered when `spiced` is built with the `models` feature (`if cfg!(feature = "models")` in `crates/runtime/src/http/routes.rs`); a `--no-default-features` binary still proves the bug through `text_search`, which shares `parse_user_query` with `/v1/search`.
+File connector, Cayenne, and `text_search` are always linked. `POST /v1/search` is only registered when `spiced` is built with the `models` feature (`if cfg!(feature = "models")` in `crates/runtime-http/src/routes.rs`); a `--no-default-features` binary still proves the bug through `text_search`, which shares `parse_user_query` with `/v1/search`.
 
 ```bash
 CC=cc CXX=g++ cargo build -p spiced --no-default-features

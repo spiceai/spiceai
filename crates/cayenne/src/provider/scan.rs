@@ -78,6 +78,9 @@ use vortex_datafusion::VortexSource;
 pub(crate) struct SnapshotScanRef {
     refs: Arc<Mutex<SnapshotScanRefs>>,
     snapshot_ids: Vec<String>,
+    /// This guard's place in the order guards were taken in (see
+    /// [`SnapshotScanRefs::pins`]).
+    pin: u64,
     /// The latest time, in [`crate::boot_clock::now_ns`] nanoseconds, at which
     /// the captured files were known to be current (see
     /// [`Self::files_current_at`]); `0` when never. Only moves forward.
@@ -191,21 +194,42 @@ impl datafusion_execution::RecordBatchStream for ReadDeadlineStream {
 #[derive(Debug, Default)]
 pub(crate) struct SnapshotScanRefs {
     pub(crate) snapshots: HashMap<String, usize>,
+    /// Each live guard's snapshot ids, by the order the guards were taken in.
+    pins: std::collections::BTreeMap<u64, Vec<String>>,
+    next_pin: u64,
+}
+
+impl SnapshotScanRefs {
+    /// The place the next guard taken will have: every live guard was taken
+    /// before it.
+    pub(crate) fn next_pin(&self) -> u64 {
+        self.next_pin
+    }
+
+    /// Each live guard's place and snapshot ids, oldest first.
+    pub(crate) fn pins(&self) -> impl Iterator<Item = (u64, &[String])> {
+        self.pins.iter().map(|(pin, ids)| (*pin, ids.as_slice()))
+    }
 }
 
 impl SnapshotScanRef {
     /// Increment the in-flight-scan ref-count for each snapshot id and return
     /// a guard that releases the references on drop.
     pub(crate) fn new(refs: Arc<Mutex<SnapshotScanRefs>>, snapshot_ids: Vec<String>) -> Arc<Self> {
-        {
+        let pin = {
             let mut map = refs.lock();
             for id in &snapshot_ids {
                 *map.snapshots.entry(id.clone()).or_insert(0) += 1;
             }
-        }
+            let pin = map.next_pin;
+            map.next_pin += 1;
+            map.pins.insert(pin, snapshot_ids.clone());
+            pin
+        };
         Arc::new(Self {
             refs,
             snapshot_ids,
+            pin,
             current_at_boot_ns: AtomicU64::new(0),
         })
     }
@@ -233,6 +257,7 @@ impl SnapshotScanRef {
 impl Drop for SnapshotScanRef {
     fn drop(&mut self) {
         let mut map = self.refs.lock();
+        map.pins.remove(&self.pin);
         for id in &self.snapshot_ids {
             if let Some(count) = map.snapshots.get_mut(id) {
                 *count = count.saturating_sub(1);

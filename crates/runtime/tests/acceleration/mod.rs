@@ -109,22 +109,6 @@ pub(crate) async fn row_count(
     count(rt, &format!("SELECT COUNT(*) AS cnt FROM {table}")).await
 }
 
-/// Whether any `.vortex` file exists under `dir` — the gate a Cayenne test uses to
-/// prove its rows reached a file rather than staying in the metastore's inline tier.
-pub(crate) fn has_vortex_file(dir: &std::path::Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let path = entry.path();
-        if path.is_dir() {
-            has_vortex_file(&path)
-        } else {
-            path.extension().is_some_and(|ext| ext == "vortex")
-        }
-    })
-}
-
 pub(crate) fn get_params(mode: &Mode, file: Option<String>, engine: &str) -> Option<Params> {
     let param_name = if engine == "cayenne" {
         "cayenne_file_path".to_string()

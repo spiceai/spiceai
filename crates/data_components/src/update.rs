@@ -425,3 +425,81 @@ impl ExecutionPlan for UpdateExec {
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 }
+
+/// The key `primary_key` names, as a message quotes it.
+fn quoted_key(primary_key: &[String]) -> String {
+    match primary_key {
+        [column] => format!("'{column}'"),
+        columns => format!("'({})'", columns.join(", ")),
+    }
+}
+
+fn row_count(count: u64) -> String {
+    if count == 1 {
+        "1 row".to_string()
+    } else {
+        format!("{count} rows")
+    }
+}
+
+/// The error for an `UPDATE` of `dataset`, keyed on `primary_key`, that would
+/// give `stored` rows the key of a row it does not update, and `among` rows the
+/// key of another updated row. Shared by every table that checks new keys, so a
+/// partitioned table refuses with the same words as an unpartitioned one.
+#[must_use]
+pub fn key_collision_message(
+    dataset: &str,
+    primary_key: &[String],
+    stored: u64,
+    among: u64,
+) -> String {
+    let key = quoted_key(primary_key);
+    if stored > 0 {
+        let verb = if stored == 1 { "matches" } else { "match" };
+        format!(
+            "Failed to update dataset '{dataset}': the new {key} of {} {verb} a key already stored, so nothing was changed.",
+            row_count(stored)
+        )
+    } else {
+        format!(
+            "Failed to update dataset '{dataset}': {} would get the same new {key}, so nothing was changed.",
+            row_count(among)
+        )
+    }
+}
+
+/// The error for an `UPDATE` of `dataset` that would give `null` rows a NULL key.
+#[must_use]
+pub fn null_key_message(dataset: &str, primary_key: &[String], null: u64) -> String {
+    let verb = if null == 1 { "is" } else { "are" };
+    format!(
+        "Failed to update dataset '{dataset}': the new {} of {} {verb} NULL, and a primary key cannot be NULL, so nothing was changed.",
+        quoted_key(primary_key),
+        row_count(null)
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::{key_collision_message, null_key_message};
+
+    #[test]
+    fn the_message_names_the_dataset_the_key_and_the_rows() {
+        let id = ["id".to_string()];
+        assert_eq!(
+            key_collision_message("events", &id, 1, 0),
+            "Failed to update dataset 'events': the new 'id' of 1 row matches a key already stored, so nothing was changed."
+        );
+        assert_eq!(
+            key_collision_message("events", &id, 3, 2),
+            "Failed to update dataset 'events': the new 'id' of 3 rows match a key already stored, so nothing was changed."
+        );
+        assert_eq!(
+            key_collision_message("events", &["region".to_string(), "id".to_string()], 0, 2),
+            "Failed to update dataset 'events': 2 rows would get the same new '(region, id)', so nothing was changed."
+        );
+        assert_eq!(
+            null_key_message("events", &id, 1),
+            "Failed to update dataset 'events': the new 'id' of 1 row is NULL, and a primary key cannot be NULL, so nothing was changed."
+        );
+    }
+}

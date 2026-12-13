@@ -738,6 +738,143 @@ async fn headlog_resolution_rejected_and_below_floor_without_evidence_unresolved
     }
 }
 
+/// `Reader::attempt_landed_in` reads an attempt's outcome from the history a
+/// reader fetched when it opened, without reading the store again: landed
+/// once its record holds the commit it targeted, and still once a checkpoint
+/// past that commit lists it; not landed once another record holds that
+/// commit or a takeover moved the head off the version it replaces; unknown
+/// while the head is still at that version, and past the attempt horizon
+/// without evidence.
+#[tokio::test]
+async fn headlog_attempt_landed_in_reads_the_outcome_from_the_history_opened() {
+    for backend in backends() {
+        let store = &backend.store;
+        let prefix = &backend.prefix;
+        let open = || async move {
+            Reader::open(Arc::clone(store), prefix.clone())
+                .await
+                .expect("open the log")
+        };
+        let landed_of = |attempt: PreparedAttempt| async move {
+            let (reader, opened) = open().await;
+            reader
+                .attempt_landed_in(&opened, &attempt)
+                .expect("the history answers")
+        };
+        let mut first = writer(&backend).await;
+        let landed = append(&mut first, Bytes::from_static(b"landed")).await;
+        assert_eq!(landed_of(landed.clone()).await, Some(true));
+
+        let undecided = first
+            .prepare(Bytes::from_static(b"undecided"))
+            .await
+            .expect("prepare undecided");
+        let (mut before, opened_before) = open().await;
+        assert_eq!(
+            before
+                .attempt_landed_in(&opened_before, &undecided)
+                .expect("the history answers"),
+            None,
+            "the head is still at the version the attempt replaces"
+        );
+        // Reading moved nothing: the attempt still lands at its commit.
+        assert_eq!(
+            first.commit(&undecided).await.expect("commit undecided"),
+            Outcome::Accepted { commit: 2 }
+        );
+        assert_eq!(
+            before
+                .attempt_landed_in(&opened_before, &undecided)
+                .expect("the history answers"),
+            None,
+            "a reader answers from the history it opened, not the store"
+        );
+        assert!(
+            matches!(before.poll().await.expect("poll"), Poll::Records(_)),
+            "premise: the poll reads the commit"
+        );
+        assert_eq!(
+            before
+                .attempt_landed_in(&opened_before, &undecided)
+                .expect("the history answers"),
+            None,
+            "a reader polled past the attempt still answers from the history it opened"
+        );
+        assert_eq!(landed_of(undecided).await, Some(true));
+
+        // Two handles in one generation race the same version.
+        let loser = first
+            .prepare(Bytes::from_static(b"loser"))
+            .await
+            .expect("prepare loser");
+        let mut winner = Writer::resume(Arc::clone(&backend.store), prefix.clone(), config(), 1)
+            .await
+            .expect("same owner handle");
+        append(&mut winner, Bytes::from_static(b"winner")).await;
+        assert_eq!(
+            landed_of(loser.clone()).await,
+            Some(false),
+            "another record holds the commit the loser targeted"
+        );
+
+        let stale = winner
+            .prepare(Bytes::from_static(b"stale"))
+            .await
+            .expect("prepare stale");
+        assert_eq!(landed_of(stale.clone()).await, None);
+        let mut second = Writer::take_over(Arc::clone(&backend.store), prefix.clone(), config(), 2)
+            .await
+            .expect("new owner");
+        assert_eq!(
+            landed_of(stale.clone()).await,
+            Some(false),
+            "the takeover moved the head off the version the stale attempt replaces"
+        );
+        assert_eq!(
+            winner.commit(&stale).await.expect("send stale"),
+            Outcome::Fenced { head_lease: 2 },
+            "premise: the stale attempt can no longer land"
+        );
+        assert_eq!(landed_of(landed.clone()).await, Some(true));
+
+        for _ in 0..11 {
+            append(&mut second, Bytes::from_static(b"tail")).await;
+        }
+        let floor = second.state().head.batches[0];
+        assert!(floor >= 3, "premise: the floor passes the loser's commit");
+        second
+            .publish_checkpoint(floor, Bytes::from_static(b"snapshot"))
+            .await
+            .expect("checkpoint");
+        append(&mut second, Bytes::from_static(b"publish floor")).await;
+        assert_eq!(
+            second.state().head.floor,
+            floor,
+            "premise: the floor is published"
+        );
+        assert_eq!(
+            landed_of(landed.clone()).await,
+            Some(true),
+            "the checkpoint lists the landed attempt"
+        );
+        assert_eq!(
+            landed_of(loser).await,
+            None,
+            "below the floor, the checkpoint holds no evidence of the loser"
+        );
+        let elsewhere = Path::from(format!("{prefix}-elsewhere"));
+        HeadLog::create(Arc::clone(&backend.store), elsewhere.clone(), config())
+            .await
+            .expect("create another log");
+        let (other, opened_other) = Reader::open(Arc::clone(&backend.store), elsewhere)
+            .await
+            .expect("open the other log");
+        other
+            .attempt_landed_in(&opened_other, &landed)
+            .expect_err("an attempt of another log");
+    }
+}
+
 #[derive(Clone, PartialEq, Message)]
 struct TestGroup {
     #[prost(bytes = "bytes", repeated, tag = "1")]

@@ -18,7 +18,7 @@ After changing full-text index rebuild, Cayenne file-mode acceleration, or `Refr
    - `text_search` must return hits
    - SIGTERM; keep `.spice/data`; start again; wait for ready
    - `COUNT(*)` matches the corpus; `text_search` and `POST /v1/search` return the same hits (no empty HTTP 200)
-3. Automated unit coverage: `cargo test -p runtime --test integration_models --features models cayenne_full_text_search_finds_persisted_rows_after_a_restart`
+3. Automated unit coverage: `cargo test -p runtime-http --test integration_models --features models cayenne_full_text_search_finds_persisted_rows_after_a_restart`
 
 ## Pass / fail
 

@@ -1,5 +1,5 @@
 use clap::{ArgGroup, CommandFactory, Parser, Subcommand, ValueEnum};
-use runtime::get_api_doc;
+use runtime_http::get_api_doc;
 use serde_json::Value;
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum OutputFormat {
@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use std::collections::BTreeSet;
 
-    use runtime::get_api_doc;
+    use runtime_http::get_api_doc;
     use serde_json::Value;
 
     /// Collects the names of the component schemas that `value` references.

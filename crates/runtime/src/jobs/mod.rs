@@ -104,6 +104,26 @@ pub async fn current_job_caller() -> JobCaller {
 
 /// Milliseconds since the Unix epoch now.
 #[must_use]
-pub(crate) fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     state::now_ms_or_zero()
+}
+
+/// Request body for submitting a new query.
+#[derive(Debug, serde::Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SubmitQueryRequest {
+    /// The SQL statement to execute.
+    pub sql: String,
+    /// Optional query parameters (bind variables).
+    #[serde(default)]
+    pub parameters: Option<serde_json::Value>,
+    /// Optional timeout for async jobs.
+    /// Jobs running for longer than this, writing their results included, will automatically timeout and fail.
+    /// When `runtime.query.timeout` is set, it is the timeout of a job that sets none, and a longer value is refused with `400`.
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+    /// Optional maximum size of results for async jobs, in bytes: at most 107374182400 (100 GiB), which is also the limit when it is omitted.
+    /// Jobs with results larger than this will be failed with an error for exceeding the maximum size, and their results discarded.
+    #[serde(default)]
+    pub maximum_size: Option<u64>,
 }

@@ -35,7 +35,7 @@ use runtime_state_location::StateFeature;
 use snafu::prelude::*;
 use uuid::Uuid;
 
-use crate::http::v1::queries::SubmitQueryRequest;
+use crate::jobs::SubmitQueryRequest;
 use crate::jobs::state::JobErrorCode;
 
 use super::error::{
@@ -1063,7 +1063,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use object_store::memory::InMemory;
 
-    use crate::http::v1::queries::SubmitQueryRequest;
+    use crate::jobs::SubmitQueryRequest;
 
     fn test_owner() -> String {
         crate::jobs::PUBLIC_JOB_OWNER.to_string()
