@@ -374,6 +374,9 @@ pub async fn run_workload(
         let needle = cfg.needle_token.clone();
         let connect_failures = Arc::clone(&connect_failures);
         let probe_export_timeouts = Arc::clone(&probe_export_timeouts);
+        let failed_exports = Arc::clone(&failed_exports);
+        let timed_out_exports = Arc::clone(&timed_out_exports);
+        let timed_out_rows = Arc::clone(&timed_out_rows);
 
         tokio::spawn(async move {
             let Some(channel) = connect_until_stopped(&writer_url, &stop, &connect_failures).await
@@ -399,7 +402,11 @@ pub async fn run_workload(
                     Ok(Ok(_)) => {}
                     Ok(Err(_)) => continue,
                     Err(_elapsed) => {
+                        // Counted like a writer timeout, so the saved result records it.
                         probe_export_timeouts.fetch_add(1, Ordering::Relaxed);
+                        failed_exports.fetch_add(1, Ordering::Relaxed);
+                        timed_out_exports.fetch_add(1, Ordering::Relaxed);
+                        timed_out_rows.fetch_add(1, Ordering::Relaxed);
                         let Some(channel) =
                             connect_until_stopped(&writer_url, &stop, &connect_failures).await
                         else {
@@ -486,19 +493,21 @@ pub async fn run_workload(
     let total_timed_out_rows = timed_out_rows.load(Ordering::Relaxed);
     let total_connect_failures = connect_failures.load(Ordering::Relaxed);
     let total_probe_export_timeouts = probe_export_timeouts.load(Ordering::Relaxed);
-    if total_timed_out_exports + total_connect_failures + total_probe_export_timeouts > 0 {
+    let total_writer_export_timeouts =
+        total_timed_out_exports.saturating_sub(total_probe_export_timeouts);
+    if total_timed_out_exports + total_connect_failures > 0 {
         eprintln!(
-            "[otlp-logs-bench] {total_timed_out_exports} writer exports and \
+            "[otlp-logs-bench] {total_writer_export_timeouts} writer exports and \
              {total_probe_export_timeouts} freshness-probe exports got no reply within \
-             {export_timeout:?} (each counted as failed; the writer reconnected); \
-             {total_connect_failures} connection attempts failed and were retried"
+             {export_timeout:?} (each counted as failed and timed out, and its sender \
+             reconnected); {total_connect_failures} connection attempts failed and were retried"
         );
     }
     if total_timed_out_exports > 0 {
         // A lost reply does not say whether the server stored the rows, and the row-count
         // check below counts only acknowledged rows.
         eprintln!(
-            "[otlp-logs-bench] The {total_timed_out_exports} timed-out writer exports carried \
+            "[otlp-logs-bench] The {total_timed_out_exports} timed-out exports carried \
              {total_timed_out_rows} rows that may or may not be stored; a row-count mismatch \
              of up to that many rows can come from them"
         );

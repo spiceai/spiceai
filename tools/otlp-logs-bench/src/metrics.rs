@@ -252,7 +252,8 @@ pub struct IngestMetrics {
     pub acked_exports: u64,
     /// Exports that returned an error or got no reply within the export timeout.
     pub failed_exports: u64,
-    /// The part of `failed_exports` that got no reply within the export timeout.
+    /// The part of `failed_exports` that got no reply within the export timeout, from writers
+    /// and from the freshness probe.
     #[serde(default)]
     pub timed_out_exports: u64,
     pub acked_rows: u64,
