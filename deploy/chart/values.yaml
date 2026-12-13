@@ -173,7 +173,7 @@ startupProbe:
 # Use a StatefulSet with a PVC for the data volume
 stateful:
   enabled: false
-  # When enabled, the Cayenne warm tier is kept on the volume and sized to half of it.
+  # To keep the Cayenne warm tier on the volume, set `runtime.params.cayenne_warm_tier_path` in the spicepod to a folder on it, for example `/data/warm`.
   # Storage class for the volume claim template
   storageClass: 'standard'
   # Size of each PV in the StatefulSet

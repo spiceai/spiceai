@@ -66,7 +66,7 @@ A render that cannot read the cluster, such as `helm template`, `helm install --
 | `livenessProbe`                    | Kubernetes liveness probe configuration                                      | see `values.yaml`                 |
 | `readinessProbe`                   | Kubernetes readiness probe configuration                                     | see `values.yaml`                 |
 | `startupProbe`                     | Kubernetes startup probe configuration                                       | see `values.yaml`                 |
-| `stateful.enabled`                 | Use a StatefulSet with PVC; the Cayenne warm tier is kept on it, sized to half | `false`                           |
+| `stateful.enabled`                 | Use a StatefulSet with PVC; warm tier: set `runtime.params.cayenne_warm_tier_path` to a folder on it | `false`                           |
 | `stateful.storageClass`            | StorageClass for StatefulSet PVC                                             | `standard`                        |
 | `stateful.size`                    | PVC size                                                                     | `1Gi`                             |
 | `stateful.mountPath`               | Mount path in container                                                      | `/data`                           |

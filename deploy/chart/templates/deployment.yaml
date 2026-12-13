@@ -181,14 +181,6 @@ spec:
             {{- if .Values.stateful.enabled }}
             - name: {{ .Release.Name }}-data
               mountPath: {{ .Values.stateful.mountPath }}
-            {{- /*
-              The Cayenne warm tier lives on the data volume so it survives a pod
-              restart and is sized from the volume. The working dir is /app and
-              spiced's data directory is <working dir>/.spice/data.
-            */}}
-            - name: {{ .Release.Name }}-data
-              mountPath: /app/.spice/data/warm
-              subPath: warm
             {{- end }}
           {{- if .Values.resources }}
           resources: {{ toYaml .Values.resources | nindent 12 }}

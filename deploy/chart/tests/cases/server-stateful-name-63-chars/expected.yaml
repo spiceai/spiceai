@@ -97,9 +97,6 @@ spec:
               subPath: spicepod.yaml
             - name: spiceai-data
               mountPath: /data
-            - name: spiceai-data
-              mountPath: /app/.spice/data/warm
-              subPath: warm
           securityContext:
             allowPrivilegeEscalation: false
             privileged: false
