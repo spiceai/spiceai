@@ -629,7 +629,7 @@ async fn restart_keeps_the_cache_within_its_budget() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reopen_at_another_budget_keeps_old_slabs_readable_and_evictable() {
     const SMALL: u64 = 64 * MIB; // 8 MiB slabs
-    const LARGE: u64 = 1024 * MIB; // 16 MiB slabs
+    const LARGE: u64 = 12 * 1024 * MIB; // 16 MiB slabs
     let store = Arc::new(TestStore::default());
     let objects = |generation: u64, count: u64| {
         (0..count)
