@@ -113,6 +113,33 @@ pub struct ScoreBreakdown {
     pub s3_efficiency_pts: f64,
 }
 
+/// Names a row-count mismatch. The run stays invalid either way, but when every node's surplus
+/// fits in the rows of exports that got no reply, the likely cause is lost replies, not lost data.
+fn row_count_mismatch_reason(ingest: &IngestMetrics, correctness: &CorrectnessMetrics) -> String {
+    let expected = correctness.expected_rows;
+    let surplus_within_timed_out_rows = ingest.timed_out_rows > 0
+        && correctness.nodes.iter().all(|node| {
+            node.observed_rows.is_some_and(|observed| {
+                observed >= expected && observed - expected <= ingest.timed_out_rows
+            })
+        });
+    if surplus_within_timed_out_rows {
+        format!(
+            "row count mismatch: nodes hold up to {} more rows than the {expected} acknowledged, \
+             within the {} rows of exports that got no reply",
+            correctness
+                .nodes
+                .iter()
+                .filter_map(|node| node.observed_rows)
+                .max()
+                .map_or(0, |max| max - expected),
+            ingest.timed_out_rows
+        )
+    } else {
+        "row count mismatch".to_string()
+    }
+}
+
 impl ScoreBreakdown {
     #[must_use]
     pub fn compute(
@@ -125,7 +152,7 @@ impl ScoreBreakdown {
     ) -> Self {
         let mut invalid_reasons = Vec::new();
         if !correctness.all_nodes_match {
-            invalid_reasons.push("row count mismatch".to_string());
+            invalid_reasons.push(row_count_mismatch_reason(ingest, correctness));
         }
         if ingest.acked_rows == 0 {
             invalid_reasons.push("zero rows ingested".to_string());
@@ -257,6 +284,13 @@ pub struct IngestMetrics {
     /// and from the freshness probe.
     #[serde(default)]
     pub timed_out_exports: u64,
+    /// Rows carried by the timed-out exports. The server may have stored them, so the observed
+    /// row count may exceed the acknowledged count by up to this many.
+    #[serde(default)]
+    pub timed_out_rows: u64,
+    /// Failed connection attempts by writers and the freshness probe, each retried.
+    #[serde(default)]
+    pub connect_failures: u64,
     pub acked_rows: u64,
     pub probe_rows: u64,
     pub raw_bytes: u64,
@@ -346,6 +380,8 @@ mod tests {
             acked_exports: 3000,
             failed_exports: 0,
             timed_out_exports: 0,
+            timed_out_rows: 0,
+            connect_failures: 0,
             acked_rows: 3_000_000,
             probe_rows: 0,
             raw_bytes: 600_000_000,

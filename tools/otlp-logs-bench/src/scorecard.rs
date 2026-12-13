@@ -663,6 +663,8 @@ fn make_mock(
         acked_exports: acked / 1000,
         failed_exports: 0,
         timed_out_exports: 0,
+        timed_out_rows: 0,
+        connect_failures: 0,
         acked_rows: acked,
         probe_rows: 29,
         raw_bytes: acked * 280,
