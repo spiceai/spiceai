@@ -2677,7 +2677,7 @@ impl Core {
                 // Survives a restart, which forgets the namespace is off.
                 if let Err(source) = self.mark_for_discard(&e).await {
                     self.record_error(ErrorOp::Evict, format!(
-                        "Failed to record in {} that the node cache must be discarded when it next opens, so after a restart it may list blocks of objects it could not evict. Check that the cache directory's disk is writable: {source}",
+                        "Failed to record in {} that the warm tier's blocks must be discarded when it next opens, so after a restart it may list blocks of objects it could not evict. Check that the disk that holds the warm tier is writable: {source}",
                         self.config.dir.join(BLOCKS_DIR).display()
                     ));
                 }
@@ -2710,7 +2710,7 @@ impl Core {
             self.turned_off.notify_one();
         }
         self.record_error(ErrorOp::Evict, format!(
-            "Failed to evict objects of namespace '{}' from the node cache, so the cache is off for that namespace until it is opened again: {cause}",
+            "Failed to evict objects of namespace '{}' from the warm tier's blocks, so the warm tier serves nothing for that namespace until it is opened again: {cause}",
             ns.name
         ));
     }

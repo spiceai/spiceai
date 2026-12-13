@@ -54,23 +54,50 @@ pub enum Error {
     NoSlabId { path: PathBuf },
 
     #[snafu(display(
-        "Failed to open the node cache in {}: another node cache, in this or another process, has it open. Give each cache its own directory",
+        "Failed to open the warm tier in {}: another warm tier, in this or another process, has it open. Give each warm tier its own directory",
         path.display()
     ))]
     Locked { path: PathBuf },
 
-    #[snafu(display("Invalid node cache configuration: {reason}"))]
+    #[snafu(display("Invalid warm tier configuration: {reason}"))]
     InvalidConfig { reason: String },
 
-    #[snafu(display("The node cache must be opened inside a Tokio runtime: {source}"))]
+    #[snafu(display("The warm tier must be opened inside a Tokio runtime: {source}"))]
     NoRuntime {
         source: tokio::runtime::TryCurrentError,
     },
 
     #[snafu(display(
-        "Failed to open the node cache: it needs Unix file APIs, which this platform does not have. Run without the node cache on this platform"
+        "Failed to open the warm tier: it needs Unix file APIs, which this platform does not have. Run without the warm tier on this platform"
     ))]
     UnsupportedPlatform,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_errors_name_the_warm_tier() {
+        assert_eq!(
+            Error::Locked {
+                path: PathBuf::from("/srv/warm")
+            }
+            .to_string(),
+            "Failed to open the warm tier in /srv/warm: another warm tier, in this or another process, has it open. Give each warm tier its own directory"
+        );
+        assert_eq!(
+            Error::InvalidConfig {
+                reason: "budget is zero".to_string()
+            }
+            .to_string(),
+            "Invalid warm tier configuration: budget is zero"
+        );
+        assert_eq!(
+            Error::UnsupportedPlatform.to_string(),
+            "Failed to open the warm tier: it needs Unix file APIs, which this platform does not have. Run without the warm tier on this platform"
+        );
+    }
+}

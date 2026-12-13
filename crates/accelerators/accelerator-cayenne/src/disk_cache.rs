@@ -695,15 +695,18 @@ fn disk_cache_open_failed_message(
 }
 
 /// The WARN line for a warm tier whose files could not be read or written at
-/// open; they are kept, so the next start tries again.
+/// open; they are kept, so the next start tries again. `dir` is the warm
+/// tier's root; the message names its blocks folder where it talks about files.
 fn disk_cache_files_failed_message(
     location: &str,
     dir: &std::path::Path,
     cause: &dyn std::fmt::Display,
 ) -> String {
+    let blocks = dir.join(object_store_cache::BLOCKS_DIR);
+    let blocks = blocks.display();
     let dir = dir.display();
     format!(
-        "The Cayenne warm tier for '{location}' holds nothing for this run: failed to open its files at '{dir}', so every read of Cayenne data that misses memory goes to the object store. Check the disk that holds '{dir}', or delete '{dir}' to start the warm tier empty. Cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier for '{location}' holds nothing for this run: failed to open its files at '{blocks}', so every read of Cayenne data that misses memory goes to the object store. Check the disk that holds '{dir}', or delete '{blocks}' to start the warm tier empty. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -2297,7 +2300,7 @@ mod test {
         assert_eq!(
             disk_cache_files_failed_message(location, dir, &cause),
             format!(
-                "The Cayenne warm tier for 's3://bucket/state/' holds nothing for this run: failed to open its files at '/srv/.spice/data/warm', so every read of Cayenne data that misses memory goes to the object store. Check the disk that holds '/srv/.spice/data/warm', or delete '/srv/.spice/data/warm' to start the warm tier empty. Cause: Permission denied (os error 13).{SEE}"
+                "The Cayenne warm tier for 's3://bucket/state/' holds nothing for this run: failed to open its files at '/srv/.spice/data/warm/blocks', so every read of Cayenne data that misses memory goes to the object store. Check the disk that holds '/srv/.spice/data/warm', or delete '/srv/.spice/data/warm/blocks' to start the warm tier empty. Cause: Permission denied (os error 13).{SEE}"
             )
         );
     }
