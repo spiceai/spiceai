@@ -2599,13 +2599,12 @@ pub enum ScanViewReuse {
     WithinLag(Duration),
 }
 
-/// Session config extension asking a Cayenne scan for the table as it is now:
-/// it reuses a cached scan view only while no write has invalidated it
-/// ([`ScanViewReuse::UntilInvalidated`]), whatever the table's own reuse mode.
-/// A maintained-aggregate rebuild needs this, since its snapshot must contain
-/// every delta it stopped holding before.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct CurrentScanView;
+// With `CurrentScanView` on its session, a Cayenne scan reuses a cached scan
+// view only while no write has invalidated it (`UntilInvalidated`), whatever
+// the table's own reuse mode, and a table that serves another instance's
+// writes confirms the dataset head first. A maintained-aggregate rebuild needs
+// this, since its snapshot must contain every delta it stopped holding before.
+pub(crate) use util::session_state::CurrentScanView;
 
 /// Session config extension marking a maintenance pass's read of files that the
 /// pass replaces. Such a scan collects its files' statistics but does not
@@ -2903,8 +2902,8 @@ impl ScanViewCache {
     /// state captured before it was issued.
     fn try_serve_latest(
         reuse: ScanViewReuse,
-        version_before: u64,
-        version_after: u64,
+        current_input_only: bool,
+        (version_before, version_after): (u64, u64),
         structural: u64,
         now: Instant,
         requested_at: Instant,
@@ -2931,8 +2930,11 @@ impl ScanViewCache {
                     // and a dataset marked ready on that load answers with no
                     // rows (#15038). Lag is an allowance for change, not for
                     // missing the initial data; an empty view is cheap to
-                    // capture again.
-                    && (!current.view.captured_nothing
+                    // capture again. With `current_input_only` (a table
+                    // serving another instance's writes) every view is reused
+                    // only at the current input: one captured before this
+                    // instance's own acknowledged commit is stale at any age.
+                    && (!(current.view.captured_nothing || current_input_only)
                         || (version_before == version_after && current.order == version_after))
             }
         };
@@ -3335,6 +3337,11 @@ pub struct CayenneTableProvider {
     /// after Stage A, then Stage B takes this lock for move + listing cache
     /// invalidation so readers still observe one ordered visibility boundary.
     visibility_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Signalled after a transaction that marked durable write-back keys has
+    /// committed and published, so the backlog gauge can count the new markers
+    /// at once instead of when the next delivery attempt returns. Shared across
+    /// writer clones, like the locks above.
+    write_back_commits: Arc<tokio::sync::Notify>,
     /// Makes the deletion-view, protected-snapshots, and inlined-data
     /// visibility appear to change atomically to scans.
     ///
@@ -3367,8 +3374,9 @@ pub struct CayenneTableProvider {
     failed_head_confirmation:
         Arc<parking_lot::Mutex<Option<(Instant, crate::dataset_storage::QueryReadError)>>>,
     /// How long a replica's scan view serves queries, in nanoseconds: zero
-    /// (strict) unless set ([`Self::set_replica_view_lag`]). Shared across all
-    /// clones for the same table.
+    /// (strict) unless set ([`CayenneTableProviderBuilder::with_replica_view_lag`],
+    /// [`Self::set_replica_view_lag`]). Shared across all clones for the same
+    /// table.
     replica_view_lag_ns: Arc<AtomicU64>,
     /// When the writer prepared the oldest commit this table has read but does
     /// not serve yet, as Unix milliseconds on the writer's clock; `u64::MAX`
@@ -4698,6 +4706,7 @@ pub struct CayenneTableProviderBuilder {
     maintained_aggregates: Vec<MaintainedAggregateSpec>,
     durable_write_back: bool,
     scan_view_reuse: ScanViewReuse,
+    replica_view_lag: Duration,
     secondary_indexes: Vec<Vec<String>>,
     automatic_index_columns: Vec<String>,
     index_persistence: IndexPersistence,
@@ -4947,6 +4956,7 @@ struct CayenneTableProviderOpenOptions {
     maintained_aggregate_specs: Vec<MaintainedAggregateSpec>,
     durable_write_back: bool,
     scan_view_reuse: ScanViewReuse,
+    replica_view_lag: Duration,
     secondary_indexes: Vec<Vec<String>>,
     automatic_index_columns: Vec<String>,
     index_persistence: IndexPersistence,
@@ -5086,6 +5096,7 @@ impl CayenneTableProviderBuilder {
             maintained_aggregates: Vec::new(),
             durable_write_back: false,
             scan_view_reuse: ScanViewReuse::UntilInvalidated,
+            replica_view_lag: Duration::ZERO,
             secondary_indexes: Vec::new(),
             automatic_index_columns: Vec::new(),
             index_persistence: IndexPersistence::default(),
@@ -5236,6 +5247,17 @@ impl CayenneTableProviderBuilder {
         self
     }
 
+    /// Let the table's queries serve a scan view up to `lag` old while it
+    /// serves another instance's writes (a replica, or a writer whose gate
+    /// lapsed), rather than confirm the dataset head for each round of
+    /// queries. Default zero: every query serves each commit acknowledged
+    /// before it started. Applies whatever the table's [`ScanViewReuse`].
+    #[must_use]
+    pub fn with_replica_view_lag(mut self, lag: Duration) -> Self {
+        self.replica_view_lag = lag;
+        self
+    }
+
     /// Maintain a secondary index on each column set, one per `indexes` entry of
     /// the acceleration. A query whose filters pin every column of one of them
     /// to an equality literal reads only the rows holding that key.
@@ -5306,6 +5328,7 @@ impl CayenneTableProviderBuilder {
             maintained_aggregate_specs: self.maintained_aggregates,
             durable_write_back: self.durable_write_back,
             scan_view_reuse: self.scan_view_reuse,
+            replica_view_lag: self.replica_view_lag,
             secondary_indexes: self.secondary_indexes,
             automatic_index_columns: self.automatic_index_columns,
             index_persistence: self.index_persistence,
@@ -5373,6 +5396,7 @@ impl CayenneTableProviderBuilder {
             maintained_aggregate_specs: self.maintained_aggregates,
             durable_write_back: self.durable_write_back,
             scan_view_reuse: self.scan_view_reuse,
+            replica_view_lag: self.replica_view_lag,
             secondary_indexes: self.secondary_indexes,
             automatic_index_columns: self.automatic_index_columns,
             index_persistence: self.index_persistence,
@@ -15971,6 +15995,7 @@ impl CayenneTableProvider {
             maintained_aggregate_specs,
             durable_write_back,
             scan_view_reuse,
+            replica_view_lag,
             secondary_indexes,
             automatic_index_columns,
             index_persistence,
@@ -16456,12 +16481,15 @@ impl CayenneTableProvider {
             dataset_name,
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
             visibility_lock: Arc::new(tokio::sync::Mutex::new(())),
+            write_back_commits: Arc::new(tokio::sync::Notify::new()),
             scan_state_lock: Arc::new(tokio::sync::RwLock::new(())),
             table_writes,
             last_query_ns: Arc::new(AtomicU64::new(u64::MAX)),
             loaded_revision: Arc::new(AtomicU64::new(u64::MAX)),
             failed_head_confirmation: Arc::new(parking_lot::Mutex::new(None)),
-            replica_view_lag_ns: Arc::new(AtomicU64::new(0)),
+            replica_view_lag_ns: Arc::new(AtomicU64::new(
+                u64::try_from(replica_view_lag.as_nanos()).unwrap_or(u64::MAX),
+            )),
             oldest_unserved_commit_ms: Arc::new(AtomicU64::new(u64::MAX)),
             object_store_config,
             dataset_storage,
@@ -16915,6 +16943,17 @@ impl CayenneTableProvider {
     #[must_use]
     pub fn is_durable_write_back(&self) -> bool {
         self.durable_write_back
+    }
+
+    /// Signalled each time a committed transaction leaves new durable
+    /// write-back markers, so a watcher can re-count the backlog right away.
+    ///
+    /// Uses [`tokio::sync::Notify::notify_one`], so a commit that lands while the
+    /// watcher is busy leaves a permit and is never missed. The signal says only
+    /// that the marker set grew; the count comes from the catalog.
+    #[must_use]
+    pub fn write_back_commit_signal(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.write_back_commits)
     }
 
     /// The shared [`RuntimeEnv`] this provider was created with — carries the
@@ -19272,6 +19311,7 @@ impl CayenneTableProvider {
             dataset_name: self.dataset_name.clone(),
             write_lock: Arc::clone(&self.write_lock), // Shared across all clones for same table
             visibility_lock: Arc::clone(&self.visibility_lock),
+            write_back_commits: Arc::clone(&self.write_back_commits),
             scan_state_lock: Arc::clone(&self.scan_state_lock),
             table_writes: self.table_writes.clone(),
             last_query_ns: Arc::clone(&self.last_query_ns),
@@ -43248,6 +43288,21 @@ impl CayenneTableProvider {
         !self.table_writes.allows() && self.data_in_object_native_location()
     }
 
+    /// Whether `error` is this table's refusal of a write while the renewal of
+    /// this instance's writer lease is late ([`Self::ensure_writes_allowed`]):
+    /// the write changed nothing, and succeeds if sent again once the renewal
+    /// lands.
+    #[must_use]
+    pub fn refused_until_renewal(&self, error: &DataFusionError) -> bool {
+        matches!(
+            error.find_root(),
+            DataFusionError::Execution(message)
+                if *message == crate::metastore::object_native::late_renewal_message(
+                    &self.table_metadata.table_name,
+                )
+        )
+    }
+
     /// Refuse a write this table may not make now, before any of it is
     /// planned: another instance writes the dataset, or this one may not write
     /// from this table yet (see [`crate::catalog::DataWriteGate::refusal`]).
@@ -43269,10 +43324,11 @@ impl CayenneTableProvider {
     }
 
     /// How long a replica's scan view serves queries before a query confirms
-    /// the head again. Zero by default: every query serves at least each commit
-    /// acknowledged before it started, waiting for the first view whose head
-    /// read was sent after it arrived and sharing it with the queries around it.
-    fn replica_view_lag(&self) -> Duration {
+    /// the head again: a query serves every commit acknowledged at least this
+    /// long before it started. Zero makes every query wait for the first view
+    /// whose head read was sent after it arrived, shared with the queries
+    /// around it.
+    pub(crate) fn replica_view_lag(&self) -> Duration {
         Duration::from_nanos(self.replica_view_lag_ns.load(Ordering::Relaxed))
     }
 
@@ -47181,10 +47237,12 @@ impl CayenneTableProvider {
 
     /// Reuse a completed view only after validating its input and structural
     /// versions, judging `WithinLag` freshness against `requested_at` (see
-    /// [`ScanViewCache::try_serve_latest`]).
+    /// [`ScanViewCache::try_serve_latest`]). With `current_input_only`, a
+    /// `WithinLag` view is reused only at the current scan-input version too.
     fn try_reuse_scan_view(
         &self,
         reuse: ScanViewReuse,
+        current_input_only: bool,
         requested_at: Instant,
     ) -> Option<Arc<ScanView>> {
         // Bracket the candidate with both versions. Ordinary writes invalidate
@@ -47200,8 +47258,8 @@ impl CayenneTableProvider {
             })
             && let Some(view) = ScanViewCache::try_serve_latest(
                 reuse,
-                version_before,
-                version_after,
+                current_input_only,
+                (version_before, version_after),
                 structural,
                 now,
                 requested_at,
@@ -47247,7 +47305,22 @@ impl CayenneTableProvider {
         confirm_head: bool,
     ) -> datafusion_common::Result<Arc<ScanView>> {
         let requested_at = Instant::now();
-        if let Some(view) = self.try_reuse_scan_view(reuse, requested_at) {
+        // A write that holds this table's `write_lock` and reads the table (an
+        // UPDATE rereads its rows under the lock) may not write it now: refuse
+        // the write rather than wait for the lock it holds, or read a view up
+        // to the lag old and write on it. The write is already running, and a
+        // dual-write has changed its source by now, so the refusal does not
+        // say nothing changed.
+        if confirm_head && super::write_lock_held::holds(&self.write_lock) {
+            return Err(DataFusionError::Execution(
+                self.table_writes
+                    .refusal_during_write(&self.table_metadata.table_name),
+            ));
+        }
+        // A view that serves another instance's writes is reused only at the
+        // current scan-input version: a table that wrote the dataset until its
+        // gate lapsed holds views from before its own acknowledged commits.
+        if let Some(view) = self.try_reuse_scan_view(reuse, confirm_head, requested_at) {
             return Ok(view);
         }
 
@@ -47291,17 +47364,6 @@ impl CayenneTableProvider {
         // A reload takes `write_lock`, which a rewrite holds while it waits
         // for build admission: take it first, in the same order.
         let reload_guard = if confirm_head {
-            // A write that holds this table's `write_lock` and reads the table
-            // (an UPDATE rereads its rows under the lock) may not write it now:
-            // refuse the write rather than wait for the lock it holds. The
-            // write is already running, and a dual-write has changed its
-            // source by now, so the refusal does not say nothing changed.
-            if super::write_lock_held::holds(&self.write_lock) {
-                return Err(DataFusionError::Execution(
-                    self.table_writes
-                        .refusal_during_write(&self.table_metadata.table_name),
-                ));
-            }
             let guard = self.write_lock.lock().await;
             // A confirmation that found the location unreachable after this
             // query arrived answers this query too: its read went unanswered
@@ -47325,7 +47387,7 @@ impl CayenneTableProvider {
         let build_permit = Arc::clone(&self.scan_view_cache.build_lock)
             .lock_owned()
             .await;
-        if let Some(view) = self.try_reuse_scan_view(reuse, requested_at) {
+        if let Some(view) = self.try_reuse_scan_view(reuse, confirm_head, requested_at) {
             return Ok(Some(view));
         }
         // Stamped before the read is sent: the view holds at least every
@@ -57508,12 +57570,12 @@ impl CayenneTableProvider {
         // only those keys at commit. A scan without a bounded full-PK predicate
         // marks the footprint incomplete, forcing the commit to fall back to the
         // conservative per-table OCC check.
-        if let Some(txn) = active_transaction(state, self.table_id()) {
+        let in_transaction = active_transaction(state, self.table_id()).inspect(|txn| {
             match self.footprint_digest_for(filters) {
                 Some(digest) => txn.record_read_keys(self.table_id(), [digest]),
                 None => txn.mark_footprint_incomplete(self.table_id()),
             }
-        }
+        });
 
         // End-to-end data-file integrity: when enabled, verify each manifest
         // file's stored digest once before serving reads from it. A mismatch
@@ -57522,7 +57584,10 @@ impl CayenneTableProvider {
         // or once every file has been verified this process.
         self.verify_data_file_integrity().await?;
 
-        let current = state.config().get_extension::<CurrentScanView>().is_some();
+        // A transaction decides its writes from what it reads, so its reads are
+        // as of now, never a replica's lagged view.
+        let current =
+            state.config().get_extension::<CurrentScanView>().is_some() || in_transaction.is_some();
         let follows = self.serves_from_writer();
         let reuse = if follows {
             // No write of this instance invalidates a replica's view: it is

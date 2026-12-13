@@ -92,7 +92,7 @@ this run's other combinations have reserved does not count toward that.
 | `--executor-image IMAGE` | The image a script's `cluster: { containers: true }` runs each executor in, with the `spiced` under test mounted in (default `ubuntu:26.04`; also `SPICESCRIPT_EXECUTOR_IMAGE`). The default has only the base libraries a Linux `spiced` built with the default features needs; a build that links more, such as unixODBC with the `odbc` feature, needs an image that has them, or every executor exits at start with `error while loading shared libraries`. A local image is used as is; another is pulled. |
 | `--jobs N` | Run up to N `spiced` processes at once (default 1). Every instance of every matrix combination is a job of its own, taking a slot per process, executors and sidecar included, and freeing it when it finishes. A combination that stops and starts a source its instances share, or whose variants work together (`run-variants: side-by-side`), runs its instances a step at a time as one job; a script with `defaults.exclusive` runs alone. Scripts ask for slots longest first, from recorded durations. Each script's output is printed when it finishes, with progress lines and the slowest scripts at the end. |
 | `--only-tag TAG` | Select only scripts with any of these tags (see [`tags:`](#scripts)); repeat for several. Applies to explicit files too, before `--partition`. |
-| `--exclude-tag TAG` | Exclude scripts with any of these tags; repeat for several. Exclusion wins over `--only-tag`. Tag flags print the selected and total counts; selecting zero scripts is an error, but an empty partition share is allowed. |
+| `--exclude-tag TAG` | Exclude scripts with any of these tags, and variants tagged with them (see [variants](#instances-variants-and-the-matrix)); repeat for several. Exclusion wins over `--only-tag`. Tag flags print the selected and total counts; selecting zero scripts is an error, but an empty partition share is allowed. |
 | `--runs-per-script N` | Run each selected script N times (default 1, at least 1), with fresh sources, namespaces, ports and work directories. Repetitions share the `--jobs` budget; exclusive scripts still run alone. Matrix combinations and selected variants run normally within each repetition, including comparisons and side-by-side execution. `--partition` selects scripts before repeating them. For N > 1, output identifies every repetition and ends with per-script pass rates and failure groups (including expected failures); pass rates and exit status use the expected-failures ledger independently for each repetition. `--log-capture` keeps each failing repetition separately, and `--results` adds repetition indices and script summaries. Cannot combine N > 1 with `--record-durations` or `--record-failures`, which would overwrite recordings. |
 | `--partition I/N` | Run only share I of N (1-based), for splitting a suite across CI jobs. Scripts go longest first, by recorded duration, to the share with the least work so far, so every job computes the same split and the shares take about as long. |
 | `--record-durations` | Write each script's run time, in whole seconds, to its `duration:` line. A script without a recorded duration is refused unless this is set, so a new script gets one when it's added. Record from a `--jobs 1` run. CI shards by these times, so refresh them from CI's own runs with `python3 test/spicescript/update_durations.py`, which writes each script's median over the newest merge-queue and `trunk_tests.yml` runs. |
@@ -302,8 +302,19 @@ set `env:` for `spiced`, whose values take the same placeholders, `listen: every
 bind its HTTP, Flight, metrics and OpenTelemetry listeners to `0.0.0.0` instead of loopback (for
 what a listener beyond loopback serves; the runner still reaches it at loopback, and adds no
 `runtime.auth`), and `when: { <matrix key>: <value> }` to exist only in some
-combinations. Variants run in alphabetical order, and the first is the one the
-others are compared with.
+combinations. A variant may also run differently from the others: `cluster:`
+(the shape of `defaults.cluster`) runs its instance as a scheduler with
+executors, and `sidecar:` (the shape of the script's; see
+[Sidecars](#sidecars)) puts a `spiced` of its own in front of it, so one
+script compares a single node with a cluster read through a sidecar. A
+step's `cluster:` then matches each instance on its own. `tags: [long]` on a
+variant leaves that variant out under `--exclude-tag long` (the merge queue)
+while the script's other variants run, and `--only-tag long` runs only the
+`long` variants of a script that is not itself `long`; a script with every
+variant left out does not run. `manual` works the same way, and `macos-smoke`
+selects whole scripts only. A `patch:` or `edit-spicepod`, which has a
+variant's shape, cannot set `cluster:`, `sidecar:` or `tags:`. Variants run
+in alphabetical order, and the first is the one the others are compared with.
 
 A variant may name a shared variant instead of writing the patch:
 `cayenne: cayenne-file`. Shared variants are defined, each as its full patch, in
@@ -528,12 +539,13 @@ spicepod:                            # the upstream: a server, or with --cluster
   datasets:
     - { from: 'postgres:public.orders', name: orders, params: '${sources.src.params}' }
 sidecar:
-  spicepod:                          # the application's sidecar
+  spicepod:                          # the application's sidecar; omitted, it reads each upstream dataset
     datasets:
       - from: spice.ai:orders
         name: orders
         params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
-  args: []                           # after --role sidecar
+  role: sidecar                      # or server
+  args: []                           # after --role
   env: {}
   api-key: ~                         # what the runner presents to the sidecar
 steps:
@@ -544,9 +556,19 @@ steps:
 ```
 
 `sidecar:` runs a second `spiced` beside every instance, with `--role sidecar`
-and its own spicepod, whose datasets read the instance (the *upstream*):
+and its own spicepod, whose datasets read the instance (the *upstream*).
+`role: server` runs it with `--role server` instead: an ordinary runtime in
+front of the upstream, whose `spice.ai:` datasets federate each query to it
+as SQL over Flight SQL rather than as a Substrait plan. A variant's own
+`sidecar:` replaces the script's for that variant, and the rest of this
+section holds for it too. Without a `spicepod`, the sidecar reads every
+dataset of the upstream's spicepod by the same name, as a `spice.ai:`
+dataset presenting the key the upstream requires; it is made once, from the
+spicepod the instance starts with, so a dataset a later `patch:` adds is not
+in it. A shared variant can then name the sidecar alone (`cluster-flight`
+and `cluster-sidecar` in `variants.yaml`). In the sidecar's spicepod,
 `${instance.flight_port}` is the port the upstream serves Flight on (the
-scheduler's under `--cluster`), and every other placeholder resolves as in
+scheduler's on a cluster), and every other placeholder resolves as in
 the upstream's spicepod. The sidecar always runs the binary under test, also
 before an `upgrade`, since a release may have no sidecar role. It keeps its
 directory, log (`<instance>/sidecar/spiced.log`) and ports across restarts,
@@ -566,7 +588,11 @@ meaning there:
 | `restart`, `upgrade` | Restart the upstream under the running sidecar, then start the sidecar if a `stop` stopped it. |
 | `kill-executor`, `start-executors`, `add-executor` | Act on the upstream's executors. |
 
-`on: upstream` sends any other step to the upstream instead: a query there is
+A query's `sends`, `keeps` and `plan-*` checks read the plan of the
+`spiced` the query reaches: through a sidecar, the sidecar's, which sends its
+reads to the upstream rather than SQL to a source. Name the variants a
+`sends` or `keeps` check is for (`-- sends backend=postgres&default: …`)
+when others read through a sidecar. `on: upstream` sends any other step to the upstream instead: a query there is
 an oracle for the same query through the sidecar (`id:` on one, `expect: {
 same-as }` on the other). `on: sidecar` makes `start`, `stop`, `kill-spiced`,
 `restart` and `wait-ready` act on the sidecar alone. A step that reaches no

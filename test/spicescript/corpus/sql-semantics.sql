@@ -64,10 +64,11 @@ SELECT id FROM q WHERE disc BETWEEN 0.1 - 0.03 AND CAST(1 AS DECIMAL(38, 20));
 SELECT id FROM q WHERE disc IN (CAST(0 AS DECIMAL(38, 20)), 0.06 + 0.01);
 
 -- Two minus signs are sent with a space between them: `--` starts a comment
--- in the source's SQL and dropped the rest of the line.
--- sends backend=postgres: - -
+-- in the source's SQL and dropped the rest of the line. `default`: a
+-- sidecar sends no SQL to a source.
+-- sends backend=postgres&default: - -
 SELECT id, -(-a) FROM w;
--- sends backend=postgres: - -
+-- sends backend=postgres&default: - -
 SELECT id FROM w WHERE -(-a) > 15;
 SELECT id FROM w WHERE -(-a) > 15 AND p <> 'abc';
 SELECT id, -(-(-a)), -(-c) FROM w WHERE -(-k) < 0;
