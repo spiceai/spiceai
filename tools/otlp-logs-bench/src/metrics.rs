@@ -131,7 +131,14 @@ impl ScoreBreakdown {
             invalid_reasons.push("zero rows ingested".to_string());
         }
         if ingest.error_rate_pct >= MAX_ALLOWED_ERROR_RATE_PCT {
-            invalid_reasons.push(format!("error rate {:.2}% >= 1%", ingest.error_rate_pct));
+            invalid_reasons.push(if ingest.timed_out_exports > 0 {
+                format!(
+                    "error rate {:.2}% >= 1% ({} exports got no reply in time)",
+                    ingest.error_rate_pct, ingest.timed_out_exports
+                )
+            } else {
+                format!("error rate {:.2}% >= 1%", ingest.error_rate_pct)
+            });
         }
         if queries.iter().any(|q| q.post_ingest.count == 0) {
             invalid_reasons.push("query suite incomplete".to_string());
@@ -243,7 +250,11 @@ pub struct RunMetadata {
 pub struct IngestMetrics {
     pub elapsed_secs: f64,
     pub acked_exports: u64,
+    /// Exports that returned an error or got no reply within the export timeout.
     pub failed_exports: u64,
+    /// The part of `failed_exports` that got no reply within the export timeout.
+    #[serde(default)]
+    pub timed_out_exports: u64,
     pub acked_rows: u64,
     pub probe_rows: u64,
     pub raw_bytes: u64,
@@ -332,6 +343,7 @@ mod tests {
             elapsed_secs: 30.0,
             acked_exports: 3000,
             failed_exports: 0,
+            timed_out_exports: 0,
             acked_rows: 3_000_000,
             probe_rows: 0,
             raw_bytes: 600_000_000,

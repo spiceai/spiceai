@@ -106,6 +106,38 @@ async fn send_pre_encoded_export(
     Ok(())
 }
 
+/// Upper bound on establishing one OTLP gRPC connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pause between attempts when a writer cannot connect.
+const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// Connects to `url`, retrying until it succeeds or `stop` is set. Returns `None` once stopped.
+///
+/// `connect_failures` counts failed attempts, so a run whose writers could not all connect says so.
+async fn connect_until_stopped(
+    url: &str,
+    stop: &AtomicBool,
+    connect_failures: &AtomicU64,
+) -> Option<Channel> {
+    let endpoint = match Endpoint::from_shared(url.to_string()) {
+        Ok(ep) => ep.connect_timeout(CONNECT_TIMEOUT),
+        Err(err) => {
+            eprintln!("[otlp-logs-bench] Invalid OTLP endpoint '{url}': {err}");
+            return None;
+        }
+    };
+    while !stop.load(Ordering::Relaxed) {
+        match endpoint.connect().await {
+            Ok(channel) => return Some(channel),
+            Err(_) => {
+                connect_failures.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(CONNECT_RETRY_DELAY).await;
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteMode {
     WriterOnly,
@@ -134,6 +166,10 @@ pub struct WorkloadConfig {
     pub post_query_runs: usize,
     pub corpus_dir: Option<std::path::PathBuf>,
     pub corpus_max_date: Option<String>,
+    /// Longest one OTLP export (channel readiness, request, and reply) may take. An export that
+    /// exceeds it counts as failed and timed out, and its writer reconnects: a connection that
+    /// lost one reply tends to lose the next one too.
+    pub export_timeout: Duration,
 }
 
 pub struct WorkloadOutput {
@@ -189,10 +225,18 @@ pub async fn run_workload(
             .await
             .context("Failed to connect OTLP gRPC client for warmup")?,
     );
-    warmup_client
-        .export(warmup_batch.request)
-        .await
-        .context("Warmup OTLP export failed")?;
+    tokio::time::timeout(
+        cfg.export_timeout,
+        warmup_client.export(warmup_batch.request),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "Warmup OTLP export got no reply within {:?}",
+            cfg.export_timeout
+        )
+    })?
+    .context("Warmup OTLP export failed")?;
     let warmup_rows = warmup_batch.rows;
     let unique_trace_id = warmup_batch
         .sampled_trace_id
@@ -243,6 +287,10 @@ pub async fn run_workload(
     let stop = Arc::new(AtomicBool::new(false));
     let acked_exports = Arc::new(AtomicU64::new(0));
     let failed_exports = Arc::new(AtomicU64::new(0));
+    let timed_out_exports = Arc::new(AtomicU64::new(0));
+    let timed_out_rows = Arc::new(AtomicU64::new(0));
+    let connect_failures = Arc::new(AtomicU64::new(0));
+    let export_timeout = cfg.export_timeout;
     let acked_rows = Arc::new(AtomicU64::new(0));
     let raw_bytes = Arc::new(AtomicU64::new(0));
     let export_latencies: Arc<Mutex<Vec<Duration>>> =
@@ -259,15 +307,17 @@ pub async fn run_workload(
         let stop = Arc::clone(&stop);
         let acked_exports = Arc::clone(&acked_exports);
         let failed_exports = Arc::clone(&failed_exports);
+        let timed_out_exports = Arc::clone(&timed_out_exports);
+        let timed_out_rows = Arc::clone(&timed_out_rows);
+        let connect_failures = Arc::clone(&connect_failures);
         let acked_rows = Arc::clone(&acked_rows);
         let raw_bytes = Arc::clone(&raw_bytes);
         let export_latencies = Arc::clone(&export_latencies);
 
         writer_tasks.push(tokio::spawn(async move {
-            let Ok(ep) = Endpoint::from_shared(endpoint_url) else {
-                return;
-            };
-            let Ok(channel) = ep.connect().await else {
+            let Some(channel) =
+                connect_until_stopped(&endpoint_url, &stop, &connect_failures).await
+            else {
                 return;
             };
             let mut grpc = Grpc::new(channel);
@@ -277,15 +327,32 @@ pub async fn run_workload(
                 let slot = next_slot.fetch_add(1, Ordering::Relaxed);
                 let batch = ring.get(slot);
                 let t0 = Instant::now();
-                match send_pre_encoded_export(&mut grpc, batch.payload.clone()).await {
-                    Ok(()) => {
+                match tokio::time::timeout(
+                    export_timeout,
+                    send_pre_encoded_export(&mut grpc, batch.payload.clone()),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
                         local_lats.push(t0.elapsed());
                         acked_exports.fetch_add(1, Ordering::Relaxed);
                         acked_rows.fetch_add(batch.rows, Ordering::Relaxed);
                         raw_bytes.fetch_add(batch.raw_bytes, Ordering::Relaxed);
                     }
-                    Err(_) => {
+                    Ok(Err(_)) => {
                         failed_exports.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(_elapsed) => {
+                        failed_exports.fetch_add(1, Ordering::Relaxed);
+                        timed_out_exports.fetch_add(1, Ordering::Relaxed);
+                        timed_out_rows.fetch_add(batch.rows, Ordering::Relaxed);
+                        // Drop the connection that lost the reply; later exports on it stall too.
+                        let Some(channel) =
+                            connect_until_stopped(&endpoint_url, &stop, &connect_failures).await
+                        else {
+                            break;
+                        };
+                        grpc = Grpc::new(channel);
                     }
                 }
             }
@@ -296,6 +363,7 @@ pub async fn run_workload(
     // Spawn concurrent freshness probe task (~1 probe per second during ingest).
     let probe_rows = Arc::new(AtomicU64::new(0));
     let timed_out_probes = Arc::new(AtomicU64::new(0));
+    let probe_export_timeouts = Arc::new(AtomicU64::new(0));
     let probe_latencies: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
     let freshness_task = {
         let stop = Arc::clone(&stop);
@@ -306,12 +374,12 @@ pub async fn run_workload(
         let query_url = query_http_url.clone();
         let http = http.clone();
         let needle = cfg.needle_token.clone();
+        let connect_failures = Arc::clone(&connect_failures);
+        let probe_export_timeouts = Arc::clone(&probe_export_timeouts);
 
         tokio::spawn(async move {
-            let Ok(ep) = Endpoint::from_shared(writer_url) else {
-                return;
-            };
-            let Ok(channel) = ep.connect().await else {
+            let Some(channel) = connect_until_stopped(&writer_url, &stop, &connect_failures).await
+            else {
                 return;
             };
             let mut client = LogsServiceClient::new(channel);
@@ -329,8 +397,19 @@ pub async fn run_workload(
                 probe_seq += 1;
 
                 let req = single_probe_request(trace_bytes, "svc-07", &needle);
-                if client.export(req).await.is_err() {
-                    continue;
+                match tokio::time::timeout(export_timeout, client.export(req)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => continue,
+                    Err(_elapsed) => {
+                        probe_export_timeouts.fetch_add(1, Ordering::Relaxed);
+                        let Some(channel) =
+                            connect_until_stopped(&writer_url, &stop, &connect_failures).await
+                        else {
+                            break;
+                        };
+                        client = LogsServiceClient::new(channel);
+                        continue;
+                    }
                 }
                 probe_rows.fetch_add(1, Ordering::Relaxed);
                 let acked_at = Instant::now();
@@ -405,6 +484,27 @@ pub async fn run_workload(
 
     let total_acked_exports = acked_exports.load(Ordering::Relaxed);
     let total_failed_exports = failed_exports.load(Ordering::Relaxed);
+    let total_timed_out_exports = timed_out_exports.load(Ordering::Relaxed);
+    let total_timed_out_rows = timed_out_rows.load(Ordering::Relaxed);
+    let total_connect_failures = connect_failures.load(Ordering::Relaxed);
+    let total_probe_export_timeouts = probe_export_timeouts.load(Ordering::Relaxed);
+    if total_timed_out_exports + total_connect_failures + total_probe_export_timeouts > 0 {
+        eprintln!(
+            "[otlp-logs-bench] {total_timed_out_exports} writer exports and \
+             {total_probe_export_timeouts} freshness-probe exports got no reply within \
+             {export_timeout:?} (each counted as failed; the writer reconnected); \
+             {total_connect_failures} connection attempts failed and were retried"
+        );
+    }
+    if total_timed_out_exports > 0 {
+        // A lost reply does not say whether the server stored the rows, and the row-count
+        // check below counts only acknowledged rows.
+        eprintln!(
+            "[otlp-logs-bench] The {total_timed_out_exports} timed-out writer exports carried \
+             {total_timed_out_rows} rows that may or may not be stored; a row-count mismatch \
+             of up to that many rows can come from them"
+        );
+    }
     let total_acked_rows = acked_rows.load(Ordering::Relaxed);
     let total_probe_rows = probe_rows.load(Ordering::Relaxed);
     let total_raw_bytes = raw_bytes.load(Ordering::Relaxed);
@@ -427,6 +527,7 @@ pub async fn run_workload(
         elapsed_secs,
         acked_exports: total_acked_exports,
         failed_exports: total_failed_exports,
+        timed_out_exports: total_timed_out_exports,
         acked_rows: total_acked_rows,
         probe_rows: total_probe_rows,
         raw_bytes: total_raw_bytes,

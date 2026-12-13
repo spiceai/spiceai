@@ -17,6 +17,8 @@ Every run outputs two unbounded numbers (higher is better, gated on zero lost ro
 | Freshness Lag | 15% | `1,000 ms` |
 | S3 Efficiency | 10% | `500 ops / 1M rows` |
 
+An export that gets no reply within `--export-timeout-secs` (default 30) counts as failed and as `timed_out_exports`, and its writer reconnects, so a lost reply can't hang the run.
+
 ## Usage
 
 ```bash
