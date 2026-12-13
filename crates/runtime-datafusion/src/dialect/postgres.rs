@@ -185,11 +185,28 @@ impl Dialect for SpicePostgreSqlDialect {
         self.inner.date_to_integer_to_sql(date)
     }
 
+    /// `TIMESTAMPTZ '2026-12-10T17:00:00Z'` is planned as a cast of the text to
+    /// `Timestamp(_, None)` while `datafusion.execution.time_zone` is unset, and a
+    /// federated plan is unparsed before that cast is folded. The inherited rendering is
+    /// `CAST('...Z' AS TIMESTAMP)`: PostgreSQL drops the offset, and a comparison with a
+    /// `timestamptz` column then reads the bound in the session `TimeZone`. Arrow reads
+    /// the same text as the instant it names, so text that carries an explicit offset is
+    /// cast to `TIMESTAMP WITH TIME ZONE`, which PostgreSQL also reads as that instant
+    /// whatever the session `TimeZone` is. Text without an offset keeps `TIMESTAMP`.
     fn string_to_timestamp_to_sql(
         &self,
         value: ast::Expr,
         tz: Option<&Arc<str>>,
     ) -> Option<ast::Expr> {
+        if tz.is_none() && string_literal(&value).is_some_and(names_an_instant) {
+            return Some(ast::Expr::Cast {
+                kind: ast::CastKind::Cast,
+                expr: Box::new(value),
+                data_type: ast::DataType::Timestamp(None, ast::TimezoneInfo::WithTimeZone),
+                array: false,
+                format: None,
+            });
+        }
         self.inner.string_to_timestamp_to_sql(value, tz)
     }
 
@@ -314,6 +331,30 @@ impl Dialect for SpicePostgreSqlDialect {
     }
 }
 
+/// The text of a single-quoted string literal.
+fn string_literal(expr: &ast::Expr) -> Option<&str> {
+    match expr {
+        ast::Expr::Value(value) => match &value.value {
+            ast::Value::SingleQuotedString(text) => Some(text.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether timestamp text names an instant: a date and a time of day followed by `Z`
+/// or a numeric UTC offset (`+09`, `+0900`, `+09:00`). A bare date such as
+/// `2026-12-11` ends in what looks like an offset, which is why the time is required.
+fn names_an_instant(text: &str) -> bool {
+    static INSTANT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^\s*\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?\s*([Zz]|[+-]\d{2}(:?\d{2})?)\s*$",
+        )
+        .expect("the instant pattern is valid")
+    });
+    INSTANT.is_match(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +454,43 @@ mod tests {
         ];
         for expr in exprs {
             assert_eq!(unparse(&expr), unparse_inherited(&expr), "{expr}");
+        }
+    }
+
+    /// The federated shape: `TIMESTAMPTZ '...Z'` arrives as a cast of the text to a
+    /// zone-less timestamp, and still has to reach PostgreSQL as an instant.
+    #[test]
+    fn text_with_an_offset_cast_to_a_timestamp_is_an_instant() {
+        let naive = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        for text in [
+            "2026-12-11T09:00:00Z",
+            "2026-12-11 09:00:00.123456+09:00",
+            "2026-12-11T09:00-0800",
+            "2026-12-11T09:00:00+09",
+        ] {
+            assert_eq!(
+                unparse(&col("ts").lt(cast(lit(text), naive.clone()))),
+                format!("(\"ts\" < CAST('{text}' AS TIMESTAMP WITH TIME ZONE))"),
+            );
+        }
+        // The inherited rendering drops the offset.
+        assert_eq!(
+            unparse_inherited(&col("ts").lt(cast(lit("2026-12-11T09:00:00Z"), naive))),
+            "(\"ts\" < CAST('2026-12-11T09:00:00Z' AS TIMESTAMP))"
+        );
+    }
+
+    /// Text without an offset is a wall-clock time and keeps `TIMESTAMP`, so a
+    /// `timestamp without time zone` column compares as before. A bare date is not
+    /// mistaken for a time with an offset.
+    #[test]
+    fn text_without_an_offset_stays_timestamp() {
+        let naive = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        for text in ["2026-12-11T09:00:00", "2026-12-11 09:00:00.5", "2026-12-11"] {
+            assert_eq!(
+                unparse(&col("nts").lt(cast(lit(text), naive.clone()))),
+                format!("(\"nts\" < CAST('{text}' AS TIMESTAMP))"),
+            );
         }
     }
 }
