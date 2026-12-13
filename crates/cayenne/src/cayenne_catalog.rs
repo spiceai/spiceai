@@ -7543,6 +7543,12 @@ async fn inspect_stored_data_files(
 /// caller asks for the table's current snapshot only, the one recovery moves
 /// a flush's files into.
 ///
+/// None counts when recovery would move none: it refuses the table on a WAL
+/// at the top of the staging directory or on one whose intact bytes it cannot
+/// parse, before it moves any file, and a staging path that is not a
+/// directory stages nothing. The recorded files are then missing, as they are
+/// without a staged copy.
+///
 /// # Errors
 ///
 /// Returns the error reading the staging directory, a WAL or a staged file's
@@ -7552,11 +7558,24 @@ fn staged_inline_flush_files(
     snapshot_id: &str,
     manifest: &[SnapshotFile],
 ) -> std::io::Result<HashMap<String, std::path::PathBuf>> {
+    use crate::provider::staging_wal::{StagingWalRead, read_staging_wal};
+
     let not_found = |source: &std::io::Error| source.kind() == std::io::ErrorKind::NotFound;
+    let not_a_directory =
+        |source: &std::io::Error| source.kind() == std::io::ErrorKind::NotADirectory;
     let mut staged = HashMap::new();
+    match staging_dir
+        .join(crate::provider::constants::STAGING_WAL_FILENAME)
+        .try_exists()
+    {
+        Ok(true) => return Ok(staged),
+        Ok(false) => {}
+        Err(source) if not_a_directory(&source) => return Ok(staged),
+        Err(source) => return Err(source),
+    }
     let writes = match std::fs::read_dir(staging_dir) {
         Ok(writes) => writes,
-        Err(source) if not_found(&source) => return Ok(staged),
+        Err(source) if not_found(&source) || not_a_directory(&source) => return Ok(staged),
         Err(source) => return Err(source),
     };
     let mut recorded: Option<std::collections::HashSet<&str>> = None;
@@ -7572,11 +7591,16 @@ fn staged_inline_flush_files(
                 Err(source) if not_found(&source) => continue,
                 Err(source) => return Err(source),
             };
-        let Some(names) =
-            crate::provider::staging_wal::inline_flush_files_staged_for(&wal, snapshot_id)
-        else {
-            continue;
+        let wal = match read_staging_wal(&wal) {
+            StagingWalRead::Parsed(wal) => wal,
+            // Recovery discards the write of a WAL that fails its checksum.
+            StagingWalRead::Corrupt(_) => continue,
+            StagingWalRead::Unreadable(_) => return Ok(HashMap::new()),
         };
+        if wal.target_snapshot != snapshot_id || wal.replaces_inlined.is_empty() {
+            continue;
+        }
+        let names = wal.staged_files;
         let recorded = recorded.get_or_insert_with(|| {
             manifest
                 .iter()
@@ -15227,6 +15251,83 @@ mod tests {
                 && damage.ends_with("' are missing: p.vortex"),
             "{damage}"
         );
+    }
+
+    /// A staged file counts only when the table's recovery would move it.
+    /// Recovery refuses a table, before it moves any file, on a WAL at the top
+    /// of its staging directory and on a WAL whose intact bytes it cannot
+    /// parse, and a staging path that is not a directory stages nothing. In
+    /// each case the recorded file is missing, as it is without a staged copy.
+    #[tokio::test]
+    async fn a_staged_file_does_not_count_when_recovery_would_move_none() {
+        for (table_name, block) in [
+            (
+                "blocked_by_top_wal",
+                "a WAL at the top of the staging directory",
+            ),
+            ("blocked_by_unread_wal", "a WAL that does not parse"),
+            ("blocked_by_file", "a staging path that is a file"),
+        ] {
+            let (catalog, base_path, snapshot_dir, _db, _root) =
+                table_with_stored_files(table_name).await;
+            let table = catalog.get_table(table_name).await.expect("get table");
+            let table_dir = snapshot_dir
+                .parent()
+                .expect("the snapshot directory has a table directory");
+            let staging_dir = table_dir.join(crate::provider::constants::STAGING_DIR_NAME);
+            std::fs::remove_file(snapshot_dir.join("b.vortex")).expect("remove a current file");
+            stage_flush_files(table_dir, &table.current_snapshot_id, &[("b.vortex", 20)]);
+            catalog
+                .create_table(reopen_options(
+                    table_name,
+                    &base_path,
+                    SettingsChangeAction::Rebuild,
+                ))
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("precondition ({block}): the staged file counts: {error}")
+                });
+
+            match block {
+                "a WAL at the top of the staging directory" => std::fs::write(
+                    staging_dir.join(crate::provider::constants::STAGING_WAL_FILENAME),
+                    b"{}",
+                )
+                .expect("write a WAL at the top of the staging directory"),
+                "a WAL that does not parse" => {
+                    let other_write = staging_dir.join("another-write");
+                    std::fs::create_dir_all(&other_write)
+                        .expect("create another write's directory");
+                    std::fs::write(
+                        other_write.join(crate::provider::constants::STAGING_WAL_FILENAME),
+                        b"not a staging WAL",
+                    )
+                    .expect("write a WAL that does not parse");
+                }
+                _ => {
+                    std::fs::remove_dir_all(&staging_dir).expect("remove the staging directory");
+                    std::fs::write(&staging_dir, b"not a directory")
+                        .expect("leave a file at the staging path");
+                }
+            }
+
+            let error = catalog
+                .create_table(reopen_options(
+                    table_name,
+                    &base_path,
+                    SettingsChangeAction::Rebuild,
+                ))
+                .await
+                .expect_err("the recorded file is missing");
+            let CatalogError::StoredDataFilesRequireRebuild { damage, .. } = &error else {
+                panic!("{block}: expected StoredDataFilesRequireRebuild, got {error:?}");
+            };
+            assert!(
+                damage.starts_with("1 of the 2 data files the metastore records in '")
+                    && damage.ends_with("' are missing: b.vortex"),
+                "{block}: {damage}"
+            );
+        }
     }
 
     /// A snapshot directory that is gone is not damage when a flush left every

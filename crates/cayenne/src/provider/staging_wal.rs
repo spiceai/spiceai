@@ -1495,17 +1495,32 @@ struct LocatedStagingWal {
     location: String,
 }
 
-/// The files the staging WAL of an inline flush (`wal`, the bytes of the WAL
-/// file) stages for `snapshot_id`: those recovery moves into the snapshot when
-/// the table opens, provided the snapshot's manifest names every one of them.
-/// `None` for a WAL that fails its checksum, does not parse, is not an inline
-/// flush's, or targets another snapshot. For a check of a table's files that
-/// runs before the table, and so its recovery, exists.
-pub(crate) fn inline_flush_files_staged_for(wal: &[u8], snapshot_id: &str) -> Option<Vec<String>> {
-    let payload = super::wal_checksum::verify(wal).ok()?;
-    let wal = serde_json::from_slice::<StagingWal>(payload.bytes()).ok()?;
-    (wal.target_snapshot == snapshot_id && !wal.replaces_inlined.is_empty())
-        .then_some(wal.staged_files)
+/// The bytes of a staging WAL file, as recovery reads them.
+#[derive(Debug)]
+pub(crate) enum StagingWalRead {
+    /// A record that read back and (when framed) passed its checksum.
+    Parsed(StagingWal),
+    /// A checksum-framed record that failed its integrity check, with the
+    /// reason. Recovery discards the write it belongs to.
+    Corrupt(String),
+    /// Intact bytes that are not a record this build reads. Recovery refuses
+    /// the table, and moves no file, rather than drop a write that may have
+    /// committed.
+    Unreadable(serde_json::Error),
+}
+
+/// Read the bytes of a staging WAL file. The checksum envelope is detected, so
+/// a framed record and a plain JSON one both read. Recovery reads every WAL
+/// through this, and so does the check of a table's files that runs before the
+/// table, and its recovery, exists.
+pub(crate) fn read_staging_wal(bytes: &[u8]) -> StagingWalRead {
+    match super::wal_checksum::verify(bytes) {
+        Ok(payload) => match serde_json::from_slice::<StagingWal>(payload.bytes()) {
+            Ok(wal) => StagingWalRead::Parsed(wal),
+            Err(source) => StagingWalRead::Unreadable(source),
+        },
+        Err(checksum) => StagingWalRead::Corrupt(checksum.to_string()),
+    }
 }
 
 /// The result of reading one staging-WAL record on recovery.
@@ -3147,30 +3162,28 @@ impl CayenneTableProvider {
         // envelope is auto-detected, so both framed and legacy pure-JSON records
         // are handled regardless of the current `integrity_checksums` setting.
         match tokio::fs::read(&wal_path).await {
-            Ok(bytes) => match super::wal_checksum::verify(&bytes) {
-                Ok(payload) => match serde_json::from_slice::<StagingWal>(payload.bytes()) {
-                    Ok(wal) => Ok(Some(LocatedStagingWal {
-                        staging_snapshot_id: staging_snapshot_id.to_string(),
-                        outcome: StagingWalOutcome::Parsed(wal),
-                        location,
-                    })),
-                    // The bytes are intact (checksum passed, or legacy
-                    // unchecksummed) but do not parse as a `StagingWal`. Keep the
-                    // conservative refuse-and-flag behavior: the record is not
-                    // corrupt, so we must not silently drop a possibly committed
-                    // append.
-                    Err(e) => Err(Error::IncompleteWrite {
-                        table: self.table_name().to_string(),
-                        message: format!(
-                            "Found unreadable staging WAL at '{location}': {e}. Refusing writes to avoid ignoring a possibly committed staged append. Manual resolution is required."
-                        ),
-                    }),
-                },
+            Ok(bytes) => match read_staging_wal(&bytes) {
+                StagingWalRead::Parsed(wal) => Ok(Some(LocatedStagingWal {
+                    staging_snapshot_id: staging_snapshot_id.to_string(),
+                    outcome: StagingWalOutcome::Parsed(wal),
+                    location,
+                })),
+                // The bytes are intact (checksum passed, or legacy
+                // unchecksummed) but do not parse as a `StagingWal`. Keep the
+                // conservative refuse-and-flag behavior: the record is not
+                // corrupt, so we must not silently drop a possibly committed
+                // append.
+                StagingWalRead::Unreadable(e) => Err(Error::IncompleteWrite {
+                    table: self.table_name().to_string(),
+                    message: format!(
+                        "Found unreadable staging WAL at '{location}': {e}. Refusing writes to avoid ignoring a possibly committed staged append. Manual resolution is required."
+                    ),
+                }),
                 // The checksum envelope failed to verify → corrupt/torn record.
                 // Signal it up so recovery discards the staging dir.
-                Err(checksum_err) => Ok(Some(LocatedStagingWal {
+                StagingWalRead::Corrupt(reason) => Ok(Some(LocatedStagingWal {
                     staging_snapshot_id: staging_snapshot_id.to_string(),
-                    outcome: StagingWalOutcome::Corrupt(checksum_err.to_string()),
+                    outcome: StagingWalOutcome::Corrupt(reason),
                     location,
                 })),
             },
@@ -3232,21 +3245,19 @@ impl CayenneTableProvider {
             })?;
             // Auto-detect the checksum envelope (both framed and legacy
             // pure-JSON records are handled regardless of `integrity_checksums`).
-            let outcome = match super::wal_checksum::verify(&bytes) {
-                Ok(payload) => match serde_json::from_slice::<StagingWal>(payload.bytes()) {
-                    Ok(wal) => StagingWalOutcome::Parsed(wal),
-                    Err(e) => {
-                        // Intact bytes that do not parse as a `StagingWal`:
-                        // conservatively refuse (not corruption).
-                        return Err(Error::IncompleteWrite {
-                            table: self.table_name().to_string(),
-                            message: format!(
-                                "Found unreadable staging WAL at '{location}': {e}. Refusing writes to avoid ignoring a possibly committed staged append. Manual resolution is required."
-                            ),
-                        });
-                    }
-                },
-                Err(checksum_err) => StagingWalOutcome::Corrupt(checksum_err.to_string()),
+            let outcome = match read_staging_wal(&bytes) {
+                StagingWalRead::Parsed(wal) => StagingWalOutcome::Parsed(wal),
+                StagingWalRead::Unreadable(e) => {
+                    // Intact bytes that do not parse as a `StagingWal`:
+                    // conservatively refuse (not corruption).
+                    return Err(Error::IncompleteWrite {
+                        table: self.table_name().to_string(),
+                        message: format!(
+                            "Found unreadable staging WAL at '{location}': {e}. Refusing writes to avoid ignoring a possibly committed staged append. Manual resolution is required."
+                        ),
+                    });
+                }
+                StagingWalRead::Corrupt(reason) => StagingWalOutcome::Corrupt(reason),
             };
             wals.push(LocatedStagingWal {
                 staging_snapshot_id,
