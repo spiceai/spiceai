@@ -95,10 +95,10 @@ steps:
       contains: ["The Cayenne warm tier for 's3://[^']+' holds up to [0-9.]+ [MGT]iB at '[^']+'"]
     only: disk-cache
   # The load wrote its data files through the warm tier, so the first read
-  # after it is served from the local disk.
+  # after it is served from the local disk, and none of it from the store.
   - wait-metric: { name: cayenne_read_bytes, labels: { tier: warm }, increases: true, since: loaded, timeout: 10s }
     only: disk-cache
-  - wait-metric: { name: cayenne_read_bytes, labels: { tier: cold }, above: -1, timeout: 5s }
+  - wait-metric: { name: cayenne_read_bytes, labels: { tier: cold }, increased-at-most: 0, since: loaded }
     only: disk-cache
   # Holding data, the warm tier's directory and series are there.
   - wait-metric: { name: cayenne_resident_bytes, labels: { tier: warm }, above: -1, timeout: 5s }
