@@ -107,6 +107,19 @@ fn with_range(entry: &Arc<FileEntry>, range: SeqRange) -> Arc<FileEntry> {
     }
 }
 
+/// `entry` without its recorded statistics. A replaced snapshot keeps the
+/// files only it names without them: a scan plans on a live snapshot, so
+/// one listing a replaced snapshot is rare, and it reads the footers instead.
+fn without_stats(entry: Arc<FileEntry>) -> Arc<FileEntry> {
+    if entry.stats.is_none() {
+        return entry;
+    }
+    Arc::new(FileEntry {
+        stats: None,
+        ..(*entry).clone()
+    })
+}
+
 impl SnapshotDelta {
     /// The delta that keeps `old` once `new`, the manifest of `successor`,
     /// replaces it.
@@ -164,6 +177,17 @@ impl SnapshotDelta {
         delta
     }
 
+    /// This delta with the recorded statistics of its own files dropped.
+    #[must_use]
+    pub(crate) fn without_own_stats(mut self) -> Self {
+        let own = std::mem::take(&mut self.own);
+        self.own = own
+            .into_iter()
+            .map(|(path, entry)| (path, without_stats(entry)))
+            .collect();
+        self
+    }
+
     /// The manifest this delta keeps, given its successor's.
     #[must_use]
     pub fn resolve(&self, successor: &Manifest) -> Manifest {
@@ -204,7 +228,8 @@ impl SnapshotDelta {
                     .remove(path)
                     .or(self.range)
                     .unwrap_or_else(|| range_of(entry));
-                self.own.insert(Arc::clone(path), with_range(entry, range));
+                self.own
+                    .insert(Arc::clone(path), without_stats(with_range(entry, range)));
             }
         }
     }
@@ -570,7 +595,8 @@ impl TableState {
                 self.snapshot_departures += 1;
                 self.snapshot_departures
             });
-            let delta = SnapshotDelta::between(&old, &successor, Arc::clone(&current), generation);
+            let delta = SnapshotDelta::between(&old, &successor, Arc::clone(&current), generation)
+                .without_own_stats();
             self.replaced.insert(Arc::clone(&snapshot), Arc::new(delta));
             self.drop_rows(&snapshot);
         }
@@ -719,12 +745,183 @@ mod tests {
     }
 
     fn commit(state: &mut DatasetState, actions: Vec<Action>) {
-        state
-            .apply(&Record {
+        apply(
+            state,
+            &Record {
                 actions,
                 committed_unix_ms: 0,
+            },
+        )
+        .expect("a record the generator builds applies");
+    }
+
+    thread_local! {
+        static CARRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Joined runs compared whose first record carried files.
+        static JOINED_CARRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Rollbacks refused because the snapshot names a retired file.
+        static REFUSED_ROLLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    thread_local! {
+        /// The last records applied, oldest first, each as written and as
+        /// carried, with the state before it: a writer that buffers commits
+        /// publishes consecutive ones joined into one record.
+        static PREVIOUS: std::cell::RefCell<Vec<(DatasetState, Record, Record)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Applies `record` as a writer commits it, with its files carried, and
+    /// checks it changes the state exactly as `record` as written does, alone
+    /// and joined after the record before it.
+    fn apply(state: &mut DatasetState, record: &Record) -> crate::state::Result<()> {
+        let before = state.clone();
+        let mut written = state.clone();
+        let expected = written.apply(record);
+        let mut carried = record.clone();
+        state.carry_files(&mut carried.actions);
+        // Through the encoding, as a reader replays it.
+        let carried = Record::decode(carried.encode_to_vec().as_slice()).expect("decodes");
+        if expected.is_ok() {
+            check_joined(record);
+        }
+        let count = carried
+            .actions
+            .iter()
+            .filter(|action| matches!(action.kind, Some(Kind::AddFilesFrom(_))))
+            .count();
+        CARRIED.with(|c| c.set(c.get() + count));
+        let outcome = state.apply(&carried);
+        assert_eq!(
+            outcome.is_ok(),
+            expected.is_ok(),
+            "{outcome:?} {expected:?}"
+        );
+        if outcome.is_ok() {
+            assert_eq!(
+                *state, written,
+                "a carried record changes the state as written"
+            );
+            check_pages(state);
+        }
+        PREVIOUS.with(|cell| {
+            let mut previous = cell.borrow_mut();
+            if outcome.is_ok() {
+                previous.push((before, record.clone(), carried));
+                if previous.len() > 2 {
+                    previous.remove(0);
+                }
+            } else {
+                previous.clear();
+            }
+        });
+        outcome
+    }
+
+    /// `record` joined after the one or two records before it, as a writer
+    /// publishes buffered commits: only the first is carried, against the
+    /// state before it, since the writer carries only a record that publishes
+    /// first for its tables. That changes the state exactly as the records
+    /// joined as written do.
+    fn check_joined(record: &Record) {
+        PREVIOUS.with(|cell| {
+            let previous = cell.borrow();
+            for first in 0..previous.len() {
+                let (before, _, first_carried) = &previous[first];
+                let written: Vec<Action> = previous[first..]
+                    .iter()
+                    .flat_map(|(_, written, _)| written.actions.iter().cloned())
+                    .chain(record.actions.iter().cloned())
+                    .collect();
+                let published: Vec<Action> = first_carried
+                    .actions
+                    .iter()
+                    .cloned()
+                    .chain(
+                        previous[first + 1..]
+                            .iter()
+                            .flat_map(|(_, written, _)| written.actions.iter().cloned()),
+                    )
+                    .chain(record.actions.iter().cloned())
+                    .collect();
+                let replay = |actions: Vec<Action>| {
+                    let mut state = before.clone();
+                    let outcome = state.apply(&Record {
+                        actions,
+                        committed_unix_ms: 0,
+                    });
+                    (state, outcome)
+                };
+                let (as_written, written_outcome) = replay(written);
+                let (as_published, published_outcome) = replay(published);
+                assert_eq!(
+                    published_outcome.is_ok(),
+                    written_outcome.is_ok(),
+                    "joined: {published_outcome:?} {written_outcome:?}"
+                );
+                if published_outcome.is_ok() {
+                    assert_eq!(
+                        as_published, as_written,
+                        "records joined after a carried one change the state as written"
+                    );
+                    if first_carried
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a.kind, Some(Kind::AddFilesFrom(_))))
+                    {
+                        JOINED_CARRIED.with(|c| c.set(c.get() + 1));
+                    }
+                }
+            }
+        });
+    }
+
+    thread_local! {
+        /// An encoder kept across every state the histories reach, and the
+        /// digests of the pages it last returned.
+        static PAGES: std::cell::RefCell<(crate::PageEncoder, Vec<Vec<u8>>, usize)> =
+            std::cell::RefCell::new((crate::PageEncoder::new(96), Vec::new(), 0));
+    }
+
+    /// The pages an encoder kept from earlier states returns for `state` are
+    /// the pages a new encoder returns, it omits the bytes only of pages it
+    /// returned last time, and the pages rebuild `state`.
+    fn check_pages(state: &DatasetState) {
+        let fresh: Vec<Vec<u8>> = crate::PageEncoder::new(96)
+            .encode(state)
+            .into_iter()
+            .map(|page| {
+                let bytes = page.bytes.expect("a new encoder writes every page");
+                assert_eq!(page.digest, blake3::hash(&bytes).as_bytes().to_vec());
+                bytes
             })
-            .expect("a record the generator builds applies");
+            .collect();
+        let digests: Vec<Vec<u8>> = fresh
+            .iter()
+            .map(|bytes| blake3::hash(bytes).as_bytes().to_vec())
+            .collect();
+        PAGES.with(|cell| {
+            let (encoder, last, reused) = &mut *cell.borrow_mut();
+            let pages = encoder.encode(state);
+            let kept: Vec<Vec<u8>> = pages.iter().map(|page| page.digest.clone()).collect();
+            assert_eq!(kept, digests, "an encoder that kept earlier states agrees");
+            for page in &pages {
+                if let Some(bytes) = &page.bytes {
+                    assert_eq!(blake3::hash(bytes).as_bytes().as_slice(), page.digest);
+                } else {
+                    assert!(
+                        last.contains(&page.digest),
+                        "omits a page it did not return last"
+                    );
+                    *reused += 1;
+                }
+            }
+            *last = kept;
+        });
+        let record = Record::decode(fresh.concat().as_slice()).expect("pages decode");
+        let mut rebuilt = DatasetState::default();
+        rebuilt.apply(&record).expect("pages apply");
+        assert_eq!(rebuilt.tables, state.tables, "pages rebuild the state");
     }
 
     /// Every snapshot the oracle keeps resolves to its manifest exactly, and
@@ -803,6 +1000,7 @@ mod tests {
     /// Runs one seeded history; returns how many replaced snapshots it made
     /// live again.
     fn run(seed: u64, steps: usize) -> usize {
+        PREVIOUS.with(|cell| cell.borrow_mut().clear());
         let mut revived = 0;
         let mut rng = Rng(seed);
         let mut state = DatasetState::default();
@@ -826,7 +1024,7 @@ mod tests {
             let last = state.clone();
             let current = oracle.current.clone();
             let files = oracle.live[&current].clone();
-            match rng.below(15) {
+            match rng.below(16) {
                 // Append in place.
                 0..=2 => {
                     let path = format!("f{next_file}");
@@ -959,14 +1157,17 @@ mod tests {
                         .nth(rng.below(oracle.replaced.len()))
                         .expect("some")
                         .clone();
-                    let outcome = state.apply(&Record {
-                        actions: vec![Action::new(Kind::SetGroup(p::SetGroup {
-                            table_id: TABLE.into(),
-                            snapshot_id: snapshot.clone(),
-                            seq,
-                        }))],
-                        committed_unix_ms: 0,
-                    });
+                    let outcome = apply(
+                        &mut state,
+                        &Record {
+                            actions: vec![Action::new(Kind::SetGroup(p::SetGroup {
+                                table_id: TABLE.into(),
+                                snapshot_id: snapshot.clone(),
+                                seq,
+                            }))],
+                            committed_unix_ms: 0,
+                        },
+                    );
                     let retired = &state.tables[TABLE].retired;
                     let names_retired = oracle.replaced[&snapshot]
                         .0
@@ -1042,10 +1243,13 @@ mod tests {
                         }
                     }
                     let retired = state.tables[TABLE].retired.clone();
-                    let outcome = state.apply(&Record {
-                        actions,
-                        committed_unix_ms: 0,
-                    });
+                    let outcome = apply(
+                        &mut state,
+                        &Record {
+                            actions,
+                            committed_unix_ms: 0,
+                        },
+                    );
                     let names_retired = files.keys().any(|path| retired.contains(path));
                     match outcome {
                         Ok(()) if variant == 2 => {
@@ -1167,6 +1371,55 @@ mod tests {
                         oracle.replaced.insert(snapshot, (files, current));
                     }
                 }
+                // Make a replaced snapshot current again (a rollback): refused
+                // while it names a retired file, else it is current with the
+                // manifest it had, and the snapshot it replaces departs.
+                15 if !oracle.replaced.is_empty() => {
+                    let snapshot = oracle
+                        .replaced
+                        .keys()
+                        .nth(rng.below(oracle.replaced.len()))
+                        .expect("some")
+                        .clone();
+                    let names_retired = oracle.replaced[&snapshot]
+                        .0
+                        .keys()
+                        .any(|path| state.tables[TABLE].retired.contains(path));
+                    let outcome = apply(
+                        &mut state,
+                        &Record {
+                            actions: vec![set_current(&snapshot)],
+                            committed_unix_ms: 0,
+                        },
+                    );
+                    match outcome {
+                        Ok(()) => {
+                            assert!(
+                                !names_retired,
+                                "seed {seed} step {step}: made a retired file current"
+                            );
+                            revived += 1;
+                            let (files, _) = oracle.replaced.remove(&snapshot).expect("kept");
+                            oracle.generations.remove(&snapshot);
+                            oracle.live.insert(snapshot.clone(), files);
+                            oracle.current = snapshot;
+                            oracle.depart(&current);
+                        }
+                        Err(error) => {
+                            assert!(
+                                names_retired
+                                    && error.to_string().contains("is not made live again"),
+                                "seed {seed} step {step}: rollback refused: {error:?}"
+                            );
+                            REFUSED_ROLLBACKS.with(|c| c.set(c.get() + 1));
+                            // A refused apply leaves the state as it was.
+                            assert_eq!(
+                                state, last,
+                                "seed {seed} step {step}: a refused rollback changed the state"
+                            );
+                        }
+                    }
+                }
                 // The sweep: forget retired files no live snapshot names, and
                 // replaced snapshots with what resolves through them.
                 _ => {
@@ -1240,7 +1493,394 @@ mod tests {
             revived > 0,
             "no history made a replaced snapshot live again"
         );
-        eprintln!("{seeds} seeds, {revived} replaced snapshots made live again");
+        let carried = CARRIED.with(std::cell::Cell::get);
+        assert!(carried > 0, "no history carried a snapshot's files");
+        let joined = JOINED_CARRIED.with(std::cell::Cell::get);
+        assert!(joined > 0, "no joined run began with a carried record");
+        let reused = PAGES.with(|cell| cell.borrow().2);
+        assert!(reused > 0, "no state reused a page");
+        let refusals = REFUSED_ROLLBACKS.with(std::cell::Cell::get);
+        assert!(refusals > 0, "no rollback was refused for a retired file");
+        eprintln!(
+            "{seeds} seeds, {revived} replaced snapshots made live again, {refusals} rollbacks refused, {carried} carried, {joined} joined runs began carried, {reused} pages reused"
+        );
+    }
+
+    /// A paged root states each retired key as an action of its own, and
+    /// loads in about the time the single-record root does: a run of
+    /// `RetireFiles` builds the table's live keys once, not once per key
+    /// (which took over a minute here). The bound is loose, as wall time
+    /// varies, and the two roots load to the same state.
+    #[test]
+    fn a_paged_root_with_many_retired_keys_loads_like_a_single_record() {
+        let (live, retired) = (20_000_usize, 10_000_usize);
+        let mut state = DatasetState::default();
+        let all: Vec<FileEntry> = (0..live + retired)
+            .map(|i| entry(&format!("f{i:06}"), i64::try_from(i).expect("fits")))
+            .collect();
+        let one = |actions| Record {
+            actions,
+            committed_unix_ms: 0,
+        };
+        state
+            .apply(&one(vec![
+                Action::new(Kind::CreateTable(CreateTable {
+                    table_id: TABLE.into(),
+                    name: TABLE.into(),
+                    path: "data".into(),
+                    current_snapshot_id: "s0".into(),
+                    ..CreateTable::default()
+                })),
+                add("s1", all.clone(), false),
+                set_current("s1"),
+            ]))
+            .expect("s1");
+        state
+            .apply(&one(vec![
+                add("s2", all[..live].to_vec(), false),
+                set_current("s2"),
+                by_snapshot(Kind::ForgetSnapshots, &["s1".to_string()]),
+            ]))
+            .expect("s2");
+        assert_eq!(state.tables[TABLE].retired.len(), retired);
+        let single = state_as_root(&state);
+        let started = std::time::Instant::now();
+        let mut from_single = DatasetState::default();
+        from_single.apply(&single).expect("single root");
+        let single_time = started.elapsed();
+        let bytes: Vec<u8> = crate::PageEncoder::new(16 * 1024)
+            .encode(&state)
+            .into_iter()
+            .flat_map(|page| page.bytes.expect("a first encoding has every page"))
+            .collect();
+        let paged = Record::decode(bytes.as_slice()).expect("decodes");
+        let retirements = paged
+            .actions
+            .iter()
+            .filter(|action| matches!(action.kind, Some(Kind::RetireFiles(_))))
+            .count();
+        assert_eq!(retirements, retired, "each retired key is its own action");
+        let started = std::time::Instant::now();
+        let mut from_pages = DatasetState::default();
+        from_pages.apply(&paged).expect("paged root");
+        let paged_time = started.elapsed();
+        assert_eq!(from_pages, from_single);
+        assert!(
+            paged_time < single_time * 10 + std::time::Duration::from_secs(2),
+            "the paged root took {paged_time:?}, the single-record root {single_time:?}"
+        );
+    }
+
+    /// A record that writes a replaced snapshot's files restores its rows
+    /// before any action applies, so a snapshot started from it in the same
+    /// record is carried from the restored files: carried from the files the
+    /// write alone names, the new snapshot would pick up the restored ones.
+    /// Regression guard: `commit` checks the carried record against the
+    /// record as written.
+    #[test]
+    fn a_snapshot_started_from_a_restored_snapshot_is_carried_from_its_restored_files() {
+        let mut state = DatasetState::default();
+        commit(
+            &mut state,
+            vec![
+                Action::new(Kind::CreateTable(CreateTable {
+                    table_id: TABLE.into(),
+                    name: TABLE.into(),
+                    path: "data".into(),
+                    current_snapshot_id: "s0".into(),
+                    ..CreateTable::default()
+                })),
+                add("s1", vec![entry("a", 1), entry("b", 2)], false),
+                set_current("s1"),
+            ],
+        );
+        commit(
+            &mut state,
+            vec![
+                add(
+                    "s2",
+                    vec![entry("a", 1), entry("b", 2), entry("c", 3)],
+                    false,
+                ),
+                set_current("s2"),
+            ],
+        );
+        // s1 is replaced. The record writes s1's files, makes it current, and
+        // starts s3 from it with files s1 holds only once restored, left out.
+        commit(
+            &mut state,
+            vec![
+                add("s1", vec![entry("d", 4), entry("e", 5)], false),
+                set_current("s1"),
+                add(
+                    "s3",
+                    vec![entry("d", 4), entry("e", 5), entry("x", 6)],
+                    false,
+                ),
+                set_current("s3"),
+            ],
+        );
+        let s3: BTreeSet<String> = state.tables[TABLE]
+            .snapshot_manifest("s3")
+            .expect("s3 is live")
+            .keys()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            s3,
+            ["d", "e", "x"].into_iter().map(String::from).collect(),
+            "s3 names exactly the files its record lists"
+        );
+    }
+
+    /// A writer publishes buffered records joined into one, and replicas,
+    /// restarts and checkpoints replay that one: steps a record takes around
+    /// its actions then run once around them all. Here the first makes the
+    /// replaced s1 current, which restores its rows only after its actions;
+    /// the second changes s2, which s1 resolves through until then; the
+    /// third starts s3 from s1. Carried against the state the second left,
+    /// the third would name s1's files as replay resolves them, after the
+    /// change, so a record is carried only first for its tables in what
+    /// publishes, and the joined record changes the state as written.
+    #[test]
+    fn buffered_records_joined_replay_as_written() {
+        let files = |seq: i64| -> Vec<FileEntry> {
+            (0..32).map(|i| entry(&format!("f{i}"), seq)).collect()
+        };
+        let mut start = DatasetState::default();
+        commit(
+            &mut start,
+            vec![
+                Action::new(Kind::CreateTable(CreateTable {
+                    table_id: TABLE.into(),
+                    name: TABLE.into(),
+                    path: "data".into(),
+                    current_snapshot_id: "s0".into(),
+                    ..CreateTable::default()
+                })),
+                add("s1", files(1), false),
+                set_current("s1"),
+            ],
+        );
+        commit(
+            &mut start,
+            vec![add("s2", files(1), false), set_current("s2")],
+        );
+        let records = [
+            vec![set_current("s1")],
+            vec![add("s2", vec![entry("f0", 2)], true)],
+            vec![add("s3", files(1), false), set_current("s3")],
+        ];
+        let carries = |actions: &[Action]| {
+            actions
+                .iter()
+                .any(|a| matches!(a.kind, Some(Kind::AddFilesFrom(_))))
+        };
+        // The writer applies each record alone, carried against the state the
+        // ones before it left.
+        let mut writer = start.clone();
+        let mut each_carried = Vec::new();
+        for actions in &records {
+            let mut actions = actions.clone();
+            writer.carry_files(&mut actions);
+            writer
+                .apply(&Record {
+                    actions: actions.clone(),
+                    committed_unix_ms: 0,
+                })
+                .expect("the writer applies it");
+            each_carried.push(actions);
+        }
+        assert!(
+            carries(&each_carried[2]),
+            "the third record alone is carried"
+        );
+        let joined = |records: &[Vec<Action>]| Record {
+            actions: records.concat(),
+            committed_unix_ms: 0,
+        };
+        let replay = |record: &Record| {
+            let mut state = start.clone();
+            state.apply(record).expect("the joined record applies");
+            state
+        };
+        let as_written = replay(&joined(&records));
+        let s3 = |state: &DatasetState| state.tables[TABLE].snapshot_manifest("s3").expect("s3");
+        assert_eq!(
+            s3(&as_written),
+            s3(&writer),
+            "s3 names the files its record lists, joined or not"
+        );
+        // Carrying only a run's first record for its table, as the writer
+        // does, replays as written.
+        let published: Vec<Vec<Action>> = records
+            .iter()
+            .enumerate()
+            .map(|(i, actions)| {
+                let mut actions = actions.clone();
+                if i == 0 {
+                    start.carry_files(&mut actions);
+                }
+                actions
+            })
+            .collect();
+        assert_eq!(replay(&joined(&published)), as_written);
+        // Carrying every record against the state the ones before it left
+        // does not.
+        assert_ne!(
+            s3(&replay(&joined(&each_carried))),
+            s3(&as_written),
+            "a later record carried from a source the joined record has not settled"
+        );
+    }
+
+    /// A record that changes the current snapshot's files before starting a
+    /// snapshot from them carries from the files as changed: carried from the
+    /// state before the record, the new snapshot would pick up the change.
+    /// And a compaction's record, which clears its staged snapshot before
+    /// listing its files, is carried.
+    #[test]
+    fn a_snapshot_started_after_its_source_changes_in_the_record_is_carried_from_the_change() {
+        let mut state = DatasetState::default();
+        commit(
+            &mut state,
+            vec![
+                Action::new(Kind::CreateTable(CreateTable {
+                    table_id: TABLE.into(),
+                    name: TABLE.into(),
+                    path: "data".into(),
+                    current_snapshot_id: "s0".into(),
+                    ..CreateTable::default()
+                })),
+                add(
+                    "s0",
+                    (0..8).map(|i| entry(&format!("f{i}"), i)).collect(),
+                    false,
+                ),
+            ],
+        );
+        let before = CARRIED.with(std::cell::Cell::get);
+        // Carried with nothing before it in the record.
+        let mut kept: Vec<FileEntry> = (1..8).map(|i| entry(&format!("f{i}"), i)).collect();
+        commit(
+            &mut state,
+            vec![add("s1", kept.clone(), false), set_current("s1")],
+        );
+        assert_eq!(
+            CARRIED.with(std::cell::Cell::get),
+            before + 1,
+            "s1 is carried"
+        );
+        // An append to s1 in the same record comes first; s2 leaves it out.
+        commit(
+            &mut state,
+            vec![
+                add("s1", vec![entry("g", 100)], false),
+                add("s2", kept.split_off(1), false),
+                set_current("s2"),
+            ],
+        );
+        let s2: Vec<String> = state.tables[TABLE]
+            .snapshot_manifest("s2")
+            .expect("s2 is live")
+            .into_keys()
+            .map(|path| path.to_string())
+            .collect();
+        let expected: Vec<String> = ["f2", "f3", "f4", "f5", "f6", "f7"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(s2, expected);
+        assert_eq!(
+            CARRIED.with(std::cell::Cell::get),
+            before + 2,
+            "s2 is carried"
+        );
+        // A compaction: clear the staged snapshot, list its files, and make
+        // it current in a later record.
+        let staged: Vec<FileEntry> = (3..8).map(|i| entry(&format!("f{i}"), i)).collect();
+        commit(
+            &mut state,
+            vec![
+                by_snapshot(Kind::RemoveFiles, &["s3".to_string()]),
+                add("s3", staged, false),
+            ],
+        );
+        assert_eq!(
+            CARRIED.with(std::cell::Cell::get),
+            before + 3,
+            "s3 is carried"
+        );
+        commit(&mut state, vec![set_current("s3")]);
+    }
+
+    /// A replaced snapshot keeps the files only it names without their
+    /// recorded statistics, and resolves the files it shares with its
+    /// successor with the successor's, statistics included.
+    #[test]
+    fn a_replaced_snapshot_keeps_its_own_files_without_statistics() {
+        let with_stats = |path: &str, seq: i64| FileEntry {
+            stats: Some(p::RecordedStats {
+                blob: prost::bytes::Bytes::from(format!("stats-{path}")),
+                schema: 7,
+            }),
+            ..entry(path, seq)
+        };
+        let mut state = DatasetState::default();
+        commit(
+            &mut state,
+            vec![
+                Action::new(Kind::CreateTable(CreateTable {
+                    table_id: TABLE.into(),
+                    name: TABLE.into(),
+                    path: "data".into(),
+                    current_snapshot_id: "s0".into(),
+                    ..CreateTable::default()
+                })),
+                add("s1", vec![with_stats("a", 1), with_stats("b", 2)], false),
+                set_current("s1"),
+            ],
+        );
+        // s2 keeps b and replaces a with c.
+        commit(
+            &mut state,
+            vec![
+                add("s2", vec![with_stats("b", 2), with_stats("c", 3)], false),
+                set_current("s2"),
+            ],
+        );
+        let s1 = state.tables[TABLE]
+            .snapshot_manifest("s1")
+            .expect("s1 is kept as a delta");
+        assert!(
+            state.tables[TABLE].replaced.contains_key("s1"),
+            "s1 is replaced"
+        );
+        let recorded = |path: &str| s1[path].stats.as_ref().map(|s| s.blob.clone());
+        assert_eq!(
+            recorded("a"),
+            None,
+            "a, named only by s1, loses its statistics"
+        );
+        assert_eq!(
+            recorded("b"),
+            Some(prost::bytes::Bytes::from("stats-b")),
+            "b, shared with s2, keeps s2's statistics"
+        );
+        let s2 = state.tables[TABLE]
+            .snapshot_manifest("s2")
+            .expect("s2 is live");
+        assert!(
+            s2.values().all(|e| e.stats.is_some()),
+            "the live snapshot keeps every file's statistics"
+        );
+        // Everything else about a is kept.
+        assert_eq!(
+            *s1["a"],
+            FileEntry {
+                stats: None,
+                ..with_stats("a", 1)
+            }
+        );
     }
 
     /// Checkpoint sizes over 41 compactions of `live` files, each merging the
