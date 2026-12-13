@@ -675,111 +675,86 @@ fn compaction_budget_snapshot() -> (u64, u64) {
 }
 
 /// The warm tier's counters and contents
-/// ([`cayenne::disk_cache::process_disk_cache_metrics`]), read at scrape time.
-/// A process where the warm tier does not apply reports none of them.
+/// ([`cayenne::disk_cache::process_disk_cache_metrics`]) and the bytes the
+/// memory segment cache served, read at scrape time. A process where the warm
+/// tier does not apply reports none of them.
 fn register_disk_cache_metrics(meter: &opentelemetry::metrics::Meter) {
-    register_disk_cache_instruments(meter, cayenne::disk_cache::process_disk_cache_metrics);
+    register_disk_cache_instruments(
+        meter,
+        cayenne::disk_cache::process_disk_cache_metrics,
+        vortex_datafusion::segment_cache_hit_bytes,
+    );
 }
 
-/// Whether a disk-cache instrument is an observable counter or gauge.
+/// Whether a tier instrument is an observable counter or gauge.
 #[derive(Clone, Copy)]
 enum DiskCacheInstrumentKind {
     Counter,
     Gauge,
 }
 
-/// One series of a disk-cache instrument: its value in the cache's stats, and
-/// its labels.
+/// The tier a series describes: memory, local disk or the object store.
+#[derive(Clone, Copy)]
+enum Tier {
+    Hot,
+    Warm,
+    Cold,
+}
+
+impl Tier {
+    /// The `tier` label of the tier's series.
+    const fn label(self) -> (&'static str, &'static str) {
+        (
+            "tier",
+            match self {
+                Self::Hot => "hot",
+                Self::Warm => "warm",
+                Self::Cold => "cold",
+            },
+        )
+    }
+}
+
+/// What one scrape reads for a warm tier that holds data.
+struct TierReadings {
+    /// The warm tier's statistics, which count its warm and cold read bytes.
+    warm: Box<object_store_cache::NodeCacheStats>,
+    /// Bytes the memory segment cache served.
+    hot_read_bytes: u64,
+}
+
+/// One series of a tier instrument: its value in a scrape's readings, and its
+/// labels.
 type DiskCacheSeries = (
-    fn(&object_store_cache::NodeCacheStats) -> u64,
+    fn(&TierReadings) -> u64,
     &'static [(&'static str, &'static str)],
 );
 
-/// One disk-cache instrument and the series it reports.
+/// One tier instrument and the series it reports.
 struct DiskCacheInstrument {
     name: &'static str,
     kind: DiskCacheInstrumentKind,
     description: &'static str,
-    unit: Option<&'static str>,
+    unit: &'static str,
     series: &'static [DiskCacheSeries],
     /// Whether a warm tier that holds nothing publishes the series, at `0`.
     published_when_holding_nothing: bool,
 }
 
-/// The `tier` label of the warm tier's series.
-const WARM: (&str, &str) = ("tier", "warm");
+const HOT: (&str, &str) = Tier::Hot.label();
+const WARM: (&str, &str) = Tier::Warm.label();
+const COLD: (&str, &str) = Tier::Cold.label();
 
-// `cayenne_disk_cache_accesses`, `_hits`, `_inserted_bytes`, `_evicted_bytes`,
-// `_dropped_bytes` and `_entries` keep their names because a separate change
-// replaces the first two with `cayenne_read_bytes` and removes the rest;
-// renaming them first would rename them twice.
 const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
-        name: "cayenne_disk_cache_accesses",
+        name: "cayenne_read_bytes",
         kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative 1 MiB blocks that reads looked up in the Cayenne warm tier.",
-        unit: Some("{block}"),
-        series: &[(|stats| stats.accesses, &[])],
-        published_when_holding_nothing: false,
-    },
-    DiskCacheInstrument {
-        name: "cayenne_disk_cache_hits",
-        kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative 1 MiB blocks the Cayenne warm tier served without an object-store read, including blocks served from another read's in-flight fetch.",
-        unit: Some("{block}"),
-        series: &[(|stats| stats.hits, &[])],
-        published_when_holding_nothing: false,
-    },
-    DiskCacheInstrument {
-        name: "cayenne_disk_cache_inserted_bytes",
-        kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative bytes added to the Cayenne warm tier, by cause: a read that fetched them from the object store, or a write of the file through Spice.",
-        unit: Some("By"),
+        description: "Cumulative bytes reads of Cayenne data files asked for, by the tier that served them: hot from the in-memory segment cache, warm from the local disk, cold from the object store. Bytes taken from another read's download in flight count as cold.",
+        unit: "By",
         series: &[
-            (|stats| stats.read_fill_bytes, &[("cause", "read")]),
-            (|stats| stats.written_through_bytes, &[("cause", "write")]),
-        ],
-        published_when_holding_nothing: false,
-    },
-    DiskCacheInstrument {
-        name: "cayenne_disk_cache_evicted_bytes",
-        kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative block payload bytes removed from the Cayenne warm tier, by reason: to stay within its capacity, because no table references the file any more, or because an entry did not verify.",
-        unit: Some("By"),
-        series: &[
-            (|stats| stats.evicted_bytes_size, &[("reason", "size")]),
-            (
-                |stats| stats.evicted_bytes_unreferenced,
-                &[("reason", "unreferenced")],
-            ),
-            (
-                |stats| stats.evicted_bytes_corrupt,
-                &[("reason", "corrupt")],
-            ),
-        ],
-        published_when_holding_nothing: false,
-    },
-    DiskCacheInstrument {
-        name: "cayenne_disk_cache_dropped_bytes",
-        kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative bytes a read fetched or an upload wrote that the Cayenne warm tier did not keep, by reason: its disk-write queue or backlog of written files was full, it found no room, or the file changed while a block was fetched or uploaded. The read or upload is unaffected. A queue-full block is fetched from the object store again on its next read.",
-        unit: Some("By"),
-        series: &[
-            (
-                |stats| stats.dropped_bytes(object_store_cache::DroppedReason::QueueFull),
-                &[(
-                    "reason",
-                    object_store_cache::DroppedReason::QueueFull.label(),
-                )],
-            ),
-            (
-                |stats| stats.dropped_bytes(object_store_cache::DroppedReason::NoRoom),
-                &[("reason", object_store_cache::DroppedReason::NoRoom.label())],
-            ),
-            (
-                |stats| stats.dropped_bytes(object_store_cache::DroppedReason::Changed),
-                &[("reason", object_store_cache::DroppedReason::Changed.label())],
-            ),
+            (|r| r.hot_read_bytes, &[HOT]),
+            (|r| r.warm.warm_read_bytes, &[WARM]),
+            (|r| r.warm.cold_read_bytes, &[COLD]),
         ],
         published_when_holding_nothing: false,
     },
@@ -787,13 +762,13 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
         name: "cayenne_tier_errors",
         kind: DiskCacheInstrumentKind::Counter,
         description: "Cumulative errors of a Cayenne tier, by operation: reading byte ranges it holds, filling it, removing from it, or a block it held but did not read from its disk within 1 s (read_timeout). The read goes to the object store and still succeeds; a read_timeout read waited up to 1 s first.",
-        unit: Some("{error}"),
+        unit: "{error}",
         series: &[
-            (|stats| stats.read_errors, &[WARM, ("operation", "read")]),
-            (|stats| stats.fill_errors, &[WARM, ("operation", "fill")]),
-            (|stats| stats.evict_errors, &[WARM, ("operation", "evict")]),
+            (|r| r.warm.read_errors, &[WARM, ("operation", "read")]),
+            (|r| r.warm.fill_errors, &[WARM, ("operation", "fill")]),
+            (|r| r.warm.evict_errors, &[WARM, ("operation", "evict")]),
             (
-                |stats| stats.lookup_timeouts,
+                |r| r.warm.lookup_timeouts,
                 &[WARM, ("operation", "read_timeout")],
             ),
         ],
@@ -803,65 +778,60 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
         name: "cayenne_resident_bytes",
         kind: DiskCacheInstrumentKind::Gauge,
         description: "Bytes on disk a Cayenne tier's files take, the number cayenne_capacity_bytes limits.",
-        unit: Some("By"),
-        series: &[(|stats| stats.used_bytes, &[WARM])],
+        unit: "By",
+        series: &[(|r| r.warm.used_bytes, &[WARM])],
         published_when_holding_nothing: true,
     },
     DiskCacheInstrument {
         name: "cayenne_capacity_bytes",
         kind: DiskCacheInstrumentKind::Gauge,
         description: "Bytes a Cayenne tier may hold now: its size, or less while its volume is short of free space; 0 for a tier that holds nothing.",
-        unit: Some("By"),
-        series: &[(|stats| stats.capacity_bytes, &[WARM])],
+        unit: "By",
+        series: &[(|r| r.warm.capacity_bytes, &[WARM])],
         published_when_holding_nothing: true,
-    },
-    DiskCacheInstrument {
-        name: "cayenne_disk_cache_entries",
-        kind: DiskCacheInstrumentKind::Gauge,
-        description: "1 MiB blocks resident in the Cayenne warm tier.",
-        unit: Some("{entry}"),
-        series: &[(|stats| stats.entries, &[])],
-        published_when_holding_nothing: false,
     },
 ];
 
 /// Register [`DISK_CACHE_INSTRUMENTS`] on `meter`, each observing what
-/// `metrics` reads at scrape time: every series for a warm tier that holds
-/// data, only those published when holding nothing, at `0`, for one that
-/// holds nothing, and none where there is no warm tier.
+/// `metrics` and `hot_read_bytes` read at scrape time: every series for a
+/// warm tier that holds data, only those published when holding nothing, at
+/// `0`, for one that holds nothing, and none where there is no warm tier.
 fn register_disk_cache_instruments(
     meter: &opentelemetry::metrics::Meter,
     metrics: fn() -> Option<cayenne::disk_cache::ProcessDiskCacheMetrics>,
+    hot_read_bytes: fn() -> u64,
 ) {
     fn configure<'a, I>(
         builder: opentelemetry::metrics::AsyncInstrumentBuilder<'a, I, u64>,
         instrument: &'static DiskCacheInstrument,
         metrics: fn() -> Option<cayenne::disk_cache::ProcessDiskCacheMetrics>,
+        hot_read_bytes: fn() -> u64,
     ) -> opentelemetry::metrics::AsyncInstrumentBuilder<'a, I, u64> {
         use cayenne::disk_cache::ProcessDiskCacheMetrics;
-        let builder = builder.with_description(instrument.description);
-        let builder = match instrument.unit {
-            Some(unit) => builder.with_unit(unit),
-            None => builder,
-        };
-        builder.with_callback(move |obs| {
-            let stats = match metrics() {
-                Some(ProcessDiskCacheMetrics::HoldsData(stats)) => Some(stats),
-                Some(ProcessDiskCacheMetrics::HoldsNothing)
-                    if instrument.published_when_holding_nothing =>
-                {
-                    None
+        builder
+            .with_description(instrument.description)
+            .with_unit(instrument.unit)
+            .with_callback(move |obs| {
+                let readings = match metrics() {
+                    Some(ProcessDiskCacheMetrics::HoldsData(warm)) => Some(TierReadings {
+                        warm,
+                        hot_read_bytes: hot_read_bytes(),
+                    }),
+                    Some(ProcessDiskCacheMetrics::HoldsNothing)
+                        if instrument.published_when_holding_nothing =>
+                    {
+                        None
+                    }
+                    Some(ProcessDiskCacheMetrics::HoldsNothing) | None => return,
+                };
+                for (value, labels) in instrument.series {
+                    let labels: Vec<opentelemetry::KeyValue> = labels
+                        .iter()
+                        .map(|(key, label)| opentelemetry::KeyValue::new(*key, *label))
+                        .collect();
+                    obs.observe(readings.as_ref().map_or(0, value), &labels);
                 }
-                Some(ProcessDiskCacheMetrics::HoldsNothing) | None => return,
-            };
-            for (value, labels) in instrument.series {
-                let labels: Vec<opentelemetry::KeyValue> = labels
-                    .iter()
-                    .map(|(key, label)| opentelemetry::KeyValue::new(*key, *label))
-                    .collect();
-                obs.observe(stats.as_deref().map_or(0, value), &labels);
-            }
-        })
+            })
     }
     for instrument in DISK_CACHE_INSTRUMENTS {
         match instrument.kind {
@@ -870,6 +840,7 @@ fn register_disk_cache_instruments(
                     meter.u64_observable_counter(instrument.name),
                     instrument,
                     metrics,
+                    hot_read_bytes,
                 )
                 .build();
             }
@@ -878,6 +849,7 @@ fn register_disk_cache_instruments(
                     meter.u64_observable_gauge(instrument.name),
                     instrument,
                     metrics,
+                    hot_read_bytes,
                 )
                 .build();
             }
@@ -894,6 +866,9 @@ mod disk_cache_metrics_tests {
 
     use super::register_disk_cache_instruments;
 
+    /// Bytes the memory segment cache served, in every scrape of these tests.
+    const HOT_READ_BYTES: u64 = 11;
+
     /// Each `name{label}` series a scrape reports, with its value.
     fn scrape(metrics: fn() -> Option<ProcessDiskCacheMetrics>) -> Vec<String> {
         let registry = prometheus::Registry::new();
@@ -909,7 +884,7 @@ mod disk_cache_metrics_tests {
             .with_resource(Resource::builder_empty().build())
             .with_reader(exporter)
             .build();
-        register_disk_cache_instruments(&provider.meter("cayenne"), metrics);
+        register_disk_cache_instruments(&provider.meter("cayenne"), metrics, || HOT_READ_BYTES);
         let mut series = Vec::new();
         for family in registry.gather() {
             for metric in family.get_metric() {
@@ -937,10 +912,10 @@ mod disk_cache_metrics_tests {
         Some(ProcessDiskCacheMetrics::HoldsData(Box::new(stats)))
     }
 
-    /// Where the warm tier does not apply a scrape reports no warm tier
-    /// series; where it holds nothing, only its capacity and resident bytes,
-    /// at 0; where it holds data, every series and label value from the
-    /// start, at 0.
+    /// Where the warm tier does not apply a scrape reports no tier series;
+    /// where it holds nothing, only its capacity and resident bytes, at 0;
+    /// where it holds data, exactly the four tier families with every series
+    /// and label value from the start, the warm tier's at 0.
     #[test]
     fn series_are_absent_without_a_cache_and_all_published_with_one() {
         assert_eq!(scrape(|| None), Vec::<String>::new());
@@ -955,17 +930,9 @@ mod disk_cache_metrics_tests {
             scrape(|| holding(object_store_cache::NodeCacheStats::default())),
             [
                 "cayenne_capacity_bytes{tier=warm} 0",
-                "cayenne_disk_cache_accesses{} 0",
-                "cayenne_disk_cache_dropped_bytes{reason=changed} 0",
-                "cayenne_disk_cache_dropped_bytes{reason=no_room} 0",
-                "cayenne_disk_cache_dropped_bytes{reason=queue_full} 0",
-                "cayenne_disk_cache_entries{} 0",
-                "cayenne_disk_cache_evicted_bytes{reason=corrupt} 0",
-                "cayenne_disk_cache_evicted_bytes{reason=size} 0",
-                "cayenne_disk_cache_evicted_bytes{reason=unreferenced} 0",
-                "cayenne_disk_cache_hits{} 0",
-                "cayenne_disk_cache_inserted_bytes{cause=read} 0",
-                "cayenne_disk_cache_inserted_bytes{cause=write} 0",
+                "cayenne_read_bytes{tier=cold} 0",
+                &format!("cayenne_read_bytes{{tier=hot}} {HOT_READ_BYTES}"),
+                "cayenne_read_bytes{tier=warm} 0",
                 "cayenne_resident_bytes{tier=warm} 0",
                 "cayenne_tier_errors{operation=evict,tier=warm} 0",
                 "cayenne_tier_errors{operation=fill,tier=warm} 0",
@@ -975,26 +942,37 @@ mod disk_cache_metrics_tests {
         );
     }
 
-    /// Each warm tier series reads its own counter: capacity, resident
-    /// bytes and each error operation.
+    /// Each series reads its own counter: read bytes per tier, capacity,
+    /// resident bytes and each error operation. The warm tier's block counts
+    /// and copy counters are not published.
     #[test]
-    fn warm_tier_series_read_their_own_counters() {
+    fn tier_series_read_their_own_counters() {
         let series = scrape(|| {
             holding(object_store_cache::NodeCacheStats {
+                warm_read_bytes: 9,
+                cold_read_bytes: 10,
                 capacity_bytes: 7,
                 used_bytes: 6,
                 read_errors: 1,
                 fill_errors: 2,
                 evict_errors: 4,
                 lookup_timeouts: 3,
+                accesses: 12,
+                hits: 13,
+                entries: 14,
+                read_fill_bytes: 15,
+                written_through_bytes: 16,
+                evicted_bytes_size: 17,
                 ..object_store_cache::NodeCacheStats::default()
             })
         });
-        let warm: Vec<&String> = series.iter().filter(|s| s.contains("tier=warm")).collect();
         assert_eq!(
-            warm,
+            series,
             [
                 "cayenne_capacity_bytes{tier=warm} 7",
+                "cayenne_read_bytes{tier=cold} 10",
+                &format!("cayenne_read_bytes{{tier=hot}} {HOT_READ_BYTES}"),
+                "cayenne_read_bytes{tier=warm} 9",
                 "cayenne_resident_bytes{tier=warm} 6",
                 "cayenne_tier_errors{operation=evict,tier=warm} 4",
                 "cayenne_tier_errors{operation=fill,tier=warm} 2",
@@ -1024,37 +1002,6 @@ mod disk_cache_metrics_tests {
             ["cayenne_tier_errors{operation=read_timeout,tier=warm} 3"]
         );
     }
-
-    /// `inserted_bytes{cause="read"}` is the bytes reads added to the cache:
-    /// fetched blocks that were dropped instead of written are not in it.
-    #[test]
-    fn read_inserted_bytes_exclude_dropped_bytes() {
-        const MIB: u64 = 1 << 20;
-        let series = scrape(|| {
-            holding(object_store_cache::NodeCacheStats {
-                fetched_bytes_query: 8 * MIB,
-                fill_bytes: 3 * MIB,
-                written_through_bytes: MIB,
-                read_fill_bytes: 2 * MIB,
-                dropped_bytes_queue_full: 6 * MIB,
-                ..object_store_cache::NodeCacheStats::default()
-            })
-        });
-        let inserted: Vec<&String> = series
-            .iter()
-            .filter(|s| s.starts_with("cayenne_disk_cache_inserted_bytes"))
-            .collect();
-        assert_eq!(
-            inserted,
-            [
-                &format!(
-                    "cayenne_disk_cache_inserted_bytes{{cause=read}} {}",
-                    2 * MIB
-                ),
-                &format!("cayenne_disk_cache_inserted_bytes{{cause=write}} {MIB}"),
-            ]
-        );
-    }
 }
 
 /// Register the Cayenne write-path backpressure gauges (pull-based observable
@@ -1077,7 +1024,8 @@ pub fn register_cayenne_telemetry() {
     // well before the real meter provider replaces the startup noop one.
     vortex_datafusion::register_segment_cache_metrics();
 
-    // The node disk cache, when the runtime opened one: with no cache, no series.
+    // The warm tier, and the bytes each tier served while it holds data; no
+    // series where the warm tier does not apply.
     register_disk_cache_metrics(&meter);
 
     // --- Replicas: how far each dataset served from another instance's

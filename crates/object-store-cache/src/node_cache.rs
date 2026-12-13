@@ -392,16 +392,6 @@ pub struct NodeCacheStats {
 }
 
 impl NodeCacheStats {
-    /// Bytes the cache did not keep for `reason`.
-    #[must_use]
-    pub const fn dropped_bytes(&self, reason: DroppedReason) -> u64 {
-        match reason {
-            DroppedReason::QueueFull => self.dropped_bytes_queue_full,
-            DroppedReason::NoRoom => self.dropped_bytes_no_room,
-            DroppedReason::Changed => self.dropped_bytes_changed,
-        }
-    }
-
     /// Bytes the cache did not keep, across every reason.
     #[must_use]
     pub const fn dropped_bytes_total(&self) -> u64 {
@@ -412,26 +402,14 @@ impl NodeCacheStats {
 }
 
 /// Why bytes fetched or uploaded for the cache were not kept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DroppedReason {
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DroppedReason {
     /// The disk-write queue or write-through backlog was full.
     QueueFull,
     /// Admission found no room.
     NoRoom,
     /// The file changed while its block was fetched or uploaded.
     Changed,
-}
-
-impl DroppedReason {
-    /// The stable metric-label value.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::QueueFull => "queue_full",
-            Self::NoRoom => "no_room",
-            Self::Changed => "changed",
-        }
-    }
 }
 
 /// What a cache error interrupted, as counted in [`NodeCacheStats`].
