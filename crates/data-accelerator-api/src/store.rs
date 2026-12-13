@@ -90,6 +90,11 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// The refusal, naming the instance that writes the dataset when known.
     fn ensure_writes_allowed(&self) -> datafusion::error::Result<()>;
 
+    /// Whether `error` is this table's refusal of a write while the renewal of
+    /// this instance's writer lease is late: the write changed nothing, and
+    /// succeeds if sent again once the renewal lands.
+    fn refused_until_renewal(&self, error: &datafusion::error::DataFusionError) -> bool;
+
     async fn takes_versioned_append(&self) -> bool;
 
     async fn prepare_scan_view_for_reads(&self);

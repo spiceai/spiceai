@@ -90,6 +90,10 @@ impl AcceleratedStore for CayenneStore {
         self.0.ensure_writes_allowed()
     }
 
+    fn refused_until_renewal(&self, error: &datafusion::error::DataFusionError) -> bool {
+        self.0.refused_until_renewal(error)
+    }
+
     async fn takes_versioned_append(&self) -> bool {
         self.0.takes_versioned_append().await
     }
