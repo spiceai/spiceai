@@ -341,8 +341,8 @@ at `0` and no other series, and logs one line with the reason: INFO when Spice
 chose it, WARN when a setting the user gave could not be honoured. A warm tier
 that opened but has no room now (free space below the reserve) keeps every
 series, with capacity `0`, and grows when space frees up. Where it does not
-apply it publishes and logs nothing, unless a warm tier setting was given,
-which gets one WARN.
+apply it publishes and logs nothing, unless a warm tier setting other than a
+size of `0` alone was given, which gets one WARN.
 
 A reason the settings give at startup (a size of `0` or not a number, an
 empty path) publishes the two zeros from the start. Otherwise no series is published before the first Cayenne catalog

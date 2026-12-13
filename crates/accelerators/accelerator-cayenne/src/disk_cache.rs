@@ -396,8 +396,8 @@ fn budget_for_mount(
 /// What this process does about the warm tier.
 #[derive(Debug, PartialEq, Eq)]
 enum DiskCacheDecision {
-    /// The warm tier does not apply and no warm tier setting was given:
-    /// nothing is reported.
+    /// The warm tier does not apply and no warm tier setting was given, or
+    /// only a size of `0`: nothing is reported.
     NotApplicable,
     /// The warm tier does not apply, but a warm tier setting was given, which
     /// has no effect: the WARN line.
@@ -460,9 +460,12 @@ fn disk_cache_decision(
     let configured_mb = params.get(CAYENNE_WARM_TIER_MB_PARAM);
     let configured_path = params.get(CAYENNE_WARM_TIER_PATH_PARAM);
     // Where the warm tier does not apply it is silent, unless a setting of it
-    // was given: that setting has no effect.
+    // was given: that setting has no effect. A size of `0` alone asks for no
+    // warm tier, which is what happens.
+    let zero_size_alone = configured_path.is_none()
+        && configured_mb.is_some_and(|raw| raw.trim().parse::<u64>() == Ok(0));
     let not_applicable = |message: &dyn Fn(&str, &str) -> String| match disk_cache_settings_given(
-        configured_mb.is_some(),
+        configured_mb.is_some() && !zero_size_alone,
         configured_path.is_some(),
     ) {
         None => DiskCacheDecision::NotApplicable,
@@ -1974,6 +1977,83 @@ mod test {
                     decide_in(entries, state, role, inputs),
                     DiskCacheDecision::NotApplicable,
                     "case {case} {inputs:?}"
+                );
+            }
+        }
+    }
+
+    /// Where the warm tier does not apply, a size of `0` alone asks for what
+    /// happens anyway and is silent; with the path also set, the path has no
+    /// effect and gets the WARN.
+    #[test]
+    fn size_zero_alone_is_silent_where_the_warm_tier_does_not_apply() {
+        type Case<'a> = (
+            &'a str,
+            bool,
+            Option<&'a RuntimeState>,
+            Option<&'a ClusterRole>,
+            String,
+        );
+        let s3 = state("s3://bucket/state/");
+        let file = state("file:///srv/state/");
+        let both =
+            "`runtime.params.cayenne_warm_tier_mb` and `cayenne_warm_tier_path` are set, but";
+        let remove = "remove `cayenne_warm_tier_mb` and `cayenne_warm_tier_path`.";
+        let cases: [Case; 4] = [
+            (
+                "cayenne_vnext not enabled",
+                false,
+                Some(&s3),
+                None,
+                format!(
+                    "{both} the warm tier holds only data Cayenne keeps in `runtime.state.location`, which needs `runtime.params.cayenne_vnext: enabled`, so every read of Cayenne data goes to its local files. Enable `cayenne_vnext`, or {remove}"
+                ),
+            ),
+            (
+                "cluster role",
+                true,
+                Some(&s3),
+                Some(&ClusterRole::Executor),
+                format!(
+                    "{both} a cluster scheduler or executor keeps its Cayenne data on local disk, so there is nothing for the warm tier to hold. Remove `cayenne_warm_tier_mb` and `cayenne_warm_tier_path`."
+                ),
+            ),
+            (
+                "no location",
+                true,
+                None,
+                None,
+                format!(
+                    "{both} `runtime.state.location` is not, so Cayenne keeps its data on local disk and there is nothing for the warm tier to hold. Set `runtime.state.location` to an `s3://` location, or {remove}"
+                ),
+            ),
+            (
+                "location not s3://",
+                true,
+                Some(&file),
+                None,
+                format!(
+                    "{both} `runtime.state.location` 'file:///srv/state/' is not an `s3://` location, and the warm tier holds only data in S3. Move `runtime.state.location` to S3, or {remove}"
+                ),
+            ),
+        ];
+        let path = (CAYENNE_WARM_TIER_PATH_PARAM, "/mnt/nvme/spice");
+        for (reason, vnext, state, role, warning) in cases {
+            for zero in ["0", " 0 "] {
+                let mut entries = vec![(CAYENNE_WARM_TIER_MB_PARAM, zero)];
+                if vnext {
+                    entries.push(VNEXT);
+                }
+                assert_eq!(
+                    decide(&entries, state, role),
+                    DiskCacheDecision::NotApplicable,
+                    "{reason}, size {zero:?} alone"
+                );
+                entries.push(path);
+                assert_eq!(
+                    not_in_use(decide(&entries, state, role)),
+                    format!("The Cayenne warm tier is not in use: {warning}{SEE}"),
+                    "{reason}, size {zero:?} and the path"
                 );
             }
         }
