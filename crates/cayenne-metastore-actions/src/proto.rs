@@ -674,7 +674,7 @@ pub enum Outcome {
 pub struct Action {
     #[prost(
         oneof = "action::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42, 43, 44, 45"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42, 43, 44, 45, 46"
     )]
     pub kind: Option<action::Kind>,
 }
@@ -781,6 +781,13 @@ pub mod action {
         /// with every replaced snapshot that resolves through them.
         #[prost(message, tag = "45")]
         ForgetSnapshots(super::RemoveBySnapshot),
+        /// `AddFiles` of `snapshot_id` by reference: its files are the delta
+        /// resolved against the manifest of `successor` (the snapshot it carries
+        /// files from) as the state holds it when the action applies, so a
+        /// record names only what differs from that snapshot. A build that
+        /// does not know this action refuses the record rather than miss files.
+        #[prost(message, tag = "46")]
+        AddFilesFrom(super::SnapshotDelta),
     }
 }
 
@@ -840,7 +847,7 @@ impl Action {
             Kind::Unconverted(a) => &a.table_id,
             Kind::RetireFiles(a) | Kind::ForgetRetired(a) => &a.table_id,
             Kind::SetPartitionSpec(a) => &a.table_id,
-            Kind::SetSnapshotDelta(a) => &a.table_id,
+            Kind::SetSnapshotDelta(a) | Kind::AddFilesFrom(a) => &a.table_id,
             Kind::AdvanceSourcePosition(_) | Kind::Prepare(_) | Kind::Resolve(_) => return None,
         })
     }
@@ -895,6 +902,7 @@ impl Action {
                 Kind::SetPartitionSpec(_) => "SetPartitionSpec",
                 Kind::SetSnapshotDelta(_) => "SetSnapshotDelta",
                 Kind::ForgetSnapshots(_) => "ForgetSnapshots",
+                Kind::AddFilesFrom(_) => "AddFilesFrom",
             },
         }
     }
