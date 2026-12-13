@@ -505,10 +505,10 @@ fn a_failed_close_is_reported_even_when_the_reporter_is_never_polled() {
 }
 
 /// The warm tier's metrics follow the runtime's registration: nothing before
-/// one; holds nothing while no cache is open, whether the reason was logged
-/// at startup, is an INFO for the first catalog, or the opener has not run
-/// yet; the open cache's statistics once it opens; and nothing again after
-/// the runtime's shutdown.
+/// one; holds nothing from the start when the reason was logged at startup or
+/// is an INFO for the first catalog; for an opener, nothing until its open
+/// finishes, then holds nothing if it installed no cache, or the open cache's
+/// statistics; and nothing again after the runtime's shutdown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_tier_metrics_follow_the_registration() {
     use cayenne::disk_cache::{ProcessDiskCacheMetrics, process_disk_cache_metrics};
@@ -545,6 +545,37 @@ async fn warm_tier_metrics_follow_the_registration() {
     cayenne::disk_cache::close_process_disk_cache(Duration::ZERO).await;
     assert!(process_disk_cache_metrics().is_none(), "after the shutdown");
 
+    // An open that finishes without installing a cache, as one that found
+    // no room or failed: nothing while it runs, then holds nothing.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    assert!(cayenne::disk_cache::register_opener({
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        move || async move {
+            started.notify_one();
+            release.notified().await;
+        }
+    }));
+    assert!(
+        process_disk_cache_metrics().is_none(),
+        "before the opener runs"
+    );
+    let first_catalog = tokio::spawn(cayenne::disk_cache::process_disk_cache_or_open());
+    started.notified().await;
+    assert!(
+        process_disk_cache_metrics().is_none(),
+        "while the open runs"
+    );
+    release.notify_one();
+    assert!(
+        first_catalog.await.expect("first catalog").is_none(),
+        "the opener installed no cache"
+    );
+    assert!(holds_nothing(), "after an open that installed no cache");
+    cayenne::disk_cache::close_process_disk_cache(Duration::ZERO).await;
+    assert!(process_disk_cache_metrics().is_none(), "after the shutdown");
+
     let dir = tempfile::TempDir::new().expect("cache dir");
     let cache_dir = dir.path().to_path_buf();
     assert!(cayenne::disk_cache::register_opener(move || async move {
@@ -557,7 +588,10 @@ async fn warm_tier_metrics_follow_the_registration() {
             "s3://bucket/state/".to_string()
         ));
     }));
-    assert!(holds_nothing(), "before the opener runs");
+    assert!(
+        process_disk_cache_metrics().is_none(),
+        "before the opener runs"
+    );
     cayenne::disk_cache::process_disk_cache_or_open()
         .await
         .expect("the opener installs the cache");

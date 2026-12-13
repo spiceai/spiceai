@@ -30,6 +30,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
@@ -100,10 +101,26 @@ struct Deferred {
     /// so a cache closed since then is never returned.
     initialized: OnceCell<()>,
     state: Mutex<DeferredState>,
+    /// Whether the warm tier is known to hold nothing unless a cache is
+    /// installed: from the start for a registration that holds nothing, and
+    /// once its opener has finished, installing a cache or not, for one that
+    /// opens.
+    settled: Arc<AtomicBool>,
+}
+
+/// Sets its flag when dropped: when the opener it is moved into finishes,
+/// panics or is cancelled.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 impl Deferred {
     fn new(action: DeferredAction) -> Self {
+        let settled = !matches!(action, DeferredAction::Open(_));
         Self {
             initialized: OnceCell::new(),
             state: Mutex::new(DeferredState {
@@ -111,6 +128,7 @@ impl Deferred {
                 opening: None,
                 closed: false,
             }),
+            settled: Arc::new(AtomicBool::new(settled)),
         }
     }
 
@@ -130,7 +148,12 @@ impl Deferred {
                     };
                     let report = match action {
                         Some(DeferredAction::Open(opener)) => {
-                            let task = tokio::spawn(opener());
+                            let settled = SetOnDrop(Arc::clone(&self.settled));
+                            let open = opener();
+                            let task = tokio::spawn(async move {
+                                let _settled = settled;
+                                open.await;
+                            });
                             state.opening = Some(
                                 async move {
                                     // A failed open leaves the cache off, as
@@ -295,8 +318,8 @@ pub fn process_disk_cache() -> Option<Arc<NodeCache>> {
 /// What the process's warm tier publishes in its metrics.
 #[derive(Debug, Clone)]
 pub enum ProcessDiskCacheMetrics {
-    /// The warm tier applies but holds nothing: no cache is open, whether it
-    /// has not opened yet or could not.
+    /// The warm tier applies but holds nothing: it was registered as holding
+    /// nothing, or its open finished without installing a cache.
     HoldsNothing,
     /// The open cache's statistics.
     HoldsData(Box<object_store_cache::NodeCacheStats>),
@@ -304,8 +327,9 @@ pub enum ProcessDiskCacheMetrics {
 
 /// The process's warm tier as its metrics report it: the open cache's
 /// statistics; [`ProcessDiskCacheMetrics::HoldsNothing`] while a runtime that
-/// has not shut down registered a warm tier but no cache is open; `None`
-/// where no runtime registered one, as where the warm tier does not apply.
+/// has not shut down registered a warm tier that holds nothing, or whose open
+/// finished without installing a cache; `None` before that open finishes, and
+/// where no runtime registered a warm tier, as where it does not apply.
 #[must_use]
 pub fn process_disk_cache_metrics() -> Option<ProcessDiskCacheMetrics> {
     if let Some(cache) = process_disk_cache() {
@@ -314,7 +338,7 @@ pub fn process_disk_cache_metrics() -> Option<ProcessDiskCacheMetrics> {
     DEFERRED_PROCESS_DISK_CACHE
         .read()
         .as_ref()
-        .filter(|deferred| !deferred.is_closed())
+        .filter(|deferred| !deferred.is_closed() && deferred.settled.load(Ordering::Acquire))
         .map(|_| ProcessDiskCacheMetrics::HoldsNothing)
 }
 
