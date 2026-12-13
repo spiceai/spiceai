@@ -357,7 +357,8 @@ the tier that served them. `hot` is what the in-memory segment cache served,
 `warm` what came from resident blocks, and `cold` what came from the store,
 including bytes taken from another read's fetch in flight and reads passed to
 the store. The segment cache is one per process, so `hot` also counts its hits
-on Vortex files outside the location. Two
+on Vortex files outside the location, and those of a format's private segment
+cache, which stay in the total after that cache is dropped. Two
 numbers judge the warm tier:
 
 1. The hot share, `hot / (hot + warm + cold)`: how much memory already serves.
