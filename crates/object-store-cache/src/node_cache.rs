@@ -311,6 +311,11 @@ pub struct NodeCacheStats {
     /// Of `accesses`, blocks served without this read fetching them: from
     /// resident blocks, or from a fetch another read had in flight.
     pub hits: u64,
+    /// Bytes reads asked for that blocks resident on this disk served.
+    pub warm_read_bytes: u64,
+    /// Bytes reads asked for that came from the object store: fetched by the
+    /// read, taken from another read's fetch in flight, or read directly.
+    pub cold_read_bytes: u64,
     /// Block bytes reads fetched from object stores to fill the cache.
     pub fetched_bytes_query: u64,
     /// Block bytes of uploads through the wrapper written into the cache
@@ -442,6 +447,8 @@ enum ErrorOp {
 struct Counters {
     accesses: AtomicU64,
     hits: AtomicU64,
+    warm_read_bytes: AtomicU64,
+    cold_read_bytes: AtomicU64,
     fetched_query: AtomicU64,
     written_through: AtomicU64,
     fill_bytes: AtomicU64,
@@ -1534,6 +1541,8 @@ impl NodeCache {
         NodeCacheStats {
             accesses: load(&c.accesses),
             hits: load(&c.hits),
+            warm_read_bytes: load(&c.warm_read_bytes),
+            cold_read_bytes: load(&c.cold_read_bytes),
             fetched_bytes_query: load(&c.fetched_query),
             written_through_bytes: load(&c.written_through),
             fill_bytes: load(&c.fill_bytes),
@@ -1712,6 +1721,14 @@ impl NodeCache {
 
     pub(crate) fn count_bypass(&self) {
         add(&self.core.counters.bypass_reads, 1);
+    }
+
+    /// Counts the `requested` bytes of a served read: `warm` of them from
+    /// resident blocks, the rest from the object store.
+    fn count_read_bytes(&self, requested: u64, warm: u64) {
+        debug_assert!(warm <= requested, "{warm} warm of {requested} bytes read");
+        add(&self.core.counters.warm_read_bytes, warm);
+        add(&self.core.counters.cold_read_bytes, requested - warm);
     }
 
     /// Starts a write of `location` of `ns` through the wrapper: holds the
@@ -1908,6 +1925,10 @@ impl NodeCache {
         // read from the store without writing them again, and dropping their
         // claims sends waiters there too.
         let mut found = Vec::new();
+        // Requested bytes served from resident blocks. Every other position
+        // is filled from the store: this read's GET, another read's GET in
+        // flight, or a direct GET.
+        let mut warm = 0;
         let (mut hit, to_fetch, mut unresolved) = self
             .lookup_into(
                 size,
@@ -1915,7 +1936,9 @@ impl NodeCache {
                 &part_of,
                 leading,
                 &mut blocks,
-                |slot: SlotGuard| {
+                |j, slot: SlotGuard| {
+                    let p = part_of(j);
+                    warm += p.end - p.start;
                     slot.resident();
                     found.push(slot);
                 },
@@ -1954,7 +1977,10 @@ impl NodeCache {
             }
         }
         let (resident_hits, missed, timed_out) = self
-            .lookup_into(size, &keys, &part_of, resident, &mut blocks, |()| {})
+            .lookup_into(size, &keys, &part_of, resident, &mut blocks, |j, ()| {
+                let p = part_of(j);
+                warm += p.end - p.start;
+            })
             .await;
         hit += resident_hits;
         unresolved.extend(missed.into_iter().map(|(j, ())| j));
@@ -1990,6 +2016,7 @@ impl NodeCache {
                 })
             })
             .collect::<Result<Vec<Bytes>, ReadError>>()?;
+        self.count_read_bytes(range.end - range.start, warm);
         Ok(Served {
             parts,
             fetched_meta,
@@ -2034,6 +2061,9 @@ impl NodeCache {
         let mut full: Vec<Option<Bytes>> = vec![None; keys.len()];
         let mut version = ctx.pin.clone();
         let mut hit = 0;
+        // Requested bytes served from resident blocks; the rest of the range
+        // within the object came from the store.
+        let mut warm = 0;
         let mut unresolved = Vec::new();
         let mut shared_meta = None;
         for (j, got) in self.core.await_shared(waiting).await {
@@ -2069,7 +2099,13 @@ impl NodeCache {
             };
             let mut found = Vec::new();
             let (hits, missed, timed_out) = self
-                .lookup_into(size, &keys, &whole, lead, &mut full, |slot: SlotGuard| {
+                .lookup_into(size, &keys, &whole, lead, &mut full, |j, slot: SlotGuard| {
+                    // A range starting past the object's end fails below.
+                    let span = block_span(b, size, first + j as u64);
+                    warm += range
+                        .end
+                        .min(span.end)
+                        .saturating_sub(range.start.max(span.start));
                     slot.resident();
                     found.push(slot);
                 })
@@ -2141,6 +2177,7 @@ impl NodeCache {
             });
         }
         self.check_resident(ctx, &mut version)?;
+        self.count_read_bytes(end - range.start, warm);
         Ok(Served {
             parts,
             fetched_meta,
@@ -2150,10 +2187,10 @@ impl NodeCache {
 
     /// Looks up part `part_of(j)` of the block at each position `j` of `items`
     /// among the resident blocks, places each hit in `blocks` and calls
-    /// `on_hit` with its item. Returns the number of hits, the items whose
-    /// block is not resident, and the positions of the items whose lookup the
-    /// block store did not answer in time (every item then; their items are
-    /// dropped).
+    /// `on_hit` with its position and item. Returns the number of hits, the
+    /// items whose block is not resident, and the positions of the items whose
+    /// lookup the block store did not answer in time (every item then; their
+    /// items are dropped).
     async fn lookup_into<T>(
         &self,
         size: u64,
@@ -2161,7 +2198,7 @@ impl NodeCache {
         part_of: &(impl Fn(usize) -> Range<u64> + Sync),
         items: Vec<(usize, T)>,
         blocks: &mut [Option<Bytes>],
-        mut on_hit: impl FnMut(T),
+        mut on_hit: impl FnMut(usize, T),
     ) -> (u64, Vec<(usize, T)>, Vec<usize>) {
         let reads: Vec<(BlockKey, Range<u64>)> = items
             .iter()
@@ -2175,7 +2212,7 @@ impl NodeCache {
         for ((j, item), found) in items.into_iter().zip(found) {
             match found {
                 Some(bytes) => {
-                    on_hit(item);
+                    on_hit(j, item);
                     hits += 1;
                     blocks[j] = Some(bytes);
                 }

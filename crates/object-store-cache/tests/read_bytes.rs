@@ -1,0 +1,312 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! The bytes each read asked for, by where they were served from: blocks
+//! resident on the cache's disk (warm) or the object store (cold). Every
+//! requested byte of a read through the blocks is counted once, split block
+//! by block, and reads the cache never holds add nothing.
+
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use bytes::Bytes;
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
+use object_store_cache::testing::{self, BlockStore, SlabStore, Tuning};
+use object_store_cache::{Cacheable, NodeCache, NodeCacheStats};
+use tokio::sync::Notify;
+
+use crate::support::{FaultStore, MIB, TestStore, all_paths, assert_same, config, data, put, slice};
+
+const PATH: &str = "d/a.vortex";
+
+/// A cache over a store holding a `len`-byte object at [`PATH`], read through
+/// a block store that can fail or stall its reads, with `tuning`.
+struct Rig {
+    _tmp: tempfile::TempDir,
+    store: Arc<TestStore>,
+    disk: Arc<FaultStore>,
+    cache: Arc<NodeCache>,
+    cached: Arc<dyn ObjectStore>,
+    object: Bytes,
+}
+
+impl Rig {
+    async fn new(len: u64, tuning: Tuning, get_delay: Duration) -> Self {
+        let store = Arc::new(TestStore::default());
+        let object = data(41, len);
+        put(&store, PATH, &object).await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let slab = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slab");
+        let disk = Arc::new(FaultStore {
+            get_delay,
+            ..FaultStore::new(slab)
+        });
+        let cache = testing::with_block_store(
+            config(tmp.path()),
+            tuning,
+            Arc::clone(&disk) as Arc<dyn BlockStore>,
+        )
+        .expect("cache");
+        let cached = cache.wrap(
+            "s3://bucket/",
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            all_paths(),
+        );
+        Self {
+            _tmp: tmp,
+            store,
+            disk,
+            cache,
+            cached,
+            object,
+        }
+    }
+
+    async fn plain(len: u64) -> Self {
+        Self::new(len, Tuning::default(), Duration::ZERO).await
+    }
+
+    /// Reads `range` and checks its bytes against the object's.
+    async fn read(&self, range: Range<u64>, what: &str) {
+        let got = self
+            .cached
+            .get_range(&Path::from(PATH), range.clone())
+            .await
+            .expect(what);
+        assert_same(&got, &slice(&self.object, range), what);
+    }
+
+    /// Makes the blocks `range` touches resident.
+    async fn seed(&self, range: Range<u64>) {
+        self.read(range, "seed").await;
+        self.cache.wait_idle().await;
+    }
+}
+
+/// The read bytes counted between `before` and `after` are `warm` and `cold`,
+/// which add up to the `requested` bytes: each counted once.
+fn assert_read_bytes(
+    before: &NodeCacheStats,
+    after: &NodeCacheStats,
+    warm: u64,
+    cold: u64,
+    requested: u64,
+) {
+    let got_warm = after.warm_read_bytes - before.warm_read_bytes;
+    let got_cold = after.cold_read_bytes - before.cold_read_bytes;
+    assert_eq!(
+        (got_warm, got_cold),
+        (warm, cold),
+        "(warm, cold) read bytes: {after:?}"
+    );
+    assert_eq!(
+        got_warm + got_cold,
+        requested,
+        "every requested byte is counted once: {after:?}"
+    );
+}
+
+/// A first read of 10 KiB in a 1 MiB block counts the 10 KiB as cold, not
+/// the block the cache fetched.
+#[tokio::test]
+async fn first_read_counts_the_requested_bytes_as_cold() {
+    let rig = Rig::plain(3 * MIB).await;
+    let range = MIB + 4096..MIB + 4096 + 10 * 1024;
+    let before = rig.cache.stats();
+
+    rig.read(range.clone(), "cold read").await;
+
+    let after = rig.cache.stats();
+    assert_eq!(after.fetched_bytes_query, MIB, "one block fetched: {after:?}");
+    assert_read_bytes(&before, &after, 0, 10 * 1024, 10 * 1024);
+}
+
+/// The same read again is served from the disk and counted as warm.
+#[tokio::test]
+async fn repeated_read_counts_the_requested_bytes_as_warm() {
+    let rig = Rig::plain(3 * MIB).await;
+    let range = MIB + 4096..MIB + 4096 + 10 * 1024;
+    rig.seed(range.clone()).await;
+    let gets = rig.store.gets();
+    let before = rig.cache.stats();
+
+    rig.read(range.clone(), "warm read").await;
+
+    assert_eq!(rig.store.gets(), gets, "the warm read reached no store");
+    assert_read_bytes(&before, &rig.cache.stats(), 10 * 1024, 0, 10 * 1024);
+}
+
+/// A range over resident blocks 0 and 2 and absent block 1 splits block by
+/// block: the requested bytes of blocks 0 and 2 are warm, block 1's cold.
+#[tokio::test]
+async fn range_over_resident_and_absent_blocks_is_split_by_block() {
+    let rig = Rig::plain(3 * MIB).await;
+    rig.seed(0..1).await;
+    rig.seed(2 * MIB..2 * MIB + 1).await;
+    let range = MIB - 137..2 * MIB + 263;
+    let before = rig.cache.stats();
+
+    rig.read(range.clone(), "split read").await;
+
+    let after = rig.cache.stats();
+    assert_eq!(after.hits - before.hits, 2, "blocks 0 and 2 hit: {after:?}");
+    assert_read_bytes(&before, &after, 137 + 263, MIB, range.end - range.start);
+}
+
+/// Two reads of an absent block, the second waiting on the first's GET: each
+/// read's own requested bytes are cold.
+async fn concurrent_reads_of_an_absent_block_are_both_cold(size_known: bool) {
+    let rig = Rig::plain(3 * MIB).await;
+    let p = Path::from(PATH);
+    if size_known {
+        // A resident block makes the object's size known, so the reads look
+        // their blocks up rather than probing for the size.
+        rig.seed(2 * MIB..2 * MIB + 1).await;
+    }
+    let gate = Arc::new(Notify::new());
+    *rig.store.stall.lock() = Some((p.clone(), Arc::clone(&gate)));
+    let (leader_range, follower_range) = (123..45_678, 1_000..9_000);
+    let gets = rig.store.gets();
+    let before = rig.cache.stats();
+
+    let started = rig.store.get_started.notified();
+    let leader = {
+        let cached = Arc::clone(&rig.cached);
+        let (p, range) = (p.clone(), leader_range.clone());
+        tokio::spawn(async move { cached.get_range(&p, range).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .expect("the leader's GET reached the store");
+    // One poll claims the block and starts waiting on the leader's GET.
+    let mut follower = Box::pin(rig.cached.get_range(&p, follower_range.clone()));
+    assert!(
+        futures::poll!(follower.as_mut()).is_pending(),
+        "the follower waits on the leader"
+    );
+    gate.notify_one();
+    let followed = tokio::time::timeout(Duration::from_secs(5), follower)
+        .await
+        .expect("the follower was served by the leader's GET")
+        .expect("follower bytes");
+    let led = leader.await.expect("join").expect("leader bytes");
+    assert_same(&led, &slice(&rig.object, leader_range.clone()), "leader");
+    assert_same(
+        &followed,
+        &slice(&rig.object, follower_range.clone()),
+        "follower",
+    );
+
+    let after = rig.cache.stats();
+    assert_eq!(rig.store.gets() - gets, 1, "one GET served both reads");
+    assert_eq!(
+        after.hits - before.hits,
+        1,
+        "the follower took the leader's block: {after:?}"
+    );
+    let requested =
+        (leader_range.end - leader_range.start) + (follower_range.end - follower_range.start);
+    assert_read_bytes(&before, &after, 0, requested, requested);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_reads_of_an_absent_block_are_both_cold_size_unknown() {
+    concurrent_reads_of_an_absent_block_are_both_cold(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_reads_of_an_absent_block_are_both_cold_size_known() {
+    concurrent_reads_of_an_absent_block_are_both_cold(true).await;
+}
+
+/// A path the cache never holds is passed to the store and adds nothing.
+#[tokio::test]
+async fn read_of_a_path_the_cache_does_not_hold_adds_nothing() {
+    let store = Arc::new(TestStore::default());
+    let object = data(42, 2 * MIB);
+    put(&store, "d/_head", &object).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache = NodeCache::open(config(tmp.path())).await.expect("open");
+    let cacheable: Cacheable = Arc::new(|p: &Path| p.filename() != Some("_head"));
+    let cached = cache.wrap(
+        "s3://bucket/",
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        cacheable,
+    );
+    let range = 17..10_017;
+    let before = cache.stats();
+
+    let got = cached
+        .get_range(&Path::from("d/_head"), range.clone())
+        .await
+        .expect("bypass read");
+    assert_same(&got, &slice(&object, range), "bypass read");
+
+    let after = cache.stats();
+    assert_eq!(after.bypass_reads - before.bypass_reads, 1, "{after:?}");
+    assert_read_bytes(&before, &after, 0, 0, 0);
+}
+
+/// A resident block the disk fails to read is served from the store: cold.
+#[tokio::test]
+async fn disk_read_error_counts_the_store_read_as_cold() {
+    let rig = Rig::plain(2 * MIB).await;
+    let range = 101..20_101;
+    rig.seed(range.clone()).await;
+    rig.disk.fail_gets.store(true, Ordering::SeqCst);
+    let gets = rig.store.gets();
+    let before = rig.cache.stats();
+
+    rig.read(range.clone(), "read with a failing disk").await;
+
+    let after = rig.cache.stats();
+    assert_eq!(after.read_errors - before.read_errors, 1, "{after:?}");
+    assert_eq!(rig.store.gets() - gets, 1, "served from the store");
+    assert_read_bytes(&before, &after, 0, 20_000, 20_000);
+}
+
+/// A resident block the disk does not read within the lookup deadline is
+/// served from the store: cold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_timeout_counts_the_store_read_as_cold() {
+    let wait = Duration::from_millis(200);
+    let tuning = Tuning {
+        lookup_deadline: wait,
+        shared_fetch_wait: wait,
+        ..Tuning::default()
+    };
+    let rig = Rig::new(2 * MIB, tuning, Duration::from_secs(30)).await;
+    let range = MIB - 5..MIB + 5;
+    rig.seed(0..2 * MIB).await;
+    rig.disk.slow_gets.store(true, Ordering::SeqCst);
+    let gets = rig.store.gets();
+    let before = rig.cache.stats();
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        rig.read(range.clone(), "read with a stalled disk"),
+    )
+    .await
+    .expect("the read returned while the disk stalls");
+
+    let after = rig.cache.stats();
+    assert_eq!(after.lookup_timeouts - before.lookup_timeouts, 2, "{after:?}");
+    assert_eq!(rig.store.gets() - gets, 1, "served from the store");
+    assert_read_bytes(&before, &after, 0, 10, 10);
+}
