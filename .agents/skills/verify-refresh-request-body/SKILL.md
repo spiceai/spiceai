@@ -1,11 +1,11 @@
 ---
 name: verify-refresh-request-body
-description: Drive a real `spiced` over HTTP to prove how `POST /v1/datasets/{name}/acceleration/refresh` (and any other route using the shared `OptionalJson` extractor) treats its optional JSON body across header shapes - no body, an empty body with a JSON or form `Content-Type`, whitespace, `{}`, valid overrides, a JSON body under a form `Content-Type`, malformed JSON, and an unknown `refresh_mode`. Use when changing `crates/runtime/src/http/optional_json.rs`, the refresh handler, or HTTP body extraction.
+description: Drive a real `spiced` over HTTP to prove how `POST /v1/datasets/{name}/acceleration/refresh` (and any other route using the shared `OptionalJson` extractor) treats its optional JSON body across header shapes - no body, an empty body with a JSON or form `Content-Type`, whitespace, `{}`, valid overrides, a JSON body under a form `Content-Type`, malformed JSON, and an unknown `refresh_mode`. Use when changing `crates/runtime-http/src/optional_json.rs`, the refresh handler, or HTTP body extraction.
 ---
 
 # Verify the refresh request body
 
-Unit tests in `crates/runtime/src/http/optional_json.rs` cover the extractor alone. This skill proves the route a user calls, on a built `spiced`, the way curl, the SDKs, and a proxy that adds `Content-Type: application/json` to a body-less POST call it.
+Unit tests in `crates/runtime-http/src/optional_json.rs` cover the extractor alone. This skill proves the route a user calls, on a built `spiced`, the way curl, the SDKs, and a proxy that adds `Content-Type: application/json` to a body-less POST call it.
 
 ## Build
 

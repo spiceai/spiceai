@@ -43,7 +43,7 @@ use runtime_tools::options::SpiceToolsOptions;
 const TOOL_SEARCH_NAME: &str = "tool_search";
 const TOOL_INVOKE_NAME: &str = "tool_invoke";
 const LIST_DATASETS_TOOL_NAME: &str = "list_datasets";
-pub(crate) const TOOL_EMBEDDING_MODEL_PARAM: &str = "tool_embedding_model";
+pub const TOOL_EMBEDDING_MODEL_PARAM: &str = "tool_embedding_model";
 const DEFAULT_SEARCH_LIMIT: usize = 5;
 const MAX_SEARCH_LIMIT: usize = 20;
 const AUTO_SEARCH_TOOL_THRESHOLD: usize = 20;
@@ -90,7 +90,7 @@ enum ToolRegistryPreparationMode {
     Auto,
 }
 
-pub(crate) async fn prepare_model_tools(
+pub async fn prepare_model_tools(
     rt: Arc<Runtime>,
     opts: &SpiceToolsOptions,
     tools: Vec<Arc<dyn SpiceModelTool>>,
@@ -233,7 +233,7 @@ fn tool_registry_tools_with_search_tool(
     advertised_tools
 }
 
-pub(crate) async fn tool_registry_prompt_tools(
+pub async fn tool_registry_prompt_tools(
     rt: Arc<Runtime>,
     embedding_model_name: Option<&str>,
 ) -> Result<Vec<Arc<dyn SpiceModelTool>>, Box<dyn std::error::Error + Send + Sync>> {
@@ -253,7 +253,7 @@ pub(crate) async fn tool_registry_prompt_tools(
     Ok(tool_registry_tools_with_search_tool(&tools, search_tool))
 }
 
-pub(crate) async fn get_tool_registry_tool(
+pub async fn get_tool_registry_tool(
     rt: Arc<Runtime>,
     tool_name: &str,
     embedding_model_name: Option<&str>,
@@ -292,7 +292,7 @@ pub(crate) async fn get_tool_registry_tool(
     }
 }
 
-pub(crate) async fn resolve_tool_registry_embedding_model(
+pub async fn resolve_tool_registry_embedding_model(
     rt: Arc<Runtime>,
     model_name: Option<&str>,
 ) -> Result<Arc<dyn Embed>, Box<dyn std::error::Error + Send + Sync>> {

@@ -104,4 +104,4 @@ async fn test_prepared_statement_with_parameters() -> Result<(), anyhow::Error> 
 // - test_prepared_statement_question_mark_placeholders
 //
 // These features are currently tested via Flight SQL in:
-// crates/runtime/tests/flight/prepared_statements.rs
+// crates/runtime-http/tests/flight/prepared_statements.rs

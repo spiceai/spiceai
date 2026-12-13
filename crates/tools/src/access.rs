@@ -31,7 +31,7 @@ limitations under the License.
 //! `runtime_auth::SystemPrincipal`.
 
 use runtime_auth::{
-    AuthPrincipalRef, AuthRequestContext,
+    AuthPrincipalRef, AuthRequestContext, HOW_TO_WRITE_WITH_A_KEY,
     anonymous::{HOW_TO_WRITE, READ_ONLY_BECAUSE},
     principal_has_write_access,
 };
@@ -54,7 +54,7 @@ pub enum ToolAccess {
 #[derive(Debug, Snafu)]
 pub enum ToolCallDenied {
     #[snafu(display(
-        "Failed to call tool '{tool}': the tool can change data or act outside Spice, and the credentials on this request do not allow write access. Retry with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`). See https://spiceai.org/docs/api/auth"
+        "Failed to call tool '{tool}': the tool can change data or act outside Spice, and the credentials on this request do not allow write access. {HOW_TO_WRITE_WITH_A_KEY}"
     ))]
     ReadOnlyCredentials { tool: String },
 

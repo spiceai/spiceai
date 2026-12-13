@@ -10,7 +10,7 @@ checked independently of value selection and count identical physical rows.
 No model check runs through `cargo test`; it runs the Explorer render test and
 the mem-tier trace replays.
 The `seq-order-two-writers-*` runs are the concurrent-ingest scenarios of
-Milestone 3.
+concurrent writers.
 
 ```sh
 nice -n 10 cargo run --release -p cayenne-metastore-model -- list
@@ -173,7 +173,7 @@ transaction and byte-storage compositions use the same variable-size `Store`.
 
 | Run prefix | Protocol components and checked properties | Bounds |
 |---|---|---|
-| `remote-maintenance*` | Milestone 2: one ingest writer, remote file-set maintenance plans, guarded CAS retries without sequence shifting, warm subsets, warm-to-cold promotion, cold rewrites, coverage and PK checkpoints; optional Prepare cap; I4/I6/I8/I9 and multiplicity | 2 tables/keys, 2 drawn operations (minimal: 1), 3 accepted records (Prepare: 4), 1 or 2 maintainers; 2 plans/node, at most 2 commits with one maintainer or 1/node with two; one lease turnover/node; directed clear-retry uses 4 records |
+| `remote-maintenance*` | Maintenance beside the writer: one ingest writer, remote file-set maintenance plans, guarded CAS retries without sequence shifting, warm subsets, warm-to-cold promotion, cold rewrites, coverage and PK checkpoints; optional Prepare cap; I4/I6/I8/I9 and multiplicity | 2 tables/keys, 2 drawn operations (minimal: 1), 3 accepted records (Prepare: 4), 1 or 2 maintainers; 2 plans/node, at most 2 commits with one maintainer or 1/node with two; one lease turnover/node; directed clear-retry uses 4 records |
 | `read-transaction-*` | BEGIN, two explicit statements over the BEGIN snapshot plus own overlay, one publication with union footprints, whole-transaction validation/re-plan, independent transaction-program replay; I9 and multiplicity | Fixed necessity pairs; widened pairs of 28 programs per dependent writer against 15 two-table blind programs, 2 writers plus blind, exhaustive 1/2 selected transactions or blind records, 3 attempts; 3 selections sampled |
 | `position-delete*` | Position deletes racing one compaction with changed output positions; either winner order, retained row mapping, exact target visibility and multiplicity; proven prior deletion completes as a no-op | 1 input/output file, 3 row identities, 2 output permutations, 1 position delete; optional prior deletion, every committed version |
 | `read-widened-*` | Full modeled program-family selection per statement, two sequential statements per writer, rule 2 / stamping at commit; program replay, I9 and live-row multiplicity | Exhaustive 2/3 total selected statements, 3 planning attempts per statement, 2 tables, 3 keys and columns 0..=2; six-selection samples |
@@ -683,6 +683,73 @@ Findings and limits:
   may happen later and are guaranteed only within T. The orphan sweep has no age floor here. Deletes go one
   key per request; batching and forgetting per batch are not modeled.
 
+## Replaced snapshots as deltas
+
+The `snapshot-deltas*` runs check how a table's state keeps a snapshot that a
+record replaced (#17333). Live snapshots keep full manifests; a replaced one is
+a delta from the current snapshot after the record (its own entries, the files
+it lacks, and its ranges as a default plus exceptions), and resolves through a
+chain of deltas to a live manifest. Appends, upserts and removals change the
+current manifest in place, after rebasing the deltas that resolve through it,
+and bump its version. A compaction is planned, possibly on another node, then
+published as a carry of the planned snapshot that names the version it read;
+`apply` refuses a stale one and the node re-plans. A replaced snapshot may be
+protected again (refused while it names a retired file) and replaced again
+when the protection is dropped; each departure keeps its delta under a new
+generation, and the sweep times and forgets a snapshot by snapshot and
+generation.
+The sweep forgets a replaced snapshot strictly after T on its own timer, with
+the snapshots that resolve through it, and a forgotten retired file leaves
+every delta. A restart loses the timers.
+
+The oracle is each snapshot's manifest when a record replaced it, recorded by
+that record and never derived from a delta. A query of a snapshot protected
+again checks that manifest exactly, since nothing changes it in place. A query
+of the current snapshot checks that each file it captured keeps its entry,
+since appends grow it in place; an in-place upsert or removal of a file drops
+that one file from what the current snapshot's queries captured.
+
+| Property | Checked as |
+|---|---|
+| A query resolves its snapshot's manifest exactly within T | In every state, every query started at most T ago resolves its snapshot: a replaced or protected-again one to exactly its manifest when it was replaced, and every one to every entry it captured that no in-place change has touched since. A query is dropped once T has passed, and the running queries are kept sorted, so the order they started in is not state |
+| Every kept replaced snapshot resolves | No delta's chain reaches a forgotten snapshot |
+| A live file's range covers its commit sequences | Every file of a live snapshot carries a range that contains its own sequences (an append's `seq`, a merge's inputs' range) |
+
+Bounds: three files, four snapshots, three ticks with T = 2, one in-place
+upsert or removal, and one compaction plan at a time. A restart and a revival
+together do not fit the checker's time cap, so the runs that must hold split
+them: `snapshot-deltas` has two queries and one restart, and
+`snapshot-deltas-revival` has one query and one replaced snapshot protected
+again. A restart only clears the sweep's timers, which delays a forget; a
+revival keeps the snapshot under a new generation, which restarts its timer;
+neither shortens the other's wait. The controls, which fail fast, have two
+queries, one restart and one revival.
+`snapshot-deltas` holds exhaustively (38,866,638 unique states, about 43
+seconds), and so does `snapshot-deltas-revival` (32,637,771 unique states,
+about 31 seconds). Controls:
+
+| Run | Removes | Fails |
+|---|---|---|
+| `snapshot-deltas-forget-at-departure` | the delta: a replaced snapshot is dropped by the record that replaces it | resolve: two appends, plan, query, publish |
+| `snapshot-deltas-forget-ignores-retention` | the timer: the sweep forgets a replaced snapshot when it first sees it | resolve: query, append, restat, sweep |
+| `snapshot-deltas-drops-ranges` | ranges: carried files take the successor's range | resolve: three appends, plan, query, publish |
+| `snapshot-deltas-drops-changed` | own entries for files the successor changed | resolve: three appends, restat, query, restat |
+| `snapshot-deltas-no-rebase` | the rebase before an in-place change | resolve: query, append, restat, append to the successor |
+| `snapshot-deltas-carry-no-version-check` | the carry's version check | range: two appends, plan, append, publish |
+| `snapshot-deltas-timer-by-id` | the generation in the sweep's timer key | resolve: append, restat, sweep, protect again, three ticks, query, unprotect, sweep |
+| `snapshot-deltas-no-cascade`, `snapshot-deltas-no-cascade-revival` | the cascade on forget | holds (rule not required): the sweep observes all replaced snapshots in one pass, and one that resolves through S was replaced before S, so it is due no later; a snapshot protected again and replaced again takes the current snapshot as its successor, so it resolves through nothing older |
+
+Limits: one table; one compaction plan at a time, which merges the two oldest
+files and stamps one range on the rest; leases and the head CAS are not
+modeled (`remote-maintenance*` covers them); a delta's successor is always the current snapshot after the
+replacing record, and a protected snapshot is never changed in place; checkpoint encoding is not modeled, the state is.
+At these bounds no delta needs a range exception: a compaction leaves one
+shared file, which either range choice covers, so "a delta keeps a range
+exception" is not reached. Exceptions are checked by
+`cayenne-metastore-actions`' `replaced_snapshots_resolve_exactly` (seeded,
+against manifests recorded when each snapshot was replaced) and
+`checkpoint_growth_does_not_scale_with_live_files` (which counts them).
+
 ## Composition boundaries and liveness
 
 `dataset-lifecycle` is one graph with shared head, committed versions, file/deletion
@@ -783,8 +850,8 @@ commit order. That case needs two-phase commit.
 The `intent-roll-forward*` runs verify fast single-writer cross-dataset
 transactions and, in `intent-roll-forward-partitioned*`, fast partitioned
 cross-dataset transactions, where each source partition has its own exclusive
-writer over the same two dataset heads. No milestone requires either
-capability; two-phase commit remains the general path.
+writer over the same two dataset heads. Neither capability is
+planned; two-phase commit remains the general path.
 
 In the partitioned graphs both partition writers race on both heads, so a
 writer's CAS loses to the other partition's records and to its turnovers and is
@@ -829,7 +896,7 @@ or unbounded safety and liveness. The three-participant symmetry run exhausts bo
 not three concurrent transactions. Its bound-one samples have one outstanding
 request per dataset and reach all-three commit, all-three abort, helper resolution
 after turnover, and checkpointed pending state at every seed. They do not reach
-Resolve batch eviction or a second outstanding handle per dataset. The original Milestone 1 graph retains its existing bounds. The new lifecycle siblings share its physical apply, rewrite, coverage and recovery helpers, and most compose one additional mechanism. Two combine them: `dataset-prepare-query-expiry` (prepared actions with queries bounded by retention, bound 3) and `dataset-prepare-query-expiry-byte-window` (prepared actions, query expiry and byte batches together, bound 5), where a query started during a prepared transaction must return its snapshot without the prepared rows. The prepared sibling abstracts the other participant and durable decision to a nondeterministic commit/abort; it does not recheck the existing multi-participant decision race. The child table stays unchanged in these siblings; parent/child allocation remains covered by the original graph. Their smaller action alphabets omit lease turnover, staging and the predecessor upload race. In the expiry sibling, terminal errors ignore late GET completions. Byte tokens stand for complete immutable action payloads: metadata-only records cost one symbolic byte and file/delete mutations two; the journal is an encoding dictionary and audit oracle, never a fallback for a missing batch. Store.root is a symbolic prefix descriptor rather than retained physical WAL; old-state recovery uses actual checkpoint pages and tail tokens. Pages include physical state and the checkpoint PK collection; recovery of protected states requires actual retained pages plus contiguous batch/window tokens.
+Resolve batch eviction or a second outstanding handle per dataset. The original single-writer graph retains its existing bounds. The new lifecycle siblings share its physical apply, rewrite, coverage and recovery helpers, and most compose one additional mechanism. Two combine them: `dataset-prepare-query-expiry` (prepared actions with queries bounded by retention, bound 3) and `dataset-prepare-query-expiry-byte-window` (prepared actions, query expiry and byte batches together, bound 5), where a query started during a prepared transaction must return its snapshot without the prepared rows. The prepared sibling abstracts the other participant and durable decision to a nondeterministic commit/abort; it does not recheck the existing multi-participant decision race. The child table stays unchanged in these siblings; parent/child allocation remains covered by the original graph. Their smaller action alphabets omit lease turnover, staging and the predecessor upload race. In the expiry sibling, terminal errors ignore late GET completions. Byte tokens stand for complete immutable action payloads: metadata-only records cost one symbolic byte and file/delete mutations two; the journal is an encoding dictionary and audit oracle, never a fallback for a missing batch. Store.root is a symbolic prefix descriptor rather than retained physical WAL; old-state recovery uses actual checkpoint pages and tail tokens. Pages include physical state and the checkpoint PK collection; recovery of protected states requires actual retained pages plus contiguous batch/window tokens.
 
 The single-writer `intent-roll-forward*` runs have one key, at most two source
 transactions, one maintenance commit per dataset and at most two turnovers.

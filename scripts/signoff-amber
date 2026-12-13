@@ -47,17 +47,30 @@
 #                           grow to. Default: auto, two, or fewer when the
 #                           account has fewer to spare
 #   SIGNOFF_AMBER_TEMPLATE  Template for a new box (default: the service's
-#                           claude-code-build-* template with the largest size)
+#                           claude-code-build-* template with the largest size,
+#                           or on a fleet with no templates a box of size l)
+#   SIGNOFF_AMBER_CARGO_JOBS
+#                           Cargo jobs in the box (default: one per 4 GiB of
+#                           its memory, rounded down, at most one per CPU). The
+#                           local CARGO_BUILD_JOBS is not sent: it suits this
+#                           machine, and the box has no swap
 #   SIGNOFF_AMBER_TIMEOUT_MINUTES
 #                           Limit on one run, lease wait included (default: 600)
 #   SIGNOFF_REMOTE          Git remote the branch is pushed to (default: origin)
-#   AMBER_URL, AMBER_PIN, AMBER_ADDRESS, AMBER_KEY_FILE, AMBER_CLI
+#   AMBER_URL, AMBER_PIN, AMBER_ADDRESS, AMBER_SITE_URL, AMBER_FLEET,
+#   AMBER_KEY_FILE, AMBER_CLI
 #                           The Amber door, as `amber` reads them; ~/.amber/door
 #                           supplies any not set in the environment
 #
 # Requires: git, gh (logged in), jq, and amber-cli (~/.amber/bin/amber-cli).
 # Uses python3 and cargo to find the warmest box; without them, a box is chosen
 # by the branch's rendezvous order alone.
+#
+# A box needs no build tools of its own: each run provisions, under the box
+# user's home, what the box lacks of what the Linux CI jobs install (the
+# rust-toolchain.toml toolchain, the setup-cc packages, protoc and
+# cargo-nextest), and reuses it on later runs. Every download is pinned to a
+# URL and SHA-256 (pins() in the runner) and checked before it is used.
 
 set -euo pipefail
 
@@ -66,6 +79,9 @@ readonly BOX_NAME="spiceai-signoff"
 # The pool's default size: two runs at once, without taking every box the
 # account allows (each is a 126 GiB box, and its first run builds from cold).
 readonly DEFAULT_POOL_BOXES=2
+# A new box's size on a fleet that sizes boxes by --size (mu, s, m or l): the
+# largest, 8 vCPU, 16 GiB memory and a 252 GiB disk.
+readonly BOX_SIZE=l
 readonly TIMEOUT_MINUTES="${SIGNOFF_AMBER_TIMEOUT_MINUTES:-600}"
 readonly REMOTE="${SIGNOFF_REMOTE:-origin}"
 readonly STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spiceai-signoff-amber"
@@ -99,12 +115,14 @@ load_door() {
     while IFS= read -r line || [[ -n "$line" ]]; do
       name="${line%%=*}"; value="${line#*=}"
       case "$name" in
-        AMBER_URL|AMBER_PIN|AMBER_ADDRESS|AMBER_KEY_FILE|AMBER_CLI)
+        AMBER_URL|AMBER_PIN|AMBER_ADDRESS|AMBER_KEY_FILE|AMBER_CLI|AMBER_SITE_URL|AMBER_FLEET)
           [[ -n "${!name:-}" || -z "$value" ]] || export "$name=$value" ;;
       esac
     done <"$door"
   fi
-  [[ -n "${AMBER_URL:-}" ]] \
+  # A door names the service by AMBER_URL, or (a fleet reached through Amber's
+  # site) by AMBER_SITE_URL, which amber-cli reads from the door itself.
+  [[ -n "${AMBER_URL:-}" || -n "${AMBER_SITE_URL:-}" ]] \
     || fail "no Amber door configured — set AMBER_URL (and AMBER_PIN) or create ~/.amber/door; see your Amber invite"
   export AMBER_KEY_FILE="${AMBER_KEY_FILE:-$HOME/.amber/key}"
   [[ -f "$AMBER_KEY_FILE" ]] || fail "no Amber key at ${AMBER_KEY_FILE} — run \`amber login --invite\`"
@@ -374,8 +392,14 @@ pool_limit() {
     return
   fi
   answer=$(amber_json status) || true
-  limit=$(jq -r '.data.boxes.limit // empty' <<<"$answer" 2>/dev/null)
+  # A fleet reached through Amber's site gives the limit under .limits and no
+  # count: count the account's boxes from its listing.
+  limit=$(jq -r '.data.boxes.limit // .data.limits.boxes // empty' <<<"$answer" 2>/dev/null)
   count=$(jq -r '.data.boxes.count // empty' <<<"$answer" 2>/dev/null)
+  if [[ -z "$count" && -n "$limit" ]]; then
+    answer=$(amber_json box ls) || true
+    count=$(jq -r 'select(.ok) | [.data.boxes[]?] | length' <<<"$answer" 2>/dev/null)
+  fi
   if [[ "$limit" =~ ^[0-9]+$ && "$count" =~ ^[0-9]+$ ]] && (( limit > count )); then
     reach=$(( pool_size + limit - count ))
   else
@@ -454,19 +478,33 @@ create_pool_box() {
     info "Adding sign-off box ${name} from a template instead"
   fi
 
-  if [[ -z "$template" ]]; then
+  local -a shape=()
+  if [[ -n "$template" ]]; then
+    shape=(--template "$template")
+  else
     # The build templates differ by service and are named for their size
     # (claude-code-build-4, claude-code-build-128); a gate needs the largest.
+    # A fleet reached through Amber's site lists no templates (it refuses
+    # `template ls` as a usage error) and sizes a box by --size instead; its
+    # boxes are bare, and the runner provisions the build tools.
     answer=$(amber_json template ls) || true
-    template=$(jq -r '[.data.templates[]?.name // empty | select(test("^claude-code-build-[0-9]+$"))]
-      | sort_by(sub("^claude-code-build-"; "") | tonumber) | last // empty' <<<"$answer")
-    if [[ -z "$template" ]]; then
-      info "✗ no claude-code-build-* template on this Amber service — set SIGNOFF_AMBER_TEMPLATE (list them with: ${AMBER_CLI} template ls)"
-      return 2
+    if [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" != "true" \
+        && "$(jq -r '.error.code // empty' <<<"$answer" 2>/dev/null)" == "usage" ]]; then
+      shape=(--size "$BOX_SIZE")
+    else
+      template=$(jq -r '[.data.templates[]?.name // empty | select(test("^claude-code-build-[0-9]+$"))]
+        | sort_by(sub("^claude-code-build-"; "") | tonumber) | last // empty' <<<"$answer")
+      if [[ -z "$template" ]]; then
+        info "✗ no claude-code-build-* template on this Amber service — set SIGNOFF_AMBER_TEMPLATE (list them with: ${AMBER_CLI} template ls)"
+        return 2
+      fi
+      shape=(--template "$template")
     fi
   fi
-  info "Adding sign-off box ${name} from template ${template}; its first run builds from cold…"
-  answer=$(amber_json box create --template "$template" --name "$name" --label "$BOX_LABEL" \
+  local from="from template ${shape[1]}"
+  [[ "${shape[0]}" != --size ]] || from="of size ${shape[1]}"
+  info "Adding sign-off box ${name} ${from}; its first run builds from cold…"
+  answer=$(amber_json box create "${shape[@]}" --name "$name" --label "$BOX_LABEL" \
     --network public --idempotency-key "$key") || true
   new_box_id "$name" "$listing" "$answer"
 }
@@ -590,17 +628,309 @@ drop_reservation() {
 }
 trap drop_reservation EXIT
 
-# Download Debian packages as this user and unpack them under DEST, without
-# root: apt's lists and cache live under $HOME, and dpkg -x only extracts.
-unpack_debs() {
-  local dest="$1" pkg; shift
-  local apt_dir="$HOME/.cache/signoff-apt"
-  local -a apt_opts=(-o "Dir::State::Lists=${apt_dir}/lists" -o "Dir::Cache=${apt_dir}/cache" -o Debug::NoLocking=1)
-  mkdir -p "${apt_dir}/lists/partial" "${apt_dir}/cache/archives/partial" "${apt_dir}/debs/$$" "$dest" || return 1
-  { apt-get -qq "${apt_opts[@]}" update \
-      && (cd "${apt_dir}/debs/$$" && apt-get -qq "${apt_opts[@]}" download "$@"); } >/dev/null 2>&1 || return 1
-  for pkg in "${apt_dir}/debs/$$"/*.deb; do dpkg -x "$pkg" "$dest" || return 1; done
-  rm -rf "${apt_dir:?}/debs/$$"
+# Everything a run downloads, each pinned to one URL and its SHA-256, checked
+# before it is unpacked or run. A tool the box image has already is used as it
+# is; nothing that is not pinned here is downloaded. One line each:
+#   KIND NAME SHA256 URL
+#
+# - rust-1.99.1: the toolchain rust-toolchain.toml names, as rustup's minimal
+#   profile plus the clippy and rustfmt components it lists. The hashes are the
+#   xz_hash entries of https://static.rust-lang.org/dist/channel-rust-1.99.1.toml,
+#   whose own SHA-256 (fb152be8…) matches the channel-rust-1.99.1.toml.sha256
+#   rust-lang publishes beside it. A new toolchain needs its lines here first.
+# - protoc-36.2: the asset digests GitHub reports for the release
+#   (gh api repos/protocolbuffers/protobuf/releases/tags/v36.2).
+# - nextest-0.9.89 (.github/actions/setup-nextest's version): the .sha256
+#   files the nextest release publishes beside each archive.
+# - deb-native: what .github/actions/setup-cc installs on CI's runners
+#   (DEB_NATIVE_FOR), for an x86_64 Debian 12 box as Amber's fleet makes them
+#   (their apt sources are the 20261114T000000Z snapshot): the packages such a
+#   box lacks, as apt resolves them. deb-nss: nss_wrapper. URLs and hashes as
+#   `apt-get download --print-uris` gives them from the box's signed package
+#   indexes. To regenerate them in a box (no root needed):
+#     o=(-o Dir::State::Lists=$HOME/.cache/apt/lists -o Dir::Cache=$HOME/.cache/apt -o Debug::NoLocking=1)
+#     apt-get "${o[@]}" update
+#     apt-get "${o[@]}" -s --no-install-recommends install <packages>   # its Inst lines, NAME=VERSION
+#     apt-get "${o[@]}" download --print-uris <NAME=VERSION>...
+readonly DEB_NATIVE_FOR="build-essential cmake pkg-config libssl-dev unixodbc unixodbc-dev libclang-dev libnfs-dev mold lld clang zlib1g-dev"
+pins() {
+  cat <<'PINS'
+rust-1.99.1 rustc 2ff05ff9c08a90861e7f6e4065b40a8b87463b4576186fd613871c3e37f2091f https://static.rust-lang.org/dist/2026-10-15/rustc-1.99.1-x86_64-unknown-linux-gnu.tar.xz
+rust-1.99.1 rust-std 109b074225bf5b9ea3820890876bfdf4ed161adbfaf94b2b4b5984c85ee5d958 https://static.rust-lang.org/dist/2026-10-15/rust-std-1.99.1-x86_64-unknown-linux-gnu.tar.xz
+rust-1.99.1 cargo 53f3521949404d595efb06a55c12c5658d4ed1c75566f33d3d514eaebe70bd8a https://static.rust-lang.org/dist/2026-10-15/cargo-1.99.1-x86_64-unknown-linux-gnu.tar.xz
+rust-1.99.1 clippy 458339712a058e52cc4522ff9ef8b59cd1ea1340312216cd94194c464a3f6dc5 https://static.rust-lang.org/dist/2026-10-15/clippy-1.99.1-x86_64-unknown-linux-gnu.tar.xz
+rust-1.99.1 rustfmt e3b36c4c7ec3486c059d8067ff48787676612007123aad7a4e8ec12c48ee9ba2 https://static.rust-lang.org/dist/2026-10-15/rustfmt-1.99.1-x86_64-unknown-linux-gnu.tar.xz
+protoc-36.2 protoc 121f6c7afe1d4d0e3ea6aab9432038599250134cbf4474cb1167d2c7decd4278 https://github.com/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-linux-x86_64.zip
+nextest-0.9.89 cargo-nextest d90785677e767a0b8b50fbaffc465f3ab2d67d1f692137898130ae9d338070b9 https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.89/cargo-nextest-0.9.89-x86_64-unknown-linux-gnu.tar.gz
+deb-native cmake 257a11063855f09e48696057fdb1ba2bcf1069502e0302576831dc2fb1571d7f https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/c/cmake/cmake_3.25.1-1_amd64.deb
+deb-native cmake-data 8371f9694da94fd551a3ea653e2e25d99747471ca0b48cc029bf5c792ea590a3 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/c/cmake/cmake-data_3.25.1-1_all.deb
+deb-native libobjc-12-dev bcfd08e8824bfcfd464c0ab94316d9120fbb6eb81cf4f914cd88ff83978d89cd https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/g/gcc-12/libobjc-12-dev_12.2.0-14%2bdeb12u1_amd64.deb
+deb-native libobjc4 61ca709b87ea9eb16c76c5156af96a776f4c92c6668c844f0bd2b3c6bf2e61d7 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/g/gcc-12/libobjc4_12.2.0-14%2bdeb12u1_amd64.deb
+deb-native libgc1 c7fecfc533d31980e93faeb9bc529dc2d393fc066100550c0e28a760a2eab72e https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/libg/libgc/libgc1_8.2.2-3_amd64.deb
+deb-native libjsoncpp25 4ab06b9ce67470579be3112bf2b6b314012f93bfff619580b93a902d6b1221c5 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/libj/libjsoncpp/libjsoncpp25_1.9.5-4_amd64.deb
+deb-native libltdl7 8070b550321d4bd1c298f52f75374898d39112b709026d2ea5362ef1277b775a https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/libt/libtool/libltdl7_2.4.7-7%7edeb12u1_amd64.deb
+deb-native libuv1 204f0e13354b44e6d19317887a53dab6f26696e8d95838db970b81f2a393f7fd https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/libu/libuv1/libuv1_1.44.2-1%2bdeb12u1_amd64.deb
+deb-native clang 7b7924e692b00ae8160c4159c4476929c75ee4a8ed69823e8ba905679f0a5d77 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/l/llvm-defaults/clang_14.0-55.7%7edeb12u1_amd64.deb
+deb-native libclang-dev 4e086b9aabe3e7d73be702b137265a756c27dae479a4f5877de82291e53ee13f https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/l/llvm-defaults/libclang-dev_14.0-55.7%7edeb12u1_amd64.deb
+deb-native lld 136cc2ca9bdcaa825c921d93f1bf5744a7a2de74528bd42e9a72011c3b534b78 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/l/llvm-defaults/lld_14.0-55.7%7edeb12u1_amd64.deb
+deb-native clang-14 e66721b4fd2c47aa326a4100d9dfdbd8838e04c17479da560d88ac1aab5ea863 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/l/llvm-toolchain-14/clang-14_14.0.6-12_amd64.deb
+deb-native libclang-14-dev 203c676f8367fb0cc1630f7196f834248eb0f9de0770072042dc466f1b75f419 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/l/llvm-toolchain-14/libclang-14-dev_14.0.6-12_amd64.deb
+deb-native libclang-common-14-dev 838781bfc798bcbdca68516db6546cf83677078efa57851bb957c19e265de7c6 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/l/llvm-toolchain-14/libclang-common-14-dev_14.0.6-12_all.deb
+deb-native libclang-cpp14 964b13d74e9aece340cde93fecd2a2f18dd63afcb707a797ce7b39d430a01c46 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/l/llvm-toolchain-14/libclang-cpp14_14.0.6-12_amd64.deb
+deb-native libclang1-14 d0fb8eb1aa43a27ed9c3cca2a65108ab433735cb4cf1322444dbf269008e93a9 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/l/llvm-toolchain-14/libclang1-14_14.0.6-12_amd64.deb
+deb-native libllvm14 cd986403cfe53f47c41b80667f6b344c40fe35de4c5081dad9358b4c77cf64a8 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/l/llvm-toolchain-14/libllvm14_14.0.6-12_amd64.deb
+deb-native lld-14 3b77ab0cc30bbba9e874ba57cabc090116ed52d5eebaa043cf1e1412c4523a99 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/l/llvm-toolchain-14/lld-14_14.0.6-12_amd64.deb
+deb-native llvm-14-linker-tools 6aa497a334836a9bfa7e2cc6d24edea553467482b6f6493154f766bbb697e846 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/l/llvm-toolchain-14/llvm-14-linker-tools_14.0.6-12_amd64.deb
+deb-native mold 066fd01b3b228ed944a3e1c96b3f688a7c8956a508f7d33f3a5b2aa6bf6836f5 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/m/mold/mold_1.10.1%2bdfsg-1_amd64.deb
+deb-native libpkgconf3 da01fb901123ae498c36387a32240e09e1f2866810146c5a574273f7eaf31093 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/p/pkgconf/libpkgconf3_1.8.1-1_amd64.deb
+deb-native pkg-config 312b2bdeff4671f8e0d589c124554890e944dd083061e9ad6f129bc76a970765 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/p/pkgconf/pkg-config_1.8.1-1_amd64.deb
+deb-native pkgconf 4e3ce982b5fedc6c6119268435504a64f5ffcc6d93aaecaea902d816eba1215f https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/p/pkgconf/pkgconf_1.8.1-1_amd64.deb
+deb-native pkgconf-bin 8fb5a8f83e46ad04b4cf02651ceec56c0611a335cf0d30780d859a95d0400174 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/p/pkgconf/pkgconf-bin_1.8.1-1_amd64.deb
+deb-native librhash0 d9ba48a51fd4734aaaf3a75fd94b6352a02f9eaa88d3bec84cd0b5d3090f9d2a https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/r/rhash/librhash0_1.4.3-3_amd64.deb
+deb-native libodbc2 0af106cc7545f86bfa2d6f4fe644b98470704e73568feb395e07d5d60eeaefe4 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/u/unixodbc/libodbc2_2.3.11-2%2bdeb12u1_amd64.deb
+deb-native libodbccr2 fdca5bd7f6c4b191568f4effbd9c86931acbcabc9effa7a8bfbdfcf57b56adc9 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/u/unixodbc/libodbccr2_2.3.11-2%2bdeb12u1_amd64.deb
+deb-native libodbcinst2 416463622a35f7e981577f0c817a3d6148a7eb99225d5f9cf433187be3f91c33 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/u/unixodbc/libodbcinst2_2.3.11-2%2bdeb12u1_amd64.deb
+deb-native unixodbc 94489ee2a1cde711ef96075b4a2506ccf2005f2c472b5361b77b07f3164a081d https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/u/unixodbc/unixodbc_2.3.11-2%2bdeb12u1_amd64.deb
+deb-native unixodbc-common 3e212d254f50c0310406255dc71e038682b0a02b66aed06df323273be53d9123 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/u/unixodbc/unixodbc-common_2.3.11-2%2bdeb12u1_all.deb
+deb-native unixodbc-dev f6b2da16df33e0e6bdf9ae0aaae3fc4f713844e3b461de494f03eeb3cb7d042a https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/u/unixodbc/unixodbc-dev_2.3.11-2%2bdeb12u1_amd64.deb
+deb-native zlib1g-dev f9ce531f60cbd5df37996af9370e0171be96902a17ec2bdbd8d62038c354094f https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/z/zlib/zlib1g-dev_1.2.13.dfsg-1_amd64.deb
+deb-native libarchive13 45419b8c7646c1af12783ae31906ce2da4c465c1a948b01f8f44152d8269f403 https://snapshot.debian.org/archive/debian-security/20261114T000000Z/pool/updates/main/liba/libarchive/libarchive13_3.6.2-1%2bdeb12u5_amd64.deb
+deb-native libnfs-dev fec423a1c43849a063270487ceb22df7fa908ca9fc1dcdd25847bb992610d4f8 https://snapshot.debian.org/archive/debian-security/20261114T000000Z/pool/updates/main/libn/libnfs/libnfs-dev_4.0.0-1%2bdeb12u1_amd64.deb
+deb-native libnfs13 ad61a5e82f8e8dc6307d1e3fd9db44b31dfc725487f910f99f634c3e4f9c7c22 https://snapshot.debian.org/archive/debian-security/20261114T000000Z/pool/updates/main/libn/libnfs/libnfs13_4.0.0-1%2bdeb12u1_amd64.deb
+deb-native libssl-dev c5f948bf6cd6e8e6e8539364bed3280ff67bc2e058de484a1f6cce8d5afcc90e https://snapshot.debian.org/archive/debian-security/20261114T000000Z/pool/updates/main/o/openssl/libssl-dev_3.0.22-1%7edeb12u2_amd64.deb
+deb-nss libnss-wrapper 8bdc077d4f69f152da4ebd75f3a60ecbfa7e449e7a73915f11f269699aee4163 https://snapshot.debian.org/archive/debian/20261114T000000Z/pool/main/n/nss-wrapper/libnss-wrapper_1.1.12-1_amd64.deb
+PINS
+}
+
+# The pins of KIND, or nothing (and a failure) when there are none.
+pins_of() {
+  local lines
+  lines=$(pins | awk -v k="$1" '$1 == k')
+  [[ -n "$lines" ]] || return 1
+  printf '%s\n' "$lines"
+}
+
+# Download URL (https only) to FILE, and keep it only if its SHA-256 is WANT.
+fetch_pinned() {
+  local url="$1" want="$2" out="$3" got
+  curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "${out:?}.part" "$url" \
+    || { rm -f "${out:?}.part"; echo "✗ could not download ${url}"; return 1; }
+  got=$(sha256sum "${out}.part" | cut -d' ' -f1)
+  if [[ "$got" != "$want" ]]; then
+    rm -f "${out:?}.part"
+    echo "✗ ${url} has SHA-256 ${got}, not the pinned ${want} — not using it"
+    return 1
+  fi
+  mv -f "${out}.part" "$out"
+}
+
+# Install the pins of KIND into DEST: each file downloaded and checked, then
+# given to INSTALL (FILE DEST NAME), then AFTER (DEST), if named, runs once.
+# Nothing happens when DEST already holds exactly what this run would install:
+# its .pinned record names the pins, which of their packages the box has
+# installed (install_deb skips those), and the code (this function's and the installer's). It is written
+# last, so a run cut short, or anything in it that changed, starts again from
+# an empty DEST. Each record is also added to $state/provisioned, which the
+# target/ upkeep counts among the build's inputs.
+install_pinned() {
+  local kind="$1" dest="$2" install="$3" after="${4:-}" lines record name sha url file
+  local downloads="$state/downloads"
+  [[ "$(uname -m)" == x86_64 ]] \
+    || { echo "✗ the pinned downloads are for x86_64 boxes, and this box is $(uname -m)"; return 1; }
+  lines=$(pins_of "$kind") || { echo "✗ no pinned downloads for ${kind} — add them to pins() in scripts/signoff-amber"; return 1; }
+  record=$(
+    printf '%s\n' "$lines"
+    # Only install_deb skips what the box has installed.
+    [[ "$install" != install_deb ]] || while read -r _ name _ _; do
+      [[ "$(dpkg-query -W -f='${Status}' "$name" 2>/dev/null)" != "install ok installed" ]] || echo "installed on the box: ${name} $(dpkg-query -W -f='${Version}' "$name")"
+    done <<<"$lines"
+    declare -f install_pinned "$install" ${after:+"$after"} | sha256sum | cut -d' ' -f1
+  )
+  printf '%s %s\n%s\n' "$kind" "$dest" "$record" >>"$state/provisioned"
+  [[ "$(cat "${dest}/.pinned" 2>/dev/null)" != "$record" ]] || return 0
+  rm -rf "${dest:?}" "${downloads:?}" && mkdir -p "$dest" "$downloads" || return 1
+  # The list comes in on fd 3, so an installer that reads stdin cannot eat it.
+  while read -r -u 3 _ name sha url; do
+    file="${downloads}/${url##*/}"
+    fetch_pinned "$url" "$sha" "$file" || return 1
+    "$install" "$file" "$dest" "$name" || { echo "✗ could not install ${name} from ${url}"; return 1; }
+    rm -f "${file:?}"
+  done 3<<<"$lines"
+  [[ -z "$after" ]] || "$after" "$dest" || { echo "✗ could not finish installing ${kind} in ${dest}"; return 1; }
+  printf '%s\n' "$record" >"${dest}/.pinned"
+}
+
+# Installers for install_pinned: FILE DEST NAME.
+install_rust_component() {
+  local dir rc
+  dir=$(mktemp -d "$state/downloads/unpack.XXXXXX") || return 1
+  tar xJf "$1" -C "$dir" --strip-components=1 && sh "$dir/install.sh" --prefix="$2" --disable-ldconfig >/dev/null
+  rc=$?
+  rm -rf "${dir:?}"
+  return "$rc"
+}
+install_zip() { python3 -m zipfile -e "$1" "$2"; }
+install_tarball() { tar xzf "$1" -C "$2"; }
+# A .deb is unpacked, not installed (there is no root), and skipped when the
+# box has that package installed, so nothing unpacked shadows a system library.
+install_deb() {
+  [[ "$(dpkg-query -W -f='${Status}' "$3" 2>/dev/null)" != "install ok installed" ]] || return 0
+  dpkg -x "$1" "$2"
+}
+# After the .debs: an absolute link points at the system, which lacks its
+# target, so point it into DEST; likewise pkg-config's prefixes.
+relocate_debs() {
+  local dest="$1" link target
+  while IFS= read -r link; do
+    [[ -n "$link" ]] || continue
+    target=$(readlink "$link")
+    [[ ! -e "${dest}${target}" && ! -L "${dest}${target}" ]] || ln -sfn "${dest}${target}" "$link" || return 1
+  done <<<"$(find "$dest" -type l -lname '/*' ! -lname "${dest}/*")"
+  # A relative link whose target is in a package the box has installed, and so
+  # skipped (a -dev package's libssl.so -> libssl.so.3): point it at the
+  # system's file, as an installed package's link resolves. Left dangling, the
+  # linker would pass over libssl.so and take libssl.a instead.
+  local sys
+  while IFS= read -r link; do
+    [[ -n "$link" ]] || continue
+    sys="$(dirname "${link#"$dest"}")/$(readlink "$link")"
+    [[ ! -e "$sys" ]] || ln -sfn "$sys" "$link" || return 1
+  done <<<"$(find "$dest" -xtype l)"
+  find "$dest" -name '*.pc' -type f -exec sed -i -E "s#^([A-Za-z_]+)=/usr(/|\$)#\1=${dest}/usr\2#" {} +
+}
+
+# The build tools the Linux CI jobs set up (setup-rust, setup-cc,
+# install-protoc, setup-nextest): the box image's own when it has them, else
+# the pinned downloads above, under $HOME (there is no root). Run in the
+# checkout, before anything runs cargo: a missing tool must end the run with
+# no verdict, never as a `failure` posted on the commit.
+provision_tools() {
+  local native="$HOME/.local/native" multiarch channel pkgs pkg missing=0 uncovered=""
+  # What this run provisions (install_pinned adds each record), and which of
+  # the box's own tools it uses: a change to either changes the build's inputs.
+  : >"$state/provisioned"
+  # cargo runs a subcommand (cargo-clippy, cargo-fmt, cargo-nextest) from
+  # $CARGO_HOME/bin before PATH, so a rustup proxy left in ~/.cargo/bin would
+  # run instead of the pinned one, and may download a toolchain unpinned. The
+  # gate gets a CARGO_HOME of its own, whose bin/ nothing is installed into.
+  export CARGO_HOME="$HOME/.local/signoff-cargo"
+  local sub
+  for sub in cargo-clippy cargo-fmt cargo-nextest; do
+    [[ ! -e "${CARGO_HOME}/bin/${sub}" ]] \
+      || { echo "✗ ${CARGO_HOME}/bin/${sub} would run instead of the pinned one — remove it"; return 1; }
+  done
+  # One cargo job per 4 GiB of memory, rounded down (3 on a 16 GiB box,
+  # whose MemTotal is under 16 GiB), at most one per CPU. A box has no swap,
+  # and at one job per CPU the test build (the runtime crate's test binary
+  # and the linkers beside it) outgrew 16 GiB and the kernel killed rustc.
+  # SIGNOFF_AMBER_CARGO_JOBS, the launcher's, replaces it.
+  if [[ -n "${SIGNOFF_AMBER_CARGO_JOBS:-}" ]]; then
+    [[ "$SIGNOFF_AMBER_CARGO_JOBS" =~ ^[1-9][0-9]*$ ]] \
+      || { echo "✗ SIGNOFF_AMBER_CARGO_JOBS must be a positive whole number, not '${SIGNOFF_AMBER_CARGO_JOBS}'"; return 1; }
+    export CARGO_BUILD_JOBS="$SIGNOFF_AMBER_CARGO_JOBS"
+  else
+    local mem_kib jobs
+    mem_kib=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
+    jobs=$(( ${mem_kib:-0} / (4 * 1024 * 1024) ))
+    (( jobs <= $(nproc) )) || jobs=$(nproc)
+    (( jobs >= 1 )) || jobs=1
+    export CARGO_BUILD_JOBS="$jobs"
+  fi
+  echo "Building with ${CARGO_BUILD_JOBS} cargo jobs ($(nproc) CPUs, $(awk '/^MemTotal:/ {printf "%.0f GiB", $2 / 1048576}' /proc/meminfo 2>/dev/null) memory)."
+
+  # Rust: the pinned toolchain rust-toolchain.toml names, never the box's own
+  # (a rustup proxy there would download one unpinned, and might lack the
+  # components). A checkout without one builds with the box's own cargo.
+  channel=$(awk -F '"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2; exit }' rust-toolchain.toml 2>/dev/null)
+  if [[ -n "$channel" ]]; then
+    install_pinned "rust-${channel}" "$HOME/.local/rust/${channel}" install_rust_component || return 1
+    export PATH="$HOME/.local/rust/${channel}/bin:$PATH"
+    rustc --version 2>/dev/null | grep -q "^rustc ${channel} " && cargo clippy --version >/dev/null 2>&1 \
+      && cargo fmt --version >/dev/null 2>&1 \
+      || { echo "✗ the pinned Rust ${channel} in $HOME/.local/rust/${channel} lacks rustc, clippy or rustfmt"; return 1; }
+  fi
+  rustc --version >/dev/null 2>&1 && cargo --version >/dev/null 2>&1 \
+    || { echo "✗ no Rust toolchain (rustc and cargo) to build with"; return 1; }
+  echo "Rust: $(rustc --version)"
+
+  # The C toolchain, libraries and headers CI installs (.github/actions/setup-cc),
+  # those the box lacks unpacked under $native.
+  pkgs=$(sed -n 's/.*sudo apt-get install -y \(.*\)$/\1/p' .github/actions/setup-cc/action.yml 2>/dev/null | head -n 1)
+  [[ -n "$pkgs" ]] || { echo "✗ could not read the Linux packages from .github/actions/setup-cc/action.yml"; return 1; }
+  # Each one the box has installed, or pinned: a package neither is an error
+  # here, not a build failure blamed on the branch.
+  for pkg in $pkgs; do
+    [[ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" != "install ok installed" ]] || continue
+    missing=1
+    pins_of deb-native 2>/dev/null | awk -v p="$pkg" '$2 == p {f=1} END {exit !f}' || uncovered+=" $pkg"
+  done
+  # The box's own C compiler and setup-cc packages, by version: an image
+  # updated in place is a change in the build's inputs.
+  {
+    echo "cc: $(gcc --version 2>/dev/null | head -n 1)"
+    for pkg in $pkgs; do
+      echo "setup-cc package ${pkg}: $(dpkg-query -W -f='${Status} ${Version}' "$pkg" 2>/dev/null)"
+    done
+  } >>"$state/provisioned"
+  [[ -z "$uncovered" ]] \
+    || { echo "✗ setup-cc installs${uncovered}, which the box lacks and pins() does not pin (it pins for '${DEB_NATIVE_FOR}') — regenerate the deb-native pins in scripts/signoff-amber"; return 1; }
+  if (( missing )); then
+    [[ -e "${native}/.pinned" ]] || echo "Unpacking the pinned build packages into ${native}…"
+    install_pinned deb-native "$native" install_deb relocate_debs || return 1
+    multiarch=$(gcc -print-multiarch 2>/dev/null)
+    [[ -n "$multiarch" ]] || multiarch="$(uname -m)-linux-gnu"
+    local libs="${native}/usr/lib/${multiarch}:${native}/lib/${multiarch}:${native}/usr/lib"
+    export PATH="${native}/usr/bin:$PATH"
+    # The linker finds the libraries through LIBRARY_PATH, the test binaries
+    # through LD_LIBRARY_PATH, compilers the headers through the
+    # *_INCLUDE_PATH variables (gcc and clang, bindgen's libclang among them),
+    # and build scripts the rest through pkg-config and cmake's prefix path.
+    # Those variables, unlike CPATH, make the headers system directories, as
+    # /usr/include is on CI: a build script's `-I` for one of them (libz-sys
+    # passes pkg-config's include dir on) is then ignored, so a vendored
+    # library's own headers still come first. With CPATH, libssh2 compiled
+    # libssl-dev's OpenSSL 3.0 headers against openssl-src's configuration.
+    local include="${native}/usr/include/${multiarch}:${native}/usr/include"
+    export LIBRARY_PATH="${libs}${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    export LD_LIBRARY_PATH="${libs}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export C_INCLUDE_PATH="${include}${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
+    export CPLUS_INCLUDE_PATH="${include}${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+    export OBJC_INCLUDE_PATH="${include}${OBJC_INCLUDE_PATH:+:$OBJC_INCLUDE_PATH}"
+    # cc-rs does not track these variables, so how the headers are found is
+    # a build input: a C object compiled another way is not reused.
+    echo "native headers: system include path ${include}" >>"$state/provisioned"
+    export PKG_CONFIG_PATH="${native}/usr/lib/${multiarch}/pkgconfig:${native}/usr/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    export CMAKE_PREFIX_PATH="${native}/usr${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+    local llvm
+    llvm=$(ls -d "$native"/usr/lib/llvm-*/lib 2>/dev/null | sort -V | tail -n 1)
+    [[ -z "$llvm" ]] || export LIBCLANG_PATH="$llvm"
+  fi
+
+  # protoc, with its well-known types: the box's own only at the pinned
+  # version, so generated code matches CI's.
+  local protoc_version=36.2
+  if ! protoc --version 2>/dev/null | grep -qx "libprotoc ${protoc_version}"; then
+    install_pinned "protoc-${protoc_version}" "$HOME/.local/protoc/${protoc_version}" install_zip || return 1
+    chmod +x "$HOME/.local/protoc/${protoc_version}/bin/protoc" \
+      && export PATH="$HOME/.local/protoc/${protoc_version}/bin:$PATH" || return 1
+  fi
+  PROTOC=$(command -v protoc) && export PROTOC
+  echo "protoc: ${PROTOC} $(protoc --version 2>/dev/null)" >>"$state/provisioned"
+  protoc --version 2>/dev/null | grep -qx "libprotoc ${protoc_version}" \
+    || { echo "✗ protoc ${protoc_version} is not runnable"; return 1; }
+  echo "protoc: $(protoc --version)"
+
+  # cargo-nextest, at the version CI installs (.github/actions/setup-nextest).
+  local want_nextest
+  want_nextest=$(sed -n 's#.*get\.nexte\.st/\([0-9][0-9.]*\)/linux.*#\1#p' \
+    .github/actions/setup-nextest/action.yml 2>/dev/null | head -n 1)
+  [[ -n "$want_nextest" ]] || { echo "✗ could not read the nextest version from .github/actions/setup-nextest/action.yml"; return 1; }
+  if ! cargo nextest --version 2>/dev/null | grep -q " ${want_nextest}\b"; then
+    install_pinned "nextest-${want_nextest}" "$HOME/.local/nextest/${want_nextest}" install_tarball || return 1
+    export PATH="$HOME/.local/nextest/${want_nextest}:$PATH"
+  fi
+  cargo nextest --version 2>/dev/null | grep -q " ${want_nextest}\b" \
+    || { echo "✗ cargo-nextest ${want_nextest} is not runnable"; return 1; }
 }
 
 # The helper that keeps target/ within the disk, by cargo unit. A unit is
@@ -915,7 +1245,10 @@ keep_target_within_disk() {
   # and a cold gate leaves a 72 GiB target/ with ~41 GiB free.
   local margin=20 cold=85
   upkeep_script >"$upkeep" || return 1
-  { rustc -vV && python3 "$upkeep" build-inputs; } >"$state/build-inputs.now" 2>&1 \
+  # The provisioned tools and libraries too (provision_tools): a native
+  # library, header or generator that changed under an unchanged rustc must
+  # not leave cargo reusing what was built against the old one.
+  { rustc -vV && python3 "$upkeep" build-inputs && cat "$state/provisioned"; } >"$state/build-inputs.now" 2>&1 \
     || { echo "✗ could not read the toolchain and cargo profiles: $(tail -n 1 "$state/build-inputs.now")"; return 1; }
   # Each package's features as the gate resolves them: a feature change re-keys
   # units as a version change does, and Cargo.lock does not show it. Not known
@@ -945,12 +1278,12 @@ keep_target_within_disk() {
       fi
     fi
     if [[ -f "$state/build-inputs.built" ]] && ! cmp -s "$state/build-inputs.built" "$state/build-inputs.now"; then
-      reason="the toolchain, a cargo profile or the cargo config changed"
+      reason="the toolchain, the provisioned build tools, a cargo profile or the cargo config changed"
     fi
     if (( unfinished )); then
       [[ ! -f "$state/lock.building" ]] || old+=("$state/lock.building" "$(features_file building)")
       if [[ -f "$state/build-inputs.building" ]] && ! cmp -s "$state/build-inputs.building" "$state/build-inputs.now"; then
-        reason="the toolchain, a cargo profile or the cargo config changed"
+        reason="the toolchain, the provisioned build tools, a cargo profile or the cargo config changed"
       fi
     fi
     if [[ -n "$reason" ]]; then
@@ -1020,9 +1353,10 @@ run() {
   unset ANTHROPIC_API_KEY ANTHROPIC_BASE_URL
 
   # Nothing here needs root: some Amber services run commands with "no new
-  # privileges", so sudo cannot work at all.
+  # privileges", so sudo cannot work at all. The Rust and C build tools the box
+  # lacks are provisioned after the checkout (provision_tools).
   local tool
-  for tool in git flock make cargo rustc python3 curl tar getent apt-get dpkg cmp; do
+  for tool in git flock make gcc python3 curl tar xz sha256sum getent dpkg dpkg-query cmp; do
     command -v "$tool" >/dev/null || { echo "✗ the box has no ${tool}"; return 1; }
   done
 
@@ -1103,43 +1437,9 @@ run() {
     return 1
   fi
 
+  # The tools first: the target/ upkeep runs rustc and cargo.
+  provision_tools || return 1
   keep_target_within_disk "$unfinished" || return 1
-
-  # cargo-nextest, at the version CI installs (.github/actions/setup-nextest).
-  # Provisioned here, before verify starts: a missing tool must end the run with
-  # no verdict, never as a `failure` posted on the commit.
-  export PATH="$HOME/.local/bin:$PATH"
-  local want_nextest
-  want_nextest=$(sed -n 's#.*get\.nexte\.st/\([0-9][0-9.]*\)/linux.*#\1#p' \
-    .github/actions/setup-nextest/action.yml 2>/dev/null | head -n 1)
-  if ! cargo nextest --version 2>/dev/null | grep -q " ${want_nextest:-x}\b"; then
-    [[ -n "$want_nextest" ]] || { echo "✗ could not read the nextest version from .github/actions/setup-nextest/action.yml"; return 1; }
-    echo "Installing cargo-nextest ${want_nextest}…"
-    mkdir -p "$HOME/.local/bin"
-    curl -fLsS "https://get.nexte.st/${want_nextest}/linux" | tar zxf - -C "$HOME/.local/bin" \
-      || { echo "✗ could not install cargo-nextest ${want_nextest}"; return 1; }
-  fi
-  echo "$(cargo nextest --version 2>/dev/null | head -n 1)" | grep -q . \
-    || { echo "✗ cargo-nextest is not runnable"; return 1; }
-
-  # The ODBC connector links libodbc (spiced's integration test binary needs
-  # it), and the box image has none. The packages the Linux CI build installs
-  # (.github/actions/build-release-binaries), unpacked under $HOME instead of
-  # installed, since there is no root: the linker finds them through
-  # LIBRARY_PATH, and the test binaries through LD_LIBRARY_PATH.
-  if ! ldconfig -p 2>/dev/null | grep -q 'libodbc\.so '; then
-    local odbc="$HOME/.local/odbc" odbc_lib
-    odbc_lib="$odbc/usr/lib/$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)"
-    if [[ ! -e "$odbc_lib/libodbc.so" || ! -e "$odbc_lib/libltdl.so.7" ]]; then
-      echo "Unpacking unixodbc into ${odbc}…"
-      unpack_debs "$odbc" libodbc2 unixodbc-dev libltdl7 \
-        || { echo "✗ could not download unixodbc (needed to link the ODBC connector)"; return 1; }
-    fi
-    [[ -e "$odbc_lib/libodbc.so" && -e "$odbc_lib/libltdl.so.7" ]] \
-      || { echo "✗ libodbc.so is not in ${odbc_lib} after unpacking"; return 1; }
-    export LIBRARY_PATH="${odbc_lib}${LIBRARY_PATH:+:$LIBRARY_PATH}"
-    export LD_LIBRARY_PATH="${odbc_lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  fi
 
   # Unit tests reach their local servers as `localhost.` (the fully qualified
   # name). macOS and systemd-resolved answer it with loopback; in the box the
@@ -1154,11 +1454,17 @@ run() {
   local -a wrap=()
   if ! getent ahosts localhost. >/dev/null 2>&1; then
     local nss="$HOME/.local/nsswrap" nss_lib hosts="$state/hosts"
-    nss_lib=$(find "$nss" -name 'libnss_wrapper.so' 2>/dev/null | head -n 1)
+    # The box's own when it has the package installed, else the pinned one.
+    # Not a build input (it changes no build output, only how the tests
+    # resolve names), so its record, added after the target/ upkeep read
+    # $state/provisioned, never clears target/.
+    nss_lib=$(dpkg-query -L libnss-wrapper 2>/dev/null | grep '/libnss_wrapper\.so$' | head -n 1)
     if [[ -z "$nss_lib" ]]; then
-      unpack_debs "$nss" libnss-wrapper || { echo "✗ could not download nss_wrapper (needed to resolve localhost.)"; return 1; }
+      install_pinned deb-nss "$nss" install_deb relocate_debs \
+        || { echo "✗ could not install nss_wrapper (needed to resolve localhost.)"; return 1; }
       nss_lib=$(find "$nss" -name 'libnss_wrapper.so' | head -n 1)
     fi
+    [[ -n "$nss_lib" ]] || { echo "✗ no libnss_wrapper.so in ${nss}"; return 1; }
     { cat /etc/hosts; printf '127.0.0.1 localhost.\n::1 localhost.\n'; } >"$hosts" || return 1
     wrap=(env "LD_PRELOAD=${nss_lib}" "NSS_WRAPPER_HOSTS=${hosts}")
     "${wrap[@]}" getent ahosts localhost. >/dev/null 2>&1 \
@@ -1464,6 +1770,8 @@ cmd_run() {
       *) fail "unknown option: $1 (see: scripts/signoff-amber --help)" ;;
     esac
   done
+  [[ -z "${SIGNOFF_AMBER_CARGO_JOBS:-}" || "$SIGNOFF_AMBER_CARGO_JOBS" =~ ^[1-9][0-9]*$ ]] \
+    || fail "SIGNOFF_AMBER_CARGO_JOBS must be a positive whole number, not '${SIGNOFF_AMBER_CARGO_JOBS}'"
 
   command -v jq >/dev/null || fail "jq not found — install it (brew install jq)"
   command -v gh >/dev/null || fail "GitHub CLI (gh) not found — the status is posted from this machine"
@@ -1523,8 +1831,12 @@ cmd_run() {
     fail "could not copy the runner into box ${box}${free:+ (${free} GiB free)}"
   fi
 
+  # The caller's cargo job count, when set, replaces the box's own (one job
+  # per 4 GiB of memory; see provision_tools).
+  local jobs_env=()
+  [[ -z "${SIGNOFF_AMBER_CARGO_JOBS:-}" ]] || jobs_env=(--env "SIGNOFF_AMBER_CARGO_JOBS=${SIGNOFF_AMBER_CARGO_JOBS}")
   answer=$(amber_json box exec "$box" --detach --timeout $((TIMEOUT_MINUTES * 60)) \
-    --env "SIGNOFF_ACTOR=${actor}" --env "SIGNOFF_AMBER_NO_WAIT=${SIGNOFF_AMBER_NO_WAIT}" -- \
+    --env "SIGNOFF_ACTOR=${actor}" --env "SIGNOFF_AMBER_NO_WAIT=${SIGNOFF_AMBER_NO_WAIT}" ${jobs_env[@]+"${jobs_env[@]}"} -- \
     bash "$box_runner" "$id" "$url" "$branch" "$sha" "$skip") || true
   [[ "$(jq -r '.ok' <<<"$answer")" == "true" ]] \
     || fail "could not start the run in ${box}: $(jq -r '.error.message' <<<"$answer")"

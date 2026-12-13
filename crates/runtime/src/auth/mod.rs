@@ -28,6 +28,7 @@ use tokio::sync::RwLock;
 
 mod anonymous;
 pub mod no_auth;
+pub mod write_access;
 
 #[derive(Debug, Snafu)]
 pub enum Error {

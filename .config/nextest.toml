@@ -226,7 +226,7 @@ test-group = 'local-llm-tests'
 # minutes instead of 6. `.github/scripts/check_nextest_config.py` holds this to
 # the baseline.
 [[profile.default.overrides]]
-filter = '(binary_id(=runtime::integration_models) & test(=models::hf::nsql::huggingface_test_nsql))'
+filter = '(binary_id(=runtime-http::integration_models) & test(=models::hf::nsql::huggingface_test_nsql))'
 slow-timeout = { period = "120s", terminate-after = 16 }
 
 [[profile.default.overrides]]
@@ -284,7 +284,7 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 # ceiling. See `.github/scripts/check_nextest_config.py`, which holds these
 # modules' baselines and fails if the ceiling stops clearing it.
 [[profile.default.overrides]]
-filter = '(binary_id(=cayenne::integration) & test(/^result_correctness_vs_duckdb_test::/)) | (binary_id(=cayenne::integration) & test(/^result_correctness_standalone_engines_test::/)) | (binary_id(=cayenne::integration) & test(/^result_correctness_vs_sqlite_test::/)) | (binary_id(=runtime::integration) & test(/^result_correctness::/))'
+filter = '(binary_id(=cayenne::integration) & test(/^result_correctness_vs_duckdb_test::/)) | (binary_id(=cayenne::integration) & test(/^result_correctness_standalone_engines_test::/)) | (binary_id(=cayenne::integration) & test(/^result_correctness_vs_sqlite_test::/)) | (binary_id(=runtime-http::integration) & test(/^result_correctness::/))'
 test-group = "result-correctness"
 retries = 0
 slow-timeout = { period = "120s", terminate-after = 12 }
