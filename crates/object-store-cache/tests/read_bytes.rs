@@ -14,19 +14,21 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! The bytes each read asked for, by where they were served from: blocks
-//! resident on the cache's disk (warm) or the object store (cold). Every
-//! requested byte of a read through the blocks is counted once, split block
-//! by block, and reads the cache never holds add nothing.
+//! The bytes each read of a cacheable path returned, by where they were
+//! served from: blocks resident on the cache's disk (warm) or the object
+//! store (cold). Every byte is counted once, split block by block; a read
+//! passed to the store is cold; HEAD requests and reads of paths the cache
+//! never holds add nothing.
 
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use futures::StreamExt;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutPayload};
 use object_store_cache::testing::{self, BlockStore, SlabStore, Tuning};
 use object_store_cache::{Cacheable, NodeCache, NodeCacheStats};
 use tokio::sync::Notify;
@@ -318,4 +320,180 @@ async fn lookup_timeout_counts_the_store_read_as_cold() {
     );
     assert_eq!(rig.store.gets() - gets, 1, "served from the store");
     assert_read_bytes(&before, &after, 0, 10, 10);
+}
+
+/// A suffix read of an object whose size the cache does not know goes to
+/// the store: the suffix is cold.
+#[tokio::test]
+async fn suffix_read_of_an_object_of_unknown_size_is_cold() {
+    let rig = Rig::plain(2 * MIB).await;
+    let before = rig.cache.stats();
+
+    let got = rig
+        .cached
+        .get_opts(
+            &Path::from(PATH),
+            GetOptions {
+                range: Some(GetRange::Suffix(5_000)),
+                ..GetOptions::default()
+            },
+        )
+        .await
+        .expect("suffix read")
+        .bytes()
+        .await
+        .expect("bytes");
+    assert_same(
+        &got,
+        &slice(&rig.object, 2 * MIB - 5_000..2 * MIB),
+        "suffix",
+    );
+
+    let after = rig.cache.stats();
+    assert_eq!(after.bypass_reads - before.bypass_reads, 1, "{after:?}");
+    assert_read_bytes(&before, &after, 0, 5_000, 5_000);
+}
+
+/// A conditional read goes to the store even when its blocks are resident:
+/// cold. A HEAD of the same path adds nothing.
+#[tokio::test]
+async fn conditional_read_is_cold_and_head_adds_nothing() {
+    let rig = Rig::plain(2 * MIB).await;
+    let p = Path::from(PATH);
+    rig.seed(0..2 * MIB).await;
+    let e_tag = rig.store.inner.head(&p).await.expect("head").e_tag;
+    let before = rig.cache.stats();
+
+    let got = rig
+        .cached
+        .get_opts(
+            &p,
+            GetOptions {
+                if_match: e_tag,
+                range: Some(GetRange::Bounded(MIB - 50..MIB + 50)),
+                ..GetOptions::default()
+            },
+        )
+        .await
+        .expect("conditional read")
+        .bytes()
+        .await
+        .expect("bytes");
+    assert_same(&got, &slice(&rig.object, MIB - 50..MIB + 50), "conditional");
+    let head = rig.cached.head(&p).await.expect("head");
+    assert_eq!(head.size, 2 * MIB);
+
+    let after = rig.cache.stats();
+    assert_eq!(
+        after.bypass_reads - before.bypass_reads,
+        2,
+        "the conditional read and the HEAD: {after:?}"
+    );
+    assert_read_bytes(&before, &after, 0, 100, 100);
+}
+
+/// Once the cache is off for the namespace (an eviction could not be made
+/// durable), reads of resident objects go to the store: cold.
+#[tokio::test]
+async fn read_in_a_namespace_the_cache_is_off_for_is_cold() {
+    let rig = Rig::plain(2 * MIB).await;
+    rig.seed(0..2 * MIB).await;
+    let other = Path::from("d/b.vortex");
+    rig.cached
+        .put(&other, PutPayload::from_static(b"other"))
+        .await
+        .expect("put");
+    rig.disk.fail_remove.store(true, Ordering::SeqCst);
+    rig.cached.delete(&other).await.expect("delete forwarded");
+    assert_eq!(rig.cache.disabled().len(), 1, "the namespace is off");
+    let gets = rig.store.gets();
+    let before = rig.cache.stats();
+
+    rig.read(10..MIB + 10, "read with the cache off").await;
+
+    let after = rig.cache.stats();
+    assert_eq!(rig.store.gets() - gets, 1, "served from the store");
+    assert_eq!(after.bypass_reads - before.bypass_reads, 1, "{after:?}");
+    assert_read_bytes(&before, &after, 0, MIB, MIB);
+}
+
+/// `get_ranges` with a range past the end goes to the store, which returns
+/// what there is. Of an object of unknown size, the first range is read
+/// through the cache first, to learn the size, and then dropped: only the
+/// store's answer is counted, once.
+async fn ranges_past_the_end_count_the_store_answer_once(size_known: bool) {
+    let rig = Rig::plain(2 * MIB).await;
+    let p = Path::from(PATH);
+    if size_known {
+        rig.seed(0..2 * MIB).await;
+    }
+    let ranges = [0..1_000, 2 * MIB - 10..2 * MIB + 10];
+    let want = rig
+        .store
+        .inner
+        .get_ranges(&p, &ranges)
+        .await
+        .expect("store answer");
+    let gets = rig.store.gets();
+    let before = rig.cache.stats();
+
+    let got = rig
+        .cached
+        .get_ranges(&p, &ranges)
+        .await
+        .expect("get_ranges");
+    assert_eq!(got, want, "the store's answer");
+
+    let after = rig.cache.stats();
+    let probed = u64::from(!size_known);
+    assert_eq!(rig.store.gets() - gets, 1 + probed, "{after:?}");
+    assert_eq!(after.bypass_reads - before.bypass_reads, 1, "{after:?}");
+    assert_read_bytes(&before, &after, 0, 1_010, 1_010);
+}
+
+#[tokio::test]
+async fn ranges_past_the_end_count_the_store_answer_once_size_unknown() {
+    ranges_past_the_end_count_the_store_answer_once(false).await;
+}
+
+#[tokio::test]
+async fn ranges_past_the_end_count_the_store_answer_once_size_known() {
+    ranges_past_the_end_count_the_store_answer_once(true).await;
+}
+
+/// A stream whose object's blocks are evicted after its first chunk reads
+/// the rest from the store: the first chunk is warm, the rest cold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_evicted_after_its_first_chunk_reads_the_rest_cold() {
+    let tuning = Tuning {
+        block_bytes: MIB,
+        max_get_bytes: MIB,
+        ..Tuning::default()
+    };
+    let rig = Rig::new(4 * MIB, tuning, Duration::ZERO).await;
+    let p = Path::from(PATH);
+    rig.seed(0..4 * MIB).await;
+    let before = rig.cache.stats();
+
+    let mut stream = rig.cached.get(&p).await.expect("get").into_stream();
+    let mut got = BytesMut::new();
+    got.extend_from_slice(&stream.next().await.expect("first chunk").expect("bytes"));
+    assert_eq!(got.len() as u64, MIB, "the first chunk is one block");
+    let removed = rig
+        .cache
+        .evict_unreferenced("s3://bucket/", &Path::from("d"), |_| false)
+        .await;
+    assert_eq!(removed, 4 * MIB, "the streamed object's blocks are removed");
+    while let Some(part) = stream.next().await {
+        got.extend_from_slice(&part.expect("rest"));
+    }
+    assert_same(&got.freeze(), &rig.object, "the whole object");
+
+    let after = rig.cache.stats();
+    assert_eq!(
+        after.bypass_reads - before.bypass_reads,
+        3,
+        "the last 3 chunks read the store: {after:?}"
+    );
+    assert_read_bytes(&before, &after, MIB, 3 * MIB, 4 * MIB);
 }

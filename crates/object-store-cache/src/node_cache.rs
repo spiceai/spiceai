@@ -311,10 +311,12 @@ pub struct NodeCacheStats {
     /// Of `accesses`, blocks served without this read fetching them: from
     /// resident blocks, or from a fetch another read had in flight.
     pub hits: u64,
-    /// Bytes reads asked for that blocks resident on this disk served.
+    /// Bytes reads of cacheable paths returned from blocks resident on this
+    /// disk.
     pub warm_read_bytes: u64,
-    /// Bytes reads asked for that came from the object store: fetched by the
-    /// read, taken from another read's fetch in flight, or read directly.
+    /// Bytes reads of cacheable paths returned from the object store: fetched
+    /// by the read, taken from another read's fetch in flight, read directly,
+    /// or passed to the store (a bypass). HEAD requests add nothing.
     pub cold_read_bytes: u64,
     /// Block bytes reads fetched from object stores to fill the cache.
     pub fetched_bytes_query: u64,
@@ -1123,6 +1125,9 @@ pub(crate) struct Served {
     pub parts: Vec<Bytes>,
     pub fetched_meta: Option<Arc<StoredMeta>>,
     pub version: Pin,
+    /// Bytes of `parts` read from resident blocks; the rest came from the
+    /// object store.
+    pub warm: u64,
 }
 
 /// Blocks by their position in a read.
@@ -1723,12 +1728,19 @@ impl NodeCache {
         add(&self.core.counters.bypass_reads, 1);
     }
 
-    /// Counts the `requested` bytes of a served read: `warm` of them from
-    /// resident blocks, the rest from the object store.
-    fn count_read_bytes(&self, requested: u64, warm: u64) {
-        debug_assert!(warm <= requested, "{warm} warm of {requested} bytes read");
+    /// Counts the `parts` of a read as handed to its caller: `warm` of their
+    /// bytes from resident blocks, the rest from the object store.
+    pub(crate) fn count_served(&self, parts: &[Bytes], warm: u64) {
+        let bytes: u64 = parts.iter().map(|p| p.len() as u64).sum();
+        debug_assert!(warm <= bytes, "{warm} warm of {bytes} bytes read");
         add(&self.core.counters.warm_read_bytes, warm);
-        add(&self.core.counters.cold_read_bytes, requested - warm);
+        add(&self.core.counters.cold_read_bytes, bytes - warm);
+    }
+
+    /// Counts `bytes` a read of a path the cache can hold got from the object
+    /// store without going through its blocks.
+    pub(crate) fn count_passed(&self, bytes: u64) {
+        add(&self.core.counters.cold_read_bytes, bytes);
     }
 
     /// Starts a write of `location` of `ns` through the wrapper: holds the
@@ -1866,6 +1878,7 @@ impl NodeCache {
             parts: vec![bytes],
             fetched_meta: Some(Arc::new(meta)),
             version,
+            warm: 0,
         })
     }
 
@@ -2016,11 +2029,11 @@ impl NodeCache {
                 })
             })
             .collect::<Result<Vec<Bytes>, ReadError>>()?;
-        self.count_read_bytes(range.end - range.start, warm);
         Ok(Served {
             parts,
             fetched_meta,
             version,
+            warm,
         })
     }
 
@@ -2184,11 +2197,11 @@ impl NodeCache {
             });
         }
         self.check_resident(ctx, &mut version)?;
-        self.count_read_bytes(end - range.start, warm);
         Ok(Served {
             parts,
             fetched_meta,
             version,
+            warm,
         })
     }
 

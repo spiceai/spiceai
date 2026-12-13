@@ -109,6 +109,39 @@ impl Outcome {
             _ => 0,
         }
     }
+
+    /// Bytes the read returned: none when it failed.
+    fn returned_bytes(&self) -> u64 {
+        match self {
+            Outcome::Bytes(parts, _) => parts.iter().map(|p| p.len() as u64).sum(),
+            Outcome::Error(_) => 0,
+        }
+    }
+}
+
+/// The read bytes counted between `before` and `after`, for a read that
+/// returned `want`: warm and cold together are every byte it returned, and
+/// none is cold when `warm_only`, unless the read was passed to the store.
+/// True when the read was passed to the store and returned bytes.
+fn check_read_bytes(
+    before: &NodeCacheStats,
+    after: &NodeCacheStats,
+    want: &Outcome,
+    warm_only: bool,
+    what: &str,
+) -> bool {
+    let warm = after.warm_read_bytes - before.warm_read_bytes;
+    let cold = after.cold_read_bytes - before.cold_read_bytes;
+    assert_eq!(
+        warm + cold,
+        want.returned_bytes(),
+        "{what}: every returned byte is counted once"
+    );
+    let passed = after.bypass_reads > before.bypass_reads;
+    if warm_only && !passed {
+        assert_eq!(cold, 0, "{what}: a resident read is warm");
+    }
+    passed && want.returned_bytes() > 0
 }
 
 async fn run_op(store: &dyn ObjectStore, path: &Path, op: &Op) -> Outcome {
@@ -246,15 +279,14 @@ async fn ranges_match_inner_store() {
         .collect();
 
     let mut store_reads_per_pass = 0u64;
-    // Bytes the ops ask for that the cache serves: all but reads with nothing
-    // to serve and `get_ranges` with a range past the end, which bypass.
-    let mut cached_bytes_per_pass = 0u64;
+    let mut passed_reads = 0;
     let mut before = NodeCacheStats::default();
     for pass in 0..2 {
         let gets_before: u64 = stores.iter().map(|s| s.gets()).sum();
         for (n, (s, o, op)) in ops.iter().enumerate() {
             let path = &objects[*o].0;
             let want = run_op(&stores[*s].inner, path, op).await;
+            let read_before = cache.stats();
             let got = run_op(cached[*s].as_ref(), path, op).await;
             assert!(
                 got == want,
@@ -263,11 +295,16 @@ async fn ranges_match_inner_store() {
                 summarize(&got),
                 summarize(&want)
             );
+            // The second pass finds every block resident.
+            passed_reads += usize::from(check_read_bytes(
+                &read_before,
+                &cache.stats(),
+                &want,
+                pass == 1,
+                &format!("seed {seed} pass {pass} op {n}: {op:?}"),
+            ));
             if pass == 0 {
                 store_reads_per_pass += store_reads(op, objects[*o].1, &want);
-                if !matches!(op, Op::Ranges(rs) if rs.iter().any(|r| r.end > objects[*o].1)) {
-                    cached_bytes_per_pass += want.served_bytes();
-                }
             }
         }
         cache.wait_idle().await;
@@ -307,14 +344,6 @@ async fn ranges_match_inner_store() {
                 stats.accesses - before.accesses,
                 "seed {seed}: every block read through the cache is a hit"
             );
-            assert_eq!(
-                (
-                    stats.warm_read_bytes - before.warm_read_bytes,
-                    stats.cold_read_bytes - before.cold_read_bytes
-                ),
-                (cached_bytes_per_pass, 0),
-                "seed {seed}: every requested byte is counted once, as warm"
-            );
             let gets_after: u64 = stores.iter().map(|s| s.gets()).sum();
             assert_eq!(
                 gets_after - gets_before,
@@ -325,6 +354,8 @@ async fn ranges_match_inner_store() {
         before = stats;
     }
     assert!(before.hits > 0);
+    eprintln!("seed {seed}: {passed_reads} reads passed to the store returned bytes");
+    assert!(passed_reads > 0, "seed {seed}: no read passed to the store");
 }
 
 /// Every read of a cold object (no size known, so the read learns it from
@@ -350,7 +381,7 @@ async fn cold_reads_match_inner_store() {
     );
     let sizes = [0, 1, MIB - 1, MIB, MIB + 1, 2 * MIB, 3 * MIB - 1];
     let mut served = 0;
-    let mut counted_reads = 0;
+    let mut passed_reads = 0;
     for n in 0..400u64 {
         let size = match rng.below(2) {
             0 => sizes[usize::try_from(rng.below(sizes.len() as u64)).expect("index")],
@@ -369,27 +400,13 @@ async fn cold_reads_match_inner_store() {
                 summarize(&got),
                 summarize(&want)
             );
-            let after = cache.stats();
-            let (warm, cold) = (
-                after.warm_read_bytes - before.warm_read_bytes,
-                after.cold_read_bytes - before.cold_read_bytes,
-            );
-            // A read passed to the store (a suffix of an object of unknown
-            // size, nothing to serve, a range past the end) is not counted.
-            if after.bypass_reads == before.bypass_reads {
-                assert_eq!(
-                    warm + cold,
-                    want.served_bytes(),
-                    "seed {seed} op {n} ({read}): {op:?}: every requested byte is counted once"
-                );
-                if read == "resident" {
-                    assert_eq!(
-                        cold, 0,
-                        "seed {seed} op {n}: {op:?}: a resident read is warm"
-                    );
-                }
-                counted_reads += 1;
-            }
+            passed_reads += usize::from(check_read_bytes(
+                &before,
+                &cache.stats(),
+                &want,
+                read == "resident",
+                &format!("seed {seed} op {n} ({read}): {op:?}"),
+            ));
             cache.wait_idle().await;
         }
         served += want.served_bytes();
@@ -400,11 +417,8 @@ async fn cold_reads_match_inner_store() {
         served > 0 && stats.hits > 0,
         "seed {seed}: nothing served: {stats:?}"
     );
-    eprintln!("{counted_reads} of 800 reads checked for their read bytes");
-    assert!(
-        counted_reads > 400,
-        "seed {seed}: {counted_reads} reads checked"
-    );
+    eprintln!("seed {seed}: {passed_reads} reads passed to the store returned bytes");
+    assert!(passed_reads > 0, "seed {seed}: no read passed to the store");
     assert_eq!(
         (stats.read_errors, stats.fill_errors, stats.evict_errors),
         (0, 0, 0),

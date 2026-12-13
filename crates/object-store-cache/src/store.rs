@@ -321,6 +321,7 @@ impl CachedObjectStore {
         let Served {
             parts,
             fetched_meta,
+            warm,
             ..
         } = served;
         let stored = record.filter(|r| r.size == Some(size));
@@ -354,6 +355,9 @@ impl CachedObjectStore {
         if !self.cache.is_current(&read.stamp) {
             return self.pass(location, options).await;
         }
+        // Counted as handed out: a read the checks above sent to the store is
+        // counted there instead, once.
+        self.cache.count_served(&parts, warm);
         let rest = Remaining {
             read: Arc::new(read),
             next: first,
@@ -422,20 +426,39 @@ impl CachedObjectStore {
         if !self.cache.is_current(&read.stamp) {
             return self.pass_ranges(location, ranges).await;
         }
+        for s in &served {
+            self.cache.count_served(&s.parts, s.warm);
+        }
         Ok(served.into_iter().map(|s| concat(s.parts)).collect())
     }
 
     /// Passes a read to the store, its bytes streamed from the store and
-    /// none admitted, counted as a bypass.
+    /// none admitted, counted as a bypass. The bytes of a cacheable path are
+    /// counted as read from the store once it answers, by the range it
+    /// reports. Every caller passes a read before handing out any of its
+    /// bytes, so a read is counted here or as served, never both.
     async fn pass(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         self.cache.count_bypass();
-        self.inner.get_opts(location, options).await
+        let result = self.inner.get_opts(location, options).await;
+        if let Ok(got) = &result
+            && (self.cacheable)(location)
+        {
+            self.cache.count_passed(got.range.end - got.range.start);
+        }
+        result
     }
 
     /// [`CachedObjectStore::pass`] for `get_ranges`.
     async fn pass_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         self.cache.count_bypass();
-        self.inner.get_ranges(location, ranges).await
+        let result = self.inner.get_ranges(location, ranges).await;
+        if let Ok(got) = &result
+            && (self.cacheable)(location)
+        {
+            self.cache
+                .count_passed(got.iter().map(|b| b.len() as u64).sum());
+        }
+        result
     }
 
     /// A read of `location` pinned to `pin`, of the size it names (none
@@ -629,7 +652,10 @@ impl Remaining {
                 };
                 *failed = read.is_err();
                 futures::future::ready(Some(match read {
-                    Ok(served) => Ok(served.parts),
+                    Ok(served) => {
+                        checked.cache.count_served(&served.parts, served.warm);
+                        Ok(served.parts)
+                    }
                     Err(ReadError::Store(e)) => Err(e),
                     Err(ReadError::Changed) => Err(changed_error(&path)),
                 }))
