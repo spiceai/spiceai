@@ -62,24 +62,47 @@ pub(crate) fn install(
             storage_limit: storage_limit.clone().unwrap_or(None),
         },
     );
-    if let Some(warning) = storage_limit_warning(&storage_limit, &decision) {
-        tracing::warn!(target: "runtime::builder", "{warning}");
-    }
-    register_disk_cache_decision(decision);
+    register_disk_cache_decision(decision, storage_limit.err());
 }
 
-/// The WARN line for a declared storage limit that is not a number of bytes,
-/// where the warm tier is to be opened: it is sized as if none were declared.
-fn storage_limit_warning(
-    storage_limit: &Result<Option<u64>, String>,
-    decision: &DiskCacheDecision,
-) -> Option<String> {
-    match (storage_limit, decision) {
-        (Err(value), DiskCacheDecision::Open { .. }) => Some(format!(
-            "`{EPHEMERAL_STORAGE_LIMIT_ENV}` is '{value}', not a number of bytes, so the Cayenne warm tier is sized as if no storage limit were declared. Set it to the pod's ephemeral-storage limit in bytes, as the Helm chart does, or unset it. See: {CAYENNE_DOCS}"
-        )),
-        _ => None,
+/// Whether the budget for `mount` comes from a declared storage limit, as
+/// [`budget_for_mount`] decides: in a container, with no size configured, on
+/// the container's root filesystem, a Kubernetes `emptyDir`, or a mount that
+/// is not known.
+fn storage_limit_consulted(
+    budget: DiskCacheBudget,
+    sizing: SizingInputs,
+    mount: Option<&DiskCacheMount>,
+) -> bool {
+    let container = sizing.container;
+    if !container.in_container() || matches!(budget, DiskCacheBudget::Configured(_)) {
+        return false;
     }
+    match mount {
+        None | Some(DiskCacheMount::EmptyDir) => true,
+        Some(DiskCacheMount::Root { fstype }) => {
+            container == ContainerSignal::Runtime || is_container_image_fstype(fstype)
+        }
+        Some(DiskCacheMount::Mounted) => false,
+    }
+}
+
+/// The WARN line for a declared storage limit, `unparsable`, that is not a
+/// number of bytes, where the size rule would have used it: the warm tier is
+/// sized as if none were declared.
+fn storage_limit_ignored_warning(
+    location: &str,
+    unparsable: Option<&str>,
+    budget: DiskCacheBudget,
+    sizing: SizingInputs,
+    mount: Option<&DiskCacheMount>,
+) -> Option<String> {
+    let value = unparsable?;
+    storage_limit_consulted(budget, sizing, mount).then(|| {
+        format!(
+            "The Cayenne warm tier for '{location}' ignores `{EPHEMERAL_STORAGE_LIMIT_ENV}`: '{value}' is not a number of bytes, so the warm tier is sized as if no storage limit were declared. Set it to the pod's ephemeral-storage limit in bytes, as the Helm chart does, or unset it. See: {CAYENNE_DOCS}"
+        )
+    })
 }
 
 /// The storage limit `raw` declares, in bytes: `None` when it is unset, empty
@@ -859,7 +882,12 @@ fn disk_cache_open_budget(
 
 /// Register what the first object-native catalog does about the warm tier,
 /// reporting the WARN lines decided at startup immediately.
-fn register_disk_cache_decision(decision: DiskCacheDecision) {
+/// `unparsable_storage_limit` is a declared storage limit that is not a
+/// number of bytes, which the open reports where it would have been used.
+fn register_disk_cache_decision(
+    decision: DiskCacheDecision,
+    unparsable_storage_limit: Option<String>,
+) {
     let registered = match decision {
         DiskCacheDecision::NotApplicable => true,
         DiskCacheDecision::NotApplicableWarning(warning) => {
@@ -884,7 +912,14 @@ fn register_disk_cache_decision(decision: DiskCacheDecision) {
             budget,
             sizing,
         } => cayenne::disk_cache::register_opener(move || {
-            open_disk_cache(location, dir, dir_configured, budget, sizing)
+            open_disk_cache(
+                location,
+                dir,
+                dir_configured,
+                budget,
+                sizing,
+                unparsable_storage_limit,
+            )
         }),
     };
     if !registered {
@@ -918,6 +953,7 @@ async fn open_disk_cache(
     dir_configured: bool,
     budget: DiskCacheBudget,
     sizing: SizingInputs,
+    unparsable_storage_limit: Option<String>,
 ) {
     if cayenne::disk_cache::process_disk_cache().is_some() {
         // A second runtime in one process keeps the first one's open warm tier.
@@ -950,6 +986,17 @@ async fn open_disk_cache(
             total: None,
         },
     };
+    if matches!(checked.refusal, Ok(None))
+        && let Some(warning) = storage_limit_ignored_warning(
+            &location,
+            unparsable_storage_limit.as_deref(),
+            budget,
+            sizing,
+            checked.mount.as_ref(),
+        )
+    {
+        tracing::warn!(target: "runtime::builder", "{warning}");
+    }
     let (budget_bytes, basis) =
         match disk_cache_open_budget(&location, &dir, explicit, budget, sizing, checked) {
             Ok(opened) => opened,
@@ -1029,7 +1076,7 @@ mod test {
         disk_cache_open_failed_message, disk_cache_opened_message, disk_cache_reopen_message,
         disk_cache_unsupported_platform_message, disk_cache_unusable_path_message,
         disk_cache_volume_refused_message, disk_cache_volume_verdict, format_bytes,
-        node_cache_config, parse_ephemeral_storage_limit, storage_limit_warning,
+        node_cache_config, parse_ephemeral_storage_limit, storage_limit_ignored_warning,
     };
     use data_accelerator_api::storage::DiskCacheVolumeRefusal;
     use spicepod::component::runtime::RuntimeState;
@@ -1178,39 +1225,67 @@ mod test {
         }
     }
 
-    /// A storage limit that is not a number of bytes is reported only where
-    /// the warm tier is to be opened; unset, empty and `0` are silent.
+    /// A storage limit that is not a number of bytes is reported where the
+    /// size would have come from it: in a container, with no size set, on its
+    /// root filesystem, an `emptyDir` or an unknown mount. A set size, a host
+    /// and a volume of its own do not read it.
     #[test]
-    fn an_unparsable_storage_limit_warns_only_where_the_warm_tier_opens() {
-        let opens = open("/d/warm", false, DiskCacheBudget::HalfOfVolume);
-        let unparsable = Err("20Gi".to_string());
+    fn an_unparsable_storage_limit_warns_only_where_it_would_size_the_warm_tier() {
+        let location = "s3://bucket/state/";
+        let warn = |budget, container, mount: Option<&DiskCacheMount>| {
+            storage_limit_ignored_warning(location, Some("20Gi"), budget, sizing(container), mount)
+        };
+        let expected = "The Cayenne warm tier for 's3://bucket/state/' ignores `SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES`: '20Gi' is not a number of bytes, so the warm tier is sized as if no storage limit were declared. Set it to the pod's ephemeral-storage limit in bytes, as the Helm chart does, or unset it. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+        let overlay = overlay_root();
+        let ext4 = DiskCacheMount::Root {
+            fstype: "ext4".to_string(),
+        };
+        for budget in [DiskCacheBudget::HalfOfVolume, DiskCacheBudget::MostOfVolume] {
+            for (container, mount) in [
+                (RUNTIME, Some(&overlay)),
+                (RUNTIME, Some(&ext4)),
+                (IMAGE_ROOT_LIMIT, Some(&overlay)),
+                (MEMORY_LIMIT, Some(&overlay)),
+                (RUNTIME, Some(&DiskCacheMount::EmptyDir)),
+                (RUNTIME, None),
+                (MEMORY_LIMIT, None),
+            ] {
+                assert_eq!(
+                    warn(budget, container, mount).as_deref(),
+                    Some(expected),
+                    "{budget:?}, {container:?}, {mount:?}"
+                );
+            }
+            for (container, mount) in [
+                (HOST, Some(&overlay)),
+                (HOST, Some(&DiskCacheMount::EmptyDir)),
+                (HOST, None),
+                (RUNTIME, Some(&DiskCacheMount::Mounted)),
+                (MEMORY_LIMIT, Some(&ext4)),
+            ] {
+                assert_eq!(
+                    warn(budget, container, mount),
+                    None,
+                    "{budget:?}, {container:?}, {mount:?}"
+                );
+            }
+        }
         assert_eq!(
-            storage_limit_warning(&unparsable, &opens).as_deref(),
-            Some(
-                "`SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES` is '20Gi', not a number of bytes, so the Cayenne warm tier is sized as if no storage limit were declared. Set it to the pod's ephemeral-storage limit in bytes, as the Helm chart does, or unset it. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
-            )
+            warn(DiskCacheBudget::Configured(GIB), RUNTIME, Some(&overlay)),
+            None,
+            "a set size"
         );
-        for raw in [None, Some(""), Some("0"), Some("21474836480")] {
-            assert_eq!(
-                storage_limit_warning(&parse_ephemeral_storage_limit(raw), &opens),
+        assert_eq!(
+            storage_limit_ignored_warning(
+                location,
                 None,
-                "{raw:?}"
-            );
-        }
-        for decision in [
-            DiskCacheDecision::NotApplicable,
-            DiskCacheDecision::NotApplicableWarning("not in use".to_string()),
-            DiskCacheDecision::HoldsNothing {
-                message: "holds nothing".to_string(),
-                warn: false,
-            },
-        ] {
-            assert_eq!(
-                storage_limit_warning(&unparsable, &decision),
-                None,
-                "{decision:?}"
-            );
-        }
+                DiskCacheBudget::HalfOfVolume,
+                sizing(RUNTIME),
+                Some(&overlay)
+            ),
+            None,
+            "a limit that parsed, or none"
+        );
     }
 
     /// With no warm tier setting, a platform the warm tier does not support
