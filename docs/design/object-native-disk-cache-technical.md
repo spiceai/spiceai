@@ -1,6 +1,6 @@
 # Cayenne object-native disk cache: technical design
 
-Status: implemented, off by default
+Status: implemented, on by default as the warm tier
 ([#16893](https://github.com/spiceai/spiceai/pull/16893)). User-facing surface:
 Enhancement [#15971](https://github.com/spiceai/spiceai/issues/15971).
 
@@ -16,9 +16,10 @@ Enhancement [#15971](https://github.com/spiceai/spiceai/issues/15971).
 - It is a generic `ObjectStore` wrapper that stores 1 MiB byte blocks of
   write-once files. It knows nothing about Vortex; one path rule decides what
   it may hold, and each table's committed state decides what it keeps.
-- It is off by default: `runtime.params.cayenne_vnext_disk_cache: enabled`
-  turns it on, under `cayenne_vnext: enabled`. Size and directory are
-  automatic.
+- Users see it as the warm tier. It is on wherever it applies (an `s3://`
+  location under `cayenne_vnext: enabled`, outside a cluster), with no
+  switch. Size and directory are automatic; `cayenne_warm_tier_mb` and
+  `cayenne_warm_tier_path` set them ([Sizing](#sizing)).
 - Losing it costs only refetches. Results are identical with it on or off.
 
 Code: the `object-store-cache` crate is the cache (block store, read and
@@ -68,9 +69,9 @@ deletes, listings, HEADs and other paths pass through unchanged. The metastore's
 checkpoints) is separate and does not pass through the cache.
 
 One cache serves the whole process: one directory, one budget and one
-read-frequency estimate, shared by every dataset. It is called a cache, not a tier,
-because it is a disposable copy; in Cayenne "tier" names where a dataset's
-authoritative files live.
+read-frequency estimate, shared by every dataset. Users see it as the warm
+tier, between memory (hot) and the object store (cold); the code calls it the
+disk cache.
 
 ## Goals and non-goals
 
@@ -118,7 +119,7 @@ Non-goals for v1:
 | **Free space a whole slab at a time, the slab worth least per byte by a read-frequency estimate** | Per-block LRU or W-TinyLFU (`moka`) | Slabs can only be freed whole, so per-block verdicts would be advice. Frequency and LRU were within noise (refetch ratio 1.127 against 1.125, spread 0.013; prototype harness) | [Budget and eviction](#budget-and-eviction) |
 | **Admit every block a read fetches** | A scan rule that streams large reads past the cache | A read streams in 8 MiB chunks, so admission does not hold a large read in memory; a new node that runs only analytical queries still warms. Cost through `spiced`: after a full scan through a 512 MiB cache, the next hot phase refetched 100–121 GETs; P99 unchanged, P99.9 about 28 ms for about one second | [Budget and eviction](#budget-and-eviction) |
 | **No prefetch in v1** | Footers, deletion vectors or whole files fetched when a table opens | Read-through plus write-through cover the cases measured through `spiced`; prefetch is held until measured through `spiced` | |
-| **Off by default, one switch** | On by default | On by default once the figures are rerun on the shipped code, two write streams, Linux runs and real S3 | [#15971](https://github.com/spiceai/spiceai/issues/15971) |
+| **On by default, no switch** | Off by default behind a switch, as first shipped in #16893 | A switch is one more decision for every user; a size of `0` already makes the warm tier hold nothing, and one that cannot hold data reports capacity `0` | [#15971](https://github.com/spiceai/spiceai/issues/15971) |
 
 ## How it works
 
@@ -182,7 +183,7 @@ GET. A slow or failing cache disk sends the read to the store.
    range, independent runs on up to 16 blocking threads. Each entry's header,
    key, length and per-chunk CRC32C are checked; a corrupt entry is tombstoned
    and refetched. A lookup the disk does not answer within 1 s is counted in
-   `cayenne_disk_cache_timeouts` and those blocks are read from the store,
+   `cayenne_tier_errors{operation="read_timeout"}` and those blocks are read from the store,
    not written again.
 4. **Fetch.** Missing blocks are grouped into runs of consecutive blocks, each
    one ranged GET of at most 8 MiB, 16 GETs in flight per read, each GET its
@@ -315,19 +316,32 @@ per byte.
 
 #### Sizing
 
-| Situation | Budget |
-|---|---|
-| `cayenne_disk_cache_mb` set | That value; `0` turns the cache off |
-| `cayenne_disk_cache_path` set, no size | The whole volume less the reserve |
-| Neither set, not in a container | Half the volume |
-| Size not set, volume size unreadable | An eighth of memory, clamped to 2–16 GiB |
-| Neither set, in a container | An eighth of memory, clamped to 2–16 GiB |
+`cayenne_warm_tier_mb`, when set, is the budget on any mount; `0` makes the
+warm tier hold nothing. Otherwise:
 
-A container sees the node's disk, not its own storage limit, so there the
-default comes from memory, and it applies only when the cache directory is on
-a mount of its own; in-memory and network filesystems are refused. The rules
-are under [Sizing and mount rules](#sizing-and-mount-rules); the parameters
-and log texts are in [#15971](https://github.com/spiceai/spiceai/issues/15971).
+| Where the warm directory is | Nothing set | `cayenne_warm_tier_path` set, no size |
+|---|---|---|
+| Not in a container | Half the volume | The whole volume less the reserve |
+| In a container, on a volume of its own | Half the volume | The whole volume less the reserve |
+| In a container, on its root filesystem or an `emptyDir`, storage limit declared | Half of the limit | Half of the limit |
+| The same, no storage limit declared | Holds nothing | An eighth of memory, clamped to 2–16 GiB |
+| In a container, mount unknown (not Linux) | An eighth of memory, clamped to 2–16 GiB | The whole volume less the reserve |
+| Volume size unreadable | An eighth of memory, clamped to 2–16 GiB | An eighth of memory, clamped to 2–16 GiB |
+| In-memory or network filesystem | Holds nothing | Holds nothing |
+
+A container sees the node's disk, not its own storage limit, so on its root
+filesystem or an `emptyDir` the budget comes from the limit the deployment
+declares in `SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES`. The rules are under
+[Sizing and mount rules](#sizing-and-mount-rules); the parameters and log
+texts are in [#15971](https://github.com/spiceai/spiceai/issues/15971).
+
+Where it applies but cannot hold data (a size of `0`, a refused or locked
+directory, no room, an unsupported platform), the warm tier publishes
+`cayenne_capacity_bytes{tier="warm"}` and `cayenne_resident_bytes{tier="warm"}`
+at `0` and no other series, and logs one line with the reason: INFO when Spice
+chose it, WARN when a setting the user gave could not be honoured. Where it
+does not apply it publishes and logs nothing, unless a warm tier setting was
+given, which gets one WARN.
 
 #### Watermarks
 
@@ -391,11 +405,11 @@ never a failed query or a wrong row.
 
 | Failure | What happens |
 |---|---|
-| Directory unwritable, locked by another cache in this or another process, or unreadable at open | No cache for the run; one WARN with the cause; reads go to the store. An unreadable slab keeps every file, so the next start opens it again |
-| Filesystem type of the directory unknown (Linux, `/proc/self/mountinfo` unreadable or silent) | No cache for the run, one WARN even for the default: the volume may be in memory or remote |
+| Directory unwritable, locked by another cache in this or another process, or unreadable at open | The warm tier holds nothing for the run; one WARN with the cause; reads go to the store. An unreadable slab keeps every file, so the next start opens it again |
+| Filesystem type of the directory unknown (Linux, `/proc/self/mountinfo` unreadable or silent) | The warm tier holds nothing for the run, one WARN even for the default: the volume may be in memory or remote |
 | Directory unwritable or deleted while running | Entry writes fail and are counted; reads go to the store |
 | Disk full, or volume filled by another writer | The write fails and is counted, or the next check (within 5 s) lowers the watermarks and reclaims |
-| Slow or stuck disk | Writes are off the query path; a lookup not answered within 1 s goes to the store and counts in `cayenne_disk_cache_timeouts` |
+| Slow or stuck disk | Writes are off the query path; a lookup not answered within 1 s goes to the store and counts in `cayenne_tier_errors{operation="read_timeout"}` |
 | Shared fetch stalls | The waiter gives up after 1 s and reads the store |
 | Corrupt entry | Fails its CRC, length or key check: counted, tombstoned, refetched |
 | Corrupt index or tombstone file at open | That slab is dropped; the others open; one WARN counts them |
@@ -519,7 +533,7 @@ the page cache bypassed, 0.85–1.13× of local files at P99.
 - **Platforms.** Unix only; elsewhere the cache reports it is unsupported.
   Filesystem detection is Linux-only. A second runtime in one process keeps
   the first runtime's cache.
-- **Backups** of `.spice/data` should exclude `cache/`.
+- **Backups** of `.spice/data` should exclude `warm/`.
 
 ## Reference
 
@@ -556,8 +570,8 @@ the GET's buffer.
 
 ### On-disk format
 
-Under `.spice/data/cache/objects/` by default (or `cayenne_disk_cache_path`);
-everything under `.spice/data/cache/` is disposable:
+Under `.spice/data/warm/` by default (or `cayenne_warm_tier_path`); the
+directory is disposable:
 
 ```text
 <dir>/lock                    exclusive lock, taken before anything else
@@ -653,22 +667,26 @@ one slab (at most 256 MiB).
 A container sees the node's disk, not its own ephemeral-storage limit, and a
 pod over that limit, or on a node under disk pressure, is evicted by the
 kubelet; hence the memory-based default there (read from the Kubernetes
-documentation, not observed on a cluster). In a container the default is on
-only when the cache directory is on a mount of its own (a persistent volume,
-host path or Docker volume). On the container's root filesystem (`/` when it
-is `overlay` or `aufs`, or any root when a container runtime left its mark) or
-a Kubernetes `emptyDir`, both the node's disk, the default stays off with one
-INFO line, and a path without a size gets the eighth of memory. In-memory
+documentation, not observed on a cluster). In a container, a warm directory
+on a mount of its own (a persistent volume, host path or Docker volume) is
+sized from that volume. On the container's root filesystem (`/` when it is
+`overlay` or `aufs`, or any root when a container runtime left its mark) or a
+Kubernetes `emptyDir`, both the node's disk, the warm tier takes half of the
+storage limit `SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES` declares (a positive
+number of bytes; unset, empty, `0` or not a number declares none); with no
+limit declared the default holds nothing with one INFO line, and a path
+without a size gets the eighth of memory. The limit never raises or caps a
+configured size. In-memory
 filesystems (tmpfs, ramfs) and network or remote filesystems (NFS, SMB, Ceph,
 Lustre, 9p, virtiofs, and FUSE, `fuse` or `fuse.<subtype>` such as
 `fuse.fuse-overlayfs`, but not `fuseblk`) are refused, with a WARN when the
 cache was configured explicitly. Detection reads `/proc/self/mountinfo` and is
-Linux-only; when it cannot tell the directory's filesystem type, the cache
-stays off with a WARN. A
+Linux-only; when it cannot tell the directory's filesystem type, the warm
+tier holds nothing, with a WARN. A
 container is recognised by `KUBERNETES_SERVICE_HOST`, `/.dockerenv`,
 `/run/.containerenv`, or a cgroup memory limit; under a memory limit alone,
 `/` counts as the container's root only when it is an image filesystem, so a
-host's ext4 or XFS root keeps the default. The decision
+host's ext4 or XFS root is a volume of its own. The decision
 is made once at startup (`disk_cache_decision`, `budget_for_mount` and
 `install` in `crates/accelerators/accelerator-cayenne/src/disk_cache.rs`;
 mount classification in `disk_cache_volume`,
