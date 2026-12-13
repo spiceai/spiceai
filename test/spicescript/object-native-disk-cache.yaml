@@ -6,7 +6,11 @@ description: >
   opens from its slab indexes alone, while after a kill it rescans the slab
   that was being written. A start serves the data files in the location
   rather than loading the source again, so on a new disk its first query
-  reads them through the warm tier. With `cayenne_warm_tier_mb` set to 0 it
+  reads them through the warm tier. `cayenne_read_bytes` says which tier
+  served each read: the local disk for the first read after the load and
+  for the same read after a clean restart, memory for a repeat in the same
+  process, and the store on a new disk; never the store after the restart.
+  With `cayenne_warm_tier_mb` set to 0 it
   holds nothing: spiced says so once per start at INFO, publishes its
   capacity and resident bytes at 0 and no other warm tier series, and
   creates no warm directory. With data in a local location the warm tier does
@@ -74,6 +78,7 @@ steps:
         CREATE TABLE items (id INTEGER PRIMARY KEY, v VARCHAR);
         INSERT INTO items SELECT i, 'v' || i FROM range(1, 200001) t(i);
   - start: {}
+  - mark-metrics: loaded
   # The warm tier keeps 15 % of its volume free (at most 64 GiB unless a
   # container runtime or a memory limit on an image root is found), at least
   # 4 GiB, and holds nothing on a volume that has less free: the work
@@ -88,6 +93,12 @@ steps:
     expect: { rows: [['200000', '20000100000', '200000']] }
   - assert-log:
       contains: ["The Cayenne warm tier for 's3://[^']+' holds up to [0-9.]+ [MGT]iB at '[^']+'"]
+    only: disk-cache
+  # The load wrote its data files through the warm tier, so the first read
+  # after it is served from the local disk.
+  - wait-metric: { name: cayenne_read_bytes, labels: { tier: warm }, increases: true, since: loaded, timeout: 10s }
+    only: disk-cache
+  - wait-metric: { name: cayenne_read_bytes, labels: { tier: cold }, above: -1, timeout: 5s }
     only: disk-cache
   # Holding data, the warm tier's directory and series are there.
   - wait-metric: { name: cayenne_resident_bytes, labels: { tier: warm }, above: -1, timeout: 5s }
@@ -123,8 +134,8 @@ steps:
   - &zero-errors
     wait-metric: { name: cayenne_tier_errors, absent: true, timeout: 5s }
     only: zero-size
-  - &zero-entries
-    wait-metric: { name: cayenne_disk_cache_entries, absent: true, timeout: 5s }
+  - &zero-read-bytes
+    wait-metric: { name: cayenne_read_bytes, absent: true, timeout: 5s }
     only: zero-size
   - &zero-dirs
     assert-files:
@@ -149,6 +160,9 @@ steps:
   - &off-resident
     wait-metric: { name: cayenne_resident_bytes, absent: true, timeout: 5s }
     only: *off
+  - &off-read-bytes
+    wait-metric: { name: cayenne_read_bytes, absent: true, timeout: 5s }
+    only: *off
   - &off-dirs
     assert-files:
       lacks-dirs: ['.spice/data/warm/']
@@ -161,9 +175,23 @@ steps:
 
   # The load wrote its data files through the warm tier. A clean restart
   # closes it, which indexes the slab they went to, so the next open reads
-  # indexes only.
+  # indexes only, and the same read is served from the local disk: memory
+  # starts empty, and no data-file byte comes from the store. (Read bytes
+  # count from 0 in each process.)
   - restart: {}
   - *query
+  - wait-metric: { name: cayenne_read_bytes, labels: { tier: warm }, above: 0, timeout: 5s }
+    only: disk-cache
+  - &no-cold
+    wait-metric: { name: cayenne_read_bytes, labels: { tier: cold }, below: 1, timeout: 5s }
+    only: disk-cache
+  # The same read again in this process is served from memory, and still
+  # nothing from the store.
+  - mark-metrics: read-once
+  - *query
+  - wait-metric: { name: cayenne_read_bytes, labels: { tier: hot }, increases: true, since: read-once, timeout: 5s }
+    only: disk-cache
+  - *no-cold
   - assert-log:
       count:
         "The Cayenne warm tier at '[^']+' opened from its slab indexes alone, with [1-9][0-9]* blocks?": 1
@@ -176,8 +204,12 @@ steps:
   - wipe-instance-dir: {}
   - start: {}
   - *query
+  # Nothing was on this disk and nothing was read yet, so the read came from
+  # the store.
+  - wait-metric: { name: cayenne_read_bytes, labels: { tier: cold }, above: 0, timeout: 5s }
+    only: disk-cache
   # The warm tier writes what a read fetched after the read returns.
-  - wait-metric: { name: cayenne_disk_cache_entries, above: 0, timeout: 30s }
+  - wait-metric: { name: cayenne_resident_bytes, labels: { tier: warm }, above: 0, timeout: 30s }
     only: disk-cache
   - kill-spiced: {}
   - start: {}
@@ -194,10 +226,11 @@ steps:
   - *zero-capacity
   - *zero-resident
   - *zero-errors
-  - *zero-entries
+  - *zero-read-bytes
   - *zero-dirs
   - *off-catalog
   - *off-log
   - *off-metric
   - *off-resident
+  - *off-read-bytes
   - *off-dirs

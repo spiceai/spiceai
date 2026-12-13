@@ -131,12 +131,12 @@ steps:
   - *lookups
   - *store-reads
   - *metastore-reads
-  # The warm tier served blocks since the restart, and what it fetched for
-  # the blocks it did not hold yet.
-  - wait-metric: { name: cayenne_disk_cache_hits, above: 0, timeout: 5s }
+  # The warm tier served bytes since the restart, and the bytes it did not
+  # hold yet came from the store.
+  - wait-metric: { name: cayenne_read_bytes, labels: { tier: warm }, above: 0, timeout: 5s }
     only: disk-cache
-  - &disk-inserted-read
-    wait-metric: { name: cayenne_disk_cache_inserted_bytes, labels: { cause: read }, above: -1, timeout: 5s }
+  - &read-cold
+    wait-metric: { name: cayenne_read_bytes, labels: { tier: cold }, above: -1, timeout: 5s }
     only: disk-cache
   - &disk-used
     wait-metric: { name: cayenne_resident_bytes, labels: { tier: warm }, above: -1, timeout: 5s }
@@ -154,7 +154,7 @@ steps:
   - *lookups
   - *store-reads
   - *metastore-reads
-  - *disk-inserted-read
+  - *read-cold
   - *disk-used
   - *files-listed
   - *files-pruned
@@ -218,5 +218,7 @@ steps:
   - *lookups
   - *store-reads
   - *metastore-reads
-  - *disk-inserted-read
+  # Nothing was on this disk, so the lookups read from the store.
+  - wait-metric: { name: cayenne_read_bytes, labels: { tier: cold }, above: 0, timeout: 5s }
+    only: disk-cache
   - *disk-used
