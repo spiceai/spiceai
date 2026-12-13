@@ -355,8 +355,8 @@ impl CachedObjectStore {
         if !self.cache.is_current(&read.stamp) {
             return self.pass(location, options).await;
         }
-        // Counted as handed out: a read the checks above sent to the store is
-        // counted there instead, once.
+        // The first chunk is counted here, before the body returns it: a read
+        // the checks above sent to the store is counted there instead, once.
         self.cache.count_served(&parts, warm);
         let rest = Remaining {
             read: Arc::new(read),

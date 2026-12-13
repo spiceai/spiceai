@@ -316,7 +316,10 @@ pub struct NodeCacheStats {
     pub warm_read_bytes: u64,
     /// Bytes reads of cacheable paths returned from the object store: fetched
     /// by the read, taken from another read's fetch in flight, read directly,
-    /// or passed to the store (a bypass). HEAD requests add nothing.
+    /// or passed to the store (a bypass). HEAD requests add nothing. Both
+    /// counts take a streamed body a chunk at a time as it reaches each one,
+    /// so a body dropped early can count up to one chunk more than was read;
+    /// a body passed to the store is counted as each of its pieces is read.
     pub cold_read_bytes: u64,
     /// Block bytes reads fetched from object stores to fill the cache.
     pub fetched_bytes_query: u64,
@@ -1706,8 +1709,11 @@ impl NodeCache {
         add(&self.core.counters.bypass_reads, 1);
     }
 
-    /// Counts the `parts` of a read as handed to its caller: `warm` of their
-    /// bytes from resident blocks, the rest from the object store.
+    /// Counts the `parts` of a read as they are returned: `warm` of their
+    /// bytes from resident blocks, the rest from the object store. A range
+    /// read's parts are counted when it returns, a streamed body's one chunk
+    /// (up to 8 MiB) at a time as the body reaches it, so a body dropped early
+    /// can count up to one chunk more than its caller read.
     pub(crate) fn count_served(&self, parts: &[Bytes], warm: u64) {
         let bytes: u64 = parts.iter().map(|p| p.len() as u64).sum();
         debug_assert!(warm <= bytes, "{warm} warm of {bytes} bytes read");

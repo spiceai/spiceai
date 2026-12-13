@@ -18,7 +18,10 @@ limitations under the License.
 //! served from: blocks resident on the cache's disk (warm) or the object
 //! store (cold). Every byte is counted once, split block by block; a read
 //! passed to the store is cold; HEAD requests and reads of paths the cache
-//! never holds add nothing.
+//! never holds add nothing. A range read is counted when it returns, a
+//! streamed body one chunk at a time as it reaches each chunk (so a body
+//! dropped early can count up to one chunk more than was read), and a body
+//! passed to the store as each of its pieces is read.
 
 use std::ops::Range;
 use std::sync::Arc;
