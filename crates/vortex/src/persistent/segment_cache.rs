@@ -246,6 +246,21 @@ pub fn process_segment_cache_capacity_bytes() -> Option<u64> {
     process_segment_cache().map(|cache| cache.capacity_bytes())
 }
 
+/// Bytes every live segment cache has served from memory: the sum of the
+/// buffers its hits returned. Read at scrape time, so the read path adds only
+/// its per-cache atomic.
+#[must_use]
+pub fn segment_cache_hit_bytes() -> u64 {
+    hit_bytes_of(&live_caches())
+}
+
+fn hit_bytes_of(caches: &[Arc<SharedSegmentCache>]) -> u64 {
+    caches
+        .iter()
+        .map(|cache| cache.hit_bytes.load(Ordering::Relaxed))
+        .fold(0, u64::saturating_add)
+}
+
 /// Whether the process decided segment caching is off.
 ///
 /// Distinct from "no cache installed": this says a decision was made and the
@@ -1489,6 +1504,29 @@ mod tests {
         );
         assert_eq!(shared.accesses.load(Ordering::Relaxed), 3);
         assert_eq!(shared.hits.load(Ordering::Relaxed), 2);
+    }
+
+    /// The process total adds every cache's hit bytes: the shared cache and a
+    /// format's private one.
+    #[tokio::test]
+    async fn hit_bytes_add_up_across_caches() {
+        let shared = SharedSegmentCache::new(1 << 20, false, "hit-bytes-shared");
+        let private =
+            SharedSegmentCache::new_private(1 << 20, Some(Arc::from("hit-bytes-private")));
+        for (cache, len) in [(&shared, 300_usize), (&private, 40)] {
+            let path_cache = cache.for_path(test_store(), Path::from("sum.vortex"));
+            let id = SegmentId::from(1);
+            path_cache
+                .put(id, ByteBuffer::from(vec![1_u8; len]))
+                .await
+                .expect("put should not error");
+            path_cache
+                .get(id)
+                .await
+                .expect("get should not error")
+                .expect("the segment is cached");
+        }
+        assert_eq!(hit_bytes_of(&[shared, private]), 340);
     }
 
     #[test]
