@@ -1712,7 +1712,10 @@ impl NodeCache {
         let bytes: u64 = parts.iter().map(|p| p.len() as u64).sum();
         debug_assert!(warm <= bytes, "{warm} warm of {bytes} bytes read");
         add(&self.core.counters.warm_read_bytes, warm);
-        add(&self.core.counters.cold_read_bytes, bytes - warm);
+        add(
+            &self.core.counters.cold_read_bytes,
+            bytes.saturating_sub(warm),
+        );
     }
 
     /// Counts `bytes` a read of a path the cache can hold got from the object
