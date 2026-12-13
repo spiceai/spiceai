@@ -1,4 +1,14 @@
 {
+  "postgres-timestamp-after-nanosecond-range": [
+    {
+      "run": "postgres-timestamp-after-nanosecond-range",
+      "who": "default",
+      "key": "query: SELECT id, ts FROM t",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Failed to execute query.\\nFailed to convert query result to Arrow.\\nInteger overflow when converting u128 to i64: number too large to fit in target type\\nReport a bug to request support: https://github.com",
+      "group": "federation-postgres"
+    }
+  ],
   "postgres-timestamp-before-epoch": [
     {
       "run": "postgres-timestamp-before-epoch",
