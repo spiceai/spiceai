@@ -332,13 +332,17 @@ pub enum ProcessDiskCacheMetrics {
 /// where no runtime registered a warm tier, as where it does not apply.
 #[must_use]
 pub fn process_disk_cache_metrics() -> Option<ProcessDiskCacheMetrics> {
+    // The flag before the cache: an open that installs its cache and settles
+    // between the two reads is then seen as holding data, not nothing.
+    let deferred = DEFERRED_PROCESS_DISK_CACHE.read().as_ref().map(Arc::clone);
+    let settled = deferred
+        .as_ref()
+        .is_some_and(|deferred| deferred.settled.load(Ordering::Acquire));
     if let Some(cache) = process_disk_cache() {
         return Some(ProcessDiskCacheMetrics::HoldsData(Box::new(cache.stats())));
     }
-    DEFERRED_PROCESS_DISK_CACHE
-        .read()
-        .as_ref()
-        .filter(|deferred| !deferred.is_closed() && deferred.settled.load(Ordering::Acquire))
+    deferred
+        .filter(|deferred| settled && !deferred.is_closed())
         .map(|_| ProcessDiskCacheMetrics::HoldsNothing)
 }
 
