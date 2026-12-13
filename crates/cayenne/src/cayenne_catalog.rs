@@ -1929,7 +1929,9 @@ impl CayenneCatalog {
     /// moved into its snapshot, is checked where it is and is not missing: the
     /// flush commits its staged file's record before it moves the file, and the
     /// table's recovery finishes that move when the table opens. Only a file
-    /// recovery will move counts ([`staged_inline_flush_files`]).
+    /// recovery will move counts ([`staged_inline_flush_files`]). That holds
+    /// when the snapshot directory itself is gone, which recovery creates
+    /// again: the directory is missing only when a recorded file is not staged.
     ///
     /// Only local data directories are checked; S3 and `mode: memory` tables keep
     /// their data elsewhere.
@@ -7425,14 +7427,19 @@ async fn inspect_stored_data_files(
         };
         // Listed only when a recorded file is not in the snapshot directory.
         let mut staged: Option<HashMap<String, std::path::PathBuf>> = None;
-        match std::fs::metadata(&snapshot_dir) {
-            Ok(_) => {}
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                damage.snapshot_dir_missing = true;
-                damage.snapshot_dir = snapshot_dir;
-                return Ok(Some(damage));
-            }
+        // A directory that is gone holds none of the recorded files. Those of
+        // the current snapshot may all be staged still, and recovery moves
+        // them into a directory it creates again, so they are looked for
+        // before the directory is reported.
+        let snapshot_dir_missing = match std::fs::metadata(&snapshot_dir) {
+            Ok(_) => false,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => true,
             Err(source) => return Err(CatalogError::Io { source }),
+        };
+        if snapshot_dir_missing && !stages_files {
+            damage.snapshot_dir_missing = true;
+            damage.snapshot_dir = snapshot_dir;
+            return Ok(Some(damage));
         }
         for file in &manifest {
             // A file a flush has staged and not yet moved in is where the
@@ -7503,6 +7510,16 @@ async fn inspect_stored_data_files(
         }
         if damage.missing.is_empty() && damage.resized.is_empty() && damage.corrupted.is_empty() {
             return Ok(None);
+        }
+        if snapshot_dir_missing {
+            // Not every recorded file is staged as recorded, so the directory
+            // is what is missing, with every file recorded for it.
+            return Ok(Some(StoredFileDamage {
+                snapshot_dir,
+                recorded_files: manifest.len(),
+                snapshot_dir_missing: true,
+                ..StoredFileDamage::default()
+            }));
         }
         damage.missing.sort();
         damage.resized.sort();
@@ -15108,6 +15125,162 @@ mod tests {
                 "{settings_change:?}: {error:?}"
             );
         }
+    }
+
+    /// Leaves under `table_dir` what a flush of the write buffer leaves when it
+    /// stops between its commit and the move of its files: its WAL, naming
+    /// `files` (name and size) for `target_snapshot`, and the files beside it.
+    fn stage_flush_files(
+        table_dir: &std::path::Path,
+        target_snapshot: &str,
+        files: &[(&str, usize)],
+    ) {
+        let write_dir = table_dir
+            .join(crate::provider::constants::STAGING_DIR_NAME)
+            .join(format!("flush-into-{target_snapshot}"));
+        std::fs::create_dir_all(&write_dir).expect("create the flush's staging directory");
+        let wal = crate::provider::staging_wal::StagingWal {
+            table_name: "stored".to_string(),
+            target_snapshot: target_snapshot.to_string(),
+            target_kind: crate::provider::staging_wal::StagingWalTargetKind::CurrentSnapshot,
+            staged_files: files.iter().map(|(name, _)| (*name).to_string()).collect(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            replaces_inlined: vec!["an-inline-entry".to_string()],
+        };
+        std::fs::write(
+            write_dir.join(crate::provider::constants::STAGING_WAL_FILENAME),
+            serde_json::to_vec(&wal).expect("encode the staging WAL"),
+        )
+        .expect("write the staging WAL");
+        for (name, size) in files {
+            std::fs::write(write_dir.join(name), vec![0_u8; *size]).expect("stage a data file");
+        }
+    }
+
+    /// A recorded file that is not in its snapshot's directory is not missing
+    /// when a flush left it staged for the current snapshot, where the table's
+    /// recovery moves it from. Recovery moves a flush's file into no other
+    /// snapshot, so the same staging for a protected snapshot leaves that
+    /// snapshot's file missing.
+    #[tokio::test]
+    async fn a_file_a_flush_staged_counts_for_the_current_snapshot_alone() {
+        let (catalog, base_path, snapshot_dir, _db, _root) =
+            table_with_stored_files("staged_flush").await;
+        let table = catalog.get_table("staged_flush").await.expect("get table");
+        let table_dir = snapshot_dir
+            .parent()
+            .expect("the snapshot directory has a table directory");
+
+        std::fs::remove_file(snapshot_dir.join("b.vortex")).expect("remove a current file");
+        stage_flush_files(table_dir, &table.current_snapshot_id, &[("b.vortex", 20)]);
+        for settings_change in EVERY_SETTINGS_CHANGE {
+            catalog
+                .create_table(reopen_options("staged_flush", &base_path, settings_change))
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{settings_change:?}: a file staged for the current snapshot is not missing: {error}")
+                });
+        }
+
+        let protected_id = "protected-snapshot";
+        catalog
+            .set_snapshot_sequence(&table.table_id, protected_id, 7, None)
+            .await
+            .expect("register the protected snapshot");
+        catalog
+            .replace_snapshot_files(
+                &table.table_id,
+                protected_id,
+                &[SnapshotFile {
+                    table_id: table.table_id.clone(),
+                    snapshot_id: protected_id.to_string(),
+                    file_path: "p.vortex".to_string(),
+                    row_count: 1,
+                    file_size_bytes: 5,
+                    min_sequence: 7,
+                    max_sequence: 7,
+                    digest: None,
+                    recorded_statistics: None,
+                    partition_values: None,
+                }],
+            )
+            .await
+            .expect("record the protected manifest");
+        std::fs::create_dir_all(table_dir.join(protected_id))
+            .expect("create the protected snapshot's directory");
+        stage_flush_files(table_dir, protected_id, &[("p.vortex", 5)]);
+
+        let error = catalog
+            .create_table(reopen_options(
+                "staged_flush",
+                &base_path,
+                SettingsChangeAction::Rebuild,
+            ))
+            .await
+            .expect_err("a file staged for a protected snapshot is missing from it");
+        let CatalogError::StoredDataFilesRequireRebuild { damage, .. } = &error else {
+            panic!("expected StoredDataFilesRequireRebuild, got {error:?}");
+        };
+        assert!(
+            damage.starts_with("1 of the 1 data files the metastore records in '")
+                && damage.contains(protected_id)
+                && damage.ends_with("' are missing: p.vortex"),
+            "{damage}"
+        );
+    }
+
+    /// A snapshot directory that is gone is not damage when a flush left every
+    /// recorded file staged for the current snapshot: recovery creates the
+    /// directory again and moves the files in. With one recorded file not
+    /// staged, the directory is missing as before.
+    #[tokio::test]
+    async fn a_missing_snapshot_directory_is_not_damage_when_a_flush_staged_every_file() {
+        let (catalog, base_path, snapshot_dir, _db, _root) =
+            table_with_stored_files("staged_all").await;
+        let table = catalog.get_table("staged_all").await.expect("get table");
+        let table_dir = snapshot_dir
+            .parent()
+            .expect("the snapshot directory has a table directory");
+        std::fs::remove_dir_all(&snapshot_dir).expect("delete the snapshot directory");
+
+        stage_flush_files(table_dir, &table.current_snapshot_id, &[("b.vortex", 20)]);
+        let error = catalog
+            .create_table(reopen_options(
+                "staged_all",
+                &base_path,
+                SettingsChangeAction::Rebuild,
+            ))
+            .await
+            .expect_err("a recorded file that is neither in the snapshot nor staged is missing");
+        let CatalogError::StoredDataFilesRequireRebuild { damage, .. } = &error else {
+            panic!("expected StoredDataFilesRequireRebuild, got {error:?}");
+        };
+        assert!(
+            damage.starts_with("its snapshot directory '")
+                && damage
+                    .ends_with("' is missing, with the 2 data files the metastore records for it"),
+            "{damage}"
+        );
+
+        std::fs::remove_dir_all(table_dir.join(crate::provider::constants::STAGING_DIR_NAME))
+            .expect("clear the staging directory");
+        stage_flush_files(
+            table_dir,
+            &table.current_snapshot_id,
+            &[("a.vortex", 10), ("b.vortex", 20)],
+        );
+        for settings_change in EVERY_SETTINGS_CHANGE {
+            catalog
+                .create_table(reopen_options("staged_all", &base_path, settings_change))
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{settings_change:?}: every recorded file is staged for the current snapshot: {error}")
+                });
+        }
+        assert!(
+            !snapshot_dir.exists(),
+            "the check creates nothing: the table's recovery creates the directory"
+        );
     }
 
     /// Regression test: a data file whose bytes changed but whose size did not

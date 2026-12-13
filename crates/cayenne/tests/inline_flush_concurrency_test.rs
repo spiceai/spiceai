@@ -1505,6 +1505,122 @@ async fn a_flush_cancelled_after_its_commit_refuses_writes_until_reopened(
     Ok(())
 }
 
+#[test]
+fn a_dataset_load_finishes_a_cancelled_flush_whose_snapshot_directory_is_gone_sqlite()
+-> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::Sqlite,
+        a_dataset_load_finishes_a_cancelled_flush_whose_snapshot_directory_is_gone,
+    )
+}
+
+/// A table's first flush, cancelled between its commit and its move, leaves
+/// its file staged and the snapshot's directory empty. With that directory
+/// removed, as by a copy that keeps no empty directory, every recorded file is
+/// still one recovery moves in, into a directory it creates again. A dataset
+/// load under the rule that drops a table whose recorded files are missing
+/// keeps the table and reads every row once.
+async fn a_dataset_load_finishes_a_cancelled_flush_whose_snapshot_directory_is_gone(
+    fixture: common::TestFixture,
+) -> TestResult {
+    use cayenne::provider::InlineFlushStep;
+
+    let runtime_env = SessionContext::new().runtime_env();
+    let name = "load_without_snapshot_directory";
+    let table =
+        table_with_three_inline_appends(&fixture, name, false, Arc::clone(&runtime_env)).await?;
+    let table_id = table.table_id().to_string();
+
+    let mut hold = table.hold_inline_flush_at(InlineFlushStep::Publish).await;
+    let flush = tokio::spawn({
+        let table = Arc::clone(&table);
+        async move { table.checkpoint_inlined_data().await.map(|_| ()) }
+    });
+    tokio::time::timeout(FLUSH_STEP_WITHIN, hold.wait_until_reached())
+        .await
+        .map_err(|_| "the flush never reached its publish step")??;
+    flush.abort();
+    assert!(
+        flush.await.is_err_and(|error| error.is_cancelled()),
+        "the flush is cancelled at its publish step"
+    );
+    drop(hold);
+    assert_eq!(
+        fixture.catalog.get_inlined_data_count(&table_id).await?,
+        0,
+        "precondition: the flush's commit landed before it was cancelled"
+    );
+    let recorded = manifest_file_names(&fixture, &table_id).await?;
+    assert_eq!(
+        recorded.len(),
+        1,
+        "precondition: the flush's commit recorded its staged file"
+    );
+    table.drain_in_flight_maintenance().await?;
+    drop(table);
+
+    // The current snapshot's directory holds nothing, the flush's file being
+    // staged: `remove_dir` removes an empty directory only.
+    let current_snapshot = fixture.catalog.get_table(name).await?.current_snapshot_id;
+    let mut snapshot_directory = None;
+    let mut directories = vec![std::path::PathBuf::from(fixture.data_store.base_path(name))];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory)?.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if path.file_name().and_then(std::ffi::OsStr::to_str) == Some(current_snapshot.as_str())
+            {
+                snapshot_directory = Some(path);
+            } else {
+                directories.push(path);
+            }
+        }
+    }
+    let snapshot_directory =
+        snapshot_directory.ok_or("precondition: the current snapshot has a directory")?;
+    std::fs::remove_dir(&snapshot_directory)?;
+
+    let loaded = Arc::new(
+        fixture
+            .data_store
+            .create(
+                Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                Arc::clone(&runtime_env),
+                CreateTableOptions {
+                    table_name: name.to_string(),
+                    schema: logs_schema(),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: fixture.data_store.base_path(name),
+                    partition_column: None,
+                    vortex_config: VortexConfig {
+                        settings_change: cayenne::metadata::SettingsChangeAction::Rebuild,
+                        ..no_background_flush_config()
+                    },
+                },
+            )
+            .await?,
+    );
+    assert_eq!(
+        scan_rows(Arc::clone(&loaded)).await?,
+        expected_rows(0..3_000),
+        "a dataset load reads every row once"
+    );
+    assert_eq!(
+        manifest_file_names(&fixture, &table_id).await?,
+        recorded,
+        "the table was kept, with the file the flush committed"
+    );
+    assert!(
+        snapshot_directory.join(&recorded[0]).is_file(),
+        "recovery created the directory again and moved the file in"
+    );
+    loaded.drain_in_flight_maintenance().await?;
+    Ok(())
+}
+
 /// The names of the files the manifests of every snapshot of `table_id`
 /// record, sorted.
 async fn manifest_file_names(
