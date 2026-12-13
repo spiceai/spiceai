@@ -346,13 +346,65 @@ fn string_literal(expr: &ast::Expr) -> Option<&str> {
 /// or a numeric UTC offset (`+09`, `+0900`, `+09:00`). A bare date such as
 /// `2026-12-11` ends in what looks like an offset, which is why the time is required.
 fn names_an_instant(text: &str) -> bool {
-    static INSTANT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"^\s*\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?\s*([Zz]|[+-]\d{2}(:?\d{2})?)\s*$",
-        )
-        .expect("the instant pattern is valid")
-    });
-    INSTANT.is_match(text)
+    let text = text.trim();
+    let Some(
+        &[
+            y1,
+            y2,
+            y3,
+            y4,
+            b'-',
+            mo1,
+            mo2,
+            b'-',
+            d1,
+            d2,
+            b'T' | b't' | b' ',
+            h1,
+            h2,
+            b':',
+            mi1,
+            mi2,
+        ],
+    ) = text
+        .as_bytes()
+        .get(..16)
+        .and_then(|head| <&[u8; 16]>::try_from(head).ok())
+    else {
+        return false;
+    };
+    if ![y1, y2, y3, y4, mo1, mo2, d1, d2, h1, h2, mi1, mi2]
+        .iter()
+        .all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let mut rest = text.get(16..).unwrap_or_default();
+    if let Some(seconds) = rest.strip_prefix(':') {
+        let digits = seconds.bytes().take_while(u8::is_ascii_digit).count();
+        if digits != 2 {
+            return false;
+        }
+        rest = seconds.get(2..).unwrap_or_default();
+        if let Some(fraction) = rest.strip_prefix('.') {
+            let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return false;
+            }
+            rest = fraction.get(digits..).unwrap_or_default();
+        }
+    }
+    match rest.trim_start().as_bytes() {
+        [b'Z' | b'z'] => true,
+        [b'+' | b'-', offset @ ..] => match offset {
+            [h1, h2] => h1.is_ascii_digit() && h2.is_ascii_digit(),
+            [h1, h2, m1, m2] | [h1, h2, b':', m1, m2] => {
+                [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit())
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 #[cfg(test)]
