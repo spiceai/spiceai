@@ -984,9 +984,9 @@ Model: `source-positions`, `source-ack-before-acceptance`, `source-position-befo
 Decisions D1 to D4 set how data files are written and found, and decision
 G1 reclaims them. This section gives the rules and the evidence for them;
 reclamation is under
-[Garbage collection](#data-files-retirement-and-orphans). The node disk cache
+[Garbage collection](#data-files-retirement-and-orphans). The node warm tier
 in front of the location is
-[a design of its own](object-native-disk-cache-technical.md).
+[a design of its own](object-native-warm-tier-technical.md).
 
 ### Storage: one store per dataset
 
