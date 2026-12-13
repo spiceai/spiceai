@@ -15289,11 +15289,17 @@ mod tests {
                 });
 
             match block {
-                "a WAL at the top of the staging directory" => std::fs::write(
-                    staging_dir.join(crate::provider::constants::STAGING_WAL_FILENAME),
-                    b"{}",
-                )
-                .expect("write a WAL at the top of the staging directory"),
+                "a WAL at the top of the staging directory" => {
+                    // A WAL that reads, so that its place alone is what counts.
+                    let flush_wal = staging_dir
+                        .join(format!("flush-into-{}", table.current_snapshot_id))
+                        .join(crate::provider::constants::STAGING_WAL_FILENAME);
+                    std::fs::copy(
+                        flush_wal,
+                        staging_dir.join(crate::provider::constants::STAGING_WAL_FILENAME),
+                    )
+                    .expect("copy the flush's WAL to the top of the staging directory");
+                }
                 "a WAL that does not parse" => {
                     let other_write = staging_dir.join("another-write");
                     std::fs::create_dir_all(&other_write)
