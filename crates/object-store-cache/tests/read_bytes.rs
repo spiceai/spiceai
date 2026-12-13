@@ -31,7 +31,9 @@ use object_store_cache::testing::{self, BlockStore, SlabStore, Tuning};
 use object_store_cache::{Cacheable, NodeCache, NodeCacheStats};
 use tokio::sync::Notify;
 
-use crate::support::{FaultStore, MIB, TestStore, all_paths, assert_same, config, data, put, slice};
+use crate::support::{
+    FaultStore, MIB, TestStore, all_paths, assert_same, config, data, put, slice,
+};
 
 const PATH: &str = "d/a.vortex";
 
@@ -133,7 +135,10 @@ async fn first_read_counts_the_requested_bytes_as_cold() {
     rig.read(range.clone(), "cold read").await;
 
     let after = rig.cache.stats();
-    assert_eq!(after.fetched_bytes_query, MIB, "one block fetched: {after:?}");
+    assert_eq!(
+        after.fetched_bytes_query, MIB,
+        "one block fetched: {after:?}"
+    );
     assert_read_bytes(&before, &after, 0, 10 * 1024, 10 * 1024);
 }
 
@@ -201,14 +206,14 @@ async fn concurrent_reads_of_an_absent_block_are_both_cold(size_known: bool) {
         "the follower waits on the leader"
     );
     gate.notify_one();
-    let followed = tokio::time::timeout(Duration::from_secs(5), follower)
+    let follower_bytes = tokio::time::timeout(Duration::from_secs(5), follower)
         .await
         .expect("the follower was served by the leader's GET")
         .expect("follower bytes");
     let led = leader.await.expect("join").expect("leader bytes");
     assert_same(&led, &slice(&rig.object, leader_range.clone()), "leader");
     assert_same(
-        &followed,
+        &follower_bytes,
         &slice(&rig.object, follower_range.clone()),
         "follower",
     );
@@ -306,7 +311,11 @@ async fn lookup_timeout_counts_the_store_read_as_cold() {
     .expect("the read returned while the disk stalls");
 
     let after = rig.cache.stats();
-    assert_eq!(after.lookup_timeouts - before.lookup_timeouts, 2, "{after:?}");
+    assert_eq!(
+        after.lookup_timeouts - before.lookup_timeouts,
+        2,
+        "{after:?}"
+    );
     assert_eq!(rig.store.gets() - gets, 1, "served from the store");
     assert_read_bytes(&before, &after, 0, 10, 10);
 }

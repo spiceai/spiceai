@@ -2099,16 +2099,23 @@ impl NodeCache {
             };
             let mut found = Vec::new();
             let (hits, missed, timed_out) = self
-                .lookup_into(size, &keys, &whole, lead, &mut full, |j, slot: SlotGuard| {
-                    // A range starting past the object's end fails below.
-                    let span = block_span(b, size, first + j as u64);
-                    warm += range
-                        .end
-                        .min(span.end)
-                        .saturating_sub(range.start.max(span.start));
-                    slot.resident();
-                    found.push(slot);
-                })
+                .lookup_into(
+                    size,
+                    &keys,
+                    &whole,
+                    lead,
+                    &mut full,
+                    |j, slot: SlotGuard| {
+                        // A range starting past the object's end fails below.
+                        let span = block_span(b, size, first + j as u64);
+                        warm += range
+                            .end
+                            .min(span.end)
+                            .saturating_sub(range.start.max(span.start));
+                        slot.resident();
+                        found.push(slot);
+                    },
+                )
                 .await;
             release_slots(&self.core, found);
             hit += hits;
