@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! The record format of the object-native Cayenne metastore prototype.
+//! The record format of the object-native Cayenne metastore.
 //!
 //! A record is the list of typed actions one metastore transaction committed.
 //! Large values (schemas, statistics, PK-index blobs, bloom filters) are
@@ -64,6 +64,55 @@ pub struct FileEntry {
     /// an earlier build recorded, or 0, and the file's scans read its footer.
     #[prost(message, optional, tag = "7")]
     pub stats: Option<RecordedStats>,
+    /// The partition values every row of the file shares, one per field of
+    /// its table's partition spec ([`SetPartitionSpec`]). Absent when the
+    /// file's rows were not split by partition: a reader then treats the file
+    /// as holding any partition and never skips it on these values.
+    #[prost(message, optional, tag = "8")]
+    pub partition: Option<PartitionValues>,
+}
+
+/// The values of a data file's partition fields.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Message)]
+pub struct PartitionValues {
+    /// One value per field of the table's partition spec, in the spec's
+    /// order, each in the typed partition-key encoding (`v1.<type>.n` for
+    /// NULL, `v1.<type>.v<hex>` otherwise).
+    #[prost(string, repeated, tag = "1")]
+    pub values: Vec<String>,
+}
+
+/// One field of a table's partition spec: an `acceleration.partition_by`
+/// entry.
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
+pub struct PartitionField {
+    /// The entry's name.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// The entry's SQL expression over one column.
+    #[prost(string, tag = "2")]
+    pub expression: String,
+    /// The column the expression reads. Its type is part of the spec: a value
+    /// hashed or truncated at one width is not the value at another, so the
+    /// column is never widened in place.
+    #[prost(string, tag = "3")]
+    pub column: String,
+}
+
+/// A table's partition spec: the fields whose values each of its data files
+/// records in [`FileEntry::partition`]. The spec is part of the table's
+/// identity: it is set while the table holds no rows, and never changed.
+///
+/// A reader that predates this action decodes it with no kind and refuses the
+/// dataset, so no build serves or rewrites a partitioned table while ignoring
+/// the per-file values.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SetPartitionSpec {
+    #[prost(string, tag = "1")]
+    pub table_id: String,
+    /// The fields, in `partition_by` order; never empty.
+    #[prost(message, repeated, tag = "2")]
+    pub fields: Vec<PartitionField>,
 }
 
 /// A data file's footer statistics as its writer recorded them.
@@ -181,6 +230,10 @@ pub struct CreateTable {
     #[prost(int64, tag = "11")]
     pub seq: i64,
     // Tag 12 is reserved.
+    /// How many snapshots the table's records have taken out of the live set:
+    /// the newest [`SnapshotDelta::generation`]. A checkpoint states it.
+    #[prost(uint64, tag = "13")]
+    pub snapshot_departures: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -259,6 +312,57 @@ pub struct FileKeys {
     pub table_id: String,
     #[prost(string, repeated, tag = "2")]
     pub keys: Vec<String>,
+}
+
+/// A replaced snapshot's manifest, kept as a delta from its successor: the
+/// table's current snapshot when a record took it out of the live set. It
+/// resolves to the successor's files, less `added` and the paths `own` names,
+/// each with the range from `exceptions` or else `range` (else the
+/// successor's), plus every entry of `own`. The successor may itself be
+/// replaced, so a snapshot resolves through a chain of deltas to a live one.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SnapshotDelta {
+    #[prost(string, tag = "1")]
+    pub table_id: String,
+    #[prost(string, tag = "2")]
+    pub snapshot_id: String,
+    #[prost(string, tag = "3")]
+    pub successor: String,
+    /// The snapshot's whole entry for each file whose entry differs from the
+    /// successor's beyond its range, or that the successor does not name.
+    #[prost(message, repeated, tag = "4")]
+    pub own: Vec<FileEntry>,
+    /// Paths the successor names and the snapshot does not.
+    #[prost(string, repeated, tag = "5")]
+    pub added: Vec<String>,
+    /// The range most shared files carry in the snapshot.
+    #[prost(message, optional, tag = "6")]
+    pub range: Option<SeqRange>,
+    /// Shared files whose range differs from `range`.
+    #[prost(message, repeated, tag = "7")]
+    pub exceptions: Vec<SeqRangeException>,
+    /// Which departure of the table kept this delta: a snapshot made live
+    /// again and replaced again is kept under a new generation, so a sweep's
+    /// timer for the earlier one does not apply to it.
+    #[prost(uint64, tag = "8")]
+    pub generation: u64,
+}
+
+/// A commit-sequence range, inclusive.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct SeqRange {
+    #[prost(int64, tag = "1")]
+    pub min: i64,
+    #[prost(int64, tag = "2")]
+    pub max: i64,
+}
+
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SeqRangeException {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(message, optional, tag = "2")]
+    pub range: Option<SeqRange>,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -570,7 +674,7 @@ pub enum Outcome {
 pub struct Action {
     #[prost(
         oneof = "action::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42, 43, 44, 45"
     )]
     pub kind: Option<action::Kind>,
 }
@@ -654,7 +758,7 @@ pub mod action {
         Prepare(super::Prepare),
         #[prost(message, tag = "38")]
         Resolve(super::Resolve),
-        // Tags 39 and 40 held retirement by snapshot in prototype builds; a
+        // Tags 39 and 40 held retirement by snapshot in earlier builds; a
         // record with them decodes with no kind and is refused.
         /// Files whose deletion is pending. A record that takes a file out of
         /// the live set retires it without this action; only a checkpoint
@@ -665,6 +769,18 @@ pub mod action {
         /// every entry and statistics row that names them.
         #[prost(message, tag = "42")]
         ForgetRetired(super::FileKeys),
+        /// The table's partition spec.
+        #[prost(message, tag = "43")]
+        SetPartitionSpec(super::SetPartitionSpec),
+        /// A replaced snapshot's delta. A record that takes a snapshot out of
+        /// the live set keeps it as a delta without this action; only a
+        /// checkpoint states the kept deltas with it.
+        #[prost(message, tag = "44")]
+        SetSnapshotDelta(super::SnapshotDelta),
+        /// Replaced snapshots no query reads any more: they leave the state,
+        /// with every replaced snapshot that resolves through them.
+        #[prost(message, tag = "45")]
+        ForgetSnapshots(super::RemoveBySnapshot),
     }
 }
 
@@ -701,7 +817,9 @@ impl Action {
             Kind::SetCurrentSnapshot(a) => &a.table_id,
             Kind::AdvanceSeq(a) => &a.table_id,
             Kind::AddFiles(a) => &a.table_id,
-            Kind::RemoveFiles(a) | Kind::RemoveFileStats(a) => &a.table_id,
+            Kind::RemoveFiles(a) | Kind::RemoveFileStats(a) | Kind::ForgetSnapshots(a) => {
+                &a.table_id
+            }
             Kind::SetFileStats(a) => &a.table_id,
             Kind::SetGroup(a) => &a.table_id,
             Kind::RemoveGroups(a) => &a.table_id,
@@ -721,6 +839,8 @@ impl Action {
             Kind::AddPartition(a) => &a.table_id,
             Kind::Unconverted(a) => &a.table_id,
             Kind::RetireFiles(a) | Kind::ForgetRetired(a) => &a.table_id,
+            Kind::SetPartitionSpec(a) => &a.table_id,
+            Kind::SetSnapshotDelta(a) => &a.table_id,
             Kind::AdvanceSourcePosition(_) | Kind::Prepare(_) | Kind::Resolve(_) => return None,
         })
     }
@@ -772,6 +892,9 @@ impl Action {
                 Kind::Resolve(_) => "Resolve",
                 Kind::RetireFiles(_) => "RetireFiles",
                 Kind::ForgetRetired(_) => "ForgetRetired",
+                Kind::SetPartitionSpec(_) => "SetPartitionSpec",
+                Kind::SetSnapshotDelta(_) => "SetSnapshotDelta",
+                Kind::ForgetSnapshots(_) => "ForgetSnapshots",
             },
         }
     }

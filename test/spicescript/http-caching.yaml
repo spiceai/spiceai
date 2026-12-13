@@ -8,7 +8,9 @@ description: >
   fetched again; inside caching_stale_while_revalidate_ttl the stale entry
   is served at once and refreshed behind it; inside caching_stale_if_error a
   failing origin is answered from the stale entry and past it the failure
-  reaches the client; and caching_max_items evicts whole entries.
+  reaches the client; and caching_max_items evicts whole entries. Only the
+  caching dataset that sets `on_zero_results: use_source` logs that caching
+  ignores it; the datasets that do not set it log nothing.
 
 sources:
   api: { kind: mock-http }
@@ -38,6 +40,10 @@ spicepod:
       name: budget
       params: *api
       acceleration: { enabled: true, engine: cayenne, refresh_mode: caching, params: { caching_ttl: 30s, caching_stale_while_revalidate_ttl: 1h, caching_max_items: '2' } }
+    - from: ${sources.api.url}/v1
+      name: zero_fallback
+      params: *api
+      acceleration: { enabled: true, engine: cayenne, refresh_mode: caching, on_zero_results: use_source, params: { caching_ttl: 1h } }
 
 steps:
   - source-exec:
@@ -47,6 +53,10 @@ steps:
         - "{ path: /v1/c, headers: { content-type: application/json }, body: '[{\"k\": \"c\", \"v\": 1}]' }"
         - "{ path: /v1/d, headers: { content-type: application/json }, body: '[{\"k\": \"d\", \"v\": 1}]' }"
   - start: {}
+  # Caching ignores on_zero_results; only the dataset that sets it is warned.
+  - assert-log:
+      contains: ['Dataset zero_fallback: `on_zero_results` is ignored when `refresh_mode: caching`']
+      count: { '`on_zero_results` is ignored when `refresh_mode: caching`': 1 }
 
   # Miss, then hit; another key is its own entry.
   - query: SELECT content FROM plain WHERE request_path = '/a'

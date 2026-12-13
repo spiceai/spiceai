@@ -1,7 +1,7 @@
 // Copyright 2026 The Spice.ai OSS Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Prototype inline head log. Acceptance is exclusively the head CAS.
+//! Inline head log. Acceptance is exclusively the head CAS.
 //!
 //! Persist [`PreparedAttempt`] before calling [`Writer::commit`]. After an error,
 //! retain it and call [`Writer::resolve`]; never replace an undecided logical write.
@@ -34,6 +34,10 @@ pub use reader::{DEFAULT_READ_CONCURRENCY, Opened, Poll, Reader, RecordWithCommi
 pub enum Error {
     #[snafu(display("Invalid head log: {reason}"))]
     Invalid { reason: String },
+    /// The store was not shown to enforce conditional writes, so no log is kept in it.
+    /// `reason` says what the probe found, or why it could not tell.
+    #[snafu(display("{reason}"))]
+    UnsuitableStore { reason: String },
     #[snafu(display("Head log storage error: {source}"))]
     Storage { source: object_store::Error },
     #[snafu(display("Head log conditional write error: {source}"))]
@@ -279,10 +283,12 @@ impl Writer {
             if_none_match: self.state.version.e_tag.clone(),
             ..object_store::GetOptions::default()
         };
-        let result = match self
-            .store
-            .get_opts(&self.prefix.clone().join("head"), options)
-            .await
+        let result = match crate::immutable::get_durable_opts(
+            self.store.as_ref(),
+            &self.prefix.clone().join("head"),
+            options,
+        )
+        .await
         {
             Ok(result) => result,
             Err(object_store::Error::NotModified { .. }) => return Ok(None),
@@ -685,8 +691,9 @@ impl Writer {
         )))
     }
 
-    /// Upload immutable caller data into this writer's generation. No garbage
-    /// collection runs in this prototype, so pending uploads cannot be retired.
+    /// Upload immutable caller data into this writer's generation. The
+    /// [`Collector`] never deletes uploads: objects a caller's payloads refer to
+    /// are the caller's to collect.
     /// # Errors
     /// Returns an error on an invalid name, different existing bytes, or storage failure.
     pub async fn upload(&mut self, name: &str, bytes: Bytes) -> Result<ObjectRef> {
@@ -908,12 +915,12 @@ pub async fn head_generation(store: &dyn ObjectStore, prefix: &Path) -> Result<O
     }
 }
 async fn read_head(store: &dyn ObjectStore, prefix: &Path) -> Result<HeadState> {
-    let result = store.get(&prefix.clone().join("head")).await?;
+    let result = crate::immutable::get_durable(store, &prefix.clone().join("head")).await?;
     decode_head(result).await
 }
 /// The head and its store time (`LastModified`, Unix milliseconds).
 async fn read_head_at(store: &dyn ObjectStore, prefix: &Path) -> Result<(HeadState, u64)> {
-    let result = store.get(&prefix.clone().join("head")).await?;
+    let result = crate::immutable::get_durable(store, &prefix.clone().join("head")).await?;
     let modified = u64::try_from(result.meta.last_modified.timestamp_millis()).unwrap_or_default();
     Ok((decode_head(result).await?, modified))
 }
@@ -928,22 +935,12 @@ async fn decode_head(result: object_store::GetResult) -> Result<HeadState> {
     Ok(HeadState { head, version })
 }
 async fn immutable(store: &dyn ObjectStore, path: &Path, bytes: Bytes) -> Result<()> {
-    match conditional_put(store, path, bytes.clone().into(), &Expected::Absent).await {
-        Ok(_) => Ok(()),
-        Err(error) => {
-            // Even a transport error may mean the create landed.
-            match store.get(path).await {
-                Ok(result) => {
-                    if result.bytes().await? == bytes {
-                        Ok(())
-                    } else {
-                        invalid("immutable object already exists with different bytes")
-                    }
-                }
-                Err(object_store::Error::NotFound { .. }) => Err(error.into()),
-                Err(error) => Err(error.into()),
-            }
+    match crate::put_immutable(store, path, bytes).await {
+        Ok(()) => Ok(()),
+        Err(object_store::Error::AlreadyExists { .. }) => {
+            invalid("immutable object already exists with different bytes")
         }
+        Err(error) => Err(error.into()),
     }
 }
 async fn load_checkpoint(
@@ -965,10 +962,58 @@ async fn load_checkpoint(
 
 async fn ensure_store(store: &dyn ObjectStore, prefix: &Path) -> Result<()> {
     let support = probe_conditional_writes(store, prefix).await;
-    if !support.is_enforced() {
-        return invalid(&format!(
-            "conditional write probe refused store: {support:?}"
-        ));
+    if support.is_enforced() {
+        return Ok(());
     }
-    Ok(())
+    Err(Error::UnsuitableStore {
+        reason: unsuitable_store_reason(&support),
+    })
+}
+
+/// Why a store whose probe found `support` keeps no log, worded as a cause clause.
+fn unsuitable_store_reason(support: &crate::ConditionalWriteSupport) -> String {
+    if let Some(refusal) = support.refusal_reason() {
+        format!("the store {refusal}, and shared state needs conditional writes it enforces")
+    } else if let Some(reason) = support.inconclusive_reason() {
+        format!("could not confirm that the store enforces conditional writes: {reason}")
+    } else {
+        "the store does not enforce conditional writes".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unsuitable_store_reason;
+    use crate::{ConditionalWriteSupport, Enforcement};
+
+    /// The refusal of a store says what the probe found, without the probe's debug value.
+    #[test]
+    fn unsuitable_store_reason_is_a_cause_clause() {
+        let unknown = |reason: &str| Enforcement::Unknown(reason.to_string());
+        for (support, expected) in [
+            (
+                ConditionalWriteSupport {
+                    create: unknown("could not write a probe object: bucket missing"),
+                    update: unknown("could not write a probe object: bucket missing"),
+                },
+                "could not confirm that the store enforces conditional writes: could not write a probe object: bucket missing",
+            ),
+            (
+                ConditionalWriteSupport {
+                    create: Enforcement::Enforced,
+                    update: Enforcement::Ignored,
+                },
+                "the store accepted a write whose If-None-Match or If-Match condition did not hold, and shared state needs conditional writes it enforces",
+            ),
+            (
+                ConditionalWriteSupport {
+                    create: Enforcement::Unsupported,
+                    update: Enforcement::Enforced,
+                },
+                "the store does not support conditional writes, and shared state needs conditional writes it enforces",
+            ),
+        ] {
+            assert_eq!(unsuitable_store_reason(&support), expected);
+        }
+    }
 }

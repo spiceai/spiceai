@@ -53,7 +53,8 @@ use prost::Message;
 use snafu::{Snafu, ensure};
 
 use crate::proto::{
-    Action, ColdEntry, DvEntry, FileEntry, FileStat, ObjRef, Record, Select, action::Kind,
+    Action, ColdEntry, DvEntry, FileEntry, FileStat, ObjRef, PartitionField, Record, Select,
+    action::Kind,
 };
 
 /// Why a record could not be applied: a guard failed or an action referred to
@@ -148,15 +149,25 @@ pub struct TableState {
     pub insert_records: SharedMap<Vec<u8>, i64>,
     pub pending_write_back: SharedMap<Vec<u8>, i64>,
     pub partitions: SharedMap<String, Partition>,
+    /// The table's partition spec (`SetPartitionSpec`): the fields whose values
+    /// each data file may record. `None` for an unpartitioned table.
+    pub partition_spec: Option<Arc<[PartitionField]>>,
     /// Keys of the files that left the live set and are not yet deleted: the
     /// durable retirement record. The record that takes a file out of the live
     /// set retires it: [`DatasetState::apply`] adds the keys live before the
     /// record and not after it. A file a record carries stays live and is never
     /// retired. A sweep deletes a retired file only after that record, then
     /// forgets it (`ForgetRetired`), and no record may make a retired key live
-    /// again. A retired data file keeps its entry and statistics until it is
-    /// forgotten, so a scan that captured it before the record still reads it.
+    /// again. A retired data file keeps its entry until it is forgotten, so a
+    /// scan that captured it before the record still reads it.
     pub retired: SharedSet<String>,
+    /// Snapshots a record took out of the live set and no sweep has forgotten,
+    /// each kept as a delta from its successor ([`crate::snapshots`]). `files`
+    /// holds no rows for them.
+    pub replaced: SharedMap<Arc<str>, Arc<crate::snapshots::SnapshotDelta>>,
+    /// How many snapshots records have taken out of the live set: the newest
+    /// delta's generation.
+    pub snapshot_departures: u64,
 }
 
 /// The table-relative key of a data file.
@@ -380,8 +391,49 @@ impl DatasetState {
     /// again is refused.
     fn apply_actions(&mut self, actions: &[Action]) -> Result<()> {
         let before = self.live_keys_before(actions);
+        let resolved = self.resolved_actions(actions);
+        let restored = self.restore_changed_rows(actions, &resolved)?;
+        let stats_written = Self::stats_written(actions, &resolved);
+        let snapshots_before = self.snapshots_before(actions, &resolved);
         for action in actions {
             self.apply_action(action)?;
+        }
+        let none = BTreeMap::new();
+        for (table_id, (files, replaced, live)) in snapshots_before {
+            if self.unknown.contains(&table_id) {
+                continue;
+            }
+            if let Some(table) = self.tables.get_mut(&table_id) {
+                let restored = restored.get(&table_id).unwrap_or(&none);
+                table
+                    .keep_replaced(&files, &replaced, &live, restored)
+                    .map_err(|snapshot| ApplyError::Guard {
+                        action: actions
+                            .iter()
+                            .chain(&resolved)
+                            .find(|action| {
+                                action.table_id() == Some(table_id.as_str())
+                                    && matches!(
+                                        action.kind,
+                                        Some(Kind::SetGroup(_) | Kind::SetCurrentSnapshot(_))
+                                    )
+                            })
+                            .map_or("SetGroup", Action::name),
+                        table_id: table_id.clone(),
+                        guard: format!("replaced snapshot {snapshot} made live does not resolve"),
+                    })?;
+            }
+        }
+        // Statistics are kept for live snapshots and ones with rows only: a
+        // snapshot the record made live and took out again keeps none.
+        for (table_id, snapshots) in stats_written {
+            if let Some(table) = self.tables.get_mut(&table_id) {
+                for snapshot in snapshots {
+                    if !table.keeps_file_stats(&snapshot) {
+                        table.drop_file_stats(&snapshot);
+                    }
+                }
+            }
         }
         for (table_id, (action, live_before)) in before {
             if self.unknown.contains(&table_id) {
@@ -450,6 +502,159 @@ impl DatasetState {
         before
     }
 
+    /// The actions of each prepared transaction `actions` commit.
+    fn resolved_actions(&self, actions: &[Action]) -> Vec<Action> {
+        let mut resolved = Vec::new();
+        for action in actions {
+            if let Some(Kind::Resolve(a)) = &action.kind
+                && a.commit
+                && let Some(prepared) = self.prepared.get(&a.txn)
+                && let Ok(inner) = prepared.record(&a.txn)
+            {
+                resolved.extend(inner.actions);
+            }
+        }
+        resolved
+    }
+
+    /// Restores, as rows, the manifest of every kept replaced snapshot one of
+    /// `actions` adds files to or removes listed files of, and of every one a
+    /// removal of all snapshots' files but some excludes while it resolves
+    /// through a removed one, before any of them apply: the record then changes
+    /// the manifest the snapshot resolves to, or keeps it. Returns them by
+    /// table.
+    fn restore_changed_rows(
+        &mut self,
+        actions: &[Action],
+        resolved: &[Action],
+    ) -> Result<BTreeMap<String, BTreeMap<Arc<str>, u64>>> {
+        // By table: the first action that asks for a restore, and the
+        // snapshots to restore.
+        let mut wanted: BTreeMap<String, (&'static str, BTreeSet<Arc<str>>)> = BTreeMap::new();
+        for action in actions.iter().chain(resolved) {
+            let (table_id, snapshots): (&str, Vec<Arc<str>>) = match &action.kind {
+                Some(Kind::AddFiles(a)) => (&a.table_id, vec![Arc::from(a.snapshot_id.as_str())]),
+                Some(Kind::RemoveFiles(a)) if select(a.select) == Select::Listed => (
+                    &a.table_id,
+                    a.snapshot_ids
+                        .iter()
+                        .map(|s| Arc::from(s.as_str()))
+                        .collect(),
+                ),
+                Some(Kind::RemoveFiles(a)) if select(a.select) == Select::AllExcept => {
+                    let Some(table) = self.tables.get(&a.table_id) else {
+                        continue;
+                    };
+                    let removed: BTreeSet<&str> = table
+                        .replaced
+                        .keys()
+                        .map(AsRef::as_ref)
+                        .filter(|s| selects(Select::AllExcept, &a.snapshot_ids, s))
+                        .collect();
+                    (&a.table_id, table.resolving_through(&removed))
+                }
+                _ => continue,
+            };
+            wanted
+                .entry(table_id.to_string())
+                .or_insert_with(|| (action.name(), BTreeSet::new()))
+                .1
+                .extend(snapshots);
+        }
+        let mut restored = BTreeMap::new();
+        for (table_id, (action, snapshots)) in wanted {
+            let Some(table) = self.tables.get_mut(&table_id) else {
+                continue;
+            };
+            let rows = table
+                .restore_rows(snapshots.iter().map(AsRef::as_ref))
+                .map_err(|snapshot| ApplyError::Guard {
+                    action,
+                    table_id: table_id.clone(),
+                    guard: format!("replaced snapshot {snapshot} does not resolve"),
+                })?;
+            if !rows.is_empty() {
+                restored.insert(table_id, rows);
+            }
+        }
+        Ok(restored)
+    }
+
+    /// The snapshots `actions` store file statistics for, by table.
+    fn stats_written(
+        actions: &[Action],
+        resolved: &[Action],
+    ) -> BTreeMap<String, BTreeSet<Arc<str>>> {
+        let mut written: BTreeMap<String, BTreeSet<Arc<str>>> = BTreeMap::new();
+        for action in actions.iter().chain(resolved) {
+            if let Some(Kind::SetFileStats(a)) = &action.kind
+                && let Some(stat) = &a.stat
+            {
+                written
+                    .entry(a.table_id.clone())
+                    .or_default()
+                    .insert(Arc::from(stat.snapshot_id.as_str()));
+            }
+        }
+        written
+    }
+
+    /// The files, kept deltas and live snapshots, before `actions` apply, of
+    /// every existing table one of them can change a snapshot's manifest in, or
+    /// take a snapshot out of the live set of. The copies share the state's
+    /// maps, so they cost nothing until the actions change them.
+    #[expect(
+        clippy::type_complexity,
+        reason = "one tuple per table, consumed right after the actions apply"
+    )]
+    fn snapshots_before(
+        &self,
+        actions: &[Action],
+        resolved: &[Action],
+    ) -> BTreeMap<
+        String,
+        (
+            SharedMap<FileKey, Arc<FileEntry>>,
+            SharedMap<Arc<str>, Arc<crate::snapshots::SnapshotDelta>>,
+            BTreeSet<Arc<str>>,
+        ),
+    > {
+        let mut before = BTreeMap::new();
+        // A table a record drops or creates is another table after it: none of
+        // the one before departs into it.
+        let recreated: BTreeSet<&str> = actions
+            .iter()
+            .chain(resolved)
+            .filter(|action| matches!(action.kind, Some(Kind::CreateTable(_) | Kind::DropTable(_))))
+            .filter_map(Action::table_id)
+            .collect();
+        for action in actions.iter().chain(resolved) {
+            let changes_snapshots = matches!(
+                action.kind,
+                Some(
+                    Kind::SetCurrentSnapshot(_)
+                        | Kind::SetGroup(_)
+                        | Kind::RemoveGroups(_)
+                        | Kind::AddFiles(_)
+                        | Kind::RemoveFiles(_)
+                )
+            );
+            if let (true, Some(table_id)) = (changes_snapshots, action.table_id())
+                && !recreated.contains(table_id)
+                && let Some(table) = self.tables.get(table_id)
+            {
+                before.entry(table_id.to_string()).or_insert_with(|| {
+                    (
+                        table.files.clone(),
+                        table.replaced.clone(),
+                        table.live_snapshots().into_iter().map(Arc::from).collect(),
+                    )
+                });
+            }
+        }
+        before
+    }
+
     #[expect(clippy::too_many_lines, reason = "one arm per action")]
     fn apply_action(&mut self, action: &Action) -> Result<()> {
         let name = action.name();
@@ -501,6 +706,7 @@ impl DatasetState {
                         vortex_config_json: a.vortex_config_json.clone(),
                         current_snapshot_id: a.current_snapshot_id.clone(),
                         seq: a.seq,
+                        snapshot_departures: a.snapshot_departures,
                         ..TableState::default()
                     },
                 );
@@ -550,6 +756,23 @@ impl DatasetState {
                 let snapshot: Arc<str> = Arc::from(a.snapshot_id.as_str());
                 for file in &a.files {
                     let key: FileKey = (Arc::clone(&snapshot), Arc::from(file.path.as_str()));
+                    if let Some(partition) = &file.partition {
+                        let fields = table.partition_spec.as_ref().map_or(0, |spec| spec.len());
+                        ensure!(
+                            fields > 0 && partition.values.len() == fields,
+                            GuardSnafu {
+                                action: name,
+                                table_id: a.table_id.clone(),
+                                guard: format!(
+                                    "file {} of snapshot {} records {} partition values for a \
+                                     spec of {fields} fields",
+                                    key.1,
+                                    key.0,
+                                    partition.values.len()
+                                ),
+                            }
+                        );
+                    }
                     ensure!(
                         a.upsert || !table.files.contains_key(&key),
                         GuardSnafu {
@@ -580,10 +803,31 @@ impl DatasetState {
                 table
                     .files
                     .retain(|(snapshot, _), _| !selects(kind, &a.snapshot_ids, snapshot));
+                // Statistics are kept for live snapshots and ones with rows
+                // only, as `SetFileStats` and a checkpoint's replay keep them.
+                let live: BTreeSet<Arc<str>> =
+                    table.live_snapshots().into_iter().map(Arc::from).collect();
+                table.file_stats.retain(|(snapshot, _), _| {
+                    !selects(kind, &a.snapshot_ids, snapshot) || live.contains(snapshot)
+                });
+                // Removing every snapshot's files, or all but some, takes the
+                // kept replaced snapshots' manifests too. A listed one was
+                // restored to rows before the record.
+                if kind != Select::Listed {
+                    let gone: Vec<Arc<str>> = table
+                        .replaced
+                        .keys()
+                        .filter(|snapshot| selects(kind, &a.snapshot_ids, snapshot))
+                        .cloned()
+                        .collect();
+                    table.forget_snapshots(gone.iter().map(AsRef::as_ref));
+                }
             }
             Kind::SetFileStats(a) => {
                 let table = self.table(name, &a.table_id)?;
-                if let Some(stat) = &a.stat {
+                if let Some(stat) = &a.stat
+                    && table.keeps_file_stats(&stat.snapshot_id)
+                {
                     table.file_stats.insert(
                         (
                             Arc::from(stat.snapshot_id.as_str()),
@@ -908,6 +1152,84 @@ impl DatasetState {
                     table
                         .file_stats
                         .retain(|(snapshot, path), _| !gone(snapshot, path));
+                    table.forget_in_deltas(&forgotten);
+                }
+            }
+            Kind::SetSnapshotDelta(a) => {
+                let table = self.table(name, &a.table_id)?;
+                ensure!(
+                    !table.live_snapshots().contains(a.snapshot_id.as_str()),
+                    GuardSnafu {
+                        action: name,
+                        table_id: a.table_id.clone(),
+                        guard: format!("snapshot {} kept as a delta is not live", a.snapshot_id),
+                    }
+                );
+                let delta = crate::snapshots::SnapshotDelta::from_proto(a).ok_or_else(|| {
+                    ApplyError::Guard {
+                        action: name,
+                        table_id: a.table_id.clone(),
+                        guard: format!(
+                            "every range exception of snapshot {} names its range",
+                            a.snapshot_id
+                        ),
+                    }
+                })?;
+                table
+                    .replaced
+                    .insert(Arc::from(a.snapshot_id.as_str()), Arc::new(delta));
+            }
+            Kind::ForgetSnapshots(a) => {
+                let table = self.table(name, &a.table_id)?;
+                ensure!(
+                    select(a.select) == Select::Listed,
+                    GuardSnafu {
+                        action: name,
+                        table_id: a.table_id.clone(),
+                        guard: "forgotten snapshots are listed".to_string(),
+                    }
+                );
+                let live = table.live_snapshots();
+                if let Some(snapshot) = a.snapshot_ids.iter().find(|s| live.contains(s.as_str())) {
+                    return GuardSnafu {
+                        action: name,
+                        table_id: a.table_id.clone(),
+                        guard: format!("forgotten snapshot {snapshot} is not live"),
+                    }
+                    .fail();
+                }
+                table.forget_snapshots(a.snapshot_ids.iter().map(String::as_str));
+            }
+            Kind::SetPartitionSpec(a) => {
+                let table = self.table(name, &a.table_id)?;
+                let guard = |guard: &'static str| GuardSnafu {
+                    action: name,
+                    table_id: a.table_id.clone(),
+                    guard,
+                };
+                ensure!(
+                    !a.fields.is_empty(),
+                    guard("a partition spec has at least one field")
+                );
+                ensure!(
+                    a.fields.iter().all(|field| !field.column.is_empty()),
+                    guard("a partition field names the column it reads")
+                );
+                if let Some(spec) = &table.partition_spec {
+                    // The same spec again, as a checkpoint states it, changes nothing.
+                    ensure!(
+                        **spec == *a.fields,
+                        guard("the partition spec is never changed once set")
+                    );
+                } else {
+                    // Rows already stored were not split by these fields.
+                    ensure!(
+                        table.files.is_empty()
+                            && table.inlined_data.is_empty()
+                            && table.cold.is_empty(),
+                        guard("a partition spec is set only while the table holds no rows")
+                    );
+                    table.partition_spec = Some(Arc::from(a.fields.as_slice()));
                 }
             }
             Kind::Prepare(a) => self.prepare(a)?,
@@ -988,6 +1310,7 @@ impl DatasetState {
                     Kind::CreateTable(_)
                         | Kind::DropTable(_)
                         | Kind::Unconverted(_)
+                        | Kind::SetPartitionSpec(_)
                         | Kind::Prepare(_)
                         | Kind::Resolve(_)
                 )
@@ -1015,8 +1338,8 @@ impl DatasetState {
 mod tests {
     use super::*;
     use crate::proto::{
-        AddFiles, AdvanceSeq, AdvanceSourcePosition, CreateTable, Prepare, Resolve, TableRef,
-        Unconverted,
+        AddFiles, AdvanceSeq, AdvanceSourcePosition, CreateTable, PartitionValues, Prepare,
+        Resolve, SetPartitionSpec, TableRef, Unconverted,
     };
 
     /// The obviously atomic apply: every action on a copy, kept only if all apply.
@@ -1041,7 +1364,7 @@ mod tests {
 
     fn random_action(rng: &mut Lcg) -> Action {
         let table_id = format!("t{}", rng.below(4));
-        let kind = match rng.below(9) {
+        let kind = match rng.below(10) {
             0 => Kind::CreateTable(CreateTable {
                 table_id,
                 name: format!("n{}", rng.below(5)),
@@ -1056,6 +1379,10 @@ mod tests {
                     .map(|_| FileEntry {
                         path: format!("f{}", rng.below(12)),
                         rows: 1,
+                        // Values for a spec of one or two fields, or none.
+                        partition: (rng.below(3) == 0).then(|| PartitionValues {
+                            values: (0..=rng.below(2)).map(|i| format!("v{i}")).collect(),
+                        }),
                         ..FileEntry::default()
                     })
                     .collect(),
@@ -1105,6 +1432,16 @@ mod tests {
                     actions: inner.encode_to_vec(),
                 })
             }
+            8 => Kind::SetPartitionSpec(SetPartitionSpec {
+                table_id,
+                fields: (0..rng.below(3))
+                    .map(|i| PartitionField {
+                        name: format!("p{i}"),
+                        expression: format!("e{}", rng.below(2)),
+                        column: format!("c{}", rng.below(2)),
+                    })
+                    .collect(),
+            }),
             _ => {
                 let other = format!("t{}", rng.below(4));
                 let mut footprint = vec![table_id, other];
@@ -1469,8 +1806,10 @@ mod tests {
     }
 
     /// `ForgetRetired` removes exactly its keys from the retired set, with the
-    /// entries and statistics that name them; another retired file keeps both,
-    /// and so does a live file, even one whose key a forget lists.
+    /// entries that name them; another retired file keeps its entry in the
+    /// replaced snapshot's delta, and a live file keeps its row and statistics,
+    /// even one whose key a forget lists. A replaced snapshot's statistics,
+    /// a cache, go when it leaves the live set.
     #[test]
     fn forget_drops_rows_and_stats_of_its_keys_only() {
         let mut state = DatasetState::default();
@@ -1507,13 +1846,22 @@ mod tests {
             .keys()
             .map(|(snapshot, path)| (snapshot.as_ref(), path.as_ref()))
             .collect();
-        assert_eq!(entries, [("s", "b"), ("s2", "c")]);
+        assert_eq!(entries, [("s2", "c")]);
+        let replaced: Vec<&str> = table.replaced.keys().map(AsRef::as_ref).collect();
+        assert_eq!(replaced, ["s"]);
+        let kept: Vec<String> = table
+            .snapshot_manifest("s")
+            .expect("the replaced snapshot resolves")
+            .into_keys()
+            .map(|path| path.to_string())
+            .collect();
+        assert_eq!(kept, ["b"]);
         let stat_keys: Vec<(&str, &str)> = table
             .file_stats
             .keys()
             .map(|(snapshot, path)| (snapshot.as_ref(), path.as_ref()))
             .collect();
-        assert_eq!(stat_keys, [("s", "b"), ("s2", "c")]);
+        assert_eq!(stat_keys, [("s2", "c")]);
 
         // A checkpoint carries the retired set, and the forget after it too.
         let mut rebuilt = DatasetState::default();
@@ -1620,6 +1968,179 @@ mod tests {
             .apply(&one(resolve("x", &["a"], true)))
             .expect("resolve after the checkpoint");
         assert_eq!(rebuilt.tables["a"].seq, 5);
+    }
+
+    fn spec(table_id: &str, fields: &[(&str, &str)]) -> Action {
+        Action::new(Kind::SetPartitionSpec(SetPartitionSpec {
+            table_id: table_id.into(),
+            fields: fields
+                .iter()
+                .map(|(name, expression)| PartitionField {
+                    name: (*name).into(),
+                    expression: (*expression).into(),
+                    column: "c".into(),
+                })
+                .collect(),
+        }))
+    }
+
+    fn tagged(table_id: &str, snapshot: &str, path: &str, values: &[&str]) -> Action {
+        Action::new(Kind::AddFiles(AddFiles {
+            table_id: table_id.into(),
+            snapshot_id: snapshot.into(),
+            files: vec![FileEntry {
+                path: path.into(),
+                rows: 1,
+                partition: Some(PartitionValues {
+                    values: values.iter().map(ToString::to_string).collect(),
+                }),
+                ..FileEntry::default()
+            }],
+            upsert: false,
+        }))
+    }
+
+    const HOUR: (&str, &str) = ("hour", "date_trunc('hour', timestamp)");
+    const TENANT: (&str, &str) = ("tenant", "bucket(64, tenant_id)");
+
+    /// A partition spec is set while the table holds no rows, states the same
+    /// fields again without change (as a checkpoint does), and is never
+    /// changed, emptied or added to a table that already holds rows, whose
+    /// files were not split by its fields.
+    #[test]
+    fn a_partition_spec_is_set_while_the_table_is_empty_and_never_changed() {
+        let mut state = DatasetState::default();
+        state
+            .apply(&Record {
+                committed_unix_ms: 0,
+                actions: vec![create_at("t"), spec("t", &[HOUR, TENANT])],
+            })
+            .expect("a spec in the record that creates the table");
+        state
+            .apply(&one(spec("t", &[HOUR, TENANT])))
+            .expect("the same spec again");
+        let fields = state.tables["t"]
+            .partition_spec
+            .as_deref()
+            .map(|fields| fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>());
+        assert_eq!(fields, Some(vec!["hour", "tenant"]));
+        let set = state.clone();
+
+        for (fields, expected) in [
+            (&[HOUR][..], "the partition spec is never changed once set"),
+            (
+                &[TENANT, HOUR][..],
+                "the partition spec is never changed once set",
+            ),
+            (&[][..], "a partition spec has at least one field"),
+        ] {
+            let outcome = state.apply(&one(spec("t", fields)));
+            assert!(refused_as(&outcome, expected), "{fields:?}: {outcome:?}");
+        }
+        assert_eq!(state, set);
+
+        state.apply(&one(create_at("v"))).expect("create v");
+        let unnamed_column = Action::new(Kind::SetPartitionSpec(SetPartitionSpec {
+            table_id: "v".into(),
+            fields: vec![PartitionField {
+                name: "hour".into(),
+                expression: "date_trunc('hour', ts)".into(),
+                column: String::new(),
+            }],
+        }));
+        let outcome = state.apply(&one(unnamed_column));
+        assert!(
+            refused_as(&outcome, "a partition field names the column it reads"),
+            "{outcome:?}"
+        );
+        assert_eq!(state.tables["v"].partition_spec, None);
+
+        state.apply(&one(create_at("u"))).expect("create u");
+        state
+            .apply(&one(files("u", "s", &["a"])))
+            .expect("an unsplit file");
+        let late = state.apply(&one(spec("u", &[HOUR])));
+        assert!(
+            refused_as(
+                &late,
+                "a partition spec is set only while the table holds no rows"
+            ),
+            "{late:?}"
+        );
+        assert_eq!(state.tables["u"].partition_spec, None);
+    }
+
+    /// A file records exactly one value per field of its table's spec; a table
+    /// with no spec takes no values, and a file with none (rows not split by
+    /// partition) is accepted and kept without values.
+    #[test]
+    fn a_file_records_one_value_per_field_of_its_tables_spec() {
+        let mut state = DatasetState::default();
+        state.apply(&one(create_at("plain"))).expect("create plain");
+        let unpartitioned = state.apply(&one(tagged("plain", "s", "a", &["v1.i64.v31"])));
+        assert!(
+            refused_as(
+                &unpartitioned,
+                "file a of snapshot s records 1 partition values for a spec of 0 fields"
+            ),
+            "{unpartitioned:?}"
+        );
+
+        state
+            .apply(&Record {
+                committed_unix_ms: 0,
+                actions: vec![create_at("t"), spec("t", &[HOUR, TENANT])],
+            })
+            .expect("create t");
+        let values = ["v1.ts_ns.v31", "v1.i64.v37"];
+        state
+            .apply(&one(tagged("t", "s", "a", &values)))
+            .expect("one value per field");
+        let short = state.apply(&one(tagged("t", "s", "b", &values[..1])));
+        assert!(
+            refused_as(
+                &short,
+                "file b of snapshot s records 1 partition values for a spec of 2 fields"
+            ),
+            "{short:?}"
+        );
+        state
+            .apply(&one(files("t", "s", &["c"])))
+            .expect("a file with no values");
+
+        let table = &state.tables["t"];
+        let recorded = |path: &str| {
+            table
+                .files
+                .get(&(Arc::from("s"), Arc::from(path)))
+                .map(|file| file.partition.clone())
+        };
+        assert_eq!(
+            recorded("a"),
+            Some(Some(PartitionValues {
+                values: values.iter().map(ToString::to_string).collect()
+            }))
+        );
+        assert_eq!(recorded("b"), None, "the refused file is not stored");
+        assert_eq!(recorded("c"), Some(None));
+    }
+
+    /// The spec is part of a table's identity, so a transaction across
+    /// datasets, which may change only data, cannot carry it.
+    #[test]
+    fn a_prepared_transaction_cannot_set_a_partition_spec() {
+        let mut state = DatasetState::default();
+        state.apply(&one(create("a"))).expect("create a");
+        let outcome = state.apply(&one(prepare("x", &["a"], vec![spec("a", &[HOUR])])));
+        assert!(
+            refused_as(
+                &outcome,
+                "SetPartitionSpec changes a table of its footprint and no table's identity"
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(state.tables["a"].partition_spec, None);
+        assert!(state.prepared.is_empty());
     }
 
     /// Applying in place restores what a refused record changed: after every

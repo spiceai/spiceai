@@ -65,6 +65,11 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// Waits for the table's background maintenance to settle.
     async fn quiesce(&self);
 
+    /// Whether the table refuses every write and query until it is reloaded
+    /// from what its catalog committed: a write could not learn whether its
+    /// change committed, so nothing it had not saved can be saved any more.
+    fn refuses_work_until_reload(&self) -> bool;
+
     /// Stages `data` for an atomic append.
     ///
     /// # Errors

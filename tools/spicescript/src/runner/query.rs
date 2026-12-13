@@ -381,7 +381,9 @@ pub(super) async fn answer_attempt(
 }
 
 /// The query's `sends`/`keeps` checks at this instance's place, against the
-/// SQL its plan sends to the source.
+/// SQL its plan sends to the source. Through a sidecar that is the
+/// sidecar's plan, which sends its reads to the upstream rather than SQL to
+/// a source.
 pub(super) async fn check_sent(instance: &mut Instance, q: &QueryStep, sql: &str) -> Result<()> {
     let here: Vec<&crate::script::SentCheck> = q
         .sent

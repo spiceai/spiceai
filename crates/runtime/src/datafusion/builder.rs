@@ -45,7 +45,6 @@ use datafusion::{
     execution::{
         DiskManager, FunctionRegistry, SessionStateBuilder,
         disk_manager::DiskManagerMode,
-        memory_pool::{GreedyMemoryPool, TrackConsumersPool},
         object_store::ObjectStoreRegistry,
         runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
     },
@@ -1677,11 +1676,17 @@ fn validate_compaction_memory_fraction(fraction: f64) -> Option<f64> {
 
 /// Build a dedicated [`RuntimeEnv`] for background Cayenne compaction.
 ///
-/// Sizes a separate [`GreedyMemoryPool`] to `compaction_memory_bytes` (carved
-/// from the query memory limit) wrapped in a [`TrackConsumersPool`] for
-/// accounting, while sharing the query environment's object-store registry so
+/// Sizes a separate pool to `compaction_memory_bytes` (carved from the query
+/// memory limit), sharing the query environment's object-store registry so
 /// compaction reads and writes the same stores. The query and compaction pools
 /// together never exceed the operator's configured memory limit.
+///
+/// The pool is the query pool's kind (`tracked_query_memory_pool`), not a plain
+/// `GreedyMemoryPool`: a sorted rewrite runs `ExternalSorter`s that spill only
+/// when a grow fails, so on a greedy pool they grow until it is full and the
+/// `cayenne_scan` feeding them cannot reserve its next batch ("Out of query
+/// memory"), failing every pass. Holding back the same slice of the pool from
+/// spillable consumers leaves the scan room and makes the sorters spill.
 fn build_compaction_runtime_env(
     compaction_memory_bytes: u64,
     object_store_registry: Arc<dyn ObjectStoreRegistry>,
@@ -1703,10 +1708,7 @@ fn build_compaction_runtime_env(
     #[expect(clippy::cast_possible_truncation)]
     let compaction_bytes = compaction_memory_bytes as usize;
 
-    let memory_pool = Arc::new(TrackConsumersPool::new(
-        GreedyMemoryPool::new(compaction_bytes),
-        topn,
-    ));
+    let memory_pool = super::query_memory_pool::tracked_query_memory_pool(compaction_bytes, topn);
 
     let runtime_env_builder = RuntimeEnvBuilder::default()
         // Share the query environment's object-store registry so the stores
@@ -2493,6 +2495,50 @@ mod tests {
             ),
             "compaction env must share the query object-store registry"
         );
+    }
+
+    #[tokio::test]
+    async fn compaction_pool_keeps_scan_headroom_from_sorters() {
+        use datafusion::execution::memory_pool::MemoryConsumer;
+
+        let object_store_registry: Arc<dyn ObjectStoreRegistry> = Arc::new(
+            SpiceObjectStoreRegistry::new(tokio::runtime::Handle::current()),
+        );
+        let pool_size: usize = 64 * 1024 * 1024;
+        let compaction_env =
+            build_compaction_runtime_env(pool_size as u64, object_store_registry, None)
+                .expect("compaction RuntimeEnv should build");
+        let pool = &compaction_env.memory_pool;
+
+        // A sorted rewrite: two per-partition sorters grow until the pool refuses
+        // them, which is what makes an `ExternalSorter` spill.
+        let mut sorters: Vec<_> = (0..2)
+            .map(|partition| {
+                MemoryConsumer::new(format!("ExternalSorter[{partition}]"))
+                    .with_can_spill(true)
+                    .register(pool)
+            })
+            .collect();
+        loop {
+            let mut grew = false;
+            for sorter in &mut sorters {
+                grew |= sorter.try_grow(1024 * 1024).is_ok();
+            }
+            if !grew {
+                break;
+            }
+        }
+        assert!(
+            pool.reserved() < pool_size,
+            "spillable sorters must not fill the compaction pool"
+        );
+
+        // The scan feeding them still reserves its next batch.
+        let scan = MemoryConsumer::new("cayenne_scan[t, partition=0]")
+            .with_can_spill(false)
+            .register(pool);
+        scan.try_grow(2 * 1024 * 1024)
+            .expect("the compaction scan must get a batch while the sorters hold the pool");
     }
 
     #[test]
