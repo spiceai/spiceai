@@ -3264,6 +3264,11 @@ pub struct CayenneTableProvider {
     /// after Stage A, then Stage B takes this lock for move + listing cache
     /// invalidation so readers still observe one ordered visibility boundary.
     visibility_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Signalled after a transaction that marked durable write-back keys has
+    /// committed and published, so the backlog gauge can count the new markers
+    /// at once instead of when the next delivery attempt returns. Shared across
+    /// writer clones, like the locks above.
+    write_back_commits: Arc<tokio::sync::Notify>,
     /// Makes the deletion-view, protected-snapshots, and inlined-data
     /// visibility appear to change atomically to scans.
     ///
@@ -16308,6 +16313,7 @@ impl CayenneTableProvider {
             dataset_name,
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
             visibility_lock: Arc::new(tokio::sync::Mutex::new(())),
+            write_back_commits: Arc::new(tokio::sync::Notify::new()),
             scan_state_lock: Arc::new(tokio::sync::RwLock::new(())),
             table_writes,
             last_query_ns: Arc::new(AtomicU64::new(u64::MAX)),
@@ -16762,6 +16768,17 @@ impl CayenneTableProvider {
     #[must_use]
     pub fn is_durable_write_back(&self) -> bool {
         self.durable_write_back
+    }
+
+    /// Signalled each time a committed transaction leaves new durable
+    /// write-back markers, so a watcher can re-count the backlog right away.
+    ///
+    /// Uses [`tokio::sync::Notify::notify_one`], so a commit that lands while the
+    /// watcher is busy leaves a permit and is never missed. The signal says only
+    /// that the marker set grew; the count comes from the catalog.
+    #[must_use]
+    pub fn write_back_commit_signal(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.write_back_commits)
     }
 
     /// The shared [`RuntimeEnv`] this provider was created with — carries the
@@ -18993,6 +19010,7 @@ impl CayenneTableProvider {
             dataset_name: self.dataset_name.clone(),
             write_lock: Arc::clone(&self.write_lock), // Shared across all clones for same table
             visibility_lock: Arc::clone(&self.visibility_lock),
+            write_back_commits: Arc::clone(&self.write_back_commits),
             scan_state_lock: Arc::clone(&self.scan_state_lock),
             table_writes: self.table_writes.clone(),
             last_query_ns: Arc::clone(&self.last_query_ns),
@@ -42619,6 +42637,21 @@ impl CayenneTableProvider {
     /// whatever the table's own reuse mode.
     fn serves_from_writer(&self) -> bool {
         !self.table_writes.allows() && self.data_in_object_native_location()
+    }
+
+    /// Whether `error` is this table's refusal of a write while the renewal of
+    /// this instance's writer lease is late ([`Self::ensure_writes_allowed`]):
+    /// the write changed nothing, and succeeds if sent again once the renewal
+    /// lands.
+    #[must_use]
+    pub fn refused_until_renewal(&self, error: &DataFusionError) -> bool {
+        matches!(
+            error.find_root(),
+            DataFusionError::Execution(message)
+                if *message == crate::metastore::object_native::late_renewal_message(
+                    &self.table_metadata.table_name,
+                )
+        )
     }
 
     /// Refuse a write this table may not make now, before any of it is

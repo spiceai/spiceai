@@ -245,6 +245,11 @@ struct RunArgs {
     #[arg(long, default_value_t = 30)]
     duration_secs: u64,
 
+    /// Seconds one OTLP export may wait for its reply before it counts as failed and the writer
+    /// reconnects. Without a bound, one lost reply would hang the run.
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+    export_timeout_secs: u64,
+
     /// Number of distinct synthetic `service_name` values.
     #[arg(long, default_value_t = 64)]
     services: usize,
@@ -488,6 +493,7 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
             post_query_runs: args.post_query_runs,
             corpus_dir: args.corpus.clone(),
             corpus_max_date: args.corpus_max_date.clone(),
+            export_timeout: Duration::from_secs(args.export_timeout_secs),
         },
         s3_backend.as_ref().map(|s| s.counters.as_ref()),
     )

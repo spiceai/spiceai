@@ -199,6 +199,7 @@ pub fn state_as_root(state: &crate::DatasetState) -> Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pages::state_as_root_pages;
     use crate::state::{Inlined, InlinedDel, Partition, TableStats};
     use crate::{DatasetState, ObjRef};
     use std::sync::Arc;
@@ -320,5 +321,24 @@ mod tests {
         let mut rebuilt = DatasetState::default();
         rebuilt.apply(&record).expect("checkpoint applies");
         assert_eq!(rebuilt.tables["id"], s);
+
+        // Paged: the concatenated pages rebuild the same state, whatever the
+        // page size: one item per page, a few per page, and one page.
+        let mut whole = DatasetState::default();
+        whole.tables.insert("id".into(), s.clone());
+        for (target, at_least) in [(1, 20), (64, 2), (u64::MAX, 1)] {
+            let pages = state_as_root_pages(&whole, target);
+            assert!(
+                pages.len() >= at_least,
+                "{} pages at target {target}",
+                pages.len()
+            );
+            let bytes: Vec<u8> = pages.concat();
+            let record = <Record as prost::Message>::decode(bytes.as_slice()).expect("decodes");
+            let mut rebuilt = DatasetState::default();
+            rebuilt.apply(&record).expect("paged checkpoint applies");
+            assert_eq!(rebuilt.tables["id"], s, "target {target}");
+            assert_eq!(pages, state_as_root_pages(&whole, target), "deterministic");
+        }
     }
 }
