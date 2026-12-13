@@ -719,7 +719,8 @@ impl Tier {
 struct TierReadings {
     /// The warm tier's statistics, which count its warm and cold read bytes.
     warm: Box<object_store_cache::NodeCacheStats>,
-    /// Bytes the memory segment cache served.
+    /// Bytes every Vortex segment cache of the process has served since it
+    /// started, in whole segment buffers.
     hot_read_bytes: u64,
 }
 
@@ -749,7 +750,7 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
         name: "cayenne_read_bytes",
         kind: DiskCacheInstrumentKind::Counter,
-        description: "Cumulative bytes reads of Cayenne data files asked for, by the tier that served them: hot from the in-memory segment cache, warm from the local disk, cold from the object store. Bytes taken from another read's download in flight count as cold.",
+        description: "Cumulative bytes reads of Cayenne data were served, by tier: hot is every Vortex segment cache hit in the process since it started, in whole segment buffers; warm and cold are the bytes reads of data files asked for from the local disk and from the object store, footers included. Bytes taken from another read's download in flight count as cold.",
         unit: "By",
         series: &[
             (|r| r.hot_read_bytes, &[HOT]),

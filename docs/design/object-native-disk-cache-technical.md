@@ -351,15 +351,25 @@ empty path) publishes the two zeros from the start. Otherwise no series is publi
 opens the warm tier: from then on, every series if it opened, or the two
 zeros if it could not.
 
-Where it holds data it also publishes `cayenne_read_bytes`, all three series
-from `0`: the bytes each read of a data file or deletion vector asked for, by
-the tier that served them. `hot` is what the in-memory segment cache served,
-`warm` what came from resident blocks, and `cold` what came from the store,
-including bytes taken from another read's fetch in flight and reads passed to
-the store. The segment cache is one per process, so `hot` also counts its hits
-on Vortex files outside the location, and those of a format's private segment
-cache, which stay in the total after that cache is dropped. Two
-numbers judge the warm tier:
+Where it holds data it also publishes `cayenne_read_bytes`, the bytes reads
+were served, by tier:
+
+- `warm` and `cold` start at `0`: the bytes each read of a data file or
+  deletion vector asked for that came from resident blocks (`warm`) or from
+  the store (`cold`, including bytes taken from another read's fetch in
+  flight and reads passed to the store). Footers count here too. A range read
+  is counted when it returns, a streamed body one chunk (up to 8 MiB) at a
+  time as it reaches each chunk, so a body dropped early can count up to one
+  chunk more than was read; a body passed to the store is counted as each of
+  its pieces is read.
+- `hot` counts every Vortex segment cache hit in the process since it
+  started, in whole segment buffers, so it is not `0` when the series first
+  appears. The segment cache is one per process: `hot` includes hits on
+  Vortex files outside the location, and those of a format's private segment
+  cache, which stay in the total after that cache is dropped. It never
+  includes file footers.
+
+Two numbers judge the warm tier:
 
 1. The hot share, `hot / (hot + warm + cold)`: how much memory already serves.
 2. The cold share of what memory did not serve, `cold / (warm + cold)`. Low

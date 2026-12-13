@@ -604,3 +604,43 @@ async fn warm_tier_metrics_follow_the_registration() {
     cayenne::disk_cache::close_process_disk_cache(Duration::from_secs(5)).await;
     assert!(process_disk_cache_metrics().is_none(), "after the shutdown");
 }
+
+/// An open whose task is cancelled before it finishes, as when its runtime
+/// shuts down, still settles the warm tier: its metrics report that it holds
+/// nothing rather than nothing at all, for good.
+#[test]
+fn a_cancelled_open_reports_that_the_warm_tier_holds_nothing() {
+    use cayenne::disk_cache::{ProcessDiskCacheMetrics, process_disk_cache_metrics};
+    crate::common::require_process_per_test("it registers the process disk cache");
+    let started = Arc::new(tokio::sync::Notify::new());
+    assert!(cayenne::disk_cache::register_opener({
+        let started = Arc::clone(&started);
+        move || async move {
+            started.notify_one();
+            std::future::pending::<()>().await;
+        }
+    }));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let first_catalog = tokio::spawn(cayenne::disk_cache::process_disk_cache_or_open());
+        started.notified().await;
+        assert!(
+            process_disk_cache_metrics().is_none(),
+            "while the open runs"
+        );
+        first_catalog.abort();
+    });
+    // Shutting the runtime down cancels the open's task.
+    drop(runtime);
+    assert!(
+        matches!(
+            process_disk_cache_metrics(),
+            Some(ProcessDiskCacheMetrics::HoldsNothing)
+        ),
+        "after the open was cancelled"
+    );
+}
