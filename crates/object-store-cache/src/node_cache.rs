@@ -2678,7 +2678,7 @@ impl Core {
                 if let Err(source) = self.mark_for_discard(&e).await {
                     self.record_error(ErrorOp::Evict, format!(
                         "Failed to record in {} that the node cache must be discarded when it next opens, so after a restart it may list blocks of objects it could not evict. Check that the cache directory's disk is writable: {source}",
-                        self.config.dir.display()
+                        self.config.dir.join(BLOCKS_DIR).display()
                     ));
                 }
                 Err(e)

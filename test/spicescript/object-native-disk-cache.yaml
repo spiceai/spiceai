@@ -109,6 +109,7 @@ steps:
     only: disk-cache
   - assert-files:
       contains: ['.spice/data/warm/lock', '^\.spice/data/warm/blocks/slabs/slab-[0-9]+\.dat$']
+      lacks: ['^\.spice/data/warm/slabs/', '^\.spice/data/warm/DISCARD$']
     only: disk-cache
   # With no setting there is a warm tier: it holds data, or, where the
   # automatic size finds no room it may use, nothing; either way it says so

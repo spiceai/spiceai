@@ -798,6 +798,10 @@ async fn change_goes_ahead_when_a_failed_eviction_cannot_be_recorded() {
         last.contains("discarded when it next opens"),
         "the recorded error names the unwritten record: {last}"
     );
+    assert!(
+        last.contains(&blocks.display().to_string()),
+        "the recorded error names the folder the record goes in: {last}"
+    );
     cached
         .delete(&a)
         .await
