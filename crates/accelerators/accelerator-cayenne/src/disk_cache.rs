@@ -67,8 +67,7 @@ pub(crate) fn install(
 
 /// Whether the budget for `mount` comes from a declared storage limit, as
 /// [`budget_for_mount`] decides: in a container, with no size configured, on
-/// the container's root filesystem, a Kubernetes `emptyDir`, or a mount that
-/// is not known.
+/// the container's root filesystem or a Kubernetes `emptyDir`.
 fn storage_limit_consulted(
     budget: DiskCacheBudget,
     sizing: SizingInputs,
@@ -79,11 +78,11 @@ fn storage_limit_consulted(
         return false;
     }
     match mount {
-        None | Some(DiskCacheMount::EmptyDir) => true,
+        Some(DiskCacheMount::EmptyDir) => true,
         Some(DiskCacheMount::Root { fstype }) => {
             container == ContainerSignal::Runtime || is_container_image_fstype(fstype)
         }
-        Some(DiskCacheMount::Mounted) => false,
+        None | Some(DiskCacheMount::Mounted) => false,
     }
 }
 
@@ -252,9 +251,6 @@ enum DiskCacheBudget {
     /// storage limit declared and only the path set: an eighth of memory, in
     /// bytes.
     EighthOfMemory(u64),
-    /// In a container whose warm directory's mount is unknown (no
-    /// mountinfo), with neither setting: an eighth of memory, in bytes.
-    EighthOfMemoryMountUnknown(u64),
 }
 
 /// Where the budget the warm tier opened with came from, for its log line.
@@ -267,8 +263,6 @@ enum DiskCacheBasis {
     HalfOfStorageLimit(u64),
     /// In a container, on the node's disk with no storage limit declared.
     EighthOfMemory,
-    /// In a container whose warm directory's mount is unknown.
-    EighthOfMemoryMountUnknown,
     /// Under a cgroup memory limit with no other sign of a container, which
     /// may be a host's `systemd` limit.
     EighthOfMemoryUnderMemoryLimit,
@@ -288,7 +282,6 @@ impl DiskCacheBasis {
                 format_bytes(limit)
             ),
             Self::EighthOfMemory
-            | Self::EighthOfMemoryMountUnknown
             | Self::EighthOfMemoryUnderMemoryLimit
             | Self::EighthOfMemoryVolumeUnknown => "an eighth of memory".to_string(),
         }
@@ -312,9 +305,6 @@ impl DiskCacheBasis {
             ),
             Self::EighthOfMemory => format!(
                 "an eighth of memory, because in a container the volume Spice sees can be larger than its storage limit and no limit is declared for this pod. Set `runtime.params.{mb}` to change it."
-            ),
-            Self::EighthOfMemoryMountUnknown => format!(
-                "an eighth of memory, because in a container the volume Spice sees can be larger than its storage limit. Set `runtime.params.{mb}` to change it."
             ),
             Self::EighthOfMemoryUnderMemoryLimit => format!(
                 "an eighth of memory, because Spice runs under a memory limit, as in a container, where the volume it sees can be larger than its storage limit. Set `runtime.params.{mb}` to change it."
@@ -347,15 +337,10 @@ fn disk_cache_budget_bytes(
         (DiskCacheBudget::HalfOfStorageLimit(limit), _) => {
             (limit / 2, DiskCacheBasis::HalfOfStorageLimit(limit))
         }
-        (
-            DiskCacheBudget::EighthOfMemory(bytes)
-            | DiskCacheBudget::EighthOfMemoryMountUnknown(bytes),
-            _,
-        ) if under_memory_limit => (bytes, DiskCacheBasis::EighthOfMemoryUnderMemoryLimit),
-        (DiskCacheBudget::EighthOfMemory(bytes), _) => (bytes, DiskCacheBasis::EighthOfMemory),
-        (DiskCacheBudget::EighthOfMemoryMountUnknown(bytes), _) => {
-            (bytes, DiskCacheBasis::EighthOfMemoryMountUnknown)
+        (DiskCacheBudget::EighthOfMemory(bytes), _) if under_memory_limit => {
+            (bytes, DiskCacheBasis::EighthOfMemoryUnderMemoryLimit)
         }
+        (DiskCacheBudget::EighthOfMemory(bytes), _) => (bytes, DiskCacheBasis::EighthOfMemory),
         (DiskCacheBudget::MostOfVolume, Some(total)) => (
             total.saturating_sub(object_store_cache::volume_floor_bytes(
                 total,
@@ -378,8 +363,8 @@ fn disk_cache_budget_bytes(
 /// default, or takes the memory share for a path. The mount at `/` is the
 /// container's root only when it is an image filesystem or a container
 /// runtime left its mark: under a memory limit alone it is a host's or VM's
-/// own disk. A mount of its own keeps the budget, and an unknown mount (not
-/// Linux) takes half of a declared limit, or else the memory share by default.
+/// own disk. A mount of its own, or an unknown one (not Linux), keeps the
+/// budget.
 fn budget_for_mount(
     budget: DiskCacheBudget,
     sizing: SizingInputs,
@@ -390,24 +375,12 @@ fn budget_for_mount(
         return Ok(budget);
     }
     let node_disk = match mount {
-        // The volume may be the node's disk: a declared limit bounds it.
-        None => {
-            return Ok(match (sizing.storage_limit, budget) {
-                (Some(limit), _) => DiskCacheBudget::HalfOfStorageLimit(limit),
-                (None, DiskCacheBudget::HalfOfVolume) => {
-                    DiskCacheBudget::EighthOfMemoryMountUnknown(disk_cache_default_budget_bytes(
-                        sizing.total_memory,
-                    ))
-                }
-                (None, other) => other,
-            });
-        }
         Some(DiskCacheMount::Root { fstype })
             if container == ContainerSignal::Runtime || is_container_image_fstype(fstype) =>
         {
             format!("on the container's root filesystem ({fstype})")
         }
-        Some(DiskCacheMount::Mounted | DiskCacheMount::Root { .. }) => return Ok(budget),
+        None | Some(DiskCacheMount::Mounted | DiskCacheMount::Root { .. }) => return Ok(budget),
         Some(DiskCacheMount::EmptyDir) => "on a Kubernetes emptyDir volume".to_string(),
     };
     match (sizing.storage_limit, budget) {
@@ -1227,8 +1200,8 @@ mod test {
 
     /// A storage limit that is not a number of bytes is reported where the
     /// size would have come from it: in a container, with no size set, on its
-    /// root filesystem, an `emptyDir` or an unknown mount. A set size, a host
-    /// and a volume of its own do not read it.
+    /// root filesystem or an `emptyDir`. A set size, a host, a volume of its
+    /// own and an unknown mount do not read it.
     #[test]
     fn an_unparsable_storage_limit_warns_only_where_it_would_size_the_warm_tier() {
         let location = "s3://bucket/state/";
@@ -1247,8 +1220,6 @@ mod test {
                 (IMAGE_ROOT_LIMIT, Some(&overlay)),
                 (MEMORY_LIMIT, Some(&overlay)),
                 (RUNTIME, Some(&DiskCacheMount::EmptyDir)),
-                (RUNTIME, None),
-                (MEMORY_LIMIT, None),
             ] {
                 assert_eq!(
                     warn(budget, container, mount).as_deref(),
@@ -1262,6 +1233,8 @@ mod test {
                 (HOST, None),
                 (RUNTIME, Some(&DiskCacheMount::Mounted)),
                 (MEMORY_LIMIT, Some(&ext4)),
+                (RUNTIME, None),
+                (MEMORY_LIMIT, None),
             ] {
                 assert_eq!(
                     warn(budget, container, mount),
@@ -1569,26 +1542,16 @@ mod test {
             ),
             (8 * GIB, DiskCacheBasis::EighthOfMemory)
         );
-        assert_eq!(
-            disk_cache_budget_bytes(
-                DiskCacheBudget::EighthOfMemoryMountUnknown(8 * GIB),
-                None,
-                sizing(RUNTIME)
-            ),
-            (8 * GIB, DiskCacheBasis::EighthOfMemoryMountUnknown)
-        );
         // A memory limit alone may be a host's, so the line does not say
         // Spice is in a container.
-        for budget in [
-            DiskCacheBudget::EighthOfMemory(8 * GIB),
-            DiskCacheBudget::EighthOfMemoryMountUnknown(8 * GIB),
-        ] {
-            assert_eq!(
-                disk_cache_budget_bytes(budget, None, sizing(MEMORY_LIMIT)),
-                (8 * GIB, DiskCacheBasis::EighthOfMemoryUnderMemoryLimit),
-                "{budget:?}"
-            );
-        }
+        assert_eq!(
+            disk_cache_budget_bytes(
+                DiskCacheBudget::EighthOfMemory(8 * GIB),
+                None,
+                sizing(MEMORY_LIMIT)
+            ),
+            (8 * GIB, DiskCacheBasis::EighthOfMemoryUnderMemoryLimit)
+        );
     }
 
     /// Every row of the sizing table: where the warm directory is, against
@@ -1615,7 +1578,7 @@ mod test {
         let most = Ok(DiskCacheBudget::MostOfVolume);
         let on_root = Err("on the container's root filesystem (overlay)".to_string());
         let on_empty_dir = Err("on a Kubernetes emptyDir volume".to_string());
-        let rows: [Row; 19] = [
+        let rows: [Row; 17] = [
             // Not in a container: the mount and the limit change nothing.
             (
                 "host, no mountinfo",
@@ -1696,7 +1659,7 @@ mod test {
                 MEMORY_LIMIT,
                 Some(LIMIT),
                 Some(&ext4_root),
-                half,
+                half.clone(),
                 most.clone(),
             ),
             // In a container, on the node's disk, a limit declared: half of it.
@@ -1750,32 +1713,14 @@ mod test {
                 on_root,
                 Ok(eighth),
             ),
-            // In a container, mount unknown: half of a declared limit;
-            // without one, the memory share, or most of the volume for a
-            // path.
-            (
-                "container, no mountinfo",
-                RUNTIME,
-                None,
-                None,
-                Ok(DiskCacheBudget::EighthOfMemoryMountUnknown(8 * GIB)),
-                most,
-            ),
+            // The mount is unknown only off Linux, where Spice does not run in a container.
             (
                 "container, no mountinfo, limit",
                 RUNTIME,
                 Some(LIMIT),
                 None,
-                Ok(half_limit),
-                Ok(half_limit),
-            ),
-            (
-                "memory limit, no mountinfo, limit",
-                MEMORY_LIMIT,
-                Some(LIMIT),
-                None,
-                Ok(half_limit),
-                Ok(half_limit),
+                half,
+                most,
             ),
         ];
         for (row, container, limit, mount, nothing_set, path_only) in rows {
@@ -1905,20 +1850,13 @@ mod test {
         // A memory limit alone may be a host's, so the line does not say
         // Spice is in a container.
         assert_eq!(
-            open(DiskCacheBudget::HalfOfVolume, sizing(MEMORY_LIMIT), None),
+            open(
+                DiskCacheBudget::MostOfVolume,
+                sizing(MEMORY_LIMIT),
+                empty_dir
+            ),
             Ok((8 * GIB, DiskCacheBasis::EighthOfMemoryUnderMemoryLimit))
         );
-        assert_eq!(
-            open(DiskCacheBudget::HalfOfVolume, sizing(RUNTIME), None),
-            Ok((8 * GIB, DiskCacheBasis::EighthOfMemoryMountUnknown))
-        );
-        for budget in [DiskCacheBudget::HalfOfVolume, DiskCacheBudget::MostOfVolume] {
-            assert_eq!(
-                open(budget, sizing_with(RUNTIME, Some(LIMIT)), None),
-                Ok((10 * GIB, DiskCacheBasis::HalfOfStorageLimit(LIMIT))),
-                "{budget:?}, mount unknown"
-            );
-        }
         assert_eq!(
             open(
                 DiskCacheBudget::MostOfVolume,
@@ -2463,18 +2401,6 @@ mod test {
                     Some(64 * GIB),
                 ),
                 "The Cayenne warm tier for 's3://bucket/state/' holds up to 8.0 GiB at '/app/warm', an eighth of memory, because in a container the volume Spice sees can be larger than its storage limit and no limit is declared for this pod. Set `runtime.params.cayenne_warm_tier_mb` to change it.",
-            ),
-            (
-                disk_cache_opened_message(
-                    location,
-                    Path::new("/app/warm"),
-                    8 * GIB,
-                    DiskCacheBasis::EighthOfMemoryMountUnknown,
-                    8 * GIB,
-                    roomy,
-                    Some(64 * GIB),
-                ),
-                "The Cayenne warm tier for 's3://bucket/state/' holds up to 8.0 GiB at '/app/warm', an eighth of memory, because in a container the volume Spice sees can be larger than its storage limit. Set `runtime.params.cayenne_warm_tier_mb` to change it.",
             ),
             (
                 disk_cache_opened_message(
