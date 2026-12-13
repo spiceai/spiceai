@@ -36,7 +36,9 @@ const CAYENNE_WARM_TIER_MB_PARAM: &str = "cayenne_warm_tier_mb";
 const CAYENNE_WARM_TIER_PATH_PARAM: &str = "cayenne_warm_tier_path";
 /// The pod's ephemeral-storage limit in bytes, set by the deployment. Only a
 /// warm directory on a container's root filesystem or an `emptyDir` is sized
-/// from it.
+/// from it. Set it only when the pod has an ephemeral-storage limit: for a
+/// container without one, the Kubernetes downward API reports the node's
+/// allocatable storage. The Helm chart sets it only when the limit is set.
 const EPHEMERAL_STORAGE_LIMIT_ENV: &str = "SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES";
 
 /// Decides on the warm tier from the runtime's settings and this process's

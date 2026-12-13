@@ -330,7 +330,12 @@ warm tier hold nothing. Otherwise:
 
 A container sees the node's disk, not its own storage limit, so on its root
 filesystem or an `emptyDir` the budget comes from the limit the deployment
-declares in `SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES`. The rules are under
+declares in `SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES`. The deployment sets it
+only when the pod has an ephemeral-storage limit, as the Helm chart does: for
+a container without one, the Kubernetes downward API reports the node's
+allocatable storage. An `emptyDir` with its own `sizeLimit` is not visible to
+Spice; when that limit is below half of the pod's ephemeral-storage limit, set
+`cayenne_warm_tier_mb`. The rules are under
 [Sizing and mount rules](#sizing-and-mount-rules); the parameters and log
 texts are in [#15971](https://github.com/spiceai/spiceai/issues/15971).
 
