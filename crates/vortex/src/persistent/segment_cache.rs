@@ -354,6 +354,8 @@ pub(crate) struct SharedSegmentCache {
     accesses: AtomicU64,
     /// `get` calls that returned a cached buffer (a hit).
     hits: AtomicU64,
+    /// Bytes of the buffers hits returned: what reads were served from memory.
+    hit_bytes: AtomicU64,
     /// Value of the `cache` metric label: which cache this is.
     label: [KeyValue; 1],
     /// Access total published by the last collection. Observable callbacks can
@@ -420,6 +422,7 @@ impl SharedSegmentCache {
             capacity_bytes: max_capacity_bytes,
             accesses: AtomicU64::new(0),
             hits: AtomicU64::new(0),
+            hit_bytes: AtomicU64::new(0),
             last_observed_accesses: Mutex::new(0),
         }
     }
@@ -837,8 +840,11 @@ impl SegmentCache for PathSegmentCache {
         // Collection reads these atomics directly, so the hot path never
         // allocates labels or synchronously records metrics.
         self.shared.accesses.fetch_add(1, Ordering::Relaxed);
-        if result.is_some() {
+        if let Some(buffer) = &result {
             self.shared.hits.fetch_add(1, Ordering::Relaxed);
+            self.shared
+                .hit_bytes
+                .fetch_add(buffer.len() as u64, Ordering::Relaxed);
         }
 
         Ok(result)
@@ -1443,6 +1449,46 @@ mod tests {
                 .expect("get should not error")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn hits_count_their_buffer_bytes_and_misses_count_none() {
+        let shared = SharedSegmentCache::new(1 << 20, false, "hit-bytes");
+        let cache = shared.for_path(test_store(), Path::from("hit-bytes.vortex"));
+        let (cached, absent) = (SegmentId::from(1), SegmentId::from(2));
+        cache
+            .put(cached, ByteBuffer::from(vec![7_u8; 1_000]))
+            .await
+            .expect("put should not error");
+
+        assert!(
+            cache
+                .get(absent)
+                .await
+                .expect("get should not error")
+                .is_none()
+        );
+        assert_eq!(
+            shared.hit_bytes.load(Ordering::Relaxed),
+            0,
+            "a miss serves no bytes from memory"
+        );
+
+        for _ in 0..2 {
+            let hit = cache
+                .get(cached)
+                .await
+                .expect("get should not error")
+                .expect("the segment is cached");
+            assert_eq!(hit.len(), 1_000);
+        }
+        assert_eq!(
+            shared.hit_bytes.load(Ordering::Relaxed),
+            2_000,
+            "each hit adds its buffer's length"
+        );
+        assert_eq!(shared.accesses.load(Ordering::Relaxed), 3);
+        assert_eq!(shared.hits.load(Ordering::Relaxed), 2);
     }
 
     #[test]
