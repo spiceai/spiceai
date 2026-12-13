@@ -373,6 +373,73 @@ pub struct BenchResult {
 mod tests {
     use super::*;
 
+    fn correctness(expected_rows: u64, observed: &[Option<u64>]) -> CorrectnessMetrics {
+        CorrectnessMetrics {
+            expected_rows,
+            all_nodes_match: observed.iter().all(|o| *o == Some(expected_rows)),
+            failover_gap_secs: None,
+            nodes: observed
+                .iter()
+                .enumerate()
+                .map(|(i, o)| NodeCorrectness {
+                    node_id: format!("node-{i}"),
+                    observed_rows: *o,
+                    matches_expected: *o == Some(expected_rows),
+                    peak_rss_mib: 0.0,
+                    avg_cpu_cores: 0.0,
+                    is_writer: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn ingest_with_timed_out_rows(timed_out_rows: u64) -> IngestMetrics {
+        IngestMetrics {
+            elapsed_secs: 1.0,
+            acked_exports: 1,
+            failed_exports: 0,
+            timed_out_exports: u64::from(timed_out_rows > 0),
+            timed_out_rows,
+            connect_failures: 0,
+            acked_rows: 1,
+            probe_rows: 0,
+            raw_bytes: 1,
+            sustained_rows_per_sec: 1.0,
+            sustained_raw_mib_per_sec: 1.0,
+            error_rate_pct: 0.0,
+            export_latency: LatencySummary::from_durations(&[]),
+        }
+    }
+
+    #[test]
+    fn row_count_mismatch_names_lost_replies_only_when_every_surplus_fits_in_them() {
+        // Surplus of 400 and 1000 rows, both within 1000 timed-out rows.
+        assert_eq!(
+            row_count_mismatch_reason(
+                &ingest_with_timed_out_rows(1000),
+                &correctness(5000, &[Some(5400), Some(6000)])
+            ),
+            "row count mismatch: nodes hold up to 1000 more rows than the 5000 acknowledged, \
+             within the 1000 rows of exports that got no reply"
+        );
+        // One node beyond the timed-out rows, one node short, one unreadable, no timeouts.
+        for (timed_out_rows, observed) in [
+            (1000, [Some(5400), Some(6001)]),
+            (1000, [Some(5400), Some(4999)]),
+            (1000, [Some(5400), None]),
+            (0, [Some(5400), Some(5400)]),
+        ] {
+            assert_eq!(
+                row_count_mismatch_reason(
+                    &ingest_with_timed_out_rows(timed_out_rows),
+                    &correctness(5000, &observed)
+                ),
+                "row count mismatch",
+                "timed_out_rows={timed_out_rows} observed={observed:?}"
+            );
+        }
+    }
+
     #[test]
     fn geomean_at_reference_equals_100() {
         let ingest = IngestMetrics {
