@@ -337,12 +337,19 @@ declares in `SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES`. The rules are under
 texts are in [#15971](https://github.com/spiceai/spiceai/issues/15971).
 
 Where it applies but cannot hold data (a size of `0`, a refused or locked
-directory, no room, an unsupported platform), the warm tier publishes
+directory, an unsupported platform), the warm tier publishes
 `cayenne_capacity_bytes{tier="warm"}` and `cayenne_resident_bytes{tier="warm"}`
 at `0` and no other series, and logs one line with the reason: INFO when Spice
-chose it, WARN when a setting the user gave could not be honoured. Where it
-does not apply it publishes and logs nothing, unless a warm tier setting was
-given, which gets one WARN.
+chose it, WARN when a setting the user gave could not be honoured. A warm tier
+that opened but has no room now (free space below the reserve) keeps every
+series, with capacity `0`, and grows when space frees up. Where it does not
+apply it publishes and logs nothing, unless a warm tier setting was given,
+which gets one WARN.
+
+A reason the settings give at startup (a size of `0` or not a number, an
+empty path) publishes the two zeros from the start. Otherwise no series is published before the first Cayenne catalog
+opens the warm tier: from then on, every series if it opened, or the two
+zeros if it could not.
 
 Where it holds data it also publishes `cayenne_read_bytes`, all three series
 from `0`: the bytes each read of a data file or deletion vector asked for, by
