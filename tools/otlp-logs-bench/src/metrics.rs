@@ -250,7 +250,8 @@ pub struct RunMetadata {
 pub struct IngestMetrics {
     pub elapsed_secs: f64,
     pub acked_exports: u64,
-    /// Exports that returned an error or got no reply within the export timeout.
+    /// Writer and freshness-probe exports that returned an error or got no reply within the
+    /// export timeout. `error_rate_pct` divides it by all writer and probe export attempts.
     pub failed_exports: u64,
     /// The part of `failed_exports` that got no reply within the export timeout, from writers
     /// and from the freshness probe.

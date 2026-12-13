@@ -400,7 +400,10 @@ pub async fn run_workload(
                 let req = single_probe_request(trace_bytes, "svc-07", &needle);
                 match tokio::time::timeout(export_timeout, client.export(req)).await {
                     Ok(Ok(_)) => {}
-                    Ok(Err(_)) => continue,
+                    Ok(Err(_)) => {
+                        failed_exports.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     Err(_elapsed) => {
                         // Counted like a writer timeout, so the saved result records it.
                         probe_export_timeouts.fetch_add(1, Ordering::Relaxed);
@@ -517,7 +520,9 @@ pub async fn run_workload(
     let total_raw_bytes = raw_bytes.load(Ordering::Relaxed);
     let export_samples = export_latencies.lock().await.clone();
 
-    let total_attempts = total_acked_exports + total_failed_exports;
+    // `failed_exports` includes freshness-probe failures, so the attempts include the
+    // acknowledged probes (one row each) as well.
+    let total_attempts = total_acked_exports + total_probe_rows + total_failed_exports;
     #[expect(clippy::cast_precision_loss, reason = "counts fit comfortably in f64")]
     let error_rate_pct = if total_attempts == 0 {
         0.0
