@@ -1848,6 +1848,18 @@ mod tests {
         let mut rebuilt = DatasetState::default();
         rebuilt.apply(&checkpoint).expect("replay the checkpoint");
         assert_eq!(encodings(&rebuilt), after);
+
+        // A checkpoint cut into pages, small enough that it is several, does
+        // the same.
+        let pages = crate::pages::state_as_root_pages(&state, 16);
+        assert!(pages.len() > 1, "premise: the checkpoint is several pages");
+        let checkpoint = <Record as prost::Message>::decode(pages.concat().as_slice())
+            .expect("the pages decode as one record");
+        let mut rebuilt = DatasetState::default();
+        rebuilt
+            .apply(&checkpoint)
+            .expect("replay the paged checkpoint");
+        assert_eq!(encodings(&rebuilt), after);
     }
 
     /// Every file that leaves the live set is retired by the record that takes
