@@ -127,13 +127,11 @@ async fn connect_until_stopped(
         }
     };
     while !stop.load(Ordering::Relaxed) {
-        match endpoint.connect().await {
-            Ok(channel) => return Some(channel),
-            Err(_) => {
-                connect_failures.fetch_add(1, Ordering::Relaxed);
-                tokio::time::sleep(CONNECT_RETRY_DELAY).await;
-            }
+        if let Ok(channel) = endpoint.connect().await {
+            return Some(channel);
         }
+        connect_failures.fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep(CONNECT_RETRY_DELAY).await;
     }
     None
 }
