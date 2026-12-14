@@ -41,8 +41,12 @@ limitations under the License.
 //! the lease over.
 //!
 //! An instance is identified by [`util::instance_id::instance_id`], the identity
-//! every feature that coordinates through shared state uses. It is stable across
-//! restarts, so a restarted replica resumes the lease it held.
+//! every feature that coordinates through shared state uses. A lease this
+//! process holds is renewed. A lease under this identity that another process
+//! wrote is treated as another holder's: this process stands by until that
+//! record has stayed unchanged for the lease duration (a restart of a killed
+//! writer), or takes it over at once after a clean release, and logs the
+//! duplicate-identity error while the other process is still renewing it.
 //!
 //! The lease is an [`object_store_occ::lease::Lease`]; this module adds the
 //! snapshot's lease duration, the publication fence and the log lines.
@@ -243,8 +247,15 @@ impl SnapshotManager {
         if *resigned {
             return Ok(WriterPermit::Standby);
         }
+        let previous_version = self.writer_lease.lease.last_seen_version();
         let role = self.acquire_writer_lease().await?;
-        self.report_writer_lease_role(&role);
+        let duplicate_identity = matches!(
+            &role,
+            Role::Standby { holder, .. }
+                if holder.as_deref() == Some(self.writer_lease.lease.holder().identity())
+        ) && previous_version.is_some()
+            && previous_version != self.writer_lease.lease.last_seen_version();
+        self.report_writer_lease_role(&role, duplicate_identity);
         Ok(match role {
             Role::Holder { generation, .. } => WriterPermit::Holder { generation },
             Role::Standby { .. } => WriterPermit::Standby,
@@ -341,26 +352,21 @@ impl SnapshotManager {
     }
 
     /// Logs a change of role; an unchanged role is logged at debug only.
-    fn report_writer_lease_role(&self, role: &Role) {
-        let (previous, shared_identity) = {
+    fn report_writer_lease_role(&self, role: &Role, duplicate_identity: bool) {
+        let previous = {
             let mut reported = self.writer_lease.reported.lock();
             let previous = reported.role.replace(role_kind(role));
-            // A process that held the lease and now finds another process's
-            // renewal under its identity is sharing that identity with it.
-            let shared_identity = matches!(
-                role,
-                Role::Holder {
-                    acquired: Acquired::Renewed {
-                        by_other_process: true
-                    },
-                    ..
-                }
-            ) && previous == Some(RoleKind::Holder)
-                && !reported.warned_shared_identity;
-            if shared_identity {
+            if duplicate_identity && !reported.warned_shared_identity {
                 reported.warned_shared_identity = true;
+                tracing::error!(
+                    "{}",
+                    util::instance_id::duplicate_instance_message(
+                        self.writer_lease.lease.holder().identity(),
+                        &self.snapshot_location_uri,
+                    )
+                );
             }
-            (previous, shared_identity)
+            previous
         };
         let dataset = &self.dataset_name;
         match role {
@@ -383,15 +389,6 @@ impl SnapshotManager {
             } if previous == Some(RoleKind::Standby) => {
                 tracing::info!("{}", unheld_lease_taken_message(dataset));
             }
-            Role::Holder { .. } if shared_identity => {
-                tracing::error!(
-                    "{}",
-                    util::instance_id::duplicate_instance_message(
-                        self.writer_lease.lease.holder().identity(),
-                        &self.snapshot_location_uri,
-                    )
-                );
-            }
             Role::Holder { generation, .. } => {
                 tracing::debug!(dataset = %dataset, generation, "Holding the snapshot writer lease");
             }
@@ -411,7 +408,12 @@ impl SnapshotManager {
                 None | Some(RoleKind::Unsupported) => {
                     tracing::info!(
                         "{}",
-                        standby_message(dataset, holder.as_deref(), *lease_duration)
+                        standby_message(
+                            dataset,
+                            holder.as_deref(),
+                            self.writer_lease.lease.holder().identity(),
+                            *lease_duration,
+                        )
                     );
                 }
             },
@@ -430,7 +432,21 @@ fn holder_display(holder: Option<&str>) -> String {
     )
 }
 
-fn standby_message(dataset: &str, holder: Option<&str>, lease_duration: Duration) -> String {
+/// `own_identity` is this instance's identity. A lease under it already exists
+/// at the first look, which proves neither a restart nor a duplicate, so the
+/// message names the wait and when snapshots resume, not a cause.
+fn standby_message(
+    dataset: &str,
+    holder: Option<&str>,
+    own_identity: &str,
+    lease_duration: Duration,
+) -> String {
+    if holder == Some(own_identity) {
+        return format!(
+            "Dataset '{dataset}' is not creating snapshots yet: a snapshot writer lease under this instance's own identity '{own_identity}' already exists. This instance creates snapshots if that lease goes {} without renewal, and waits while it is renewed. See: {SNAPSHOTS_DOCS}",
+            format_duration(lease_duration)
+        );
+    }
     format!(
         "Dataset '{dataset}' is not creating snapshots while {} holds its snapshot writer lease; this instance takes over if that lease goes {} without renewal. See: {SNAPSHOTS_DOCS}",
         holder_display(holder),
@@ -772,7 +788,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_restarted_replica_resumes_its_lease_and_a_shared_identity_is_reported() {
+    async fn a_live_lease_of_our_identity_from_another_process_is_reported() {
         let store = memory();
         let first_run = manager(&store, instance("host-a"));
         first_run
@@ -780,47 +796,108 @@ mod tests {
             .await
             .expect("first run takes the lease");
 
-        // The same replica after a restart: same identity, new process.
         let second_run = manager(&store, instance("host-a"));
-        assert_eq!(
+        assert!(matches!(
             second_run
-                .acquire_writer_lease()
+                .hold_writer_lease()
                 .await
-                .expect("second run renews"),
-            Role::Holder {
-                generation: 1,
-                acquired: Acquired::Renewed {
-                    by_other_process: true
-                },
-            }
-        );
-        second_run.report_writer_lease_role(&Role::Holder {
-            generation: 1,
-            acquired: Acquired::Renewed {
-                by_other_process: true,
-            },
-        });
+                .expect("second run stands by"),
+            WriterPermit::Standby
+        ));
         assert!(
             !second_run
                 .writer_lease
                 .reported
                 .lock()
-                .warned_shared_identity
+                .warned_shared_identity,
+            "the first observation is also a restart"
         );
 
-        // Were the first process still running, its next renewal would find the
-        // second's: two live processes share the identity.
         first_run
             .hold_writer_lease()
             .await
             .expect("first run renews");
+        assert!(matches!(
+            second_run
+                .hold_writer_lease()
+                .await
+                .expect("second run sees the renewal"),
+            WriterPermit::Standby
+        ));
         assert!(
-            first_run
+            second_run
                 .writer_lease
                 .reported
                 .lock()
                 .warned_shared_identity
         );
+        assert!(matches!(
+            first_run
+                .hold_writer_lease()
+                .await
+                .expect("first run still holds"),
+            WriterPermit::Holder { generation: 1 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_restarted_replica_takes_over_after_the_previous_run_lapses() {
+        let store = memory();
+        let first_run = manager(&store, instance("host-a"));
+        let second_run = manager(
+            &store,
+            with_lease_duration(instance("host-a"), Duration::from_millis(50)),
+        );
+        first_run
+            .hold_writer_lease()
+            .await
+            .expect("first run takes the lease");
+        let short = LeaseRecord {
+            lease_duration_ms: 50,
+            ..stored_record(&store, &first_run).await
+        };
+        store
+            .put(
+                &first_run.writer_lease_path(),
+                serde_json::to_vec(&short).expect("serialize").into(),
+            )
+            .await
+            .expect("shorten the lease");
+
+        assert!(matches!(
+            second_run
+                .hold_writer_lease()
+                .await
+                .expect("second run observes the lease"),
+            WriterPermit::Standby
+        ));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(matches!(
+            second_run
+                .hold_writer_lease()
+                .await
+                .expect("second run takes over"),
+            WriterPermit::Holder { generation: 2 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_restarted_replica_takes_over_a_released_lease_at_once() {
+        let store = memory();
+        let first_run = manager(&store, instance("host-a"));
+        let second_run = manager(&store, instance("host-a"));
+        first_run
+            .hold_writer_lease()
+            .await
+            .expect("first run takes the lease");
+        first_run.release_writer_lease().await;
+        assert!(matches!(
+            second_run
+                .hold_writer_lease()
+                .await
+                .expect("second run takes over"),
+            WriterPermit::Holder { generation: 2 }
+        ));
     }
 
     #[tokio::test]
@@ -952,15 +1029,27 @@ mod tests {
     #[test]
     fn standby_message_names_the_dataset_the_holder_and_when_it_takes_over() {
         assert_eq!(
-            standby_message("orders", Some("spice-1"), Duration::from_mins(2)),
+            standby_message("orders", Some("spice-1"), "spice-0", Duration::from_mins(2)),
             format!(
                 "Dataset 'orders' is not creating snapshots while instance 'spice-1' holds its snapshot writer lease; this instance takes over if that lease goes 2m without renewal. See: {SNAPSHOTS_DOCS}"
             )
         );
         assert!(
-            standby_message("orders", None, Duration::from_mins(2))
+            standby_message("orders", None, "spice-0", Duration::from_mins(2))
                 .contains("while another instance holds its snapshot writer lease")
         );
+    }
+
+    #[test]
+    fn standby_message_for_our_own_identity_names_the_wait_and_assumes_no_cause() {
+        let message = standby_message("orders", Some("spice-0"), "spice-0", Duration::from_mins(2));
+        assert_eq!(
+            message,
+            format!(
+                "Dataset 'orders' is not creating snapshots yet: a snapshot writer lease under this instance's own identity 'spice-0' already exists. This instance creates snapshots if that lease goes 2m without renewal, and waits while it is renewed. See: {SNAPSHOTS_DOCS}"
+            )
+        );
+        assert!(!message.contains("restart") && !message.contains("duplicate"));
     }
 
     #[test]

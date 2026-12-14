@@ -105,20 +105,22 @@ fn with_redirect_cause(name: &str, source: Option<&ModelSource>, err: Error) -> 
 }
 
 impl Runtime {
-    pub(crate) async fn load_models(self: Arc<Self>) {
-        let app_lock = self.app.read().await;
+    pub async fn load_models(self: Arc<Self>) {
+        // A copy, not the read guard: once a spicepod reload waits to swap the app, every later
+        // read of it waits too, a load's own lookup of its tools included.
+        let app = self.read_app().await;
 
         // Load tools before loading models.
         Arc::clone(&self).load_tools().await;
 
-        if !cfg!(feature = "models") && app_lock.as_ref().is_some_and(|s| !s.models.is_empty()) {
+        if !cfg!(feature = "models") && app.as_ref().is_some_and(|s| !s.models.is_empty()) {
             tracing::error!(
                 "Cannot load models without the 'models' feature enabled. {ENABLE_MODEL_SUPPORT_MESSAGE}"
             );
             return;
         }
 
-        if let Some(app) = app_lock.as_ref() {
+        if let Some(app) = app.as_ref() {
             for model in &app.models {
                 self.status
                     .update_model(&model.name, status::ComponentStatus::Initializing);
@@ -181,7 +183,7 @@ impl Runtime {
         tracing::info!(
             "Loading model [{}] from {}...",
             m.name,
-            crate::http::v1::redact_source_credentials(&m.from)
+            redact::redact_source_credentials(&m.from)
         );
 
         // TODO: Have downstream code using model parameters to accept `Hashmap<String, Value>`.

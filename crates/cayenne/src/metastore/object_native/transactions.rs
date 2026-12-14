@@ -24,6 +24,7 @@ use super::{
     },
     replay_state,
     slot::HeldReservation,
+    store_error,
 };
 use crate::catalog::CatalogResult;
 use cayenne_metastore_actions::proto;
@@ -75,9 +76,9 @@ async fn read_record(
     name: &str,
 ) -> CatalogResult<Option<bytes::Bytes>> {
     match store.get(&transactions.clone().join(txn).join(name)).await {
-        Ok(object) => Ok(Some(object.bytes().await.map_err(invalid)?)),
+        Ok(object) => Ok(Some(object.bytes().await.map_err(store_error)?)),
         Err(object_store::Error::NotFound { .. }) => Ok(None),
-        Err(error) => Err(invalid(error)),
+        Err(error) => Err(store_error(error)),
     }
 }
 
@@ -162,7 +163,7 @@ async fn intent_exists(
     {
         Ok(_) => Ok(true),
         Err(object_store::Error::NotFound { .. }) => Ok(false),
-        Err(error) => Err(invalid(error)),
+        Err(error) => Err(store_error(error)),
     }
 }
 
@@ -369,7 +370,7 @@ async fn participant_state(
     match store.head(&log.clone().join("head")).await {
         Ok(_) => {}
         Err(object_store::Error::NotFound { .. }) => return Ok((u64::MAX, false)),
-        Err(error) => return Err(invalid(error)),
+        Err(error) => return Err(store_error(error)),
     }
     let (reader, opened) = object_store_occ::headlog::Reader::open(Arc::clone(store), log)
         .await
@@ -756,8 +757,14 @@ async fn delete_dropped_folder(
         log_objects.into_iter().map(|meta| meta.location).collect(),
     )
     .await;
-    for outcome in [&data_deleted, &log_deleted] {
-        if let Some(error) = &outcome.first_error {
+    let files = u64::try_from(data_deleted.deleted.len()).unwrap_or(u64::MAX);
+    let bytes = data_deleted
+        .deleted
+        .iter()
+        .map(|path| sizes.get(path).copied().unwrap_or(0))
+        .sum();
+    for outcome in [data_deleted, log_deleted] {
+        if let Some(error) = outcome.first_error {
             return Err(invalid(error));
         }
         if outcome.failed > 0 {
@@ -767,12 +774,6 @@ async fn delete_dropped_folder(
             )));
         }
     }
-    let files = u64::try_from(data_deleted.deleted.len()).unwrap_or(u64::MAX);
-    let bytes = data_deleted
-        .deleted
-        .iter()
-        .map(|path| sizes.get(path).copied().unwrap_or(0))
-        .sum();
     match store.delete(&marker).await {
         Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok((files, bytes)),
         Err(error) => Err(invalid(error)),

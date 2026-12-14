@@ -26,6 +26,11 @@ limitations under the License.
 //! query helpers (`runtime-datafusion`) and status reporting
 //! (`runtime-status`) — but not the orchestrator itself.
 
+// Links the Cayenne engine into this crate's tests, so its link-time hooks
+// answer as they do in `spiced`.
+#[cfg(test)]
+use accelerator_cayenne as _;
+
 pub mod accelerated;
 pub mod federated;
 pub mod filter_converter;

@@ -17,7 +17,6 @@ limitations under the License.
 //! Atomic publication of a fully validated append snapshot.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use tokio::sync::OwnedMutexGuard;
@@ -60,6 +59,10 @@ pub(super) struct PreparedResolvedAppend {
     pub superseded: usize,
     pub into_empty_table: bool,
     pub first_load_pk_bloom: Option<FirstLoadPkFilter>,
+    /// The write's admission (`super::hand_over`), held by `commit`'s task
+    /// until the publication ends, so a provider opened over this one's pins
+    /// waits for it even once the requesting task is cancelled.
+    pub _permit: super::hand_over::WritePermit,
 }
 
 /// A failed publication, and whether its snapshot's files must be kept because
@@ -82,6 +85,8 @@ impl PreparedResolvedAppend {
     pub async fn commit(mut self) -> Result<u64> {
         let table_name = self.table.table_name().to_string();
         tokio::spawn(async move {
+            #[cfg(test)]
+            self.table.run_test_detached_publish_hook().await;
             match self.commit_inner().await {
                 Ok(rows) => Ok(rows),
                 Err(Failure { error, keep_files }) => {
@@ -118,6 +123,12 @@ impl PreparedResolvedAppend {
         if let Some(pause) = test_seams::take_pause(self.table.table_id()) {
             pause().await;
         }
+        // The commit names the new snapshot's files with their digests; hash
+        // them now, before the locks scans also take.
+        let _prehashed = self
+            .table
+            .prehash_new_snapshot_digests(&self.snapshot_id)
+            .await;
         let lock_start = Instant::now();
         let _visibility = self.table.visibility_lock_arc().lock_owned().await;
         let _fence = self.table.lock_listing_fence_write_owned().await;
@@ -136,10 +147,13 @@ impl PreparedResolvedAppend {
         prepared.publish_as_protected_snapshot = true;
         // The replacement snapshot and its inline tombstone become durable in
         // the same transaction. Restart must not depend on a later flag update.
+        // The commit and the publish below run under the listing fence taken
+        // above, so nothing is left to activate or flip at the publish.
         if let Some(payload) = prepared.durable_payload.as_mut()
             && let Some(tombstone) = payload.inline_tombstone.as_mut()
         {
             tombstone.published = true;
+            prepared.tombstone_activation = super::on_conflict::TombstoneActivation::Committed;
         }
         let sequence = prepared.snapshot_sequence;
         // Named in the record that makes the snapshot live, so no crash leaves
@@ -150,7 +164,23 @@ impl PreparedResolvedAppend {
             .await
             .map_err(Failure::discard)?;
         let reserved_delta = self.table.reserve_live_rows_delta();
-        commit_metadata(catalog, &mut prepared, &manifest).await?;
+        // Held until the publish below, released if the commit did not happen,
+        // and kept after an unknown outcome (see `hold_tombstone_until_publish`).
+        let held_tombstone = (prepared.tombstone_activation
+            == super::on_conflict::TombstoneActivation::Committed)
+            .then(|| prepared.inlined_delete_id.clone())
+            .flatten();
+        if let Some(inlined_id) = held_tombstone.as_deref() {
+            self.table.hold_tombstone_until_publish(inlined_id);
+        }
+        if let Err(failure) = commit_metadata(catalog, &mut prepared, &manifest).await {
+            if !failure.keep_files
+                && let Some(inlined_id) = held_tombstone.as_deref()
+            {
+                self.table.release_uncommitted_tombstone(inlined_id);
+            }
+            return Err(failure);
+        }
         self.table.uncommitted_files().forget(&self.snapshot_id);
 
         let cas_start = Instant::now();
@@ -275,10 +305,7 @@ pub(super) async fn resolve_failed_commit(
         Ok(_) => Err(Failure::discard(error)),
         Err(read_error) => {
             prepared.retain_files_for_wal_recovery();
-            prepared
-                .table
-                .publication_outcome_unknown()
-                .store(true, Ordering::Release);
+            prepared.table.mark_publication_outcome_unknown();
             Err(Failure {
                 error: super::table::unresolved_commit_error(
                     table,
@@ -312,7 +339,8 @@ pub(super) async fn snapshot_sequence(
 
 /// How long a write whose commit's outcome is unknown waits for its dataset to
 /// read its state back before it gives up and reports the outcome as unknown.
-const UNKNOWN_OUTCOME_READ_BACK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const UNKNOWN_OUTCOME_READ_BACK_WAIT: std::time::Duration =
+    crate::metastore::object_native::READ_BACK_WAIT;
 
 /// [`snapshot_sequence`], retried while the dataset's state cannot be read (see
 /// [`once_readable`]).

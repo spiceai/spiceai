@@ -126,12 +126,27 @@ runs:
       if: runner.os == 'Linux' && inputs.minio_endpoint != ''
       shell: bash
       env:
+        ACTION_PATH: ${{ github.action_path }}
         INPUT_MINIO_ENDPOINT: ${{ inputs.minio_endpoint }}
       run: |
-        sudo apt-get update && sudo apt-get install wget -y
-        wget -q https://github.com/mozilla/sccache/releases/download/v0.9.1/sccache-v0.9.1-x86_64-unknown-linux-musl.tar.gz
-        tar -xzf sccache-v0.9.1-x86_64-unknown-linux-musl.tar.gz
-        sudo mv sccache-v0.9.1-x86_64-unknown-linux-musl/sccache /usr/local/bin
+        # The release pinned in .github/ci-cache/pins.json, through cached_fetch.sh: from the
+        # CI cache when the job has one, else from GitHub with retries, and checked against
+        # its pinned SHA-256 either way.
+        github_dir="$ACTION_PATH/../.."
+        target=x86_64-unknown-linux-musl
+        read -r version sha256 url < <(python3 - "$github_dir/ci-cache/pins.json" "$target" <<'PY'
+        import json, sys
+        pin = json.load(open(sys.argv[1]))["sccache"]
+        target = sys.argv[2]
+        if target not in pin["sha256"]:
+            sys.exit(f"pins.json pins no sccache {pin['version']} for {target}")
+        print(pin["version"], pin["sha256"][target], pin["url"].format(version=pin["version"], target=target))
+        PY
+        )
+        dir="$RUNNER_TEMP/sccache-$version"
+        bash "$github_dir/scripts/cached_fetch.sh" "$sha256" "$dir/sccache.tar.gz" "$url"
+        tar -xzf "$dir/sccache.tar.gz" -C "$dir" --strip-components=1 "sccache-$version-$target/sccache"
+        sudo mv "$dir/sccache" /usr/local/bin
         echo "SCCACHE_CACHE_SIZE=4T" >> $GITHUB_ENV
         : "${SCCACHE_CONF:=${RUNNER_TEMP}/sccache/config}"
         mkdir -p "$(dirname "${SCCACHE_CONF}")"

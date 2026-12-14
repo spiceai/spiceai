@@ -1646,6 +1646,8 @@ mod tests {
     /// spicepod load, failing every component that referenced it.
     #[tokio::test]
     async fn builtin_store_survives_a_secrets_reload() {
+        // `load_from` exports the current directory's `.env` files; other tests change it.
+        let _env_guard = crate::stores::env::ENV_TEST_MUTEX.lock().await;
         let mut secrets = super::Secrets::new();
         secrets.register_builtin_store(
             "cloud",
@@ -1669,6 +1671,8 @@ mod tests {
     /// tested contract rather than a comment.
     #[tokio::test]
     async fn a_plain_registered_store_does_not_survive_a_reload() {
+        // `load_from` exports the current directory's `.env` files; other tests change it.
+        let _env_guard = crate::stores::env::ENV_TEST_MUTEX.lock().await;
         let mut secrets = super::Secrets::new();
         secrets.register_store("scratch", std::sync::Arc::new(MapStore::new(&[("k", "v")])));
         secrets.load_from(&[]).await.expect("reload succeeds");
@@ -1689,6 +1693,8 @@ mod tests {
     /// than assumed.
     #[tokio::test]
     async fn builtin_store_loses_to_a_user_declared_store_for_the_same_key() {
+        // `load_from` exports the current directory's `.env` files; other tests change it.
+        let _env_guard = crate::stores::env::ENV_TEST_MUTEX.lock().await;
         let mut secrets = super::Secrets::new();
         secrets.register_builtin_store(
             "cloud",
@@ -1725,6 +1731,8 @@ mod tests {
     /// stale one shadowing it.
     #[tokio::test]
     async fn re_registering_a_builtin_replaces_it() {
+        // `load_from` exports the current directory's `.env` files; other tests change it.
+        let _env_guard = crate::stores::env::ENV_TEST_MUTEX.lock().await;
         let mut secrets = super::Secrets::new();
         secrets.register_builtin_store(
             "cloud",
@@ -1749,6 +1757,8 @@ mod tests {
     /// every `from:` validates. (F1 / `BuiltinSurvivesReload`.)
     #[tokio::test]
     async fn builtin_store_survives_an_invalid_secrets_reload() {
+        // `load_from` exports the current directory's `.env` files; other tests change it.
+        let _env_guard = crate::stores::env::ENV_TEST_MUTEX.lock().await;
         let mut secrets = super::Secrets::new();
         secrets.register_builtin_store(
             "runtime",
@@ -1778,6 +1788,8 @@ mod tests {
     /// noncolliding built-ins attached at lowest precedence.
     #[tokio::test]
     async fn successful_reload_keeps_noncolliding_builtins() {
+        // `load_from` exports the current directory's `.env` files; other tests change it.
+        let _env_guard = crate::stores::env::ENV_TEST_MUTEX.lock().await;
         let mut secrets = super::Secrets::new();
         secrets.register_builtin_store(
             "runtime",
@@ -1805,6 +1817,8 @@ mod tests {
     /// user-configured precedence (`entry` does not overwrite it).
     #[tokio::test]
     async fn configured_store_keeps_precedence_over_same_named_builtin() {
+        // `load_from` exports the current directory's `.env` files; other tests change it.
+        let _env_guard = crate::stores::env::ENV_TEST_MUTEX.lock().await;
         let mut secrets = super::Secrets::new();
         secrets.register_builtin_store(
             "myenv",
@@ -2125,6 +2139,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_failed_store_registers_placeholder_with_init_error() {
+        // `load_from` exports the current directory's `.env` files; other tests change it.
+        let _env_guard = crate::stores::env::ENV_TEST_MUTEX.lock().await;
         let mut secrets = super::Secrets::new();
         secrets
             .load_from(&[failing_spicepod_secret("rpc")])
@@ -2322,6 +2338,8 @@ params:
 
     #[tokio::test]
     async fn test_check_reference_surfaces_init_root_cause_for_failed_store() {
+        // `load_from` exports the current directory's `.env` files; other tests change it.
+        let _env_guard = crate::stores::env::ENV_TEST_MUTEX.lock().await;
         // Composes with the failed-store placeholders (#11181): checking a
         // reference against a store that failed to initialize reports the
         // captured init error, not "unknown store".
@@ -3655,6 +3673,69 @@ param3: ${ secrets:MY_VAR }
 
         unsafe {
             std::env::remove_var("C1_S8_KEY");
+        }
+    }
+
+    /// A key missing from a `file_path` store's file is not answered by the
+    /// project `.env.local` that `load_from` exported for the AWS SDK. A
+    /// variable that was in the process environment before the export, or that
+    /// was given another value after it, still is.
+    #[tokio::test]
+    async fn a_file_path_store_does_not_answer_from_the_exported_dotenv() {
+        let _guard = lock_env().await;
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let _cwd = CwdGuard::enter(temp_dir.path());
+        write_env_file(
+            &temp_dir.path().join(".env.local"),
+            "C1_S9_DOTENV_ONLY=from_dotenv_local\nC1_S9_FROM_PROCESS=from_process\n",
+        );
+        let custom = temp_dir.path().join("custom.env");
+        write_env_file(&custom, "C1_S9_OTHER=from_custom\n");
+
+        unsafe {
+            std::env::remove_var("C1_S9_DOTENV_ONLY");
+            std::env::set_var("C1_S9_FROM_PROCESS", "from_process");
+        }
+
+        let mut secrets = super::Secrets::new();
+        secrets
+            .load_from(&[spicepod_env_store("custom", Some(&custom))])
+            .await
+            .expect("load_from");
+        let custom_only = std::collections::HashSet::from(["custom".to_string()]);
+
+        assert_eq!(
+            std::env::var("C1_S9_DOTENV_ONLY").as_deref(),
+            Ok("from_dotenv_local"),
+            "load_from still exports .env.local into the process environment"
+        );
+        let missing = secrets
+            .get_secret_from_stores("C1_S9_DOTENV_ONLY", &custom_only)
+            .await
+            .expect("lookup");
+        assert!(
+            missing.is_none(),
+            "a key only in .env.local must not resolve through a file_path store"
+        );
+        unsafe {
+            std::env::set_var("C1_S9_DOTENV_ONLY", "set_after_load");
+        }
+        let changed = secrets
+            .get_secret_from_stores("C1_S9_DOTENV_ONLY", &custom_only)
+            .await
+            .expect("lookup")
+            .expect("a value set after the export is read");
+        assert_eq!(changed.expose_secret(), "set_after_load");
+        let from_process = secrets
+            .get_secret_from_stores("C1_S9_FROM_PROCESS", &custom_only)
+            .await
+            .expect("lookup")
+            .expect("present");
+        assert_eq!(from_process.expose_secret(), "from_process");
+
+        unsafe {
+            std::env::remove_var("C1_S9_DOTENV_ONLY");
+            std::env::remove_var("C1_S9_FROM_PROCESS");
         }
     }
 

@@ -544,6 +544,7 @@ pub async fn check(
     schema: &SchemaRef,
     expected: Expected,
     expect_empty: bool,
+    comparison: crate::script::Comparison,
 ) -> Result<Option<String>> {
     let (name, sql, actual, schema) = (
         name.to_owned(),
@@ -553,7 +554,14 @@ pub async fn check(
     );
     off_runtime(move || {
         let expected = expected.typed(&schema)?;
-        compare(&name, &sql, &actual, &[expected], expect_empty)
+        match comparison {
+            crate::script::Comparison::Approximate => {
+                compare(&name, &sql, &actual, &[expected], expect_empty)
+            }
+            crate::script::Comparison::Exact => {
+                compare_protocol(&name, &sql, &actual, &[expected], expect_empty)
+            }
+        }
     })
     .await
 }
@@ -566,13 +574,41 @@ pub async fn compare_async(
     expected: &[RecordBatch],
     expect_empty: bool,
 ) -> Result<Option<String>> {
+    compare_mode_async(
+        name,
+        sql,
+        actual,
+        expected,
+        expect_empty,
+        crate::script::Comparison::Approximate,
+    )
+    .await
+}
+
+/// Compare answers using the query's numeric equality contract.
+pub async fn compare_mode_async(
+    name: &str,
+    sql: &str,
+    actual: &[RecordBatch],
+    expected: &[RecordBatch],
+    expect_empty: bool,
+    comparison: crate::script::Comparison,
+) -> Result<Option<String>> {
     let (name, sql, actual, expected) = (
         name.to_owned(),
         sql.to_owned(),
         actual.to_vec(),
         expected.to_vec(),
     );
-    off_runtime(move || compare(&name, &sql, &actual, &expected, expect_empty)).await
+    off_runtime(move || match comparison {
+        crate::script::Comparison::Approximate => {
+            compare(&name, &sql, &actual, &expected, expect_empty)
+        }
+        crate::script::Comparison::Exact => {
+            compare_protocol(&name, &sql, &actual, &expected, expect_empty)
+        }
+    })
+    .await
 }
 
 /// Runs CPU-bound work on a blocking thread. Parsing, typing or comparing an
@@ -630,7 +666,7 @@ pub fn compare_protocol(
     let expected_rows = rows(expected)?;
     if actual_rows != expected_rows {
         return Ok(Some(format!(
-            "protocol values differ (exact comparison); first different rows: {:?}\n--- actual\n{}\n--- expected\n{}",
+            "values differ (exact comparison); first different rows: {:?}\n--- actual\n{}\n--- expected\n{}",
             actual_rows
                 .iter()
                 .zip(&expected_rows)
@@ -694,6 +730,26 @@ mod tests {
                 .expect("comparison")
                 .is_some()
         );
+        for (actual, expected) in [
+            (0.5004, 0.5),
+            (0.0, -1e-300),
+            (1.000_000_000_000_000_2, 1.0),
+        ] {
+            let actual = vec![batch(vec![actual])];
+            let expected = vec![batch(vec![expected])];
+            assert_eq!(
+                compare("stored", "SELECT f FROM t", &actual, &expected, false)
+                    .expect("approximate comparison"),
+                None
+            );
+            let report = compare_protocol("stored", "SELECT f FROM t", &actual, &expected, false)
+                .expect("exact comparison")
+                .expect("stored values differ");
+            assert!(
+                report.starts_with("values differ (exact comparison)"),
+                "{report}"
+            );
+        }
         let swapped = vec![batch(vec![1.000_001, 1.0])];
         assert!(
             compare_protocol("protocols", "SELECT f FROM t", &left, &swapped, false)

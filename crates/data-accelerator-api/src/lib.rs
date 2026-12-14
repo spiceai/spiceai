@@ -59,6 +59,21 @@ use std::path::PathBuf;
 use std::{any::Any, collections::HashMap, sync::Arc};
 use tokio::sync::RwLock;
 
+pub mod catalog;
+pub mod hooks;
+pub use hooks::{
+    engine_metadata_schema, engine_store, engine_table_statistics, find_engine_store,
+    has_engine_transaction, is_engine_catalog, is_engine_partition_creator, is_engine_table,
+};
+pub mod planning;
+pub mod store;
+pub use catalog::MetadataSchema;
+pub use planning::{
+    CayenneOptimizerRules, EnginePhysicalCodec, LocalMergePlanInput, OptimizerConfigSettings,
+    TableProviderPredicate,
+};
+pub use store::{AcceleratedStore, EngineTransaction, StagedAppend, TransactionCommitError};
+
 pub mod keep_first;
 pub mod pk_write_guard;
 pub mod snapshots;
@@ -551,12 +566,192 @@ impl AcceleratorEngineRegistry {
     }
 }
 
-/// Whether this instance writes an acceleration; see [`DataAccelerator::writer_role`].
-pub type WriterRole = tokio::sync::watch::Receiver<bool>;
+/// Which instance writes an acceleration shared with other instances, and
+/// when it must be reopened; see [`DataAccelerator::writer_role`].
+#[derive(Clone, Debug)]
+pub struct WriterRole {
+    /// `true` while this instance writes the acceleration.
+    pub writes: tokio::sync::watch::Receiver<bool>,
+    /// The instance that writes it, by its instance ID (`SPICE_INSTANCE_ID`):
+    /// this instance's own while it writes. `None` while it is not known.
+    pub writer: tokio::sync::watch::Receiver<Option<Arc<str>>>,
+    /// Rises each time the acceleration must be reopened from what its
+    /// location committed while the role stays the same: a write whose outcome
+    /// could not be learned may have left the open table's in-memory view
+    /// different from the committed state.
+    pub reopens: tokio::sync::watch::Receiver<u64>,
+}
+
+/// Process-global engine limits computed by the runtime, including their startup diagnostics.
+pub struct EngineBudgets {
+    pub encode_budget: usize,
+    pub query_admission: Option<(Arc<tokio::sync::Semaphore>, usize)>,
+    pub memory_budget: u64,
+    pub pk_keyset_budget_bytes: u64,
+    pub mem_tier_budget_bytes: Option<u64>,
+    pub query_memory_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    pub query_memory_pool_bytes: u64,
+    pub compaction_memory_bytes: Option<u64>,
+    pub cayenne_configured: bool,
+}
+
+/// Result of waiting for the engine's maintenance passes to drain.
+pub struct DrainOutcome {
+    pub drained: bool,
+    pub remaining: usize,
+}
+
+/// The runtime settings an engine reads while the runtime is built.
+#[derive(Clone, Copy)]
+pub struct EngineConfig<'a> {
+    pub runtime_params: &'a HashMap<String, String>,
+    pub state: Option<&'a spicepod::component::runtime::RuntimeState>,
+    pub cluster_role: Option<&'a runtime_component::ClusterRole>,
+}
 
 /// A `DataAccelerator` knows how to read, write and create new tables.
 #[async_trait]
 pub trait DataAccelerator: Send + Sync {
+    /// Whether this exact provider is native storage whose read-only physical
+    /// scan preparation can be repeated before execution. The caller must also
+    /// establish that the whole plan consists of one such scan and pure operations.
+    fn supports_scan_replanning(&self, provider: &dyn TableProvider) -> bool;
+
+    // Lifecycle. The engine's maintenance, budgets and metastore settings are
+    // process-global: each call below applies to every engine table in the
+    // process, whichever runtime makes it.
+
+    /// Applies the engine's runtime settings (for Cayenne, the metastore
+    /// tunables and the process-wide node disk cache decision). Called while
+    /// the runtime is built, before a catalog can be created; a parameter left
+    /// unset keeps the engine's default, and a process keeps the first
+    /// runtime's disk cache decision.
+    fn configure(&self, config: &EngineConfig<'_>);
+
+    /// Installs the process-wide write and memory budgets. They apply to every
+    /// engine table, including ones created later through DDL.
+    fn install_budgets(&self, budgets: &EngineBudgets);
+
+    /// The engine's default inline limits, in bytes, as
+    /// `(inline_max_bytes, inline_max_buffer_bytes)`: the largest serialized
+    /// entry kept inline, and the most memory one inline write stream may
+    /// buffer.
+    fn inline_buffer_defaults(&self) -> (u64, u64);
+
+    /// The Tokio runtime (and optional `DataFusion` runtime environment) the
+    /// engine's background maintenance runs on.
+    fn set_compaction_runtime(&self, handle: tokio::runtime::Handle, env: Option<Arc<RuntimeEnv>>);
+
+    /// Bytes the engine's in-memory tier currently mirrors into the query
+    /// memory pool, or `None` when no pool account is installed.
+    fn mem_tier_pool_account_bytes(&self) -> Option<usize>;
+
+    /// Resizes the in-memory tier's global budget to `bytes` in place, keeping
+    /// live reservations. Ignored when no budget is installed or `bytes` is 0.
+    fn update_mem_tier_total(&self, bytes: u64);
+
+    /// Stops new maintenance passes from starting. Passes already running
+    /// continue; [`Self::drain`] waits for them. Process-wide until
+    /// [`Self::reset_shutdown`].
+    fn begin_shutdown(&self);
+
+    /// Waits up to `timeout` for running maintenance passes to finish, after
+    /// [`Self::begin_shutdown`]. On timeout, reports how many are still
+    /// running instead of cancelling them.
+    async fn drain(&self, timeout: std::time::Duration) -> DrainOutcome;
+
+    /// Maintenance passes running now.
+    fn in_flight_tasks(&self) -> usize;
+
+    /// Clears a [`Self::begin_shutdown`] so maintenance may start again. Called
+    /// while a runtime is built, so a runtime started in a process that shut
+    /// one down earlier still maintains its tables.
+    fn reset_shutdown(&self);
+
+    /// Records one completed query's latency against each engine table it
+    /// read (`tables` may include tables of other engines, which are ignored).
+    /// A query touching several engine tables counts once toward throughput.
+    fn record_query(&self, tables: &mut dyn Iterator<Item = &TableReference>, latency_ms: f64);
+
+    fn ddl_handler(&self) -> Arc<dyn datafusion_ddl::CatalogDdlHandler>;
+    fn dml_handler(
+        &self,
+        catalog: &'static str,
+        schema: &'static str,
+    ) -> Arc<dyn datafusion_dml::CatalogDmlHandler>;
+    #[expect(clippy::too_many_arguments)]
+    async fn merge_input(
+        &self,
+        session: &datafusion::execution::SessionState,
+        default_catalog: &str,
+        default_schema: &str,
+        target_table: &TableReference,
+        source_table: &TableReference,
+        target_qualifier: &str,
+        source_qualifier: &str,
+        on_keys: &[(String, String)],
+        assignment_sql: &[(String, String)],
+    ) -> datafusion::error::Result<LocalMergePlanInput>;
+    fn install_logical_rules(
+        &self,
+        rules: &mut Vec<Arc<dyn datafusion::optimizer::OptimizerRule + Send + Sync>>,
+        flags: CayenneOptimizerRules,
+        cte: spicepod::component::runtime::CteMaterialization,
+        is_engine_table: TableProviderPredicate,
+    );
+    fn install_physical_rules(
+        &self,
+        state: datafusion::execution::SessionStateBuilder,
+        flags: CayenneOptimizerRules,
+        exact_join_filter_memory_limit: usize,
+    ) -> datafusion::execution::SessionStateBuilder;
+    fn extension_planners(
+        &self,
+    ) -> Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>>;
+    fn physical_codec(&self) -> Arc<dyn EnginePhysicalCodec>;
+
+    /// Starts a multi-statement transaction over this engine's tables.
+    fn begin_transaction(&self) -> Arc<dyn EngineTransaction>;
+
+    /// The partition label recorded for `schema_name.table_name` in one of this
+    /// engine's catalogs, or `None` when `catalog` is not one of them.
+    async fn table_partition_expr(
+        &self,
+        catalog: &dyn datafusion::catalog::CatalogProvider,
+        schema_name: &str,
+        table_name: &str,
+    ) -> Option<Result<Option<String>, catalog::PartitionMetadataReadError>>;
+
+    /// Adds the engine's optimizer configuration to a session config.
+    fn with_optimizer_config(
+        &self,
+        config: datafusion::prelude::SessionConfig,
+        settings: OptimizerConfigSettings,
+    ) -> datafusion::prelude::SessionConfig;
+
+    /// The DDL handler a cluster scheduler uses for this engine's catalogs.
+    fn distributed_ddl_handler(
+        &self,
+        executor_registry: Arc<runtime_cluster::ExecutorRegistry>,
+    ) -> Arc<dyn datafusion_ddl::CatalogDdlHandler>;
+
+    /// Opens one of this engine's catalogs.
+    ///
+    /// # Errors
+    /// Returns an error if the engine cannot open the catalog.
+    async fn catalog_provider(
+        &self,
+        request: catalog::CatalogProviderRequest,
+    ) -> Result<Arc<dyn data_components::RefreshableCatalogProvider>, store::BoxError>;
+
+    /// The DML handler a cluster scheduler uses for this engine's catalogs.
+    fn distributed_dml_handler(
+        &self,
+        executor_registry: Arc<runtime_cluster::ExecutorRegistry>,
+        io_runtime: Option<tokio::runtime::Handle>,
+        partition_exprs: Arc<dyn catalog::PartitionExprResolver>,
+    ) -> Arc<dyn datafusion_dml::CatalogDmlHandler>;
+
     fn as_any(&self) -> &dyn Any;
 
     /// Binds engine-specific change capabilities to the composed write target.
@@ -727,6 +922,18 @@ pub trait DataAccelerator: Send + Sync {
         None
     }
 
+    /// Whether the stored table's data lives in a location other instances may serve.
+    /// Recreating such a table must not remove another instance's copy. This asks
+    /// about the stored table, rather than the placement of a newly created table.
+    /// Decorators must forward this method.
+    ///
+    /// # Errors
+    /// Returns an error if the stored table's placement cannot be determined.
+    async fn stored_data_is_shared(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>;
+
     /// Drops an existing table from the acceleration engine.
     ///
     /// Used by `file_update` mode to remove a table whose schema is incompatible with
@@ -885,11 +1092,22 @@ pub trait DataAccelerator: Send + Sync {
     /// whose accelerations several instances share through one location:
     /// `true` while it does, changing when another instance takes it over or
     /// this one does. An instance that does not write an acceleration serves
-    /// its queries but runs no refresh and consumes no change stream.
+    /// its queries but runs no refresh and consumes no change stream. The
+    /// dataset is reloaded when the role changes, and when the engine asks for
+    /// the acceleration to be reopened ([`WriterRole::reopens`]).
     ///
     /// `None` when this instance always writes the acceleration (it is the
     /// only one that can). No default, so every engine states which it is.
     async fn writer_role(&self, source: &dyn AccelerationSource) -> Option<WriterRole>;
+
+    /// Whether `source` started with `mode: file_create` while this instance
+    /// waited to write its shared acceleration, so [`Self::init`] kept the
+    /// committed state instead of dropping it. The runtime then serves the
+    /// dataset as a replica, keeps the state the drop would clear, and once
+    /// this instance writes the dataset loads it through [`Self::init`] again,
+    /// which drops it then. No default, so every engine states which it is;
+    /// a wrapper forwards it.
+    fn recreate_awaits_writer(&self, source: &dyn AccelerationSource) -> bool;
 
     /// The identity of the location through which `source`'s acceleration is
     /// shared with other instances, when it is: the same for every instance on
@@ -908,6 +1126,44 @@ pub trait DataAccelerator: Send + Sync {
         &self,
         source: &dyn AccelerationSource,
     ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Hand every acceleration this instance writes for other instances
+    /// sharing its location back to them, each at a commit boundary, so they
+    /// take over at once rather than once a lease lapses; this instance writes
+    /// none of them afterwards. Called first on a graceful shutdown. A no-op
+    /// for an engine whose accelerations no other instance writes. No default,
+    /// so every engine states which it is.
+    async fn release_writer_leases(&self);
+
+    /// Dataset `dataset` will not open in this process: the runtime refused
+    /// its configuration, or stopped retrying its load. Datasets the engine
+    /// writes together with it, such as those sharing its change source
+    /// consumer ([`Self::declare_change_consumer`]), stop waiting for it and
+    /// are written without it. A no-op for an engine that never makes one
+    /// dataset wait for another. No default, so every engine states which it
+    /// is.
+    fn dataset_will_not_open(&self, dataset: &TableReference);
+
+    /// Declare that the datasets reading from one change source consumer named
+    /// `consumer` (a `PostgreSQL` replication slot's, named as for a dataset
+    /// that names the slot) are exactly `datasets`, all accelerated as
+    /// `source` is, so the instances sharing the acceleration's location write
+    /// them together: one instance writes all of them, and none until all are
+    /// open. A dataset declared before and absent now is no longer waited
+    /// for. Called by a catalog on every discovery, before any table it found
+    /// is created.
+    /// A no-op where this instance alone writes the acceleration. No default,
+    /// so every engine states which it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the location cannot be opened.
+    async fn declare_change_consumer(
+        &self,
+        source: &dyn AccelerationSource,
+        consumer: &str,
+        datasets: &[String],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 }
 
 /// Factory that re-runs the `create_accelerator_table` registry flow to

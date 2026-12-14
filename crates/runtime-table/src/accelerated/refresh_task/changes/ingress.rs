@@ -664,6 +664,17 @@ impl RefreshTask {
                 return Ok(false);
             }
         }
+        // A change the indexes could not take is not applied. Stop, as for a change the
+        // sink could not build: the source position stays before it. Reading on would
+        // commit a later position past it.
+        if matches!(error, cdc::StreamError::Index(_)) {
+            let reason = error.to_string();
+            return Err(DataFusionError::Execution(format!(
+                "Changes stream for {} stopped: {}. No later change is applied until the dataset reloads or spiced restarts. If an index or embedding model refused the change, fix that index or model, or remove it from the dataset.",
+                context.dataset_name,
+                reason.trim_end_matches('.')
+            )));
+        }
         if handle_stream_error(error, context.dataset_name) != StreamErrorType::Transient {
             self.set_refresh_status(
                 context.refresh_sql,

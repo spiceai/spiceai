@@ -49,10 +49,10 @@ jobs:
         uses: $/.github/actions/setup-cc
 
       - name: Build Cargo project
-        run: cargo build --manifest-path tools/spiceschema/Cargo.toml
+        run: cargo build --locked --manifest-path tools/spiceschema/Cargo.toml
 
       - name: Run Cargo project to generate OpenAPI
-        run: cargo run --manifest-path tools/spiceschema/Cargo.toml -- http --json > .schema/openapi.json
+        run: cargo run --locked --manifest-path tools/spiceschema/Cargo.toml -- http --json > .schema/openapi.json
 
       - name: Verify OpenAPI file
         run: |

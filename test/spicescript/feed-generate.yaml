@@ -1,5 +1,5 @@
 name: feed-generate
-duration: 141s
+duration: 85s
 tags: [long]
 description: >
   The built-in feed sources generate the same typed rows as PostgreSQL,

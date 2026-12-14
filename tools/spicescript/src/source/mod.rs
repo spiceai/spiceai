@@ -41,6 +41,7 @@ pub mod mysql;
 pub mod object_store;
 mod partition_proxy;
 pub mod postgres;
+pub mod sqlite;
 pub mod write;
 
 #[derive(Clone, Debug)]
@@ -89,6 +90,28 @@ pub trait Source: Send + Sync {
             Some(container) => container.remove().await,
             None => Ok(()),
         }
+    }
+
+    /// Stops the source's server (`stop-source`). A source whose other
+    /// containers depend on its `container` overrides these four where they
+    /// would otherwise leave those containers broken.
+    async fn stop_server(&self) -> Result<()> {
+        server(self.container())?.stop().await
+    }
+
+    /// Starts the stopped server again, on the same host ports, and waits for
+    /// it to be healthy (`start-source`).
+    async fn start_server(&self) -> Result<()> {
+        server(self.container())?.start_stopped().await
+    }
+
+    /// Freezes the server; open connections stay open (`pause-source`).
+    async fn pause_server(&self) -> Result<()> {
+        server(self.container())?.pause().await
+    }
+
+    async fn unpause_server(&self) -> Result<()> {
+        server(self.container())?.unpause().await
     }
 
     /// Creates an isolated namespace and returns the connector `params` a
@@ -172,12 +195,17 @@ pub trait Source: Send + Sync {
     }
 }
 
+/// The container of a source with a server to stop, start or pause.
+fn server(container: Option<&Container>) -> Result<&Container> {
+    container.context("the source has no server to stop, start or pause")
+}
+
 /// How many containers [`start`] runs for a source of `kind`, which is what it
 /// needs of the kernel key quota a rootless Docker daemon's containers share
 /// (see [`crate::keyquota`]). Kept beside `start` so the two change together.
 pub fn containers(kind: &str) -> u64 {
     match kind {
-        "files" | "mock-http" | "duckdb" => 0,
+        "files" | "mock-http" | "duckdb" | "sqlite" => 0,
         "iceberg" => 2,
         // `ducklake` runs a PostgreSQL catalog; the rest run one container each,
         // and an unknown kind fails in `start` before it starts any.
@@ -219,9 +247,10 @@ pub async fn start(
         "clickhouse" => Box::new(clickhouse::ClickHouse::start(name, run_id, version).await?),
         "mock-http" => Box::new(mock_http::MockHttp::start().await?),
         "duckdb" => Box::new(duckdb::DuckDb::start(version, dir).await?),
+        "sqlite" => Box::new(sqlite::Sqlite::start(dir).await?),
         "ducklake" => Box::new(ducklake::DuckLake::start(name, run_id, version, dir).await?),
         other => anyhow::bail!(
-            "unknown source kind '{other}'; expected kafka, mongodb, dynamodb, postgres, mysql, clickhouse, files, rustfs, iceberg, duckdb, ducklake, mock-http or docker"
+            "unknown source kind '{other}'; expected kafka, mongodb, dynamodb, postgres, mysql, clickhouse, files, rustfs, iceberg, duckdb, ducklake, sqlite, mock-http or docker"
         ),
     };
     Ok(source)

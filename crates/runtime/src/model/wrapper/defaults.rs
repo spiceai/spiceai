@@ -177,6 +177,11 @@ impl RequestDefaults {
                 "top_logprobs" => {
                     set_default_w_warning!(req, top_logprobs, value, self.public_name);
                 }
+                // A request that sets the older `max_tokens` has its own output limit, which a
+                // `max_completion_tokens` default would override.
+                "max_completion_tokens" if req.max_tokens.is_some() => {
+                    parse_default::<u32>("max_completion_tokens", value, &self.public_name);
+                }
                 "max_completion_tokens" => {
                     set_default_w_warning!(req, max_completion_tokens, value, self.public_name);
                 }
@@ -425,5 +430,31 @@ mod call_dependent_defaults {
             ))
         );
         assert_eq!(prepared.parallel_tool_calls, None);
+    }
+
+    /// A client's `max_tokens` is its output limit; a model default for
+    /// `max_completion_tokens` applies only to a request that sets neither.
+    #[test]
+    #[expect(deprecated)]
+    fn an_output_limit_default_does_not_override_max_tokens() {
+        let wrapper = RequestDefaults::new(
+            Arc::new(NoModel),
+            "judge",
+            vec![("max_completion_tokens".to_string(), json!(4096))],
+            ToolOffer::RequestOnly,
+        );
+
+        let with_max_tokens = serde_json::from_value(json!({
+            "model": "judge",
+            "messages": [],
+            "max_tokens": 100
+        }))
+        .expect("chat request");
+        let prepared = wrapper.with_model_defaults(with_max_tokens);
+        assert_eq!(prepared.max_tokens, Some(100));
+        assert_eq!(prepared.max_completion_tokens, None);
+
+        let prepared = wrapper.with_model_defaults(request(&serde_json::Value::Null));
+        assert_eq!(prepared.max_completion_tokens, Some(4096));
     }
 }

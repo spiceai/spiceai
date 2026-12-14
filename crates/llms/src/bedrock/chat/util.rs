@@ -136,6 +136,8 @@ impl ResponseParts {
         for block in blocks {
             match extract_from_content_block(block)? {
                 ResponseBlock::Text(text) => parts.content.push(text),
+                // An empty block streams nothing, so it adds no separator here either.
+                ResponseBlock::Reasoning(text) if text.is_empty() => {}
                 ResponseBlock::Reasoning(text) => parts.reasoning.push(text),
                 ResponseBlock::ToolCall(call) => parts.tool_calls.push(call),
                 ResponseBlock::Empty => {}
@@ -217,6 +219,24 @@ pub(super) fn chat_choice_stream(
             refusal,
         },
         finish_reason,
+        logprobs: None,
+    }
+}
+
+/// A choice that carries only a fragment of reasoning, for `delta.reasoning_content`.
+#[expect(deprecated)]
+pub(super) fn reasoning_choice_stream(reasoning: String, role: Option<Role>) -> ChatChoiceStream {
+    ChatChoiceStream {
+        index: 0,
+        delta: ChatCompletionStreamResponseDelta {
+            reasoning_content: Some(reasoning),
+            content: None,
+            function_call: None,
+            tool_calls: None,
+            role,
+            refusal: None,
+        },
+        finish_reason: None,
         logprobs: None,
     }
 }

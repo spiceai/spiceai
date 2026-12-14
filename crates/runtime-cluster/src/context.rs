@@ -39,6 +39,26 @@ pub trait PartitionExprResolver: Send + Sync {
     ) -> Result<Expr, DataFusionError>;
 }
 
+/// The error [`PartitionDiscoverer::table_partition_values`] returns for a
+/// dataset that failed to load: it has no partitions to assign until it loads,
+/// which the scheduler expects rather than reports each assignment cycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatasetNotLoaded {
+    pub dataset: String,
+}
+
+impl std::fmt::Display for DatasetNotLoaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "dataset '{}' failed to load, so its partitions are not assigned until it loads",
+            self.dataset
+        )
+    }
+}
+
+impl std::error::Error for DatasetNotLoaded {}
+
 /// Discovers the values a `table` can have for a given `partition_by` expression.
 ///
 /// For >1 `partition_by` value, the cartesian product of individual options is returned.

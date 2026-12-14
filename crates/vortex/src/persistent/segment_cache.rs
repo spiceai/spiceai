@@ -110,8 +110,62 @@ const SHARED_CACHE_LABEL: &str = "shared";
 ///
 /// Weak, and pruned on read: a cache belongs to the format that built it, and a
 /// dropped format must not be kept alive by the metrics that describe it.
-static REGISTERED_CACHES: LazyLock<Mutex<Vec<Weak<SharedSegmentCache>>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+static REGISTERED_CACHES: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
+    Mutex::new(Registry {
+        caches: Vec::new(),
+        retired_hit_bytes: 0,
+    })
+});
+
+/// A registered cache, and its hit-byte counter, which outlives it so a
+/// prune can read its final value.
+struct Registered {
+    cache: Weak<SharedSegmentCache>,
+    hit_bytes: Arc<AtomicU64>,
+}
+
+struct Registry {
+    caches: Vec<Registered>,
+    /// Hit bytes of the caches pruned so far.
+    retired_hit_bytes: u64,
+}
+
+impl Registry {
+    fn register(&mut self, cache: &Arc<SharedSegmentCache>) {
+        self.prune();
+        self.caches.push(Registered {
+            cache: Arc::downgrade(cache),
+            hit_bytes: Arc::clone(&cache.hit_bytes),
+        });
+    }
+
+    /// Drops the dropped caches, moving their hit bytes into the retired
+    /// total. A cache with no strong reference left takes no more hits, so the
+    /// value moved is final.
+    fn prune(&mut self) {
+        let retired = &mut self.retired_hit_bytes;
+        self.caches.retain(|registered| {
+            if registered.cache.strong_count() > 0 {
+                return true;
+            }
+            // Pairs with the release in the last `Arc` drop, so every hit
+            // before it is in the value read below.
+            std::sync::atomic::fence(Ordering::Acquire);
+            *retired = retired.saturating_add(registered.hit_bytes.load(Ordering::Relaxed));
+            false
+        });
+    }
+
+    /// Hit bytes of every cache registered, dropped ones included. Each
+    /// counter only grows and a prune moves a counter's final value under the
+    /// same lock, so successive calls never return less.
+    fn hit_bytes(&self) -> u64 {
+        self.caches
+            .iter()
+            .map(|registered| registered.hit_bytes.load(Ordering::Relaxed))
+            .fold(self.retired_hit_bytes, u64::saturating_add)
+    }
+}
 
 /// Names a private cache. The shared one is [`SHARED_CACHE_LABEL`]; a format that
 /// opts out and sizes its own gets `private-N`, which at least tells an operator
@@ -119,9 +173,13 @@ static REGISTERED_CACHES: LazyLock<Mutex<Vec<Weak<SharedSegmentCache>>>> =
 static PRIVATE_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn live_caches() -> Vec<Arc<SharedSegmentCache>> {
-    let mut registered = REGISTERED_CACHES.lock();
-    registered.retain(|cache| cache.strong_count() > 0);
-    registered.iter().filter_map(Weak::upgrade).collect()
+    let mut registry = REGISTERED_CACHES.lock();
+    registry.prune();
+    registry
+        .caches
+        .iter()
+        .filter_map(|registered| registered.cache.upgrade())
+        .collect()
 }
 
 /// The process-wide segment cache decision, made once at startup by
@@ -178,8 +236,57 @@ pub fn register_segment_cache_metrics() {
     // them registers OpenTelemetry callbacks that outlive the returned handles,
     // so constructing a second set and then discarding it would leave duplicate
     // callbacks emitting the same series.
-    PROCESS_METRICS
-        .get_or_init(|| SegmentCacheMetrics::register(&global::meter("cayenne_segment_cache")));
+    PROCESS_METRICS.get_or_init(|| {
+        spawn_housekeeping();
+        SegmentCacheMetrics::register(&global::meter("cayenne_segment_cache"))
+    });
+}
+
+/// How often every live cache applies the inserts, reads and removals it has
+/// buffered.
+const HOUSEKEEPING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Apply each live cache's buffered work every [`HOUSEKEEPING_INTERVAL`].
+///
+/// The cache updates its entry count and weight only when a later operation on
+/// it applies its buffered work or a retirement forces it. A cache that goes
+/// quiet after a burst of inserts or removals would otherwise report the counts
+/// it had before the burst for as long as it stays quiet, which can be
+/// indefinitely. Only the metrics read those counts, so this starts when they
+/// are registered, on the runtime registering them, and ends with that
+/// runtime; without metrics nothing reads them.
+fn spawn_housekeeping() {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async {
+        let mut ticks = tokio::time::interval(HOUSEKEEPING_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            for cache in live_caches() {
+                cache.run_pending_tasks().await;
+            }
+        }
+    });
+}
+
+/// How many segments every live cache holds for paths `matches` accepts,
+/// after applying each cache's buffered work. For tests that check when a
+/// table releases a file's segments; it walks every cache, so nothing on a
+/// query path calls it.
+#[doc(hidden)]
+pub async fn cached_segment_count(matches: impl Fn(&Path) -> bool) -> usize {
+    let mut count = 0;
+    for cache in live_caches() {
+        cache.run_pending_tasks().await;
+        count += cache
+            .cache
+            .iter()
+            .filter(|(key, _)| matches(key.1.as_ref()))
+            .count();
+    }
+    count
 }
 
 /// The installed process-wide cache, if one is installed.
@@ -195,6 +302,17 @@ pub(crate) fn process_segment_cache() -> Option<&'static Arc<SharedSegmentCache>
 #[must_use]
 pub fn process_segment_cache_capacity_bytes() -> Option<u64> {
     process_segment_cache().map(|cache| cache.capacity_bytes())
+}
+
+/// Bytes every segment cache of the process has served from memory, dropped
+/// caches included: the sum of the buffers their hits returned. A counter:
+/// successive calls never return less. Read at scrape time, so the read path
+/// adds only its per-cache atomic.
+#[must_use]
+pub fn segment_cache_hit_bytes() -> u64 {
+    let mut registry = REGISTERED_CACHES.lock();
+    registry.prune();
+    registry.hit_bytes()
 }
 
 /// Whether the process decided segment caching is off.
@@ -305,6 +423,10 @@ pub(crate) struct SharedSegmentCache {
     accesses: AtomicU64,
     /// `get` calls that returned a cached buffer (a hit).
     hits: AtomicU64,
+    /// Bytes of the buffers hits returned: what reads were served from memory.
+    /// Shared with the registry, which adds it to the process total after
+    /// the cache is dropped.
+    hit_bytes: Arc<AtomicU64>,
     /// Value of the `cache` metric label: which cache this is.
     label: [KeyValue; 1],
     /// Access total published by the last collection. Observable callbacks can
@@ -338,9 +460,7 @@ impl SharedSegmentCache {
             // callbacks, so with metrics disabled a process that repeatedly built
             // and dropped private formats would grow this vector without bound —
             // a leak, in the code meant to fix one.
-            let mut registered = REGISTERED_CACHES.lock();
-            registered.retain(|registered| registered.strong_count() > 0);
-            registered.push(Arc::downgrade(&cache));
+            REGISTERED_CACHES.lock().register(&cache);
         }
         cache
     }
@@ -371,6 +491,7 @@ impl SharedSegmentCache {
             capacity_bytes: max_capacity_bytes,
             accesses: AtomicU64::new(0),
             hits: AtomicU64::new(0),
+            hit_bytes: Arc::new(AtomicU64::new(0)),
             last_observed_accesses: Mutex::new(0),
         }
     }
@@ -488,10 +609,11 @@ impl SharedSegmentCache {
         // A [`RetirementGuard`] owns the registrations, so a retirement tracks a
         // path only while it is retiring it however this call ends. Every
         // `await` below is a cancellation point, and the entry a drop at one of
-        // them would otherwise strand is permanent in practice: the path was
-        // just retired and unlinked, so nothing reopens it to replace the
-        // expired weak. Making cache residency follow logical reachability
-        // instead is spiceai/spiceai#12962.
+        // them would otherwise strand can be permanent: a retired path may
+        // never be opened again to replace the expired weak (a scan that
+        // started before the retirement can still open it, and that opener
+        // gets a fresh state of its own). Making cache residency follow
+        // logical reachability instead is spiceai/spiceai#12962.
         let mut retiring: Vec<&Path> = Vec::new();
         let mut states: Vec<Arc<PathCacheState>> = Vec::new();
         for path in &paths {
@@ -513,7 +635,8 @@ impl SharedSegmentCache {
             // that inserts into a retired path removes its own entry once the
             // insert lands (see `put`), so a straggler leaves nothing behind
             // even when it finishes after the enumeration below. Reads are
-            // unaffected either way — every caller has already deleted the file.
+            // unaffected either way: no snapshot a new scan plans from reads
+            // the file, and a cache entry only ever holds the file's bytes.
             let stalled: Vec<&Path> = retiring
                 .iter()
                 .zip(&registrations.states)
@@ -605,8 +728,8 @@ impl SharedSegmentCache {
         // the two arms on the one exit the success path takes. An opener that
         // dropped while this call held its state could not unregister it —
         // `PathSegmentCache::drop` saw the extra strong reference — so the
-        // cleanup has to run whichever way this ends, the paths here being
-        // unique per snapshot and so never revisited.
+        // cleanup has to run whichever way this ends, since a retired path may
+        // never be opened again to replace the expired weak.
         if !keys.is_empty() {
             for key in &keys {
                 self.cache.invalidate(key).await;
@@ -705,9 +828,9 @@ fn drain_gave_up_warning(stalled: &[&Path]) -> String {
         "Gave up after {timeout_secs}s waiting for in-flight cache writes on {stalled_paths} \
          retiring file(s) of the Cayenne-accelerated data — {paths} — so their segments stay \
          cached past the retirement: a write that finishes clears its own entry, but one cancelled \
-         after inserting leaves the segment until capacity eviction. Queries are unaffected because \
-         those files are already deleted. Writes this slow mean the host cannot keep up with the \
-         work already queued on it. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+         after inserting leaves the segment until capacity eviction. Query results are unaffected \
+         because the table no longer reads those files. Writes this slow mean the host cannot keep \
+         up with the work already queued on it. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
         timeout_secs = ACTIVE_PUT_DRAIN_TIMEOUT.as_secs(),
         stalled_paths = stalled.len(),
         paths = describe_paths(stalled),
@@ -786,8 +909,11 @@ impl SegmentCache for PathSegmentCache {
         // Collection reads these atomics directly, so the hot path never
         // allocates labels or synchronously records metrics.
         self.shared.accesses.fetch_add(1, Ordering::Relaxed);
-        if result.is_some() {
+        if let Some(buffer) = &result {
             self.shared.hits.fetch_add(1, Ordering::Relaxed);
+            self.shared
+                .hit_bytes
+                .fetch_add(buffer.len() as u64, Ordering::Relaxed);
         }
 
         Ok(result)
@@ -961,6 +1087,14 @@ mod tests {
         assert!(
             warning.contains("https://spiceai.org/docs/"),
             "an operator reading this needs somewhere to go: {warning}"
+        );
+        // Cayenne releases a file's segments when it retires the file, while
+        // the retention still keeps the file for scans already running, so
+        // the warning must not tell the operator those files are gone.
+        assert!(
+            warning.contains("the table no longer reads those files")
+                && !warning.contains("deleted"),
+            "the retiring files may still exist: {warning}"
         );
         assert_eq!(
             warning.lines().count(),
@@ -1383,6 +1517,122 @@ mod tests {
                 .await
                 .expect("get should not error")
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn hits_count_their_buffer_bytes_and_misses_count_none() {
+        let shared = SharedSegmentCache::new(1 << 20, false, "hit-bytes");
+        let cache = shared.for_path(test_store(), Path::from("hit-bytes.vortex"));
+        let (cached, absent) = (SegmentId::from(1), SegmentId::from(2));
+        cache
+            .put(cached, ByteBuffer::from(vec![7_u8; 1_000]))
+            .await
+            .expect("put should not error");
+
+        assert!(
+            cache
+                .get(absent)
+                .await
+                .expect("get should not error")
+                .is_none()
+        );
+        assert_eq!(
+            shared.hit_bytes.load(Ordering::Relaxed),
+            0,
+            "a miss serves no bytes from memory"
+        );
+
+        for _ in 0..2 {
+            let hit = cache
+                .get(cached)
+                .await
+                .expect("get should not error")
+                .expect("the segment is cached");
+            assert_eq!(hit.len(), 1_000);
+        }
+        assert_eq!(
+            shared.hit_bytes.load(Ordering::Relaxed),
+            2_000,
+            "each hit adds its buffer's length"
+        );
+        assert_eq!(shared.accesses.load(Ordering::Relaxed), 3);
+        assert_eq!(shared.hits.load(Ordering::Relaxed), 2);
+    }
+
+    /// A registry's total adds every cache's hit bytes, the shared cache's
+    /// and a format's private one's, and keeps them once a cache is dropped.
+    #[tokio::test]
+    async fn hit_bytes_add_up_across_caches() {
+        let shared = SharedSegmentCache::new(1 << 20, false, "hit-bytes-shared");
+        let private =
+            SharedSegmentCache::new_private(1 << 20, Some(Arc::from("hit-bytes-private")));
+        for (cache, len) in [(&shared, 300_usize), (&private, 40)] {
+            let path_cache = cache.for_path(test_store(), Path::from("sum.vortex"));
+            let id = SegmentId::from(1);
+            path_cache
+                .put(id, ByteBuffer::from(vec![1_u8; len]))
+                .await
+                .expect("put should not error");
+            path_cache
+                .get(id)
+                .await
+                .expect("get should not error")
+                .expect("the segment is cached");
+        }
+        let mut registry = Registry {
+            caches: Vec::new(),
+            retired_hit_bytes: 0,
+        };
+        registry.register(&shared);
+        registry.register(&private);
+        assert_eq!(registry.hit_bytes(), 340);
+        let weak = Arc::downgrade(&private);
+        drop(private);
+        // A sibling test's metric callbacks may hold the cache for a moment.
+        wait_for("the dropped cache to be released", || {
+            weak.strong_count() == 0
+        })
+        .await;
+        registry.prune();
+        assert_eq!(registry.caches.len(), 1, "the dropped cache is pruned");
+        assert_eq!(registry.hit_bytes(), 340);
+    }
+
+    /// The process total is a counter: dropping a private cache keeps the
+    /// bytes it served in it.
+    #[tokio::test]
+    async fn hit_bytes_keep_a_dropped_cache_s_bytes() {
+        const LEN: usize = 3 << 20;
+        let private =
+            SharedSegmentCache::new_private(8 << 20, Some(Arc::from("hit-bytes-dropped")));
+        let weak = Arc::downgrade(&private);
+        let path_cache = private.for_path(test_store(), Path::from("dropped.vortex"));
+        let id = SegmentId::from(1);
+        path_cache
+            .put(id, ByteBuffer::from(vec![1_u8; LEN]))
+            .await
+            .expect("put should not error");
+        let before = segment_cache_hit_bytes();
+        path_cache
+            .get(id)
+            .await
+            .expect("get should not error")
+            .expect("the segment is cached");
+        let served = segment_cache_hit_bytes();
+        assert!(served >= before + LEN as u64, "{before} then {served}");
+
+        drop(path_cache);
+        drop(private);
+        // A sibling test's metric callbacks may hold the cache for a moment.
+        wait_for("the dropped cache to be released", || {
+            weak.strong_count() == 0
+        })
+        .await;
+        let after = segment_cache_hit_bytes();
+        assert!(
+            after >= served,
+            "the total went down from {served} to {after} when a cache was dropped"
         );
     }
 
@@ -2199,8 +2449,8 @@ mod tests {
     ///
     /// Every `await` between registering the states and releasing them is a
     /// cancellation point, and the entry a drop strands is permanent in
-    /// practice: the path has just been unlinked, so nothing reopens it to
-    /// replace the expired weak, and compaction retires in batches.
+    /// practice: a retired path may never be opened again to replace the
+    /// expired weak, and compaction retires in batches.
     ///
     /// The subject is a path nothing has ever opened. Its only registration is
     /// the one this retirement makes, so its removal cannot be attributed to an

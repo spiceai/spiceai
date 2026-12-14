@@ -1,5 +1,5 @@
 name: append-embeddings
-duration: 11s
+duration: 7s
 tags: [long]
 description: >
   Append refresh on a day-granular time column re-reads the rows on the latest

@@ -200,22 +200,60 @@ pub fn build_azure_object_store<S: ::std::hash::BuildHasher>(
         .build()
         .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?;
 
-    Ok(Arc::new(RedactedErrors(azure_store)) as Arc<dyn ObjectStore>)
+    Ok(wrap_redacted(azure_store, params))
+}
+
+/// Wrap `store` so its errors have URL credentials, S3 error-body credential
+/// fields (`AWSAccessKeyId`, `StringToSign`, `CanonicalRequest`,
+/// `SignatureProvided`, and their `Bytes` variants), and credential-named
+/// param values (`key`, `secret`, `service_account_key`, `sas_string`, …)
+/// replaced with `***`. Dataset and catalog construction still run
+/// value-based replacement of every resolved secret as a second pass.
+pub(crate) fn wrap_redacted<S: ::std::hash::BuildHasher>(
+    store: impl ObjectStore,
+    params: &HashMap<String, String, S>,
+) -> Arc<dyn ObjectStore> {
+    Arc::new(RedactedErrors {
+        inner: store,
+        secrets: redact::collect_secret_values(
+            params
+                .iter()
+                .filter(|(key, _)| redact::is_credential_param_name(key))
+                .map(|(_, value)| value.as_str()),
+        ),
+    })
 }
 
 /// A store whose errors pass through credential redaction.
-#[derive(Debug)]
-struct RedactedErrors<T>(T);
+struct RedactedErrors<T> {
+    inner: T,
+    secrets: Vec<String>,
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for RedactedErrors<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedactedErrors")
+            .field("inner", &self.inner)
+            .field("secrets", &format_args!("{} redacted", self.secrets.len()))
+            .finish()
+    }
+}
+
+impl<T> RedactedErrors<T> {
+    fn redact(&self, error: object_store::Error) -> object_store::Error {
+        redact_error(error, &self.secrets)
+    }
+}
 
 /// The error with its source replaced by masked text when that text holds a credential.
 /// The kind and path stay; the original source goes, since it would print the credential again.
-fn redact_error(error: object_store::Error) -> object_store::Error {
+fn redact_error(error: object_store::Error, secrets: &[String]) -> object_store::Error {
     use object_store::Error;
 
     type Source = Box<dyn std::error::Error + Send + Sync + 'static>;
-    fn masked(source: Source) -> Source {
+    fn masked(source: Source, secrets: &[String]) -> Source {
         let text = source.to_string();
-        let redacted = redact::redact_message_credentials(&text);
+        let redacted = redact::redact_error_message(&text, secrets);
         if redacted == text {
             source
         } else {
@@ -226,34 +264,34 @@ fn redact_error(error: object_store::Error) -> object_store::Error {
     match error {
         Error::Generic { store, source } => Error::Generic {
             store,
-            source: masked(source),
+            source: masked(source, secrets),
         },
         Error::NotFound { path, source } => Error::NotFound {
             path,
-            source: masked(source),
+            source: masked(source, secrets),
         },
         Error::NotSupported { source } => Error::NotSupported {
-            source: masked(source),
+            source: masked(source, secrets),
         },
         Error::AlreadyExists { path, source } => Error::AlreadyExists {
             path,
-            source: masked(source),
+            source: masked(source, secrets),
         },
         Error::Precondition { path, source } => Error::Precondition {
             path,
-            source: masked(source),
+            source: masked(source, secrets),
         },
         Error::NotModified { path, source } => Error::NotModified {
             path,
-            source: masked(source),
+            source: masked(source, secrets),
         },
         Error::PermissionDenied { path, source } => Error::PermissionDenied {
             path,
-            source: masked(source),
+            source: masked(source, secrets),
         },
         Error::Unauthenticated { path, source } => Error::Unauthenticated {
             path,
-            source: masked(source),
+            source: masked(source, secrets),
         },
         other => other,
     }
@@ -261,7 +299,7 @@ fn redact_error(error: object_store::Error) -> object_store::Error {
 
 impl<T: ObjectStore> std::fmt::Display for RedactedErrors<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, f)
+        std::fmt::Display::fmt(&self.inner, f)
     }
 }
 
@@ -274,10 +312,10 @@ impl<T: ObjectStore> ObjectStore for RedactedErrors<T> {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.0
+        self.inner
             .put_opts(location, payload, opts)
             .await
-            .map_err(redact_error)
+            .map_err(|error| self.redact(error))
     }
 
     async fn put_multipart_opts(
@@ -285,10 +323,10 @@ impl<T: ObjectStore> ObjectStore for RedactedErrors<T> {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.0
+        self.inner
             .put_multipart_opts(location, opts)
             .await
-            .map_err(redact_error)
+            .map_err(|error| self.redact(error))
     }
 
     async fn get_opts(
@@ -296,10 +334,10 @@ impl<T: ObjectStore> ObjectStore for RedactedErrors<T> {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        self.0
+        self.inner
             .get_opts(location, options)
             .await
-            .map_err(redact_error)
+            .map_err(|error| self.redact(error))
     }
 
     async fn get_ranges(
@@ -307,24 +345,29 @@ impl<T: ObjectStore> ObjectStore for RedactedErrors<T> {
         location: &Path,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
-        self.0
+        self.inner
             .get_ranges(location, ranges)
             .await
-            .map_err(redact_error)
+            .map_err(|error| self.redact(error))
     }
 
     fn delete_stream(
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.0
+        let secrets = self.secrets.clone();
+        self.inner
             .delete_stream(locations)
-            .map_err(redact_error)
+            .map_err(move |error| redact_error(error, &secrets))
             .boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.0.list(prefix).map_err(redact_error).boxed()
+        let secrets = self.secrets.clone();
+        self.inner
+            .list(prefix)
+            .map_err(move |error| redact_error(error, &secrets))
+            .boxed()
     }
 
     fn list_with_offset(
@@ -332,17 +375,18 @@ impl<T: ObjectStore> ObjectStore for RedactedErrors<T> {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.0
+        let secrets = self.secrets.clone();
+        self.inner
             .list_with_offset(prefix, offset)
-            .map_err(redact_error)
+            .map_err(move |error| redact_error(error, &secrets))
             .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.0
+        self.inner
             .list_with_delimiter(prefix)
             .await
-            .map_err(redact_error)
+            .map_err(|error| self.redact(error))
     }
 
     async fn copy_opts(
@@ -351,10 +395,10 @@ impl<T: ObjectStore> ObjectStore for RedactedErrors<T> {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.0
+        self.inner
             .copy_opts(from, to, options)
             .await
-            .map_err(redact_error)
+            .map_err(|error| self.redact(error))
     }
 
     async fn rename_opts(
@@ -363,10 +407,10 @@ impl<T: ObjectStore> ObjectStore for RedactedErrors<T> {
         to: &Path,
         options: RenameOptions,
     ) -> object_store::Result<()> {
-        self.0
+        self.inner
             .rename_opts(from, to, options)
             .await
-            .map_err(redact_error)
+            .map_err(|error| self.redact(error))
     }
 }
 
@@ -474,13 +518,11 @@ pub fn build_gcs_object_store<S: ::std::hash::BuildHasher>(
     builder = builder.with_retry(parse_retry_config(params)?);
     builder = builder.with_client_options(client_options);
 
-    let gcs_store = Arc::new(
-        builder
-            .build()
-            .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?,
-    );
+    let gcs_store = builder
+        .build()
+        .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?;
 
-    Ok(gcs_store as Arc<dyn ObjectStore>)
+    Ok(wrap_redacted(gcs_store, params))
 }
 
 /// Parse the common retry/backoff params that both Azure and GCS builders
@@ -758,6 +800,10 @@ mod tests {
         let store = build_gcs_object_store("my-bucket", &params, handle())
             .expect("gcs object store should build with skip_signature");
         assert_eq!(store.to_string(), "GoogleCloudStorage(my-bucket)");
+        assert!(
+            format!("{store:?}").contains("RedactedErrors"),
+            "GCS store must wrap errors so they are redacted: {store:?}"
+        );
     }
 
     #[tokio::test]
@@ -773,6 +819,161 @@ mod tests {
         assert!(
             matches!(err, DataFusionError::Configuration(_)),
             "unexpected error: {err}"
+        );
+    }
+
+    fn credential_secrets(params: &HashMap<String, String>) -> Vec<String> {
+        redact::collect_secret_values(
+            params
+                .iter()
+                .filter(|(key, _)| redact::is_credential_param_name(key))
+                .map(|(_, value)| value.as_str()),
+        )
+    }
+
+    fn generic_store_error(store: &'static str, body: String) -> object_store::Error {
+        object_store::Error::Generic {
+            store,
+            source: body.into(),
+        }
+    }
+
+    fn assert_log_line_hides(shown: &str, leaks: &[&str]) {
+        for leak in leaks {
+            assert!(
+                !shown.contains(leak),
+                "secret {leak:?} survived in the object-store error (the log line): {shown}"
+            );
+        }
+    }
+
+    /// Real-shaped S3 `InvalidAccessKeyId` XML, the body `object_store` interpolates
+    /// after `Server returned non-2xx status code: 403 Forbidden:`.
+    fn s3_invalid_access_key_id_xml(key: &str) -> String {
+        format!(
+            "Server returned non-2xx status code: 403 Forbidden: \
+             <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <Error>\
+             <Code>InvalidAccessKeyId</Code>\
+             <Message>The AWS Access Key Id you provided does not exist in our records.</Message>\
+             <AWSAccessKeyId>{key}</AWSAccessKeyId>\
+             <RequestId>EXAMPLEREQUESTID</RequestId>\
+             <HostId>ePyh1examplehostid</HostId>\
+             </Error>"
+        )
+    }
+
+    fn s3_signature_does_not_match_xml(key: &str, signature: &str) -> String {
+        format!(
+            "Server returned non-2xx status code: 403 Forbidden: \
+             <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <Error>\
+             <Code>SignatureDoesNotMatch</Code>\
+             <Message>The request signature we calculated does not match the signature you provided. Check your key and signing method.</Message>\
+             <AWSAccessKeyId>{key}</AWSAccessKeyId>\
+             <StringToSign>AWS4-HMAC-SHA256\n20261130T031900Z\n20261130/us-east-1/s3/aws4_request\ncanonical-hash</StringToSign>\
+             <StringToSignBytes>41 57 53 34 2d 48 4d 41 43 2d 53 48 41 32 35 36</StringToSignBytes>\
+             <CanonicalRequest>GET\n/tpch/nation/\n\nhost:spiceai-demo-datasets.s3.amazonaws.com\nx-amz-content-sha256:UNSIGNED-PAYLOAD\nx-amz-date:20261130T031900Z\n\nhost;x-amz-content-sha256;x-amz-date\nUNSIGNED-PAYLOAD</CanonicalRequest>\
+             <CanonicalRequestBytes>47 45 54 0a 2f 74 70 63 68</CanonicalRequestBytes>\
+             <SignatureProvided>{signature}</SignatureProvided>\
+             <RequestId>EXAMPLEREQUESTID</RequestId>\
+             <HostId>ePyh1examplehostid</HostId>\
+             </Error>"
+        )
+    }
+
+    #[test]
+    fn redact_error_strips_s3_invalid_access_key_id_xml_from_the_log_line() {
+        const KEY: &str = "AKIAMINREPRO0000TEST";
+        let params = HashMap::from([
+            ("key".to_string(), KEY.to_string()),
+            (
+                "secret".to_string(),
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            ),
+        ]);
+        let shown = redact_error(
+            generic_store_error("S3", s3_invalid_access_key_id_xml(KEY)),
+            &credential_secrets(&params),
+        )
+        .to_string();
+        assert_log_line_hides(&shown, &[KEY, "wJalrXUtnFEMI"]);
+        assert!(
+            shown.contains("<AWSAccessKeyId>***</AWSAccessKeyId>"),
+            "{shown}"
+        );
+        assert!(shown.contains("InvalidAccessKeyId"), "{shown}");
+    }
+
+    /// XML stripping is the primary path: even without collecting the key as a
+    /// secret (IAM role, or a key that never entered the fragment), the access
+    /// key id and `SignatureProvided` must not survive in the log line.
+    #[test]
+    fn redact_error_strips_s3_signature_does_not_match_xml_without_collected_secrets() {
+        const KEY: &str = "AKIAMINREPRO0000TEST";
+        const SIGNATURE: &str = "7a9c3e1f0b2d4e6a8c0e1f3b5d7a9c1e2f4b6d8a";
+        let shown = redact_error(
+            generic_store_error("S3", s3_signature_does_not_match_xml(KEY, SIGNATURE)),
+            &[],
+        )
+        .to_string();
+        assert_log_line_hides(&shown, &[KEY, SIGNATURE, "AWS4-HMAC-SHA256"]);
+        assert!(
+            shown.contains("<SignatureProvided>***</SignatureProvided>"),
+            "{shown}"
+        );
+        assert!(shown.contains("SignatureDoesNotMatch"), "{shown}");
+    }
+
+    #[test]
+    fn redact_error_strips_gcs_401_echoed_service_account_key() {
+        const KEY: &str = concat!(
+            r#"{"type":"service_account","private_key_id":"gcs-repro-key-id-0001","#,
+            r#""private_key":"-----BEGIN PRIVATE KEY-----\nGCSREPROCANARY0001\n-----END PRIVATE KEY-----\n"}"#
+        );
+        let params = HashMap::from([("service_account_key".to_string(), KEY.to_string())]);
+        let body = format!(
+            "Error performing GET https://storage.googleapis.com/bucket/path: \
+             Client error with status 401 Unauthorized: \
+             {{\"error\":{{\"code\":401,\"message\":\"Invalid Credentials\",\"status\":\"UNAUTHENTICATED\"}}}} \
+             invalid jwt {KEY}"
+        );
+        let shown = redact_error(
+            generic_store_error("GCS", body),
+            &credential_secrets(&params),
+        )
+        .to_string();
+        assert_log_line_hides(
+            &shown,
+            &[KEY, "GCSREPROCANARY0001", "gcs-repro-key-id-0001"],
+        );
+        assert!(
+            shown.contains("401") || shown.contains("Unauthorized"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn redact_error_strips_http_401_echoed_token() {
+        const TOKEN: &str = "tok-secret-1-CANARY";
+        const PASSWORD: &str = "hunter2-CANARY-PW";
+        let params = HashMap::from([
+            ("token".to_string(), TOKEN.to_string()),
+            ("password".to_string(), PASSWORD.to_string()),
+        ]);
+        let body = format!(
+            "Server returned non-2xx status code: 401 Unauthorized: \
+             invalid token {TOKEN} for user (password={PASSWORD})"
+        );
+        let shown = redact_error(
+            generic_store_error("HTTP", body),
+            &credential_secrets(&params),
+        )
+        .to_string();
+        assert_log_line_hides(&shown, &[TOKEN, PASSWORD]);
+        assert!(
+            shown.contains("401") || shown.contains("Unauthorized"),
+            "{shown}"
         );
     }
 }

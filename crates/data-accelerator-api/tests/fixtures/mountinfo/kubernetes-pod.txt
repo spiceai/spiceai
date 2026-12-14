@@ -1,0 +1,8 @@
+4396 4260 0:1156 / / rw,relatime master:710 - overlay overlay rw,lowerdir=/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/111/fs,upperdir=/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/112/fs,workdir=/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/112/work,uuid=on
+4397 4396 0:1158 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
+4398 4396 0:1159 / /dev rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755
+4417 4396 0:38 /docker/volumes/5012ff375661/_data/lib/kubelet/pods/9fd7d788-cc4e-4a6f-ad53-ce3404efbe29/volumes/kubernetes.io~empty-dir/scratch /scratch rw,noatime - btrfs /dev/vdb1 rw,nodatasum,nodatacow,ssd,discard,space_cache=v2,subvolid=256,subvol=/docker
+4418 4396 0:1144 / /memscratch rw,relatime - tmpfs tmpfs rw,size=53435144k
+4419 4396 0:38 /docker/volumes/5012ff375661/_data/local-path-provisioner/pvc-00e14afa-95cc-4ad7-b6f3-cd102c56b791_default_cache /cache rw,noatime - btrfs /dev/vdb1 rw,nodatasum,nodatacow,ssd,discard,space_cache=v2,subvolid=256,subvol=/docker
+4420 4396 0:38 /docker/volumes/5012ff375661/_data/lib/kubelet/pods/9fd7d788-cc4e-4a6f-ad53-ce3404efbe29/etc-hosts /etc/hosts rw,noatime - btrfs /dev/vdb1 rw,nodatasum,nodatacow,ssd,discard,space_cache=v2,subvolid=256,subvol=/docker
+4425 4396 0:1145 / /run/secrets/kubernetes.io/serviceaccount ro,relatime - tmpfs tmpfs rw,size=53435144k

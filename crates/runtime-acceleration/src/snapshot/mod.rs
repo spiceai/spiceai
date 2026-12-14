@@ -68,11 +68,11 @@ use crate::dataset_checkpoint::DatasetCheckpointerFactory;
 
 mod behavior;
 pub mod directory_archive;
+pub mod disabled;
 pub mod engine;
 pub mod metrics;
 pub mod notifications;
 mod retention;
-pub mod section_deprecation;
 mod writer_lease;
 pub use crate::layout::AccelerationLayout;
 pub use behavior::{SNAPSHOTS_ENTERPRISE_ONLY_MESSAGE, SnapshotBehavior, snapshots_enabled};
@@ -3557,12 +3557,16 @@ impl SnapshotManager {
             });
         }
 
-        extract_archive_file_with_options(&temp_archive_path, extract_target, extract_options)
-            .await
-            .map_err(|source| SnapshotDownloadError::ArchiveExtract {
+        if let Err(source) =
+            extract_archive_file_with_options(&temp_archive_path, extract_target, extract_options)
+                .await
+        {
+            let _ = fs::remove_file(&temp_archive_path).await;
+            return Err(SnapshotDownloadError::ArchiveExtract {
                 path: temp_archive_path.clone(),
                 source: std::io::Error::other(source.to_string()),
-            })?;
+            });
+        }
 
         if let Err(source) = self
             .snapshot_engine
@@ -4565,6 +4569,9 @@ mod tests {
         }
 
         async fn set_schema(&self, _schema: &SchemaRef) -> DatasetCheckpointResult<()> {
+            Ok(())
+        }
+        async fn record_schema(&self, _schema: &SchemaRef) -> DatasetCheckpointResult<()> {
             Ok(())
         }
 
@@ -9902,6 +9909,9 @@ mod tests {
         /// rewrite to record here and `checkpointed` stays the sink for what
         /// `checkpoint` was handed.
         async fn set_schema(&self, _schema: &SchemaRef) -> DatasetCheckpointResult<()> {
+            Ok(())
+        }
+        async fn record_schema(&self, _schema: &SchemaRef) -> DatasetCheckpointResult<()> {
             Ok(())
         }
 

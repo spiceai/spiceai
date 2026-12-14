@@ -44,8 +44,10 @@ use crate::dataaccelerator::AcceleratorEngineRegistry;
 ///
 /// # Errors
 ///
-/// Returns [`CheckpointError::Store`] when acceleration is disabled, the engine is not
-/// registered (not compiled in), or the engine cannot open its sidecar.
+/// Returns [`CheckpointError::NotFound`] when the sidecar does not exist and
+/// `open_option` is `OpenExisting`, [`CheckpointError::Unsupported`] when the engine keeps
+/// no sidecar, and [`CheckpointError::Store`] when acceleration is disabled, the engine is
+/// not registered (not compiled in), or the sidecar does not open.
 pub async fn sidecar_for(
     source: &dyn AccelerationSource,
     registry: Arc<AcceleratorEngineRegistry>,
@@ -79,6 +81,19 @@ async fn accelerator_for(
         .await
 }
 
+/// Whether this instance writes `dataset`'s acceleration shared through a location:
+/// `Some(true)` for the writer, `Some(false)` for a replica, `None` when it is not
+/// shared or its writer is not known yet.
+pub async fn writes_shared_acceleration(
+    dataset: &crate::component::dataset::Dataset,
+) -> Option<bool> {
+    let registry = dataset.runtime.accelerator_engine_registry();
+    let accelerator = accelerator_for(dataset, &registry).await?;
+    let role = accelerator.writer_role(dataset).await?;
+    let writes = *role.writes.borrow();
+    Some(writes)
+}
+
 /// The identity of the location `dataset`'s acceleration is shared through,
 /// when it is (see `DataAccelerator::shared_location_id`).
 ///
@@ -93,6 +108,27 @@ pub async fn shared_location_id(
         return Ok(None);
     };
     accelerator.shared_location_id(dataset).await
+}
+
+/// Declare that the datasets reading from the change source consumer
+/// `consumer`, accelerated as `dataset` is, are exactly `datasets` (see
+/// `DataAccelerator::declare_change_consumer`).
+///
+/// # Errors
+///
+/// Returns an error when the accelerator cannot open the location.
+pub async fn declare_change_consumer(
+    dataset: &crate::component::dataset::Dataset,
+    consumer: &str,
+    datasets: &[String],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let registry = dataset.runtime.accelerator_engine_registry();
+    let Some(accelerator) = accelerator_for(dataset, &registry).await else {
+        return Ok(());
+    };
+    accelerator
+        .declare_change_consumer(dataset, consumer, datasets)
+        .await
 }
 
 /// The dataset's sidecar, resolved from the runtime handle it carries.
@@ -188,6 +224,37 @@ pub async fn append_cursor_store_for(
             );
             AppendCursorStore::in_memory()
         }
+    }
+}
+
+/// Clears the source positions `source` has in its sidecar, for a table recreated
+/// empty. A sidecar that does not exist, or an engine that keeps none, has none.
+///
+/// # Errors
+///
+/// Returns the error when the sidecar exists but does not open, or fails to clear
+/// them: the connector would otherwise resume from positions past every row the
+/// recreated table lost.
+pub async fn clear_source_positions(
+    source: &dyn AccelerationSource,
+    registry: Arc<AcceleratorEngineRegistry>,
+    open_option: OpenOption,
+) -> Result<(), CheckpointError> {
+    if !source.is_file_accelerated() {
+        return Ok(());
+    }
+    match sidecar_for(source, registry, open_option).await {
+        Ok(sidecar) => sidecar.clear_source_positions().await,
+        Err(
+            CheckpointError::NotFound { source: e } | CheckpointError::Unsupported { source: e },
+        ) => {
+            tracing::debug!(
+                "Dataset '{}' has no sidecar with source positions to clear ({e})",
+                source.name()
+            );
+            Ok(())
+        }
+        Err(e) => Err(e),
     }
 }
 

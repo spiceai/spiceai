@@ -684,3 +684,57 @@ async fn a_compacted_and_key_deleted_local_dataset_reopens_without_a_rebuild() {
         "compacted, a deletion vector written, each table directory's folders, rows after the reopen"
     );
 }
+
+/// A copy an earlier build created with the in-memory CDC tier
+/// (`cdc_durability: memory`) reopens with the durability it is configured with:
+/// in the state location that is `file`, so a CDC row is visible only once it is
+/// committed there. Regression test: the reopen kept the stored durability, so an
+/// upgraded writer kept serving rows its replicas could not see.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_created_with_memory_cdc_durability_reopens_with_the_configured_durability() {
+    use cayenne::metadata::{CdcDurability, SettingsChangeAction};
+    let directory = tempfile::tempdir().expect("temp dir");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let datasets_prefix = native.datasets_prefix().to_string();
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let (_, root) = location.prefix_and_root();
+    let name = "orders";
+    let data_url = format!("{root}/{datasets_prefix}/{}/data", new_dataset_folder(name));
+    let options = |durability| {
+        let mut options = placed_options(name, &data_url, true, SettingsChangeAction::default());
+        options.vortex_config.cdc_durability = durability;
+        options
+    };
+    let open = |durability| {
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .create(options(durability))
+    };
+
+    let created = open(CdcDurability::Memory).await.expect("create the table");
+    assert_eq!(created.cdc_durability(), CdcDurability::Memory);
+    drop(created);
+
+    let reopened = open(CdcDurability::File).await.expect("reopen the table");
+    assert_eq!(
+        reopened.cdc_durability(),
+        CdcDurability::File,
+        "the reopened table takes the configured durability"
+    );
+    assert_eq!(
+        catalog
+            .get_table(name)
+            .await
+            .expect("stored table")
+            .vortex_config
+            .cdc_durability,
+        CdcDurability::File,
+        "the catalog records the configured durability"
+    );
+}

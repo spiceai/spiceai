@@ -82,9 +82,9 @@ fi
 if [ "$INSTALL" = true ]; then
     echo "Installing Python dependencies..."
     if [ "$USE_PIP" = false ] && command -v uv &> /dev/null; then
-        uv pip install -r "$SCRIPT_DIR/requirements.txt"
+        uv pip install --require-hashes -r "$SCRIPT_DIR/requirements.txt"
     else
-        python3 -m pip install -r "$SCRIPT_DIR/requirements.txt"
+        python3 -m pip install --require-hashes -r "$SCRIPT_DIR/requirements.txt"
     fi
 fi
 
@@ -94,9 +94,9 @@ if [ "$PYTHON_CMD" = "python3" ]; then
         echo "Error: adbc-driver-flightsql is not installed"
         echo "Run with --install to install dependencies, or run:"
         if command -v uv &> /dev/null; then
-            echo "  uv pip install -r requirements.txt"
+            echo "  uv pip install --require-hashes -r requirements.txt"
         else
-            echo "  pip install -r requirements.txt"
+            echo "  pip install --require-hashes -r requirements.txt"
         fi
         exit 1
     fi

@@ -22,7 +22,7 @@ limitations under the License.
 //! parsed by hand from a [`Value`] rather than with an externally tagged serde
 //! enum, because an externally tagged enum cannot carry sibling keys.
 
-use std::{collections::BTreeMap, num::NonZeroU64, path::Path, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU64, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ValueEnum as _;
@@ -44,6 +44,11 @@ pub enum Tag {
     /// runners have no Docker, so every source must be `files`, `mock-http` or
     /// `duckdb`.
     MacosSmoke,
+    /// Needs a resource that costs money while it runs and that CI starts only
+    /// on request, such as a Databricks Spark Connect cluster: the scheduled
+    /// live run on trunk runs `--exclude-tag manual`, and a `trunk_tests.yml`
+    /// dispatch with `manual_live` set starts the resource and runs these too.
+    Manual,
 }
 
 /// Source kinds that run on the host rather than in a container.
@@ -81,7 +86,8 @@ pub struct Script {
     /// An application sidecar beside every instance: a second `spiced`, run
     /// with `--role sidecar` on its own spicepod, whose datasets read the
     /// instance (the *upstream*). Steps reach it unless they say
-    /// `on: upstream`.
+    /// `on: upstream`. A variant's own `sidecar:` takes its place for that
+    /// variant (see [`Script::sidecar_of`]).
     #[serde(default)]
     pub sidecar: Option<SidecarSpec>,
     #[serde(default)]
@@ -106,6 +112,12 @@ pub struct Script {
     /// [`Script::select`]).
     #[serde(skip)]
     pub left_out: LeftOut,
+    /// The script names state its instances share: a `shared: true` source's
+    /// namespace, an object store's `.shared_bucket`, or another instance's
+    /// `${instances.<name>.id}`. Such a script runs one `--spiced` target at a
+    /// time (see [`Script::shares_state_across_instances`]).
+    #[serde(skip)]
+    pub names_shared_state: bool,
 }
 
 /// `--matrix` and `--variant`: the matrix values and variants a run keeps.
@@ -193,12 +205,14 @@ pub struct SourceSpec {
     /// instance it reaches, so such steps take `only:`.
     #[serde(default)]
     pub shared: bool,
-    /// `rustfs` sources: put a toxiproxy in front of the store that delays
-    /// every response by this long, so `spiced` (`${sources.<name>.endpoint}`
-    /// and `.params`) sees a remote store's round trip. The harness's own
-    /// requests (buckets, `assert-objects`) go to the store directly.
-    #[serde(default, with = "opt_duration")]
-    pub latency: Option<Duration>,
+    /// `rustfs` sources: put a proxy in front of the store, so `spiced`
+    /// (`${sources.<name>.endpoint}` and `.params`) sees a remote store's
+    /// round trip: a duration delays every response by that long (toxiproxy),
+    /// `s3-standard` delays each request by S3 Standard's per-method profile
+    /// (Envoy). The harness's own requests (buckets, `assert-objects`) go to
+    /// the store directly.
+    #[serde(default)]
+    pub latency: Option<Latency>,
     /// `mysql` sources: route the connector through the partition proxy.
     #[serde(default)]
     pub partitionable: bool,
@@ -210,8 +224,16 @@ pub struct SourceSpec {
 pub struct SidecarSpec {
     /// The sidecar's spicepod, with the placeholders the instance's takes;
     /// `${instance.flight_port}` is the port the upstream serves Flight on.
-    pub spicepod: Value,
-    /// Arguments after `--role sidecar`, each placeholder rendered as text.
+    /// Omitted, it reads every dataset of the upstream's spicepod by the
+    /// same name, as a `spice.ai:` dataset (see `runner::upstream_mirror`).
+    #[serde(default)]
+    pub spicepod: Option<Value>,
+    /// The `--role` it runs with: `sidecar` (the default), which sends each
+    /// read of the upstream as a Substrait plan, or `server`, an ordinary
+    /// runtime in front of the upstream that federates to it over Flight SQL.
+    #[serde(default)]
+    pub role: SidecarRole,
+    /// Arguments after `--role`, each placeholder rendered as text.
     #[serde(default)]
     pub args: Vec<String>,
     /// The sidecar's environment. `SPICEAI_API_KEY` is removed from what it
@@ -224,6 +246,28 @@ pub struct SidecarSpec {
     /// none by default, whatever `defaults.api-key` says of the upstream.
     #[serde(default)]
     pub api_key: Option<String>,
+}
+
+/// The `--role` of the `spiced` in front of an instance (`sidecar.role`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SidecarRole {
+    /// `--role sidecar`: reads of the upstream go as Substrait plans.
+    #[default]
+    Sidecar,
+    /// `--role server`: reads of the upstream go as SQL over Flight SQL.
+    Server,
+}
+
+impl SidecarRole {
+    /// The role as `--role` spells it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sidecar => "sidecar",
+            Self::Server => "server",
+        }
+    }
 }
 
 /// Which `spiced` of an instance with a sidecar a step reaches (`on:`).
@@ -253,23 +297,52 @@ pub struct VariantSpec {
     /// Extra environment for this variant's `spiced`.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// The address this variant's `spiced` serves HTTP on.
+    /// The addresses this variant's `spiced` listens on: `loopback` (the default) or
+    /// `every-interface` (`0.0.0.0`), for scripts about what a listener beyond loopback serves.
+    /// The runner still reaches it at loopback.
     #[serde(default)]
-    pub http_bind: HttpBind,
+    pub listen: Listen,
     /// Run this variant only in matrix combinations with these values.
     #[serde(default)]
     pub when: Map<String, Value>,
+    /// Run this variant's instance as a cluster, as `defaults.cluster` runs
+    /// every instance, so one script compares a cluster with a single node.
+    #[serde(default)]
+    pub cluster: Option<ClusterDefaults>,
+    /// The sidecar this variant's instance runs beside it, in place of the
+    /// script's `sidecar:`, so one script reaches the same upstream directly
+    /// and through a sidecar.
+    #[serde(default)]
+    pub sidecar: Option<SidecarSpec>,
+    /// Tags of this variant's runs, added to the script's `tags:`: a `long`
+    /// variant is left out by `--exclude-tag long` (the merge queue) while
+    /// the script's other variants run (see [`Script::select_tags`]).
+    #[serde(default)]
+    pub tags: Vec<Tag>,
 }
 
-/// Where a variant's `spiced` serves HTTP. The runner reaches it at
-/// `127.0.0.1` either way.
+impl VariantSpec {
+    /// Parses a spicepod patch (`patch:` on `start` or `restart`,
+    /// `edit-spicepod`), which has a variant's shape but changes only the
+    /// spicepod: how the instance runs is the variant's.
+    fn spicepod_patch(value: Value) -> Result<Self> {
+        let patch: Self = serde_json::from_value(value)?;
+        ensure!(
+            patch.cluster.is_none() && patch.sidecar.is_none() && patch.tags.is_empty(),
+            "a patch changes the spicepod, not how the instance runs; set `cluster`, `sidecar` or `tags` on the variant"
+        );
+        Ok(patch)
+    }
+}
+
+/// The addresses a `spiced` listens on (`listen:` on a variant).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum HttpBind {
-    /// `127.0.0.1`, the default.
+pub enum Listen {
+    /// HTTP, Flight, metrics and OpenTelemetry on `127.0.0.1`.
     #[default]
     Loopback,
-    /// `0.0.0.0`, as in a container or on a server.
+    /// HTTP, Flight, metrics and OpenTelemetry on `0.0.0.0`.
     EveryInterface,
 }
 
@@ -504,6 +577,10 @@ pub enum Action {
         rows: Vec<Vec<Value>>,
         /// Rows a source query returns instead: (source, SQL).
         from_source: Option<(String, String)>,
+        /// The columns to write, in order. `None` writes the dataset's own schema, read
+        /// with `GetSchema`; a dataset with no schema yet (a `sink` before its first
+        /// write) needs them.
+        columns: Option<arrow::datatypes::SchemaRef>,
         /// Send the same rows this many times; with `expect-error`, one of
         /// them must be refused.
         times: usize,
@@ -516,6 +593,9 @@ pub enum Action {
     FlightExec {
         sql: String,
         count: Option<i64>,
+        /// Run it this many times, one after another, and report their
+        /// latency; `${i}` in the SQL is the run's number, from 1.
+        times: Option<usize>,
         key: crate::spiced::Key,
         expect_error: bool,
         error_contains: Option<String>,
@@ -555,6 +635,12 @@ pub enum Action {
         wait: bool,
         /// Overrides the dataset's `refresh_sql` for this refresh.
         refresh_sql: Option<String>,
+        /// Refresh this many times, one after another, and report how long
+        /// each took.
+        times: Option<usize>,
+        /// With `times`, a statement run on this source before each refresh,
+        /// untimed, `${i}` in it the refresh's number: (source, SQL).
+        drive: Option<(String, String)>,
     },
     Query(QueryStep),
     /// Run a statement (DML) through `spiced`.
@@ -563,6 +649,9 @@ pub enum Action {
         expect_error: bool,
         /// Text the error must contain.
         error_contains: Option<String>,
+        /// Run it this many times, one after another, and report their
+        /// latency; `${i}` in the SQL is the run's number, from 1.
+        times: Option<usize>,
     },
     /// `EXPLAIN` (or `EXPLAIN ANALYZE`) a query and check the plan's text.
     Explain(ExplainStep),
@@ -615,6 +704,13 @@ pub enum Action {
         id: String,
         /// Failures matching one of these do not fail the step.
         allow: Vec<regex::Regex>,
+        /// For a `lag` sampler: a source and a query answering the number of
+        /// changed rows it must have sampled.
+        expect_samples: Option<(String, String)>,
+        /// For a `lag` sampler: the background, stopped before it, that wrote
+        /// the stamped rows, whose iteration latencies bound how far each
+        /// stamp precedes its commit.
+        writer: Option<String>,
     },
     /// Runs the `spice` CLI against the instance's runtime, in the instance's
     /// directory, with `input` on its standard input.
@@ -644,6 +740,9 @@ pub enum Action {
         min: usize,
         /// At most this many; `None` for no limit.
         max: Option<usize>,
+        /// The last matching key in key order is at most this many bytes, such
+        /// as the newest of objects named by a zero-padded number.
+        last_max_bytes: Option<u64>,
         within: Option<Duration>,
     },
     /// Sample the objects under a prefix as a series over time, and require each
@@ -728,6 +827,8 @@ pub struct LoadStep {
 /// One query of a load, with what its answers must be.
 #[derive(Debug, Clone)]
 pub struct LoadQuery {
+    /// What reports call it: its corpus file's name, if it has one.
+    pub name: Option<String>,
     pub sql: String,
     pub oracle_sql: Option<String>,
     pub expect: Option<Expect>,
@@ -806,14 +907,27 @@ pub enum MetricCondition {
     /// Below the sum of another series (for "permits in use" as
     /// `available < total`).
     BelowMetric(String),
-    /// Higher than when the step started.
-    Increases,
+    /// Higher than at `mark-metrics: since`, where an absent series counts as
+    /// 0 (or than when the step started).
+    Increases {
+        since: Option<String>,
+    },
     /// Exactly `amount` higher than at `mark-metrics: since` (or than when
     /// the step started).
     IncreasedBy {
         amount: f64,
         since: Option<String>,
     },
+    /// At most `amount` higher than at `mark-metrics: since`, read once: a
+    /// counter does not come back down, so waiting cannot change the answer.
+    /// An absent series counts as 0 at either end, since a counter is
+    /// published only once it first moves.
+    IncreasedAtMost {
+        amount: f64,
+        since: String,
+    },
+    /// No series with this name and labels is published.
+    Absent,
 }
 
 #[derive(Debug, Clone)]
@@ -839,6 +953,9 @@ pub struct StatusStep {
     /// Fields of the dataset's status that must be set, or must be absent.
     pub has: Vec<String>,
     pub lacks: Vec<String>,
+    /// Fields of the dataset's status that must equal these strings, which
+    /// take placeholders (`${instances.<variant>.id}`).
+    pub fields: BTreeMap<String, String>,
     pub timing: Timing,
 }
 
@@ -898,6 +1015,18 @@ pub struct BackgroundStep {
     /// invariant that a concurrent change could break is checked on every
     /// iteration.
     pub expect: Option<BTreeMap<String, Option<String>>>,
+    /// For a query: a numeric column of its one row to sample on every
+    /// iteration; `stop-background` prints the samples' count, P99, P99.9 and
+    /// maximum, and fails when one reached `below`.
+    pub measure: Option<Measure>,
+}
+
+/// A numeric column a background query samples.
+#[derive(Debug, Clone)]
+pub struct Measure {
+    pub column: String,
+    /// Every sample must be under this.
+    pub below: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -908,6 +1037,11 @@ pub enum BackgroundWork {
         source: String,
         sql: String,
     },
+    /// A query through `/v1/sql` that samples how long changes take to become
+    /// visible: each answer row is a change, `stamp_us` the host time in
+    /// microseconds its writer stamped it with, and `${since}` the greatest
+    /// stamp seen so far.
+    Lag(String),
 }
 
 impl BackgroundWork {
@@ -915,6 +1049,7 @@ impl BackgroundWork {
         match self {
             Self::Query(sql) => format!("query {sql}"),
             Self::SourceExec { source, sql } => format!("source-exec {source}: {sql}"),
+            Self::Lag(sql) => format!("lag {sql}"),
         }
     }
 }
@@ -933,6 +1068,9 @@ pub struct HttpStep {
     /// (as a substring, so a list-valued header such as `vary` matches one
     /// entry).
     pub expect_headers: Vec<(String, String)>,
+    /// Response headers that must be present, with a value matching the
+    /// pattern given (anchor it with `^…$` for an exact value).
+    pub headers_match: Vec<(String, regex::Regex)>,
     /// Response headers that must be absent.
     pub lacks_headers: Vec<String>,
     pub body_contains: Option<String>,
@@ -941,6 +1079,9 @@ pub struct HttpStep {
     pub body_lacks: Vec<regex::Regex>,
     /// Predicates over the body parsed as JSON.
     pub json: Vec<crate::json_assert::JsonAssertion>,
+    /// Values of the JSON body kept for later steps, by name and JSON Pointer:
+    /// a later step reads one as `${captured.<name>}`.
+    pub capture: Vec<(String, String)>,
     pub timing: Timing,
     /// The API key the request presents (`api-key: none` for none).
     pub key: crate::spiced::Key,
@@ -1020,6 +1161,14 @@ pub enum KillSignal {
     StopThenKill,
 }
 
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Comparison {
+    #[default]
+    Approximate,
+    Exact,
+}
+
 #[derive(Debug, Clone)]
 pub struct QueryStep {
     /// Compare this query over these transports; omitted keeps the existing path.
@@ -1027,6 +1176,8 @@ pub struct QueryStep {
     /// Names the answer, so a later query can expect `same-as` it.
     pub id: Option<String>,
     pub sql: String,
+    /// Stored values can require exact equality instead of floating tolerance.
+    pub comparison: Comparison,
     /// The SQL to send to the oracle, when its dialect needs a different text.
     pub oracle_sql: Option<String>,
     pub expect: Option<Expect>,
@@ -1051,12 +1202,22 @@ pub struct QueryStep {
     pub session: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanEvaluation {
+    Federated,
+    Cayenne,
+}
+
 /// At a place (variant and matrix conditions), what the query's plan, or the
 /// SQL it sends to its source, must contain: a fragment (`sends`, `plan-has`),
 /// no such fragment (`keeps`, `plan-lacks`), or the fragment exactly `count`
 /// times (`plan-count`).
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct SentCheck {
+    /// A structural requirement on every operator / source of the physical plan.
+    #[serde(default)]
+    pub evaluation: Option<PlanEvaluation>,
     pub place: Vec<String>,
     pub fragment: String,
     /// Whether the fragment must appear (`count` takes precedence).
@@ -1078,6 +1239,32 @@ pub enum Timing {
 }
 
 impl Script {
+    /// Whether the script's instances act on shared state: they share a
+    /// source's namespace, an object store's shared bucket, or name each
+    /// other's instance ids, as replicas of one acceleration do. Instances of
+    /// two `--spiced` targets would then join one replica set, so such a
+    /// script runs one target at a time.
+    pub fn shares_state_across_instances(&self) -> bool {
+        self.names_shared_state || self.sources.values().any(|source| source.shared)
+    }
+
+    /// The sidecar an instance of `variant` runs beside it: the variant's
+    /// own, else the script's.
+    pub fn sidecar_of<'a>(&'a self, variant: &'a VariantSpec) -> Option<&'a SidecarSpec> {
+        variant.sidecar.as_ref().or(self.sidecar.as_ref())
+    }
+
+    /// The cluster an instance of `variant` runs as, unless `--cluster` asks
+    /// for one: the variant's own, else `defaults.cluster`.
+    pub fn cluster_of<'a>(&'a self, variant: &'a VariantSpec) -> Option<&'a ClusterDefaults> {
+        variant.cluster.as_ref().or(self.defaults.cluster.as_ref())
+    }
+
+    /// Whether any instance runs a sidecar.
+    pub fn any_sidecar(&self) -> bool {
+        self.sidecar.is_some() || self.variants.values().any(|v| v.sidecar.is_some())
+    }
+
     /// Loads a script file. It must record its run time (`duration`), unless
     /// `duration_optional` (a run that records durations, which is how a new
     /// script gets one).
@@ -1160,12 +1347,70 @@ impl Script {
         }
         let kept: std::collections::BTreeSet<String> = self.run_labels().into_iter().collect();
         self.left_out.runs = all_runs.into_iter().filter(|r| !kept.contains(r)).collect();
-        true
+        !kept.is_empty()
+    }
+
+    /// `--only-tag` and `--exclude-tag` applied to this script, keeping the
+    /// variants they select: whether any run is left. A variant's runs carry
+    /// the script's tags and the variant's own, so `--exclude-tag long` leaves
+    /// out a `long` variant and runs the rest, and `--only-tag long` runs only
+    /// the `long` variants of a script that is not itself `long`. The variants
+    /// left out are recorded as [`Script::select`] records them, and their
+    /// names returned in `dropped`.
+    pub fn select_tags(
+        &mut self,
+        only: &[Tag],
+        exclude: &[Tag],
+        dropped: &mut Vec<String>,
+    ) -> bool {
+        let any = |tags: &[Tag], of: &[Tag]| of.iter().any(|tag| tags.contains(tag));
+        let all_runs = self.run_labels();
+        if any(&self.tags, exclude) {
+            return false;
+        }
+        let script_selected = only.is_empty() || any(&self.tags, only);
+        if self.variants.is_empty() {
+            return script_selected;
+        }
+        let left_out: Vec<String> = self
+            .variants
+            .iter()
+            .filter(|(_, v)| any(&v.tags, exclude) || !(script_selected || any(&v.tags, only)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        // Without variants the script would run its spicepod as written, which
+        // is not what the tags selected.
+        if left_out.len() == self.variants.len() {
+            return false;
+        }
+        for name in left_out {
+            self.variants.shift_remove(&name);
+            self.left_out.variants.insert(name.clone());
+            dropped.push(name);
+        }
+        // A combination whose every variant was left out runs nothing.
+        let kept: std::collections::BTreeSet<String> = self.run_labels().into_iter().collect();
+        self.left_out
+            .runs
+            .extend(all_runs.into_iter().filter(|r| !kept.contains(r)));
+        !kept.is_empty()
+    }
+
+    /// The matrix combinations that run: each that some variant runs in (by
+    /// its `when:`), or every one for a script without variants.
+    pub fn combinations(&self) -> Vec<Map<String, Value>> {
+        matrix_combinations(&self.matrix)
+            .into_iter()
+            .filter(|combo| {
+                self.variants.is_empty()
+                    || self.variants.values().any(|v| when_matches(&v.when, combo))
+            })
+            .collect()
     }
 
     /// The label of each matrix combination's run, `name[key=value,…]`.
     pub fn run_labels(&self) -> Vec<String> {
-        matrix_combinations(&self.matrix)
+        self.combinations()
             .iter()
             .map(|combo| self.run_label(combo))
             .collect()
@@ -1215,8 +1460,17 @@ impl Script {
             .remove("steps")
             .context("A script needs `steps`")?;
         expand_shared_variants(&mut root, shared)?;
+        // The script's own text holds its steps; the expanded tree holds what a
+        // named variant from the variants file brings in.
+        let names_shared_state = {
+            let expanded = root.to_string();
+            [text, expanded.as_str()]
+                .iter()
+                .any(|source| source.contains(".shared_bucket") || source.contains("${instances."))
+        };
         let has_tags = root.as_object().is_some_and(|map| map.contains_key("tags"));
         let mut script: Script = serde_json::from_value(root)?;
+        script.names_shared_state = names_shared_state;
         if has_tags {
             check_tags_on_one_line(text)?;
         }
@@ -1234,6 +1488,30 @@ impl Script {
             "`defaults.single-node` contradicts `defaults.cluster` and `defaults.executor-args`, \
              which run the script with executors; keep one"
         );
+        for (name, variant) in &script.variants {
+            ensure!(
+                !variant.tags.contains(&Tag::MacosSmoke),
+                "variant '{name}' is tagged `macos-smoke`, which selects whole scripts; tag the script"
+            );
+            for (i, tag) in variant.tags.iter().enumerate() {
+                ensure!(
+                    !variant.tags[..i].contains(tag),
+                    "variant '{name}' lists tag `{}` twice",
+                    tag.to_possible_value()
+                        .map_or_else(String::new, |v| v.get_name().to_owned())
+                );
+            }
+            if variant.cluster.is_some() {
+                ensure!(
+                    script.defaults.single_node.is_none(),
+                    "variant '{name}' runs as a cluster, which contradicts `defaults.single-node`; keep one"
+                );
+                ensure!(
+                    script.defaults.executor_args.is_none(),
+                    "variant '{name}' runs as a cluster, which contradicts `defaults.executor-args`; keep one"
+                );
+            }
+        }
         for name in &script.requires_env {
             ensure!(
                 !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
@@ -1314,16 +1592,22 @@ impl Script {
                 }
             }
         }
-        if let Some(sidecar) = &script.sidecar {
+        for sidecar in script
+            .sidecar
+            .iter()
+            .chain(script.variants.values().filter_map(|v| v.sidecar.as_ref()))
+        {
             ensure!(
                 !sidecar
                     .args
                     .iter()
                     .any(|a| a == "--role" || a.starts_with("--role=")),
-                "`sidecar.args` cannot choose a `--role`: the sidecar runs with `--role sidecar`"
+                "`sidecar.args` cannot choose a `--role`: set `sidecar.role` (`sidecar`, the default, or `server`)"
             );
         }
         let mut ids = std::collections::BTreeSet::new();
+        // Each background's id, and whether it is a `lag` sampler.
+        let mut backgrounds = std::collections::BTreeMap::new();
         // A load's faults are steps too, checked as the steps around them.
         let nested: Vec<&Step> = script
             .steps
@@ -1337,9 +1621,9 @@ impl Script {
             })
             .collect();
         for step in nested {
-            if step.on.is_some() && script.sidecar.is_none() {
+            if step.on.is_some() && !script.any_sidecar() {
                 bail!(
-                    "step {} says `on:`, which chooses between an instance and its sidecar, but the script declares no `sidecar:`",
+                    "step {} says `on:`, which chooses between an instance and its sidecar, but neither the script nor a variant declares a `sidecar:`",
                     step.index
                 );
             }
@@ -1353,6 +1637,30 @@ impl Script {
                             step.index
                         );
                     }
+                }
+            }
+            if let Action::Background(b) = &step.action {
+                backgrounds.insert(b.id.clone(), matches!(b.work, BackgroundWork::Lag(_)));
+            }
+            if let Action::StopBackground {
+                id,
+                expect_samples,
+                writer,
+                ..
+            } = &step.action
+                && (expect_samples.is_some() || writer.is_some())
+            {
+                ensure!(
+                    backgrounds.get(id) == Some(&true),
+                    "step {}: `expect-samples` and `writer` apply to a `lag` background, and no earlier `lag` background has the id '{id}'",
+                    step.index
+                );
+                if let Some(writer) = writer {
+                    ensure!(
+                        backgrounds.contains_key(writer),
+                        "step {}: `writer: {writer}` names no earlier background",
+                        step.index
+                    );
                 }
             }
             if let Action::Query(q) = &step.action {
@@ -1420,6 +1728,16 @@ impl Script {
         names.dedup();
         names
     }
+}
+
+/// Whether a `when:` holds in matrix combination `combo`: each key has the
+/// value given, or one of a list of them.
+pub fn when_matches(when: &Map<String, Value>, combo: &Map<String, Value>) -> bool {
+    when.iter()
+        .all(|(key, wanted)| match (wanted, combo.get(key)) {
+            (Value::Array(any), Some(value)) => any.contains(value),
+            (wanted, value) => value == Some(wanted),
+        })
 }
 
 /// Every combination of the matrix values, in declaration order.
@@ -1572,6 +1890,15 @@ fn expand_corpus(corpus: &Value, step: &Value, base: &Path) -> Result<Vec<Step>>
 
 /// The text of the corpus `file` names, relative to `base`, and its path.
 fn corpus_text(base: &Path, file: &str) -> Result<(std::path::PathBuf, String)> {
+    corpus_text_and_files(base, file).map(|(path, text, _)| (path, text))
+}
+
+/// [`corpus_text`], with the name (file stem) of each file a directory corpus
+/// read, in its order; empty for a corpus that is one file.
+fn corpus_text_and_files(
+    base: &Path,
+    file: &str,
+) -> Result<(std::path::PathBuf, String, Vec<String>)> {
     let mut path = base.join(file);
     // A directory, or `dir/prefix*suffix`, is a corpus of one statement per
     // matching `.sql` file, in file-name order (as testoperator's query sets
@@ -1584,6 +1911,7 @@ fn corpus_text(base: &Path, file: &str) -> Result<(std::path::PathBuf, String)> 
     if pattern.is_some() {
         path = path.parent().map(Path::to_path_buf).unwrap_or_default();
     }
+    let mut names = Vec::new();
     let text = if path.is_dir() {
         let mut files: Vec<_> = std::fs::read_dir(&path)
             .with_context(|| format!("Failed to list corpus {}", path.display()))?
@@ -1597,6 +1925,14 @@ fn corpus_text(base: &Path, file: &str) -> Result<(std::path::PathBuf, String)> 
             })
             .collect();
         files.sort();
+        names = files
+            .iter()
+            .map(|f| {
+                f.file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
         let mut text = String::new();
         for file in files {
             let statement = std::fs::read_to_string(&file)?;
@@ -1608,7 +1944,7 @@ fn corpus_text(base: &Path, file: &str) -> Result<(std::path::PathBuf, String)> 
         std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read corpus {}", path.display()))?
     };
-    Ok((path, text))
+    Ok((path, text, names))
 }
 
 /// Each statement of a corpus's text as the keys of a `query` step: `query`
@@ -1623,6 +1959,8 @@ fn corpus_statements(text: &str, path: &Path) -> Result<Vec<Map<String, Value>>>
             let comment = comment.trim();
             if comment == "expect-empty" || comment == "expect-error" {
                 directives.insert(comment.into(), Value::Bool(true));
+            } else if let Some(mode) = comment.strip_prefix("comparison:") {
+                directives.insert("comparison".into(), Value::String(mode.trim().to_string()));
             } else if let Some(oracle) = comment.strip_prefix("oracle-sql:") {
                 directives.insert(
                     "oracle-sql".into(),
@@ -1655,6 +1993,7 @@ fn corpus_statements(text: &str, path: &Path) -> Result<Vec<Map<String, Value>>>
                     (None, fragment)
                 };
                 let check = SentCheck {
+                    evaluation: None,
                     place: place
                         .split('&')
                         .map(|c| c.trim().to_string())
@@ -1791,7 +2130,7 @@ const UPSTREAM_ONLY: &[&str] = &[
 ];
 
 /// What a load's `faults:` may run: steps that start, stop or wait on
-/// processes.
+/// processes, `spiced`'s or a source's.
 const FAULT_ACTIONS: &[&str] = &[
     "start",
     "stop",
@@ -1803,6 +2142,10 @@ const FAULT_ACTIONS: &[&str] = &[
     "kill-executor",
     "start-executors",
     "add-executor",
+    "start-source",
+    "stop-source",
+    "pause-source",
+    "unpause-source",
 ];
 
 /// Replaces `source-exec: { <source>: { file: <path> } }` with the file's
@@ -1949,12 +2292,14 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let times = inner
                 .parse("times", "`times` must be a number")?
                 .unwrap_or(1);
+            let columns = inner.take("columns").map(flight_put_columns).transpose()?;
             inner.finish()?;
             let (expect_error, error_contains) = opts.expected_error("expect-error")?;
             Action::FlightPut {
                 dataset,
                 rows,
                 from_source,
+                columns,
                 times,
                 key: api_key_choice(opts.string("api-key")?),
                 expect_error,
@@ -1966,13 +2311,14 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             Action::FlightExec {
                 sql: string_arg(&arg, name)?,
                 count: opts.parse("count", "`count` is a number")?,
+                times: timed_runs(&mut opts, expect_error)?,
                 key: api_key_choice(opts.string("api-key")?),
                 expect_error,
                 error_contains,
             }
         }
         "edit-spicepod" => Action::EditSpicepod(
-            serde_json::from_value(arg.clone())
+            VariantSpec::spicepod_patch(arg.clone())
                 .context("`edit-spicepod` takes a patch, as a variant does")?,
         ),
         "wait-ready" => Action::WaitReady {
@@ -2034,12 +2380,18 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             Action::SourceExec { source, sql }
         }
         "refresh" => match arg {
-            Value::String(dataset) => Action::Refresh {
-                dataset,
-                expect_error: opts.bool("expect-error")?,
-                wait: true,
-                refresh_sql: None,
-            },
+            Value::String(dataset) => {
+                let expect_error = opts.bool("expect-error")?;
+                let times = timed_runs(&mut opts, expect_error)?;
+                Action::Refresh {
+                    dataset,
+                    expect_error,
+                    wait: true,
+                    refresh_sql: None,
+                    times,
+                    drive: refresh_drive(&mut opts, times)?,
+                }
+            }
             Value::Object(mut m) => {
                 let dataset = m
                     .remove("dataset")
@@ -2053,12 +2405,20 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                     Some(_) => bail!("`wait` must be true or false"),
                 };
                 let refresh_sql = inner.string("refresh-sql")?;
+                let times = timed_runs(&mut inner, expect_error)?;
+                ensure!(
+                    wait || times.is_none(),
+                    "`times` waits for each refresh, so it cannot be combined with `wait: false`"
+                );
+                let drive = refresh_drive(&mut inner, times)?;
                 inner.finish()?;
                 Action::Refresh {
                     dataset,
                     expect_error,
                     wait,
                     refresh_sql,
+                    times,
+                    drive,
                 }
             }
             _ => bail!("`refresh` takes a dataset name"),
@@ -2081,6 +2441,9 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 protocols,
                 id: opts.string("id")?,
                 sql,
+                comparison: opts
+                    .parse("comparison", "comparison must be approximate or exact")?
+                    .unwrap_or_default(),
                 oracle_sql: opts.string("oracle-sql")?,
                 expect: opts.parse("expect", "invalid `expect`")?,
                 timing,
@@ -2100,6 +2463,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 sql: string_arg(&arg, name)?,
                 expect_error,
                 error_contains,
+                times: timed_runs(&mut opts, expect_error)?,
             }
         }
         "explain" => {
@@ -2134,6 +2498,9 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let lacks = inner
                 .parse("lacks", "`lacks` must be a list of field names")?
                 .unwrap_or_default();
+            let fields = inner
+                .parse("fields", "`fields` must map field names to string values")?
+                .unwrap_or_default();
             inner.finish()?;
             let timing = opts.timing("a check")?;
             Action::AssertStatus(StatusStep {
@@ -2143,6 +2510,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 ready,
                 has,
                 lacks,
+                fields,
                 timing,
             })
         }
@@ -2319,16 +2687,24 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let id = inner.string("id")?.context("`background` needs an `id`")?;
             let query = inner.string("query")?;
             let source_exec = inner.take("source-exec");
-            let work = match (query, source_exec) {
-                (Some(sql), None) => BackgroundWork::Query(sql),
-                (None, Some(Value::Object(m))) => {
+            let lag = inner.string("lag")?;
+            let work = match (query, source_exec, lag) {
+                (Some(sql), None, None) => BackgroundWork::Query(sql),
+                (None, Some(Value::Object(m)), None) => {
                     let (source, sql) = single_entry(m, "`source-exec` takes exactly one source")?;
                     let Value::String(sql) = sql else {
                         bail!("background `source-exec` SQL must be a string");
                     };
                     BackgroundWork::SourceExec { source, sql }
                 }
-                _ => bail!("`background` needs one of `query` or `source-exec`"),
+                (None, None, Some(sql)) => {
+                    ensure!(
+                        sql.contains("${since}"),
+                        "background `lag` must filter on `${{since}}`, the greatest stamp seen so far, or every poll reads every change again"
+                    );
+                    BackgroundWork::Lag(sql)
+                }
+                _ => bail!("`background` needs one of `query`, `source-exec` or `lag`"),
             };
             let concurrency = inner
                 .parse("concurrency", "`concurrency` must be a number")?
@@ -2355,6 +2731,35 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 expect.is_none() || matches!(work, BackgroundWork::Query(_)),
                 "background `expect` applies to a `query`"
             );
+            let measure = match inner.take("measure") {
+                None => None,
+                Some(Value::String(column)) => Some(Measure {
+                    column,
+                    below: None,
+                }),
+                Some(Value::Object(m)) => {
+                    let mut m = Opts(m);
+                    let column = m
+                        .string("column")?
+                        .context("background `measure` needs a `column`")?;
+                    let below = m.parse("below", "`below` must be a number")?;
+                    m.finish()?;
+                    Some(Measure { column, below })
+                }
+                Some(_) => bail!(
+                    "background `measure` takes a column name, or a mapping with `column` and `below`"
+                ),
+            };
+            ensure!(
+                measure.is_none() || matches!(work, BackgroundWork::Query(_)),
+                "background `measure` applies to a `query`"
+            );
+            if matches!(work, BackgroundWork::Lag(_)) {
+                ensure!(
+                    concurrency == 1 && every.is_some(),
+                    "background `lag` polls from one loop, so it needs `every` and a `concurrency` of 1"
+                );
+            }
             inner.finish()?;
             Action::Background(BackgroundStep {
                 id,
@@ -2362,23 +2767,51 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 concurrency,
                 every,
                 expect,
+                measure,
             })
         }
         "stop-background" => {
-            let (id, allow) = match arg {
-                Value::String(id) => (id, Vec::new()),
+            let (id, allow, expect_samples, writer) = match arg {
+                Value::String(id) => (id, Vec::new(), None, None),
                 Value::Object(m) => {
                     let mut inner = Opts(m);
                     let id = inner
                         .string("id")?
                         .context("`stop-background` needs an `id`")?;
                     let allow = one_or_many(inner.take("allow"), "allow", "a pattern or a list")?;
+                    let expect_samples = match inner.take("expect-samples") {
+                        None => None,
+                        Some(Value::Object(m)) => {
+                            let (source, sql) = single_entry(
+                                m,
+                                "`expect-samples` takes exactly one source and its query",
+                            )?;
+                            let Value::String(sql) = sql else {
+                                bail!("`expect-samples` takes a source and its query, as a string");
+                            };
+                            Some((source, sql))
+                        }
+                        Some(_) => {
+                            bail!("`expect-samples` takes a mapping of one source to its query")
+                        }
+                    };
+                    let writer = inner.string("writer")?;
                     inner.finish()?;
-                    (id, compile_patterns("allow", &allow)?)
+                    (
+                        id,
+                        compile_patterns("allow", &allow)?,
+                        expect_samples,
+                        writer,
+                    )
                 }
                 _ => bail!("`stop-background` takes an id"),
             };
-            Action::StopBackground { id, allow }
+            Action::StopBackground {
+                id,
+                allow,
+                expect_samples,
+                writer,
+            }
         }
         "http" => {
             let mut inner = Opts::of_mapping(arg, "`http` takes a mapping with a `path`")?;
@@ -2415,6 +2848,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let key = api_key_choice(inner.string("api-key")?);
             let mut body_matches = Vec::new();
             let mut body_lacks = Vec::new();
+            let mut headers_match = Vec::new();
             let mut json = Vec::new();
             let mut refused = false;
             let (status, expect_headers, lacks_headers, body_contains) = match opts.take("expect") {
@@ -2428,6 +2862,15 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                     );
                     let status = e.parse::<u16>("status", "`status` must be a number")?;
                     let expect_headers = pairs(e.take("headers"), "headers")?;
+                    headers_match = pairs(e.take("headers-match"), "headers-match")?
+                        .into_iter()
+                        .map(|(name, pattern)| {
+                            let pattern = regex::Regex::new(&pattern).with_context(|| {
+                                format!("invalid `headers-match` pattern '{pattern}'")
+                            })?;
+                            Ok((name, pattern))
+                        })
+                        .collect::<Result<_>>()?;
                     let lacks_headers: Vec<String> = e
                         .parse(
                             "lacks-headers",
@@ -2465,6 +2908,19 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 Some(_) => bail!("`expect` must be a mapping"),
             };
             inner.finish()?;
+            let capture = match opts.take("capture") {
+                None => Vec::new(),
+                Some(Value::Object(m)) => m
+                    .into_iter()
+                    .map(|(name, pointer)| match pointer {
+                        Value::String(p) if p.starts_with('/') => Ok((name, p)),
+                        _ => bail!(
+                            "`capture` maps each name to a JSON Pointer, such as `/queries/0/query_id`"
+                        ),
+                    })
+                    .collect::<Result<_>>()?,
+                Some(_) => bail!("`capture` must map names to JSON Pointers"),
+            };
             let timing = opts.timing("a check")?;
             Action::Http(HttpStep {
                 method,
@@ -2474,11 +2930,13 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 body,
                 status,
                 expect_headers,
+                headers_match,
                 lacks_headers,
                 body_contains,
                 body_matches,
                 body_lacks,
                 json,
+                capture,
                 timing,
                 key,
                 refused,
@@ -2546,7 +3004,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
         "assert-objects" => {
             let mut inner = Opts::of_mapping(
                 arg,
-                "`assert-objects` takes `source`, `prefix`, `contains`, `min` and `max`",
+                "`assert-objects` takes `source`, `prefix`, `contains`, `min`, `max` and `last-max-bytes`",
             )?;
             let source = inner
                 .string("source")?
@@ -2560,6 +3018,10 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                         .and_then(|n| usize::try_from(n).ok())
                         .context("`max` must be a count")
                 })
+                .transpose()?;
+            let last_max_bytes = inner
+                .take("last-max-bytes")
+                .map(|v| v.as_u64().context("`last-max-bytes` must be a byte count"))
                 .transpose()?;
             // Without `max`, the step asks for objects to exist; with it, `min` is 0.
             let min = match inner.take("min") {
@@ -2580,6 +3042,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 contains,
                 min,
                 max,
+                last_max_bytes,
                 within: opts.duration("eventually")?,
             }
         }
@@ -2670,13 +3133,27 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                     v => MetricCondition::Below(number(v, "below")?),
                 });
             }
+            let since = inner.string("since")?;
             if inner.bool("increases")? {
-                conditions.push(MetricCondition::Increases);
+                conditions.push(MetricCondition::Increases {
+                    since: since.clone(),
+                });
+            }
+            if inner.bool("absent")? {
+                conditions.push(MetricCondition::Absent);
             }
             if let Some(v) = inner.take("increased-by") {
                 conditions.push(MetricCondition::IncreasedBy {
                     amount: number(v, "increased-by")?,
-                    since: inner.string("since")?,
+                    since: since.clone(),
+                });
+            }
+            if let Some(v) = inner.take("increased-at-most") {
+                conditions.push(MetricCondition::IncreasedAtMost {
+                    amount: number(v, "increased-at-most")?,
+                    since: since.clone().context(
+                        "`increased-at-most` needs `since: <mark>`: without a mark it would compare the series with itself",
+                    )?,
                 });
             }
             let timeout = inner.duration("timeout")?.unwrap_or(Duration::from_mins(5));
@@ -2711,8 +3188,22 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             };
             inner.finish()?;
             let [condition] = conditions.try_into().map_err(|_| {
-                anyhow!("`wait-metric` takes exactly one of `above`, `below`, `increases`, `increased-by`")
+                anyhow!("`wait-metric` takes exactly one of `above`, `below`, `increases`, `increased-by`, `increased-at-most`")
             })?;
+            ensure!(
+                since.is_none()
+                    || matches!(
+                        condition,
+                        MetricCondition::Increases { .. }
+                            | MetricCondition::IncreasedBy { .. }
+                            | MetricCondition::IncreasedAtMost { .. }
+                    ),
+                "`since` applies to `increases`, `increased-by` and `increased-at-most`"
+            );
+            ensure!(
+                drive.is_none() || !matches!(condition, MetricCondition::IncreasedAtMost { .. }),
+                "`increased-at-most` is read once, so it takes no `drive`"
+            );
             Action::WaitMetric(MetricWait {
                 name: metric,
                 labels,
@@ -2774,6 +3265,9 @@ fn parse_load(arg: Value, base: &Path) -> Result<LoadStep> {
         "`queries` is a list of SQL strings or mappings with `sql`",
     )?;
     let corpus = inner.string("corpus")?;
+    // A directory corpus names each query after its file, when every file
+    // holds one statement.
+    let mut names = Vec::new();
     let entries: Vec<Map<String, Value>> = match (listed, &corpus) {
         (Some(listed), None) => listed
             .into_iter()
@@ -2784,8 +3278,8 @@ fn parse_load(arg: Value, base: &Path) -> Result<LoadStep> {
             })
             .collect::<Result<_>>()?,
         (None, Some(file)) => {
-            let (path, text) = corpus_text(base, file)?;
-            corpus_statements(&text, &path)?
+            let (path, text, files) = corpus_text_and_files(base, file)?;
+            let statements: Vec<Map<String, Value>> = corpus_statements(&text, &path)?
                 .into_iter()
                 .map(|mut statement| {
                     if let Some(sql) = statement.remove("query") {
@@ -2793,14 +3287,22 @@ fn parse_load(arg: Value, base: &Path) -> Result<LoadStep> {
                     }
                     statement
                 })
-                .collect()
+                .collect();
+            if files.len() == statements.len() {
+                names = files;
+            }
+            statements
         }
         _ => bail!("`load` takes one of `queries` or `corpus`"),
     };
     let queries = entries
         .into_iter()
         .enumerate()
-        .map(|(i, entry)| load_query(entry).with_context(|| format!("load query {}", i + 1)))
+        .map(|(i, entry)| {
+            let mut query = load_query(entry).with_context(|| format!("load query {}", i + 1))?;
+            query.name = names.get(i).cloned();
+            Ok(query)
+        })
         .collect::<Result<Vec<_>>>()?;
     ensure!(!queries.is_empty(), "`load` needs at least one query");
     let clients: usize = inner
@@ -2874,6 +3376,7 @@ fn load_query(entry: Map<String, Value>) -> Result<LoadQuery> {
     let mut entry = Opts(entry);
     let sql = entry.string("sql")?.context("a load query needs `sql`")?;
     let query = LoadQuery {
+        name: None,
         sql,
         oracle_sql: entry.string("oracle-sql")?,
         expect: entry.parse("expect", "invalid `expect`")?,
@@ -2939,11 +3442,38 @@ fn start_waits(arg: &Value) -> Result<bool> {
 /// A `patch:` on `start` or `restart`: the same shape as a variant.
 fn patch(arg: &Value) -> Result<Option<VariantSpec>> {
     arg.get("patch")
-        .map(|p| serde_json::from_value(p.clone()).context("invalid `patch`"))
+        .map(|p| VariantSpec::spicepod_patch(p.clone()).context("invalid `patch`"))
         .transpose()
 }
 
 /// The one `key: value` entry of a mapping such as `<source>: <sql>`.
+/// `flight-put`'s `columns`: a list of `{ <name>: <Arrow type> }`, such as `[{ id: Int64 }]`.
+fn flight_put_columns(value: Value) -> Result<arrow::datatypes::SchemaRef> {
+    const SHAPE: &str =
+        "`columns` is a list of `{ <name>: <Arrow type> }`, such as `[{ id: Int64 }]`";
+    let Value::Array(columns) = value else {
+        bail!("{SHAPE}");
+    };
+    let fields = columns
+        .into_iter()
+        .map(|column| {
+            let Value::Object(m) = column else {
+                bail!("{SHAPE}");
+            };
+            let (name, data_type) = single_entry(m, SHAPE)?;
+            let Value::String(data_type) = data_type else {
+                bail!("{SHAPE}");
+            };
+            let data_type = data_type
+                .parse::<arrow::datatypes::DataType>()
+                .with_context(|| format!("column `{name}`: `{data_type}` is not an Arrow type"))?;
+            Ok(arrow::datatypes::Field::new(name, data_type, true))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(!fields.is_empty(), "{SHAPE}");
+    Ok(Arc::new(arrow::datatypes::Schema::new(fields)))
+}
+
 fn single_entry(map: Map<String, Value>, error: &str) -> Result<(String, Value)> {
     let [entry] = map
         .into_iter()
@@ -3042,6 +3572,39 @@ pub fn parse_duration(v: &Value) -> Result<Duration> {
             .ok_or_else(|| anyhow!("bad duration {n}")),
         _ => bail!("a duration is a string like `30s`"),
     }
+}
+
+/// A step's `times: n`: run it n times in a row and report their latency.
+/// Each run must succeed, so it does not combine with `expect-error`.
+fn timed_runs(opts: &mut Opts, expect_error: bool) -> Result<Option<usize>> {
+    let times: Option<usize> = opts.parse("times", "`times` must be a positive number")?;
+    ensure!(times != Some(0), "`times` must be a positive number");
+    ensure!(
+        times.is_none() || !expect_error,
+        "`times` times runs that succeed, so it cannot be combined with `expect-error`"
+    );
+    Ok(times)
+}
+
+/// A `refresh`'s `drive: { <source>: <sql> }`: a write before each of its
+/// `times` refreshes.
+fn refresh_drive(opts: &mut Opts, times: Option<usize>) -> Result<Option<(String, String)>> {
+    let drive = match opts.take("drive") {
+        None => None,
+        Some(Value::Object(m)) => {
+            let (source, sql) = single_entry(m, "`drive` takes exactly one `<source>: <sql>`")?;
+            let Value::String(sql) = sql else {
+                bail!("`drive` SQL must be a string");
+            };
+            Some((source, sql))
+        }
+        Some(_) => bail!("`drive` takes a mapping of one source to SQL"),
+    };
+    ensure!(
+        drive.is_none() || times.is_some(),
+        "`drive` writes before each of the `times` refreshes, so it needs `times`"
+    );
+    Ok(drive)
 }
 
 /// The sibling option keys of a step; [`Opts::finish`] rejects any left unread.
@@ -3173,6 +3736,29 @@ mod opt_duration {
         Option::<Value>::deserialize(d)?
             .map(|v| super::parse_duration(&v).map_err(serde::de::Error::custom))
             .transpose()
+    }
+}
+
+/// The `latency:` of a `rustfs` source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Latency {
+    /// Every response is this late.
+    Fixed(Duration),
+    /// Reads wait 10-30 ms and every other method 40-80 ms, as on S3 Standard.
+    S3Standard,
+}
+
+impl<'de> Deserialize<'de> for Latency {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        if value.as_str() == Some("s3-standard") {
+            return Ok(Self::S3Standard);
+        }
+        parse_duration(&value).map(Self::Fixed).map_err(|e| {
+            serde::de::Error::custom(format!(
+                "bad latency {value}: {e:#}; expected a duration such as `20ms` or `s3-standard`"
+            ))
+        })
     }
 }
 
@@ -3365,8 +3951,15 @@ mod tests {
             .expect_err("unknown tag");
         assert_eq!(
             error.to_string(),
-            "unknown variant `slow`, expected `long` or `macos-smoke`"
+            "unknown variant `slow`, expected one of `long`, `macos-smoke`, `manual`"
         );
+    }
+
+    #[test]
+    fn tags_parse_manual() {
+        let script =
+            Script::parse("name: s\ntags: [manual]\nspicepod: {}\nsteps: []").expect("tags parse");
+        assert_eq!(script.tags, vec![Tag::Manual]);
     }
 
     #[test]
@@ -3489,6 +4082,124 @@ mod tests {
             ),
             "step 1: `sample-objects` needs at least six samples: `for` must be at least six times `every`"
         );
+    }
+
+    #[test]
+    fn times_repeats_a_write_or_a_refresh_and_refuses_what_it_cannot_time() {
+        let parse =
+            |steps: &str| Script::parse(&format!("name: s\nspicepod: {{}}\nsteps:\n{steps}"));
+        let script = parse(
+            "  - spice-exec: INSERT INTO t SELECT ${i}\n    times: 3\n  - flight-exec: DELETE FROM t\n    times: 2\n    count: 0\n  - refresh: t\n    times: 20\n    drive: { src: 'INSERT INTO t VALUES (${i})' }\n  - refresh: { dataset: t, times: 4, drive: { src: 'INSERT INTO t VALUES (${i})' } }\n  - spice-exec: DELETE FROM t\n",
+        )
+        .expect("script parses");
+        let times: Vec<Option<usize>> = script
+            .steps
+            .iter()
+            .map(|s| match &s.action {
+                Action::SpiceExec { times, .. }
+                | Action::FlightExec { times, .. }
+                | Action::Refresh { times, .. } => *times,
+                other => panic!("unexpected step {other:?}"),
+            })
+            .collect();
+        assert_eq!(times, [Some(3), Some(2), Some(20), Some(4), None]);
+        for step in &script.steps[2..4] {
+            assert!(
+                matches!(
+                    &step.action,
+                    Action::Refresh { drive: Some((source, sql)), .. }
+                        if source == "src" && sql == "INSERT INTO t VALUES (${i})"
+                ),
+                "{:?}",
+                step.action
+            );
+        }
+        for (steps, expected) in [
+            (
+                "  - spice-exec: DELETE FROM t\n    times: 0\n",
+                "step 1: `times` must be a positive number",
+            ),
+            (
+                "  - spice-exec: DELETE FROM t\n    times: 2\n    expect-error: true\n",
+                "step 1: `times` times runs that succeed, so it cannot be combined with `expect-error`",
+            ),
+            (
+                "  - refresh: { dataset: t, times: 2, wait: false }\n",
+                "step 1: `times` waits for each refresh, so it cannot be combined with `wait: false`",
+            ),
+            (
+                "  - refresh: { dataset: t, drive: { src: 'INSERT INTO t VALUES (1)' } }\n",
+                "step 1: `drive` writes before each of the `times` refreshes, so it needs `times`",
+            ),
+        ] {
+            assert_eq!(
+                format!("{:#}", parse(steps).expect_err(steps)),
+                expected,
+                "{steps}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lag_background_polls_since_the_last_stamp_and_its_stop_counts_the_samples() {
+        let parse =
+            |steps: &str| Script::parse(&format!("name: s\nspicepod: {{}}\nsteps:\n{steps}"));
+        let script = parse(
+            "  - background: { id: w, source-exec: { src: 'UPDATE t SET stamp_us = ${now_us}' } }\n  - background: { id: lag, lag: 'SELECT id, ver, stamp_us FROM t WHERE stamp_us >= ${since}', every: 25ms }\n  - stop-background: w\n  - stop-background: { id: lag, expect-samples: { src: SELECT sum(ver) FROM t }, writer: w }\n",
+        )
+        .expect("script parses");
+        let Action::Background(b) = &script.steps[1].action else {
+            panic!("expected background");
+        };
+        assert!(
+            matches!(&b.work, BackgroundWork::Lag(sql) if sql == "SELECT id, ver, stamp_us FROM t WHERE stamp_us >= ${since}")
+        );
+        assert_eq!(b.every, Some(Duration::from_millis(25)));
+        assert!(matches!(
+            &script.steps[3].action,
+            Action::StopBackground { id, expect_samples: Some((source, sql)), writer: Some(writer), .. }
+                if id == "lag" && source == "src" && sql == "SELECT sum(ver) FROM t" && writer == "w"
+        ));
+        for (steps, expected) in [
+            (
+                "  - background: { id: lag, lag: SELECT * FROM t, every: 25ms }\n",
+                "step 1: background `lag` must filter on `${since}`, the greatest stamp seen so far, or every poll reads every change again",
+            ),
+            (
+                "  - background: { id: lag, lag: 'SELECT * FROM t WHERE stamp_us >= ${since}' }\n",
+                "step 1: background `lag` polls from one loop, so it needs `every` and a `concurrency` of 1",
+            ),
+            (
+                "  - background: { id: lag, lag: 'SELECT * FROM t WHERE stamp_us >= ${since}', every: 25ms, concurrency: 2 }\n",
+                "step 1: background `lag` polls from one loop, so it needs `every` and a `concurrency` of 1",
+            ),
+            (
+                "  - background: { id: lag, query: SELECT 1, lag: 'SELECT ${since}', every: 25ms }\n",
+                "step 1: `background` needs one of `query`, `source-exec` or `lag`",
+            ),
+            (
+                "  - stop-background: { id: lag, expect-samples: SELECT 1 }\n",
+                "step 1: `expect-samples` takes a mapping of one source to its query",
+            ),
+            (
+                "  - stop-background: { id: lag, expect-samples: { a: SELECT 1, b: SELECT 1 } }\n",
+                "step 1: `expect-samples` takes exactly one source and its query",
+            ),
+            (
+                "  - background: { id: q, query: SELECT 1 }\n  - stop-background: { id: q, expect-samples: { src: SELECT 1 } }\n",
+                "step 2: `expect-samples` and `writer` apply to a `lag` background, and no earlier `lag` background has the id 'q'",
+            ),
+            (
+                "  - background: { id: lag, lag: 'SELECT ${since}', every: 25ms }\n  - stop-background: { id: lag, writer: nobody }\n",
+                "step 2: `writer: nobody` names no earlier background",
+            ),
+        ] {
+            assert_eq!(
+                format!("{:#}", parse(steps).expect_err(steps)),
+                expected,
+                "{steps}"
+            );
+        }
     }
 
     #[test]
@@ -3664,7 +4375,20 @@ steps:
         .expect("latency parses");
         assert_eq!(
             script.sources["slow"].latency,
-            Some(Duration::from_millis(20))
+            Some(Latency::Fixed(Duration::from_millis(20)))
+        );
+        let script = Script::parse(
+            "name: l\nsources: { slow: { kind: rustfs, latency: s3-standard } }\nspicepod: {}\nsteps: [{ start: {} }]\n",
+        )
+        .expect("s3-standard parses");
+        assert_eq!(script.sources["slow"].latency, Some(Latency::S3Standard));
+        let error = Script::parse(
+            "name: l\nsources: { slow: { kind: rustfs, latency: s3-premium } }\nspicepod: {}\nsteps: [{ start: {} }]\n",
+        )
+        .expect_err("unknown profile");
+        assert!(
+            format!("{error:#}").contains("bad latency \"s3-premium\""),
+            "{error:#}"
         );
         Script::parse(
             "name: l\nsources: { slow: { kind: rustfs, latency: soon } }\nspicepod: {}\nsteps: [{ start: {} }]\n",
@@ -3790,6 +4514,33 @@ steps:
         }
     }
 
+    /// A `.shared_bucket` a named variant brings in from the variants file
+    /// makes the script share state, as the same patch written inline does.
+    #[test]
+    fn a_named_variant_can_make_a_script_share_state() {
+        let shared = SharedVariants::parse(
+            "replica: { spicepod: { runtime: { state: { location: 's3://${sources.lake.shared_bucket}/state/' } } } }\n",
+            "variants.yaml".into(),
+        )
+        .expect("the variants file parses");
+        let named = "name: s\nspicepod: {}\nvariants: { a: replica }\nsteps: [{ start: {} }]\n";
+        let inline = "name: s\nspicepod: {}\nvariants: { a: { spicepod: { runtime: { state: { location: 's3://${sources.lake.shared_bucket}/state/' } } } } }\nsteps: [{ start: {} }]\n";
+        let alone = "name: s\nspicepod: {}\nvariants: { a: {} }\nsteps: [{ start: {} }]\n";
+        let shares_state = |text: &str| {
+            Script::parse_in(text, Path::new("."), &shared)
+                .expect("script parses")
+                .shares_state_across_instances()
+        };
+        assert_eq!(
+            (
+                shares_state(named),
+                shares_state(inline),
+                shares_state(alone)
+            ),
+            (true, true, false)
+        );
+    }
+
     #[test]
     fn a_shared_variant_must_be_a_valid_patch() {
         for (text, message) in [
@@ -3836,7 +4587,7 @@ steps:
         for (text, message) in [
             (
                 "steps: [{ query: SELECT 1, on: upstream }]".to_string(),
-                "step 1 says `on:`, which chooses between an instance and its sidecar, but the script declares no `sidecar:`",
+                "step 1 says `on:`, which chooses between an instance and its sidecar, but neither the script nor a variant declares a `sidecar:`",
             ),
             (
                 format!("{sidecar}steps: [{{ kill-executor: 0, on: sidecar }}]"),
@@ -3863,7 +4614,96 @@ steps:
             (
                 "sidecar: { spicepod: {}, args: [--role, server] }\nsteps: [{ start: {} }]"
                     .to_string(),
-                "`sidecar.args` cannot choose a `--role`: the sidecar runs with `--role sidecar`",
+                "`sidecar.args` cannot choose a `--role`: set `sidecar.role`",
+            ),
+        ] {
+            let err = Script::parse(&format!("name: s\nspicepod: {{}}\n{text}"))
+                .expect_err("an invalid script is refused");
+            assert!(format!("{err:#}").contains(message), "{text}: {err:#}");
+        }
+    }
+
+    /// A variant may run as a cluster and behind a sidecar of its own, so one
+    /// script reaches a single node directly and a cluster through each kind
+    /// of front; a spicepod patch, which has a variant's shape, may not.
+    #[test]
+    fn a_variant_runs_its_own_cluster_and_sidecar() {
+        let script = Script::parse(
+            r"
+name: s
+spicepod: {}
+variants:
+  direct: {}
+  flight:
+    cluster: { executors: 2 }
+    sidecar: { role: server, spicepod: { name: app } }
+  substrait:
+    cluster: {}
+    sidecar: { spicepod: { name: app } }
+steps:
+  - start: {}
+  - query: SELECT 1
+    on: upstream
+",
+        )
+        .expect("script parses");
+        let summary: Vec<(Option<usize>, Option<SidecarRole>)> = script
+            .variants
+            .values()
+            .map(|v| {
+                (
+                    script.cluster_of(v).map(|c| c.executors),
+                    script.sidecar_of(v).map(|s| s.role),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (None, None),
+                (Some(2), Some(SidecarRole::Server)),
+                (Some(1), Some(SidecarRole::Sidecar)),
+            ]
+        );
+        let variant = "variants: { v: { cluster: {} } }\n";
+        for (text, message) in [
+            (
+                format!("{variant}defaults: {{ single-node: why }}\nsteps: [{{ start: {{}} }}]"),
+                "variant 'v' runs as a cluster, which contradicts `defaults.single-node`",
+            ),
+            (
+                format!("{variant}defaults: {{ executor-args: [] }}\nsteps: [{{ start: {{}} }}]"),
+                "variant 'v' runs as a cluster, which contradicts `defaults.executor-args`",
+            ),
+            (
+                "variants: { v: { sidecar: { spicepod: {}, args: ['--role=server'] } } }\nsteps: [{ start: {} }]"
+                    .to_string(),
+                "`sidecar.args` cannot choose a `--role`: set `sidecar.role`",
+            ),
+            (
+                "variants: { v: { sidecar: { spicepod: {}, role: scheduler } } }\nsteps: [{ start: {} }]"
+                    .to_string(),
+                "unknown variant `scheduler`",
+            ),
+            (
+                "steps: [{ start: { patch: { cluster: {} } } }]".to_string(),
+                "a patch changes the spicepod, not how the instance runs",
+            ),
+            (
+                "steps: [{ edit-spicepod: { sidecar: { spicepod: {} } } }]".to_string(),
+                "a patch changes the spicepod, not how the instance runs",
+            ),
+            (
+                "steps: [{ start: { patch: { tags: [long] } } }]".to_string(),
+                "a patch changes the spicepod, not how the instance runs",
+            ),
+            (
+                "variants: { v: { tags: [macos-smoke] } }\nsteps: [{ start: {} }]".to_string(),
+                "variant 'v' is tagged `macos-smoke`, which selects whole scripts",
+            ),
+            (
+                "variants: { v: { tags: [long, long] } }\nsteps: [{ start: {} }]".to_string(),
+                "variant 'v' lists tag `long` twice",
             ),
         ] {
             let err = Script::parse(&format!("name: s\nspicepod: {{}}\n{text}"))
@@ -3969,6 +4809,108 @@ steps:
     }
 
     #[test]
+    fn a_load_fault_stops_starts_or_pauses_a_source() {
+        let script = Script::parse(
+            r"
+name: l
+spicepod: {}
+steps:
+  - load:
+      queries: [SELECT 1]
+      duration: 30s
+      recover-within: 10s
+      faults:
+        - { at: 5s, pause-source: lake }
+        - { at: 10s, unpause-source: lake }
+        - { at: 15s, stop-source: lake }
+        - { at: 20s, start-source: lake }
+",
+        )
+        .expect("script parses");
+        let Action::Load(load) = &script.steps[0].action else {
+            panic!("expected a load, got {:?}", script.steps[0].action);
+        };
+        let faults: Vec<(u64, String)> = load
+            .faults
+            .iter()
+            .map(|f| (f.at.as_secs(), format!("{:?}", f.step.action)))
+            .collect();
+        assert_eq!(
+            faults,
+            [
+                (5, r#"PauseSource("lake")"#.to_string()),
+                (10, r#"UnpauseSource("lake")"#.to_string()),
+                (15, r#"StopSource("lake")"#.to_string()),
+                (20, r#"StartSource("lake")"#.to_string()),
+            ]
+        );
+        // A source step reaches no `spiced`, in a load as anywhere.
+        let err = Script::parse(
+            "name: l\nspicepod: {}\nsidecar: { spicepod: {} }\nsteps: [{ load: { queries: [SELECT 1], duration: 5s, recover-within: 1s, faults: [{ at: 1s, stop-source: lake, on: sidecar }] } }]",
+        )
+        .expect_err("`on` on a source fault");
+        assert!(format!("{err:#}").contains("`on`"), "{err:#}");
+    }
+
+    #[test]
+    fn wait_metric_bounds_a_rise_since_a_mark() {
+        let script = Script::parse(
+            "name: m\nspicepod: {}\nsteps:\n  - mark-metrics: before\n  - wait-metric: { name: reads, labels: { op: get }, increased-at-most: 3, since: before }\n  - wait-metric: { name: reads, increased-by: 2, since: before }\n  - wait-metric: { name: reads, increases: true, since: before }\n  - wait-metric: { name: reads, increases: true }\n",
+        )
+        .expect("script parses");
+        let Action::WaitMetric(at_most) = &script.steps[1].action else {
+            panic!("expected a wait-metric, got {:?}", script.steps[1].action);
+        };
+        assert_eq!(
+            format!("{:?}", at_most.condition),
+            r#"IncreasedAtMost { amount: 3.0, since: "before" }"#
+        );
+        let Action::WaitMetric(by) = &script.steps[2].action else {
+            panic!("expected a wait-metric, got {:?}", script.steps[2].action);
+        };
+        assert_eq!(
+            format!("{:?}", by.condition),
+            r#"IncreasedBy { amount: 2.0, since: Some("before") }"#
+        );
+        for (step, expected) in [
+            (3, r#"Increases { since: Some("before") }"#),
+            (4, "Increases { since: None }"),
+        ] {
+            let Action::WaitMetric(increases) = &script.steps[step].action else {
+                panic!(
+                    "expected a wait-metric, got {:?}",
+                    script.steps[step].action
+                );
+            };
+            assert_eq!(format!("{:?}", increases.condition), expected);
+        }
+        for (step, message) in [
+            (
+                "{ name: reads, increased-at-most: 3 }",
+                "`increased-at-most` needs `since: <mark>`",
+            ),
+            (
+                "{ name: reads, increased-at-most: 3, since: m, drive: { src: SELECT 1 } }",
+                "`increased-at-most` is read once, so it takes no `drive`",
+            ),
+            (
+                "{ name: reads, above: 3, since: m }",
+                "`since` applies to `increases`, `increased-by` and `increased-at-most`",
+            ),
+            (
+                "{ name: reads, increased-by: 1, increased-at-most: 3, since: m }",
+                "`wait-metric` takes exactly one of `above`, `below`, `increases`, `increased-by`, `increased-at-most`",
+            ),
+        ] {
+            let err = Script::parse(&format!(
+                "name: m\nspicepod: {{}}\nsteps: [{{ wait-metric: {step} }}]"
+            ))
+            .expect_err("an invalid wait-metric is refused");
+            assert!(format!("{err:#}").contains(message), "{step}: {err:#}");
+        }
+    }
+
+    #[test]
     fn a_load_refuses_what_it_cannot_check_or_time() {
         for (load, message) in [
             (
@@ -4009,7 +4951,7 @@ steps:
             ),
             (
                 "{ queries: [SELECT 1], duration: 5s, recover-within: 1s, faults: [{ at: 1s, query: SELECT 1 }] }",
-                "a fault runs one of start, stop, kill-spiced, restart, upgrade, downgrade, wait-ready, kill-executor, start-executors, add-executor, not `query`",
+                "a fault runs one of start, stop, kill-spiced, restart, upgrade, downgrade, wait-ready, kill-executor, start-executors, add-executor, start-source, stop-source, pause-source, unpause-source, not `query`",
             ),
             (
                 "{ queries: [SELECT 1], duration: 5s, recover-within: 1s, faults: [{ kill-executor: 0 }] }",
@@ -4032,7 +4974,8 @@ steps:
         )
         .expect_err("`on` without a sidecar");
         assert!(
-            format!("{err:#}").contains("but the script declares no `sidecar:`"),
+            format!("{err:#}")
+                .contains("but neither the script nor a variant declares a `sidecar:`"),
             "{err:#}"
         );
     }

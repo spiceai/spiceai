@@ -40,9 +40,11 @@ pub mod common;
 #[cfg(feature = "postgres")]
 pub mod dml;
 #[cfg(feature = "postgres")]
-pub mod federation_differential;
+pub mod dml_differential;
 #[cfg(feature = "postgres")]
 pub mod numeric_scale;
+#[cfg(feature = "postgres")]
+pub mod previous_slot;
 #[cfg(feature = "postgres")]
 pub mod replication;
 #[cfg(feature = "postgres")]

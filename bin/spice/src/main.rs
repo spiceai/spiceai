@@ -945,6 +945,7 @@ fn machine_error_code(error: &spice::error::Error) -> &'static str {
         spice::error::Error::WindowsNativeRuntimeUnsupported => {
             "windows_native_runtime_unsupported"
         }
+        spice::error::Error::AccelerationSnapshotsDisabled => "acceleration_snapshots_disabled",
         spice::error::Error::RuntimeUnavailable { .. } => "runtime_unavailable",
         spice::error::Error::TlsVerificationFailed { .. } => "tls_verification_failed",
         spice::error::Error::TlsRootCertificate { .. } => "tls_root_certificate",
@@ -1190,11 +1191,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         Commands::Worker(args) => {
             component::execute_component(ComponentSection::Worker, &args.into())?;
         }
-        Commands::Acceleration(args) => {
-            let rt = tokio::runtime::Runtime::new()
-                .map_err(|e| spice::error::Error::RuntimeExecution { source: e })?;
-            rt.block_on(acceleration::execute(&ctx, &args))?;
-        }
+        Commands::Acceleration(_) => acceleration::execute()?,
         Commands::Dataset(args) => {
             dataset::execute(&args)?;
         }

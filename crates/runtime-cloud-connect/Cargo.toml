@@ -80,6 +80,9 @@ tonic-prost-build = "0.14"
 [dev-dependencies]
 # In-process HTTP mock for the cloud enroll/renew endpoints.
 axum = { workspace = true }
+# The count of private keys constructed, so a test can check that reading an
+# identity's encryption suite loads none.
+cloud-connect-crypto = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "test-util"] }
 # `tokio_stream::wrappers::TcpListenerStream` requires the `net` feature.

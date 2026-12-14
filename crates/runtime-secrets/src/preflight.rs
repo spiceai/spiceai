@@ -400,6 +400,8 @@ mod tests {
     /// located, and root-caused in one block.
     #[tokio::test]
     async fn unresolved_reference_is_reported_with_provenance_and_cause() {
+        // `load_from` exports the current directory's `.env` files; other tests change it.
+        let _env_guard = crate::stores::env::ENV_TEST_MUTEX.lock().await;
         let mut secrets = Secrets::new();
         secrets.load_from(&[]).await.expect("env store loads");
 
@@ -429,6 +431,8 @@ mod tests {
     /// while the dataset referencing it went on to register.
     #[tokio::test]
     async fn reference_served_by_a_builtin_store_resolves() {
+        // `load_from` exports the current directory's `.env` files; other tests change it.
+        let _env_guard = crate::stores::env::ENV_TEST_MUTEX.lock().await;
         let mut secrets = Secrets::new();
         secrets.load_from(&[]).await.expect("env store loads");
         secrets.register_builtin_store(

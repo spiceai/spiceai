@@ -588,6 +588,96 @@ assert_clear_pending_without_gh "a remote run leaves the status alone and does n
 assert_clear_pending_without_gh "run by hand it still refuses" \
   1 "GitHub CLI (gh) not found"
 
+# Runs `attest` on a verdict file holding $2, then checks the exit code ($3),
+# the posted status ($4: a state, or empty for no post), a substring of its
+# description ($5), and the re-run Attestation run id ($6, empty for none). The
+# Attestation run is a completed one whose conclusion is $7.
+assert_attest() {
+  local name="$1" verdict="$2" want_rc="$3" want_state="$4" want_description="$5" want_rerun="$6" conclusion="${7:-failure}"
+  tests_run=$((tests_run + 1))
+
+  local posts="$stub_dir/posts" reruns="$stub_dir/reruns" file="$stub_dir/verdict"
+  : >"$posts"
+  : >"$reruns"
+  printf '%s' "$verdict" >"$file"
+
+  local output rc
+  # STUB_STATE is empty so the PR-heads lookup answers "no open PR" and the
+  # refresh goes on to the run list.
+  output="$(PATH="$stub_dir:$PATH" STUB_STATE="" STUB_POSTS="$posts" STUB_RERUNS="$reruns" \
+    STUB_RUN="4242 completed ${conclusion}" SIGNOFF_ACTOR=someone \
+    "$subject" attest "$file" --via amber --note "run r1" 2>&1)"
+  rc=$?
+
+  if [[ "$rc" -ne "$want_rc" ]]; then
+    fail_test "$name: expected exit ${want_rc}, got ${rc} (output: ${output})"
+    return
+  fi
+  local posted
+  posted="$(cat "$posts")"
+  if [[ -z "$want_state" ]]; then
+    if [[ -n "$posted" ]]; then
+      fail_test "$name: expected no status to be posted, got '${posted}'"
+      return
+    fi
+  else
+    if [[ "$(printf '%s\n' "$posted" | grep -c .)" -ne 1 ]]; then
+      fail_test "$name: expected exactly one posted status, got '${posted}'"
+      return
+    fi
+    if [[ "$posted" != "${want_state}"$'\t'"signoff"$'\t'* ]]; then
+      fail_test "$name: expected a '${want_state}' status in the 'signoff' context, got '${posted}'"
+      return
+    fi
+    if [[ "$posted" != *"${want_description}"* ]]; then
+      fail_test "$name: expected the description to carry '${want_description}', got '${posted}'"
+      return
+    fi
+  fi
+  assert_reruns "$name" "$reruns" "$want_rerun" "$output"
+}
+
+full_sha="0123456789abcdef0123456789abcdef01234567"
+
+echo "attest (a verdict from verify --verdict-file, posted from another machine):"
+assert_attest "a passing verdict posts success naming where the checks ran" \
+  "sha=${full_sha}"$'\n'"verdict=success"$'\n'"elapsed=61"$'\n'"description=lint+test passed"$'\n'"message="$'\n' \
+  0 success "Signed off by someone via amber — lint+test passed in 61s — run r1" 4242
+assert_attest "a passing verdict does not re-run a green Attestation" \
+  "sha=${full_sha}"$'\n'"verdict=success"$'\n'"elapsed=61"$'\n'"description=lint+test passed"$'\n' \
+  0 success "via amber" "" success
+assert_attest "a failing verdict posts failure with its own wording and force-refreshes" \
+  "sha=${full_sha}"$'\n'"verdict=failure"$'\n'"elapsed=7"$'\n'"description=Runner out of disk after 7s — checks did not complete, re-dispatch (triggered by someone)"$'\n'"message=sign-off aborted"$'\n' \
+  1 failure "Runner out of disk after 7s" 4242 success
+assert_attest "an incomplete verdict posts nothing" \
+  "sha=${full_sha}"$'\n'"verdict=incomplete"$'\n'"elapsed=0"$'\n'"description="$'\n'"message="$'\n' \
+  1 "" "" ""
+assert_attest "an unknown verdict posts nothing" \
+  "sha=${full_sha}"$'\n'"verdict=maybe"$'\n'"elapsed=1"$'\n' \
+  1 "" "" ""
+assert_attest "an invalid commit posts nothing" \
+  "sha=HEAD"$'\n'"verdict=success"$'\n'"elapsed=1"$'\n' \
+  1 "" "" ""
+assert_attest "a verdict with no sha posts nothing" \
+  "verdict=success"$'\n'"elapsed=1"$'\n' \
+  1 "" "" ""
+
+# write_verdict → read_verdict_key round-trips each field, including a
+# description with a newline (flattened) and an '=' (kept).
+assert_verdict_round_trip() {
+  tests_run=$((tests_run + 1))
+  local file="$stub_dir/verdict-rt" got
+  got="$(bash -c 'source "$1"; write_verdict "$2" "$3" failure 12 "$4" "msg"; read_verdict_key "$2" description; echo; read_verdict_key "$2" verdict; echo; read_verdict_key "$2" sha' \
+    _ "$subject" "$file" "$full_sha" $'a=b\nc' 2>&1)"
+  local want="a=b c"$'\n'"failure"$'\n'"${full_sha}"
+  if [[ "$got" != "$want" ]]; then
+    fail_test "write_verdict round trip: expected '${want}', got '${got}'"
+    return
+  fi
+  echo "  ok: write_verdict round trip"
+}
+assert_verdict_round_trip
+
 echo
 if [[ "$failures" -gt 0 ]]; then
   echo "${failures} of ${tests_run} tests failed"
