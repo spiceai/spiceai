@@ -412,6 +412,16 @@ pub(crate) struct TestStore {
     /// When set, each GET's body is served as one buffer of its own whose
     /// bytes this counts while any slice of the buffer is alive.
     pub(crate) live_get_bytes: Mutex<Option<Arc<AtomicU64>>>,
+    /// When set, each GET's body is served in chunks of this shape.
+    pub(crate) body: Mutex<Option<BodyShape>>,
+}
+
+/// A GET body served as chunks of `chunk` bytes, ending with an error after
+/// `fail_after` chunks when set.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BodyShape {
+    pub(crate) chunk: usize,
+    pub(crate) fail_after: Option<usize>,
 }
 
 /// A GET body's buffer that counts its bytes in `live` until dropped.
@@ -560,6 +570,35 @@ impl ObjectStore for TestStore {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
+        }
+        let shape = *self.body.lock();
+        if let Some(shape) = shape.filter(|_| !options.head) {
+            let result = self.inner.get_opts(location, options).await?;
+            let (meta, range, attributes) = (
+                result.meta.clone(),
+                result.range.clone(),
+                result.attributes.clone(),
+            );
+            let body = result.bytes().await?;
+            let mut chunks: Vec<object_store::Result<Bytes>> = (0..body.len())
+                .step_by(shape.chunk)
+                .map(|at| Ok(body.slice(at..(at + shape.chunk).min(body.len()))))
+                .collect();
+            if let Some(n) = shape.fail_after {
+                chunks.truncate(n);
+                chunks.push(Err(object_store::Error::Generic {
+                    store: "TestStore",
+                    source: "body failed".into(),
+                }));
+            }
+            return Ok(GetResult {
+                payload: object_store::GetResultPayload::Stream(
+                    futures::stream::iter(chunks).boxed(),
+                ),
+                meta,
+                range,
+                attributes,
+            });
         }
         let tracked = self.live_get_bytes.lock().clone();
         if let Some(live) = tracked.filter(|_| !options.head) {

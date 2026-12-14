@@ -1,0 +1,46 @@
+name: cluster-node-mtls-required
+duration: 27s
+description: >
+  A scheduler started without the `--node-mtls-*` certificate files refuses
+  to start, and its error names the three flags and `spice cluster tls init`.
+  With `--allow-insecure-connections` it starts, logs once that cluster
+  connections are not authenticated or encrypted, and answers queries.
+  Each case is a matrix run, since `spiced-args` apply to every start.
+
+sources:
+  src: { kind: postgres }
+
+matrix:
+  # The flag that differs between the runs; `--pods-watcher-enabled` changes nothing here.
+  flag: [--pods-watcher-enabled, --allow-insecure-connections]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-node-mtls-required
+  runtime:
+    state: { location: 'file://${instance.dir}/state' }
+  datasets:
+    - { from: 'postgres:public.t', name: t, params: '${sources.src.params}' }
+
+defaults:
+  # `--cluster` gives the instance its own role and certificates, so it skips this script.
+  spiced-args: [--role, scheduler, --node-bind-address, '127.0.0.1:${instance.port}', --node-advertise-address, 127.0.0.1, '${matrix.flag}']
+  expect: { oracle: src }
+
+steps:
+  - source-exec: { src: "CREATE TABLE t (id int PRIMARY KEY, v text); INSERT INTO t SELECT i, 'v' || i FROM generate_series(1, 50) i" }
+
+  - start: { exits: 'node-mtls-ca-certificate-file.*node-mtls-certificate-file.*node-mtls-key-file' }
+    when: { flag: --pods-watcher-enabled }
+  - assert-log:
+      contains: ['spice cluster tls init']
+    when: { flag: --pods-watcher-enabled }
+
+  - start: {}
+    when: { flag: --allow-insecure-connections }
+  - assert-log:
+      count: { 'Cluster connections are not authenticated or encrypted': 1 }
+    when: { flag: --allow-insecure-connections }
+  - query: SELECT * FROM t
+    when: { flag: --allow-insecure-connections }

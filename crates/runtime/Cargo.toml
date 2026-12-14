@@ -247,7 +247,7 @@ vortex-datafusion.workspace = true
 yaml = { path = "../yaml" }
 
 [dev-dependencies]
-cayenne = { path = "../cayenne", features = ["partition-table-provider"] }
+cayenne = { path = "../cayenne" }
 anyhow.workspace = true
 object_store_sim = { path = "../object_store_sim" }
 # `TestAccelerationSource`, for unit tests that create a Cayenne table, which

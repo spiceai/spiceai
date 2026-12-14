@@ -49,7 +49,7 @@ use std::sync::Arc;
 use arrow::datatypes::DataType;
 use datafusion::error::Result;
 use datafusion::execution::{FunctionRegistry, SessionState};
-use datafusion::logical_expr::{AggregateUDF, ScalarUDF};
+use datafusion::logical_expr::{AggregateUDF, ScalarUDF, ScalarUDFImpl};
 
 use crate::checked_arithmetic::op::{checked_add_udf, checked_mul_udf, checked_sub_udf};
 use crate::checked_arithmetic::sum_plus_literal::{
@@ -84,6 +84,12 @@ pub fn checked_scalar_udfs() -> [Arc<ScalarUDF>; 5] {
         checked_sum_widen_udf(),
         checked_sum_plus_count_udf(),
     ]
+}
+
+/// Identifies the built-in checked integer operator implementation.
+#[must_use]
+pub fn is_checked_integer_op(implementation: &dyn ScalarUDFImpl) -> bool {
+    implementation.is::<op::CheckedIntegerOp>()
 }
 
 /// Checked integer `SUM`, registered under the built-in name `sum`.

@@ -25,6 +25,7 @@ mod headlog;
 mod headlog_replay;
 mod lease_replay;
 mod local_cancellation;
+mod local_publication;
 mod local_root_overlap;
 mod prefix_listing;
 mod s3_integration;

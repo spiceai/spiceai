@@ -417,7 +417,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -428,7 +428,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -543,6 +543,12 @@ dependencies = [
  "quote",
  "syn 2.0.117",
 ]
+
+[[package]]
+name = "array-const-fn-init"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bcb85e548c05d407fa6faff46b750ba287714ef32afc0f5e15b4641ffd6affb"
 
 [[package]]
 name = "array-init"
@@ -732,7 +738,7 @@ dependencies = [
  "arrow-select",
  "chrono",
  "half",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "itoa",
  "lexical-core",
  "memchr",
@@ -1040,7 +1046,7 @@ dependencies = [
  "futures-util",
  "handlebars 6.4.1",
  "http 1.4.1",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "mime",
  "multer",
  "num-traits",
@@ -1107,7 +1113,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e3ef112905abea9dea592fc868a6873b10ebd3f983e83308f995d6284e9ba41"
 dependencies = [
  "bytes",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "serde",
  "serde_json",
 ]
@@ -2039,9 +2045,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-http-client"
-version = "1.5.3"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "203e36a754ced29dab0d710dab8c4fecf181d78f229e90fa6e75c6406ecb55a3"
+checksum = "0e8d58c3b0b6428d32677f044970515b266fe2785a818ac0f1923d63a603fe9a"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api",
@@ -2104,16 +2110,16 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-runtime"
-version = "1.16.4"
+version = "1.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ed38b842f93dd8220cc8816750c72ce914b22c6eb3df02beb9632333ccb366d"
+checksum = "cf738cff98d05f8f26714c6a42d09e44ff60b9c050cedcf2150c5039263474ea"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-http 0.64.3",
  "aws-smithy-http-client",
  "aws-smithy-observability 0.3.1",
  "aws-smithy-runtime-api",
- "aws-smithy-schema 1.2.0",
+ "aws-smithy-schema 1.3.1",
  "aws-smithy-types",
  "bytes",
  "fastrand",
@@ -2127,9 +2133,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-runtime-api"
-version = "1.22.1"
+version = "1.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20b0ce5fd8f8ec576f6737cf9a3a02172fddad2b90b8874577a4647fab11425c"
+checksum = "621798e52e307bd2496e53042ef6958fa58889dccb4486288159b1d0fa85e8e8"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api-macros",
@@ -2167,9 +2173,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-schema"
-version = "1.2.0"
+version = "1.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7ef30d39e131651359b60a1c560de9a9502a4c3754172ab2d6e8734fe21bcba"
+checksum = "fa04e2ad7d65d4237a6d9e72f8339d0c175b9ddb26231947baf732ce4b4c1cb2"
 dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
@@ -2178,9 +2184,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-types"
-version = "1.9.5"
+version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2085f9721fb3755821f8db7611a67ed15f4d6fdba6785b4db8ed7cd18eebee0f"
+checksum = "f4f15a68c087d4e2337db70fe46101cf578ed2e61944cbd76d51d90ef5ede759"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -2189,6 +2195,7 @@ dependencies = [
  "http 1.4.1",
  "http-body 1.0.1",
  "http-body-util",
+ "indexmap 2.15.0",
  "itoa",
  "pin-project-lite",
  "ryu",
@@ -2707,7 +2714,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f7c42c9913f68cf9390a225e81ad56a5c515347287eb98baa710090ca1de86d"
 dependencies = [
  "bytes",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -3179,7 +3186,7 @@ dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "hex",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "js-sys",
  "once_cell",
  "rand 0.9.4",
@@ -3355,6 +3362,7 @@ dependencies = [
  "datafusion",
  "fundu",
  "futures",
+ "http 1.4.1",
  "moka",
  "opentelemetry 0.32.0",
  "parking_lot",
@@ -3676,6 +3684,7 @@ dependencies = [
  "paste",
  "prost 0.14.3",
  "range-rescale",
+ "rayon",
  "roaring",
  "rstest 0.26.1",
  "runtime-datafusion",
@@ -3835,7 +3844,7 @@ version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5ef80386dea3cda50570f22e1c6a474f0cc688ae220fc584fef354acaf41f2b"
 dependencies = [
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "num-traits",
  "proc-macro2",
  "quote",
@@ -5472,7 +5481,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "sha2 0.10.9",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "target-lexicon",
  "wasmtime-internal-core",
 ]
@@ -5526,7 +5535,7 @@ dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.1",
  "log",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "target-lexicon",
 ]
 
@@ -5906,7 +5915,7 @@ dependencies = [
  "dtoa-short",
  "itoa",
  "phf 0.13.1",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -6410,7 +6419,7 @@ dependencies = [
  "iceberg-datafusion",
  "iceberg-storage-opendal",
  "iceberg_test_utils",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "insta",
  "logos",
  "moka",
@@ -6518,7 +6527,7 @@ dependencies = [
 [[package]]
 name = "datafusion"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -6552,7 +6561,7 @@ dependencies = [
  "datafusion-sql",
  "flate2",
  "futures",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "itertools 0.15.0",
  "liblzma",
  "log",
@@ -6570,7 +6579,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "async-trait",
@@ -6594,7 +6603,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "async-trait",
@@ -6619,7 +6628,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -6628,7 +6637,7 @@ dependencies = [
  "foldhash 0.2.0",
  "half",
  "hashbrown 0.17.1",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "itertools 0.15.0",
  "libc",
  "log",
@@ -6645,7 +6654,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "futures",
  "log",
@@ -6656,7 +6665,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "async-compression",
@@ -6694,7 +6703,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-arrow"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -6718,7 +6727,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-csv"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "async-trait",
@@ -6741,7 +6750,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "async-trait",
@@ -6764,7 +6773,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -6800,6 +6809,7 @@ dependencies = [
  "arrow",
  "async-trait",
  "datafusion",
+ "futures",
  "spicepod",
 ]
 
@@ -6815,12 +6825,12 @@ dependencies = [
 [[package]]
 name = "datafusion-doc"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 
 [[package]]
 name = "datafusion-execution"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -6845,7 +6855,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -6859,7 +6869,7 @@ dependencies = [
  "datafusion-physical-expr-common",
  "datafusion-proto-common",
  "datafusion-proto-models",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "itertools 0.15.0",
  "recursive",
  "serde",
@@ -6870,11 +6880,11 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "datafusion-common",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "itertools 0.15.0",
 ]
 
@@ -6924,7 +6934,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -6955,7 +6965,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -6975,12 +6985,13 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "datafusion-common",
  "datafusion-expr-common",
  "datafusion-physical-expr-common",
+ "half",
 ]
 
 [[package]]
@@ -6999,7 +7010,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "arrow-ord",
@@ -7023,7 +7034,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "async-trait",
@@ -7040,7 +7051,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7056,7 +7067,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -7065,7 +7076,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -7075,7 +7086,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "chrono",
@@ -7083,7 +7094,7 @@ dependencies = [
  "datafusion-expr",
  "datafusion-expr-common",
  "datafusion-physical-expr",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "itertools 0.15.0",
  "log",
  "recursive",
@@ -7114,8 +7125,10 @@ dependencies = [
  "itertools 0.14.0",
  "object_store 0.13.2",
  "reqwest 0.13.4",
+ "secrecy",
  "snafu",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tracing",
  "url",
@@ -7124,7 +7137,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -7136,7 +7149,7 @@ dependencies = [
  "datafusion-proto-models",
  "half",
  "hashbrown 0.17.1",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "itertools 0.15.0",
  "parking_lot",
  "petgraph",
@@ -7147,7 +7160,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7161,7 +7174,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "chrono",
@@ -7169,7 +7182,7 @@ dependencies = [
  "datafusion-expr-common",
  "datafusion-proto-models",
  "hashbrown 0.17.1",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "itertools 0.15.0",
  "parking_lot",
  "pin-project",
@@ -7178,7 +7191,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7199,7 +7212,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "arrow-data",
@@ -7222,7 +7235,7 @@ dependencies = [
  "futures",
  "half",
  "hashbrown 0.17.1",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "itertools 0.15.0",
  "log",
  "num-traits",
@@ -7236,7 +7249,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "datafusion-catalog",
@@ -7263,7 +7276,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-common"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7275,7 +7288,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-models"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "datafusion-common",
  "datafusion-proto-common",
@@ -7287,7 +7300,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7302,7 +7315,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow-schema",
  "async-trait",
@@ -7316,7 +7329,7 @@ dependencies = [
 [[package]]
 name = "datafusion-spark"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "bigdecimal",
@@ -7343,7 +7356,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "arrow",
  "bigdecimal",
@@ -7351,7 +7364,7 @@ dependencies = [
  "datafusion-common",
  "datafusion-expr",
  "datafusion-functions-nested",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "log",
  "recursive",
  "regex",
@@ -7362,7 +7375,7 @@ dependencies = [
 [[package]]
 name = "datafusion-substrait"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=e9c2f4d85232c705faa002feeda6f91b14b8b2e6#e9c2f4d85232c705faa002feeda6f91b14b8b2e6"
+source = "git+https://github.com/spiceai/datafusion.git?rev=94cf16c4038eadd2452cd6f8bf383100b22ef8f8#94cf16c4038eadd2452cd6f8bf383100b22ef8f8"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -7517,7 +7530,7 @@ dependencies = [
  "chrono",
  "crc",
  "delta_kernel_derive",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "itertools 0.14.0",
  "object_store 0.13.2",
  "parquet",
@@ -8333,7 +8346,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8460,7 +8473,7 @@ dependencies = [
  "lebe",
  "miniz_oxide",
  "rayon-core",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "zune-inflate",
 ]
 
@@ -9295,7 +9308,7 @@ dependencies = [
  "log",
  "rustversion",
  "windows-link 0.1.3",
- "windows-result 0.4.1",
+ "windows-result 0.3.4",
 ]
 
 [[package]]
@@ -9419,7 +9432,7 @@ checksum = "0bf7f043f89559805f8c7cacc432749b2fa0d0a0a9ee46ce47164ed5ba7f126c"
 dependencies = [
  "fnv",
  "hashbrown 0.16.1",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "stable_deref_trait",
 ]
 
@@ -9515,7 +9528,7 @@ dependencies = [
  "portable-atomic",
  "quanta",
  "rand 0.9.4",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "spinning_top",
  "web-time",
 ]
@@ -9671,7 +9684,7 @@ dependencies = [
  "futures-sink",
  "futures-util",
  "http 0.2.12",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "slab",
  "tokio",
  "tokio-util",
@@ -9690,7 +9703,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "http 1.4.1",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "slab",
  "tokio",
  "tokio-util",
@@ -9954,9 +9967,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-net"
-version = "0.26.2"
+version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "084e7bd6a377435d568f652153e571b50970d7ccc1d1eeec0519f834632287e1"
+checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
 dependencies = [
  "async-trait",
  "cfg-if",
@@ -9978,9 +9991,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-proto"
-version = "0.26.2"
+version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e2da0694c15b44c6f68a6b05e0233617008c54080e31d6eb848d858a9c5b38d"
+checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
 dependencies = [
  "data-encoding",
  "idna",
@@ -9998,9 +10011,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-resolver"
-version = "0.26.2"
+version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e4f9f4603319422d482738f3f6fe5aac03157fdbfed1cd85a3ff45adb09072f"
+checksum = "e847eb9a1b4e6bd038c2ff9400aff8ba02b450baa7f691bc56359c9af0418145"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -10015,8 +10028,8 @@ dependencies = [
  "parking_lot",
  "rand 0.10.4",
  "resolv-conf",
- "smallvec 1.15.1",
- "system-configuration 0.7.0",
+ "smallvec 1.16.6",
+ "system-configuration 0.8.0",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -10373,7 +10386,7 @@ dependencies = [
  "httpdate",
  "itoa",
  "pin-project-lite",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "tokio",
  "want",
 ]
@@ -10470,7 +10483,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.4",
  "system-configuration 0.7.0",
  "tokio",
  "tower-service",
@@ -10520,7 +10533,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=9aaad84db93327729964c647345a91da0d1d5943#9aaad84db93327729964c647345a91da0d1d5943"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=e346482a8afec23659874ad51d110332e51facda#e346482a8afec23659874ad51d110332e51facda"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -10579,7 +10592,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-glue"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=9aaad84db93327729964c647345a91da0d1d5943#9aaad84db93327729964c647345a91da0d1d5943"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=e346482a8afec23659874ad51d110332e51facda#e346482a8afec23659874ad51d110332e51facda"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10594,7 +10607,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=9aaad84db93327729964c647345a91da0d1d5943#9aaad84db93327729964c647345a91da0d1d5943"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=e346482a8afec23659874ad51d110332e51facda#e346482a8afec23659874ad51d110332e51facda"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -10617,7 +10630,7 @@ dependencies = [
 [[package]]
 name = "iceberg-datafusion"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=9aaad84db93327729964c647345a91da0d1d5943#9aaad84db93327729964c647345a91da0d1d5943"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=e346482a8afec23659874ad51d110332e51facda#e346482a8afec23659874ad51d110332e51facda"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10633,7 +10646,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=9aaad84db93327729964c647345a91da0d1d5943#9aaad84db93327729964c647345a91da0d1d5943"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=e346482a8afec23659874ad51d110332e51facda#e346482a8afec23659874ad51d110332e51facda"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10643,7 +10656,7 @@ dependencies = [
 [[package]]
 name = "iceberg-storage-opendal"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=9aaad84db93327729964c647345a91da0d1d5943#9aaad84db93327729964c647345a91da0d1d5943"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=e346482a8afec23659874ad51d110332e51facda#e346482a8afec23659874ad51d110332e51facda"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10662,7 +10675,7 @@ dependencies = [
 [[package]]
 name = "iceberg_test_utils"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=9aaad84db93327729964c647345a91da0d1d5943#9aaad84db93327729964c647345a91da0d1d5943"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=e346482a8afec23659874ad51d110332e51facda#e346482a8afec23659874ad51d110332e51facda"
 dependencies = [
  "iceberg",
  "tracing-subscriber",
@@ -10705,7 +10718,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "zerovec",
 ]
 
@@ -10775,7 +10788,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "utf8_iter",
 ]
 
@@ -10953,9 +10966,9 @@ dependencies = [
 
 [[package]]
 name = "indexmap"
-version = "2.14.0"
+version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d466e9454f08e4a911e14806c24e16fba1b4c121d1ea474396f396069cf949d9"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.1",
@@ -11120,7 +11133,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -11226,7 +11239,7 @@ dependencies = [
  "num-bigint 0.4.8",
  "num-traits",
  "pyo3",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -11441,7 +11454,7 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ee7893dab2e44ae5f9d0173f26ff4aa327c10b01b06a72b52dd9405b628640d"
 dependencies = [
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
 ]
 
 [[package]]
@@ -11946,7 +11959,7 @@ checksum = "5baa07a0af9806dc6b051fbaf665362314415c4eaa9471acc47de3a6113b9479"
 dependencies = [
  "anyhow",
  "derivre",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "regex-syntax",
  "serde",
  "serde_json",
@@ -11987,7 +12000,7 @@ dependencies = [
  "http-egress",
  "http-retry",
  "huggingface-hub",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "insta",
  "itertools 0.14.0",
  "jsonpath-rust",
@@ -12038,7 +12051,7 @@ dependencies = [
  "async-trait",
  "either",
  "futures",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "llama-cpp",
  "llms",
  "mistralrs-core",
@@ -12141,7 +12154,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "getrandom 0.4.2",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "itoa",
  "jiff",
  "log",
@@ -12174,7 +12187,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.2",
  "image 0.25.10",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "itoa",
  "jiff",
  "log",
@@ -12660,7 +12673,7 @@ version = "2.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2929e494b2280e1e18959bb2e121da03347ae896896fdfaceaab43c88a02803f"
 dependencies = [
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "memo-map",
  "serde",
  "serde_json",
@@ -12728,7 +12741,7 @@ dependencies = [
  "either",
  "futures",
  "image 0.25.10",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "mistralrs-core",
  "mistralrs-macros",
  "rand 0.9.4",
@@ -12810,7 +12823,7 @@ dependencies = [
  "html2text",
  "http 1.4.1",
  "image 0.25.10",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "indicatif 0.18.4",
  "interprocess",
  "itertools 0.14.0",
@@ -12967,7 +12980,7 @@ dependencies = [
  "futures",
  "half",
  "hf-hub",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "indicatif 0.18.4",
  "lazy_static",
  "libc",
@@ -13083,7 +13096,7 @@ dependencies = [
  "futures-util",
  "parking_lot",
  "portable-atomic",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "tagptr",
  "uuid 1.23.2",
 ]
@@ -13408,7 +13421,7 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77a5d83df9f36fe23f0c3648c6bbb8b0298bb5f1939c8f2704431371f4b84d43"
 dependencies = [
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -13623,7 +13636,7 @@ dependencies = [
  "num-iter",
  "num-traits",
  "rand 0.8.6",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "zeroize",
 ]
 
@@ -14058,7 +14071,7 @@ checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
 dependencies = [
  "crc32fast",
  "hashbrown 0.17.1",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "memchr",
 ]
 
@@ -14910,22 +14923,32 @@ name = "otlp-logs-bench"
 version = "2.5.0-unstable"
 dependencies = [
  "anyhow",
+ "arrow",
  "axum",
  "bytes",
+ "cayenne",
  "chrono",
  "clap",
  "cpu-budget",
+ "datafusion",
  "futures",
+ "hex",
  "http 1.4.1",
+ "object_store 0.13.2",
  "opentelemetry-proto 0.32.0",
  "prost 0.14.3",
  "rand 0.10.4",
+ "regex",
  "reqwest 0.13.4",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tonic",
+ "url",
+ "zip",
+ "zstd 0.13.6",
 ]
 
 [[package]]
@@ -15058,7 +15081,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "windows-link 0.2.1",
 ]
 
@@ -15106,7 +15129,7 @@ dependencies = [
  "arrow-schema",
  "chrono",
  "half",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "num-traits",
  "simdutf8",
  "uuid 1.23.2",
@@ -15122,7 +15145,7 @@ dependencies = [
  "arrow-schema",
  "chrono",
  "half",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "parquet-variant",
  "parquet-variant-json",
  "serde_json",
@@ -15421,7 +15444,7 @@ checksum = "8701b58ea97060d5e5b155d383a69952a60943f0e6dfe30b04c287beb0b27455"
 dependencies = [
  "fixedbitset",
  "hashbrown 0.15.5",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "serde",
 ]
 
@@ -15719,8 +15742,11 @@ dependencies = [
 name = "podswatcher"
 version = "2.5.0-unstable"
 dependencies = [
+ "kqueue",
+ "libc",
  "notify",
  "parking_lot",
+ "snafu",
  "spicepod",
  "tempfile",
  "tokio",
@@ -15942,13 +15968,15 @@ dependencies = [
 
 [[package]]
 name = "prefix-trie"
-version = "0.8.4"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cf6e3177f0684016a5c209b00882e15f8bdd3f3bb48f0491df10cd102d0c6e7"
+checksum = "77fe9ec8fb906114b52bc2e9aa142ac11817d0fcd33a32fb2feb94d823ad9a4d"
 dependencies = [
+ "array-const-fn-init",
  "either",
  "ipnet",
  "num-traits",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -16063,7 +16091,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e3f4237d0e4741eb50bc5584db701f1299c85fa31ff0274dd6445e79dc42d12"
 dependencies = [
  "futures",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "nix 0.31.3",
  "tokio",
  "tracing",
@@ -16493,7 +16521,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.2",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.4",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -16532,9 +16560,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.4",
  "tracing",
- "windows-sys 0.60.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -17108,7 +17136,7 @@ dependencies = [
  "log",
  "rustc-hash 2.1.2",
  "serde",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -17615,7 +17643,7 @@ dependencies = [
  "http 1.4.1",
  "http-body 1.0.1",
  "http-body-util",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "libc",
  "pastey 0.2.3",
  "pin-project-lite",
@@ -17888,7 +17916,7 @@ dependencies = [
  "iceberg-catalog-rest",
  "iceberg-datafusion",
  "iceberg-storage-opendal",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "insta",
  "itertools 0.14.0",
  "jsonpath-rust",
@@ -18835,6 +18863,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "util",
 ]
 
 [[package]]
@@ -18923,7 +18952,7 @@ dependencies = [
  "base64 0.22.1",
  "dotenv 2.5.0-unstable",
  "futures",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "keyring",
  "logos",
  "parking_lot",
@@ -19176,7 +19205,7 @@ dependencies = [
  "fallible-streaming-iterator",
  "hashlink 0.12.0",
  "libsqlite3-sys",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "sqlite-wasm-rs",
 ]
 
@@ -19311,7 +19340,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -19379,7 +19408,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -19712,7 +19741,7 @@ dependencies = [
  "rand 0.9.4",
  "rand_pcg 0.9.0",
  "scylla-cql",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "socket2 0.5.10",
  "thiserror 2.0.18",
  "tokio",
@@ -19908,7 +19937,7 @@ dependencies = [
  "precomputed-hash",
  "rustc-hash 2.1.2",
  "servo_arc",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -20036,7 +20065,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2f2d7ff8a2140333718bb329f5c40fc5f0865b84c426183ce14c97d2ab8154f"
 dependencies = [
  "form_urlencoded",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "itoa",
  "ryu",
  "serde_core",
@@ -20044,11 +20073,12 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
- "indexmap 2.14.0",
+ "foldhash 0.2.0",
+ "indexmap 2.15.0",
  "itoa",
  "memchr",
  "serde",
@@ -20131,7 +20161,7 @@ dependencies = [
  "chrono",
  "hex",
  "indexmap 1.9.3",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "schemars 0.9.0",
  "schemars 1.2.1",
  "serde_core",
@@ -20158,7 +20188,7 @@ version = "0.9.34+deprecated"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
 dependencies = [
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "itoa",
  "ryu",
  "serde",
@@ -20485,9 +20515,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.15.1"
+version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 dependencies = [
  "serde",
 ]
@@ -20645,7 +20675,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -20727,6 +20757,7 @@ dependencies = [
  "futures",
  "http 1.4.1",
  "humantime",
+ "indexmap 2.15.0",
  "insta",
  "keyring",
  "libc",
@@ -21010,6 +21041,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "snafu",
+ "sqlparser",
  "subtle",
  "tempfile",
  "tokio",
@@ -21105,7 +21137,7 @@ dependencies = [
  "futures",
  "hex",
  "humantime",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "md-5 0.10.6",
  "nix 0.30.1",
  "parking_lot",
@@ -21119,6 +21151,7 @@ dependencies = [
  "serde_json",
  "sqllogictest",
  "sqlparser",
+ "tempfile",
  "tokio",
  "tonic",
  "yaml",
@@ -21323,7 +21356,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -21541,7 +21574,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e620ff4d5c02fd6f7752931aa74b16a26af66a63022cc1ad412c77edbe0bab47"
 dependencies = [
  "heck 0.5.0",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "pbjson 0.8.0",
  "pbjson-build",
  "pbjson-types",
@@ -21873,6 +21906,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "system-configuration"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
+dependencies = [
+ "bitflags 2.13.0",
+ "core-foundation 0.10.1",
+ "system-configuration-sys 0.6.0",
+]
+
+[[package]]
 name = "system-configuration-sys"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -21968,7 +22012,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sketches-ddsketch",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "tantivy-bitpacker",
  "tantivy-columnar",
  "tantivy-common",
@@ -22145,7 +22189,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -22420,7 +22464,7 @@ dependencies = [
  "ahash 0.8.12",
  "auto_enums",
  "either",
- "hashbrown 0.17.1",
+ "hashbrown 0.15.5",
  "itertools 0.13.0",
  "once_cell",
  "pulldown-cmark 0.12.2",
@@ -22970,7 +23014,7 @@ version = "0.9.12+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf92845e79fc2e2def6a5d828f0801e29a2f8acc037becc5ab08595c7d5e9863"
 dependencies = [
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "serde_core",
  "serde_spanned",
  "toml_datetime 0.7.5+spec-1.1.0",
@@ -22985,7 +23029,7 @@ version = "1.1.2+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81f3d15e84cbcd896376e6730314d59fb5a87f31e4b038454184435cd57defee"
 dependencies = [
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "serde_core",
  "serde_spanned",
  "toml_datetime 1.1.1+spec-1.1.0",
@@ -23018,7 +23062,7 @@ version = "0.25.12+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2153edc6955a6c354fad8f5efd38b6a8769bdccf9fe50f8e1329f81b0baa5d7"
 dependencies = [
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "toml_datetime 1.1.1+spec-1.1.0",
  "toml_parser",
  "winnow 1.0.3",
@@ -23173,7 +23217,7 @@ checksum = "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4"
 dependencies = [
  "futures-core",
  "futures-util",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "pin-project-lite",
  "slab",
  "sync_wrapper 1.0.2",
@@ -23348,7 +23392,7 @@ checksum = "adbc64cba7137545b8044cb1fe9814f7aacf3c6b5f9b45be8bb5db538befdb26"
 dependencies = [
  "js-sys",
  "opentelemetry 0.32.0",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "tracing",
  "tracing-core",
  "tracing-log",
@@ -23367,7 +23411,7 @@ dependencies = [
  "once_cell",
  "regex-automata",
  "sharded-slab",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "thread_local",
  "tracing",
  "tracing-core",
@@ -23778,7 +23822,7 @@ version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43f613e4fa046e69818dd287fdc4bc78175ff20331479dab6e1b0f98d57062de"
 dependencies = [
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -24008,7 +24052,7 @@ version = "5.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bde15df68e80b16c7d16b9616e80770ad158988daa56a27dccd1e55558b0160"
 dependencies = [
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "serde",
  "serde_json",
  "utoipa-gen 5.5.0",
@@ -24020,7 +24064,7 @@ version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8765fe27aeff71012a3f90fa474cf1df863a7d0dd81ed25de4e63fff2544994f"
 dependencies = [
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "serde",
  "serde_json",
  "utoipa-gen 6.0.1",
@@ -24185,7 +24229,7 @@ version = "0.0.0-2026-11-01-0251"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36b7a87f62a49719385cad07ad58ad9d17af29642dd331a5cdc25eba2423b716"
 dependencies = [
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "proc-macro2",
  "quote",
  "verus_syn",
@@ -24296,7 +24340,7 @@ dependencies = [
  "regex-syntax",
  "rustc-hash 2.1.2",
  "simdutf8",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "static_assertions",
  "tracing",
  "vortex-array-macros",
@@ -24451,6 +24495,7 @@ dependencies = [
  "futures",
  "insta",
  "itertools 0.14.0",
+ "libc",
  "moka",
  "object_store 0.13.2",
  "opentelemetry 0.32.0",
@@ -24492,7 +24537,7 @@ source = "git+https://github.com/spiceai/vortex.git?rev=e9959de8e0e8c39f04f4dcd9
 dependencies = [
  "num-traits",
  "prost 0.14.3",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -24705,7 +24750,7 @@ dependencies = [
  "roaring",
  "rustc-hash 2.1.2",
  "sketches-ddsketch",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "termtree 1.0.0",
  "tokio",
  "tracing",
@@ -24820,7 +24865,7 @@ source = "git+https://github.com/spiceai/vortex.git?rev=e9959de8e0e8c39f04f4dcd9
 dependencies = [
  "num-traits",
  "prost 0.14.3",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
@@ -25130,7 +25175,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb0e353e6a2fbdc176932bbaab493762eb1255a7900fe0fea1a2f96c296cc909"
 dependencies = [
  "anyhow",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "wasm-encoder 0.244.0",
  "wasmparser 0.244.0",
 ]
@@ -25169,7 +25214,7 @@ checksum = "47b807c72e1bac69382b3a6fb3dbe8ea4c0ed87ff5629b8685ae6b9a611028fe"
 dependencies = [
  "bitflags 2.13.0",
  "hashbrown 0.15.5",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "semver",
 ]
 
@@ -25180,7 +25225,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "437970b35b1a85cfde9c74b2398352d8d653f3bd8e3a3db0c063ea8f5b4b36ff"
 dependencies = [
  "bitflags 2.13.0",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "semver",
 ]
 
@@ -25192,7 +25237,7 @@ checksum = "c5ff8685b587722894b6f25958fc608d315b93b8d23647bfb567664e7006d757"
 dependencies = [
  "bitflags 2.13.0",
  "hashbrown 0.17.1",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "semver",
  "serde",
 ]
@@ -25231,7 +25276,7 @@ dependencies = [
  "rustix 1.1.4",
  "serde",
  "serde_derive",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "target-lexicon",
  "wasmparser 0.254.2",
  "wasmtime-environ",
@@ -25258,7 +25303,7 @@ dependencies = [
  "cranelift-entity",
  "gimli",
  "hashbrown 0.17.1",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "log",
  "object 0.39.1",
  "postcard",
@@ -25267,7 +25312,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "sha2 0.10.9",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "target-lexicon",
  "wasm-encoder 0.254.2",
  "wasmparser 0.254.2",
@@ -25309,7 +25354,7 @@ dependencies = [
  "log",
  "object 0.39.1",
  "pulley-interpreter",
- "smallvec 1.15.1",
+ "smallvec 1.16.6",
  "target-lexicon",
  "thiserror 2.0.18",
  "wasmparser 0.254.2",
@@ -26144,7 +26189,7 @@ checksum = "b7c566e0f4b284dd6561c786d9cb0142da491f46a9fbed79ea69cdad5db17f21"
 dependencies = [
  "anyhow",
  "heck 0.5.0",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "prettyplease",
  "syn 2.0.117",
  "wasm-metadata",
@@ -26175,7 +26220,7 @@ checksum = "9d66ea20e9553b30172b5e831994e35fbde2d165325bec84fc43dbf6f4eb9cb2"
 dependencies = [
  "anyhow",
  "bitflags 2.13.0",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "log",
  "serde",
  "serde_derive",
@@ -26194,7 +26239,7 @@ checksum = "ecc8ac4bc1dc3381b7f59c34f00b67e18f910c2c0f50015669dde7def656a736"
 dependencies = [
  "anyhow",
  "id-arena",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "log",
  "semver",
  "serde",
@@ -26396,7 +26441,7 @@ checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
 name = "yaml"
 version = "2.5.0-unstable"
 dependencies = [
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "serde",
  "yaml-rust2",
 ]
@@ -26574,7 +26619,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.2",
  "hmac 0.13.0",
- "indexmap 2.14.0",
+ "indexmap 2.15.0",
  "lzma-rust2",
  "memchr",
  "nix 0.31.3",

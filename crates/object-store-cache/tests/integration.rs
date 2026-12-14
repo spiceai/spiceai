@@ -28,6 +28,7 @@ mod eviction;
 
 mod mutations;
 
+mod read_bytes;
 mod read_path;
 mod streaming;
 

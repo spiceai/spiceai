@@ -1928,4 +1928,195 @@ mod tests {
         );
         Ok(())
     }
+
+    // ─── Credentials of the source scan ──────────────────────────────
+
+    /// The bearer token [`BearerRecordingService`] issues from `Handshake`.
+    const PUSHDOWN_TOKEN: &str = "pushdown-token";
+
+    type BoxedStream<T> =
+        futures::stream::BoxStream<'static, std::result::Result<T, tonic::Status>>;
+
+    /// A Flight server that issues [`PUSHDOWN_TOKEN`] from `Handshake` and records the
+    /// `authorization` header of each `GetFlightInfo` call, which it answers with an error.
+    #[derive(Clone, Default)]
+    struct BearerRecordingService {
+        seen: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    #[tonic::async_trait]
+    impl arrow_flight::flight_service_server::FlightService for BearerRecordingService {
+        type HandshakeStream = BoxedStream<arrow_flight::HandshakeResponse>;
+        type ListFlightsStream = BoxedStream<arrow_flight::FlightInfo>;
+        type DoGetStream = BoxedStream<arrow_flight::FlightData>;
+        type DoPutStream = BoxedStream<arrow_flight::PutResult>;
+        type DoExchangeStream = BoxedStream<arrow_flight::FlightData>;
+        type DoActionStream = BoxedStream<arrow_flight::Result>;
+        type ListActionsStream = BoxedStream<arrow_flight::ActionType>;
+
+        async fn handshake(
+            &self,
+            _request: tonic::Request<tonic::Streaming<arrow_flight::HandshakeRequest>>,
+        ) -> std::result::Result<tonic::Response<Self::HandshakeStream>, tonic::Status> {
+            let stream: Self::HandshakeStream = Box::pin(futures::stream::empty());
+            let mut response = tonic::Response::new(stream);
+            response.metadata_mut().insert(
+                "authorization",
+                format!("Bearer {PUSHDOWN_TOKEN}")
+                    .parse()
+                    .expect("header should parse"),
+            );
+            Ok(response)
+        }
+
+        async fn list_flights(
+            &self,
+            _request: tonic::Request<arrow_flight::Criteria>,
+        ) -> std::result::Result<tonic::Response<Self::ListFlightsStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("list_flights"))
+        }
+
+        async fn get_flight_info(
+            &self,
+            request: tonic::Request<arrow_flight::FlightDescriptor>,
+        ) -> std::result::Result<tonic::Response<arrow_flight::FlightInfo>, tonic::Status> {
+            let bearer = request
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            self.seen
+                .lock()
+                .expect("lock should not be poisoned")
+                .push(bearer);
+            Err(tonic::Status::unimplemented("get_flight_info"))
+        }
+
+        async fn poll_flight_info(
+            &self,
+            _request: tonic::Request<arrow_flight::FlightDescriptor>,
+        ) -> std::result::Result<tonic::Response<arrow_flight::PollInfo>, tonic::Status> {
+            Err(tonic::Status::unimplemented("poll_flight_info"))
+        }
+
+        async fn get_schema(
+            &self,
+            _request: tonic::Request<arrow_flight::FlightDescriptor>,
+        ) -> std::result::Result<tonic::Response<arrow_flight::SchemaResult>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("get_schema"))
+        }
+
+        async fn do_get(
+            &self,
+            _request: tonic::Request<arrow_flight::Ticket>,
+        ) -> std::result::Result<tonic::Response<Self::DoGetStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("do_get"))
+        }
+
+        async fn do_put(
+            &self,
+            _request: tonic::Request<tonic::Streaming<arrow_flight::FlightData>>,
+        ) -> std::result::Result<tonic::Response<Self::DoPutStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("do_put"))
+        }
+
+        async fn do_exchange(
+            &self,
+            _request: tonic::Request<tonic::Streaming<arrow_flight::FlightData>>,
+        ) -> std::result::Result<tonic::Response<Self::DoExchangeStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("do_exchange"))
+        }
+
+        async fn do_action(
+            &self,
+            _request: tonic::Request<arrow_flight::Action>,
+        ) -> std::result::Result<tonic::Response<Self::DoActionStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("do_action"))
+        }
+
+        async fn list_actions(
+            &self,
+            _request: tonic::Request<arrow_flight::Empty>,
+        ) -> std::result::Result<tonic::Response<Self::ListActionsStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("list_actions"))
+        }
+    }
+
+    fn find_pushdown(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+        if plan.is::<PartialAggregationFlightSqlExec>() {
+            return Some(Arc::clone(plan));
+        }
+        plan.children().into_iter().find_map(find_pushdown)
+    }
+
+    /// The partial aggregate pushed into a scan of a Flight SQL server that requires a login
+    /// sends the scan's bearer token, as the scan itself would.
+    #[tokio::test]
+    async fn pushed_down_partial_aggregate_sends_the_scans_bearer_token() -> Result<()> {
+        let service = BearerRecordingService::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener should bind");
+        let addr = listener.local_addr().expect("listener should have addr");
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(
+                    arrow_flight::flight_service_server::FlightServiceServer::new(service.clone()),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .expect("channel should parse")
+            .connect()
+            .await
+            .expect("channel should connect");
+        let client = FlightSqlServiceClient::new(flight_client::cookie::CookieService::new(
+            channel,
+            Arc::new(CookieStore::new()),
+        ));
+        let auth = Arc::new(
+            data_components::flightsql::auth::FlightSqlAuth::login(
+                &client,
+                "user",
+                secrecy::SecretString::from("password"),
+            )
+            .await
+            .expect("login should succeed"),
+        );
+
+        let schema = lineitem_schema();
+        let scan: Arc<dyn ExecutionPlan> = Arc::new(
+            FlightSqlExec::new(
+                None,
+                &schema,
+                &TableReference::parse_str("lineitem"),
+                client,
+                &[],
+                None,
+                Arc::new(CookieStore::new()),
+            )?
+            .with_auth(auth),
+        );
+        let count_expr = AggregateExprBuilder::new(
+            count_udaf(),
+            vec![Arc::new(Literal::new(ScalarValue::Int64(Some(1))))],
+        )
+        .schema(Arc::clone(&schema))
+        .alias("count(*)")
+        .build()?;
+        let plan = partial_aggregate(scan, &[(3, "l_returnflag")], vec![Arc::new(count_expr)])?;
+        let pushdown = find_pushdown(&optimize(plan)?)
+            .expect("the partial aggregate should be pushed into the scan");
+
+        // The server answers no query; only the header it was sent matters here.
+        let _ = collect(pushdown, Arc::new(TaskContext::default())).await;
+        assert_eq!(
+            *service.seen.lock().expect("lock should not be poisoned"),
+            vec![Some(format!("Bearer {PUSHDOWN_TOKEN}"))]
+        );
+
+        server.abort();
+        Ok(())
+    }
 }

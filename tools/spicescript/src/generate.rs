@@ -124,6 +124,23 @@ pub enum Dialect {
     ClickHouse,
 }
 
+impl Dialect {
+    /// `name` as a quoted identifier: backticks for `MySQL` and `ClickHouse`,
+    /// double quotes otherwise, with an embedded quote doubled. Quoting keeps
+    /// mixed-case names from being folded to lowercase.
+    pub fn quote(self, name: &str) -> String {
+        let q = if self == Self::Postgres { '"' } else { '`' };
+        let doubled = format!("{q}{q}");
+        format!("{q}{}{q}", name.replace(q, &doubled))
+    }
+
+    /// A comma-separated, quoted column list.
+    pub fn quote_all<S: AsRef<str>>(self, names: &[S]) -> String {
+        let quoted: Vec<String> = names.iter().map(|n| self.quote(n.as_ref())).collect();
+        quoted.join(", ")
+    }
+}
+
 impl ColumnKind {
     /// The `ClickHouse` type: full-range dates and microsecond timestamps.
     fn clickhouse_type(&self) -> String {
@@ -232,13 +249,16 @@ pub fn create_table(spec: &TableSpec, dialect: Dialect) -> String {
             .map(|c| {
                 let t = c.spec.kind.clickhouse_type();
                 if c.spec.nulls > 0.0 {
-                    format!("{} Nullable({t})", c.name)
+                    format!("{} Nullable({t})", dialect.quote(&c.name))
                 } else {
-                    format!("{} {t}", c.name)
+                    format!("{} {t}", dialect.quote(&c.name))
                 }
             })
             .collect();
-        let order = spec.primary_key.as_deref().unwrap_or("tuple()");
+        let order = spec
+            .primary_key
+            .as_deref()
+            .map_or_else(|| "tuple()".to_string(), |k| dialect.quote(k));
         return format!(
             "CREATE TABLE {} ({}) ENGINE = MergeTree ORDER BY ({order})",
             spec.table,
@@ -248,10 +268,16 @@ pub fn create_table(spec: &TableSpec, dialect: Dialect) -> String {
     let mut columns: Vec<String> = spec
         .columns
         .iter()
-        .map(|c| format!("{} {}", c.name, c.spec.kind.sql_type(dialect)))
+        .map(|c| {
+            format!(
+                "{} {}",
+                dialect.quote(&c.name),
+                c.spec.kind.sql_type(dialect)
+            )
+        })
         .collect();
     if let Some(pk) = &spec.primary_key {
-        columns.push(format!("PRIMARY KEY ({pk})"));
+        columns.push(format!("PRIMARY KEY ({})", dialect.quote(pk)));
     }
     format!("CREATE TABLE {} ({})", spec.table, columns.join(", "))
 }
@@ -470,7 +496,19 @@ mod tests {
         );
         assert_eq!(
             create_table(&s, Dialect::Mysql),
-            "CREATE TABLE t (id BIGINT, d DATE, ts DATETIME(6), m DECIMAL(18, 3), PRIMARY KEY (id))"
+            "CREATE TABLE t (`id` BIGINT, `d` DATE, `ts` DATETIME(6), `m` DECIMAL(18, 3), PRIMARY KEY (`id`))"
         );
+        assert_eq!(
+            create_table(&s, Dialect::Postgres),
+            "CREATE TABLE t (\"id\" BIGINT, \"d\" DATE, \"ts\" TIMESTAMP, \"m\" DECIMAL(18, 3), PRIMARY KEY (\"id\"))"
+        );
+    }
+
+    #[test]
+    fn quotes_mixed_case_names_and_doubles_embedded_quotes() {
+        assert_eq!(Dialect::Postgres.quote("OrderId"), "\"OrderId\"");
+        assert_eq!(Dialect::Postgres.quote("a\"b"), "\"a\"\"b\"");
+        assert_eq!(Dialect::Mysql.quote("a`b"), "`a``b`");
+        assert_eq!(Dialect::ClickHouse.quote_all(&["A", "b"]), "`A`, `b`");
     }
 }

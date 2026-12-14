@@ -3764,9 +3764,22 @@ impl ExecutionPlan for HttpExec {
                         }
 
                         let num_rows = content_rows.len();
+                        // `pagination_query_params` adds to every page's query, the first one
+                        // too. A page that kept every parameter of the query the scan asked for
+                        // carries that query, which a `request_query` filter compares against.
+                        let row_query =
+                            match (state.query.as_deref(), state.last_page_query.as_deref()) {
+                                (Some(asked), Some(page))
+                                    if config.query_params.is_some()
+                                        && query_keeps_params(page, asked) =>
+                                {
+                                    Some(asked)
+                                }
+                                (_, page) => page,
+                            };
                         let batch = exec.create_batch_from_rows(
                             state.last_page_path.as_deref(),
-                            state.last_page_query.as_deref(),
+                            row_query,
                             state.body.as_deref(),
                             state.request_headers.as_deref(),
                             &content_rows,
@@ -4259,6 +4272,12 @@ fn expand_query_params_template(
         .replace("{offset}", &offset.to_string())
         .replace("{limit}", &page_size.to_string())
         .replace("{page}", &page.to_string()))
+}
+
+/// Whether `query` has every parameter of `params`, each with the same value.
+fn query_keeps_params(query: &str, params: &str) -> bool {
+    let pairs: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    url::form_urlencoded::parse(params.as_bytes()).all(|pair| pairs.contains(&pair))
 }
 
 /// Merge base + partition queries, then override with additional query params.
@@ -9824,6 +9843,93 @@ mod tests {
             request_count.load(Ordering::SeqCst) > DEFAULT_PAGINATION_MAX_PAGES,
             "execution should request pages beyond the old safety limit"
         );
+    }
+
+    /// With `pagination_query_params`, every page's rows carry the `request_query` the
+    /// query filtered on, not the page's own query string, so the filter `DataFusion`
+    /// applies again keeps them.
+    #[tokio::test]
+    async fn test_query_param_pagination_rows_keep_the_request_query_filter_value() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::prelude::SessionContext;
+
+        let (base_url, _) = start_query_param_pagination_server(3).await;
+        let provider = HttpTableProvider::new(base_url, Client::new(), "json".to_string(), false)
+            .enable_query_filters(1024)
+            .with_pagination(PaginationConfig {
+                query_params: Some("offset={offset}&limit={limit}".to_string()),
+                page_size: Some(1),
+                data_pointer: Some("/docs".to_string()),
+                max_pages: None,
+                use_link_header: false,
+                ..Default::default()
+            })
+            .expect("pagination config should be valid");
+
+        let ctx = SessionContext::new();
+        ctx.register_table("items", Arc::new(provider))
+            .expect("table should register");
+
+        let results = ctx
+            .sql("SELECT request_query FROM items WHERE request_query = 'region=west'")
+            .await
+            .expect("query should plan")
+            .collect()
+            .await
+            .expect("query should execute");
+
+        let request_queries: Vec<Option<&str>> = results
+            .iter()
+            .flat_map(|batch| batch.column(0).as_string::<i32>().iter())
+            .collect();
+        assert_eq!(request_queries, vec![Some("region=west"); 3]);
+    }
+
+    /// With `pagination_query_params`, a `request_query` filter that names a page's own
+    /// pagination parameters returns only that page's rows.
+    #[tokio::test]
+    async fn test_query_param_pagination_filter_on_a_page_query_returns_only_that_page() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::prelude::SessionContext;
+
+        let (base_url, _) = start_query_param_pagination_server(3).await;
+        let provider = HttpTableProvider::new(base_url, Client::new(), "json".to_string(), false)
+            .enable_query_filters(1024)
+            .with_pagination(PaginationConfig {
+                query_params: Some("offset={offset}&limit={limit}".to_string()),
+                page_size: Some(1),
+                data_pointer: Some("/docs".to_string()),
+                max_pages: None,
+                use_link_header: false,
+                ..Default::default()
+            })
+            .expect("pagination config should be valid");
+
+        let ctx = SessionContext::new();
+        ctx.register_table("items", Arc::new(provider))
+            .expect("table should register");
+
+        let results = ctx
+            .sql(
+                "SELECT request_query, content FROM items WHERE request_query = 'offset=1&limit=1'",
+            )
+            .await
+            .expect("query should plan")
+            .collect()
+            .await
+            .expect("query should execute");
+
+        let rows: Vec<(Option<&str>, Option<&str>)> = results
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_string::<i32>()
+                    .iter()
+                    .zip(batch.column(1).as_string::<i32>().iter())
+            })
+            .collect();
+        assert_eq!(rows, vec![(Some("offset=1&limit=1"), Some(r#"{"id":1}"#))]);
     }
 
     /// Serve `status` with `body` on every request, counting them, and return the URL to
