@@ -96,8 +96,7 @@ serviceAccount:
   #   eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/my-spice-role
   #   iam.gke.io/gcp-service-account: my-sa@my-project.iam.gserviceaccount.com
 
-# Resource requests and limits.
-# An `ephemeral-storage` limit lets Spice size the Cayenne warm tier to half of it.
+# Resource requests and limits
 # resources:
 #   limits:
 #     cpu: 1000m
@@ -173,7 +172,6 @@ startupProbe:
 # Use a StatefulSet with a PVC for the data volume
 stateful:
   enabled: false
-  # To keep the Cayenne warm tier on the volume, set `runtime.params.cayenne_warm_tier_path` in the spicepod to a folder on it, for example `/data/warm`.
   # Storage class for the volume claim template
   storageClass: 'standard'
   # Size of each PV in the StatefulSet
