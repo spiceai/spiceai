@@ -557,12 +557,13 @@ message PublishRequest {
         // record: files, sizes, statistics, partition keys, slice and batch
         // number).
         bytes staged_files = 3;
+        // Rows to append to the dataset, as an Arrow IPC stream, for a
+        // dataset whose acceleration takes no staged batches (one with a
+        // primary key, for example). The publisher writes them as it writes
+        // its own appends, which commit together with the other writes
+        // waiting. Answered committed, refused or not the publisher.
+        bytes inline_rows = 4;
     }
-    // Kept for a variant of `change` that carries a small batch's rows
-    // inline (Arrow IPC), for the publisher to coalesce with other stagers'
-    // rows into one record.
-    reserved 4;
-    reserved "inline_rows";
     // Kept for a variant of `change` that replaces data files with others (a
     // compaction's result), which the publisher resolves against the changes
     // committed since the files were read.

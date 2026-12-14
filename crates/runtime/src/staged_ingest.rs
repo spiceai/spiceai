@@ -43,10 +43,22 @@ limitations under the License.
 //! have committed). A batch commits at most once whatever is resent: its
 //! slice and number are recorded with its files, so a resend after an unknown
 //! outcome is answered as already committed.
+//!
+//! A dataset whose acceleration takes no staged batches (one with a primary
+//! key, for example) has its rows sent to the publisher instead, as Arrow IPC
+//! ([`append_at`]), and the publisher writes them as it writes its own
+//! appends. Such an append has no slice: one whose outcome is unknown may
+//! have committed, and sending its rows again stores them twice unless the
+//! dataset's primary key drops them.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use arrow::array::RecordBatch;
+use arrow::datatypes::SchemaRef;
+use arrow::error::ArrowError;
+use arrow_ipc::reader::StreamReader;
+use arrow_ipc::writer::StreamWriter;
 use cache::Caching;
 use data_accelerator_api::{AcceleratedStore, PublishOutcome};
 use datafusion::common::TableReference;
@@ -67,6 +79,7 @@ use crate::accelerated::{
 use crate::cluster::ResolvedClusterConfig;
 use crate::config::Role;
 use crate::datafusion::{DataFusion, request_context_extension::get_current_datafusion};
+use crate::dataupdate::{DataUpdate, UpdateType};
 
 /// The RPC that sends a staged batch to its dataset's publisher.
 const RPC: &str = "Publish";
@@ -81,8 +94,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// past it the outcome is unknown.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// A staged batch's request or reply is its declaration, never its rows.
+/// A staged batch's request or reply is its declaration, never its rows; an
+/// inline append's rows go in requests of at most [`MAX_INLINE_ROWS_BYTES`].
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The most bytes of Arrow IPC one inline append request carries
+/// ([`append_at`]), well within [`MAX_MESSAGE_BYTES`].
+const MAX_INLINE_ROWS_BYTES: usize = 32 * 1024 * 1024;
 
 /// What the publisher did with a batch sent to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,8 +211,8 @@ enum StoreLookup {
 }
 
 /// `PublisherService`: commits the batches other instances staged for the
-/// datasets this instance publishes. Served on the internal port only, by
-/// [`serves_publisher`] instances.
+/// datasets this instance publishes, and appends the rows they send for them.
+/// Served on the internal port only, by [`serves_publisher`] instances.
 pub(crate) struct Publisher {
     df: Arc<DataFusion>,
     /// One permit per commit kept for the query runtime, up to
@@ -230,7 +248,7 @@ impl PublisherService for Publisher {
 }
 
 /// The largest request `PublisherService` reads: a staged batch's
-/// declaration, never its rows.
+/// declaration, or an inline append's rows.
 pub(crate) const PUBLISHER_MAX_DECODING_MESSAGE_SIZE: usize = MAX_MESSAGE_BYTES;
 
 /// The most commits of staged batches a publisher keeps for its query
@@ -262,11 +280,11 @@ fn queue_permits(bytes: usize) -> u32 {
 /// the time its sender waits for an answer ([`ANSWER_TIMEOUT`]).
 const PUBLISHER_QUEUE_WAIT: Duration = Duration::from_secs(30);
 
-/// Answer [`RPC`]: commit the staged batch the request carries on this
-/// instance, when it publishes the dataset. Only the internal port serves it,
-/// and only under the insecure opt-in. A status is an answer
-/// whose outcome the sender cannot tell, except the refusals of a request
-/// this instance cannot read.
+/// Answer [`RPC`]: commit the change the request carries on this instance (a
+/// staged batch, or an inline append's rows), when it publishes the dataset.
+/// Only the internal port serves it, and only under the insecure opt-in. A
+/// status is an answer whose outcome the sender cannot tell, except the
+/// refusals of a request this instance cannot read.
 pub(crate) async fn handle_commit(
     df: &Arc<DataFusion>,
     admission: &Arc<tokio::sync::Semaphore>,
@@ -279,12 +297,14 @@ pub(crate) async fn handle_commit(
             request.format
         )));
     }
-    let Some(Change::StagedFiles(batch)) = request.change else {
+    let Some(change) = request.change else {
         return Err(Status::invalid_argument(format!(
             "{RPC} request for dataset '{}' carries no batch this instance can commit; finish upgrading every instance",
             request.dataset
         )));
     };
+    let (Change::StagedFiles(bytes) | Change::InlineRows(bytes)) = &change;
+    let bytes = bytes.len();
     // Kept for the query runtime only while fewer than the bound are. Past
     // it the send waits its turn, starting nothing (its sender that stops
     // waiting leaves nothing behind), unless too many already wait or its
@@ -293,7 +313,7 @@ pub(crate) async fn handle_commit(
     let permit = if let Ok(permit) = Arc::clone(admission).try_acquire_owned() {
         permit
     } else {
-        let Ok(_queued) = queue.try_acquire_many(queue_permits(batch.len())) else {
+        let Ok(_queued) = queue.try_acquire_many(queue_permits(bytes)) else {
             return Err(publisher_busy(&request.dataset));
         };
         match tokio::time::timeout(PUBLISHER_QUEUE_WAIT, Arc::clone(admission).acquire_owned())
@@ -312,6 +332,10 @@ pub(crate) async fn handle_commit(
         let dataset = request.dataset.clone();
         async move {
             let _permit = permit;
+            let batch = match change {
+                Change::StagedFiles(batch) => batch,
+                Change::InlineRows(rows) => return append_inline_rows(&df, &dataset, &rows).await,
+            };
             match staging_store(&df, &dataset).await {
                 Ok(store) => {
                     let outcome = store
@@ -380,8 +404,8 @@ fn publisher_busy(dataset: &str) -> Status {
 }
 
 /// For end-to-end tests that lose the answer to a committed batch: the number
-/// of committed batches, counted from the first, whose reply is dropped. Not
-/// a setting.
+/// of committed batches or inline appends another instance sent, counted from
+/// the first, whose reply is dropped. Not a setting.
 const TEST_DROP_REPLIES_ENV: &str = "SPICE_TEST_STAGED_BATCH_DROP_REPLIES";
 
 static TEST_DROPPED_REPLIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -437,13 +461,169 @@ fn find_publisher(df: &DataFusion, dataset: &str) -> Result<Destination> {
     if id == util::instance_id::instance_id() {
         return Ok(Destination::Here);
     }
-    let tls = cluster_channel(&df.cluster_config, dataset, &id)?;
-    let Some(endpoint) = util::instance_id::endpoint_of(&id) else {
-        return Err(not_sent(format!(
-            "its writer '{id}' names no internal address other instances reach it at; it serves staged batches only as a server with `runtime.params.cayenne_vnext: enabled` and cluster mTLS or `--allow-insecure-connections`"
-        )));
-    };
+    let (endpoint, tls) = reach(df, dataset, &id)?;
     Ok(Destination::At { id, endpoint, tls })
+}
+
+/// The internal address of instance `id`, which writes `dataset`, and how
+/// this instance reaches it ([`cluster_channel`]).
+fn reach(
+    df: &DataFusion,
+    dataset: &str,
+    id: &str,
+) -> Result<(Arc<str>, Option<tonic::transport::ClientTlsConfig>)> {
+    let tls = cluster_channel(&df.cluster_config, dataset, id)?;
+    let Some(endpoint) = util::instance_id::endpoint_of(id) else {
+        return NotSentSnafu {
+            dataset,
+            cause: format!(
+                "its writer '{id}' names no internal address other instances reach it at; it serves staged batches only as a server with `runtime.params.cayenne_vnext: enabled` and cluster mTLS or `--allow-insecure-connections`"
+            ),
+        }
+        .fail();
+    };
+    Ok((endpoint, tls))
+}
+
+/// The instance that writes `dataset`, when this instance knows another one
+/// does: this instance takes no write to the dataset, so an append to it goes
+/// there ([`append_at`]). `None` when this instance writes it, alone or as
+/// its shared acceleration's writer, or when no writer is known.
+pub(crate) fn writer_elsewhere(df: &DataFusion, dataset: &str) -> Option<String> {
+    known_writer(df, dataset).filter(|id| id != util::instance_id::instance_id())
+}
+
+/// Append `batch`'s rows to `dataset` at instance `writer`, which writes it,
+/// over the cluster channel: the writer writes them as it writes its own
+/// appends. They go as Arrow IPC, in requests of at most
+/// [`MAX_INLINE_ROWS_BYTES`] sent one after another. Once any request has
+/// been sent, this instance forgets its cached reads of the dataset, as a
+/// direct write does, so a query here sees the rows. Returns the rows the
+/// writer committed.
+///
+/// # Errors
+///
+/// Why the rows are not all known to be stored: nothing was sent, the writer
+/// refused a request, or a request's outcome is unknown, so it may have
+/// committed. The requests before it committed.
+pub(crate) async fn append_at(
+    df: &DataFusion,
+    dataset: &str,
+    writer: &str,
+    batch: &RecordBatch,
+) -> std::result::Result<u64, String> {
+    let (endpoint, tls) = reach(df, dataset, writer).map_err(|error| error.to_string())?;
+    let requests = encode_inline_rows(batch, MAX_INLINE_ROWS_BYTES)
+        .map_err(|error| format!("its rows could not be encoded: {error}"))?;
+    let mut committed = 0;
+    let mut failure = None;
+    for rows in requests {
+        let sent = send_change_to(
+            dataset,
+            writer,
+            &endpoint,
+            tls.clone(),
+            Change::InlineRows(rows),
+        )
+        .await;
+        match sent {
+            Ok(Sent::Committed { rows }) => committed += rows,
+            Ok(Sent::Refused { reason }) => {
+                failure = Some(format!(
+                    "instance '{writer}', which writes it, refused the rows: {reason}"
+                ));
+            }
+            Ok(other) => {
+                failure = Some(format!(
+                    "instance '{writer}', which writes it, answered {other:?}"
+                ));
+            }
+            Err(Error::NotSent { cause, .. }) => {
+                failure = Some(format!("the rows were not sent: {cause}"));
+            }
+            Err(Error::OutcomeUnknown { cause, .. }) => {
+                failure = Some(format!("the rows may have been stored: {cause}"));
+            }
+            Err(error @ Error::ClusterChannelRequired { .. }) => {
+                failure = Some(error.to_string());
+            }
+        }
+        if failure.is_some() {
+            break;
+        }
+    }
+    forget_cached_reads(df, dataset).await;
+    failure.map_or(Ok(committed), Err)
+}
+
+/// `batch` as Arrow IPC streams of at most `max` bytes each, in row order: a
+/// batch whose stream would be larger is split by rows, and a single row
+/// larger than `max` goes alone.
+fn encode_inline_rows(
+    batch: &RecordBatch,
+    max: usize,
+) -> std::result::Result<Vec<Vec<u8>>, ArrowError> {
+    let mut encoded = Vec::new();
+    let mut pending = vec![batch.clone()];
+    while let Some(batch) = pending.pop() {
+        let mut writer = StreamWriter::try_new(Vec::new(), batch.schema_ref())?;
+        writer.write(&batch)?;
+        writer.finish()?;
+        let stream = writer.into_inner()?;
+        if stream.len() <= max || batch.num_rows() <= 1 {
+            encoded.push(stream);
+        } else {
+            let half = batch.num_rows() / 2;
+            pending.push(batch.slice(half, batch.num_rows() - half));
+            pending.push(batch.slice(0, half));
+        }
+    }
+    Ok(encoded)
+}
+
+/// The schema and rows of an inline append's Arrow IPC stream.
+fn decode_inline_rows(
+    stream: &[u8],
+) -> std::result::Result<(SchemaRef, Vec<RecordBatch>), ArrowError> {
+    let reader = StreamReader::try_new(std::io::Cursor::new(stream), None)?;
+    let schema = reader.schema();
+    let rows = reader.collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok((schema, rows))
+}
+
+/// Write the rows of an inline append ([`append_at`]) to `dataset` on this
+/// instance, as its own appends are written, when this instance writes the
+/// dataset; not the publisher, it writes nothing.
+async fn append_inline_rows(
+    df: &DataFusion,
+    dataset: &str,
+    stream: &[u8],
+) -> std::result::Result<PublishOutcome, Status> {
+    if known_writer(df, dataset).as_deref() != Some(util::instance_id::instance_id()) {
+        return Ok(PublishOutcome::NotPublisher);
+    }
+    let (schema, data) = match decode_inline_rows(stream) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            return Ok(PublishOutcome::Refused {
+                reason: format!("its rows could not be read: {error}"),
+            });
+        }
+    };
+    let rows = data.iter().map(RecordBatch::num_rows).sum::<usize>();
+    df.write_data(
+        &TableReference::parse_str(dataset),
+        DataUpdate {
+            schema,
+            data,
+            update_type: UpdateType::Append,
+        },
+    )
+    .await
+    .map_err(|error| Status::internal(error.to_string()))?;
+    Ok(PublishOutcome::Committed {
+        rows: u64::try_from(rows).unwrap_or(u64::MAX),
+    })
 }
 
 /// How this instance may send another a batch over the cluster channel:
@@ -588,6 +768,16 @@ async fn send_to(
     tls: Option<tonic::transport::ClientTlsConfig>,
     batch: &[u8],
 ) -> Result<Sent> {
+    send_change_to(dataset, id, url, tls, Change::StagedFiles(batch.to_vec())).await
+}
+
+async fn send_change_to(
+    dataset: &str,
+    id: &str,
+    url: &str,
+    tls: Option<tonic::transport::ClientTlsConfig>,
+    change: Change,
+) -> Result<Sent> {
     let not_sent = |cause: String| Error::NotSent {
         dataset: dataset.to_string(),
         cause,
@@ -635,7 +825,7 @@ async fn send_to(
     let request = PublishRequest {
         format: FORMAT,
         dataset: dataset.to_string(),
-        change: Some(Change::StagedFiles(batch.to_vec())),
+        change: Some(change),
     };
     // From here on the batch may reach the publisher.
     let reply = match tokio::time::timeout(ANSWER_TIMEOUT, client.publish(request)).await {
@@ -1536,6 +1726,72 @@ pub(crate) mod tests {
             other => panic!("expected the publisher's answer, got {other:?}"),
         }
         shutdown.cancel();
+    }
+
+    /// An instance that does not write the dataset answers an inline append
+    /// as not its publisher and writes nothing, so the sender knows nothing
+    /// was stored.
+    #[tokio::test]
+    async fn an_inline_append_to_an_instance_that_does_not_write_the_dataset_stores_nothing() {
+        let (url, shutdown) =
+            serve(instance(&["--allow-insecure-connections"], "nobody", "http://unused").await)
+                .await;
+        let sender = instance(&["--allow-insecure-connections"], "publisher-rows", &url).await;
+        let batch = RecordBatch::try_from_iter([(
+            "n",
+            Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3])) as arrow::array::ArrayRef,
+        )])
+        .expect("batch");
+        let outcome = append_at(&sender, "ev", "publisher-rows", &batch).await;
+        assert_eq!(
+            outcome,
+            Err(
+                "the rows were not sent: instance 'publisher-rows' does not write it; it names 'nobody' as its writer"
+                    .to_string()
+            )
+        );
+        shutdown.cancel();
+    }
+
+    /// Rows too large for one inline append request are split into several,
+    /// each within the bound unless it is a single row, and read back in
+    /// their order.
+    #[test]
+    fn inline_rows_split_into_bounded_requests_in_row_order() {
+        let values: Vec<String> = (0..100).map(|i| format!("{i:0>1000}")).collect();
+        let batch = RecordBatch::try_from_iter([(
+            "s",
+            Arc::new(arrow::array::StringArray::from(values.clone())) as arrow::array::ArrayRef,
+        )])
+        .expect("batch");
+        let whole = encode_inline_rows(&batch, usize::MAX).expect("encode");
+        assert_eq!(whole.len(), 1);
+        let max = whole[0].len() / 5;
+        let requests = encode_inline_rows(&batch, max).expect("encode");
+        assert!(requests.len() > 5, "{}", requests.len());
+        let mut read = Vec::new();
+        for request in &requests {
+            let (schema, rows) = decode_inline_rows(request).expect("decode");
+            assert_eq!(schema, batch.schema());
+            let rows: usize = rows
+                .iter()
+                .map(|rows| {
+                    let column = rows
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow::array::StringArray>()
+                        .expect("strings");
+                    read.extend(column.iter().map(|v| v.expect("value").to_string()));
+                    rows.num_rows()
+                })
+                .sum();
+            assert!(
+                request.len() <= max || rows == 1,
+                "{} bytes, {rows} rows",
+                request.len()
+            );
+        }
+        assert_eq!(read, values);
     }
 
     /// Without cluster mTLS the internal port admits a `PublisherService`
