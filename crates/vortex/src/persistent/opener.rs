@@ -3065,80 +3065,124 @@ mod tests {
             .cache_manager
             .get_file_metadata_cache();
 
+        let collect_pairs = |batches: &[RecordBatch]| -> Vec<(i64, i64)> {
+            let mut pairs = Vec::new();
+            for batch in batches {
+                let ids = batch
+                    .column(0)
+                    .as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+                let vs = batch
+                    .column(1)
+                    .as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+                for row in 0..batch.num_rows() {
+                    pairs.push((ids.value(row), vs.value(row)));
+                }
+            }
+            pairs.sort_unstable();
+            pairs
+        };
+        let expected_v13: Vec<(i64, i64)> = (1..=12_000_i64)
+            .filter(|i| i % 97 == 13)
+            .map(|i| (i, 13))
+            .collect();
+        assert_eq!(expected_v13.len(), 124);
+
         let shared_cache = SharedSegmentCache::new(64 << 20, false, "test_filtered_projected");
 
-        // Filtered + projected scan (`SELECT id, v WHERE v = 13`): warm the footer and segment
-        // caches on the first scan, then verify a subsequent scan with the cached footer accesses
-        // 3 segments (`v` zones, `v` data, `id` data) with 3 hits, not 4 (`v` fetched twice across
-        // DeferredProjectionReader).
-        let scan_filter = logical2physical(&col("v").eq(lit(13_i64)), &file_schema);
-        let run_scan = || async {
-            let mut opener = make_opener(
-                Arc::clone(&object_store),
-                table_schema.clone(),
-                Some(Arc::clone(&scan_filter)),
-            );
-            opener.projection = ProjectionExprs::from_indices(&[0, 1], table_schema.file_schema());
-            opener.file_metadata_cache = Some(Arc::clone(&file_metadata_cache));
-            opener.segment_cache = Some(Arc::clone(&shared_cache));
+        // Filtered + projected scans (`WHERE v = 13` and multi-conjunct `WHERE v >= 13 AND v <= 13`):
+        // warm the footer and segment caches on the first scan, then verify subsequent scans with
+        // the cached footer access 3 segments (`v` zones, `v` data, `id` data) with 3 hits, not 4+.
+        let run_scan = |filter: PhysicalExprRef| {
+            let object_store = Arc::clone(&object_store);
+            let table_schema = table_schema.clone();
+            let file_metadata_cache = Arc::clone(&file_metadata_cache);
+            let shared_cache = Arc::clone(&shared_cache);
+            let file = file.clone();
+            async move {
+                let mut opener = make_opener(object_store, table_schema.clone(), Some(filter));
+                opener.projection =
+                    ProjectionExprs::from_indices(&[0, 1], table_schema.file_schema());
+                opener.file_metadata_cache = Some(file_metadata_cache);
+                opener.segment_cache = Some(shared_cache);
 
-            let batches = opener
-                .open(file.clone())?
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?;
-            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-            assert_eq!(rows, 124);
-            anyhow::Ok(())
+                let batches = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
+                anyhow::Ok(batches)
+            }
         };
-        run_scan().await?;
-        let accesses_before = shared_cache.accesses();
-        let hits_before = shared_cache.hits();
-        run_scan().await?;
-        assert_eq!(
-            shared_cache.accesses() - accesses_before,
-            3,
-            "filtered+projected scan must access zones, filter column, and output column once each"
+        let single_scan_filter = logical2physical(&col("v").eq(lit(13_i64)), &file_schema);
+        let multi_scan_filter = logical2physical(
+            &col("v").gt_eq(lit(13_i64)).and(col("v").lt_eq(lit(13_i64))),
+            &file_schema,
         );
-        assert_eq!(shared_cache.hits() - hits_before, 3);
+        // Warm footer and segment caches.
+        assert_eq!(
+            collect_pairs(&run_scan(Arc::clone(&single_scan_filter)).await?),
+            expected_v13
+        );
+        for (label, filter) in [
+            ("single-conjunct scan", single_scan_filter),
+            ("multi-conjunct scan", multi_scan_filter),
+        ] {
+            let accesses_before = shared_cache.accesses();
+            let hits_before = shared_cache.hits();
+            let batches = run_scan(filter).await?;
+            assert_eq!(collect_pairs(&batches), expected_v13, "{label}");
+            assert_eq!(
+                shared_cache.accesses() - accesses_before,
+                3,
+                "{label} must access zones, filter column, and output column once each"
+            );
+            assert_eq!(shared_cache.hits() - hits_before, 3, "{label}");
+        }
 
-        // Filtered + projected point read (`SELECT id, v WHERE id = 42` with key_column = `id`):
-        // warm key blocks, footer, and segment caches once, then verify the point read accesses
-        // each data column once (2, not 3).
+        // Filtered + projected point reads (`WHERE id = 42` and multi-conjunct
+        // `WHERE id = 42 AND v = 42` with key_column = `id`): warm key blocks, footer, and segment
+        // caches once, then verify each point read accesses `id` and `v` once each (2, not 3+).
         let point_cache = SharedSegmentCache::new(64 << 20, false, "test_point_read");
-        let point_filter = logical2physical(&col("id").eq(lit(42_i64)), &file_schema);
-        let run_point_read = || async {
-            take_point_reads();
-            let mut opener = make_opener(
-                Arc::clone(&object_store),
-                table_schema.clone(),
-                Some(Arc::clone(&point_filter)),
-            );
-            opener.projection = ProjectionExprs::from_indices(&[0, 1], table_schema.file_schema());
-            opener.file_metadata_cache = Some(Arc::clone(&file_metadata_cache));
-            opener.segment_cache = Some(Arc::clone(&point_cache));
-            opener.key_column = Some(Arc::from("id"));
-            let batches = opener
-                .open(file.clone())?
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?;
-            assert_eq!(take_point_reads(), 1);
-            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-            assert_eq!(rows, 1);
-            anyhow::Ok(())
+        let run_point_read = |filter: PhysicalExprRef| {
+            let object_store = Arc::clone(&object_store);
+            let table_schema = table_schema.clone();
+            let file_metadata_cache = Arc::clone(&file_metadata_cache);
+            let point_cache = Arc::clone(&point_cache);
+            let file = file.clone();
+            async move {
+                take_point_reads();
+                let mut opener = make_opener(object_store, table_schema.clone(), Some(filter));
+                opener.projection =
+                    ProjectionExprs::from_indices(&[0, 1], table_schema.file_schema());
+                opener.file_metadata_cache = Some(file_metadata_cache);
+                opener.segment_cache = Some(point_cache);
+                opener.key_column = Some(Arc::from("id"));
+                let batches = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
+                assert_eq!(take_point_reads(), 1);
+                anyhow::Ok(batches)
+            }
         };
-        // First call populates key-block cache and segment cache.
-        run_point_read().await?;
-        let accesses_before = point_cache.accesses();
-        let hits_before = point_cache.hits();
-        run_point_read().await?;
-        assert_eq!(
-            point_cache.accesses() - accesses_before,
-            2,
-            "filtered+projected point read must access `id` and `v` once each"
+        let single_point_filter = logical2physical(&col("id").eq(lit(42_i64)), &file_schema);
+        let multi_point_filter = logical2physical(
+            &col("id").eq(lit(42_i64)).and(col("v").eq(lit(42_i64))),
+            &file_schema,
         );
-        assert_eq!(point_cache.hits() - hits_before, 2);
+        // First call populates key-block cache and segment cache.
+        assert_eq!(
+            collect_pairs(&run_point_read(Arc::clone(&single_point_filter)).await?),
+            vec![(42, 42)]
+        );
+        for (label, filter) in [
+            ("single-conjunct point read", single_point_filter),
+            ("multi-conjunct point read", multi_point_filter),
+        ] {
+            let accesses_before = point_cache.accesses();
+            let hits_before = point_cache.hits();
+            let batches = run_point_read(filter).await?;
+            assert_eq!(collect_pairs(&batches), vec![(42, 42)], "{label}");
+            assert_eq!(
+                point_cache.accesses() - accesses_before,
+                2,
+                "{label} must access `id` and `v` once each"
+            );
+            assert_eq!(point_cache.hits() - hits_before, 2, "{label}");
+        }
         Ok(())
     }
 }
