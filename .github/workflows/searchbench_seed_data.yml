@@ -1,0 +1,121 @@
+name: Seed searchbench otel_logs data
+
+# Copies the `otel_logs` corpus of searchbench (https://github.com/quickwit-oss/searchbench) into
+# the CI object store, at `benchmarks/searchbench/otel_logs_<size>/part_000.parquet`, where the
+# Hippodrome spicepods in test/spicepods/scenario/sf1/search/hippodrome/ read it. The 1m, 10m and
+# 100m sizes are the first rows of the public `part_000.parquet`; 1b is all of that file.
+#
+# Run it once per size, and again only to replace a size. Existing objects are kept unless
+# `overwrite` is set.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sizes:
+        description: 'Comma-separated sizes to seed: 1m, 10m, 100m, 1b (1b copies about 41 GB)'
+        required: true
+        default: '1m,10m,100m'
+      overwrite:
+        description: 'Replace objects that already exist'
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  seed:
+    name: Seed otel_logs
+    runs-on: spiceai-dev-runners
+    # Two runs writing the same objects at once would race; queue them instead.
+    concurrency:
+      group: searchbench-seed-data
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write  # RustFS credentials
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get RustFS credentials
+        id: rustfs
+        uses: $/.github/actions/rustfs-credentials
+        with:
+          endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+          # Must cover the 1b copy.
+          duration-seconds: '21600'
+          export-env: 'false'
+
+      - name: Install MinIO
+        uses: $/.github/actions/setup-minio
+        with:
+          minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+          minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
+          minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
+          minio_session_token: ${{ steps.rustfs.outputs.session-token }}
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install pyarrow
+        run: python -m pip install --upgrade "pyarrow==25.0.1"
+
+      - name: Seed the requested sizes
+        env:
+          SIZES: ${{ github.event.inputs.sizes }}
+          OVERWRITE: ${{ github.event.inputs.overwrite }}
+          SOURCE_URL: https://public-pme.s3.eu-west-3.amazonaws.com/text_bench/part_000.parquet
+        run: |
+          set -euo pipefail
+
+          # Rows in each slice of part_000.parquet. 1b is the whole file, copied as it is.
+          declare -A rows=([1m]=1000000 [10m]=10000000 [100m]=100000000)
+
+          object_size() {
+            mc stat --json "$1" | python -c 'import json, sys; print(json.load(sys.stdin)["size"])'
+          }
+
+          IFS=',' read -r -a requested <<< "${SIZES// /}"
+          for size in "${requested[@]}"; do
+            if [[ "$size" != 1b && -z "${rows[$size]:-}" ]]; then
+              echo "::error::Unknown size '$size'. Use 1m, 10m, 100m or 1b."
+              exit 2
+            fi
+          done
+
+          for size in "${requested[@]}"; do
+            target="spice-minio/benchmarks/searchbench/otel_logs_${size}/part_000.parquet"
+            if [[ "$OVERWRITE" != true ]] && mc stat "$target" >/dev/null 2>&1; then
+              echo "::notice::$target exists ($(object_size "$target") bytes); kept. Set overwrite to replace it."
+              continue
+            fi
+
+            if [[ "$size" == 1b ]]; then
+              # Stream the 41 GB file through, so the runner needs no disk for it.
+              expected="$(curl --fail --silent --show-error --head --max-time 60 "$SOURCE_URL" \
+                | tr -d '\r' | awk 'tolower($1) == "content-length:" { print $2 }')"
+              curl --fail --silent --show-error --location --connect-timeout 30 "$SOURCE_URL" \
+                | mc pipe "$target"
+              actual="$(object_size "$target")"
+              if [[ "$actual" != "$expected" ]]; then
+                echo "::error::$target has $actual bytes; the source has $expected."
+                exit 1
+              fi
+            else
+              slice="${RUNNER_TEMP}/otel_logs_${size}.parquet"
+              python scripts/searchbench_slice_otel_logs.py --rows "${rows[$size]}" --out "$slice"
+              written="$(python -c 'import sys, pyarrow.parquet as pq; print(pq.ParquetFile(sys.argv[1]).metadata.num_rows)' "$slice")"
+              if [[ "$written" != "${rows[$size]}" ]]; then
+                echo "::error::The $size slice has $written rows, not ${rows[$size]}."
+                exit 1
+              fi
+              bash .github/scripts/mc_cp.sh "$slice" "$target"
+              rm -f "$slice"
+            fi
+            echo "::notice::Seeded $target ($(object_size "$target") bytes)."
+          done
