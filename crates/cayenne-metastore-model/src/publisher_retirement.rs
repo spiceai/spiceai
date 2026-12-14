@@ -47,9 +47,10 @@
 //! covers the resend deadline and the stamp's lag), `any-stamp` (a batch may
 //! carry any stamp, even one later than its files: no batch commits twice,
 //! and none below the mark, whatever its stamp, as the stamp is fixed at
-//! staging and the mark is compared with it; a stamp far behind may have a
-//! committed batch answered `expired`, so the properties on expiry are not
-//! checked there; two units).
+//! staging and the mark is compared with it, and no committed batch is
+//! answered `expired`, as a copy its slice's counter covers is acknowledged
+//! before the mark is consulted; a stamp far behind may expire a fresh batch,
+//! so that property alone is not checked there; two units).
 //! Controls: `delay-equals-deadline` (retirement delay `DEADLINE`, no margin
 //! for the stamp's lag: a batch committed in a fresh slice, stamped a tick
 //! early, is answered `expired` once an older slice retires, and its rows
@@ -614,13 +615,7 @@ impl Model for Protocol {
             Property::always(ACKED_DURABLE, |_, s: &State| acked_durable(s)),
             Property::always(NOT_BELOW_MARK, |_, s: &State| not_below_mark(s)),
             Property::always(ANSWERED, |_, s: &State| answered(s)),
-            // `any-stamp`: a stamp far behind may have a committed batch
-            // answered `expired` (`delay-equals-deadline` shows the same for
-            // a tick's lag); only the properties a stamp's value could break
-            // are checked there.
-            Property::always(EXPIRED_TRUE, |m: &Self, s: &State| {
-                m.mode("any-stamp") || expired_true(s)
-            }),
+            Property::always(EXPIRED_TRUE, |_, s: &State| expired_true(s)),
             // `any-stamp`: a stamp far behind is expected to expire fresh
             // batches.
             Property::always(FRESH_NOT_EXPIRED, |m: &Self, s: &State| {
