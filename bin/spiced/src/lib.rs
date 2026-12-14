@@ -732,7 +732,15 @@ pub async fn run(
             // that keep the CPU runtime's workers busy.
             let interactive_runtime = ManagedTokioRuntime::builder()
                 .with_thread_name("query-interactive")
-                .with_worker_threads(cpu_budget::cpu_budget().interactive_query_worker_threads())
+                .with_worker_threads(
+                    // EXPERIMENT for #15507, not for merge.
+                    std::env::var("EXP_INTERACTIVE_THREADS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or_else(|| {
+                            cpu_budget::cpu_budget().interactive_query_worker_threads()
+                        }),
+                )
                 .build()
                 .boxed()
                 .context(UnableToInitializeDatafusionTokioRuntimeSnafu)?;
