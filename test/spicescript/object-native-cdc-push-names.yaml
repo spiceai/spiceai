@@ -4,12 +4,13 @@ description: >
   Two instances share their accelerations through one state location on
   RustFS (`runtime.params.cayenne_vnext`), and each writes some of the `cdc`
   datasets. A push-CDC request (`POST /v1/datasets/{name}/cdc`) is accepted by
-  the writer under each name its ingest registry knows a `cdc` dataset by, and
-  the other instance refuses the same request with `409 Conflict`, naming the
-  writer: for a quoted mixed-case name (`'"Mixed"'`, pushed to as `Mixed`), for
-  a qualified name's bare table name (`shop.events` as `events`) while a
-  dataset of another kind is named `events`, and for a source spelled
-  `cdc/…`.
+  the writer under the name that resolves to a `cdc` dataset as SQL resolves
+  it, and the other instance refuses the same request with `409 Conflict`,
+  naming the writer: for a quoted mixed-case name (`'"Mixed"'`, pushed to as
+  `%22Mixed%22`), for a qualified name (`shop.events`) while a dataset of
+  another kind is named `events`, and for a source spelled `cdc/…`. A push to
+  `events` names that other dataset, so both instances refuse it and it never
+  reaches `shop.events`.
 
 sources:
   lake: { kind: rustfs }
@@ -53,7 +54,7 @@ spicepod:
         - { name: id, type: bigint }
         - { name: v, type: text }
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
-    # Not a `cdc` dataset: its name must not hide `shop.events`'s bare name.
+    # Not a `cdc` dataset: a push to its name must not reach `shop.events`.
     - from: 'file://${sources.local.path}/events.csv'
       name: events
 
@@ -97,7 +98,7 @@ steps:
 
   # The quoted mixed-case name.
   - http:
-      path: /v1/datasets/Mixed/cdc
+      path: /v1/datasets/%22Mixed%22/cdc
       method: POST
       headers: { content-type: application/json }
       body: &one '[{"before":null,"after":{"id":1,"v":"one"},"op":"c","ts_ms":1,"source":{}}]'
@@ -105,13 +106,13 @@ steps:
       status: 409
       body-contains: "Failed to write dataset 'Mixed' (cayenne): instance '${instances.b.id}' writes it, so this instance accepts no change to it and nothing was changed. Send the write to instance '${instances.b.id}'"
     only: a
-  - http: { path: /v1/datasets/Mixed/cdc, method: POST, headers: { content-type: application/json }, body: *one }
+  - http: { path: /v1/datasets/%22Mixed%22/cdc, method: POST, headers: { content-type: application/json }, body: *one }
     expect: { status: 200 }
     only: b
 
-  # The bare table name, beside a dataset of another kind with that name.
+  # The qualified name, while a dataset of another kind is named `events`.
   - http:
-      path: /v1/datasets/events/cdc
+      path: /v1/datasets/shop.events/cdc
       method: POST
       headers: { content-type: application/json }
       body: &two '[{"before":null,"after":{"id":2,"v":"two"},"op":"c","ts_ms":1,"source":{}}]'
@@ -119,9 +120,12 @@ steps:
       status: 409
       body-contains: "Failed to write dataset 'shop.events' (cayenne): instance '${instances.a.id}' writes it, so this instance accepts no change to it and nothing was changed. Send the write to instance '${instances.a.id}'"
     only: b
-  - http: { path: /v1/datasets/events/cdc, method: POST, headers: { content-type: application/json }, body: *two }
+  - http: { path: /v1/datasets/shop.events/cdc, method: POST, headers: { content-type: application/json }, body: *two }
     expect: { status: 200 }
     only: a
+  # The table name alone names the other dataset, which takes no push.
+  - http: { path: /v1/datasets/events/cdc, method: POST, headers: { content-type: application/json }, body: '[{"before":null,"after":{"id":9,"v":"nine"},"op":"c","ts_ms":1,"source":{}}]' }
+    expect: { status: 404 }
 
   # A source spelled `cdc/…`.
   - http:

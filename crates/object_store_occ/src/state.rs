@@ -310,7 +310,7 @@ where
     pub async fn get_with_version(&self, key: &str) -> Result<Option<(T, UpdateVersion)>> {
         let path = self.path(key);
 
-        let result = match self.store.get(&path).await {
+        let result = match crate::immutable::get_durable(self.store.as_ref(), &path).await {
             Ok(r) => r,
             Err(ObjectStoreError::NotFound { .. }) => {
                 self.remove_from_cache(key);

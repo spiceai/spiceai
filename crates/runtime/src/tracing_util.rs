@@ -37,7 +37,7 @@ pub fn dataset_registered_trace(
     let mut info = format!(
         "Dataset {} registered ({})",
         ds.name,
-        crate::http::v1::redact_source_credentials(&ds.from)
+        redact::redact_source_credentials(&ds.from)
     );
     if let Some(acceleration) = &ds.acceleration
         && acceleration.enabled

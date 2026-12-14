@@ -29,7 +29,6 @@ use runtime_auth::{AuthPrincipalRef, AuthRequestContext, SystemPrincipal};
 use runtime_request_context::{Protocol, RequestContext};
 
 use crate::Runtime;
-use crate::http::v1::run_sql;
 
 pub struct WorkerPromptTask {
     runtime: Arc<Runtime>,
@@ -173,7 +172,7 @@ impl ScheduledTask for WorkerSqlTask {
             tracing::debug!("Executing worker SQL task for worker: {worker_name}, SQL: {sql}");
 
             let df = runtime.datafusion();
-            if let Err(e) = run_sql(df, &sql, None).await {
+            if let Err(e) = run_sql(df, &sql).await {
                 tracing::error!(
                     "Failed to execute worker SQL task for worker '{worker_name}': {e}",
                 );
@@ -184,4 +183,18 @@ impl ScheduledTask for WorkerSqlTask {
         .instrument(span)
         .await
     }
+}
+
+/// Runs `sql` to completion, reading every result batch.
+async fn run_sql(
+    df: Arc<crate::datafusion::DataFusion>,
+    sql: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let query_res = crate::datafusion::query::QueryBuilder::new(sql, df)
+        .read_only(false)
+        .build()
+        .run()
+        .await?;
+    query_res.collect_batches().await?;
+    Ok(())
 }

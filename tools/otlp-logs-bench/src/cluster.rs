@@ -1,0 +1,378 @@
+/*
+Copyright 2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+use anyhow::{Context, Result, bail};
+use std::fmt::Write as _;
+use std::fs::File;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::task::JoinHandle;
+
+#[derive(Debug, Clone)]
+pub enum StateLocationConfig {
+    LocalDir(PathBuf),
+    S3 {
+        endpoint: String,
+        bucket: String,
+        access_key: String,
+        secret_key: String,
+    },
+}
+
+pub struct NodeHandle {
+    pub node_id: String,
+    pub http_port: u16,
+    pub flight_port: u16,
+    pub log_path: PathBuf,
+    child: Child,
+    pub peak_rss_kib: Arc<AtomicU64>,
+    pub cpu_pct_tenths_sum: Arc<AtomicU64>,
+    pub cpu_samples: Arc<AtomicU64>,
+    rss_task: Option<JoinHandle<()>>,
+    rss_stop: Arc<AtomicBool>,
+}
+
+impl NodeHandle {
+    #[must_use]
+    pub fn http_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.http_port)
+    }
+
+    #[must_use]
+    pub fn flight_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.flight_port)
+    }
+
+    #[must_use]
+    pub fn peak_rss_mib(&self) -> f64 {
+        #[expect(clippy::cast_precision_loss, reason = "RSS in KiB fits easily in f64")]
+        let kib = self.peak_rss_kib.load(Ordering::Relaxed) as f64;
+        kib / 1024.0
+    }
+
+    /// Average CPU cores consumed by this `spiced` process (`1.0` = one full core).
+    #[must_use]
+    pub fn avg_cpu_cores(&self) -> f64 {
+        let samples = self.cpu_samples.load(Ordering::Relaxed);
+        if samples == 0 {
+            return 0.0;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "CPU sample sums fit easily in f64"
+        )]
+        let avg_pct =
+            (self.cpu_pct_tenths_sum.load(Ordering::Relaxed) as f64 / 10.0) / samples as f64;
+        avg_pct / 100.0
+    }
+
+    pub fn reset_cpu_stats(&self) {
+        self.cpu_pct_tenths_sum.store(0, Ordering::Relaxed);
+        self.cpu_samples.store(0, Ordering::Relaxed);
+    }
+
+    pub fn stop_graceful(&mut self) {
+        self.rss_stop.store(true, Ordering::Relaxed);
+        if let Some(task) = self.rss_task.take() {
+            task.abort();
+        }
+        let pid = self.child.id();
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        for _ in 0..30 {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for NodeHandle {
+    fn drop(&mut self) {
+        self.stop_graceful();
+    }
+}
+
+pub struct LocalCluster {
+    pub nodes: Vec<NodeHandle>,
+    #[expect(
+        dead_code,
+        reason = "drop-guard keeping temporary Spicepod directories alive"
+    )]
+    work_root: tempfile::TempDir,
+}
+
+impl LocalCluster {
+    pub async fn start(
+        spiced_path: &Path,
+        node_count: usize,
+        state: &StateLocationConfig,
+        partition_by: &[String],
+        cpu_per_node: Option<usize>,
+    ) -> Result<Self> {
+        let work_root = tempfile::Builder::new()
+            .prefix("otlp-logs-bench-")
+            .tempdir()
+            .context("Failed to create temporary workspace directory")?;
+
+        let spicepod_yaml = render_spicepod(state, partition_by);
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+
+        let mut nodes = Vec::with_capacity(node_count);
+
+        for idx in 0..node_count {
+            let node_id = format!("node-{}", idx + 1);
+            let work_dir = work_root.path().join(&node_id);
+            std::fs::create_dir_all(&work_dir)?;
+
+            let spicepod_path = work_dir.join("spicepod.yaml");
+            std::fs::write(&spicepod_path, &spicepod_yaml)?;
+
+            let http_port = free_port()?;
+            let flight_port = free_port()?;
+            let node_port = free_port()?;
+
+            let log_path = work_dir.join("spiced.log");
+            let stdout_file = File::create(&log_path)?;
+            let stderr_file = stdout_file.try_clone()?;
+
+            let mut cmd = Command::new(spiced_path);
+            cmd.current_dir(&work_dir)
+                .arg(&spicepod_path)
+                .arg("--http")
+                .arg(format!("127.0.0.1:{http_port}"))
+                .arg("--flight")
+                .arg(format!("127.0.0.1:{flight_port}"))
+                .arg("--node-bind-address")
+                .arg(format!("127.0.0.1:{node_port}"))
+                .env("SPICE_INSTANCE_ID", &node_id)
+                .env("RUST_LOG", "warn,runtime=info")
+                .stdout(Stdio::from(stdout_file))
+                .stderr(Stdio::from(stderr_file));
+
+            if let Some(cpus) = cpu_per_node {
+                cmd.arg("--cpu").arg(cpus.to_string());
+            }
+
+            let child = cmd.spawn().with_context(|| {
+                format!(
+                    "Failed to spawn spiced '{}' for {node_id}",
+                    spiced_path.display()
+                )
+            })?;
+
+            let pid = child.id();
+            let peak_rss_kib = Arc::new(AtomicU64::new(0));
+            let cpu_pct_tenths_sum = Arc::new(AtomicU64::new(0));
+            let cpu_samples = Arc::new(AtomicU64::new(0));
+            let rss_stop = Arc::new(AtomicBool::new(false));
+            let rss_task = spawn_resource_monitor(
+                pid,
+                Arc::clone(&peak_rss_kib),
+                Arc::clone(&cpu_pct_tenths_sum),
+                Arc::clone(&cpu_samples),
+                Arc::clone(&rss_stop),
+            );
+
+            let mut handle = NodeHandle {
+                node_id: node_id.clone(),
+                http_port,
+                flight_port,
+                log_path,
+                child,
+                peak_rss_kib,
+                cpu_pct_tenths_sum,
+                cpu_samples,
+                rss_task: Some(rss_task),
+                rss_stop,
+            };
+
+            if let Err(err) = wait_until_ready(&http, &mut handle).await {
+                let tail = read_log_tail(&handle.log_path, 30);
+                handle.stop_graceful();
+                bail!("{node_id} failed to become ready: {err}\n--- spiced.log tail ---\n{tail}");
+            }
+
+            nodes.push(handle);
+        }
+
+        Ok(Self { nodes, work_root })
+    }
+
+    /// Queries `/v1/datasets?status=true` on node-1 to find which `node_id` currently owns
+    /// the writer lease for `otel_logs`, if reported.
+    pub async fn detect_writer_node_index(&self, http: &reqwest::Client) -> usize {
+        for node in &self.nodes {
+            let url = format!("{}/v1/datasets?status=true", node.http_url());
+            let Ok(resp) = http.get(&url).send().await else {
+                continue;
+            };
+            let Ok(json) = resp.json::<serde_json::Value>().await else {
+                continue;
+            };
+            if let Some(arr) = json.as_array() {
+                for ds in arr {
+                    let name = ds.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    if name == "otel_logs"
+                        && let Some(writer) = ds.get("writer").and_then(|v| v.as_str())
+                        && let Some(pos) = self.nodes.iter().position(|n| n.node_id == writer)
+                    {
+                        return pos;
+                    }
+                }
+            }
+        }
+        0
+    }
+}
+
+fn render_spicepod(state: &StateLocationConfig, partition_by: &[String]) -> String {
+    let state_block = match state {
+        StateLocationConfig::LocalDir(dir) => {
+            format!("    location: file://{}/", dir.display())
+        }
+        StateLocationConfig::S3 {
+            endpoint,
+            bucket,
+            access_key,
+            secret_key,
+        } => {
+            format!(
+                "    location: s3://{bucket}/state/\n\
+                 \x20   params:\n\
+                 \x20     s3_endpoint: {endpoint}\n\
+                 \x20     s3_region: us-east-1\n\
+                 \x20     s3_auth: key\n\
+                 \x20     s3_key: {access_key}\n\
+                 \x20     s3_secret: {secret_key}\n\
+                 \x20     allow_http: 'true'"
+            )
+        }
+    };
+
+    let partition_block = if partition_by.is_empty() {
+        String::new()
+    } else {
+        let mut s = String::from("\n      partition_by:\n");
+        for expr in partition_by {
+            let _ = writeln!(s, "        - \"{expr}\"");
+        }
+        s
+    };
+
+    format!(
+        "version: v1\n\
+         kind: Spicepod\n\
+         name: otlp-logs-bench\n\
+         runtime:\n\
+         \x20 params:\n\
+         \x20   cayenne_vnext: enabled\n\
+         \x20 caching:\n\
+         \x20   sql_results:\n\
+         \x20     enabled: false\n\
+         \x20 state:\n\
+         {state_block}\n\
+         datasets:\n\
+         \x20 - from: sink:otel_logs\n\
+         \x20   name: otel_logs\n\
+         \x20   params:\n\
+         \x20     otlp_logs: all\n\
+         \x20   acceleration:\n\
+         \x20     enabled: true\n\
+         \x20     engine: cayenne\n\
+         \x20     mode: file{partition_block}\n"
+    )
+}
+
+async fn wait_until_ready(http: &reqwest::Client, node: &mut NodeHandle) -> Result<()> {
+    let ready_url = format!("{}/v1/ready", node.http_url());
+    for _ in 0..240 {
+        if let Ok(Some(exit)) = node.child.try_wait() {
+            bail!("spiced exited early with status {exit}");
+        }
+        if let Ok(resp) = http.get(&ready_url).send().await
+            && resp.status().is_success()
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    bail!("timed out after 60s waiting for {ready_url}")
+}
+
+fn spawn_resource_monitor(
+    pid: u32,
+    peak_kib: Arc<AtomicU64>,
+    cpu_pct_tenths_sum: Arc<AtomicU64>,
+    cpu_samples: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let pid_str = pid.to_string();
+        while !stop.load(Ordering::Relaxed) {
+            if let Ok(out) = Command::new("ps")
+                .args(["-o", "rss=,%cpu=", "-p", &pid_str])
+                .output()
+                && out.status.success()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut parts = text.split_whitespace();
+                if let Some(rss_str) = parts.next()
+                    && let Ok(val) = rss_str.parse::<u64>()
+                {
+                    peak_kib.fetch_max(val, Ordering::Relaxed);
+                }
+                if let Some(cpu_str) = parts.next()
+                    && let Ok(pct) = cpu_str.parse::<f64>()
+                {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "non-negative percentage tenths"
+                    )]
+                    let tenths = (pct.max(0.0) * 10.0).round() as u64;
+                    cpu_pct_tenths_sum.fetch_add(tenths, Ordering::Relaxed);
+                    cpu_samples.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+}
+
+fn free_port() -> Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.port())
+}
+
+fn read_log_tail(path: &Path, lines: usize) -> String {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return "<log unavailable>".to_string();
+    };
+    let all: Vec<&str> = content.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    all[start..].join("\n")
+}

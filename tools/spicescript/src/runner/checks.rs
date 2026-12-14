@@ -340,18 +340,10 @@ pub(super) async fn wait_metric(
 ) -> Result<String> {
     let started = Instant::now();
     let read = |text: &str, name: &str| metric_value(text, name, &w.labels);
-    let baseline = match &w.condition {
-        MetricCondition::IncreasedBy {
-            since: Some(mark), ..
-        } => read(
-            instance
-                .metric_marks
-                .get(mark)
-                .with_context(|| format!("no `mark-metrics: {mark}` before this step"))?,
-            &w.name,
-        )
-        .unwrap_or(0.0),
-        _ => read(&instance.spiced.metrics().await?, &w.name).unwrap_or(0.0),
+    let (rise, since) = rise_since(&w.condition);
+    let baseline = match since {
+        Some(mark) => mark_baseline(&instance.metric_marks, mark, &w.name, &w.labels)?,
+        None => read(&instance.spiced.metrics().await?, &w.name).unwrap_or(0.0),
     };
     let mut round = 0u32;
     let mut last_drive = Instant::now();
@@ -376,6 +368,10 @@ pub(super) async fn wait_metric(
         let text = instance.spiced.metrics().await?;
         let value = read(&text, &w.name);
         let met = match (&w.condition, value) {
+            (MetricCondition::IncreasedAtMost { amount, since }, v) => {
+                rose_at_most(&w.name, v, baseline, *amount, since)?;
+                true
+            }
             (MetricCondition::Absent, value) => value.is_none(),
             (_, None) => false,
             (MetricCondition::Above(x), Some(v)) => v > *x,
@@ -383,7 +379,7 @@ pub(super) async fn wait_metric(
             (MetricCondition::BelowMetric(other), Some(v)) => {
                 read(&text, other).is_some_and(|o| v < o)
             }
-            (MetricCondition::Increases, Some(v)) => v > baseline,
+            (MetricCondition::Increases { .. }, Some(v)) => v > baseline,
             (MetricCondition::IncreasedBy { amount, .. }, Some(v)) => {
                 // A counter that overshoots will not come back: fail now.
                 ensure!(
@@ -395,7 +391,11 @@ pub(super) async fn wait_metric(
                 (v - baseline - amount).abs() <= f64::EPSILON
             }
         };
-        let last = format!("{} = {value:?}", w.name);
+        let last = if rise {
+            rise_text(&w.name, value, baseline, since)
+        } else {
+            format!("{} = {value:?}", w.name)
+        };
         if met {
             return Ok(if round > 0 {
                 format!("{last} after {round} rounds")
@@ -411,6 +411,62 @@ pub(super) async fn wait_metric(
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// Fails unless the series rose by at most `amount` from `baseline`, an
+/// absent series counting as 0.
+fn rose_at_most(
+    name: &str,
+    value: Option<f64>,
+    baseline: f64,
+    amount: f64,
+    since: &str,
+) -> Result<()> {
+    let now = value.unwrap_or(0.0);
+    let delta = now - baseline;
+    ensure!(
+        delta <= amount + f64::EPSILON,
+        "{name} rose by {delta} since `mark-metrics: {since}` (from {baseline} to {now}), more than {amount}"
+    );
+    Ok(())
+}
+
+/// Whether `condition` is on a rise, which is then reported, and the mark it
+/// is measured from: `None` for the step's start.
+fn rise_since(condition: &MetricCondition) -> (bool, Option<&str>) {
+    match condition {
+        MetricCondition::Increases { since } | MetricCondition::IncreasedBy { since, .. } => {
+            (true, since.as_deref())
+        }
+        MetricCondition::IncreasedAtMost { since, .. } => (true, Some(since.as_str())),
+        _ => (false, None),
+    }
+}
+
+/// The series' value in the `mark-metrics: mark` scrape, an absent series
+/// counting as 0.
+fn mark_baseline(
+    marks: &BTreeMap<String, String>,
+    mark: &str,
+    name: &str,
+    labels: &BTreeMap<String, String>,
+) -> Result<f64> {
+    let text = marks
+        .get(mark)
+        .with_context(|| format!("no `mark-metrics: {mark}` before this step"))?;
+    Ok(metric_value(text, name, labels).unwrap_or(0.0))
+}
+
+/// A series and its rise since the mark, or since the step started, with an
+/// absent series shown as such and counted as 0.
+fn rise_text(name: &str, value: Option<f64>, baseline: f64, since: Option<&str>) -> String {
+    let now = value.map_or_else(|| "absent".to_string(), |v| format!("= {v}"));
+    let delta = value.unwrap_or(0.0) - baseline;
+    let from = since.map_or_else(
+        || "since the step started".to_string(),
+        |mark| format!("since `mark-metrics: {mark}`"),
+    );
+    format!("{name} {now} ({delta:+} {from})")
 }
 
 /// Checks a dataset's status until its timing is satisfied; returns what it saw.
@@ -475,7 +531,7 @@ pub(super) async fn assert_status(instance: &mut Instance, step: &StatusStep) ->
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{check_log, metric_value};
+    use super::{check_log, mark_baseline, metric_value, rise_since, rise_text, rose_at_most};
     use crate::script::{LineCount, LogStep, Timing};
 
     /// A failed log check is still one problem per pattern, so its first line
@@ -584,6 +640,73 @@ mod tests {
         assert_eq!(
             metric_value(exposition, "m", &with(&[("dataset", "orders")])),
             None
+        );
+    }
+
+    #[test]
+    fn a_rise_is_bounded_with_an_absent_series_counted_as_zero() {
+        // Absent at the mark and now, absent at the mark only, and at the bound.
+        rose_at_most("reads", None, 0.0, 0.0, "m").expect("absent at both ends rose by 0");
+        rose_at_most("reads", Some(3.0), 0.0, 3.0, "m").expect("a rise of 3 is at most 3");
+        rose_at_most("reads", Some(10.0), 10.0, 0.0, "m").expect("no rise is at most 0");
+        let err = rose_at_most("reads", Some(14.0), 10.0, 3.0, "m")
+            .expect_err("a rise of 4 is more than 3");
+        assert_eq!(
+            err.to_string(),
+            "reads rose by 4 since `mark-metrics: m` (from 10 to 14), more than 3"
+        );
+    }
+
+    #[test]
+    fn increases_since_a_mark_starts_from_the_mark_and_names_it() {
+        use crate::script::MetricCondition;
+        let marks = BTreeMap::from([(
+            "loaded".to_string(),
+            "reads{op=\"get\"} 10\nreads{op=\"put\"} 99\n".to_string(),
+        )]);
+        let get = BTreeMap::from([("op".to_string(), "get".to_string())]);
+        let scan = BTreeMap::from([("op".to_string(), "scan".to_string())]);
+        assert_eq!(
+            mark_baseline(&marks, "loaded", "reads", &get).expect("the mark exists"),
+            10.0
+        );
+        assert_eq!(
+            mark_baseline(&marks, "loaded", "reads", &scan).expect("the mark exists"),
+            0.0,
+            "a series absent at the mark counts as 0"
+        );
+        let err = mark_baseline(&marks, "later", "reads", &get).expect_err("no such mark");
+        assert_eq!(err.to_string(), "no `mark-metrics: later` before this step");
+
+        let since_mark = MetricCondition::Increases {
+            since: Some("loaded".to_string()),
+        };
+        let (rise, since) = rise_since(&since_mark);
+        assert!(rise, "a rise is reported");
+        assert_eq!(
+            rise_text("reads", Some(12.0), 10.0, since),
+            "reads = 12 (+2 since `mark-metrics: loaded`)"
+        );
+        assert_eq!(
+            rise_since(&MetricCondition::Increases { since: None }),
+            (true, None),
+            "without a mark, from the step's start"
+        );
+    }
+
+    #[test]
+    fn a_rise_is_shown_beside_the_value() {
+        assert_eq!(
+            rise_text("reads", Some(14.0), 10.0, Some("before")),
+            "reads = 14 (+4 since `mark-metrics: before`)"
+        );
+        assert_eq!(
+            rise_text("reads", None, 0.0, Some("before")),
+            "reads absent (+0 since `mark-metrics: before`)"
+        );
+        assert_eq!(
+            rise_text("reads", Some(2.5), 0.5, None),
+            "reads = 2.5 (+2 since the step started)"
         );
     }
 }

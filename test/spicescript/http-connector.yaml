@@ -6,9 +6,11 @@ description: >
   request_query come from the query (and only from allowed paths); static and
   per-query request headers; OAuth2 client credentials, with the token
   reused across queries; retries of a 503 that clears; a 4xx surfaced as an
-  error, a row or a warning per on_error_response; Link-header and cursor
-  pagination; a dataset with declared columns that does not call the server
-  until it is first queried (and fails then if they do not match), and one
+  error, a row or a warning per on_error_response; Link-header, cursor and
+  query-parameter pagination, where every page's rows keep the request_query
+  the query filters on; an IN subquery whose values are cast to VARCHAR,
+  sending one request per value; a dataset with declared columns that does
+  not call the server until it is first queried (and fails then if they do not match), and one
   whose server is unavailable at that first query and that loads once the
   server answers, without a restart, federated and accelerated; a
   json_object catch-all column; JSON nulls, missing keys, nested documents
@@ -27,6 +29,8 @@ description: >
   loopback endpoint reached by name loads through a redirect within its
   origin. A Databricks service principal's and a Google service account's
   token request stay on their token endpoint's origin too.
+  An origin request carries the W3C `traceparent` of the query that caused
+  it, unless the dataset sets its own `traceparent`, which is sent as written.
 
 sources:
   api: { kind: mock-http }
@@ -93,6 +97,21 @@ spicepod:
         pagination_token_param: cursor
         pagination_data_pointer: /data
         response_cache_max_size_bytes: '0'
+    - from: ${sources.api.url}/paged/offset
+      name: paged_offset
+      params:
+        file_format: json
+        request_query_filters: enabled
+        pagination_query_params: offset={offset}&limit={limit}
+        pagination_page_size: '2'
+        pagination_data_pointer: /data
+        response_cache_max_size_bytes: '0'
+    - from: ${sources.api.url}/bins
+      name: bins
+      params: { file_format: json, request_query_filters: enabled, response_cache_max_size_bytes: '0' }
+    - from: ${sources.api.url}/files/shelves.csv
+      name: shelves
+      params: { file_format: csv }
     - from: ${sources.api.url}/people/all
       name: people
       columns:
@@ -162,6 +181,16 @@ spicepod:
         json_pointer: /data/items
         graphql_auth_header: X-Api-Key
         graphql_auth_token: k3y
+    - from: ${sources.api.url}/traced
+      name: traced
+      params: { file_format: json, allowed_request_paths: /x, response_cache_max_size_bytes: '0' }
+    - from: ${sources.api.url}/pinned
+      name: pinned
+      params:
+        file_format: json
+        allowed_request_paths: /x
+        http_headers: 'traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01'
+        response_cache_max_size_bytes: '0'
     - from: ${sources.api.url}/files/items.csv
       name: items_deferred
       params: { file_format: csv }
@@ -298,6 +327,30 @@ steps:
           query: cursor=c2
           headers: { content-type: application/json }
           body: '{"data": [{"n": 3}], "next": null}'
+        - |
+          path: /paged/offset
+          query: region=west&offset=0&limit=2
+          headers: { content-type: application/json }
+          body: '{"data": [{"n": 1}, {"n": 2}]}'
+        - |
+          path: /paged/offset
+          query: region=west&offset=2&limit=2
+          headers: { content-type: application/json }
+          body: '{"data": [{"n": 3}]}'
+        - |
+          path: /bins
+          query: shelf=1
+          headers: { content-type: application/json }
+          body: '[{"bin": "a"}]'
+        - |
+          path: /bins
+          query: shelf=2
+          headers: { content-type: application/json }
+          body: '[{"bin": "b"}]'
+        - |
+          path: /files/shelves.csv
+          headers: { content-type: text/csv }
+          body: "id\n1\n2\n"
         - |
           path: /people/all
           headers: { content-type: application/json }
@@ -577,6 +630,23 @@ steps:
   - query: SELECT content FROM paged_cursor
     expect: { rows: [['{"n":1}'], ['{"n":2}'], ['{"n":3}']] }
     eventually: 30s
+  # Query-parameter pagination under a request_query filter: every page's
+  # rows carry the value the query filters on.
+  - query: SELECT request_query, content FROM paged_offset WHERE request_query = 'region=west'
+    expect: { rows: [[region=west, '{"n":1}'], [region=west, '{"n":2}'], [region=west, '{"n":3}']] }
+  - source-query: { api: count /paged/offset }
+    expect: { rows: [['2']] }
+
+  # An IN subquery over values cast to VARCHAR sends one request per value.
+  - query: SELECT id FROM shelves
+    expect: { rows: [['1'], ['2']] }
+    eventually: 30s
+  - query: >-
+      SELECT request_query, content FROM bins
+      WHERE request_query IN (SELECT 'shelf=' || CAST(id AS VARCHAR) FROM shelves)
+    expect: { rows: [[shelf=1, '{"bin":"a"}'], [shelf=2, '{"bin":"b"}']] }
+  - source-query: { api: count /bins }
+    expect: { rows: [['2']] }
 
   # A json_object column folds in every field not declared.
   - query: SELECT name, data FROM people
@@ -633,3 +703,25 @@ steps:
     expect: { status: 400, headers: { server-timing: 'total;dur=' } }
   - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain, spice-trace-id: 4bf92f3577b34da6a3ce929d0e0e4736 }, body: SELECT 1 }
     expect: { status: 200, headers: { spice-trace-id: 4bf92f3577b34da6a3ce929d0e0e4736 } }
+
+  # The origin request joins the caller's trace: it carries the caller's
+  # `traceparent`. A `traceparent` the dataset sets is sent as written, and
+  # the caller's is not added beside it.
+  - source-exec:
+      api:
+        - |
+          path: /traced/x
+          headers: { content-type: application/json }
+          body: '[{"t": 1}]'
+        - |
+          path: /pinned/x
+          headers: { content-type: application/json }
+          body: '[{"p": 1}]'
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain, traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 }, body: "SELECT content FROM traced WHERE request_path = '/x'" }
+    expect: { status: 200, body-contains: '\"t\":1' }
+  - source-query: { api: header /traced/x traceparent }
+    expect: { rows: [[00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01]] }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain, traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 }, body: "SELECT content FROM pinned WHERE request_path = '/x'" }
+    expect: { status: 200, body-contains: '\"p\":1' }
+  - source-query: { api: header /pinned/x traceparent }
+    expect: { rows: [[00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01]] }

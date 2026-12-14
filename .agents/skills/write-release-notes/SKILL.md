@@ -199,7 +199,7 @@ STE constrains sentence construction, never technical depth. Keep every setting 
      `- <title> by [@handle](https://github.com/<handle>) in [#<num>](https://github.com/spiceai/spiceai/pull/<num>)`
    - `**Full Changelog**: <https://github.com/spiceai/spiceai/compare/<prev-tag>...<new-tag>>`
 
-7. **Check the opening** with the four questions in [Check the opening before the prose](#check-the-opening-before-the-prose). Rewrite it until every answer is yes.
+7. **Check the opening** with the five questions in [Check the opening before the prose](#check-the-opening-before-the-prose). Rewrite it until every answer is yes.
 
 8. **Check the prose** before you report the file as finished:
 
