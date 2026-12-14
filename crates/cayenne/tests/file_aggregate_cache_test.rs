@@ -1014,20 +1014,35 @@ fn noisy_rows(ids: std::ops::Range<i64>) -> TestResult<RecordBatch> {
 }
 
 /// Paths of the `.vortex` files under `dir`, at any depth, with their link
-/// counts.
+/// counts. A directory or a file that is removed while this walks, as the
+/// sweep of a retired directory removes them, is left out: it is no longer
+/// under `dir`.
 #[cfg(unix)]
 fn vortex_links(dir: &std::path::Path) -> TestResult<Vec<(std::path::PathBuf, u64)>> {
     use std::os::unix::fs::MetadataExt;
+    let removed = |source: &std::io::Error| source.kind() == std::io::ErrorKind::NotFound;
     let mut found = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(source) if removed(&source) => continue,
+            Err(source) => return Err(source.into()),
+        };
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(source) if removed(&source) => continue,
+                Err(source) => return Err(source.into()),
+            };
             if path.is_dir() {
                 pending.push(path);
             } else if path.extension().is_some_and(|ext| ext == "vortex") {
-                let links = std::fs::metadata(&path)?.nlink();
-                found.push((path, links));
+                match std::fs::metadata(&path) {
+                    Ok(metadata) => found.push((path, metadata.nlink())),
+                    Err(source) if removed(&source) => {}
+                    Err(source) => return Err(source.into()),
+                }
             }
         }
     }
