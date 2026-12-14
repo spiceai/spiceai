@@ -76,19 +76,41 @@ limitations under the License.
 //! and after half an hour idle), so the writer retires them rather than keep
 //! a position per slice the dataset ever saw. With each batch with files it
 //! records, in the same commit as the batch's position, its slice's file
-//! time: when the store wrote the batch's newest file (the time on the read
-//! that checks its files' sizes). Every few minutes after a round it retires
+//! time: the batch's stamp, a time on the store's clock no later than the
+//! store wrote its files, which its stager takes from the dataset's log head
+//! before the first upload and every copy of the batch carries
+//! ([`StagedBatch::written_not_before_ms`]); for a batch without one, when
+//! the store wrote its newest file, as the publisher reads it. Every few
+//! minutes after a round it retires
 //! the slices it has not committed for an hour by its own monotonic clock:
 //! it drops their positions and file times and raises the dataset's mark
 //! past the newest of those file times, in one record
-//! ([`CayenneTableProvider::retire_idle_staged_slices`]). A batch with a file
-//! written before the mark is refused, before its position is trusted: its
+//! ([`CayenneTableProvider::retire_idle_staged_slices`]). A batch whose file
+//! time is before the mark is refused, before its position is trusted: its
 //! slice may be retired, so the position cannot tell whether it committed.
-//! Every committed batch of a retired slice was written before the mark, so a
-//! late copy never commits twice, as the `cayenne-metastore-model`
+//! Every committed batch of a retired slice has a file time before the mark,
+//! and a late copy carries the same time, so it never commits twice, whatever
+//! the time's value, as the `cayenne-metastore-model`
 //! `publisher-retirement` family requires (its `expire-without-mark` and
-//! `mark-apart` controls commit a batch twice; its `no-roll` control, a
-//! stager that keeps an idle slice, leaves a batch unanswered).
+//! `mark-apart` controls commit a batch twice, and so does `stamp-at-arrival`,
+//! a time taken when a copy arrives rather than carried; its `no-roll`
+//! control, a stager that keeps an idle slice, leaves a batch unanswered; its
+//! `any-stamp` mode holds with stamps of any value).
+//!
+//! A stamped batch's files are not read: the publisher trusts its stager's
+//! declaration of them, as it trusts their declared statistics. What reading
+//! them would also catch, files an orphan sweep removed while the batch was
+//! on its way, the stamp rules out instead. A sweep removes only files no
+//! commit names that are older than its age floor on the store's clock, and
+//! only in the writer's process; the publisher refuses a batch whose stamp is
+//! more than [`STAMP_MAX_AGE`] (ten minutes under that floor, and as much
+//! under a shorter configured one) behind the newest time a
+//! sweep of its writer measured ages against, checked once the batch's files
+//! are held, after which no sweep removes them. The stamp is no later than
+//! the store wrote the files, so a batch that passes has files no sweep could
+//! yet remove. A stager reads the time again every [`STAMP_REFRESH`], so
+//! stamps trail the store's time by little and a batch sent within its
+//! deadlines passes.
 //!
 //! Idleness is timed by one process, the writer, so neither another
 //! instance's clock nor a jump of the wall clock shortens it; a writer that
@@ -175,6 +197,26 @@ const RETIRED_BEFORE: &str = "before";
 /// and sends a batch (45 minutes in all), so no batch of a slice is still
 /// sent once it is retired.
 const SLICE_RETIREMENT_DELAY: std::time::Duration = std::time::Duration::from_hours(1);
+
+/// How long a stager stamps batches with the store's time it last read on the
+/// dataset's log head before it reads the time again
+/// ([`CayenneTableProvider::stamp_store_time`]).
+const STAMP_REFRESH: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The oldest stamp ([`StagedBatch::written_not_before_ms`]) a publisher
+/// commits, behind the newest log-head time an orphan sweep of its writer
+/// measured object ages against. Under the sweep's age floor, so no sweep has
+/// removed a file the store wrote at or after the stamp; over the longest a
+/// stager stages and sends a batch (45 minutes) plus the stamp's own lag, so
+/// a batch sent within its deadlines is not refused for its age.
+const STAMP_MAX_AGE: std::time::Duration = std::time::Duration::from_mins(50);
+const _: () = assert!(STAMP_MAX_AGE.as_secs() < super::orphan_sweep::ORPHAN_AGE_FLOOR.as_secs());
+const _: () = assert!(STAMP_MAX_AGE.as_secs() > 45 * 60 + STAMP_REFRESH.as_secs());
+// A retirement raises the mark past its slices' stamps. A batch of another
+// slice, stamped from a read up to STAMP_REFRESH before it was staged, is
+// still sent for up to 45 minutes: the delay covers both, so the mark never
+// passes a batch that may still be committed and resent.
+const _: () = assert!(SLICE_RETIREMENT_DELAY.as_secs() > 45 * 60 + STAMP_REFRESH.as_secs());
 
 /// For end-to-end tests that kill the publisher in the middle of a commit:
 /// `<point>:<number>:<secs>` holds the commit of every staged batch numbered
@@ -338,6 +380,16 @@ pub struct StagedBatch {
     /// table with the same key, so no scan skips a file by a tag computed
     /// another way.
     pub partition_spec: Vec<PartitionSpecField>,
+    /// A time on the store's clock no later than the store wrote any of the
+    /// files (milliseconds since the epoch): the store's time on the
+    /// dataset's log head as the stager last read it before the batch's
+    /// first upload ([`CayenneTableProvider::stamp_store_time`]). Taken once
+    /// and carried by every copy of the batch, so the publisher commits it,
+    /// records it as its slice's file time and checks it against the
+    /// retirement mark and the orphan sweep's age floor without reading the
+    /// files. `None` from a build that does not stamp, or a stager that could
+    /// not read the time: its publisher reads the files instead.
+    pub written_not_before_ms: Option<i64>,
     /// The stager's hold on the files, until the batch is handed off.
     hold: Option<StagedHold>,
 }
@@ -349,6 +401,7 @@ impl std::fmt::Debug for StagedBatch {
             .field("write_key", &self.write_key)
             .field("files", &self.files.len())
             .field("rows", &self.rows)
+            .field("written_not_before_ms", &self.written_not_before_ms)
             .field("held", &self.hold.is_some())
             .finish_non_exhaustive()
     }
@@ -407,6 +460,7 @@ type Reply = tokio::sync::oneshot::Sender<Result<StagedCommit>>;
 pub(crate) struct StagedCommitQueue {
     waiting: parking_lot::Mutex<Vec<QueuedBatch>>,
     retirement: SliceRetirement,
+    store_time: StoreTime,
 }
 
 impl Default for StagedCommitQueue {
@@ -414,8 +468,29 @@ impl Default for StagedCommitQueue {
         Self {
             waiting: parking_lot::Mutex::default(),
             retirement: SliceRetirement::new(SLICE_RETIREMENT_DELAY),
+            store_time: StoreTime::default(),
         }
     }
+}
+
+/// What this process knows of the store's clock for one dataset: times the
+/// store stamped on the dataset's log head when it was last written, as this
+/// process read them. Each is no later than the store's present when it was
+/// read, so no later than any file the store writes after it.
+#[derive(Default)]
+struct StoreTime {
+    /// The newest log-head time a stager of this process read, and when, by
+    /// this process's clock.
+    read: parking_lot::Mutex<Option<(i64, Instant)>>,
+    /// The newest log-head time an orphan sweep of this process measured
+    /// object ages against, or this writer read for its age check, with the
+    /// writer generation it was taken at. A sweep records it before it looks
+    /// at which files are held, and a publisher reads it after it holds a
+    /// batch's files, so a sweep that could remove those files is one whose
+    /// time the publisher sees. Kept only within one writer generation: a
+    /// sweep of another writer is of a time no later than this writer's own
+    /// first read after it took the dataset over.
+    swept: parking_lot::Mutex<Option<(i64, u64)>>,
 }
 
 /// What a dataset's writer keeps in its memory to retire idle stager slices
@@ -549,6 +624,8 @@ struct QueuedBatch {
     /// Its files' sizes as read when it arrived, outside the write lock
     /// ([`CayenneTableProvider::read_arrival_sizes`]).
     sizes: Option<ArrivalSizes>,
+    /// [`StagedBatch::written_not_before_ms`].
+    written_not_before_ms: Option<i64>,
     reply: Reply,
 }
 
@@ -707,7 +784,9 @@ const STAGED_BATCH_FORMAT: u32 = 1;
 /// [`StagedBatchId`]; a record without them decodes with no id, which a
 /// commit refuses. Tag 9, and a file's tag 4, carry the partition key its
 /// files are tagged under: a record without them commits its files untagged,
-/// which every scan reads.
+/// which every scan reads. Tag 10 carries
+/// [`StagedBatch::written_not_before_ms`]: a record without it has its files
+/// read by its publisher.
 #[derive(Clone, PartialEq, Message)]
 struct StagedBatchRecord {
     #[prost(uint32, tag = "1")]
@@ -726,6 +805,8 @@ struct StagedBatchRecord {
     number: u64,
     #[prost(message, repeated, tag = "9")]
     partition_spec: Vec<PartitionSpecFieldRecord>,
+    #[prost(int64, optional, tag = "10")]
+    written_not_before_ms: Option<i64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -779,6 +860,7 @@ impl StagedBatch {
             rows,
             ndv_sketches,
             partition_spec,
+            written_not_before_ms,
             hold,
         } = self;
         drop(hold);
@@ -812,6 +894,7 @@ impl StagedBatch {
                     column: field.column,
                 })
                 .collect(),
+            written_not_before_ms,
         }
         .encode_to_vec()
     }
@@ -867,6 +950,7 @@ impl StagedBatch {
                     column: field.column,
                 })
                 .collect(),
+            written_not_before_ms: record.written_not_before_ms,
             hold: None,
         })
     }
@@ -914,6 +998,9 @@ impl CayenneTableProvider {
             }
             .fail();
         };
+        // Read before any file is written, so the store writes every file of
+        // the batch after it.
+        let written_not_before_ms = self.stamp_store_time().await;
         // The guard ends the write on every path until the batch's hold owns
         // it, so a stage cancelled before then leaves no write behind (its
         // files are the orphan sweep's). A failure or an empty batch also
@@ -951,6 +1038,7 @@ impl CayenneTableProvider {
                 rows: 0,
                 ndv_sketches: None,
                 partition_spec: Vec::new(),
+                written_not_before_ms,
             });
         }
         // The write's observer recorded each file it closed, with its size and
@@ -989,6 +1077,7 @@ impl CayenneTableProvider {
                 .partition_key()
                 .map(super::partition_key::PartitionKey::spec)
                 .unwrap_or_default(),
+            written_not_before_ms,
         })
     }
 
@@ -1050,6 +1139,7 @@ impl CayenneTableProvider {
             rows,
             ndv_sketches,
             partition_spec,
+            written_not_before_ms,
             hold,
         } = batch;
         // Until the batch is checked, a stager's hold ends whenever this
@@ -1076,8 +1166,9 @@ impl CayenneTableProvider {
         };
         // Read before the batch queues, outside the write lock, so the round
         // that commits it does not wait on the store for it. Not when the
-        // caller holds the lock: the batch then commits alone, under it.
-        let sizes = if held.is_none() {
+        // caller holds the lock: the batch then commits alone, under it. Not
+        // for a stamped batch, whose files are not read.
+        let sizes = if held.is_none() && written_not_before_ms.is_none() {
             self.read_arrival_sizes(&files).await
         } else {
             None
@@ -1094,6 +1185,7 @@ impl CayenneTableProvider {
             hold,
             staged_here,
             sizes,
+            written_not_before_ms,
             reply,
         };
         // The commit runs to its end in a task of its own, holding the write
@@ -1177,6 +1269,7 @@ impl CayenneTableProvider {
                     queued.hold,
                     queued.staged_here,
                     queued.sizes.as_ref(),
+                    queued.written_not_before_ms,
                 )
                 .await;
             record_cayenne_write_phase(self.table_name(), "staged_batch_check", batch_started);
@@ -1263,6 +1356,7 @@ impl CayenneTableProvider {
         hold: Option<StagedHold>,
         staged_here: bool,
         sizes: Option<&ArrivalSizes>,
+        written_not_before_ms: Option<i64>,
     ) -> Checked {
         // Before anything is read or checked: a table that does not write the
         // dataset commits nothing, and its sender looks for the one that does.
@@ -1322,6 +1416,7 @@ impl CayenneTableProvider {
                         ndv_sketches.as_deref(),
                         staged_here,
                         sizes,
+                        written_not_before_ms,
                         retired_before,
                     )
                     .await
@@ -2085,10 +2180,12 @@ impl CayenneTableProvider {
     /// uncommitted files, once they are plain data files of the table's
     /// directory, carry statistics for the table's schema that account for
     /// `rows`, are exactly the batch's files this process holds when it staged
-    /// the batch (`staged_here`), and are exactly what the store holds under
-    /// their names. Returns the batch's column statistics, rebuilt from its
-    /// files' and `ndv_sketches`, and when the store wrote its files (`None`
-    /// for a batch of no files). A batch with a file the store wrote before
+    /// the batch (`staged_here`), and either carry a stamp recent enough that no
+    /// orphan sweep can have removed them ([`Self::check_staged_stamp`]) or,
+    /// unstamped, are exactly what the store holds under their names. Returns
+    /// the batch's column statistics, rebuilt from its files' and
+    /// `ndv_sketches`, and when the store wrote its files, by its stamp when it
+    /// has one (`None` for a batch of no files). A batch with a file the store wrote before
     /// `retired_before`, the dataset's retirement mark, is refused
     /// ([`Self::retire_idle_staged_slices`]).
     ///
@@ -2107,6 +2204,7 @@ impl CayenneTableProvider {
         ndv_sketches: Option<&[u8]>,
         staged_here: bool,
         sizes: Option<&ArrivalSizes>,
+        written_not_before_ms: Option<i64>,
         retired_before: i64,
     ) -> Result<(Arc<ColumnStatsAccumulator>, Option<WrittenSpan>)> {
         let table = self.table_name();
@@ -2189,7 +2287,7 @@ impl CayenneTableProvider {
                 ));
             }
             let written = self
-                .check_staged_file_sizes(&declared, sizes, &refused)
+                .check_staged_files_written(&declared, sizes, written_not_before_ms, &refused)
                 .await?;
             Self::check_written_after_retirement(written, retired_before, &refused)?;
             return Ok((Arc::new(stats), written));
@@ -2218,11 +2316,145 @@ impl CayenneTableProvider {
             );
         }
         let written = self
-            .check_staged_file_sizes(&declared, sizes, &refused)
+            .check_staged_files_written(&declared, sizes, written_not_before_ms, &refused)
             .await?;
         Self::check_written_after_retirement(written, retired_before, &refused)?;
         hold.keep();
         Ok((Arc::new(stats), written))
+    }
+
+    /// When the store wrote a batch's files, for its slice's file time and
+    /// the retirement mark, and that they may still be in the store: by its
+    /// stamp when it has one ([`Self::check_staged_stamp`]), by reading the
+    /// files otherwise ([`Self::check_staged_file_sizes`]). Called once the
+    /// batch's files are held, so no orphan sweep of this process removes
+    /// them from then on.
+    async fn check_staged_files_written(
+        &self,
+        declared: &BTreeMap<&str, u64>,
+        arrival: Option<&ArrivalSizes>,
+        written_not_before_ms: Option<i64>,
+        refused: &impl Fn(String) -> Error,
+    ) -> Result<Option<WrittenSpan>> {
+        match written_not_before_ms {
+            Some(stamp) => self.check_staged_stamp(declared, stamp, refused).await,
+            None => {
+                self.check_staged_file_sizes(declared, arrival, refused)
+                    .await
+            }
+        }
+    }
+
+    /// A stamped batch's files are trusted as declared: their stager wrote
+    /// them, at the sizes it declares, as it declares their statistics. What
+    /// is checked is that no orphan sweep can have removed them before they
+    /// were held: the stamp is no later than the store wrote them, so a stamp
+    /// within [`Self::stamp_max_age`] of the newest time a sweep measured ages
+    /// against ([`Self::swept_store_time`]) is of files younger than the
+    /// sweep's age floor. An older one is refused, its rows to be staged
+    /// again. The stamp is the batch's file time.
+    async fn check_staged_stamp(
+        &self,
+        declared: &BTreeMap<&str, u64>,
+        stamp: i64,
+        refused: &impl Fn(String) -> Error,
+    ) -> Result<Option<WrittenSpan>> {
+        let swept = self.swept_store_time().await?;
+        let max_age = self.stamp_max_age();
+        let max_age_ms = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
+        if stamp < swept.saturating_sub(max_age_ms) {
+            return Err(refused(format!(
+                "it was staged more than {} minutes before the dataset's latest cleanup of files no commit names, so some of its files may have been removed; stage its rows again in a new slice",
+                max_age.as_secs() / 60
+            )));
+        }
+        Ok((!declared.is_empty()).then_some(WrittenSpan {
+            oldest_ms: stamp,
+            newest_ms: stamp,
+        }))
+    }
+
+    /// How far a stamp may trail the newest swept time: [`STAMP_MAX_AGE`]
+    /// under the default orphan age floor, and as far under a shorter
+    /// configured floor (zero when the floor is zero), so the margin to the
+    /// floor holds whatever floor the sweep uses.
+    fn stamp_max_age(&self) -> std::time::Duration {
+        self.orphan_age_floor()
+            .saturating_sub(super::orphan_sweep::ORPHAN_AGE_FLOOR.saturating_sub(STAMP_MAX_AGE))
+    }
+
+    /// The newest log-head time an orphan sweep of this writer measured
+    /// object ages against in its current writer generation, read from the
+    /// log head now when there is none: a read after this writer took the
+    /// dataset over is no earlier than any time a sweep of an earlier writer
+    /// measured against. Called after the batch's files are held
+    /// ([`StoreTime::swept`]).
+    pub(crate) async fn swept_store_time(&self) -> Result<i64> {
+        let catalog = self.native_catalog()?;
+        let generation = catalog.writer_generation_of(self.table_id()).await;
+        let store_time = &self.staged_commits.store_time;
+        if let (Some(generation), Some((ms, at))) = (generation, *store_time.swept.lock())
+            && at == generation
+        {
+            return Ok(ms);
+        }
+        let ms = catalog
+            .head_store_time(self.table_id())
+            .await
+            .map_err(|source| Error::Catalog { source })?
+            .timestamp_millis();
+        if let Some(generation) = generation {
+            self.note_swept_store_time(ms, generation);
+        }
+        Ok(ms)
+    }
+
+    /// Record `ms`, a log-head time an orphan sweep of this writer measures
+    /// object ages against (or this writer read for its age check), at writer
+    /// `generation`. A sweep records it before it looks at which files are
+    /// held ([`StoreTime::swept`]).
+    pub(super) fn note_swept_store_time(&self, ms: i64, generation: u64) {
+        let mut swept = self.staged_commits.store_time.swept.lock();
+        *swept = Some(match *swept {
+            Some((known, at)) if at == generation => (known.max(ms), generation),
+            _ => (ms, generation),
+        });
+    }
+
+    /// The stamp for a batch staged now ([`StagedBatch::written_not_before_ms`]):
+    /// the newest store time this process read on the dataset's log head, by
+    /// a stager within [`STAMP_REFRESH`] or by an orphan sweep, read again
+    /// when the stager's read is older. Every one was read before the batch's
+    /// files are written, so none is later than the store writes them. `None`
+    /// when no time could be read: the batch's publisher reads its files.
+    pub(crate) async fn stamp_store_time(&self) -> Option<i64> {
+        let store_time = &self.staged_commits.store_time;
+        let swept = store_time.swept.lock().map(|(ms, _)| ms);
+        let cached = *store_time.read.lock();
+        let read = match cached {
+            Some((ms, at)) if at.elapsed() < STAMP_REFRESH => Some(ms),
+            _ => match self.native_catalog() {
+                Ok(catalog) => match catalog.head_store_time(self.table_id()).await {
+                    Ok(time) => {
+                        let ms = time.timestamp_millis();
+                        let mut read = store_time.read.lock();
+                        let newest = read.map_or(ms, |(known, _)| known.max(ms));
+                        *read = Some((newest, Instant::now()));
+                        Some(newest)
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            table = self.table_name(),
+                            %error,
+                            "Failed to read the store's time for a staged batch; its publisher reads its files instead"
+                        );
+                        cached.map(|(ms, _)| ms)
+                    }
+                },
+                Err(_) => cached.map(|(ms, _)| ms),
+            },
+        };
+        read.max(swept)
     }
 
     /// Read the sizes of `files`, a batch's declaration, as the store holds

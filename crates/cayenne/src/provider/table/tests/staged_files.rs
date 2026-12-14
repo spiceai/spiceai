@@ -371,6 +371,17 @@ fn names(batch: &StagedBatch) -> Vec<String> {
     names
 }
 
+/// `batch` without its stamp, as a stager of an earlier release sends it: its
+/// publisher reads its files to check them and to date them.
+fn unstamped(mut batch: StagedBatch) -> StagedBatch {
+    assert!(
+        batch.written_not_before_ms.is_some(),
+        "precondition: the batch was stamped when staged"
+    );
+    batch.written_not_before_ms = None;
+    batch
+}
+
 /// A staged batch is invisible until it commits; then its rows join the
 /// table's, every file it declared is in the current snapshot's manifest at
 /// the one sequence the commit drew, and a restart reads the same rows. A
@@ -490,16 +501,17 @@ async fn batches_take_sequences_in_commit_order() {
     );
 }
 
-/// A batch the store no longer holds as declared, a file gone or a file of
-/// another size, is refused and adds no row; the table then still commits a
-/// complete batch.
+/// An unstamped batch the store no longer holds as declared, a file gone or
+/// a file of another size, is refused and adds no row; the table then still
+/// commits a complete batch. (A stamped batch's files are trusted as
+/// declared: [`a_stamped_batch_reads_none_of_its_files`].)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_incomplete_batch_is_refused_and_adds_no_rows() {
     let ctx = SessionContext::new();
     let fixture = Fixture::new("staged_incomplete", &ctx).await;
     insert_batch(&fixture.provider, id_value_batch(schema(), &[1], &[10])).await;
 
-    let swept = fixture.stage(&[10, 11, 12]).await;
+    let swept = unstamped(fixture.stage(&[10, 11, 12]).await);
     let file = swept.files.first().expect("the batch has a file").clone();
     fixture
         .bucket
@@ -516,7 +528,7 @@ async fn an_incomplete_batch_is_refused_and_adds_no_rows() {
         "refused as incomplete, got: {error}"
     );
 
-    let resized = fixture.stage(&[20, 21]).await;
+    let resized = unstamped(fixture.stage(&[20, 21]).await);
     let file = resized.files.first().expect("the batch has a file").clone();
     let key = fixture.file_key(&file);
     fixture
@@ -905,8 +917,9 @@ async fn a_replica_stages_and_the_writer_commits() {
         "the replica reads the batch it staged once the writer commits it"
     );
 
-    // A replica-staged batch that lost a file before the commit adds nothing.
-    let swept = stage_on(&replica, &[200, 201]).await;
+    // An unstamped replica-staged batch that lost a file before the commit
+    // adds nothing.
+    let swept = unstamped(stage_on(&replica, &[200, 201]).await);
     let file = swept.files.first().expect("the batch has a file").clone();
     fixture
         .bucket
@@ -2319,7 +2332,8 @@ async fn a_batch_naming_files_the_table_holds_is_refused() {
 }
 
 /// A batch whose files the orphan sweep retired before it was sent is
-/// refused, a definite answer, and the dataset keeps committing: an append
+/// refused, a definite answer: by its stamp, older than the sweep allows, or
+/// unstamped, by its retired files' names, and the dataset keeps committing: an append
 /// and another batch commit afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_whose_files_were_retired_is_refused() {
@@ -2347,11 +2361,24 @@ async fn a_batch_whose_files_were_retired_is_refused() {
         .expect_err("a batch whose files were retired is refused");
     assert!(
         matches!(&error, Error::StagedBatchRefused { rows: 2, reason, .. }
+            if reason == "it was staged more than 0 minutes before the dataset's latest cleanup of files no commit names, so some of its files may have been removed; stage its rows again in a new slice"),
+        "refused by its stamp, older than the sweep allows with no age floor, got: {error}"
+    );
+    let error = provider
+        .commit_staged_files(unstamped(StagedBatch::decode(&late).expect("decode")))
+        .await
+        .expect_err("the same batch unstamped is refused");
+    assert!(
+        matches!(&error, Error::StagedBatchRefused { rows: 2, reason, .. }
             if reason == &format!("its file '{}' is already part of the dataset", declared[0])),
         "refused as retired, got: {error}"
     );
     assert_eq!(slice_positions(provider).await, Vec::new());
 
+    // With no age floor a sweep may remove any file older than its time, so
+    // even a fresh batch whose stamp trails that time is refused; under the
+    // default floor the restaged batch's stamp is well within it.
+    provider.set_orphan_age_floor(crate::provider::orphan_sweep::ORPHAN_AGE_FLOOR);
     insert_batch(provider, id_value_batch(schema(), &[3], &[30])).await;
     let next = stage_as(&replica, &[40], "a", 1).await.encode();
     assert_eq!(
@@ -2394,7 +2421,8 @@ async fn a_failed_attempt_leaves_the_files_a_resend_commits() {
     .await;
     let provider = &fixture.provider;
     insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
-    let bytes = stage_as(provider, &[10, 11], "a", 1).await.encode();
+    // Unstamped, so its publisher reads its file.
+    let bytes = unstamped(stage_as(provider, &[10, 11], "a", 1).await).encode();
     let batch = StagedBatch::decode(&bytes).expect("decode");
     let file = batch.files[0].name.clone();
     let sizes = fixture.stored_sizes(&batch).await;
@@ -2469,6 +2497,7 @@ async fn declaration_of(provider: &CayenneTableProvider, batch: &StagedBatch) ->
     copy.files = batch.files.clone();
     copy.rows = batch.rows;
     copy.ndv_sketches = batch.ndv_sketches.clone();
+    copy.written_not_before_ms = batch.written_not_before_ms;
     copy
 }
 
@@ -2496,7 +2525,8 @@ async fn a_cancelled_refusal_finishes_its_delete_before_a_resend() {
     .await;
     let provider = &fixture.provider;
     insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
-    let staged = stage_as(provider, &[10, 11], "a", 1).await;
+    // Unstamped, so its publisher reads its file.
+    let staged = unstamped(stage_as(provider, &[10, 11], "a", 1).await);
     let files = staged.files.clone();
     assert_eq!(files.len(), 1, "precondition: the batch is one file");
     let file = files[0].name.clone();
@@ -3822,6 +3852,20 @@ async fn a_staged_write_asks_for_one_encode_permit() {
 
     // And it does take that permit: with the whole budget held, it waits, and
     // once the budget is released the same write goes on to stage its batch.
+    // A delta acquire takes what is free after a bounded wait, so the whole
+    // budget is taken only once every permit is back.
+    let free = || {
+        crate::provider::write_budget::encode_budget_snapshot()
+            .expect("the budget is installed")
+            .available
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while free() < 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("every encode permit is returned once the commit is done");
     let all = crate::provider::write_budget::acquire_encode_permits(
         4,
         crate::provider::delta_encoding::WriteClass::Delta,
@@ -3829,6 +3873,7 @@ async fn a_staged_write_asks_for_one_encode_permit() {
     )
     .await
     .expect("the budget is installed");
+    assert_eq!(free(), 0, "premise: the whole budget is held");
     let blocked_ids = [4];
     let blocked = Box::pin(RecordBatchStreamAdapter::new(
         schema(),
@@ -3983,8 +4028,8 @@ impl ObjectStore for SizeReadStore {
     }
 }
 
-/// A round of batches sent together reads none of their files' sizes while
-/// it holds the write lock: each batch's sizes are read when it arrives,
+/// A round of unstamped batches sent together reads none of their files'
+/// sizes while it holds the write lock: each batch's sizes are read when it arrives,
 /// before it queues for the lock, so the round costs its record and commit
 /// whatever its number of batches. Every batch still commits, with its rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4008,7 +4053,7 @@ async fn a_round_reads_no_file_size_under_the_write_lock() {
     let mut files = 0;
     for slice in 0..SLICES {
         let ids = [100 + 2 * slice, 101 + 2 * slice];
-        let batch = stage_as(provider, &ids, &format!("s{slice}"), 1).await;
+        let batch = unstamped(stage_as(provider, &ids, &format!("s{slice}"), 1).await);
         files += batch.files.len();
         sent.push(batch.encode());
     }
@@ -4037,8 +4082,8 @@ async fn a_round_reads_no_file_size_under_the_write_lock() {
     );
 }
 
-/// A file removed by this process after its batch arrived, while the batch
-/// waits for the write lock, is still seen at the commit: a batch whose file
+/// A file of an unstamped batch removed by this process after the batch
+/// arrived, while it waits for the write lock, is still seen at the commit: a batch whose file
 /// was deleted is refused as incomplete and one whose file was replaced by
 /// another size as not matching its declaration, neither adds a row, and a
 /// batch sent with them whose files are untouched commits.
@@ -4048,9 +4093,9 @@ async fn a_file_removed_after_its_batch_arrived_is_still_refused() {
     let fixture = Fixture::new("staged_removed_after_arrival", &ctx).await;
     let provider = &fixture.provider;
     insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
-    let deleted = stage_as(provider, &[10, 11, 12], "deleted", 1).await;
-    let resized = stage_as(provider, &[20, 21], "resized", 1).await;
-    let kept = stage_as(provider, &[30], "kept", 1).await;
+    let deleted = unstamped(stage_as(provider, &[10, 11, 12], "deleted", 1).await);
+    let resized = unstamped(stage_as(provider, &[20, 21], "resized", 1).await);
+    let kept = unstamped(stage_as(provider, &[30], "kept", 1).await);
     let deleted_key = fixture.file_key(deleted.files.first().expect("the batch has a file"));
     let resized_key = fixture.file_key(resized.files.first().expect("the batch has a file"));
     let sent = [deleted.encode(), resized.encode(), kept.encode()];
@@ -4102,6 +4147,206 @@ async fn a_file_removed_after_its_batch_arrived_is_still_refused() {
         collect_id_value_pairs(&ctx, provider, fixture.name).await,
         rows_of([1, 30]),
         "the refused batches add no rows"
+    );
+}
+
+/// A batch staged by this release carries its stamp and commits from its
+/// declaration: none of its files' sizes is read, as it arrives or under the
+/// write lock. The same number of batches sent unstamped, as a stager of an
+/// earlier release sends them, have each file read once as they arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stamped_batch_reads_none_of_its_files() {
+    const SLICES: i64 = 4;
+    let ctx = SessionContext::new();
+    let store = Arc::new(SizeReadStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
+    ));
+    let fixture = Fixture::in_bucket(
+        "staged_stamped_unread",
+        &ctx,
+        VortexConfig::default(),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica(&replica_ctx).await;
+    let mut stamped = Vec::new();
+    let mut sent_unstamped = Vec::new();
+    let mut unstamped_files = 0;
+    for slice in 0..SLICES {
+        let batch = stage_as(&replica, &[100 + slice], &format!("s{slice}"), 1).await;
+        assert!(
+            batch.written_not_before_ms.is_some(),
+            "precondition: the replica stamps its batch"
+        );
+        stamped.push(batch.encode());
+        let batch = unstamped(stage_as(&replica, &[200 + slice], &format!("u{slice}"), 1).await);
+        unstamped_files += batch.files.len();
+        sent_unstamped.push(batch.encode());
+    }
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+
+    store.reset();
+    for answer in commit_together_after(provider, &stamped, async { store.arm() }).await {
+        assert_eq!(
+            answer.expect("each stamped batch commits"),
+            StagedCommit::Committed { rows: 1 }
+        );
+    }
+    assert_eq!(store.reads(), (0, 0), "no stamped batch's file is read");
+    // The first round is done, retirement step included, before the second
+    // counts the write lock's holders.
+    after_the_round(provider).await;
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the first round's maintenance");
+
+    store.reset();
+    for answer in commit_together_after(provider, &sent_unstamped, async { store.arm() }).await {
+        assert_eq!(
+            answer.expect("each unstamped batch commits"),
+            StagedCommit::Committed { rows: 1 }
+        );
+    }
+    assert_eq!(
+        store.reads(),
+        (unstamped_files, 0),
+        "each of the {unstamped_files} unstamped files is read once, as its batch arrives"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of(
+            std::iter::once(1)
+                .chain(100..100 + SLICES)
+                .chain(200..200 + SLICES)
+        )
+    );
+}
+
+/// A batch's stamp is no later than the store wrote any of its files, on the
+/// writer and on a replica, and is the time of the dataset's log head as
+/// last written before the batch was staged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_stamp_is_no_later_than_its_files() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_stamp_bound", &ctx).await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+    for (stager, ids) in [(provider, [10, 11]), (&replica, [20, 21])] {
+        let head = provider
+            .swept_store_time()
+            .await
+            .expect("read the log head's time");
+        // A store clock tick between the log head's write and the files'.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let batch = stage_on(stager, &ids).await;
+        let stamp = batch
+            .written_not_before_ms
+            .expect("a staged batch is stamped");
+        assert!(
+            stamp >= head,
+            "the stamp {stamp} is the log head's time {head} or later"
+        );
+        for file in &batch.files {
+            let written = fixture
+                .bucket
+                .head(&fixture.file_key(file))
+                .await
+                .expect("the batch's file is stored")
+                .last_modified
+                .timestamp_millis();
+            assert!(
+                stamp < written,
+                "the stamp {stamp} is before the store wrote '{}' at {written}",
+                file.name
+            );
+        }
+        fixture.commit(batch).await;
+    }
+}
+
+/// A stamped batch is refused once its stamp trails the newest time an
+/// orphan sweep of the writer measured file ages against by more than
+/// `STAMP_MAX_AGE`, ten minutes under the sweep's age floor: its files may
+/// be older than the floor, and swept. The refusal is definite, advances no
+/// slice and adds no rows; the same batch stamped exactly that far behind
+/// commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_stamped_too_long_before_a_sweep_is_refused() {
+    const MAX_AGE_MS: i64 = 50 * 60 * 1000;
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_stamp_too_old", &ctx).await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+    let bytes = stage_as(&replica, &[10, 11], "a", 1).await.encode();
+    // Another commit moves the log head on; the sweep then measures against it.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    insert_batch(provider, id_value_batch(schema(), &[2], &[20])).await;
+    provider.wait_for_orphan_sweep().await;
+    let sweep = provider
+        .sweep_orphan_files_now()
+        .await
+        .expect("run the orphan sweep");
+    assert_eq!(sweep.skipped, None, "precondition: the sweep ran");
+    assert_eq!(
+        sweep.retired,
+        Vec::<String>::new(),
+        "precondition: no file is past the default age floor"
+    );
+    let swept = provider.swept_store_time().await.expect("the sweep's time");
+    let stamp = StagedBatch::decode(&bytes)
+        .expect("decode")
+        .written_not_before_ms
+        .expect("stamped");
+    assert!(
+        stamp < swept,
+        "precondition: the sweep measured against a later log head ({stamp} < {swept})"
+    );
+
+    let mut late = StagedBatch::decode(&bytes).expect("decode");
+    late.written_not_before_ms = Some(swept - MAX_AGE_MS - 1);
+    let error = provider
+        .commit_staged_files(late)
+        .await
+        .expect_err("a batch stamped too long before the sweep is refused");
+    assert!(
+        matches!(&error, Error::StagedBatchRefused { rows: 2, reason, .. }
+            if reason == "it was staged more than 50 minutes before the dataset's latest cleanup of files no commit names, so some of its files may have been removed; stage its rows again in a new slice"),
+        "refused as possibly swept, got: {error}"
+    );
+    assert_eq!(slice_positions(provider).await, Vec::new());
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([1, 2])
+    );
+
+    let mut at_limit = StagedBatch::decode(&bytes).expect("decode");
+    at_limit.written_not_before_ms = Some(swept - MAX_AGE_MS);
+    assert_eq!(
+        provider
+            .commit_staged_files(at_limit)
+            .await
+            .expect("a batch stamped at the limit commits"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("a", 1)]
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([1, 2, 10, 11])
     );
 }
 
@@ -4253,14 +4498,18 @@ async fn a_staged_batch_of_interleaved_keys_is_one_file_per_key() {
     for parity in [0, 1] {
         assert_eq!(
             ids_of_parity(&ctx, fixture.name, parity).await,
-            (0..8_000).filter(|id| id % 2 == parity).collect::<Vec<i64>>(),
+            (0..8_000)
+                .filter(|id| id % 2 == parity)
+                .collect::<Vec<i64>>(),
             "the file recorded under key {parity} holds that key's rows"
         );
     }
 
     // Premise: the filtered scan does read by the recorded key, so a file
-    // holding the other key's rows would show. The same batch committed with
-    // its two files' keys swapped returns none of either key's rows.
+    // holding the other key's rows would show. The same batch declared with
+    // its two files' keys swapped, and sent encoded as another stager sends
+    // it (a batch committed where it was staged keeps the keys its write
+    // recorded), returns none of either key's rows.
     let swapped_ctx = SessionContext::new();
     let swapped_fixture =
         Fixture::partitioned("staged_interleaved_swapped", &swapped_ctx, by_parity()).await;
@@ -4279,7 +4528,36 @@ async fn a_staged_batch_of_interleaved_keys_is_one_file_per_key() {
     let first_key = swapped.files[0].partition_values.take();
     swapped.files[0].partition_values = swapped.files[1].partition_values.take();
     swapped.files[1].partition_values = first_key;
-    swapped_fixture.commit(swapped).await;
+    let swapped_keys = {
+        let mut keys: Vec<_> = swapped
+            .files
+            .iter()
+            .map(|file| file.partition_values.clone())
+            .collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(
+        commit_encoded(&swapped_fixture.provider, &swapped.encode())
+            .await
+            .expect("commit the batch with its keys swapped"),
+        StagedCommit::Committed { rows: 8_000 }
+    );
+    assert_eq!(
+        file_keys(&swapped_fixture.provider).await,
+        swapped_keys,
+        "premise: the files are recorded under the swapped keys"
+    );
+    assert_eq!(
+        collect_id_value_pairs(
+            &swapped_ctx,
+            &swapped_fixture.provider,
+            swapped_fixture.name
+        )
+        .await,
+        rows_of(0..8_000),
+        "premise: an unfiltered scan reads every file whatever its key"
+    );
     for parity in [0, 1] {
         assert_eq!(
             ids_of_parity(&swapped_ctx, swapped_fixture.name, parity).await,
@@ -4543,6 +4821,8 @@ async fn after_the_round(provider: &CayenneTableProvider) {
 /// slice whose file time is ahead of the store's time on the writer's
 /// latest commit is kept, so fresh batches are not refused. The mark survives a restart, and a writer
 /// that takes over retires nothing until the delay has passed on its clock.
+/// Its batches are unstamped, so their file times are the store's times on
+/// their files, which the test sets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_idle_slice_is_retired_and_its_late_batches_refused() {
     const MINUTE: i64 = 60_000;
@@ -4572,14 +4852,14 @@ async fn an_idle_slice_is_retired_and_its_late_batches_refused() {
             if reason.contains("older than the newest file of a staged slice the dataset retired"))
     };
 
-    let a1 = stage_as(provider, &[10], "a", 1).await.encode();
-    let b1 = stage_as(provider, &[20], "b", 1).await.encode();
+    let a1 = unstamped(stage_as(provider, &[10], "a", 1).await).encode();
+    let b1 = unstamped(stage_as(provider, &[20], "b", 1).await).encode();
     for batch in [&a1, &b1] {
         commit_encoded(provider, batch).await.expect("commit at T0");
     }
     writer.advance_slice_retirement_clock(minutes(40));
     store.set(T0 + 40 * MINUTE);
-    let a2 = stage_as(provider, &[11], "a", 2).await.encode();
+    let a2 = unstamped(stage_as(provider, &[11], "a", 2).await).encode();
     commit_encoded(provider, &a2).await.expect("commit a2");
     after_the_round(provider).await;
     assert_eq!(
@@ -4592,7 +4872,7 @@ async fn an_idle_slice_is_retired_and_its_late_batches_refused() {
     // 70, slice a, though its first batch is older, for 30.
     writer.advance_slice_retirement_clock(minutes(30));
     store.set(T0 + 70 * MINUTE);
-    let c1 = stage_as(provider, &[30], "c", 1).await.encode();
+    let c1 = unstamped(stage_as(provider, &[30], "c", 1).await).encode();
     commit_encoded(provider, &c1).await.expect("commit c1");
     after_the_round(provider).await;
     assert_eq!(
@@ -4640,15 +4920,16 @@ async fn an_idle_slice_is_retired_and_its_late_batches_refused() {
     // a host's clock running ahead stamps a local file; slice e commits a
     // batch with files, then only empty ones, every 40 minutes.
     store.set(T0 + 190 * MINUTE);
-    let f1 = stage_as(provider, &[50], "f", 1).await.encode();
+    let f1 = unstamped(stage_as(provider, &[50], "f", 1).await).encode();
     commit_encoded(provider, &f1).await.expect("commit f1");
     store.set(T0 + 71 * MINUTE);
-    let e1 = stage_as(provider, &[60], "e", 1).await.encode();
+    let e1 = unstamped(stage_as(provider, &[60], "e", 1).await).encode();
     commit_encoded(provider, &e1).await.expect("commit e1");
     for number in [2, 3] {
         writer.advance_slice_retirement_clock(minutes(40));
-        let mut empty = StagedBatch::decode(&stage_as(provider, &[], "e", number).await.encode())
-            .expect("decode an empty batch");
+        let mut empty =
+            StagedBatch::decode(&unstamped(stage_as(provider, &[], "e", number).await).encode())
+                .expect("decode an empty batch");
         empty.files.clear();
         assert_eq!(
             provider
@@ -4662,7 +4943,7 @@ async fn an_idle_slice_is_retired_and_its_late_batches_refused() {
     // 150 minutes in: slices a and c have not committed for 110 and 80,
     // slice f for 80, slice e for 0.
     store.set(T0 + 150 * MINUTE);
-    let g1 = stage_as(provider, &[70], "g", 1).await.encode();
+    let g1 = unstamped(stage_as(provider, &[70], "g", 1).await).encode();
     commit_encoded(provider, &g1).await.expect("commit g1");
     after_the_round(provider).await;
     assert_eq!(
@@ -4680,13 +4961,13 @@ async fn an_idle_slice_is_retired_and_its_late_batches_refused() {
         vec![("before".to_string(), T0 + 70 * MINUTE + 1)],
         "the mark passes slice c's newest file, not slice f's"
     );
-    let e4 = stage_as(provider, &[61], "e", 4).await.encode();
+    let e4 = unstamped(stage_as(provider, &[61], "e", 4).await).encode();
     assert_eq!(
         commit_encoded(provider, &e4).await.expect("commit e4"),
         StagedCommit::Committed { rows: 1 },
         "the slice kept by its empty batches takes its next batch"
     );
-    let fresh = stage_as(provider, &[80], "h", 1).await.encode();
+    let fresh = unstamped(stage_as(provider, &[80], "h", 1).await).encode();
     assert_eq!(
         commit_encoded(provider, &fresh)
             .await
@@ -4707,7 +4988,7 @@ async fn an_idle_slice_is_retired_and_its_late_batches_refused() {
     reopened
         .staged_commits
         .set_slice_retirement_delay(minutes(60));
-    let i1 = stage_as(&reopened, &[90], "i", 1).await.encode();
+    let i1 = unstamped(stage_as(&reopened, &[90], "i", 1).await).encode();
     commit_encoded(&reopened, &i1).await.expect("commit i1");
     after_the_round(&reopened).await;
     let error = commit_encoded(&reopened, &b1)
@@ -4732,7 +5013,7 @@ async fn an_idle_slice_is_retired_and_its_late_batches_refused() {
         .staged_commits
         .advance_slice_retirement_clock(minutes(60));
     store.set(T0 + 160 * MINUTE);
-    let i2 = stage_as(&reopened, &[91], "i", 2).await.encode();
+    let i2 = unstamped(stage_as(&reopened, &[91], "i", 2).await).encode();
     commit_encoded(&reopened, &i2).await.expect("commit i2");
     after_the_round(&reopened).await;
     assert_eq!(
@@ -4751,11 +5032,78 @@ async fn an_idle_slice_is_retired_and_its_late_batches_refused() {
     );
 }
 
+/// A slice's file time is the latest of its batches', not its last batch's:
+/// a batch may be stamped earlier than its predecessor (an unstamped batch is
+/// dated by its file, the next by the log head's older time). Retiring the
+/// slice raises the mark past the latest, so a late copy of the earlier batch
+/// is refused rather than committed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_copy_of_a_batch_stamped_after_its_successor_is_refused() {
+    let minutes = |n: u64| std::time::Duration::from_secs(60 * n);
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_stamps_out_of_order", &ctx).await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let writer = &provider.staged_commits;
+    writer.set_slice_retirement_delay(minutes(60));
+    let head = provider
+        .swept_store_time()
+        .await
+        .expect("the log head's time");
+
+    let mut first = stage_as(provider, &[10], "a", 1).await;
+    first.written_not_before_ms = Some(head);
+    let first = first.encode();
+    let mut second = stage_as(provider, &[11], "a", 2).await;
+    second.written_not_before_ms = Some(head - 1_000);
+    for batch in [first.clone(), second.encode()] {
+        assert_eq!(
+            commit_encoded(provider, &batch).await.expect("commit"),
+            StagedCommit::Committed { rows: 1 }
+        );
+    }
+    after_the_round(provider).await;
+    assert_eq!(
+        dataset_counters(provider, "spice_sys_staged_slice_activity").await,
+        vec![("a".to_string(), head)],
+        "the slice's file time is its latest batch's"
+    );
+
+    writer.advance_slice_retirement_clock(minutes(70));
+    let other = stage_as(provider, &[20], "b", 1).await.encode();
+    commit_encoded(provider, &other).await.expect("commit b1");
+    after_the_round(provider).await;
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("b", 1)],
+        "precondition: slice a is retired"
+    );
+    assert_eq!(
+        dataset_counters(provider, "spice_sys_staged_slices_retired").await,
+        vec![("before".to_string(), head + 1)],
+        "the mark is past the slice's latest file time"
+    );
+    let error = commit_encoded(provider, &first)
+        .await
+        .expect_err("a late copy of the earlier batch is refused");
+    assert!(
+        matches!(&error, Error::StagedBatchRefused { reason, .. }
+            if reason.contains("older than the newest file of a staged slice the dataset retired")),
+        "refused for the mark, got: {error}"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([1, 10, 11, 20]),
+        "every batch committed once"
+    );
+}
+
 /// A slice whose files carry times ahead of the store's, as a host's clock
 /// running ahead stamps a local file, is not retired while the store's time
 /// on the writer's latest commit is behind them, even when no batch with
 /// files from another host shows the store's time: retiring it would raise
-/// the mark past the present and refuse every fresh batch.
+/// the mark past the present and refuse every fresh batch. Its batches are
+/// unstamped: a stamped batch's file time is a store time, never ahead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slice_with_files_ahead_of_the_store_is_kept_and_fresh_batches_commit() {
     const MINUTE: i64 = 60_000;
@@ -4781,7 +5129,7 @@ async fn a_slice_with_files_ahead_of_the_store_is_kept_and_fresh_batches_commit(
 
     // Slice x's files are stamped 3 hours ahead; its commit is at T0.
     store.set(T0 + 180 * MINUTE);
-    let x1 = stage_as(provider, &[10], "x", 1).await.encode();
+    let x1 = unstamped(stage_as(provider, &[10], "x", 1).await).encode();
     store.set(T0);
     commit_encoded(provider, &x1).await.expect("commit x1");
     after_the_round(provider).await;
@@ -4790,7 +5138,7 @@ async fn a_slice_with_files_ahead_of_the_store_is_kept_and_fresh_batches_commit(
     // only an empty batch: slice x has been idle for 70 minutes.
     writer.advance_slice_retirement_clock(minutes(70));
     store.set(T0 + 70 * MINUTE);
-    let mut empty = StagedBatch::decode(&stage_as(provider, &[], "y", 1).await.encode())
+    let mut empty = StagedBatch::decode(&unstamped(stage_as(provider, &[], "y", 1).await).encode())
         .expect("decode an empty batch");
     empty.files.clear();
     assert_eq!(
@@ -4813,7 +5161,7 @@ async fn a_slice_with_files_ahead_of_the_store_is_kept_and_fresh_batches_commit(
     );
 
     store.set(T0 + 71 * MINUTE);
-    let z1 = stage_as(provider, &[20], "z", 1).await.encode();
+    let z1 = unstamped(stage_as(provider, &[20], "z", 1).await).encode();
     assert_eq!(
         commit_encoded(provider, &z1)
             .await

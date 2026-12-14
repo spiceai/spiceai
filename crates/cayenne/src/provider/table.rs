@@ -30323,7 +30323,7 @@ impl CayenneTableProvider {
     }
 
     /// The orphan sweep's age floor.
-    fn orphan_age_floor(&self) -> std::time::Duration {
+    pub(super) fn orphan_age_floor(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.orphan_age_floor_ms.load(Ordering::Acquire))
     }
 
@@ -30430,6 +30430,13 @@ impl CayenneTableProvider {
         // table last committed or was taken over. Read before the listing, so
         // an object written since is dated after it and kept as young.
         let store_now = native.head_store_time(&table_id).await?;
+        // A publisher checks a stamped batch's age against it, once it holds the
+        // batch's files: recorded before this sweep looks at which files are
+        // held, so a batch this sweep could remove files of is checked
+        // against this time.
+        if let Some(generation) = native.writer_generation_of(&table_id).await {
+            self.note_swept_store_time(store_now.timestamp_millis(), generation);
+        }
 
         let Some(named_before) = self.committed_data_file_keys().await? else {
             report.skipped = Some("the table's retired snapshots are not settled");
