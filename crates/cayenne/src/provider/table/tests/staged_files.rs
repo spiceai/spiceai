@@ -3708,6 +3708,13 @@ async fn a_staged_batch_is_one_encode_stream_and_one_file() {
         schema(),
         futures::stream::iter(batches.into_iter().map(Ok)),
     ));
+    // The shape the table's own last write recorded, which staging must leave
+    // as it is, neither overwritten nor cleared.
+    let table_write_shape = pack_write_shape(4, WriteShapeDecision::ConcurrencyBounded);
+    fixture
+        .provider
+        .last_write_shape
+        .store(table_write_shape, std::sync::atomic::Ordering::Relaxed);
     let staged = fixture
         .provider
         .stage_append_files(
@@ -3727,14 +3734,11 @@ async fn a_staged_batch_is_one_encode_stream_and_one_file() {
         names(&staged)
     );
     assert_eq!(
-        unpack_write_shape(
-            fixture
-                .provider
-                .last_write_shape
-                .load(std::sync::atomic::Ordering::Relaxed)
-        )
-        .0,
-        0,
+        fixture
+            .provider
+            .last_write_shape
+            .load(std::sync::atomic::Ordering::Relaxed),
+        table_write_shape,
         "a staged write records no write shape: its one encoder says nothing about how the table's own writes are sharded"
     );
     fixture.commit(staged).await;
@@ -3816,7 +3820,8 @@ async fn a_staged_write_asks_for_one_encode_permit() {
         rows_of(ids),
     );
 
-    // And it does take that permit: with the whole budget held, it waits.
+    // And it does take that permit: with the whole budget held, it waits, and
+    // once the budget is released the same write goes on to stage its batch.
     let all = crate::provider::write_budget::acquire_encode_permits(
         4,
         crate::provider::delta_encoding::WriteClass::Delta,
@@ -3829,22 +3834,36 @@ async fn a_staged_write_asks_for_one_encode_permit() {
         schema(),
         futures::stream::iter(vec![Ok(id_value_batch(schema(), &blocked_ids, &[40]))]),
     ));
-    let waited = tokio::time::timeout(
-        crate::provider::write_budget::DELTA_FULL_WIDTH_WAIT * 3,
-        fixture.provider.stage_append_files(
-            blocked,
-            StagedBatchId {
-                slice: "small".to_string(),
-                number: 2,
-            },
-        ),
-    )
-    .await;
+    let mut waiting = Box::pin(fixture.provider.stage_append_files(
+        blocked,
+        StagedBatchId {
+            slice: "small".to_string(),
+            number: 2,
+        },
+    ));
     assert!(
-        waited.is_err(),
+        tokio::time::timeout(
+            crate::provider::write_budget::DELTA_FULL_WIDTH_WAIT * 3,
+            &mut waiting
+        )
+        .await
+        .is_err(),
         "a staged write with no encode permit free must wait for one, not encode without it"
     );
     drop(all);
+    let staged = tokio::time::timeout(
+        crate::provider::write_budget::DELTA_FULL_WIDTH_WAIT * 3,
+        waiting,
+    )
+    .await
+    .expect("the waiting write stages once a permit is free")
+    .expect("stage the batch");
+    assert_eq!(names(&staged).len(), 1, "one file: {:?}", names(&staged));
+    fixture.commit(staged).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
+        rows_of([1, 2, 3, 4]),
+    );
 }
 
 /// A store that counts the size reads (`HEAD`s) of data files, each delayed
@@ -4153,14 +4172,9 @@ async fn a_batch_staged_elsewhere_for_a_partitioned_table_keeps_each_files_key()
     );
 }
 
-/// A staged batch for a partitioned table, its keys interleaved across many
-/// record batches, is one file per key: its one encode stream holds each key's
-/// rows until the batch ends rather than closing a file at each change of key.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_staged_batch_of_interleaved_keys_is_one_file_per_key() {
-    let ctx = SessionContext::new();
-    let fixture = Fixture::partitioned("staged_interleaved_keys", &ctx, by_parity()).await;
-    // 8 record batches of 1,000 rows, each holding both keys.
+/// 8 record batches of 1,000 rows, ids `0..8_000`, each batch holding both
+/// parities.
+fn interleaved_parity_stream() -> SendableRecordBatchStream {
     let batches: Vec<_> = (0..8_i64)
         .map(|chunk| {
             let ids: Vec<i64> = (chunk * 1_000..(chunk + 1) * 1_000).collect();
@@ -4168,14 +4182,49 @@ async fn a_staged_batch_of_interleaved_keys_is_one_file_per_key() {
             Ok(id_value_batch(schema(), &ids, &values))
         })
         .collect();
-    let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+    Box::pin(RecordBatchStreamAdapter::new(
         schema(),
         futures::stream::iter(batches),
-    ));
+    ))
+}
+
+/// The ids a scan of `table` filtered on its key `id % 2 = parity` returns,
+/// sorted: the scan reads only the files whose recorded key matches.
+async fn ids_of_parity(ctx: &SessionContext, table: &str, parity: i64) -> Vec<i64> {
+    ctx.sql(&format!(
+        "SELECT id FROM {table} WHERE id % 2 = {parity} ORDER BY id"
+    ))
+    .await
+    .expect("plan the filtered scan")
+    .collect()
+    .await
+    .expect("run the filtered scan")
+    .iter()
+    .flat_map(|batch| {
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("id is Int64")
+            .values()
+            .to_vec()
+    })
+    .collect()
+}
+
+/// A staged batch for a partitioned table, its keys interleaved across many
+/// record batches, is one file per key: its one encode stream holds each key's
+/// rows until the batch ends rather than closing a file at each change of key.
+/// Each file holds exactly its recorded key's rows, which a scan filtered on
+/// the key shows: it reads only the files recorded under that key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_batch_of_interleaved_keys_is_one_file_per_key() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::partitioned("staged_interleaved_keys", &ctx, by_parity()).await;
     let staged = fixture
         .provider
         .stage_append_files(
-            stream,
+            interleaved_parity_stream(),
             StagedBatchId {
                 slice: "interleaved".to_string(),
                 number: 1,
@@ -4201,6 +4250,43 @@ async fn a_staged_batch_of_interleaved_keys_is_one_file_per_key() {
         collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
         rows_of(0..8_000),
     );
+    for parity in [0, 1] {
+        assert_eq!(
+            ids_of_parity(&ctx, fixture.name, parity).await,
+            (0..8_000).filter(|id| id % 2 == parity).collect::<Vec<i64>>(),
+            "the file recorded under key {parity} holds that key's rows"
+        );
+    }
+
+    // Premise: the filtered scan does read by the recorded key, so a file
+    // holding the other key's rows would show. The same batch committed with
+    // its two files' keys swapped returns none of either key's rows.
+    let swapped_ctx = SessionContext::new();
+    let swapped_fixture =
+        Fixture::partitioned("staged_interleaved_swapped", &swapped_ctx, by_parity()).await;
+    let mut swapped = swapped_fixture
+        .provider
+        .stage_append_files(
+            interleaved_parity_stream(),
+            StagedBatchId {
+                slice: "interleaved".to_string(),
+                number: 1,
+            },
+        )
+        .await
+        .expect("stage the batch");
+    assert_eq!(swapped.files.len(), 2, "premise: one file per key");
+    let first_key = swapped.files[0].partition_values.take();
+    swapped.files[0].partition_values = swapped.files[1].partition_values.take();
+    swapped.files[1].partition_values = first_key;
+    swapped_fixture.commit(swapped).await;
+    for parity in [0, 1] {
+        assert_eq!(
+            ids_of_parity(&swapped_ctx, swapped_fixture.name, parity).await,
+            Vec::<i64>::new(),
+            "premise: a scan filtered on key {parity} reads only the files recorded under it"
+        );
+    }
 }
 
 /// A staged batch's tags commit only under the dataset's own partition key: a
