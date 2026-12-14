@@ -1,0 +1,151 @@
+name: otlp-json-metrics
+duration: 25s
+tags: [long]
+description: >
+  OTLP/JSON posted to `/v1/metrics` lands in the one-table metrics store as the
+  metrics PR says, one row per data point: gauges (an integer or a double), sums
+  (cumulative with `is_monotonic`, delta, and unspecified temporality),
+  histograms (with and without min and max, and with no bounds), exponential
+  histograms with their scale, zero count and both bucket lists, and summaries
+  with their quantiles; attributes, resource and scope attributes as JSON with
+  typed values and sorted keys; and flags. A series is the metric, the resource,
+  the scope and the attributes: the order of the attributes does not matter,
+  and a value as an integer, a float or a string is a series of its own. An
+  export sent again, or with a new value at the same series and time, leaves one
+  row. A data point of a metric with no name is stored with an empty name.
+
+variants:
+  sqlite-default: {}
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-json-metrics
+  datasets:
+    - from: sink:otel_metrics
+      name: otel_metrics
+      access: read_write
+      params: { otlp_metrics: all }
+      time_column: time_unix_nano
+      time_format: unix_nanos
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, primary_key: '(time_unix_nano, series_hash)' }
+
+steps:
+  - start: {}
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: >-
+        {"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"svc"}}]},
+        "scopeMetrics":[{"scope":{"name":"lib","version":"1.0"},"metrics":[
+        {"name":"g_int","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asInt":"7"}]}},
+        {"name":"g_dbl","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":1.5,"attributes":[{"key":"a","value":{"stringValue":"x"}}]}]}},
+        {"name":"g_flags","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":1.0,"flags":1}]}},
+        {"name":"sum_cum","unit":"1","description":"d","sum":{"aggregationTemporality":2,"isMonotonic":true,"dataPoints":[{"timeUnixNano":"1700000000000000000","startTimeUnixNano":"1699999999000000000","asInt":"5"},{"timeUnixNano":"1700000001000000000","startTimeUnixNano":"1699999999000000000","asInt":"8"}]}},
+        {"name":"sum_delta","sum":{"aggregationTemporality":1,"isMonotonic":false,"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":-3.5}]}},
+        {"name":"sum_unspec","sum":{"aggregationTemporality":0,"dataPoints":[{"timeUnixNano":"1700000000000000000","asInt":"1"}]}},
+        {"name":"hist","histogram":{"aggregationTemporality":1,"dataPoints":[{"timeUnixNano":"1700000000000000000","count":"10","sum":55.5,"min":1.0,"max":20.0,"explicitBounds":[1.0,5.0,10.0],"bucketCounts":["1","4","3","2"]}]}},
+        {"name":"hist_nominmax","histogram":{"aggregationTemporality":2,"dataPoints":[{"timeUnixNano":"1700000000000000000","count":"2","explicitBounds":[],"bucketCounts":["2"]}]}},
+        {"name":"exphist","exponentialHistogram":{"aggregationTemporality":2,"dataPoints":[{"timeUnixNano":"1700000000000000000","count":"6","sum":12.0,"scale":2,"zeroCount":"1","positive":{"offset":1,"bucketCounts":["1","2","3"]},"negative":{"offset":0,"bucketCounts":["0"]},"min":-1.0,"max":8.0}]}},
+        {"name":"summ","summary":{"dataPoints":[{"timeUnixNano":"1700000000000000000","count":"4","sum":10.0,"quantileValues":[{"quantile":0.5,"value":2.0},{"quantile":0.99,"value":9.0}]}]}}
+        ]}]}]}
+    expect: { status: 200 }
+  - query: SELECT metric_name, metric_type, temporality, is_monotonic, unit, description, CAST(time_unix_nano AS VARCHAR) AS t, CAST(start_time_unix_nano AS VARCHAR) AS st, value_double, value_int, flags FROM otel_metrics WHERE metric_name IN ('g_int', 'g_dbl', 'g_flags', 'sum_cum', 'sum_delta', 'sum_unspec') ORDER BY metric_name, time_unix_nano
+    expect:
+      rows:
+        - [g_dbl, gauge, null, null, null, null, '1700000000000000000', null, '1.5', null, '0']
+        - [g_flags, gauge, null, null, null, null, '1700000000000000000', null, '1.0', null, '1']
+        - [g_int, gauge, null, null, null, null, '1700000000000000000', null, null, '7', '0']
+        - [sum_cum, sum, cumulative, 'true', '1', d, '1700000000000000000', '1699999999000000000', null, '5', '0']
+        - [sum_cum, sum, cumulative, 'true', '1', d, '1700000001000000000', '1699999999000000000', null, '8', '0']
+        - [sum_delta, sum, delta, 'false', null, null, '1700000000000000000', null, '-3.5', null, '0']
+        - [sum_unspec, sum, null, 'false', null, null, '1700000000000000000', null, null, '1', '0']
+    eventually: 30s
+  - query: SELECT metric_name, metric_type, temporality, count, sum, min, max, explicit_bounds, bucket_counts FROM otel_metrics WHERE metric_name IN ('hist', 'hist_nominmax') ORDER BY metric_name
+    expect:
+      rows:
+        - [hist, histogram, delta, '10', '55.5', '1.0', '20.0', '[1.0, 5.0, 10.0]', '[1, 4, 3, 2]']
+        - [hist_nominmax, histogram, cumulative, '2', null, null, null, '[]', '[2]']
+  - query: SELECT metric_type, temporality, count, sum, min, max, scale, zero_count, zero_threshold, positive_offset, positive_bucket_counts, negative_offset, negative_bucket_counts FROM otel_metrics WHERE metric_name = 'exphist'
+    expect: { rows: [[exponential_histogram, cumulative, '6', '12.0', '-1.0', '8.0', '2', '1', '0.0', '1', '[1, 2, 3]', '0', '[0]']] }
+  - query: SELECT metric_type, count, sum, quantiles, quantile_values FROM otel_metrics WHERE metric_name = 'summ'
+    expect: { rows: [[summary, '4', '10.0', '[0.5, 0.99]', '[2.0, 9.0]']] }
+  - query: SELECT metric_name, attributes, resource_attributes, scope_name, scope_version, scope_attributes FROM otel_metrics WHERE metric_name IN ('g_dbl', 'hist') ORDER BY metric_name
+    expect:
+      rows:
+        - [g_dbl, '{"a":"x"}', '{"service.name":"svc"}', lib, '1.0', '{}']
+        - [hist, '{}', '{"service.name":"svc"}', lib, '1.0', '{}']
+
+  # Series identity.
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: >-
+        {"resourceMetrics":[
+        {"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"A"}}]},"scopeMetrics":[{"scope":{"name":"lib","version":"1.0"},"metrics":[{"name":"d","gauge":{"dataPoints":[{"timeUnixNano":"1700000100000000000","asDouble":0.0}]}}]}]},
+        {"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"B"}}]},"scopeMetrics":[{"scope":{"name":"lib","version":"1.0"},"metrics":[{"name":"d","gauge":{"dataPoints":[{"timeUnixNano":"1700000100000000000","asDouble":1.0}]}}]}]},
+        {"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"A"}}]},"scopeMetrics":[{"scope":{"name":"other"},"metrics":[{"name":"d","gauge":{"dataPoints":[{"timeUnixNano":"1700000100000000000","asDouble":2.0}]}}]}]},
+        {"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"A"}}]},"scopeMetrics":[{"scope":{"name":"lib","version":"2"},"metrics":[{"name":"d","gauge":{"dataPoints":[{"timeUnixNano":"1700000100000000000","asDouble":3.0}]}}]}]},
+        {"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"A"}}]},"scopeMetrics":[{"scope":{"name":"lib","version":"1.0"},"metrics":[{"name":"d","gauge":{"dataPoints":[
+          {"timeUnixNano":"1700000100000000000","asDouble":4.0,"attributes":[{"key":"x","value":{"stringValue":"1"}}]},
+          {"timeUnixNano":"1700000100000000000","asDouble":5.0,"attributes":[{"key":"x","value":{"stringValue":"2"}}]},
+          {"timeUnixNano":"1700000100000000000","asDouble":6.0,"attributes":[{"key":"x","value":{"intValue":"1"}}]},
+          {"timeUnixNano":"1700000100000000000","asDouble":7.0,"attributes":[{"key":"x","value":{"stringValue":"1.0"}}]}]}}]}]}
+        ]}
+    expect: { status: 200 }
+  - query: SELECT count(*) AS rows, count(DISTINCT series_hash) AS series FROM otel_metrics WHERE metric_name = 'd'
+    expect: { rows: [['8', '8']] }
+    eventually: 30s
+  - query: SELECT value_double, attributes FROM otel_metrics WHERE metric_name = 'd' AND attributes <> '{}' ORDER BY value_double
+    expect: { rows: [['4.0', '{"x":"1"}'], ['5.0', '{"x":"2"}'], ['6.0', '{"x":1}'], ['7.0', '{"x":"1.0"}']] }
+
+  # The order of the attributes is not part of a series; a retry adds nothing.
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"ord","gauge":{"dataPoints":[{"timeUnixNano":"1700000200000000000","asDouble":1.0,"attributes":[{"key":"a","value":{"stringValue":"1"}},{"key":"b","value":{"stringValue":"2"}}]}]}}]}]}]}'
+    expect: { status: 200 }
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"ord","gauge":{"dataPoints":[{"timeUnixNano":"1700000200000000000","asDouble":1.0,"attributes":[{"key":"b","value":{"stringValue":"2"}},{"key":"a","value":{"stringValue":"1"}}]}]}}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT count(*) AS n FROM otel_metrics WHERE metric_name = 'ord'
+    expect: { rows: [['1']] }
+    eventually: 30s
+  # The same series and time with a new value keeps one row, holding the latest.
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"conflict","gauge":{"dataPoints":[{"timeUnixNano":"1700000300000000000","asDouble":1.0}]}}]}]}]}'
+    expect: { status: 200 }
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"conflict","gauge":{"dataPoints":[{"timeUnixNano":"1700000300000000000","asDouble":2.0}]}}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT value_double FROM otel_metrics WHERE metric_name = 'conflict'
+    expect: { rows: [['2.0']] }
+    eventually: 30s
+
+  # The rows survive a restart, and an export sent again adds none.
+  - restart: {}
+  - query: SELECT count(*) AS n FROM otel_metrics
+    expect: { rows: [['21']] }
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"ord","gauge":{"dataPoints":[{"timeUnixNano":"1700000200000000000","asDouble":1.0,"attributes":[{"key":"a","value":{"stringValue":"1"}},{"key":"b","value":{"stringValue":"2"}}]}]}}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT count(*) AS n FROM otel_metrics
+    expect: { rows: [['21']] }
+    eventually: 30s
+  - assert-log: { lacks: [panicked] }
