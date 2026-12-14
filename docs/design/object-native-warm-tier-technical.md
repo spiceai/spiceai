@@ -701,8 +701,9 @@ Opening the warm tier rebuilds the in-memory index from the slabs:
    (a crash beat a refused entry's tombstone) keeps none: slab numbers and
    offsets follow reservation, not admission, so neither tells which version
    was admitted. So does an object with two copies of a block not proven
-   to be of one version: both must name the same e-tag or version id (an
-   upload's copy has no version until the upload completes). Otherwise a block in two slabs keeps its newest copy. Dropped entries and
+   to be of one version: the slabs holding them must record the same e-tag
+   or version id for the object (a slab records one set of metadata per
+   object, and an upload's blocks have none until the upload completes). Otherwise a block in two slabs keeps its newest copy. Dropped entries and
    older copies are tombstoned (or their slab quarantined). A second crash
    part way through these tombstones can leave one version listed, possibly
    the refused one; an object never lists two.
@@ -712,7 +713,7 @@ slabs and writes their indexes, so the next open reads indexes only. The runtime
 closes the warm tier at shutdown, after compaction drains and the catalogs close,
 within up to 30 s (the runtime's default shutdown timeout). A kill skips the close and the next open rescans
 the slabs without an index: the two active ones (at most 16 MiB each) and any
-sealed one whose last write was still in flight.
+sealed one whose index was not yet written.
 
 ### Sizing and mount rules
 
