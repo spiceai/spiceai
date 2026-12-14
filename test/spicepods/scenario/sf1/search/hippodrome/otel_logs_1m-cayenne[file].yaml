@@ -13,7 +13,7 @@ name: hippodrome-otel_logs_1m-cayenne[file]-no_fts
 # `otel_logs_1m-full_text_search-cayenne[file].yaml`, which answers `text_match` from the index.
 #
 # Data: the first 1,000,000 rows of searchbench's `otel_logs` corpus, in
-# `<data dir>/otel_logs_1m/part_000.parquet`. `scripts/searchbench_slice_otel_logs.py` writes it.
+# `<data dir>/otel_logs_1m/part_000.parquet`; `scripts/searchbench_slice_otel_logs.py --rows 1000000` writes it.
 runtime:
   caching:
     sql_results:

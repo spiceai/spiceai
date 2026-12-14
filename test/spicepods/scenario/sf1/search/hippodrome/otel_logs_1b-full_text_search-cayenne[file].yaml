@@ -1,0 +1,42 @@
+version: v1
+kind: Spicepod
+name: hippodrome-otel_logs_1b-cayenne[file]-fts
+
+# Log search latency benchmark, with the 57 Hippodrome queries of searchbench
+# (https://github.com/quickwit-oss/searchbench, run set `runs/hippo-20261105`), for
+# `testoperator run bench` with the scenario query file `test/scenario/search/hippodrome.yaml`:
+#   testoperator run bench -p <this file> -d <data dir> --query-set scenario \
+#     --scenario-query-file test/scenario/search/hippodrome.yaml --disable-caching
+#
+# Full-text arm: `text_match` on `Body` is answered from the full-text index of the column.
+# Compare with `otel_logs_1b-cayenne[file].yaml`, which has no index.
+#
+# Data: the first 997,785,600 rows of searchbench's `otel_logs` corpus, in
+# `<data dir>/otel_logs_1b/part_000.parquet`; it is all of `s3://public-pme/text_bench/part_000.parquet` (about 41 GB).
+runtime:
+  caching:
+    sql_results:
+      enabled: false
+
+datasets:
+  - from: file:data/otel_logs_1b/part_000.parquet
+    name: otel_logs_raw
+    params:
+      file_format: parquet
+
+views:
+  # The corpus has no unique column, and the full-text index needs a row id, so the view adds
+  # `_id`. Acceleration and search live on the view.
+  - name: otel_logs
+    sql: |
+      SELECT CAST(row_number() OVER () AS BIGINT) AS _id, * FROM otel_logs_raw
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file
+    columns:
+      - name: Body
+        full_text_search:
+          enabled: true
+          row_id:
+            - _id
