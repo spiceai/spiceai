@@ -43,7 +43,7 @@ use crate::{
     compare,
     script::{
         Action, ProxyFault, RunVariants, Script, SidecarSpec, Step, Tier, Timing, VariantSpec,
-        matrix_combinations,
+        when_matches,
     },
     source::{self, Source},
     spiced::{ContainerRun, Spiced},
@@ -138,8 +138,9 @@ impl Slots {
     /// Waits for `n` slots (all of them when `n` is more than there are),
     /// counting the time they are held toward each of `busy`.
     async fn take(&self, n: u32, busy: &[Arc<Busy>]) -> Result<Held> {
+        let n = n.clamp(1, self.size);
         let permit = Arc::clone(&self.semaphore)
-            .acquire_many_owned(n.clamp(1, self.size))
+            .acquire_many_owned(n)
             .await
             .context("the --jobs budget was closed")?;
         for b in busy {
@@ -148,6 +149,8 @@ impl Slots {
         Ok(Held {
             _permit: permit,
             busy: busy.to_vec(),
+            n,
+            size: self.size,
         })
     }
 }
@@ -225,6 +228,16 @@ impl ComboSlots<'_> {
 struct Held {
     _permit: tokio::sync::OwnedSemaphorePermit,
     busy: Vec<Arc<Busy>>,
+    /// How many slots it holds, of the budget's `size`.
+    n: u32,
+    size: u32,
+}
+
+impl Held {
+    /// Whether these slots are enough for what `take(want)` would hold.
+    fn covers(&self, want: u32) -> bool {
+        self.n >= want.clamp(1, self.size)
+    }
 }
 
 impl Drop for Held {
@@ -235,71 +248,107 @@ impl Drop for Held {
     }
 }
 
-/// The `spiced` processes one instance of `script` runs at once: itself, its
-/// executors on a cluster, and its sidecar.
-fn instance_weight(script: &Script, options: &Options) -> u32 {
-    let cluster = (options.cluster || script.defaults.cluster.is_some())
-        && script.defaults.executor_args.is_none();
-    let executors = if cluster {
-        script.defaults.cluster.as_ref().map_or(1, |c| c.executors)
+/// The `spiced` processes one instance of `variant` can run at once: itself,
+/// its executors on a cluster (spares included, which `add-executor` starts
+/// while the instance holds its slots), and its sidecar.
+fn instance_weight(script: &Script, variant: &VariantSpec, options: &Options) -> u32 {
+    let executors = if runs_cluster(script, variant, options) {
+        script
+            .cluster_of(variant)
+            .map_or(1, |c| c.executors + c.spare)
     } else {
         usize::from(script.defaults.executor_args.is_some())
     };
-    let processes = 1 + executors + usize::from(script.sidecar.is_some());
+    let processes = 1 + executors + usize::from(script.sidecar_of(variant).is_some());
     u32::try_from(processes).unwrap_or(u32::MAX)
 }
 
-/// Whether the instances of a run have executors, which a step's
-/// `cluster:` asks about: a cluster by `--cluster` or `defaults.cluster`, or
-/// an executor started by `defaults.executor-args`.
-fn runs_executors(script: &Script, options: &Options) -> bool {
-    options.cluster || script.defaults.cluster.is_some() || script.defaults.executor_args.is_some()
+/// The variants that run in matrix combination `combo`; a script without
+/// `variants:` runs one, `default`, with no patch.
+fn combo_variants<'a>(
+    script: &'a Script,
+    combo: &Map<String, Value>,
+) -> Vec<(&'a str, &'a VariantSpec)> {
+    static DEFAULT: std::sync::LazyLock<VariantSpec> =
+        std::sync::LazyLock::new(VariantSpec::default);
+    if script.variants.is_empty() {
+        return vec![("default", &*DEFAULT)];
+    }
+    script
+        .variants
+        .iter()
+        .filter(|(_, v)| when_matches(&v.when, combo))
+        .map(|(name, v)| (name.as_str(), v))
+        .collect()
 }
 
-/// Whether the instances run as a cluster: a scheduler with the executors of
-/// `defaults.cluster` (or `--cluster`), rather than `executor-args`.
-fn runs_cluster(script: &Script, options: &Options) -> bool {
-    (options.cluster || script.defaults.cluster.is_some())
+/// The slots the instances of `combo` hold: each variant's own (see
+/// [`instance_weight`]), in `combo_variants` order.
+fn combo_instance_weights(
+    script: &Script,
+    options: &Options,
+    combo: &Map<String, Value>,
+) -> Vec<u32> {
+    combo_variants(script, combo)
+        .into_iter()
+        .map(|(_, variant)| instance_weight(script, variant, options))
+        .collect()
+}
+
+/// Whether an instance of `variant` runs as a cluster: a scheduler with the
+/// executors of the variant's `cluster:`, `defaults.cluster` (or
+/// `--cluster`), rather than `executor-args`.
+fn runs_cluster(script: &Script, variant: &VariantSpec, options: &Options) -> bool {
+    (options.cluster || script.cluster_of(variant).is_some())
         && script.defaults.executor_args.is_none()
 }
 
-/// Whether the cluster's executors run in containers of their own.
-fn executors_in_containers(script: &Script, options: &Options) -> bool {
-    runs_cluster(script, options)
-        && script
-            .defaults
-            .cluster
-            .as_ref()
-            .is_some_and(|c| c.containers)
+/// Whether an instance of `variant` has executors, which a step's `cluster:`
+/// asks about: a cluster by `--cluster`, `defaults.cluster` or the variant's
+/// `cluster:`, or an executor started by `defaults.executor-args`.
+fn with_executors(script: &Script, variant: &VariantSpec, options: &Options) -> bool {
+    runs_cluster(script, variant, options) || script.defaults.executor_args.is_some()
 }
 
-/// The most executor containers a combination's instances start: every
-/// executor and spare of every instance, where executors run in containers.
-/// Instances skipped when they are created start none, so the combination
-/// gives their share back then.
+/// Whether an instance of `variant` runs its cluster's executors in
+/// containers of their own.
+fn executors_in_containers(script: &Script, variant: &VariantSpec, options: &Options) -> bool {
+    runs_cluster(script, variant, options)
+        && script.cluster_of(variant).is_some_and(|c| c.containers)
+}
+
+/// Whether any instance of the script runs its executors in containers.
+fn any_executors_in_containers(script: &Script, options: &Options) -> bool {
+    if script.variants.is_empty() {
+        executors_in_containers(script, &VariantSpec::default(), options)
+    } else {
+        script
+            .variants
+            .values()
+            .any(|variant| executors_in_containers(script, variant, options))
+    }
+}
+
+/// The most executor containers the instances of a combination start, which
+/// the combination reserves room for before starting any.
 fn executor_containers_bound(
     script: &Script,
     options: &Options,
     combo: &Map<String, Value>,
 ) -> u64 {
-    if !cfg!(target_os = "linux") || !executors_in_containers(script, options) {
+    if !cfg!(target_os = "linux") {
         return 0;
     }
-    let per_instance = script
-        .defaults
-        .cluster
-        .as_ref()
-        .map_or(1, |c| c.executors + c.spare);
-    let variants = if script.variants.is_empty() {
-        1
-    } else {
-        script
-            .variants
-            .values()
-            .filter(|v| when_matches(&v.when, combo))
-            .count()
-    };
-    u64::try_from(per_instance * variants * options.targets.len()).unwrap_or(u64::MAX)
+    let per_target: usize = combo_variants(script, combo)
+        .into_iter()
+        .filter(|(_, variant)| executors_in_containers(script, variant, options))
+        .map(|(_, variant)| {
+            script
+                .cluster_of(variant)
+                .map_or(1, |c| c.executors + c.spare)
+        })
+        .sum();
+    u64::try_from(per_target * options.targets.len()).unwrap_or(u64::MAX)
 }
 
 /// How a combination's instances run.
@@ -524,6 +573,8 @@ pub struct Report {
 struct Instance {
     label: String,
     variant: String,
+    /// The slots it holds while it runs (see [`instance_weight`]).
+    weight: u32,
     spiced: Spiced,
     /// The binary under test, which an `upgrade` step starts.
     target_binary: PathBuf,
@@ -766,7 +817,8 @@ impl Sources {
 
 pub async fn run_script(script: &Script, options: &Options, slots: &Slots) -> Result<Report> {
     let script_busy = Arc::new(Busy::default());
-    let runs = matrix_combinations(&script.matrix)
+    let runs = script
+        .combinations()
         .into_iter()
         .enumerate()
         .map(|(combo_index, combo)| {
@@ -853,19 +905,56 @@ async fn run_combination(
             .context("base release was not fetched")?;
         say!("   from   v{} ({from})", release.version);
     }
-    // The steps of this matrix combination, and of a run with or without
-    // executors.
-    let with_executors = runs_executors(script, options);
-    let steps: Vec<Step> = script
-        .steps
-        .iter()
-        .filter(|s| when_matches(&s.when, combo) && s.cluster.is_none_or(|c| c == with_executors))
-        .cloned()
+    // The steps of this matrix combination, without those whose `cluster:`
+    // no instance of it matches. Each instance checks it again (see
+    // `applies`), since a variant may run as a cluster when the others do
+    // not; in lockstep a source step runs once for every instance, so its
+    // `cluster:` must hold for all of them.
+    let topologies: Vec<bool> = combo_variants(script, combo)
+        .into_iter()
+        .map(|(_, variant)| with_executors(script, variant, options))
         .collect();
+    let mut steps = Vec::new();
+    for (i, step) in script.steps.iter().enumerate() {
+        if !when_matches(&step.when, combo) {
+            continue;
+        }
+        if step
+            .cluster
+            .is_some_and(|cluster| !topologies.contains(&cluster))
+        {
+            continue;
+        }
+        steps.push((i, step.clone()));
+    }
+    let (numbers, steps): (Vec<usize>, Vec<Step>) = steps.into_iter().unzip();
     let schedule = schedule(script, &steps);
-    let weight = instance_weight(script, options);
-    let instance_count =
-        u32::try_from(options.targets.len() * script.variants.len().max(1)).unwrap_or(u32::MAX);
+    if matches!(schedule, Schedule::Lockstep) {
+        for (i, step) in numbers.iter().zip(&steps) {
+            if let Some(cluster) = step.cluster {
+                ensure!(
+                    !is_source_step(&step.action) || topologies.iter().all(|&t| t == cluster),
+                    "step {}: `cluster: {cluster}` on a step every instance shares in lockstep \
+                     (a source control or `sleep`) cannot hold for only some of them, and here \
+                     some variants run as a cluster and others do not; drop it, or move the \
+                     variants into separate scripts",
+                    i + 1
+                );
+            }
+        }
+    }
+    // Each instance holds its own variant's slots, all of them at once in
+    // lockstep. In an independent run the slots of the first variant
+    // (`create_instances` order) are taken before any instance exists; when
+    // that variant is skipped, the first instance created gives them back and
+    // waits for its own if they are too few (`run_independent`).
+    let weights = combo_instance_weights(script, options, combo);
+    let targets = u32::try_from(options.targets.len()).unwrap_or(u32::MAX);
+    let all_weight = weights
+        .iter()
+        .fold(0u32, |sum, w| sum.saturating_add(*w))
+        .saturating_mul(targets);
+    let first_weight = weights.first().copied().unwrap_or(1);
     let matrix_ctx = json!({ "matrix": combo });
     let mut resolved = Vec::new();
     for (name, spec) in &script.sources {
@@ -910,8 +999,8 @@ async fn run_combination(
     // combinations hold no containers.
     let first_permit = slots
         .take(match schedule {
-            Schedule::Independent => weight,
-            Schedule::Lockstep => weight.saturating_mul(instance_count),
+            Schedule::Independent => first_weight,
+            Schedule::Lockstep => all_weight,
             Schedule::Exclusive => u32::MAX,
         })
         .await?;
@@ -1027,7 +1116,6 @@ async fn run_combination(
                     &mut instances,
                     &sources,
                     slots,
-                    weight,
                     first_permit,
                     report,
                     run_label,
@@ -1245,12 +1333,7 @@ async fn create_instances(
     run_id: &str,
     sources: &Sources,
 ) -> Result<Vec<Instance>> {
-    let default_variant = IndexMap::from([("default".to_string(), VariantSpec::default())]);
-    let variants = if script.variants.is_empty() {
-        &default_variant
-    } else {
-        &script.variants
-    };
+    let variants = combo_variants(script, combo);
     let base_release = if options.from_override.is_none() {
         script
             .render_from(combo)?
@@ -1270,7 +1353,8 @@ async fn create_instances(
     let rootless_reach = cfg!(target_os = "linux")
         && script.sources.values().any(|s| s.host_network)
         && crate::docker::daemon_is_rootless().await;
-    let bridge = bridge_address(script, options).await?;
+    // Bridged only for the variants whose executors run in containers.
+    let script_bridge = bridge_address(script, options).await?;
     let host_from_container = if rootless_reach {
         crate::docker::routable_address()?.to_string()
     } else {
@@ -1284,10 +1368,10 @@ async fn create_instances(
     // A shared source's namespace, created by the first instance.
     let mut shared_namespaces: BTreeMap<String, crate::source::Namespace> = BTreeMap::new();
     for target in &options.targets {
-        for (variant_name, variant) in variants {
-            if !when_matches(&variant.when, combo) {
-                continue;
-            }
+        for &(variant_name, variant) in &variants {
+            let variant_name = variant_name.to_string();
+            let bridge =
+                script_bridge.filter(|_| executors_in_containers(script, variant, options));
             let index = instances.len();
             let label = if options.targets.len() > 1 {
                 format!("{}/{variant_name}", target.name)
@@ -1302,7 +1386,7 @@ async fn create_instances(
                 let namespace = if shared {
                     "shared".to_string()
                 } else {
-                    format!("i{index}_{}", sanitize(variant_name))
+                    format!("i{index}_{}", sanitize(&variant_name))
                 };
                 let created = match shared_namespaces.get(name) {
                     Some(created) if shared => created.clone(),
@@ -1382,8 +1466,8 @@ async fn create_instances(
             );
             let spiced_args = template::substitute(&json!(script.defaults.spiced_args), &context)?;
             let mut spiced_args: Vec<String> = serde_json::from_value(spiced_args)?;
-            let cluster = runs_cluster(script, options);
-            let containers = executors_in_containers(script, options);
+            let cluster = runs_cluster(script, variant, options);
+            let containers = executors_in_containers(script, variant, options);
             if cluster {
                 // The cluster run gives the instance its scheduler role, which
                 // replaces the default `--role server` but no other role.
@@ -1478,8 +1562,8 @@ async fn create_instances(
                     }
                 }
             }
-            let executor_count = script.defaults.cluster.as_ref().map_or(1, |c| c.executors);
-            let spare_count = script.defaults.cluster.as_ref().map_or(0, |c| c.spare);
+            let executor_count = script.cluster_of(variant).map_or(1, |c| c.executors);
+            let spare_count = script.cluster_of(variant).map_or(0, |c| c.spare);
             let cluster_args = if cluster {
                 Some(cluster_args(
                     &options.pki,
@@ -1539,12 +1623,15 @@ async fn create_instances(
                 executors.push(executor);
             }
             let sidecar = script
-                .sidecar
-                .as_ref()
+                .sidecar_of(variant)
                 .map(|spec| {
                     new_sidecar(
                         spec,
                         &context,
+                        &spicepod,
+                        api_key.as_deref(),
+                        script.defaults.tls.is_some(),
+                        &spiced_args,
                         &dir,
                         &target.binary,
                         &format!("{run_id}-{index}-sidecar"),
@@ -1578,6 +1665,7 @@ async fn create_instances(
             instances.push(Instance {
                 label,
                 variant: variant_name.clone(),
+                weight: instance_weight(script, variant, options),
                 spiced,
                 target_binary: target.binary.clone(),
                 first_binary,
@@ -1692,9 +1780,17 @@ fn instances_contexts(identities: &[InstanceIdentity<'_>]) -> Vec<Value> {
 /// directory of its own under the instance's `dir`. It runs `binary`, the
 /// binary under test, from the first start: a release an upgrade starts on
 /// may have no sidecar role.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the instance's resolved settings the sidecar reads"
+)]
 fn new_sidecar(
     spec: &SidecarSpec,
     context: &Value,
+    upstream: &Value,
+    upstream_api_key: Option<&str>,
+    upstream_tls: bool,
+    upstream_args: &[String],
     dir: &Path,
     binary: &Path,
     instance_id: &str,
@@ -1712,23 +1808,149 @@ fn new_sidecar(
     spiced.set_extra_args(sidecar_args(spec, context)?);
     Ok(Sidecar {
         spiced,
-        spicepod_yaml: sidecar_spicepod(spec, context)?,
+        spicepod_yaml: sidecar_spicepod(
+            spec,
+            context,
+            upstream,
+            upstream_api_key,
+            upstream_tls,
+            upstream_args,
+        )?,
         parked_executors: Vec::new(),
     })
 }
 
-/// The sidecar's spicepod with its placeholders resolved, and the results
-/// cache off unless it configures one, as for any instance.
-fn sidecar_spicepod(spec: &SidecarSpec, context: &Value) -> Result<String> {
-    let mut spicepod = template::substitute(&spec.spicepod, context)?;
+/// The sidecar's spicepod with its placeholders resolved (or, when the spec
+/// names none, the [`upstream_mirror`] of the `upstream` spicepod), and the
+/// results cache off unless it configures one, as for any instance.
+fn sidecar_spicepod(
+    spec: &SidecarSpec,
+    context: &Value,
+    upstream: &Value,
+    upstream_api_key: Option<&str>,
+    upstream_tls: bool,
+    upstream_args: &[String],
+) -> Result<String> {
+    let mut spicepod = if let Some(spicepod) = &spec.spicepod {
+        template::substitute(spicepod, context)?
+    } else {
+        // As `spiced` reads them: TLS only when `tls.enabled` is true, and an
+        // API key only when `auth.api-key` is present and not disabled.
+        if let Some(arg) = runtime_override(upstream_args) {
+            bail!(
+                "the upstream's `spiced-args` override `{arg}`, which a sidecar spicepod made from its datasets cannot follow; write `sidecar.spicepod`"
+            );
+        }
+        let tls = upstream.pointer("/runtime/tls/enabled") == Some(&Value::Bool(true))
+            || tls_flag(upstream_args);
+        let api_key = ["/runtime/auth/api-key", "/runtime/auth/api_key"]
+            .iter()
+            .filter_map(|pointer| upstream.pointer(pointer))
+            .find(|v| !v.is_null());
+        let auth = api_key.is_some_and(|k| k.get("enabled") != Some(&Value::Bool(false)));
+        ensure!(
+            !upstream_tls && !tls,
+            "the upstream serves TLS, which a sidecar spicepod made from its datasets does not trust; write `sidecar.spicepod`"
+        );
+        ensure!(
+            upstream_api_key.is_some() || !auth,
+            "the upstream's spicepod enables `runtime.auth.api-key` but the runner has no key for it, so a sidecar spicepod made from its datasets could not read them; set `defaults.api-key` or write `sidecar.spicepod`"
+        );
+        upstream_mirror(upstream, context, upstream_api_key)?
+    };
     disable_results_cache_unless_configured(&mut spicepod);
     Ok(yaml::to_string(&spicepod)?)
 }
 
-/// The sidecar's arguments: `--role sidecar`, then its own, each placeholder
+/// The values `args` give option `name` (`--name value` or `--name=value`),
+/// as `spiced` parses them: options end at `--`.
+fn option_values<'a>(args: &'a [String], name: &'a str) -> impl Iterator<Item = &'a str> {
+    let mut iter = args.iter().take_while(|arg| *arg != "--");
+    std::iter::from_fn(move || {
+        for arg in iter.by_ref() {
+            match arg.strip_prefix(name) {
+                Some("") => return iter.next().map(String::as_str),
+                Some(rest) => {
+                    if let Some(value) = rest.strip_prefix('=') {
+                        return Some(value);
+                    }
+                }
+                None => {}
+            }
+        }
+        None
+    })
+}
+
+/// Whether `args` turn TLS on: `--tls-enabled true`, which `spiced` takes
+/// once, spelled exactly `true` or `false`.
+fn tls_flag(args: &[String]) -> bool {
+    option_values(args, "--tls-enabled").any(|value| value == "true")
+}
+
+/// The key of the first `--set-runtime` in `args` that overrides the
+/// runtime's TLS or authentication, which the upstream's spicepod then no
+/// longer shows. Only the key: the value may be a credential.
+fn runtime_override(args: &[String]) -> Option<&str> {
+    option_values(args, "--set-runtime")
+        .map(|set| set.split('=').next().unwrap_or_default().trim())
+        .find(|key| {
+            ["tls", "auth"].iter().any(|k| {
+                *key == *k
+                    || key
+                        .strip_prefix(k)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
+        })
+}
+
+/// A spicepod that reads every dataset of `upstream` by the same name, as a
+/// `spice.ai:` dataset from the upstream's Flight port, presenting the key
+/// the upstream requires: what an application's `spiced` in front of it
+/// would declare.
+fn upstream_mirror(upstream: &Value, context: &Value, api_key: Option<&str>) -> Result<Value> {
+    let port = context["instance"]["flight_port"]
+        .as_u64()
+        .context("the instance has no Flight port for its sidecar to read")?;
+    let datasets = upstream
+        .get("datasets")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|dataset| {
+            let name = dataset
+                .get("name")
+                .and_then(Value::as_str)
+                .context("an upstream dataset has no name")?;
+            let mut params = json!({ "spiceai_endpoint": format!("http://127.0.0.1:{port}") });
+            if let Some(key) = api_key {
+                params["spiceai_api_key"] = json!(key);
+            }
+            Ok(json!({ "from": format!("spice.ai:{name}"), "name": name, "params": params }))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        !datasets.is_empty(),
+        "the upstream's spicepod has no datasets for a sidecar made from them to read; write `sidecar.spicepod`"
+    );
+    let name = upstream
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("upstream");
+    Ok(json!({
+        "version": "v1",
+        "kind": "Spicepod",
+        "name": format!("{name}-app"),
+        "datasets": datasets,
+    }))
+}
+
+/// The sidecar's arguments: its `--role` (`sidecar` unless `sidecar.role`
+/// says `server`), then its own, each placeholder
 /// rendered as text (`'${matrix.cores}'` is `2`, not a number).
 fn sidecar_args(spec: &SidecarSpec, context: &Value) -> Result<Vec<String>> {
-    let mut args = vec!["--role".to_string(), "sidecar".to_string()];
+    let mut args = vec!["--role".to_string(), spec.role.as_str().to_string()];
     for arg in &spec.args {
         args.push(template::substitute_text(arg, context)?);
     }
@@ -1824,19 +2046,23 @@ async fn run_independent(
     instances: &mut [Instance],
     sources: &Sources,
     slots: &ComboSlots<'_>,
-    weight: u32,
     first_permit: Held,
     report: &mut Report,
     run_label: &str,
 ) {
     let mut first_permit = Some(first_permit);
     let jobs = instances.iter_mut().map(|instance| {
-        let held = first_permit.take();
+        // Slots taken for a variant that was skipped may be too few for the
+        // instance that runs in its place. It gives them back before waiting,
+        // so it never holds some slots while it waits for more.
+        let held = first_permit
+            .take()
+            .filter(|permit| permit.covers(instance.weight));
         buffered(async move {
             let mut part = Report::default();
             let _permit = match held {
                 Some(permit) => permit,
-                None => match slots.take(weight).await {
+                None => match slots.take(instance.weight).await {
                     Ok(permit) => permit,
                     Err(e) => {
                         part.failures.push(Failure::outside_steps(
@@ -1934,10 +2160,16 @@ fn at_place(place: &[String], instance: &Instance) -> bool {
         })
 }
 
+/// Whether `step` runs on `instance`: its variant is one `only:` names and
+/// `except:` does not, and its `cluster:` matches whether the instance has
+/// executors (a cluster by `--cluster`, `defaults.cluster` or the variant's
+/// `cluster:`, or an executor started by `defaults.executor-args`).
 fn applies(step: &Step, instance: &Instance) -> bool {
     let variant = instance.variant.as_str();
+    let with_executors = !instance.executors.is_empty();
     (step.only.is_empty() || step.only.iter().any(|v| v == variant))
         && !step.except.iter().any(|v| v == variant)
+        && step.cluster.is_none_or(|c| c == with_executors)
 }
 
 /// A failed lifecycle step leaves `spiced` in an unknown state, so the
@@ -2106,16 +2338,6 @@ fn table_from(kind: &str, entry: &Map<String, Value>) -> (String, String, bool) 
     }
 }
 
-/// Whether a matrix combination satisfies a `when:`: each key's value equals
-/// the combination's, or, given as a list, contains it.
-fn when_matches(when: &Map<String, Value>, combo: &Map<String, Value>) -> bool {
-    when.iter()
-        .all(|(key, wanted)| match (wanted, combo.get(key)) {
-            (Value::Array(any), Some(value)) => any.contains(value),
-            (wanted, value) => value == Some(wanted),
-        })
-}
-
 /// The value of a `--role` in `spiced` arguments, given as `--role <role>` or
 /// `--role=<role>`.
 fn role_arg(args: &[String]) -> Option<&str> {
@@ -2250,6 +2472,9 @@ fn apply_patch(instance: &mut Instance, patch: Option<&VariantSpec>) -> Result<(
         env: patch.env.clone(),
         listen: patch.listen,
         when: Map::new(),
+        cluster: None,
+        sidecar: None,
+        tags: Vec::new(),
     };
     template::apply_variant(&mut instance.spicepod, &resolved)?;
     // A patch renders source parameters from the context, at loopback again.
@@ -2354,6 +2579,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::script::matrix_combinations;
 
     /// Each port a script is told in advance is probed where its listener binds: on every
     /// interface for `listen: every-interface`, for HTTP behind a rootless daemon, and for a
@@ -2564,8 +2790,17 @@ steps: [{ start: {} }]
             sidecar_args(spec, &context).expect("args"),
             ["--role", "sidecar", "--cpu-cores", "2"]
         );
-        let spicepod: Value =
-            yaml::from_str(&sidecar_spicepod(spec, &context).expect("spicepod")).expect("YAML");
+        let server: SidecarSpec =
+            serde_json::from_value(json!({ "role": "server", "spicepod": {} })).expect("spec");
+        assert_eq!(
+            sidecar_args(&server, &context).expect("args"),
+            ["--role", "server"],
+            "`role: server` runs an ordinary runtime in front of the upstream"
+        );
+        let spicepod: Value = yaml::from_str(
+            &sidecar_spicepod(spec, &context, &json!({}), None, false, &[]).expect("spicepod"),
+        )
+        .expect("YAML");
         assert_eq!(
             spicepod,
             json!({
@@ -2577,12 +2812,144 @@ steps: [{ start: {} }]
                 "runtime": { "caching": { "sql_results": { "enabled": false } } },
             })
         );
-        let err = sidecar_spicepod(spec, &json!({ "instance": {} })).expect_err("no port");
+        let err = sidecar_spicepod(
+            spec,
+            &json!({ "instance": {} }),
+            &json!({}),
+            None,
+            false,
+            &[],
+        )
+        .expect_err("no port");
         assert!(
             err.to_string()
                 .contains("unknown placeholder '${instance.flight_port}'"),
             "{err}"
         );
+    }
+
+    /// A sidecar made from the upstream's datasets reads them over plain
+    /// Flight with the runner's key, so it refuses an upstream whose own
+    /// spicepod serves TLS, or requires a key the runner does not have.
+    #[test]
+    fn a_sidecar_without_a_spicepod_refuses_what_it_cannot_reach() {
+        let spec: SidecarSpec = serde_json::from_value(json!({})).expect("an empty sidecar spec");
+        let context = json!({ "instance": { "flight_port": 50061 } });
+        let pod = |runtime: Value| json!({ "name": "up", "runtime": runtime, "datasets": [{ "name": "t", "from": "file:t.csv" }] });
+        let tls = sidecar_spicepod(
+            &spec,
+            &context,
+            &pod(json!({ "tls": { "enabled": true } })),
+            None,
+            false,
+            &[],
+        )
+        .expect_err("TLS in the upstream's spicepod is refused");
+        assert!(format!("{tls:#}").contains("serves TLS"), "{tls:#}");
+        let auth = pod(json!({ "auth": { "api-key": { "enabled": true, "keys": ["k"] } } }));
+        let refused = sidecar_spicepod(&spec, &context, &auth, None, false, &[])
+            .expect_err("auth without a key is refused");
+        assert!(
+            format!("{refused:#}").contains("`runtime.auth.api-key`"),
+            "{refused:#}"
+        );
+        let default_on = pod(json!({ "auth": { "api_key": { "keys": ["k"] } } }));
+        sidecar_spicepod(&spec, &context, &default_on, None, false, &[])
+            .expect_err("an API key is enabled unless it says otherwise");
+        // What `spiced` serves without TLS or a key is mirrored as is.
+        for runtime in [
+            json!({ "tls": { "enabled": false } }),
+            json!({ "auth": {} }),
+            json!({ "auth": { "api-key": { "enabled": false, "keys": [] } } }),
+        ] {
+            sidecar_spicepod(&spec, &context, &pod(runtime.clone()), None, false, &[])
+                .unwrap_or_else(|e| panic!("{runtime} needs neither TLS nor a key: {e:#}"));
+        }
+        // `spiced` turns TLS on from its arguments too, and `--set-runtime`
+        // changes what the spicepod says.
+        let plain = pod(json!({ "tls": { "enabled": false } }));
+        let args = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
+        for (given, refusal) in [
+            (args(&["--tls-enabled", "true"]), "serves TLS"),
+            (args(&["--tls-enabled=true"]), "serves TLS"),
+            (
+                args(&["--set-runtime", "tls.enabled=true"]),
+                "override `tls.enabled`,",
+            ),
+            (
+                args(&["--set-runtime=auth.api-key.enabled=true"]),
+                "override `auth.api-key.enabled`,",
+            ),
+            (
+                args(&["--set-runtime", "auth.api-key.keys=[dummy-secret]"]),
+                "override `auth.api-key.keys`,",
+            ),
+        ] {
+            let err = sidecar_spicepod(&spec, &context, &plain, None, false, &given)
+                .expect_err("refused");
+            assert!(format!("{err:#}").contains(refusal), "{given:?}: {err:#}");
+            assert!(!format!("{err:#}").contains("dummy-secret"), "{err:#}");
+        }
+        for given in [
+            args(&["--tls-enabled", "false"]),
+            // After `--`, a path, not an option.
+            args(&["--", "--tls-enabled=true"]),
+            args(&["--set-runtime", "results_cache.enabled=false"]),
+            args(&["--set-runtime", "tlsx=1"]),
+        ] {
+            sidecar_spicepod(&spec, &context, &plain, None, false, &given)
+                .unwrap_or_else(|e| panic!("{given:?} leaves the upstream plain: {e:#}"));
+        }
+        let made = sidecar_spicepod(&spec, &context, &auth, Some("k"), false, &[])
+            .expect("auth with the runner's key is mirrored");
+        assert!(made.contains("spiceai_api_key: k"), "{made}");
+    }
+
+    /// A sidecar without a spicepod of its own reads each upstream dataset
+    /// by the same name, with the key the upstream requires.
+    #[test]
+    fn a_sidecar_without_a_spicepod_reads_every_upstream_dataset() {
+        let spec: SidecarSpec = serde_json::from_value(json!({ "role": "server" })).expect("spec");
+        let context = json!({ "instance": { "flight_port": 50061 } });
+        let upstream = json!({
+            "name": "pod",
+            "datasets": [
+                { "from": "postgres:t", "name": "t", "acceleration": { "enabled": true } },
+                { "from": "postgres:public.u", "name": "s.U" },
+            ],
+        });
+        let spicepod: Value = yaml::from_str(
+            &sidecar_spicepod(&spec, &context, &upstream, Some("k"), false, &[]).expect("spicepod"),
+        )
+        .expect("YAML");
+        let endpoint = "http://127.0.0.1:50061";
+        assert_eq!(
+            spicepod,
+            json!({
+                "version": "v1",
+                "kind": "Spicepod",
+                "name": "pod-app",
+                "datasets": [
+                    { "from": "spice.ai:t", "name": "t",
+                      "params": { "spiceai_endpoint": endpoint, "spiceai_api_key": "k" } },
+                    { "from": "spice.ai:s.U", "name": "s.U",
+                      "params": { "spiceai_endpoint": endpoint, "spiceai_api_key": "k" } },
+                ],
+                "runtime": { "caching": { "sql_results": { "enabled": false } } },
+            })
+        );
+        for (upstream, tls, message) in [
+            (upstream, true, "the upstream serves TLS"),
+            (
+                json!({ "datasets": [] }),
+                false,
+                "the upstream's spicepod has no datasets",
+            ),
+        ] {
+            let err =
+                sidecar_spicepod(&spec, &context, &upstream, None, tls, &[]).expect_err("refused");
+            assert!(err.to_string().contains(message), "{err}");
+        }
     }
 
     /// `${instances.<variant>.id}` names that variant's instance on the

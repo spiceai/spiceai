@@ -55,13 +55,27 @@ and up to date:
 make signoff          # targeted crate lint + tests → full lint + unit tests, then attests
 ```
 
-`make signoff` first diffs the branch against `trunk`. If that diff has no
+`make signoff` first diffs the branch against `trunk` and against its base: the
+base branch of the open pull request whose head is the commit you sign off,
+when Attestation runs for that base (`trunk`, `release-*`, `release/*`,
+`feature-*`). With no such pull request yet, or a stacked pull request into
+another branch, the base is `trunk`. If neither diff has
 Rust-affecting files ([the list below](#branches-with-no-rust-changes-are-fast-tracked)),
 Rust lint/build/unit tests are skipped and the sign-off status is
 still posted (docs/YAML-only changes — and for a branch in this
 repository **Attestation** fast-tracks the PR anyway, so you don't need to run
 this at all; the fast-track is same-repo only, so a docs-only PR from a fork
-still needs a maintainer sign-off). Otherwise it maps changed files to workspace
+still needs a maintainer sign-off). The status names the bases it compared
+against (`no Rust changes vs trunk or release/2.4 (lint/test skipped)`), and
+Attestation rejects a skipped sign-off once the pull request's base is not one
+of them, for example after a retarget: sign off again on the pushed HEAD.
+A sign-off that attests without running the checks (`--no-verify`) names the
+base it was signed for (`(checks not run, base trunk)`), and Attestation
+rejects it the same way, because after a retarget the pull request can hold
+changes the signer never saw. A status that names neither the checks it ran
+nor a base, such as a `--no-verify` sign-off from before statuses named one,
+is rejected too.
+Otherwise it maps changed files to workspace
 crates and runs, in order:
 
 1. `make lint-rust PACKAGES="…" FEATURES="…"` — lint the crates you touched
@@ -353,7 +367,7 @@ Options:
 
 ```bash
 scripts/signoff -f            # sign off even with an uncommitted/unpushed tree
-scripts/signoff --no-verify   # attest without running the checks (honor system)
+scripts/signoff --no-verify   # attest without running the checks (honor system), for the PR's base
 scripts/signoff --note TEXT   # add TEXT to the description (with --no-verify: where the checks ran)
 scripts/signoff verify        # run the checks on HEAD, post no status (HEAD need not be pushed)
 scripts/signoff status        # does HEAD have its own sign-off?

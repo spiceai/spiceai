@@ -54,14 +54,6 @@ impl QuerySession {
     pub fn new(ctx: Arc<SessionContext>) -> Self {
         Self { ctx }
     }
-
-    /// Create a new `QuerySession` with a default `SessionContext`.
-    #[must_use]
-    pub fn default_session() -> Self {
-        Self {
-            ctx: Arc::new(util::session_state::session_context()),
-        }
-    }
 }
 
 #[async_trait]

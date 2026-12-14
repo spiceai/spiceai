@@ -31,7 +31,7 @@ use datafusion::functions_aggregate::expr_fn::{count, max, min, sum};
 use datafusion::logical_expr::{
     Expr, LogicalPlanBuilder, TableSource, builder::LogicalTableSource,
 };
-use datafusion::prelude::{col, lit};
+use datafusion::prelude::{ident, lit};
 use datafusion::sql::unparser::Unparser;
 use test_framework::anyhow;
 use test_framework::opentelemetry::KeyValue;
@@ -711,10 +711,10 @@ fn build_fingerprint_sql(table: &str, schema: &SchemaRef) -> anyhow::Result<Stri
     let mut aggs = vec![count(lit(1_i64)).alias("count_star")];
     for field in schema.fields() {
         let name = field.name();
-        aggs.push(count(col(name.as_str())).alias(format!("count_{name}")));
+        aggs.push(count(ident(name.as_str())).alias(format!("count_{name}")));
         if compare::is_numeric(field.data_type()) {
-            aggs.push(min(col(name.as_str())).alias(format!("min_{name}")));
-            aggs.push(max(col(name.as_str())).alias(format!("max_{name}")));
+            aggs.push(min(ident(name.as_str())).alias(format!("min_{name}")));
+            aggs.push(max(ident(name.as_str())).alias(format!("max_{name}")));
             // SUM only for exact (integer/decimal) columns. It catches interior
             // value corruption — a wrong upsert value, a stale/missed update —
             // that COUNT/MIN/MAX miss (the wrong value need not be a new
@@ -724,7 +724,7 @@ fn build_fingerprint_sql(table: &str, schema: &SchemaRef) -> anyhow::Result<Stri
             // sum relies on the f64-exactness bound documented in `compare`
             // (magnitudes below 2^53), which holds at the scale factors we run.
             if compare::is_exact_numeric(field.data_type()) {
-                aggs.push(sum(col(name.as_str())).alias(format!("sum_{name}")));
+                aggs.push(sum(ident(name.as_str())).alias(format!("sum_{name}")));
             }
         }
     }
