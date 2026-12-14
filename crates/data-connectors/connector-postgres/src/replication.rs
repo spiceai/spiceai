@@ -1197,6 +1197,11 @@ fn replication_params_from_connector_params(
             data_components::postgres_replication::shared::DEFAULT_UNCLAIMED_RESERVATION_GRACE,
         watermark_flush_interval:
             data_components::postgres_replication::shared::DEFAULT_WATERMARK_FLUSH_INTERVAL,
+        previous_slot: data_components::postgres_replication::previous_slot_name(
+            dataset_name,
+            shared_location,
+            shared,
+        ),
     })
 }
 
@@ -1853,5 +1858,48 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
             .expect("valid slot must parse");
         assert_eq!(parsed.slot_name, "spice_hits_cdc");
         assert!(parsed.shared);
+    }
+
+    #[test]
+    fn a_location_scoped_generated_slot_drops_this_instances_slot() {
+        let parsed = replication_params_from_connector_params(
+            &replication_connection_params(None),
+            "hits",
+            Some("s3://bucket/spice"),
+        )
+        .expect("generated slot must parse");
+        let live = config::default_slot_name_on("hits", Some("s3://bucket/spice"));
+        let previous = config::default_slot_name("hits");
+        assert_eq!(parsed.slot_name, live);
+        assert_eq!(parsed.previous_slot, Some(previous.clone()));
+        assert_ne!(
+            parsed.slot_name, previous,
+            "the slot named for the state location must not be this instance's slot"
+        );
+        assert!(!parsed.shared);
+    }
+
+    #[test]
+    fn an_explicit_slot_has_no_previous_slot() {
+        let parsed = replication_params_from_connector_params(
+            &replication_connection_params(Some("spice_hits_cdc")),
+            "hits",
+            Some("s3://bucket/spice"),
+        )
+        .expect("explicit slot must parse");
+        assert_eq!(parsed.previous_slot, None);
+        assert!(parsed.shared);
+    }
+
+    #[test]
+    fn an_instance_scoped_generated_slot_has_no_previous_slot() {
+        let parsed = replication_params_from_connector_params(
+            &replication_connection_params(None),
+            "hits",
+            None,
+        )
+        .expect("generated slot must parse");
+        assert_eq!(parsed.previous_slot, None);
+        assert_eq!(parsed.slot_name, config::default_slot_name("hits"));
     }
 }

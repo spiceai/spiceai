@@ -1,5 +1,5 @@
 name: flight-sessions
-duration: 6s
+duration: 3s
 description: >
   SQL PREPARE and EXECUTE over Flight SQL: a statement prepared in a session
   executes there with its arguments, as PostgreSQL answers with the values

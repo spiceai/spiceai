@@ -40,11 +40,17 @@ const RETENTION: Duration = Duration::from_secs(3600);
 /// Every fourth row is larger than the log's spill threshold, so its record's
 /// payload is an object of its own.
 const SPILLED_BYTES: usize = 20 * 1024;
+/// How many batches the head may list above its floor. A checkpoint encodes
+/// and uploads beside the commits, and the head may list half this many
+/// batches above its floor before a commit waits for the upload, so the floor
+/// trails the newest batch by at most that many.
+const MAX_LISTED_BATCHES: usize = 16;
 
 fn config(retention: Duration) -> NativeCatalogConfig {
     NativeCatalogConfig {
         log: HeadLogConfig {
             batch_max_records: 4,
+            max_listed_batches: MAX_LISTED_BATCHES,
             ..HeadLogConfig::default()
         },
         checkpoint_after_batches: 1,
@@ -129,12 +135,15 @@ fn payload(sequence: i64, size: usize) -> Vec<u8> {
 #[tokio::test]
 async fn sustained_commits_keep_log_objects_bounded_and_every_row() {
     let (counts, store, table_id) = sustained(RETENTION).await;
-    // Each round seals four batches and stages four checkpoints, and four of
-    // its rows spill: 12 objects. A floor's objects go four rounds after it is
-    // published, by a collection that runs at a later checkpoint, so at most
-    // six rounds' worth are ever present.
+    // Each round seals four batches and stages up to four checkpoints, and
+    // four of its rows spill: at most 12 objects. A floor's objects go four
+    // rounds after it is published, by a collection that runs at a later
+    // checkpoint, so six rounds' worth are present when every checkpoint keeps
+    // pace with the commits. A checkpoint that encodes behind them holds the
+    // floor back by up to half the listed batches, a round per four batches.
     let per_round = 12;
-    let bound = 6 * per_round;
+    let backlog_rounds = (MAX_LISTED_BATCHES / 2).div_ceil(4);
+    let bound = (6 + backlog_rounds) * per_round;
     let (warmup, steady) = counts.split_at(ROUNDS / 4);
     eprintln!("LOG_OBJECTS warmup={warmup:?} steady={steady:?} bound={bound}");
     let max = *steady.iter().max().expect("rounds");
@@ -142,8 +151,10 @@ async fn sustained_commits_keep_log_objects_bounded_and_every_row() {
         max <= bound,
         "log objects per round {counts:?} exceed {bound}"
     );
+    // The last four rounds' batches and spilled payloads are above every
+    // collected floor, however many checkpoints landed.
     assert!(
-        *counts.last().expect("rounds") >= 4 * per_round,
+        *counts.last().expect("rounds") >= 4 * 8,
         "a retention's worth of objects stays: {counts:?}"
     );
 

@@ -12,6 +12,8 @@ import io
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -149,6 +151,20 @@ class MainTest(unittest.TestCase):
         self.assertEqual(sel.excludes, ["libnfs"])
         self.assertEqual(sel.packages, ["x"])
         self.assertEqual(sel.feature_args, ["--features", "a/b", "--features", "c", "--all-features"])
+
+    def test_metadata_never_updates_the_lockfile(self) -> None:
+        # Without `--locked`, `cargo metadata` repairs a stale Cargo.lock in place.
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_: object) -> SimpleNamespace:
+            calls.append(cmd)
+            return SimpleNamespace(stdout="host: x86_64-unknown-linux-gnu\n" if cmd[0] == "rustc" else "{}")
+
+        with mock.patch.object(nbt.subprocess, "run", fake_run):
+            nbt.cargo_metadata(nbt.parse_selection(["--all"]))
+        cargo = [cmd for cmd in calls if cmd[0] == "cargo"]
+        self.assertEqual(len(cargo), 1)
+        self.assertIn("--locked", cargo[0])
 
 
 if __name__ == "__main__":

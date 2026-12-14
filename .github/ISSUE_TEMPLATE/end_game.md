@@ -118,9 +118,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] Update connector status per [Connector RC Criteria](https://github.com/spiceai/spiceai/blob/trunk/docs/criteria/connectors/rc.md).
 
    - **Data Accelerators**
-     - [ ] [DuckDB Accelerator](https://github.com/spiceai/cookbook/blob/trunk/duckdb/accelerator/README.md)
-     - [ ] [PostgreSQL Accelerator](https://github.com/spiceai/cookbook/blob/trunk/postgres/accelerator/README.md)
-     - [ ] [Arrow Accelerator](https://github.com/spiceai/cookbook/blob/trunk/arrow/README.md)
+     - [ ] [Cayenne Accelerator](https://github.com/spiceai/cookbook/blob/trunk/cayenne/README.md)
      - [ ] [Caching Accelerator](https://github.com/spiceai/cookbook/blob/trunk/caching/accelerator/README.md)
      - [ ] Update accelerator status per [Accelerator RC Criteria](https://github.com/spiceai/spiceai/blob/trunk/docs/criteria/accelerators/rc.md)
 
@@ -283,6 +281,12 @@ In these steps, `{version}` is the version in `version.txt` on the release branc
 
 ## Post-Release Housekeeping
 
+- [ ] After a **stable** release (not a release candidate), bump `release/X.Y` to the next patch `-unstable` version (e.g. after `v2.4.3`, bump to `2.4.4-unstable`). Subsequent `vX.Y.0-rc.N` releases stay on `release/X.Y` without this bump. Update all of:
+  - `version.txt`
+  - `[workspace.package] version` in `Cargo.toml`
+  - `Cargo.lock` (workspace crate versions and any workspace-crate dependency refs)
+  - Helm `deploy/chart/Chart.yaml` `version` and `deploy/chart/values.yaml` `image.tag`
+  - `.schema/openapi.json` `info.version`
 - [ ] Bump `version.txt` and `Cargo.toml` in `trunk` to the next planned **minor** release (if required).
 - [ ] If this is a **minor** release, update the scheduled benchmark job `dispatch-scheduled` in [`testoperator_dispatch.yml`](https://github.com/spiceai/spiceai/blob/trunk/.github/workflows/testoperator_dispatch.yml) to use the new release branch.
 - [ ] Update [brew taps](https://github.com/spiceai/homebrew-spiceai/actions/workflows/update-formula.yml) after the final build completes.

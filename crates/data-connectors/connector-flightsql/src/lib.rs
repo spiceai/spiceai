@@ -20,6 +20,7 @@ use arrow_flight::sql::client::FlightSqlServiceClient;
 use async_trait::async_trait;
 use data_components::Read;
 use data_components::flightsql::FlightSQLFactory as DataComponentFlightSQLFactory;
+use data_components::flightsql::auth::FlightSqlAuth;
 use data_connector_api::ConnectorContext;
 use data_connector_api::{
     ConnectorComponent, ConnectorParams, DataConnector, DataConnectorError, DataConnectorFactory,
@@ -253,30 +254,27 @@ impl DataConnectorFactory for FlightSQLFactory {
                 .max_encoding_message_size(max_message_size.unwrap_or(MAX_ENCODING_MESSAGE_SIZE))
                 .max_decoding_message_size(max_message_size.unwrap_or(MAX_DECODING_MESSAGE_SIZE));
 
-            let mut client = FlightSqlServiceClient::new_from_inner(flight_client);
+            let client = FlightSqlServiceClient::new_from_inner(flight_client);
             let username = params.parameters.get("username").expose().ok();
-            let password = params.parameters.get("password").expose().ok();
-            if let (Some(username), Some(password)) = (username, password) {
-                client
-                    .handshake(username, password)
-                    .await
-                    .context(UnableToPerformHandshakeSnafu)?;
-            }
-            // Extract bearer token for per-endpoint client auth propagation.
-            let token = client.token().cloned();
+            let password = params.parameters.get("password").ok().cloned();
+            // The token the server issues is server-side session state, so the credentials are
+            // kept to log in again when the server rejects it (e.g. after the server restarts).
+            let auth = match (username, password) {
+                (Some(username), Some(password)) => {
+                    FlightSqlAuth::login(&client, username, password)
+                        .await
+                        .context(UnableToPerformHandshakeSnafu)?
+                }
+                _ => FlightSqlAuth::none(),
+            };
             #[expect(
                 clippy::disallowed_methods,
                 reason = "installs `deny_spice_specific_functions()` with `with_function_support` a few lines below"
             )]
             let flightsql_factory =
-                DataComponentFlightSQLFactory::new(client, endpoint, cookie_store);
-            let flightsql_factory = if let Some(t) = token {
-                flightsql_factory.with_token(t)
-            } else {
-                flightsql_factory
-            };
-            let flightsql_factory = flightsql_factory
-                .with_function_support(deny_spice_specific_functions().as_ref().clone());
+                DataComponentFlightSQLFactory::new(client, endpoint, cookie_store)
+                    .with_auth(Arc::new(auth))
+                    .with_function_support(deny_spice_specific_functions().as_ref().clone());
             Ok(Arc::new(FlightSQL { flightsql_factory }) as Arc<dyn DataConnector>)
         })
     }

@@ -764,6 +764,11 @@ impl CayenneContext {
             .record(rows_removed, tombstones_reclaimed);
     }
 
+    /// The last measured reclaim yield, in rows per thousand tombstones.
+    pub(crate) fn deletion_index_yield_per_thousand(&self) -> u32 {
+        self.deletion_index_yield.rows_per_thousand()
+    }
+
     /// Apply-back-pressure gate for the seq-prefix bake: `true` when the CDC
     /// apply is at or over capacity, so the background bake — whose merge
     /// (re-encode survivors + publish) competes with the apply for the shared
@@ -829,6 +834,14 @@ impl CayenneContext {
     #[must_use]
     pub(crate) fn integrity_checksums(&self) -> bool {
         self.config.integrity_checksums
+    }
+
+    /// Whether local Vortex data files get content digests, verified when the
+    /// table is opened. See
+    /// [`crate::metadata::VortexConfig::data_file_digests`].
+    #[must_use]
+    pub(crate) fn data_file_digests(&self) -> bool {
+        self.config.data_file_digests
     }
 
     /// Whether the data file keyed by `"<snapshot_id>/<file_path>"` has already

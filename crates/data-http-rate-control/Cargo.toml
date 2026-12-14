@@ -12,6 +12,7 @@ version.workspace = true
 [dependencies]
 data-connector-types = { path = "../data-connector-types" }
 data_components = { path = "../data_components" }
+datafusion-common.workspace = true
 fundu = { workspace = true }
 governor.workspace = true
 object_store = { workspace = true }

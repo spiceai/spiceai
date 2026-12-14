@@ -1,5 +1,5 @@
 name: postgres-write-back-roundtrip
-duration: 21s
+duration: 17s
 tags: [long]
 description: >
   Writes made through spiced reach Postgres exactly once and the accelerated copy

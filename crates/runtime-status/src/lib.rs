@@ -82,6 +82,11 @@ pub enum WaitOutcome {
 struct ComponentState {
     status: ComponentStatus,
     notifier: Option<watch::Sender<ComponentStatus>>,
+    /// The dataset or view of a `dataset:` or `view:` entry. Its key holds the
+    /// name as `Display` writes it, which does not parse back to the same
+    /// reference for every name: a quoted `"Mixed"` would read back lowercased,
+    /// and a quoted `"a.b"` as two parts.
+    table: Option<TableReference>,
 }
 
 /// When a dataset was last refreshed and when its next scheduled refresh is due.
@@ -108,6 +113,10 @@ pub struct RuntimeStatus {
     dataset_freshness: Arc<RwLock<HashMap<String, DatasetFreshness>>>,
     /// The parent refresher that schedules each synchronized dataset.
     dataset_refresh_sources: Arc<RwLock<HashMap<TableReference, TableReference>>>,
+    /// For each dataset whose acceleration is built, whether it is shared with
+    /// other instances through one location and, if so, the instance that
+    /// writes it, by instance ID. A dataset with no entry is not known yet.
+    dataset_writers: Arc<RwLock<HashMap<TableReference, WriterEntry>>>,
     /// Tracks if the runtime is in the process of shutting down.
     is_shutdown: Arc<AtomicBool>,
     /// Controls how runtime readiness is computed.
@@ -130,6 +139,95 @@ pub struct RuntimeStatus {
     changes_decode_degraded: Arc<RwLock<HashSet<String>>>,
 }
 
+/// Which instance writes a shared acceleration, by instance ID; `None` while
+/// it is not known.
+pub type DatasetWriter = tokio::sync::watch::Receiver<Option<Arc<str>>>;
+
+/// What [`RuntimeStatus::dataset_writer`] knows about a dataset's writer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriterKnown {
+    /// The acceleration is shared through a location; the writer's instance
+    /// ID when it is known.
+    Shared(Option<String>),
+    /// This instance alone writes the dataset.
+    NotShared,
+    /// The dataset's acceleration is not built yet, so whether it is shared,
+    /// and with which writer, is not known.
+    Unknown,
+}
+
+/// The dataset or view of a `dataset:` or `view:` status entry, named by `key`
+/// without its prefix. An entry made only by a wait has no recorded reference;
+/// its key is read back with its identifiers as written.
+fn table_of_entry(key: &str, state: &ComponentState) -> TableReference {
+    state
+        .table
+        .clone()
+        .unwrap_or_else(|| TableReference::parse_str_normalized(key, true))
+}
+
+/// The refusal of a write (a SQL write or a push-CDC request) sent to an
+/// instance that does not write `dataset`'s shared acceleration. `writer` is
+/// the instance ID of the one that does, `None` while it is not known. Only
+/// Cayenne shares an acceleration between instances.
+#[must_use]
+pub fn write_refused_off_writer_message(dataset: &str, writer: Option<&str>) -> String {
+    let (writes_it, send_to) = match writer {
+        Some(writer) => (
+            format!("instance '{writer}' writes it"),
+            format!("instance '{writer}'"),
+        ),
+        None => (
+            "another Spice instance writes it".to_string(),
+            "the instance that writes it".to_string(),
+        ),
+    };
+    format!(
+        "Failed to write dataset '{dataset}' (cayenne): {writes_it}, so this instance accepts no change to it and nothing was changed. Send the write to {send_to}; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+/// The refusal of a write that this instance stopped while it ran, because
+/// another instance now writes `dataset`'s shared acceleration. Unlike
+/// [`write_refused_off_writer_message`] it cannot say that nothing changed: a
+/// write that commits in parts keeps the parts committed before it stopped.
+#[must_use]
+pub fn write_stopped_off_writer_message(dataset: &str, writer: Option<&str>) -> String {
+    let (writes_it, send_to) = match writer {
+        Some(writer) => (
+            format!("instance '{writer}' writes it now"),
+            format!("instance '{writer}'"),
+        ),
+        None => (
+            "another Spice instance writes it now".to_string(),
+            "the instance that writes it".to_string(),
+        ),
+    };
+    format!(
+        "Failed to write dataset '{dataset}' (cayenne): {writes_it}, so this instance stopped the write. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset on {send_to} before you send the write there; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+/// The refusal of a write that this instance stopped while it ran, because it
+/// can no longer confirm that it writes `dataset`'s shared acceleration, while
+/// no other instance is named its writer yet: it is handing the dataset over,
+/// or could not renew its claim in time. Like
+/// [`write_stopped_off_writer_message`], it does not ask for a retry, which
+/// would repeat the parts already committed.
+#[must_use]
+pub fn write_stopped_unconfirmed_writer_message(dataset: &str) -> String {
+    format!(
+        "Failed to write dataset '{dataset}' (cayenne): this instance stopped the write because it can no longer confirm that it writes the dataset: it is handing the dataset to another Spice instance, or it could not reach the dataset's state location in time. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset before you send the write again; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+/// What [`RuntimeStatus`] records for a dataset whose acceleration is built.
+#[derive(Clone, Debug)]
+enum WriterEntry {
+    Shared(DatasetWriter),
+    NotShared,
+}
+
 /// Status of the outbound Spice Cloud management connection.
 ///
 /// Recorded for diagnostics and tests. Not part of [`RuntimeStatus::is_ready`]:
@@ -148,6 +246,7 @@ impl Default for RuntimeStatus {
             failed_before_first_ready: Arc::new(RwLock::new(HashSet::new())),
             dataset_freshness: Arc::new(RwLock::new(HashMap::new())),
             dataset_refresh_sources: Arc::new(RwLock::new(HashMap::new())),
+            dataset_writers: Arc::new(RwLock::new(HashMap::new())),
             is_shutdown: Arc::new(AtomicBool::new(false)),
             ready_state: Arc::new(RwLock::new(RuntimeReadyState::default())),
             shutdown_token: CancellationToken::new(),
@@ -179,8 +278,19 @@ impl RuntimeStatus {
 
     /// Updates the status of a component (by its full `kind:name` key) and tracks
     /// if it has ever been ready.
-    #[expect(clippy::needless_pass_by_value)]
     pub fn update_component_status(&self, component_name: &str, status: ComponentStatus) {
+        self.set_component_status(component_name, status, None);
+    }
+
+    /// [`Self::update_component_status`], recording the dataset or view the
+    /// entry is for when `table` is given.
+    #[expect(clippy::needless_pass_by_value)]
+    fn set_component_status(
+        &self,
+        component_name: &str,
+        status: ComponentStatus,
+        table: Option<TableReference>,
+    ) {
         let mut statuses = self
             .statuses
             .write()
@@ -190,6 +300,9 @@ impl RuntimeStatus {
             Entry::Occupied(mut e) => {
                 let state = e.get_mut();
                 state.status = status.clone();
+                if table.is_some() {
+                    state.table = table;
+                }
                 if let Some(tx) = &state.notifier {
                     // send_replace stores the new value even when no receivers exist.
                     tx.send_replace(status.clone());
@@ -199,6 +312,7 @@ impl RuntimeStatus {
                 e.insert(ComponentState {
                     status: status.clone(),
                     notifier: None,
+                    table,
                 });
             }
         }
@@ -322,9 +436,53 @@ impl RuntimeStatus {
         None
     }
 
+    /// Follow which instance writes `dataset`'s acceleration, shared with other
+    /// instances through one location: `writer` holds its instance ID, `None`
+    /// while it is not known.
+    pub fn set_dataset_writer(&self, dataset: &TableReference, writer: DatasetWriter) {
+        self.dataset_writers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(dataset.clone(), WriterEntry::Shared(writer));
+    }
+
+    /// Note that `dataset`'s acceleration is not shared with other instances,
+    /// so this instance alone writes it.
+    pub fn set_dataset_not_shared(&self, dataset: &TableReference) {
+        self.dataset_writers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(dataset.clone(), WriterEntry::NotShared);
+    }
+
+    /// Which instance writes `dataset`'s acceleration: [`WriterKnown::Shared`]
+    /// for one shared through a location, with the writer when it is known;
+    /// [`WriterKnown::NotShared`] for one this instance alone writes; and
+    /// [`WriterKnown::Unknown`] before its acceleration is built, when whether
+    /// it is shared is not known yet.
+    #[must_use]
+    pub fn dataset_writer(&self, dataset: &TableReference) -> WriterKnown {
+        match self
+            .dataset_writers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(dataset)
+        {
+            Some(WriterEntry::Shared(writer)) => {
+                WriterKnown::Shared(writer.borrow().as_deref().map(str::to_string))
+            }
+            Some(WriterEntry::NotShared) => WriterKnown::NotShared,
+            None => WriterKnown::Unknown,
+        }
+    }
+
     /// Forgets `dataset`'s refresh times, when it is unloaded, so a dataset later
     /// registered under the same name starts from its own.
     pub fn remove_dataset_freshness(&self, dataset: &TableReference) {
+        self.dataset_writers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(dataset);
         self.dataset_refresh_sources
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -405,7 +563,7 @@ impl RuntimeStatus {
         }
         let ds_name = dataset.to_string();
         let metric_value = status.discriminant();
-        self.update_component_status(&format!("dataset:{ds_name}"), status);
+        self.set_component_status(&format!("dataset:{ds_name}"), status, Some(dataset.clone()));
         runtime_metrics::datasets::STATUS
             .record(metric_value, &[KeyValue::new("dataset", ds_name)]);
     }
@@ -485,10 +643,10 @@ impl RuntimeStatus {
         runtime_metrics::rerankers::STATUS
             .record(metric_value, &[KeyValue::new("model", model_name)]);
     }
-    pub fn update_view(&self, view_name: &TableReference, status: ComponentStatus) {
-        let view_name = view_name.to_string();
+    pub fn update_view(&self, view: &TableReference, status: ComponentStatus) {
+        let view_name = view.to_string();
         let metric_value = status.discriminant();
-        self.update_component_status(&format!("view:{view_name}"), status);
+        self.set_component_status(&format!("view:{view_name}"), status, Some(view.clone()));
         runtime_metrics::views::STATUS.record(metric_value, &[KeyValue::new("view", view_name)]);
     }
 
@@ -706,19 +864,19 @@ impl RuntimeStatus {
     /// Keys are the `model_name`, not the format from [`RuntimeStatus::get_all_statuses`] (i.e. `model:<model_name>`).
     #[must_use]
     pub fn get_model_statuses(&self) -> HashMap<String, ComponentStatus> {
-        self.get_statuses_of_prefix("model:")
+        self.get_statuses_of_prefix("model:", |name, _| name.to_string())
     }
 
     /// Returns the status of all registered catalogs.
     #[must_use]
     pub fn get_catalog_statuses(&self) -> HashMap<String, ComponentStatus> {
-        self.get_statuses_of_prefix("catalog:")
+        self.get_statuses_of_prefix("catalog:", |name, _| name.to_string())
     }
 
     /// Returns the status of all registered datasets.
     #[must_use]
     pub fn get_dataset_statuses(&self) -> HashMap<TableReference, ComponentStatus> {
-        self.get_statuses_of_prefix("dataset:")
+        self.get_statuses_of_prefix("dataset:", table_of_entry)
     }
 
     /// Returns the current status of a single dataset, if registered.
@@ -810,19 +968,23 @@ impl RuntimeStatus {
     /// Returns the status of all registered views.
     #[must_use]
     pub fn get_view_statuses(&self) -> HashMap<TableReference, ComponentStatus> {
-        self.get_statuses_of_prefix("view:")
+        self.get_statuses_of_prefix("view:", table_of_entry)
     }
 
     /// Returns the status of all registered workers.
     #[must_use]
     pub fn get_worker_statuses(&self) -> HashMap<String, ComponentStatus> {
-        self.get_statuses_of_prefix("worker:")
+        self.get_statuses_of_prefix("worker:", |name, _| name.to_string())
     }
 
     #[must_use]
-    fn get_statuses_of_prefix<S>(&self, prefix: &'static str) -> HashMap<S, ComponentStatus>
+    fn get_statuses_of_prefix<S>(
+        &self,
+        prefix: &'static str,
+        key: impl Fn(&str, &ComponentState) -> S,
+    ) -> HashMap<S, ComponentStatus>
     where
-        S: for<'a> From<&'a str> + Eq + std::hash::Hash,
+        S: Eq + std::hash::Hash,
     {
         let statuses = match self.statuses.read() {
             Ok(guard) => guard,
@@ -833,7 +995,7 @@ impl RuntimeStatus {
             .iter()
             .filter_map(|(k, state)| {
                 k.strip_prefix(prefix)
-                    .map(|name| (name.into(), state.status.clone()))
+                    .map(|name| (key(name, state), state.status.clone()))
             })
             .collect()
     }
@@ -893,6 +1055,7 @@ impl RuntimeStatus {
                 e.insert(ComponentState {
                     status: ComponentStatus::Initializing,
                     notifier: Some(tx),
+                    table: None,
                 });
                 rx
             }
@@ -1083,6 +1246,73 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// Each dataset's and view's status is found under its own name, quoted
+    /// names that hold capitals, dots, dashes or quotes included.
+    #[test]
+    fn statuses_are_found_under_each_name_as_written() {
+        let status = RuntimeStatus::new();
+        let names = [
+            TableReference::bare("Mixed"),
+            TableReference::bare("\"Mixed\""),
+            TableReference::partial("Shop", "Events"),
+            TableReference::bare("a.b"),
+            TableReference::partial("shop", "my-table"),
+            TableReference::bare("plain"),
+        ];
+        for name in &names {
+            status.update_dataset(name, ComponentStatus::Refreshing);
+            status.update_view(name, ComponentStatus::Refreshing);
+        }
+        let datasets = status.get_dataset_statuses();
+        let views = status.get_view_statuses();
+        assert_eq!(datasets.len(), names.len());
+        assert_eq!(views.len(), names.len());
+        for name in &names {
+            assert_eq!(
+                datasets.get(name),
+                Some(&ComponentStatus::Refreshing),
+                "dataset {name}"
+            );
+            assert_eq!(
+                views.get(name),
+                Some(&ComponentStatus::Refreshing),
+                "view {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_refused_off_writer_message_names_the_writer() {
+        assert_eq!(
+            write_refused_off_writer_message("aa1", Some("spice-b")),
+            "Failed to write dataset 'aa1' (cayenne): instance 'spice-b' writes it, so this instance accepts no change to it and nothing was changed. Send the write to instance 'spice-b'; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+        assert_eq!(
+            write_refused_off_writer_message("aa1", None),
+            "Failed to write dataset 'aa1' (cayenne): another Spice instance writes it, so this instance accepts no change to it and nothing was changed. Send the write to the instance that writes it; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    #[test]
+    fn write_stopped_off_writer_message_does_not_claim_nothing_changed() {
+        assert_eq!(
+            write_stopped_off_writer_message("aa1", Some("spice-b")),
+            "Failed to write dataset 'aa1' (cayenne): instance 'spice-b' writes it now, so this instance stopped the write. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset on instance 'spice-b' before you send the write there; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+        assert_eq!(
+            write_stopped_off_writer_message("aa1", None),
+            "Failed to write dataset 'aa1' (cayenne): another Spice instance writes it now, so this instance stopped the write. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset on the instance that writes it before you send the write there; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    #[test]
+    fn write_stopped_unconfirmed_writer_message_does_not_ask_for_a_retry() {
+        assert_eq!(
+            write_stopped_unconfirmed_writer_message("aa1"),
+            "Failed to write dataset 'aa1' (cayenne): this instance stopped the write because it can no longer confirm that it writes the dataset: it is handing the dataset to another Spice instance, or it could not reach the dataset's state location in time. A write that commits in parts, such as a long streaming insert, keeps the parts it committed before it stopped. Check the dataset before you send the write again; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
 
     /// How long a shutdown-aware wait gets before the test calls it hung. Only an
     /// upper bound on a wake-up that should be immediate — before the fix these
@@ -2086,5 +2316,32 @@ mod tests {
             error.is_error(),
             "a held Ready applied on release must not hide a sticky decode error"
         );
+    }
+
+    /// A dataset's writer is unknown until its acceleration is built: only then
+    /// is it recorded as shared (with the location's writer) or not shared, so a
+    /// shared dataset still loading never reports this instance as its writer.
+    #[test]
+    fn dataset_writer_is_unknown_until_the_acceleration_is_built() {
+        let status = RuntimeStatus::new();
+        let shared = TableReference::bare("shared");
+        let alone = TableReference::bare("alone");
+        assert_eq!(status.dataset_writer(&shared), WriterKnown::Unknown);
+        assert_eq!(status.dataset_writer(&alone), WriterKnown::Unknown);
+
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        status.set_dataset_writer(&shared, rx);
+        status.set_dataset_not_shared(&alone);
+        assert_eq!(status.dataset_writer(&shared), WriterKnown::Shared(None));
+        assert_eq!(status.dataset_writer(&alone), WriterKnown::NotShared);
+
+        tx.send_replace(Some(Arc::from("writer-a")));
+        assert_eq!(
+            status.dataset_writer(&shared),
+            WriterKnown::Shared(Some("writer-a".to_string()))
+        );
+
+        status.remove_dataset_freshness(&shared);
+        assert_eq!(status.dataset_writer(&shared), WriterKnown::Unknown);
     }
 }

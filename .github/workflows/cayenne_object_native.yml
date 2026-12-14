@@ -52,7 +52,7 @@ env:
     test(/^deletion_vector/) | test(/^orphan_dv_compaction_test::/) |
     test(/^object_store_reclaim_test::/) | test(/^per_dataset_store_test::/) |
     test(/^object_native_data_test::/) | test(/^snapshot_cleanup_convergence_test::/) |
-    test(/^uncommitted_file_adoption_test::/)
+    test(/^uncommitted_file_adoption_test::/) | test(/^disk_cache_test::/)
 
 jobs:
   changes:
@@ -92,6 +92,7 @@ jobs:
               - 'crates/cayenne-metastore-actions/**'
               - 'crates/object_store_occ/**'
               - 'crates/object_store_sim/**'
+              - 'crates/object-store-cache/**'
               - '.github/workflows/cayenne_object_native.yml'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -190,6 +191,9 @@ jobs:
       # The dev runner image has no C toolchain, and rustc links through cc.
       - uses: $/.github/actions/setup-cc
       - uses: $/.github/actions/install-protoc
+      # liteparse-pdfium-sys's build script downloads PDFium from a GitHub release without
+      # a retry; this puts the pinned archive where it looks first.
+      - uses: $/.github/actions/setup-pdfium
       - uses: $/.github/actions/setup-nextest
 
       - name: Start RustFS

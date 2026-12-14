@@ -1,5 +1,5 @@
 name: clickhouse-literals
-duration: 59s
+duration: 46s
 tags: [long]
 description: >
   Every column of a ClickHouse table of edge values compared with each edge

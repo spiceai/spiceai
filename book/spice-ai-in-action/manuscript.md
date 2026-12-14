@@ -1302,7 +1302,7 @@ The sales endpoint's definition should state whether it includes pending orders,
 
 **Exercise.** Implement a `sales_summary` function that derives its tenant from a supplied trusted context object, never a request body. Test an empty tenant result, an unavailable runtime, and an attempted SQL-like tenant string. Explain why parameterization solves only one of those cases.
 
-**Further reading.** See the [HTTP API reference](https://spiceai.org/docs/api), cookbook `clients/adbc/`, and the request parsing in `crates/runtime/src/http/v1/query.rs`. The local parameter result is recorded in `evidence/stable-sql.json`.
+**Further reading.** See the [HTTP API reference](https://spiceai.org/docs/api), cookbook `clients/adbc/`, and the request parsing in `crates/runtime-http/src/v1/query.rs`. The local parameter result is recorded in `evidence/stable-sql.json`.
 
 
 # 14. Embeddings and semantic retrieval {#chapter-14}
@@ -1670,7 +1670,7 @@ A read-only analysis tool and a refund-creation tool belong in different trust a
 
 **Exercise.** Write five ambiguous business questions and their clarified definitions. For each, decide whether the product should ask a follow-up question, use a named default, or select a fixed report template. Test the final SQL against the fixture and retain the actual rows.
 
-**Further reading.** See cookbook `text-to-sql/`, `models/openai/`, `models/filesystem/`, and the [model documentation](https://spiceai.org/docs/features/large-language-models). Inspect `crates/runtime/src/http/v1/nsql.rs` and the generated OpenAPI schema for the installed interface.
+**Further reading.** See cookbook `text-to-sql/`, `models/openai/`, `models/filesystem/`, and the [model documentation](https://spiceai.org/docs/features/large-language-models). Inspect `crates/runtime-http/src/v1/nsql.rs` and the generated OpenAPI schema for the installed interface.
 
 
 # 18. MCP and bounded agent workflows {#chapter-18}
@@ -4525,7 +4525,7 @@ Dates are the publication dates recorded in the supplied website checkout. A pos
 
 ## F.4 Reading the engineering source
 
-The configuration contracts come from `crates/spicepod/src`, including datasets, views, acceleration, models, embeddings, authentication, and search-column settings. HTTP request and route checks used `crates/runtime/src/http/routes.rs`, `http/v1/query.rs`, `http/v1/search.rs`, and the request types in `crates/runtime-search`.
+The configuration contracts come from `crates/spicepod/src`, including datasets, views, acceleration, models, embeddings, authentication, and search-column settings. HTTP request and route checks used `crates/runtime-http/src/routes.rs`, `http/v1/query.rs`, `http/v1/search.rs`, and the request types in `crates/runtime-search`.
 
 Search score names and table-function behavior were cross-checked in `crates/search/src/lib.rs`, `crates/runtime-search/src/full_text_udtf.rs`, and `rrf.rs`, then exercised against the available runtime. Source-level behavior that was not run is identified as architectural or version-sensitive discussion rather than a reproduced guarantee.
 

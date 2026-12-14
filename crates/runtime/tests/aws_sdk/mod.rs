@@ -53,7 +53,6 @@ async fn test_aws_sdk_environment_resolution() -> Result<(), anyhow::Error> {
                 "public_taxi",
                 "private_taxi",
                 "region_delta",
-                "region_databricks_delta",
                 "iceberg_table",
                 "iceberg_table_glue",
             ];

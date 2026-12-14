@@ -205,6 +205,23 @@ struct InstanceState {
     gated: AtomicUsize,
     /// Every delete request sent, as the paths it carried.
     deletes: parking_lot::Mutex<Vec<Vec<String>>>,
+    /// Requests admitted and not yet finished, counted before the death check
+    /// so [`Instance::kill`] sees every request that could still land.
+    in_flight: AtomicUsize,
+    /// Notified when [`Self::in_flight`] drops to zero.
+    settled: tokio::sync::Notify,
+}
+
+/// One admitted request, from its admission until its call into the store
+/// below returns.
+struct InFlight(Arc<InstanceState>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if self.0.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.settled.notify_waiters();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -224,6 +241,8 @@ impl Instance {
                 gate: parking_lot::Mutex::new(None),
                 gated: AtomicUsize::new(0),
                 deletes: parking_lot::Mutex::new(Vec::new()),
+                in_flight: AtomicUsize::new(0),
+                settled: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -235,8 +254,26 @@ impl Instance {
             .store(i64::try_from(requests).expect("budget"), Ordering::SeqCst);
     }
 
-    fn kill(&self) {
+    /// Die now, and wait until every request admitted before the death has
+    /// landed: a request sent before a crash can still reach the store after
+    /// it, and the next process's sweeps, run with no orphan age floor, must
+    /// see what it left.
+    async fn kill(&self) {
         self.state.dead.store(true, Ordering::SeqCst);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let settled = self.state.settled.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            let in_flight = self.state.in_flight.load(Ordering::SeqCst);
+            if in_flight == 0 {
+                return;
+            }
+            assert!(
+                tokio::time::timeout_at(deadline, settled).await.is_ok(),
+                "{in_flight} requests admitted before the kill did not finish within 30s"
+            );
+        }
     }
 
     fn steps(&self) -> Vec<String> {
@@ -274,8 +311,13 @@ impl Instance {
 }
 
 impl InstanceState {
-    /// Admit one request, or fail it because this instance is dead.
-    fn admit(&self, op: &str, path: &str) -> object_store::Result<()> {
+    /// Admit one request, or fail it because this instance is dead. The
+    /// request is in flight until the returned guard drops.
+    fn admit(self: &Arc<Self>, op: &str, path: &str) -> object_store::Result<InFlight> {
+        // Counted before the death check: a kill that does not see this request
+        // in flight has already made the check below fail it.
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let in_flight = InFlight(Arc::clone(self));
         if self.dead.load(Ordering::SeqCst) || self.budget.fetch_sub(1, Ordering::SeqCst) <= 0 {
             self.dead.store(true, Ordering::SeqCst);
             return Err(object_store::Error::Generic {
@@ -284,7 +326,7 @@ impl InstanceState {
             });
         }
         self.steps.lock().push(format!("{op} {path}"));
-        Ok(())
+        Ok(in_flight)
     }
 }
 
@@ -304,19 +346,24 @@ struct InstanceUpload {
 #[async_trait]
 impl MultipartUpload for InstanceUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
-        if let Err(error) = self.state.admit("part", &self.path) {
-            return Box::pin(async move { Err(error) });
-        }
-        self.inner.put_part(data)
+        let in_flight = match self.state.admit("part", &self.path) {
+            Ok(in_flight) => in_flight,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
+        let part = self.inner.put_part(data);
+        Box::pin(async move {
+            let _in_flight = in_flight;
+            part.await
+        })
     }
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {
-        self.state.admit("complete", &self.path)?;
+        let _in_flight = self.state.admit("complete", &self.path)?;
         self.inner.complete().await
     }
 
     async fn abort(&mut self) -> object_store::Result<()> {
-        self.state.admit("abort", &self.path)?;
+        let _in_flight = self.state.admit("abort", &self.path)?;
         self.inner.abort().await
     }
 }
@@ -329,7 +376,7 @@ impl ObjectStore for Instance {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.state.admit("put", location.as_ref())?;
+        let _in_flight = self.state.admit("put", location.as_ref())?;
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -338,7 +385,7 @@ impl ObjectStore for Instance {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.state.admit("multipart", location.as_ref())?;
+        let _in_flight = self.state.admit("multipart", location.as_ref())?;
         let inner = self.inner.put_multipart_opts(location, opts).await?;
         Ok(Box::new(InstanceUpload {
             inner,
@@ -384,23 +431,32 @@ impl ObjectStore for Instance {
                     .filter_map(|path| path.as_ref().ok().map(ToString::to_string))
                     .collect(),
             );
-            if let Err(error) = state.admit("delete", &first) {
-                let failed: Vec<object_store::Result<Path>> = paths
-                    .into_iter()
-                    .map(|_| {
-                        Err(object_store::Error::Generic {
-                            store: "Instance",
-                            source: error.to_string().into(),
+            let in_flight = match state.admit("delete", &first) {
+                Ok(in_flight) => in_flight,
+                Err(error) => {
+                    let failed: Vec<object_store::Result<Path>> = paths
+                        .into_iter()
+                        .map(|_| {
+                            Err(object_store::Error::Generic {
+                                store: "Instance",
+                                source: error.to_string().into(),
+                            })
                         })
-                    })
-                    .collect();
-                return stream::iter(failed).boxed();
-            }
+                        .collect();
+                    return stream::iter(failed).boxed();
+                }
+            };
             if let Some(gate) = gate {
                 state.gated.fetch_add(1, Ordering::SeqCst);
                 let _permit = gate.acquire().await.expect("the gate stays open");
             }
-            inner.delete_stream(stream::iter(paths).boxed())
+            // In flight until every delete has reached the store.
+            let deleted: Vec<object_store::Result<Path>> = inner
+                .delete_stream(stream::iter(paths).boxed())
+                .collect()
+                .await;
+            drop(in_flight);
+            stream::iter(deleted).boxed()
         })
         .flatten()
         .boxed()
@@ -435,7 +491,7 @@ impl ObjectStore for Instance {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.state.admit("copy", to.as_ref())?;
+        let _in_flight = self.state.admit("copy", to.as_ref())?;
         self.inner.copy_opts(from, to, options).await
     }
 
@@ -445,7 +501,7 @@ impl ObjectStore for Instance {
         to: &Path,
         options: RenameOptions,
     ) -> object_store::Result<()> {
-        self.state.admit("rename", to.as_ref())?;
+        let _in_flight = self.state.admit("rename", to.as_ref())?;
         self.inner.rename_opts(from, to, options).await
     }
 }
@@ -1227,7 +1283,7 @@ async fn a_restart_in_the_middle_of_a_sweep_finishes_it_from_the_retirement_reco
     );
 
     // The process stops.
-    first.instance.kill();
+    first.instance.kill().await;
     drop(first);
 
     let second = location
@@ -1715,8 +1771,11 @@ async fn a_reopen_restarts_the_retention() {
     let retired_files = location.files_of(&table_id, &retired).await;
     assert!(retired_files.len() >= 2, "{retired_files:?}");
     first.table.sweep_retired_files_now().await;
+    // The process dies with the retention elapsed in its memory. It dies
+    // first: ending the retention wakes its sweep, which would delete the
+    // files before a later death.
+    first.instance.kill().await;
     first.table.elapse_data_file_retention();
-    first.instance.kill();
     drop(first);
 
     let second = location
@@ -1811,10 +1870,11 @@ async fn a_rolled_back_overwrite_deletes_its_files_and_deletion_vectors() {
 
 /// An overwrite whose commit the store refuses leaves its files to the orphan
 /// sweep of the same process: no commit names them, and the writer no longer
-/// holds them once the commit has failed. The rows are the ones before it.
+/// holds them once the commit has failed. An unresolved outcome fences the old
+/// provider until the runtime reloads it; the replacement serves the old rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_overwrite_commit_leaves_its_files_to_the_orphan_sweep() {
-    let (location, process) = Location::create("orders", false, SessionConfig::new()).await;
+    let (location, mut process) = Location::create("orders", false, SessionConfig::new()).await;
     common::insert_batch(&process.table, batch(0..KEYS, |id| id))
         .await
         .expect("load");
@@ -1847,6 +1907,13 @@ async fn a_failed_overwrite_commit_leaves_its_files_to_the_orphan_sweep() {
         "the overwrite wrote its snapshot's files"
     );
 
+    let mut reopens = process
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("object-native catalog")
+        .reopen_watch("orders")
+        .expect("the dataset has a reopen watch");
     // Every commit to a log fails before it reaches storage.
     for op in [Op::Cas, Op::Create] {
         process
@@ -1862,7 +1929,61 @@ async fn a_failed_overwrite_commit_leaves_its_files_to_the_orphan_sweep() {
     );
     // As the sink does on a failed commit: the prepared overwrite is dropped.
     drop(prepared);
+    let refused = process
+        .ctx
+        .sql("SELECT id, v FROM orders ORDER BY id")
+        .await
+        .expect("plan the scan")
+        .collect()
+        .await
+        .expect_err("the unresolved overwrite fences the old provider");
+    assert!(
+        matches!(
+            &refused,
+            datafusion::error::DataFusionError::External(source)
+                if matches!(source.downcast_ref::<cayenne::provider::Error>(),
+                    Some(cayenne::provider::Error::IncompleteWrite { table, .. }) if table == "orders")
+        ),
+        "the scan must report the dataset's unresolved outcome: {refused}"
+    );
     process.faults.clear_rules();
+    tokio::time::timeout(Duration::from_secs(30), reopens.changed())
+        .await
+        .expect("the dataset requests a reload after its log recovers")
+        .expect("the reopen watch stays open");
+
+    // As the runtime does, replace only the provider, retaining the catalog,
+    // session, store and file holds. Discarding those holds could hide a leak
+    // from the failed overwrite and make the orphan sweep pass incorrectly.
+    let pins = process.table.snapshot_dir_pins();
+    process.table.quiesce().await;
+    let table = Arc::new(
+        location
+            .builder(
+                Arc::clone(&process.instance) as Arc<dyn ObjectStore>,
+                Arc::clone(&process.catalog),
+                &process.ctx,
+                "orders",
+                &parked(),
+            )
+            .with_snapshot_dir_pins(pins.clone())
+            .open("orders")
+            .await
+            .expect("reload the provider from its recovered catalog"),
+    );
+    assert!(table.snapshot_dir_pins().is_shared_with(&pins));
+    table.wait_for_orphan_sweep().await;
+    table.init_scan_view_cache();
+    process
+        .ctx
+        .deregister_table("orders")
+        .expect("remove the fenced provider")
+        .expect("the fenced provider is registered");
+    process
+        .ctx
+        .register_table("orders", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register the replacement provider");
+    process.table = table;
 
     assert_eq!(
         process.rows("orders").await,
@@ -2464,7 +2585,7 @@ async fn kill_at_every_request(step: Step) {
         process.instance.clear_steps();
         process.instance.die_after(kill_before);
         let outcome = step.run_until_killed(&process).await;
-        process.instance.kill();
+        process.instance.kill().await;
         let sent = process.instance.steps();
         drop(process);
 

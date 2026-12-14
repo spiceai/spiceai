@@ -41,6 +41,15 @@ pub(crate) fn is_held() -> bool {
     WRITE_LOCK_HELD.try_with(|_| ()).is_ok()
 }
 
+/// `true` when the current task is inside [`scope`] holding `lock` itself,
+/// not another table's `write_lock`.
+#[must_use]
+pub(crate) fn holds(lock: &Arc<tokio::sync::Mutex<()>>) -> bool {
+    WRITE_LOCK_HELD
+        .try_with(|guard| Arc::ptr_eq(OwnedMutexGuard::mutex(guard), lock))
+        .unwrap_or(false)
+}
+
 /// The outer `write_lock` hold, when the current task is inside [`scope`].
 ///
 /// `None` in a `tokio::spawn`ed task: task-locals do not cross that boundary.

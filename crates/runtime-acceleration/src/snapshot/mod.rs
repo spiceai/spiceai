@@ -68,11 +68,11 @@ use crate::dataset_checkpoint::DatasetCheckpointerFactory;
 
 mod behavior;
 pub mod directory_archive;
+pub mod disabled;
 pub mod engine;
 pub mod metrics;
 pub mod notifications;
 mod retention;
-pub mod section_deprecation;
 mod writer_lease;
 pub use crate::layout::AccelerationLayout;
 pub use behavior::{SNAPSHOTS_ENTERPRISE_ONLY_MESSAGE, SnapshotBehavior, snapshots_enabled};
@@ -4569,6 +4569,9 @@ mod tests {
         }
 
         async fn set_schema(&self, _schema: &SchemaRef) -> DatasetCheckpointResult<()> {
+            Ok(())
+        }
+        async fn record_schema(&self, _schema: &SchemaRef) -> DatasetCheckpointResult<()> {
             Ok(())
         }
 
@@ -9906,6 +9909,9 @@ mod tests {
         /// rewrite to record here and `checkpointed` stays the sink for what
         /// `checkpoint` was handed.
         async fn set_schema(&self, _schema: &SchemaRef) -> DatasetCheckpointResult<()> {
+            Ok(())
+        }
+        async fn record_schema(&self, _schema: &SchemaRef) -> DatasetCheckpointResult<()> {
             Ok(())
         }
 

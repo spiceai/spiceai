@@ -570,6 +570,20 @@ where
         fused.into_iter()
     }
 
+    /// Whether a tier holds a deletion at or below `seq`, read from each tier's
+    /// own entries rather than the fused value: an entry a later tier superseded
+    /// still counts, so the answer errs toward `true`. A frozen run whose newest
+    /// deletion is at or below `seq` answers without a walk; the other tiers are
+    /// walked until the first such entry, and nothing is allocated.
+    fn holds_delete_at_or_below(&self, seq: i64) -> bool {
+        let at_or_below =
+            |entry: &TombstoneEntry| entry.delete_seq != SEQUENCE_ABSENT && entry.delete_seq <= seq;
+        self.runs.iter().any(|run| {
+            (run.max_delete_seq != SEQUENCE_ABSENT && run.max_delete_seq <= seq)
+                || run.map.values().any(at_or_below)
+        }) || self.active.iter().any(|(_, entry)| at_or_below(entry))
+    }
+
     /// Core of the extend methods. Distinct-key counters and the bloom/range are
     /// maintained against the FUSED state (active + all runs); the write goes to
     /// `active` only (per-side-max within active), then freeze/fold run.
@@ -1298,6 +1312,13 @@ impl DeletionIndex {
         self.core.max_sequence_number
     }
 
+    /// Whether this index may hold a deletion at or below `seq`: erring toward
+    /// `true`, without fusing the tiers or allocating.
+    #[must_use]
+    pub fn holds_delete_at_or_below(&self, seq: i64) -> bool {
+        self.core.holds_delete_at_or_below(seq)
+    }
+
     /// Closed `[min,max]` of all **deleted** PK values in this index, or `None`
     /// when no key has a recorded deletion (`delete_len() == 0`).
     ///
@@ -1736,6 +1757,13 @@ impl KeyDeletionIndex {
     #[must_use]
     pub fn max_sequence_number(&self) -> Option<i64> {
         self.core.max_sequence_number
+    }
+
+    /// Whether this index may hold a deletion at or below `seq`: erring toward
+    /// `true`, without fusing the tiers or allocating.
+    #[must_use]
+    pub fn holds_delete_at_or_below(&self, seq: i64) -> bool {
+        self.core.holds_delete_at_or_below(seq)
     }
 
     // NOTE: there is deliberately NO `deleted_key_range()` here. The core's

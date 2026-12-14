@@ -295,9 +295,9 @@ pub struct FullTextDatabaseIndex {
     /// A single [`tantivy::IndexWriter`] stages every pending operation together,
     /// so a commit cannot be scoped to one caller's documents: committing inside a
     /// deferred window would publish a partially-written refresh, and rolling the
-    /// window back would discard the stream's documents staged alongside it. Deferral is
-    /// therefore disabled outright for a stream-attached index — correctness over the
-    /// one-commit-per-refresh optimization.
+    /// window back would discard the stream's documents staged alongside it. A
+    /// stream-attached index therefore defers only the windows its stream cannot write
+    /// during (see `on_write_start`).
     stream_attached: Arc<AtomicBool>,
 }
 
@@ -376,22 +376,37 @@ impl Index for FullTextDatabaseIndex {
         self.reader.searcher().num_docs() == 0
     }
 
+    fn follows_committed_accelerator(&self) -> bool {
+        // Documents live in this process's tantivy store, not in the acceleration the
+        // replica already follows. A replica never runs refresh or the change stream, so
+        // it has to replay the committed table into this index and again when that table
+        // changes.
+        true
+    }
+
+    fn replica_has_no_stream(&self) {
+        // A replica never starts the dataset's change stream, so the index is filled only
+        // by replaying the committed acceleration. Clearing this flag lets that replay's
+        // `Append` windows defer and commit atomically, which a stream-attached index
+        // otherwise refuses because the stream writes outside the window.
+        self.stream_attached.store(false, Ordering::Release);
+    }
+
     async fn on_write_start(&self, window: WriteWindow) -> Result<(), DataFusionError> {
-        // A stream-attached index never defers: its change/append stream calls
-        // `compute_index` outside this lifecycle, and the shared writer cannot commit one
-        // caller's documents without also publishing (or, on rollback, discarding) the other's.
+        // A stream-attached index never defers an `Append` window: its change/append stream
+        // calls `compute_index` outside this lifecycle, and the shared writer cannot commit
+        // one caller's documents without also publishing (or, on rollback, discarding) the
+        // other's.
         //
-        // That also rules out the `ReplaceAll` clear below, whose atomicity depends on the
-        // deferred window: an immediately-committed clear would publish an empty index for the
-        // length of the refresh, and would discard stream documents staged alongside it.
-        // A stream-attached index is told about deletions explicitly by its stream, so it does
-        // not depend on the replace-window clear to drop rows the source removed.
-        //
-        // A `Rebuild` window is the exception: it runs before any stream attaches, so nothing
-        // else stages into the writer while it is open. Deferring it is what keeps a replay
-        // that fails part-way from committing a partial index that `requires_rebuild` would
-        // then report as complete.
-        if self.stream_attached.load(Ordering::Acquire) && window != WriteWindow::Rebuild {
+        // `ReplaceAll` and `Rebuild` windows defer even for a stream-attached index, because
+        // its stream writes nothing while they are open: a `Rebuild` window runs before the
+        // stream attaches, and a `ReplaceAll` window (a rebuild after the source lost the
+        // history that explains the acceleration, or a partition reload) runs from the change
+        // ingress while it does not read the source. A `ReplaceAll` window must clear the
+        // index: the source dropped some of its rows without sending their deletes. A caller
+        // that opened a `ReplaceAll` window while the stream writes would publish or discard
+        // the stream's documents with the window.
+        if self.stream_attached.load(Ordering::Acquire) && window == WriteWindow::Append {
             return Ok(());
         }
 
@@ -785,6 +800,16 @@ impl FullTextDatabaseIndex {
     /// Deletes every document whose primary key matches a row of `keys` — the tantivy
     /// counterpart of `update_index`'s delete-then-insert, minus the insert.
     async fn delete_terms_for(&self, keys: &RecordBatch) -> Result<(), super::Error> {
+        // Without its key, a deleted row's document would silently stay searchable.
+        let missing: Vec<String> = self
+            .primary_key
+            .iter()
+            .filter(|column| keys.column_by_name(column).is_none())
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(super::Error::DeleteKeyMissing { columns: missing });
+        }
         let rb = if needs_unique_field(&self.primary_key, &self.search_fields) {
             vec![with_json_subset_column(
                 keys,
@@ -1344,9 +1369,9 @@ mod tests {
         );
     }
 
-    /// A stream-attached index commits every write as it arrives, except inside a rebuild
-    /// window: a startup replay that fails part-way must leave a file-backed index empty, so
-    /// the next startup still sees it needs a rebuild instead of trusting a partial one.
+    /// A stream-attached index does not commit the writes of a `Rebuild` window as they arrive:
+    /// a startup replay that fails part-way must leave a file-backed index empty, so the next
+    /// startup still sees it needs a rebuild instead of trusting a partial one.
     #[tokio::test]
     async fn a_failed_rebuild_of_a_stream_attached_index_commits_nothing() {
         let dir = tempfile::tempdir().expect("failed to create a temp dir");
@@ -1694,6 +1719,32 @@ mod tests {
             vec![3],
             "id 3 stays"
         );
+    }
+
+    /// Keys without the index's `row_id` column cannot address a document, so the delete is
+    /// refused rather than leaving the deleted row searchable.
+    #[tokio::test]
+    async fn delete_by_keys_without_the_row_id_is_refused() {
+        let index = new_test_index();
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [1, 2]),
+                    ("content", Utf8, ["apple", "cherry"])
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("failed to compute_index");
+
+        let err = index
+            .delete_by_keys(record_batch!(("source_key", Int32, [2])).expect("key batch"))
+            .await
+            .expect_err("keys without the row_id must be refused");
+        let message = err.to_string();
+        assert!(message.contains("`id`"), "{message}");
+        assert!(message.contains("primary key"), "{message}");
+        assert_eq!(search_ids(&index, "cherry").await, vec![2]);
     }
 
     // Regression test for #12228.
@@ -2618,10 +2669,10 @@ mod tests {
     }
 
     /// A stream-attached index shares one tantivy writer with the sink write path, so it
-    /// must never defer: a window commit would publish a partial refresh, and a window
-    /// rollback would discard the stream's documents.
+    /// must not defer an `Append` window: a window commit would publish a partial refresh,
+    /// and a window rollback would discard the stream's documents.
     #[tokio::test]
-    async fn test_stream_attached_index_never_defers_commits() {
+    async fn test_stream_attached_index_does_not_defer_an_append_window() {
         let index = FullTextDatabaseIndex::try_new(
             create_test_table(),
             vec!["content".to_string()],
@@ -2674,14 +2725,130 @@ mod tests {
         );
     }
 
+    /// A replica never starts the dataset's change stream. After
+    /// [`Index::replica_has_no_stream`], a replacing window may wipe the index, so a
+    /// replay of the committed table is not merged into documents the replica never
+    /// received from a stream.
+    #[tokio::test]
+    async fn a_replica_replace_clears_an_index_that_was_built_stream_attached() {
+        let index = FullTextDatabaseIndex::try_new(
+            create_test_table(),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &["content".to_string()],
+            true,
+        )
+        .expect("Failed to create FullTextDatabaseIndex");
+
+        index
+            .compute_index(vec![batch(&[1], &["apple"])])
+            .await
+            .expect("failed to compute_index");
+        assert_eq!(search_ids(&index, "apple").await, vec![1]);
+
+        assert!(
+            index.follows_committed_accelerator(),
+            "a full-text index lives outside the acceleration a replica follows"
+        );
+        index.replica_has_no_stream();
+        index
+            .on_write_start(WriteWindow::ReplaceAll)
+            .await
+            .expect("on_write_start failed");
+        index
+            .compute_index(vec![batch(&[2], &["banana"])])
+            .await
+            .expect("failed to compute_index");
+        index
+            .on_write_complete()
+            .await
+            .expect("on_write_complete failed");
+
+        assert_eq!(
+            search_ids(&index, "apple").await,
+            Vec::<i32>::new(),
+            "the replacing window must drop documents the committed table no longer holds"
+        );
+        assert_eq!(search_ids(&index, "banana").await, vec![2]);
+    }
+
+    /// A rebuild after the source lost history replaces the table in a `ReplaceAll` window.
+    /// The source never sent the deletes for the rows it dropped, so a stream-attached index
+    /// must clear itself for that window too, and publish the clear with the repopulation.
+    #[tokio::test]
+    async fn a_stream_attached_index_drops_the_rows_a_replace_all_window_leaves_out() {
+        let index = FullTextDatabaseIndex::try_new(
+            create_test_table(),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &["content".to_string()],
+            true,
+        )
+        .expect("Failed to create FullTextDatabaseIndex");
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [1, 2, 3]),
+                    ("content", Utf8, ["apple", "condor", "cherry"])
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("compute_index failed");
+
+        index
+            .on_write_start(WriteWindow::ReplaceAll)
+            .await
+            .expect("on_write_start failed");
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [1, 3]),
+                    ("content", Utf8, ["apple", "cherry"])
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("compute_index failed");
+        let search_index = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex");
+        let mid_window = search_and_format(&search_index, "condor").await;
+        assert!(
+            mid_window.contains("condor"),
+            "the clear is published with the repopulation, not before it, got:\n{mid_window}"
+        );
+
+        index
+            .on_write_complete()
+            .await
+            .expect("on_write_complete failed");
+
+        let search_index = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex");
+        let dropped = search_and_format(&search_index, "condor").await;
+        assert!(
+            !dropped.contains("condor"),
+            "a row the replace left out must leave the index, got:\n{dropped}"
+        );
+        let kept = search_and_format(&search_index, "cherry").await;
+        assert!(
+            kept.contains("cherry"),
+            "the replaced rows stay, got:\n{kept}"
+        );
+    }
+
     /// A warm full-text tier can be registered inside a
     /// [`CompoundSearchIndex`](crate::index::compound::CompoundSearchIndex) rather than
     /// directly, with writes routed to it via [`SearchIndex::write`]. Once that tier is built
-    /// stream-attached, it must stop deferring commits regardless of whether writes reach it
+    /// stream-attached, it must not defer an `Append` window, whether writes reach it
     /// directly or through the compound, or a failed write window discards the change
     /// stream's documents for good.
     #[tokio::test]
-    async fn test_stream_attached_compound_primary_never_defers_commits() {
+    async fn test_stream_attached_compound_primary_does_not_defer_an_append_window() {
         use crate::index::compound::{CompoundReadMode, CompoundSearchIndex};
 
         let new_tier = |stream_attached: bool| {

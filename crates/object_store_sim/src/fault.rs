@@ -20,6 +20,12 @@
 //! A read has no side effect, so a lost response is indistinguishable from a
 //! failed request; listings report the error as their first item.
 //!
+//! `RetriedConflict` models a client that retried a write the store applied
+//! but answered with a 5xx: the retry fails its condition. A `Create` or `Cas`
+//! is applied and then answered as already existing or as a failed
+//! precondition; a put the store refused keeps its own answer. Every other
+//! operation treats it as `DropResponse`.
+//!
 //! Two more controls serve protocol replays: a read gate that holds plain GETs
 //! of chosen paths, so a reader can read a head and fetch what it lists later,
 //! and a store clock that runs ahead of or behind the process's, stamping each
@@ -55,6 +61,8 @@ pub enum Fault {
     Hold,
     DropResponse,
     Fail,
+    /// Applied, then answered as the client's retry of it would be: a conflict.
+    RetriedConflict,
 }
 
 struct Rule {
@@ -81,7 +89,38 @@ struct Held {
     request: Request,
     response: Option<oneshot::Sender<object_store::Result<PutResult>>>,
     first: Option<Result<PutResult, String>>,
+    /// The kind of the first delivery's refusal, for [`FaultStore::answer`].
+    first_refusal: Option<Refusal>,
     hook: Option<BeforeHook>,
+}
+
+/// A store's refusal of a conditional request, kept so it can be answered as one.
+#[derive(Clone, Copy, Debug)]
+enum Refusal {
+    AlreadyExists,
+    Precondition,
+    NotFound,
+}
+
+impl Refusal {
+    fn of(err: &object_store::Error) -> Option<Self> {
+        match err {
+            object_store::Error::AlreadyExists { .. } => Some(Self::AlreadyExists),
+            object_store::Error::Precondition { .. } => Some(Self::Precondition),
+            object_store::Error::NotFound { .. } => Some(Self::NotFound),
+            _ => None,
+        }
+    }
+
+    fn error(self, path: &Path, message: String) -> object_store::Error {
+        let path = path.to_string();
+        let source = std::io::Error::other(message).into();
+        match self {
+            Self::AlreadyExists => object_store::Error::AlreadyExists { path, source },
+            Self::Precondition => object_store::Error::Precondition { path, source },
+            Self::NotFound => object_store::Error::NotFound { path, source },
+        }
+    }
 }
 
 /// A request actually applied to storage. Injected pre-I/O failures are excluded.
@@ -183,6 +222,7 @@ impl Shared {
                     request,
                     response: Some(sender),
                     first: None,
+                    first_refusal: None,
                     hook: None,
                 },
             );
@@ -232,6 +272,28 @@ fn refused(op: Op) -> object_store::Error {
 
 fn lost() -> object_store::Error {
     injected("response lost after I/O")
+}
+
+/// Whether `fault` applies a request and then loses or replaces its answer.
+fn drops_response(fault: Option<Fault>) -> bool {
+    matches!(fault, Some(Fault::DropResponse | Fault::RetriedConflict))
+}
+
+/// What a client's retry of an applied conditional put `mode` to `path` reports:
+/// its condition no longer holds, because the first try changed the object.
+fn retried_conflict(path: &Path, mode: &PutMode) -> object_store::Error {
+    let source = injected("applied, then the retry of a 5xx answer failed its condition").into();
+    match mode {
+        PutMode::Create => object_store::Error::AlreadyExists {
+            path: path.to_string(),
+            source,
+        },
+        PutMode::Update(_) => object_store::Error::Precondition {
+            path: path.to_string(),
+            source,
+        },
+        PutMode::Overwrite => lost(),
+    }
 }
 
 /// Delete `path` from `inner` and log it.
@@ -488,8 +550,38 @@ impl FaultStore {
             && held.first.is_none()
         {
             held.first = Some(result.as_ref().cloned().map_err(ToString::to_string));
+            held.first_refusal = result.as_ref().err().and_then(Refusal::of);
         }
         result
+    }
+
+    /// Release the first delivery's answer as the store gave it: a refused condition
+    /// (already exists, failed precondition, not found) reaches the caller as that refusal
+    /// rather than as the generic error [`Self::respond`] returns.
+    /// # Errors
+    /// Unknown id, undelivered request, or already released response.
+    pub fn answer(&self, id: u64) -> object_store::Result<()> {
+        let mut state = self.shared.state.lock();
+        let held = state
+            .held
+            .get_mut(&id)
+            .ok_or_else(|| injected("unknown request"))?;
+        let result = held
+            .first
+            .clone()
+            .ok_or_else(|| injected("not delivered"))?;
+        let refusal = held.first_refusal;
+        let path = held.path.clone();
+        let sender = held
+            .response
+            .take()
+            .ok_or_else(|| injected("response already released"))?;
+        let answer = result.map_err(|message| match refusal {
+            Some(refusal) => refusal.error(&path, message),
+            None => injected(message),
+        });
+        let _ = sender.send(answer);
+        Ok(())
     }
 
     /// Release the first delivery's response; duplicates never replace it.
@@ -612,11 +704,14 @@ impl ObjectStore for FaultStore {
                     .await
             }
             fault => {
+                let mode = options.mode.clone();
                 let result = self.put_inner(path, payload, options).await;
-                if fault == Some(Fault::DropResponse) {
-                    Err(lost())
-                } else {
-                    result
+                match fault {
+                    Some(Fault::DropResponse) => Err(lost()),
+                    Some(Fault::RetriedConflict) if result.is_ok() => {
+                        Err(retried_conflict(path, &mode))
+                    }
+                    _ => result,
                 }
             }
         }
@@ -663,7 +758,7 @@ impl ObjectStore for FaultStore {
             answer
         };
         let upload = answer?;
-        if fault == Some(Fault::DropResponse) {
+        if drops_response(fault) {
             // The caller never learns of the upload, so it is left open, as an
             // orphaned upload is on a real store.
             return Err(lost());
@@ -696,7 +791,7 @@ impl ObjectStore for FaultStore {
                         return Err(refused(Op::Delete));
                     }
                     let answer = delete_one(&inner, &shared, &path).await;
-                    if answer.is_ok() && fault == Some(Fault::DropResponse) {
+                    if answer.is_ok() && drops_response(fault) {
                         return Err(lost());
                     }
                     answer
@@ -752,7 +847,7 @@ impl ObjectStore for FaultStore {
         let mode = format!("copy from {from}: {options:?}");
         let answer = self.inner.copy_opts(from, to, options).await;
         self.shared.record(to, Op::Copy, &mode, None, &answer);
-        if answer.is_ok() && fault == Some(Fault::DropResponse) {
+        if answer.is_ok() && drops_response(fault) {
             return Err(lost());
         }
         answer
@@ -771,7 +866,7 @@ impl ObjectStore for FaultStore {
         let mode = format!("rename from {from}: {options:?}");
         let answer = self.inner.rename_opts(from, to, options).await;
         self.shared.record(to, Op::Rename, &mode, None, &answer);
-        if answer.is_ok() && fault == Some(Fault::DropResponse) {
+        if answer.is_ok() && drops_response(fault) {
             return Err(lost());
         }
         answer
@@ -819,7 +914,7 @@ impl MultipartUpload for FaultUpload {
                 Some(data),
                 &answer,
             );
-            if answer.is_ok() && fault == Some(Fault::DropResponse) {
+            if answer.is_ok() && drops_response(fault) {
                 return Err(lost());
             }
             answer
@@ -835,7 +930,7 @@ impl MultipartUpload for FaultUpload {
             }
             fault => {
                 let answer = self.shared.complete(&self.path, &self.inner).await;
-                if answer.is_ok() && fault == Some(Fault::DropResponse) {
+                if answer.is_ok() && drops_response(fault) {
                     return Err(lost());
                 }
                 answer
@@ -856,7 +951,7 @@ impl MultipartUpload for FaultUpload {
             None,
             &answer,
         );
-        if answer.is_ok() && fault == Some(Fault::DropResponse) {
+        if answer.is_ok() && drops_response(fault) {
             return Err(lost());
         }
         answer

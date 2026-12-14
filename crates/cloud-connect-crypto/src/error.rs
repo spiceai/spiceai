@@ -53,21 +53,16 @@ pub enum Error {
     #[snafu(display(
         "Failed to accept a Cloud Connect encryption key: unsupported HPKE suite \
          (kem={kem:#06x} kdf={kdf:#06x} aead={aead:#06x}). \
-         This build seals to kem={expected_kem:#06x} kdf={expected_kdf:#06x} \
-         aead={expected_aead:#06x} only. Upgrade the peer to a build that announces it."
+         This build seals to kdf=0x0001 aead=0x0003 with kem=0x0020 (X25519) or \
+         kem=0x647a (X-Wing) only. Upgrade the peer to a build that announces one of them."
     ))]
-    UnsupportedSuite {
-        kem: u32,
-        kdf: u32,
-        aead: u32,
-        expected_kem: u32,
-        expected_kdf: u32,
-        expected_aead: u32,
-    },
+    UnsupportedSuite { kem: u32, kdf: u32, aead: u32 },
 
     #[snafu(display(
-        "Failed to accept a Cloud Connect encryption key: the announced public key is not a \
-         valid X25519 public key."
+        "Failed to accept a Cloud Connect encryption key: the public key is not a valid key of \
+         its suite (32 bytes for X25519; 1216 for X-Wing, whose ML-KEM-768 half must pass the \
+         FIPS 203 encapsulation key check), or its SubjectPublicKeyInfo is not one this build \
+         writes."
     ))]
     InvalidPublicKey,
 
@@ -103,7 +98,7 @@ pub enum Error {
 
     #[snafu(display(
         "Failed to load a Cloud Connect encryption private key: expected an RFC 8410 X25519 \
-         PKCS#8 private key in PEM form."
+         or an X-Wing (draft-connolly-cfrg-xwing-kem) PKCS#8 private key in PEM form."
     ))]
     InvalidPrivateKey,
 
@@ -112,4 +107,34 @@ pub enum Error {
          source is unavailable: {source}"
     ))]
     Randomness { source: getrandom::Error },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::suite::Suite;
+
+    /// The unsupported-suite message spells out the suites this build accepts.
+    /// It is written by hand, so this keeps it from drifting from the suites.
+    #[test]
+    fn the_unsupported_suite_message_names_every_suite_this_build_accepts() {
+        let message = Error::UnsupportedSuite {
+            kem: 0x9999,
+            kdf: 0x9999,
+            aead: 0x9999,
+        }
+        .to_string();
+        for suite in Suite::ALL {
+            for (field, id) in [
+                ("kem", suite.kem_id()),
+                ("kdf", suite.kdf_id()),
+                ("aead", suite.aead_id()),
+            ] {
+                assert!(
+                    message.contains(&format!("{field}={id:#06x}")),
+                    "{suite:?}: {field}={id:#06x} is missing from: {message}"
+                );
+            }
+        }
+    }
 }

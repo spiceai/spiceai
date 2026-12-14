@@ -77,11 +77,17 @@ runs:
       with:
         username: ${{ inputs.dockerhub-username }}
 
+    - name: Configure apt mirrors
+      uses: $/.github/actions/configure-apt
+
     # Object-store sources (rustfs) are managed with the aws CLI.
     - name: Install the AWS CLI
       shell: bash
       run: |
-        command -v unzip >/dev/null || { sudo apt-get update && sudo apt-get install -y unzip; }
+        if ! command -v unzip >/dev/null; then
+          bash "$GITHUB_ACTION_PATH/../../scripts/apt_get_update.sh"
+          sudo apt-get install -y unzip
+        fi
         if ! command -v aws >/dev/null; then
           curl -fsSL -o "$RUNNER_TEMP/awscliv2.zip" https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
           unzip -q "$RUNNER_TEMP/awscliv2.zip" -d "$RUNNER_TEMP"
@@ -97,6 +103,9 @@ runs:
           https://github.com/duckdb/duckdb/releases/download/v1.5.5/duckdb_cli-linux-amd64.zip
         unzip -o "$RUNNER_TEMP/duckdb.zip" -d "$RUNNER_TEMP/duckdb"
         echo "$RUNNER_TEMP/duckdb" >> "$GITHUB_PATH"
+
+    - name: Install SQLite CLI and ADBC driver
+      uses: $/.github/actions/setup-sqlite-adbc
 
     # The search and embedding scripts download a Hub model at startup. Without
     # a token they share the pool's anonymous per-IP quota, and a rate limit fails

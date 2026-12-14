@@ -73,7 +73,7 @@ jobs:
             echo "Error: SPICE_SPICEAI_TOKEN is not set. Management login may have failed."
             exit 1
           fi
-          cargo test -p spice --test cloud_integration -- --test-threads=1
+          cargo test --locked -p spice --test cloud_integration -- --test-threads=1
 
       - name: Push snapshots to branch
         if: ${{ !cancelled() && (github.event.inputs.update_snapshots == 'always' || github.event_name == 'schedule') }}
