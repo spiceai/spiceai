@@ -7550,6 +7550,32 @@ fn stat_staged_or_moved_in(
     std::fs::metadata(&in_snapshot).map(|metadata| (in_snapshot, metadata))
 }
 
+/// Whether the recovery of a local table may stop on `wal`, found in
+/// `write_dir`, and leave the table unopened. It stops on a write whose target
+/// was the current snapshot and is not `current_snapshot`, the table's now,
+/// and on one with a file in neither `write_dir` nor its target's directory
+/// under `table_dir`. These are the tests the table's recovery
+/// (`CayenneTableProvider::ensure_no_incomplete_write`) applies to a WAL it has
+/// not discarded first, so `true` says the pass may stop here, not that it
+/// does.
+fn may_stop_local_recovery(
+    wal: &crate::provider::staging_wal::StagingWal,
+    write_dir: &std::path::Path,
+    table_dir: &std::path::Path,
+    current_snapshot: &str,
+) -> bool {
+    if wal.target_kind == crate::provider::staging_wal::StagingWalTargetKind::CurrentSnapshot
+        && wal.target_snapshot != current_snapshot
+    {
+        return true;
+    }
+    let target_dir = table_dir.join(&wal.target_snapshot);
+    wal.staged_files.iter().any(|file| {
+        std::fs::metadata(write_dir.join(file)).is_err()
+            && std::fs::metadata(target_dir.join(file)).is_err()
+    })
+}
+
 /// Open a recorded file at `path`, where it was found, or at `in_snapshot`
 /// when it is no longer there: a flush that is still running moves a file
 /// found staged into its snapshot before the file is read.
@@ -7578,11 +7604,9 @@ fn open_staged_or_moved_in(
 /// None counts when recovery would leave the table unopened: it refuses the
 /// table on a WAL at the top of the staging directory, on one whose intact
 /// bytes it cannot parse, and on a write it may stop on
-/// ([`StagingWal::may_stop_local_recovery`]), wherever that write is in its
-/// pass. A staging path that is not a directory stages nothing. The recorded
-/// files are then missing, as they are without a staged copy.
-///
-/// [`StagingWal::may_stop_local_recovery`]: crate::provider::staging_wal::StagingWal::may_stop_local_recovery
+/// ([`may_stop_local_recovery`]), wherever that write is in its pass. A
+/// staging path that is not a directory stages nothing. The recorded files
+/// are then missing, as they are without a staged copy.
 ///
 /// # Errors
 ///
@@ -7635,7 +7659,7 @@ fn staged_inline_flush_files(
             StagingWalRead::Corrupt(_) => continue,
             StagingWalRead::Unreadable(_) => return Ok(HashMap::new()),
         };
-        if wal.may_stop_local_recovery(&write_dir, table_dir, snapshot_id) {
+        if may_stop_local_recovery(&wal, &write_dir, table_dir, snapshot_id) {
             return Ok(HashMap::new());
         }
         if wal.target_snapshot != snapshot_id || wal.replaces_inlined.is_empty() {
