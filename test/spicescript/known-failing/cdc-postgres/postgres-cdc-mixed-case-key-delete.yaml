@@ -1,0 +1,88 @@
+# Known failing: a PostgreSQL CDC dataset with file CDC durability (the only
+# durability of object-native Cayenne) whose primary key column has a
+# mixed-case name cannot apply an update that changes the key or a delete:
+# "Error writing change for <dataset>: Schema error: No field named id. Did
+# you mean '"Id"'?". The change stream detaches, the shared slot's WAL stays
+# pinned, and the dataset stops following the source.
+name: postgres-cdc-mixed-case-key-delete
+duration: 120s
+description: >
+  A PostgreSQL CDC dataset with file CDC durability, keyed on a mixed-case
+  column, and another keyed on a date and a timestamp with mixed-case names,
+  apply inserts, updates, key changes and deletes as PostgreSQL holds them.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  file-durability:
+    datasets: { '*': { acceleration: { params: { cayenne_cdc_durability: file } } } }
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-cdc-mixed-case-key-delete
+  datasets:
+    - from: postgres:public."Orders"
+      name: orders_mc
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: Id }
+    - from: postgres:public."Shipments"
+      name: shipments_mc
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: '(ShipDay, ShipAt)' }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE "Orders" ("Id" bigint PRIMARY KEY, "Region" text NOT NULL);
+        INSERT INTO "Orders" SELECT g, 'r' || (g % 3) FROM generate_series(1, 100) g;
+        CREATE TABLE "Shipments" ("ShipDay" date, "ShipAt" timestamp, "Note" text, PRIMARY KEY ("ShipDay", "ShipAt"));
+        INSERT INTO "Shipments" SELECT DATE '2024-01-01' + (g % 5), TIMESTAMP '2024-01-01 00:00:00' + g * INTERVAL '1 minute', 'n' || g FROM generate_series(1, 50) g;
+  - start: {}
+  - query: SELECT "Id", "Region" FROM orders_mc
+    oracle-sql: SELECT "Id", "Region" FROM "Orders"
+    eventually: 30s
+  - query: SELECT "ShipDay", "ShipAt", "Note" FROM shipments_mc
+    oracle-sql: SELECT "ShipDay", "ShipAt", "Note" FROM "Shipments"
+    eventually: 30s
+
+  # An insert and an update of a non-key column, which apply.
+  - source-exec:
+      src: |
+        INSERT INTO "Orders" VALUES (1000, 'new');
+        UPDATE "Orders" SET "Region" = 'changed' WHERE "Id" = 2;
+        INSERT INTO "Shipments" VALUES (DATE '2025-01-01', TIMESTAMP '2025-01-01 00:00:00', 'new');
+  - query: SELECT "Id", "Region" FROM orders_mc
+    oracle-sql: SELECT "Id", "Region" FROM "Orders"
+    eventually: 30s
+  - query: SELECT "ShipDay", "ShipAt", "Note" FROM shipments_mc
+    oracle-sql: SELECT "ShipDay", "ShipAt", "Note" FROM "Shipments"
+    eventually: 30s
+
+  # A delete by key.
+  - source-exec:
+      src: |
+        DELETE FROM "Orders" WHERE "Id" = 3;
+        DELETE FROM "Shipments" WHERE "ShipDay" = DATE '2024-01-02';
+  - query: SELECT "Id", "Region" FROM orders_mc
+    oracle-sql: SELECT "Id", "Region" FROM "Orders"
+    eventually: 30s
+  - query: SELECT "ShipDay", "ShipAt", "Note" FROM shipments_mc
+    oracle-sql: SELECT "ShipDay", "ShipAt", "Note" FROM "Shipments"
+    eventually: 30s
+
+  # A change of the key.
+  - source-exec:
+      src: |
+        UPDATE "Orders" SET "Id" = 2000 WHERE "Id" = 4;
+  - query: SELECT "Id", "Region" FROM orders_mc
+    oracle-sql: SELECT "Id", "Region" FROM "Orders"
+    eventually: 30s
+  - assert-log:
+      lacks: ['No field named']

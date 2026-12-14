@@ -7,18 +7,18 @@
       "kind": "error",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "varies": true,
+      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
       "group": "streaming-sources",
-      "may-pass": true,
-      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3"
+      "may-pass": true
     },
     {
       "run": "dynamodb-declared-streams-race",
       "who": "as-written",
       "key": "query: SELECT id, name FROM created1",
       "kind": "error",
-      "group": "streaming-sources",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
+      "group": "streaming-sources",
       "may-pass": true
     },
     {
@@ -26,9 +26,9 @@
       "who": "as-written",
       "key": "query: SELECT id, name FROM created2",
       "kind": "error",
-      "group": "streaming-sources",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
+      "group": "streaming-sources",
       "may-pass": true
     },
     {
@@ -36,9 +36,9 @@
       "who": "as-written",
       "key": "query: SELECT id, name FROM created3",
       "kind": "error",
-      "group": "streaming-sources",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
+      "group": "streaming-sources",
       "may-pass": true
     },
     {
@@ -46,9 +46,9 @@
       "who": "as-written",
       "key": "query: SELECT id, name FROM streamed0",
       "kind": "error",
-      "group": "streaming-sources",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
+      "group": "streaming-sources",
       "may-pass": true
     },
     {
@@ -56,9 +56,9 @@
       "who": "as-written",
       "key": "query: SELECT id, name FROM streamed1",
       "kind": "error",
-      "group": "streaming-sources",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
+      "group": "streaming-sources",
       "may-pass": true
     },
     {
@@ -68,18 +68,18 @@
       "kind": "error",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "varies": true,
+      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
       "group": "streaming-sources",
-      "may-pass": true,
-      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3"
+      "may-pass": true
     },
     {
       "run": "dynamodb-declared-streams-race",
       "who": "as-written",
       "key": "query: SELECT id, name FROM streamed3",
       "kind": "error",
-      "group": "streaming-sources",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
+      "group": "streaming-sources",
       "may-pass": true
     },
     {
@@ -89,9 +89,9 @@
       "kind": "error",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "varies": true,
+      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
       "group": "streaming-sources",
-      "may-pass": true,
-      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3"
+      "may-pass": true
     },
     {
       "run": "dynamodb-declared-streams-race",
@@ -100,9 +100,9 @@
       "kind": "error",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "varies": true,
+      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
       "group": "streaming-sources",
-      "may-pass": true,
-      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3"
+      "may-pass": true
     },
     {
       "run": "dynamodb-declared-streams-race",
@@ -111,9 +111,9 @@
       "kind": "error",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "varies": true,
+      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
       "group": "streaming-sources",
-      "may-pass": true,
-      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3"
+      "may-pass": true
     },
     {
       "run": "dynamodb-declared-streams-race",
@@ -122,9 +122,9 @@
       "kind": "error",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "varies": true,
+      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
       "group": "streaming-sources",
-      "may-pass": true,
-      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3"
+      "may-pass": true
     },
     {
       "run": "dynamodb-declared-streams-race",
@@ -133,9 +133,9 @@
       "kind": "error",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "varies": true,
+      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
       "group": "streaming-sources",
-      "may-pass": true,
-      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3"
+      "may-pass": true
     },
     {
       "run": "dynamodb-declared-streams-race",
@@ -144,9 +144,9 @@
       "kind": "error",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "varies": true,
+      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
       "group": "streaming-sources",
-      "may-pass": true,
-      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3"
+      "may-pass": true
     },
     {
       "run": "dynamodb-declared-streams-race",
@@ -155,9 +155,9 @@
       "kind": "error",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "varies": true,
+      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
       "group": "streaming-sources",
-      "may-pass": true,
-      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3"
+      "may-pass": true
     },
     {
       "run": "dynamodb-declared-streams-race",
@@ -166,9 +166,9 @@
       "kind": "error",
       "signature": "Acceleration not ready; loading initial data for (created|streamed)\\d",
       "varies": true,
+      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3",
       "group": "streaming-sources",
-      "may-pass": true,
-      "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3"
+      "may-pass": true
     }
   ],
   "kafka-tombstone": [
@@ -178,6 +178,40 @@
       "key": "query: SELECT id, name FROM tomb",
       "kind": "error",
       "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.tomb' not found: table 'spice.public.tomb' not found",
+      "group": "streaming-sources"
+    }
+  ],
+  "kafka-topic-recreated": [
+    {
+      "run": "kafka-topic-recreated",
+      "who": "object-native",
+      "key": "query: SELECT s, count(*) AS n FROM t GROUP BY s #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"30\\\"\", actual: \"\\\"60\\\"\" }",
+      "group": "streaming-sources"
+    },
+    {
+      "run": "kafka-topic-recreated",
+      "who": "object-native",
+      "key": "query: SELECT s, count(*) AS n FROM t GROUP BY s #4",
+      "kind": "wrong-answer",
+      "signature": "stopped matching after <duration> (<n> attempts): answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"30\\\"\", actual: \"\\\"60\\\"\" }",
+      "group": "streaming-sources"
+    },
+    {
+      "run": "kafka-topic-recreated",
+      "who": "sqlite",
+      "key": "query: SELECT s, count(*) AS n FROM t GROUP BY s #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"30\\\"\", actual: \"\\\"60\\\"\" }",
+      "group": "streaming-sources"
+    },
+    {
+      "run": "kafka-topic-recreated",
+      "who": "sqlite",
+      "key": "query: SELECT s, count(*) AS n FROM t GROUP BY s #4",
+      "kind": "wrong-answer",
+      "signature": "stopped matching after <duration> (<n> attempts): answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"30\\\"\", actual: \"\\\"60\\\"\" }",
       "group": "streaming-sources"
     }
   ],
@@ -221,7 +255,6 @@
       "may-pass": true
     }
   ],
-
   "s3-changes-restart": [
     {
       "run": "s3-changes-restart",

@@ -1,0 +1,55 @@
+# Known failing: a PostgreSQL `timestamp` after the year 2262 that arrives in a
+# change, while a CDC dataset is serving, cannot be held as a nanosecond
+# timestamp: the dataset goes to `Error` ("binary timestamp value out of range
+# (type oid 1114)"), its replication member detaches so that the slot's WAL
+# stays pinned, and it applies no later change.
+name: postgres-timestamp-out-of-range-change
+duration: 60s
+description: >
+  A CDC dataset that is serving applies a change that carries a sentinel
+  timestamp (9999-12-31 23:59:59) and the changes after it, as PostgreSQL
+  holds the rows.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  sqlite: {}
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-timestamp-out-of-range-change
+  datasets:
+    - from: postgres:public.e
+      name: e
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE e (id bigint PRIMARY KEY, ts timestamp, v text);
+        INSERT INTO e VALUES (1, '2020-01-01 00:00:00', 'ok');
+  - start: {}
+  - query: SELECT id, extract(year FROM ts) AS y, v FROM e
+    oracle-sql: SELECT id, extract(year FROM ts) AS y, v FROM e
+    eventually: 30s
+  - source-exec:
+      src: |
+        INSERT INTO e VALUES (2, '9999-12-31 23:59:59', 'sentinel');
+  - query: SELECT id, extract(year FROM ts) AS y, v FROM e
+    oracle-sql: SELECT id, extract(year FROM ts) AS y, v FROM e
+    eventually: 30s
+  - source-exec:
+      src: |
+        INSERT INTO e VALUES (3, '2021-01-01 00:00:00', 'after');
+  - query: SELECT id, v FROM e
+    oracle-sql: SELECT id, v FROM e
+    eventually: 30s
+  - assert-status: { dataset: e, ready: true }

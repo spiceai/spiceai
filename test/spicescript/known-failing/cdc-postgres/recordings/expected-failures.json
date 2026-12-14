@@ -21,6 +21,200 @@
       "may-pass": true
     }
   ],
+  "postgres-cdc-char-key": [
+    {
+      "run": "postgres-cdc-char-key",
+      "who": "object-native",
+      "key": "query: SELECT rtrim(k) AS k, i, v FROM c #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 9 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-char-key",
+      "who": "object-native",
+      "key": "query: SELECT rtrim(k) AS k, i, v FROM c #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 5, actual: 8 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-char-key",
+      "who": "object-native",
+      "key": "query: SELECT rtrim(k) AS k, i, v FROM c #4",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 5, actual: 9 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-char-key",
+      "who": "object-native",
+      "key": "query: SELECT rtrim(k) AS k, i, v FROM c #5",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 10 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-char-key",
+      "who": "object-native",
+      "key": "query: SELECT rtrim(k) AS k, i, v FROM c #6",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 5, actual: 9 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-char-key",
+      "who": "object-native",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT rtrim(k)) AS keys FROM c",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"5\\\"\", actual: \"\\\"9\\\"\" }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-char-key",
+      "who": "sqlite",
+      "key": "query: SELECT rtrim(k) AS k, i, v FROM c #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 9 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-char-key",
+      "who": "sqlite",
+      "key": "query: SELECT rtrim(k) AS k, i, v FROM c #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 5, actual: 8 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-char-key",
+      "who": "sqlite",
+      "key": "query: SELECT rtrim(k) AS k, i, v FROM c #4",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 5, actual: 9 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-char-key",
+      "who": "sqlite",
+      "key": "query: SELECT rtrim(k) AS k, i, v FROM c #5",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 10 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-char-key",
+      "who": "sqlite",
+      "key": "query: SELECT rtrim(k) AS k, i, v FROM c #6",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 5, actual: 9 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-char-key",
+      "who": "sqlite",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT rtrim(k)) AS keys FROM c",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"5\\\"\", actual: \"\\\"9\\\"\" }",
+      "group": "cdc-postgres"
+    }
+  ],
+  "postgres-cdc-enum-column": [
+    {
+      "run": "postgres-cdc-enum-column",
+      "who": "object-native",
+      "key": "query: SELECT id, m FROM e #2",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Tonic error: code: 'Internal error', message: \"Invalid argument error: Dictionary replacement detected when writing IPC file format. Arrow IPC files only support a single dictionary for a given field across all batches.\": co",
+      "group": "cdc-postgres"
+    }
+  ],
+  "postgres-cdc-generated-column": [
+    {
+      "run": "postgres-cdc-generated-column",
+      "who": "sqlite",
+      "key": "query: SELECT id, a, b, total FROM g #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"total\", row_number: 3, expected: \"\\\"33\\\"\", actual: \"None\" }",
+      "group": "cdc-postgres"
+    }
+  ],
+  "postgres-cdc-mixed-case-key-aggregates": [
+    {
+      "run": "postgres-cdc-mixed-case-key-aggregates",
+      "who": "sqlite",
+      "key": "query: SELECT \"Region\", SUM(\"Amount\") AS s, COUNT(*) AS n FROM orders_mc GROUP BY \"Region\" #2",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. No field named id. Did you mean '\"Id\"'?",
+      "group": "cdc-postgres"
+    }
+  ],
+  "postgres-cdc-mixed-case-key-delete": [
+    {
+      "run": "postgres-cdc-mixed-case-key-delete",
+      "who": "file-durability",
+      "key": "query: SELECT \"Id\", \"Region\" FROM orders_mc #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 100, actual: 101 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-mixed-case-key-delete",
+      "who": "file-durability",
+      "key": "query: SELECT \"ShipDay\", \"ShipAt\", \"Note\" FROM shipments_mc #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 41, actual: 51 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-mixed-case-key-delete",
+      "who": "file-durability",
+      "key": "query: SELECT \"Id\", \"Region\" FROM orders_mc #4",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 100, actual: 101 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-mixed-case-key-delete",
+      "who": "file-durability",
+      "key": "assert-log: {\"lacks\":[\"No field named\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-mixed-case-key-delete",
+      "who": "object-native",
+      "key": "query: SELECT \"Id\", \"Region\" FROM orders_mc #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 100, actual: 101 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-mixed-case-key-delete",
+      "who": "object-native",
+      "key": "query: SELECT \"ShipDay\", \"ShipAt\", \"Note\" FROM shipments_mc #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 41, actual: 51 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-mixed-case-key-delete",
+      "who": "object-native",
+      "key": "query: SELECT \"Id\", \"Region\" FROM orders_mc #4",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 100, actual: 101 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-mixed-case-key-delete",
+      "who": "object-native",
+      "key": "assert-log: {\"lacks\":[\"No field named\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "cdc-postgres"
+    }
+  ],
   "postgres-cdc-numeric-38-digits": [
     {
       "run": "postgres-cdc-numeric-38-digits[scale=10]",
@@ -62,8 +256,8 @@
       "key": "query: SELECT * FROM docs #2",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"version\", row_number: 1, expected: \"\\\"2\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -72,8 +266,8 @@
       "key": "query: SELECT * FROM docs #3",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"version\", row_number: 1, expected: \"\\\"2\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -82,8 +276,8 @@
       "key": "query: SELECT * FROM docs #4",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -92,8 +286,8 @@
       "key": "query: SELECT * FROM docs WHERE id > 1000 ORDER BY id NULLS LAST",
       "kind": "empty",
       "signature": "still failing after <n> attempts over <duration>: Spice returned no rows, expected 20",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -102,8 +296,8 @@
       "key": "query: SELECT * FROM docs #5",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -112,8 +306,8 @@
       "key": "query: SELECT * FROM docs #6",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -122,8 +316,8 @@
       "key": "query: SELECT * FROM docs #7",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -132,8 +326,8 @@
       "key": "query: SELECT count(*), count(body), count(blob), sum(length(body)), sum(version) FROM docs",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"count(docs.body)\", row_number: 1, expected: \"\\\"295\\\"\", actual: \"\\\"300\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -142,8 +336,8 @@
       "key": "query: SELECT * FROM docs #2",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"version\", row_number: 1, expected: \"\\\"2\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -152,8 +346,8 @@
       "key": "query: SELECT * FROM docs #3",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"version\", row_number: 1, expected: \"\\\"2\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -162,8 +356,8 @@
       "key": "query: SELECT * FROM docs #4",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -172,8 +366,8 @@
       "key": "query: SELECT * FROM docs WHERE id > 1000 ORDER BY id NULLS LAST",
       "kind": "empty",
       "signature": "still failing after <n> attempts over <duration>: Spice returned no rows, expected 20",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -182,8 +376,8 @@
       "key": "query: SELECT * FROM docs #5",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -192,8 +386,8 @@
       "key": "query: SELECT * FROM docs #6",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -202,8 +396,8 @@
       "key": "query: SELECT * FROM docs #7",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -212,8 +406,8 @@
       "key": "query: SELECT count(*), count(body), count(blob), sum(length(body)), sum(version) FROM docs",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"count(docs.body)\", row_number: 1, expected: \"\\\"295\\\"\", actual: \"\\\"300\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -282,8 +476,8 @@
       "key": "query: SELECT * FROM docs #2",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"version\", row_number: 1, expected: \"\\\"2\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -292,8 +486,8 @@
       "key": "query: SELECT * FROM docs #3",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"version\", row_number: 1, expected: \"\\\"2\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -302,8 +496,8 @@
       "key": "query: SELECT * FROM docs #4",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -312,8 +506,8 @@
       "key": "query: SELECT * FROM docs WHERE id > 1000 ORDER BY id NULLS LAST",
       "kind": "empty",
       "signature": "still failing after <n> attempts over <duration>: Spice returned no rows, expected 20",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -322,8 +516,8 @@
       "key": "query: SELECT * FROM docs #5",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -332,8 +526,8 @@
       "key": "query: SELECT * FROM docs #6",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -342,8 +536,8 @@
       "key": "query: SELECT * FROM docs #7",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -352,8 +546,8 @@
       "key": "query: SELECT count(*), count(body), count(blob), sum(length(body)), sum(version) FROM docs",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"count(docs.body)\", row_number: 1, expected: \"\\\"295\\\"\", actual: \"\\\"300\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -362,8 +556,8 @@
       "key": "query: SELECT * FROM docs #2",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"version\", row_number: 1, expected: \"\\\"2\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -372,8 +566,8 @@
       "key": "query: SELECT * FROM docs #3",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"version\", row_number: 1, expected: \"\\\"2\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -382,8 +576,8 @@
       "key": "query: SELECT * FROM docs #4",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -392,8 +586,8 @@
       "key": "query: SELECT * FROM docs WHERE id > 1000 ORDER BY id NULLS LAST",
       "kind": "empty",
       "signature": "still failing after <n> attempts over <duration>: Spice returned no rows, expected 20",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -402,8 +596,8 @@
       "key": "query: SELECT * FROM docs #5",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -412,8 +606,8 @@
       "key": "query: SELECT * FROM docs #6",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -422,8 +616,8 @@
       "key": "query: SELECT * FROM docs #7",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"1\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -432,8 +626,8 @@
       "key": "query: SELECT count(*), count(body), count(blob), sum(length(body)), sum(version) FROM docs",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"count(docs.body)\", row_number: 1, expected: \"\\\"295\\\"\", actual: \"\\\"300\\\"\" }",
-      "group": "cdc-postgres",
       "pattern": "answer differs from the expected one: (DataMismatch|RowCountMismatch) \\{|Spice returned no rows",
+      "group": "cdc-postgres",
       "may-pass": true
     },
     {
@@ -484,9 +678,9 @@
       "key": "query: SELECT id, version, length(body) FROM docs #3",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 3, actual: 2 }",
+      "varies": true,
       "group": "cdc-postgres",
-      "may-pass": true,
-      "varies": true
+      "may-pass": true
     },
     {
       "run": "postgres-cdc-unchanged-toast",
@@ -524,9 +718,9 @@
       "key": "query: SELECT id, version, length(body) FROM docs #3",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 3, actual: 2 }",
+      "varies": true,
       "group": "cdc-postgres",
-      "may-pass": true,
-      "varies": true
+      "may-pass": true
     },
     {
       "run": "postgres-cdc-unchanged-toast",
@@ -539,6 +733,56 @@
       "may-pass": true
     }
   ],
+  "postgres-cdc-unconstrained-numeric": [
+    {
+      "run": "postgres-cdc-unconstrained-numeric",
+      "who": "sqlite",
+      "key": "query: SELECT id, x FROM n19",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for n19: Acceleration not ready; loading initial data for n19",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-unconstrained-numeric",
+      "who": "sqlite",
+      "key": "query: SELECT id, x FROM n20",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for n20: Acceleration not ready; loading initial data for n20",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-unconstrained-numeric",
+      "who": "sqlite",
+      "key": "query: SELECT id, x FROM n28",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for n28: Acceleration not ready; loading initial data for n28",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-unconstrained-numeric",
+      "who": "sqlite",
+      "key": "assert-status: {\"dataset\":\"n19\",\"ready\":true}",
+      "kind": "error",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: bootstrap numeric parse '9223372036854775807': pgoutput decode error: numeric <19-byte value not shown> parse to i128: number t…",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-unconstrained-numeric",
+      "who": "sqlite",
+      "key": "assert-status: {\"dataset\":\"n20\",\"ready\":true}",
+      "kind": "error",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: bootstrap numeric parse '12345678901234567890': pgoutput decode error: numeric <20-byte value not shown> parse to i128: number …",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-unconstrained-numeric",
+      "who": "sqlite",
+      "key": "assert-status: {\"dataset\":\"n28\",\"ready\":true}",
+      "kind": "error",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: bootstrap numeric parse '1234567890123456789012345678': pgoutput decode error: numeric <28-byte value not shown> parse to i128:…",
+      "group": "cdc-postgres"
+    }
+  ],
   "postgres-cdc-upgrade": [
     {
       "run": "postgres-cdc-upgrade[from=2.3.x]",
@@ -548,6 +792,58 @@
       "signature": "1 log problem in <path>",
       "group": "cdc-postgres",
       "may-pass": true
+    }
+  ],
+  "postgres-timestamp-out-of-range-change": [
+    {
+      "run": "postgres-timestamp-out-of-range-change",
+      "who": "object-native",
+      "key": "query: SELECT id, extract(year FROM ts) AS y, v FROM e #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 2, actual: 1 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-timestamp-out-of-range-change",
+      "who": "object-native",
+      "key": "query: SELECT id, v FROM e",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 3, actual: 1 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-timestamp-out-of-range-change",
+      "who": "sqlite",
+      "key": "query: SELECT id, extract(year FROM ts) AS y, v FROM e #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 2, actual: 1 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-timestamp-out-of-range-change",
+      "who": "sqlite",
+      "key": "query: SELECT id, v FROM e",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 3, actual: 1 }",
+      "group": "cdc-postgres"
+    }
+  ],
+  "postgres-timestamp-out-of-range-refresh": [
+    {
+      "run": "postgres-timestamp-out-of-range-refresh",
+      "who": "object-native",
+      "key": "start: {\"ready-timeout\":\"120s\"}",
+      "kind": "error",
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.unknown\",\"type\":\"unknown\"},\"error_message\":\"External error: Schema mismatch: timestamp '9999-12-31 23:59:59' out of nanosecond range\",\"from\":\"postgres:public.s\",\"name\":\"s_changes\",\"pr",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-timestamp-out-of-range-refresh",
+      "who": "sqlite",
+      "key": "start: {\"ready-timeout\":\"120s\"}",
+      "kind": "error",
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.unknown\",\"type\":\"unknown\"},\"error_message\":\"External error: Schema mismatch: timestamp '9999-12-31 23:59:59' out of nanosecond range\",\"from\":\"postgres:public.s\",\"name\":\"s_changes\",\"pr",
+      "group": "cdc-postgres"
     }
   ],
   "upgrade-cdc-after-kill": [

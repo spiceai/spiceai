@@ -1,0 +1,67 @@
+# Known failing: a PostgreSQL CDC dataset keyed on a fixed-width `char(n)`
+# column stops matching the source's rows from the first change on. PostgreSQL
+# pads the values to the column's width and compares without the padding;
+# the dataset holds them trimmed, so a change that names a row by its padded
+# key (even an update of a non-key column) leaves the old row beside the new
+# one: three updates of a 6-row table give 9 rows.
+name: postgres-cdc-char-key
+duration: 90s
+description: >
+  A PostgreSQL CDC dataset keyed on a `char(8)` column applies updates, key
+  changes, deletes and reinserts, so that it holds the rows PostgreSQL holds,
+  compared with the padding removed.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  sqlite: {}
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-cdc-char-key
+  datasets:
+    - from: postgres:public.c
+      name: c
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE c (k char(8) PRIMARY KEY, i int NOT NULL, v text);
+        INSERT INTO c VALUES ('a', 0, 'v0'), ('ab', 1, 'v1'), ('abc', 2, 'v2'), ('12345678', 3, 'v3'), ('A', 4, 'v4'), ('é', 5, 'v5');
+  - start: {}
+  - &check
+    query: SELECT rtrim(k) AS k, i, v FROM c
+    oracle-sql: SELECT rtrim(k) AS k, i, v FROM c
+    eventually: 30s
+
+  - source-exec:
+      src: |
+        UPDATE c SET v = 'updated' WHERE i % 2 = 0;
+  - *check
+  - source-exec:
+      src: |
+        DELETE FROM c WHERE i = 0;
+  - *check
+  - source-exec:
+      src: |
+        UPDATE c SET k = 'moved', v = 'key moved' WHERE i = 1;
+  - *check
+  - source-exec:
+      src: |
+        INSERT INTO c VALUES ('a', 0, 'reinserted');
+  - *check
+  - source-exec:
+      src: |
+        DELETE FROM c WHERE i = 4;
+  - *check
+  - query: SELECT count(*) AS n, count(DISTINCT rtrim(k)) AS keys FROM c
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT rtrim(k)) AS keys FROM c

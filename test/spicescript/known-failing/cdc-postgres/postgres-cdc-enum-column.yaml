@@ -1,0 +1,50 @@
+# Known failing: a PostgreSQL CDC dataset with an `enum` column on the
+# object-native Cayenne metastore (and on SQLite before 2.5) refuses its
+# queries once a change has arrived: "Dictionary replacement detected when
+# writing IPC file format. Arrow IPC files only support a single dictionary for
+# a given field across all batches."
+name: postgres-cdc-enum-column
+duration: 60s
+description: >
+  A PostgreSQL CDC dataset with an enum column answers queries as PostgreSQL
+  does after inserts, updates and deletes.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  sqlite: {}
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-cdc-enum-column
+  datasets:
+    - from: postgres:public.e
+      name: e
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+        CREATE TABLE e (id bigint PRIMARY KEY, m mood NOT NULL);
+        INSERT INTO e SELECT n, (ARRAY['sad', 'ok', 'happy'])[n % 3 + 1]::mood FROM generate_series(1, 30) n;
+  - start: {}
+  - query: SELECT id, m FROM e
+    oracle-sql: SELECT id, m::text AS m FROM e
+    eventually: 30s
+  - source-exec:
+      src: |
+        INSERT INTO e VALUES (100, 'happy');
+        UPDATE e SET m = 'sad' WHERE id = 2;
+        DELETE FROM e WHERE id = 3;
+  - query: SELECT id, m FROM e
+    oracle-sql: SELECT id, m::text AS m FROM e
+    eventually: 30s

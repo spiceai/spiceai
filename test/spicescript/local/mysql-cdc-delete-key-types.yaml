@@ -1,0 +1,314 @@
+name: mysql-cdc-delete-key-types
+duration: 300s
+tags: [long]
+description: >
+  A MySQL binlog CDC dataset (`refresh_mode: changes`) on Cayenne keyed on a
+  column of a type (date, datetime(6), timestamp(6), time(6), decimal(20,4),
+  varchar with quotes and Unicode, char, binary, varbinary, bigint, unsigned
+  int and smallint), or on a date and a datetime, or a varchar and an int,
+  applies inserts, updates of the other columns, key changes, deletes, and
+  keys deleted and inserted again, across a clean restart and a kill with
+  changes made while spiced was down, as MySQL holds the rows. Variants
+  differ in the metastore, deletion mode and CDC durability.
+
+sources:
+  src: { kind: mysql }
+
+variants:
+  sqlite-default: {}
+  object-native: object-native
+  file-durability:
+    datasets: { '*': { acceleration: { params: { cayenne_cdc_durability: file } } } }
+  sqlite-position:
+    datasets: { '*': { acceleration: { params: { cayenne_metastore: sqlite, cayenne_deletion_mode: position } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-cdc-delete-key-types
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: mysql:k_date
+      name: k_date
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: mysql:k_datetime
+      name: k_datetime
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: mysql:k_timestamp
+      name: k_timestamp
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: mysql:k_time
+      name: k_time
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: mysql:k_decimal
+      name: k_decimal
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: mysql:k_varchar
+      name: k_varchar
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: mysql:k_char
+      name: k_char
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: mysql:k_binary
+      name: k_binary
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: mysql:k_varbinary
+      name: k_varbinary
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: mysql:k_bigint
+      name: k_bigint
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: mysql:k_uint
+      name: k_uint
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: mysql:k_usmall
+      name: k_usmall
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: mysql:c_date_dt
+      name: c_date_dt
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: '(k1, k2)' }
+    - from: mysql:c_vc_int
+      name: c_vc_int
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: '(k1, k2)' }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src:
+        - |
+          CREATE TABLE nums (n INT PRIMARY KEY);
+          INSERT INTO nums WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 900) SELECT n FROM s;
+          CREATE TABLE k_date (k date NOT NULL, i INT NOT NULL, c INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k));
+          CREATE TABLE k_datetime (k datetime(6) NOT NULL, i INT NOT NULL, c INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k));
+          CREATE TABLE k_timestamp (k timestamp(6) NOT NULL, i INT NOT NULL, c INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k));
+          CREATE TABLE k_time (k time(6) NOT NULL, i INT NOT NULL, c INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k));
+          CREATE TABLE k_decimal (k decimal(20,4) NOT NULL, i INT NOT NULL, c INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k));
+          CREATE TABLE k_varchar (k varchar(40) NOT NULL, i INT NOT NULL, c INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k));
+          CREATE TABLE k_char (k char(8) NOT NULL, i INT NOT NULL, c INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k));
+          CREATE TABLE k_binary (k binary(8) NOT NULL, i INT NOT NULL, c INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k));
+          CREATE TABLE k_varbinary (k varbinary(16) NOT NULL, i INT NOT NULL, c INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k));
+          CREATE TABLE k_bigint (k bigint NOT NULL, i INT NOT NULL, c INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k));
+          CREATE TABLE k_uint (k int unsigned NOT NULL, i INT NOT NULL, c INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k));
+          CREATE TABLE k_usmall (k smallint unsigned NOT NULL, i INT NOT NULL, c INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k));
+          CREATE TABLE c_date_dt (k1 date NOT NULL, k2 datetime(6) NOT NULL, i INT NOT NULL, c INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k1, k2));
+          CREATE TABLE c_vc_int (k1 varchar(20) NOT NULL, k2 int NOT NULL, i INT NOT NULL, c INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k1, k2));
+          INSERT INTO k_date SELECT DATE_ADD('2000-01-01', INTERVAL n DAY), n, n % 3, 'v' FROM nums WHERE n BETWEEN 1 AND 300;
+          INSERT INTO k_datetime SELECT DATE_ADD('2000-01-01 00:00:00.000001', INTERVAL n*3700000007 MICROSECOND), n, n % 3, 'v' FROM nums WHERE n BETWEEN 1 AND 300;
+          INSERT INTO k_timestamp SELECT DATE_ADD('2001-01-01 00:00:00.000001', INTERVAL n*3700000007 MICROSECOND), n, n % 3, 'v' FROM nums WHERE n BETWEEN 1 AND 300;
+          INSERT INTO k_time SELECT ADDTIME('00:00:00.000001', SEC_TO_TIME(n)), n, n % 3, 'v' FROM nums WHERE n BETWEEN 1 AND 300;
+          INSERT INTO k_decimal SELECT n * 1.0001 - 300, n, n % 3, 'v' FROM nums WHERE n BETWEEN 1 AND 300;
+          INSERT INTO k_varchar SELECT CONCAT('Key ', n, CASE n % 3 WHEN 0 THEN ' ''q'' é✓' WHEN 1 THEN '  ' ELSE '' END), n, n % 3, 'v' FROM nums WHERE n BETWEEN 1 AND 300;
+          INSERT INTO k_char SELECT CONCAT('k', n), n, n % 3, 'v' FROM nums WHERE n BETWEEN 1 AND 300;
+          INSERT INTO k_binary SELECT UNHEX(LPAD(HEX(n * 2 + 1), 16, '0')), n, n % 3, 'v' FROM nums WHERE n BETWEEN 1 AND 300;
+          INSERT INTO k_varbinary SELECT CONCAT(UNHEX(LPAD(HEX(n + 1), 8, '0')), CAST(X'00ff' AS BINARY)), n, n % 3, 'v' FROM nums WHERE n BETWEEN 1 AND 300;
+          INSERT INTO k_bigint SELECT n * 1000003 - 5000000000, n, n % 3, 'v' FROM nums WHERE n BETWEEN 1 AND 300;
+          INSERT INTO k_uint SELECT 4000000000 + n, n, n % 3, 'v' FROM nums WHERE n BETWEEN 1 AND 300;
+          INSERT INTO k_usmall SELECT 60000 + n, n, n % 3, 'v' FROM nums WHERE n BETWEEN 1 AND 300;
+          INSERT INTO c_date_dt SELECT DATE_ADD('2000-01-01', INTERVAL n DIV 3 DAY), DATE_ADD('2000-01-01 00:00:00.000001', INTERVAL n MINUTE), n, n % 3, 'v' FROM nums WHERE n BETWEEN 1 AND 300;
+          INSERT INTO c_vc_int SELECT CONCAT('g', n DIV 3), n, n, n % 3, 'v' FROM nums WHERE n BETWEEN 1 AND 300;
+  - start: { ready-timeout: 300s }
+  - assert-status: { dataset: k_date, ready: true }
+  - assert-status: { dataset: k_datetime, ready: true }
+  - assert-status: { dataset: k_timestamp, ready: true }
+  - assert-status: { dataset: k_time, ready: true }
+  - assert-status: { dataset: k_decimal, ready: true }
+  - assert-status: { dataset: k_varchar, ready: true }
+  - assert-status: { dataset: k_char, ready: true }
+  - assert-status: { dataset: k_binary, ready: true }
+  - assert-status: { dataset: k_varbinary, ready: true }
+  - assert-status: { dataset: k_bigint, ready: true }
+  - assert-status: { dataset: k_uint, ready: true }
+  - assert-status: { dataset: k_usmall, ready: true }
+  - assert-status: { dataset: c_date_dt, ready: true }
+  - assert-status: { dataset: c_vc_int, ready: true }
+  - &check
+    corpus: ../corpus/mysql-cdc-delete-key-types.sql
+    eventually: 90s
+
+  # Inserts.
+  - source-exec:
+      src:
+        - |
+          INSERT INTO k_date SELECT DATE_ADD('2000-01-01', INTERVAL n DAY), n, n % 3, 'new' FROM nums WHERE n BETWEEN 301 AND 400;
+          INSERT INTO k_datetime SELECT DATE_ADD('2000-01-01 00:00:00.000001', INTERVAL n*3700000007 MICROSECOND), n, n % 3, 'new' FROM nums WHERE n BETWEEN 301 AND 400;
+          INSERT INTO k_timestamp SELECT DATE_ADD('2001-01-01 00:00:00.000001', INTERVAL n*3700000007 MICROSECOND), n, n % 3, 'new' FROM nums WHERE n BETWEEN 301 AND 400;
+          INSERT INTO k_time SELECT ADDTIME('00:00:00.000001', SEC_TO_TIME(n)), n, n % 3, 'new' FROM nums WHERE n BETWEEN 301 AND 400;
+          INSERT INTO k_decimal SELECT n * 1.0001 - 300, n, n % 3, 'new' FROM nums WHERE n BETWEEN 301 AND 400;
+          INSERT INTO k_varchar SELECT CONCAT('Key ', n, CASE n % 3 WHEN 0 THEN ' ''q'' é✓' WHEN 1 THEN '  ' ELSE '' END), n, n % 3, 'new' FROM nums WHERE n BETWEEN 301 AND 400;
+          INSERT INTO k_char SELECT CONCAT('k', n), n, n % 3, 'new' FROM nums WHERE n BETWEEN 301 AND 400;
+          INSERT INTO k_binary SELECT UNHEX(LPAD(HEX(n * 2 + 1), 16, '0')), n, n % 3, 'new' FROM nums WHERE n BETWEEN 301 AND 400;
+          INSERT INTO k_varbinary SELECT CONCAT(UNHEX(LPAD(HEX(n + 1), 8, '0')), CAST(X'00ff' AS BINARY)), n, n % 3, 'new' FROM nums WHERE n BETWEEN 301 AND 400;
+          INSERT INTO k_bigint SELECT n * 1000003 - 5000000000, n, n % 3, 'new' FROM nums WHERE n BETWEEN 301 AND 400;
+          INSERT INTO k_uint SELECT 4000000000 + n, n, n % 3, 'new' FROM nums WHERE n BETWEEN 301 AND 400;
+          INSERT INTO k_usmall SELECT 60000 + n, n, n % 3, 'new' FROM nums WHERE n BETWEEN 301 AND 400;
+          INSERT INTO c_date_dt SELECT DATE_ADD('2000-01-01', INTERVAL n DIV 3 DAY), DATE_ADD('2000-01-01 00:00:00.000001', INTERVAL n MINUTE), n, n % 3, 'new' FROM nums WHERE n BETWEEN 301 AND 400;
+          INSERT INTO c_vc_int SELECT CONCAT('g', n DIV 3), n, n, n % 3, 'new' FROM nums WHERE n BETWEEN 301 AND 400;
+  - *check
+
+  # Updates of the other columns.
+  - source-exec:
+      src:
+        - |
+          UPDATE k_date SET v = 'updated' WHERE i % 3 = 0;
+          UPDATE k_datetime SET v = 'updated' WHERE i % 3 = 0;
+          UPDATE k_timestamp SET v = 'updated' WHERE i % 3 = 0;
+          UPDATE k_time SET v = 'updated' WHERE i % 3 = 0;
+          UPDATE k_decimal SET v = 'updated' WHERE i % 3 = 0;
+          UPDATE k_varchar SET v = 'updated' WHERE i % 3 = 0;
+          UPDATE k_char SET v = 'updated' WHERE i % 3 = 0;
+          UPDATE k_binary SET v = 'updated' WHERE i % 3 = 0;
+          UPDATE k_varbinary SET v = 'updated' WHERE i % 3 = 0;
+          UPDATE k_bigint SET v = 'updated' WHERE i % 3 = 0;
+          UPDATE k_uint SET v = 'updated' WHERE i % 3 = 0;
+          UPDATE k_usmall SET v = 'updated' WHERE i % 3 = 0;
+          UPDATE c_date_dt SET v = 'updated' WHERE i % 3 = 0;
+          UPDATE c_vc_int SET v = 'updated' WHERE i % 3 = 0;
+  - *check
+
+  # Key changes.
+  - source-exec:
+      src:
+        - |
+          UPDATE k_date t JOIN nums m ON m.n = t.i SET t.k = DATE_ADD('2000-01-01', INTERVAL (m.n + 500) DAY), t.i = m.n + 500 WHERE t.i % 5 = 0 AND t.i <= 300;
+          UPDATE k_datetime t JOIN nums m ON m.n = t.i SET t.k = DATE_ADD('2000-01-01 00:00:00.000001', INTERVAL (m.n + 500)*3700000007 MICROSECOND), t.i = m.n + 500 WHERE t.i % 5 = 0 AND t.i <= 300;
+          UPDATE k_timestamp t JOIN nums m ON m.n = t.i SET t.k = DATE_ADD('2001-01-01 00:00:00.000001', INTERVAL (m.n + 500)*3700000007 MICROSECOND), t.i = m.n + 500 WHERE t.i % 5 = 0 AND t.i <= 300;
+          UPDATE k_time t JOIN nums m ON m.n = t.i SET t.k = ADDTIME('00:00:00.000001', SEC_TO_TIME((m.n + 500))), t.i = m.n + 500 WHERE t.i % 5 = 0 AND t.i <= 300;
+          UPDATE k_decimal t JOIN nums m ON m.n = t.i SET t.k = (m.n + 500) * 1.0001 - 300, t.i = m.n + 500 WHERE t.i % 5 = 0 AND t.i <= 300;
+          UPDATE k_varchar t JOIN nums m ON m.n = t.i SET t.k = CONCAT('Key ', (m.n + 500), CASE (m.n + 500) % 3 WHEN 0 THEN ' ''q'' é✓' WHEN 1 THEN '  ' ELSE '' END), t.i = m.n + 500 WHERE t.i % 5 = 0 AND t.i <= 300;
+          UPDATE k_char t JOIN nums m ON m.n = t.i SET t.k = CONCAT('k', (m.n + 500)), t.i = m.n + 500 WHERE t.i % 5 = 0 AND t.i <= 300;
+          UPDATE k_binary t JOIN nums m ON m.n = t.i SET t.k = UNHEX(LPAD(HEX((m.n + 500) * 2 + 1), 16, '0')), t.i = m.n + 500 WHERE t.i % 5 = 0 AND t.i <= 300;
+          UPDATE k_varbinary t JOIN nums m ON m.n = t.i SET t.k = CONCAT(UNHEX(LPAD(HEX((m.n + 500) + 1), 8, '0')), CAST(X'00ff' AS BINARY)), t.i = m.n + 500 WHERE t.i % 5 = 0 AND t.i <= 300;
+          UPDATE k_bigint t JOIN nums m ON m.n = t.i SET t.k = (m.n + 500) * 1000003 - 5000000000, t.i = m.n + 500 WHERE t.i % 5 = 0 AND t.i <= 300;
+          UPDATE k_uint t JOIN nums m ON m.n = t.i SET t.k = 4000000000 + (m.n + 500), t.i = m.n + 500 WHERE t.i % 5 = 0 AND t.i <= 300;
+          UPDATE k_usmall t JOIN nums m ON m.n = t.i SET t.k = 60000 + (m.n + 500), t.i = m.n + 500 WHERE t.i % 5 = 0 AND t.i <= 300;
+          UPDATE c_date_dt t JOIN nums m ON m.n = t.i SET t.k1 = DATE_ADD('2000-01-01', INTERVAL (m.n + 500) DIV 3 DAY), t.k2 = DATE_ADD('2000-01-01 00:00:00.000001', INTERVAL (m.n + 500) MINUTE), t.i = m.n + 500 WHERE t.i % 5 = 0 AND t.i <= 300;
+          UPDATE c_vc_int t JOIN nums m ON m.n = t.i SET t.k1 = CONCAT('g', (m.n + 500) DIV 3), t.k2 = (m.n + 500), t.i = m.n + 500 WHERE t.i % 5 = 0 AND t.i <= 300;
+  - *check
+
+  # Deletes.
+  - source-exec:
+      src:
+        - |
+          DELETE FROM k_date WHERE i % 7 = 0;
+          DELETE FROM k_datetime WHERE i % 7 = 0;
+          DELETE FROM k_timestamp WHERE i % 7 = 0;
+          DELETE FROM k_time WHERE i % 7 = 0;
+          DELETE FROM k_decimal WHERE i % 7 = 0;
+          DELETE FROM k_varchar WHERE i % 7 = 0;
+          DELETE FROM k_char WHERE i % 7 = 0;
+          DELETE FROM k_binary WHERE i % 7 = 0;
+          DELETE FROM k_varbinary WHERE i % 7 = 0;
+          DELETE FROM k_bigint WHERE i % 7 = 0;
+          DELETE FROM k_uint WHERE i % 7 = 0;
+          DELETE FROM k_usmall WHERE i % 7 = 0;
+          DELETE FROM c_date_dt WHERE i % 7 = 0;
+          DELETE FROM c_vc_int WHERE i % 7 = 0;
+  - *check
+
+  # Keys deleted and inserted again.
+  - source-exec:
+      src:
+        - |
+          DELETE FROM k_date WHERE i BETWEEN 301 AND 320;
+          DELETE FROM k_datetime WHERE i BETWEEN 301 AND 320;
+          DELETE FROM k_timestamp WHERE i BETWEEN 301 AND 320;
+          DELETE FROM k_time WHERE i BETWEEN 301 AND 320;
+          DELETE FROM k_decimal WHERE i BETWEEN 301 AND 320;
+          DELETE FROM k_varchar WHERE i BETWEEN 301 AND 320;
+          DELETE FROM k_char WHERE i BETWEEN 301 AND 320;
+          DELETE FROM k_binary WHERE i BETWEEN 301 AND 320;
+          DELETE FROM k_varbinary WHERE i BETWEEN 301 AND 320;
+          DELETE FROM k_bigint WHERE i BETWEEN 301 AND 320;
+          DELETE FROM k_uint WHERE i BETWEEN 301 AND 320;
+          DELETE FROM k_usmall WHERE i BETWEEN 301 AND 320;
+          DELETE FROM c_date_dt WHERE i BETWEEN 301 AND 320;
+          DELETE FROM c_vc_int WHERE i BETWEEN 301 AND 320;
+          INSERT INTO k_date SELECT DATE_ADD('2000-01-01', INTERVAL n DAY), n, n % 3, 'again' FROM nums WHERE n BETWEEN 301 AND 320;
+          INSERT INTO k_datetime SELECT DATE_ADD('2000-01-01 00:00:00.000001', INTERVAL n*3700000007 MICROSECOND), n, n % 3, 'again' FROM nums WHERE n BETWEEN 301 AND 320;
+          INSERT INTO k_timestamp SELECT DATE_ADD('2001-01-01 00:00:00.000001', INTERVAL n*3700000007 MICROSECOND), n, n % 3, 'again' FROM nums WHERE n BETWEEN 301 AND 320;
+          INSERT INTO k_time SELECT ADDTIME('00:00:00.000001', SEC_TO_TIME(n)), n, n % 3, 'again' FROM nums WHERE n BETWEEN 301 AND 320;
+          INSERT INTO k_decimal SELECT n * 1.0001 - 300, n, n % 3, 'again' FROM nums WHERE n BETWEEN 301 AND 320;
+          INSERT INTO k_varchar SELECT CONCAT('Key ', n, CASE n % 3 WHEN 0 THEN ' ''q'' é✓' WHEN 1 THEN '  ' ELSE '' END), n, n % 3, 'again' FROM nums WHERE n BETWEEN 301 AND 320;
+          INSERT INTO k_char SELECT CONCAT('k', n), n, n % 3, 'again' FROM nums WHERE n BETWEEN 301 AND 320;
+          INSERT INTO k_binary SELECT UNHEX(LPAD(HEX(n * 2 + 1), 16, '0')), n, n % 3, 'again' FROM nums WHERE n BETWEEN 301 AND 320;
+          INSERT INTO k_varbinary SELECT CONCAT(UNHEX(LPAD(HEX(n + 1), 8, '0')), CAST(X'00ff' AS BINARY)), n, n % 3, 'again' FROM nums WHERE n BETWEEN 301 AND 320;
+          INSERT INTO k_bigint SELECT n * 1000003 - 5000000000, n, n % 3, 'again' FROM nums WHERE n BETWEEN 301 AND 320;
+          INSERT INTO k_uint SELECT 4000000000 + n, n, n % 3, 'again' FROM nums WHERE n BETWEEN 301 AND 320;
+          INSERT INTO k_usmall SELECT 60000 + n, n, n % 3, 'again' FROM nums WHERE n BETWEEN 301 AND 320;
+          INSERT INTO c_date_dt SELECT DATE_ADD('2000-01-01', INTERVAL n DIV 3 DAY), DATE_ADD('2000-01-01 00:00:00.000001', INTERVAL n MINUTE), n, n % 3, 'again' FROM nums WHERE n BETWEEN 301 AND 320;
+          INSERT INTO c_vc_int SELECT CONCAT('g', n DIV 3), n, n, n % 3, 'again' FROM nums WHERE n BETWEEN 301 AND 320;
+  - *check
+
+  - restart: {}
+  - wait-ready: { timeout: 300s }
+  - *check
+
+  - kill-spiced: {}
+  - source-exec:
+      src:
+        - |
+          DELETE FROM k_date WHERE i BETWEEN 321 AND 340;
+          DELETE FROM k_datetime WHERE i BETWEEN 321 AND 340;
+          DELETE FROM k_timestamp WHERE i BETWEEN 321 AND 340;
+          DELETE FROM k_time WHERE i BETWEEN 321 AND 340;
+          DELETE FROM k_decimal WHERE i BETWEEN 321 AND 340;
+          DELETE FROM k_varchar WHERE i BETWEEN 321 AND 340;
+          DELETE FROM k_char WHERE i BETWEEN 321 AND 340;
+          DELETE FROM k_binary WHERE i BETWEEN 321 AND 340;
+          DELETE FROM k_varbinary WHERE i BETWEEN 321 AND 340;
+          DELETE FROM k_bigint WHERE i BETWEEN 321 AND 340;
+          DELETE FROM k_uint WHERE i BETWEEN 321 AND 340;
+          DELETE FROM k_usmall WHERE i BETWEEN 321 AND 340;
+          DELETE FROM c_date_dt WHERE i BETWEEN 321 AND 340;
+          DELETE FROM c_vc_int WHERE i BETWEEN 321 AND 340;
+          INSERT INTO k_date SELECT DATE_ADD('2000-01-01', INTERVAL n DAY), n, n % 3, 'down' FROM nums WHERE n BETWEEN 401 AND 430;
+          INSERT INTO k_datetime SELECT DATE_ADD('2000-01-01 00:00:00.000001', INTERVAL n*3700000007 MICROSECOND), n, n % 3, 'down' FROM nums WHERE n BETWEEN 401 AND 430;
+          INSERT INTO k_timestamp SELECT DATE_ADD('2001-01-01 00:00:00.000001', INTERVAL n*3700000007 MICROSECOND), n, n % 3, 'down' FROM nums WHERE n BETWEEN 401 AND 430;
+          INSERT INTO k_time SELECT ADDTIME('00:00:00.000001', SEC_TO_TIME(n)), n, n % 3, 'down' FROM nums WHERE n BETWEEN 401 AND 430;
+          INSERT INTO k_decimal SELECT n * 1.0001 - 300, n, n % 3, 'down' FROM nums WHERE n BETWEEN 401 AND 430;
+          INSERT INTO k_varchar SELECT CONCAT('Key ', n, CASE n % 3 WHEN 0 THEN ' ''q'' é✓' WHEN 1 THEN '  ' ELSE '' END), n, n % 3, 'down' FROM nums WHERE n BETWEEN 401 AND 430;
+          INSERT INTO k_char SELECT CONCAT('k', n), n, n % 3, 'down' FROM nums WHERE n BETWEEN 401 AND 430;
+          INSERT INTO k_binary SELECT UNHEX(LPAD(HEX(n * 2 + 1), 16, '0')), n, n % 3, 'down' FROM nums WHERE n BETWEEN 401 AND 430;
+          INSERT INTO k_varbinary SELECT CONCAT(UNHEX(LPAD(HEX(n + 1), 8, '0')), CAST(X'00ff' AS BINARY)), n, n % 3, 'down' FROM nums WHERE n BETWEEN 401 AND 430;
+          INSERT INTO k_bigint SELECT n * 1000003 - 5000000000, n, n % 3, 'down' FROM nums WHERE n BETWEEN 401 AND 430;
+          INSERT INTO k_uint SELECT 4000000000 + n, n, n % 3, 'down' FROM nums WHERE n BETWEEN 401 AND 430;
+          INSERT INTO k_usmall SELECT 60000 + n, n, n % 3, 'down' FROM nums WHERE n BETWEEN 401 AND 430;
+          INSERT INTO c_date_dt SELECT DATE_ADD('2000-01-01', INTERVAL n DIV 3 DAY), DATE_ADD('2000-01-01 00:00:00.000001', INTERVAL n MINUTE), n, n % 3, 'down' FROM nums WHERE n BETWEEN 401 AND 430;
+          INSERT INTO c_vc_int SELECT CONCAT('g', n DIV 3), n, n, n % 3, 'down' FROM nums WHERE n BETWEEN 401 AND 430;
+          UPDATE k_date SET v = 'while down' WHERE i BETWEEN 341 AND 360;
+          UPDATE k_datetime SET v = 'while down' WHERE i BETWEEN 341 AND 360;
+          UPDATE k_timestamp SET v = 'while down' WHERE i BETWEEN 341 AND 360;
+          UPDATE k_time SET v = 'while down' WHERE i BETWEEN 341 AND 360;
+          UPDATE k_decimal SET v = 'while down' WHERE i BETWEEN 341 AND 360;
+          UPDATE k_varchar SET v = 'while down' WHERE i BETWEEN 341 AND 360;
+          UPDATE k_char SET v = 'while down' WHERE i BETWEEN 341 AND 360;
+          UPDATE k_binary SET v = 'while down' WHERE i BETWEEN 341 AND 360;
+          UPDATE k_varbinary SET v = 'while down' WHERE i BETWEEN 341 AND 360;
+          UPDATE k_bigint SET v = 'while down' WHERE i BETWEEN 341 AND 360;
+          UPDATE k_uint SET v = 'while down' WHERE i BETWEEN 341 AND 360;
+          UPDATE k_usmall SET v = 'while down' WHERE i BETWEEN 341 AND 360;
+          UPDATE c_date_dt SET v = 'while down' WHERE i BETWEEN 341 AND 360;
+          UPDATE c_vc_int SET v = 'while down' WHERE i BETWEEN 341 AND 360;
+  - start: { ready-timeout: 300s }
+  - *check
+  - assert-log:
+      lacks: ['panicked at']

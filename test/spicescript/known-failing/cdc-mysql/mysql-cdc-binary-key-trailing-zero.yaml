@@ -1,0 +1,52 @@
+# Known failing: a MySQL CDC dataset keyed on a `binary(n)` column mishandles
+# a key whose last byte is 0x00: a change that names the row by that key (even
+# an update of a non-key column) adds a second row instead of changing it.
+name: mysql-cdc-binary-key-trailing-zero
+duration: 60s
+description: >
+  A MySQL CDC dataset keyed on a `binary(4)` column applies an update to the
+  rows whose keys end in a zero byte and to the others, so that it holds the
+  rows MySQL holds.
+
+sources:
+  src: { kind: mysql }
+
+variants:
+  sqlite: {}
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-cdc-binary-key-trailing-zero
+  datasets:
+    - from: mysql:b
+      name: b
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src:
+        - |
+          CREATE TABLE b (k BINARY(4) NOT NULL, i INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k));
+          INSERT INTO b VALUES (UNHEX('00000101'), 1, 'one'), (UNHEX('00000100'), 2, 'ends in zero'), (UNHEX('01000000'), 3, 'three zero bytes'), (UNHEX('00000201'), 4, 'four');
+  - start: {}
+  - query: SELECT i, v FROM b
+    eventually: 30s
+  - source-exec:
+      src:
+        - |
+          UPDATE b SET v = 'updated';
+  - query: SELECT i, v FROM b
+    eventually: 30s
+  - source-exec:
+      src:
+        - |
+          DELETE FROM b WHERE i = 2;
+  - query: SELECT i, v FROM b
+    eventually: 30s
