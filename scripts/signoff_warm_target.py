@@ -4,11 +4,11 @@
 # Keep a Remote Sign-off runner's cargo build output (`target/`) between runs.
 #
 # Every job on a self-hosted runner starts with `actions/checkout`, whose
-# `git clean -ffdx` deletes the checkout's `target/`. So each remote sign-off
-# compiled the whole workspace again, from sccache at best: the lint and test
-# builds alone took over an hour with a 97% cache hit rate. This keeps one
-# `target/` per runner instance outside the checkout, under the runner's work
-# root, and links the checkout's `target` to it for the length of a sign-off.
+# `git clean -ffdx` deletes the checkout's `target/`, so without this each
+# remote sign-off compiles the whole workspace from sccache at best. This keeps
+# one `target/` per runner instance outside the checkout, under the runner's
+# work root, and links the checkout's `target` to it for the length of a
+# sign-off.
 #
 #   <root>/target    the build output cargo reads and writes
 #   <root>/state     what the next run needs to reuse it safely (below)
@@ -22,7 +22,8 @@
 # content is the one target/ was built from. So each run records, for every
 # tracked file, its blob and its modification time as cargo saw them (the
 # manifest), and the next run puts back the recorded time on every file whose
-# blob is unchanged. The tree then looks to cargo exactly as it would after a
+# blob is unchanged. `finish` drops the entries of files the run itself
+# rewrote, since target/ then holds units built from their new content. The tree then looks to cargo exactly as it would after a
 # direct checkout from the last sign-off's commit to this one, which is the
 # case cargo's own rule is built for: a restored time is one at which that
 # same content was really there, never an invented one, so nothing built from
@@ -170,9 +171,17 @@ def dirty(checkout):
     """Tracked paths whose working copy differs from the index."""
     out = git(checkout, "status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules")
     paths_ = set()
-    for rec in out.split(b"\0"):
+    recs = out.split(b"\0")
+    i = 0
+    while i < len(recs):
+        rec = recs[i]
         if len(rec) > 3:
             paths_.add(os.fsdecode(rec[3:]))
+            # A rename or copy is followed by its source path, with no status.
+            if rec[:1] in (b"R", b"C") and i + 1 < len(recs):
+                paths_.add(os.fsdecode(recs[i + 1]))
+                i += 1
+        i += 1
     return paths_
 
 
@@ -214,6 +223,32 @@ def record_manifest(checkout, manifest_path, files, changed):
         except FileNotFoundError:
             pass
     write_atomic(manifest_path, json.dumps({"version": MANIFEST_VERSION, "entries": entries}))
+
+
+def reconcile_manifest(checkout, manifest_path):
+    """Drop every entry the run itself changed: a gate step that rewrites a
+    tracked file (codegen, a snapshot or schema refresh) leaves target/ holding
+    units built from the new content, so the recorded time of the old content
+    must never come back. Returns how many entries were dropped."""
+    raw = read_text(manifest_path)
+    if raw is None:
+        return 0
+    manifest = json.loads(raw)
+    entries = manifest["entries"]
+    changed = dirty(checkout)
+    files = tracked(checkout)
+    keep = {}
+    for path, rec in entries.items():
+        if path in changed or files.get(path) != (rec[0], rec[1]):
+            continue
+        try:
+            if os.lstat(os.path.join(checkout, path)).st_mtime_ns != rec[2]:
+                continue
+        except FileNotFoundError:
+            continue
+        keep[path] = rec
+    write_atomic(manifest_path, json.dumps({"version": MANIFEST_VERSION, "entries": keep}))
+    return len(entries) - len(keep)
 
 
 # --- build inputs ---------------------------------------------------------
@@ -566,6 +601,9 @@ def finish(args):
         # target/ because of it. Removing it here would hide that.
         log(f"this run ({args.run}) did not open the kept build output (open: {opened or 'none'}); left for the next sign-off to clear")
         return 0
+    dropped = reconcile_manifest(os.path.abspath(args.checkout), os.path.join(state, "manifest.json"))
+    if dropped:
+        log(f"{dropped} tracked files changed during the run; the next sign-off rebuilds what depends on them")
     stamp = os.path.join(state, "stamp")
     if args.outcome == "pass" and os.path.isdir(target) and os.path.exists(stamp):
         prune(target, stamp)

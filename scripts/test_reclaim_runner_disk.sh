@@ -295,6 +295,27 @@ pass_or_fail "never walks a directory merely named target" \
 pass_or_fail "sweeps a nested target directory only through its ancestor" \
   "$([[ "$output" == *"build output directories swept: 1"* ]] && echo 1 || echo 0)" "got: $output"
 
+echo "the kept sign-off build output is removed whole, never file by file"
+
+# scripts/signoff_warm_target.py keeps one target/ per runner under
+# <work root>/_signoff-warm-target. Cargo does not notice a build script's out/
+# file going missing while its fingerprint stays, so pruning stale files out of
+# it can leave a target/ the next sign-off cannot build from. Below the floor
+# it goes whole; above it, it is left alone like any build output.
+warm_root="$tmp/warm-root"
+warm="$warm_root/_signoff-warm-target"
+make_cargo_target "$warm/target"
+mkdir -p "$warm/target/debug/build/gen-0123456789abcdef/out" "$warm/state"
+touch "$warm/target/debug/build/gen-0123456789abcdef/out/generated.rs" "$warm/target/debug/fresh.rlib" "$warm/state/manifest.json"
+age_tree "$warm/target/debug/build" 30
+output="$(env bash -c 'source "$1"; reclaim_stale_build_output "$2" "$3" "$4"' _ "$subject" "$warm_root" 7 0 2>&1)"
+pass_or_fail "above the floor the kept build output is untouched" \
+  "$([[ -f "$warm/target/debug/build/gen-0123456789abcdef/out/generated.rs" ]] && echo 1 || echo 0)" "got: $output"
+output="$(env bash -c 'source "$1"; reclaim_stale_build_output "$2" "$3" "$4"' _ "$subject" "$warm_root" 7 "$ALWAYS_PRUNE_FLOOR" 2>&1)"
+pass_or_fail "below the floor the kept build output is removed whole" \
+  "$([[ ! -e "$warm" ]] && echo 1 || echo 0)" \
+  "left: $(find "$warm" -type f 2>/dev/null | tr '\n' ' ') output: $output"
+
 echo "repeated sweeps preserve Cargo discovery"
 
 repeated="$tmp/repeated"

@@ -92,7 +92,7 @@ on:
         default: false
       # `warm` keeps this runner's cargo build output (`target/`) for the next
       # sign-off on it, and reuses the one the last sign-off kept; `cold`
-      # builds from an empty `target/` as every run did before. A fork PR
+      # builds from an empty `target/` and leaves any kept one alone. A fork PR
       # always builds cold. See scripts/signoff_warm_target.py.
       build_cache:
         description: 'Reuse the build output the last sign-off on this runner kept (warm), or build from an empty target/ (cold)'

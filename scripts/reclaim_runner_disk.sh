@@ -337,6 +337,16 @@ reclaim_stale_build_output() {
     info "could not measure free space — pruning stale build output anyway"
   fi
 
+  # The build output Remote Sign-off keeps between runs
+  # (scripts/signoff_warm_target.py) goes whole, never file by file: cargo does
+  # not notice a build script's `out/` file going missing while its fingerprint
+  # stays, so a partly pruned one fails the next sign-off's build. No sign-off
+  # can be using it now: this job holds the runner instance whose work root it
+  # is, and the next sign-off builds it again.
+  local kept="${root%/}/_signoff-warm-target"
+  if [[ -d "$kept" ]]; then
+    remove_path "$kept" "kept sign-off build output, below the ${floor} GiB floor"
+  fi
   # Collected in full before any of it is swept, rather than filtered as it
   # arrives. `find` emits a directory's entries in the order the filesystem
   # returns them, not sorted and not ancestors-first: a nested target directory
@@ -348,6 +358,7 @@ reclaim_stale_build_output() {
   while IFS= read -r tag; do
     [[ -n "$tag" ]] || continue
     target_dir=$(dirname "$tag")
+    [[ "$target_dir" != "$kept"/* ]] || continue
     is_cargo_target_dir "$target_dir" || continue
     found+=("$target_dir")
   done < <(find "$root" -type f -name CACHEDIR.TAG 2>/dev/null)

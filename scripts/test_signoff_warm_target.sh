@@ -181,6 +181,27 @@ else
   fail_test "Z loud: out='$out' (ALPHA means a stale unit was reused)"$'\n'"$log"
 fi
 
+echo "## A tracked file the run itself rewrites cannot get its old time back"
+tests_run=$((tests_run + 1))
+# A gate step (codegen, a snapshot or schema refresh) rewrites a tracked file
+# mid-run and cargo builds from the rewritten content. The next sign-off of the
+# same commit has the original content again and must rebuild it.
+python3 "$helper" clear --root "$root" --checkout "$repo" >/dev/null
+signoff "$X"
+job_checkout "$X"; sleep 1
+python3 "$helper" prepare --root "$root" --checkout "$repo" --run rewrite >/dev/null 2>&1
+sleep 1; set_a rewritten
+cargo build -q --offline 2>/dev/null
+[[ "$(./target/debug/app)" == "rewritten one" ]] || fail_test "setup: the rewritten build did not run"
+python3 "$helper" finish --root "$root" --checkout "$repo" --run rewrite --outcome pass --keep-free-gib 0 >/dev/null 2>&1
+job_checkout "$Y"; sleep 1
+signoff "$X"
+if [[ "$out" == "beta one" ]] && compiled a; then
+  pass_test "a rebuilt from beta after the run rewrote it"
+else
+  fail_test "out='$out' (rewritten means the unit built from the rewritten file was reused)"$'\n'"$log"
+fi
+
 echo "## A run that never closed makes the next build cold"
 tests_run=$((tests_run + 1))
 job_checkout "$Z"; sleep 1

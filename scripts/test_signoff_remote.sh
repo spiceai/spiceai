@@ -52,8 +52,9 @@ case "$1 ${2:-}" in
   "repo view") echo "spiceai/spiceai" ;;
   "workflow run")
     printf '%s\n' "$*" >>"$FX/dispatches"
-    echo "https://github.com/spiceai/spiceai/actions/runs/777" ;;
-  "run list") answer runs ;;
+    [[ -f "$FX/no-url" ]] || echo "https://github.com/spiceai/spiceai/actions/runs/777" ;;
+  "run list") if [[ -f "$FX/dispatches" && -f "$FX/runs-after.json" ]]; then answer runs-after; else answer runs; fi ;;
+  "api repos/spiceai/spiceai/git/ref/heads/"*) answer ref ;;
   "run view") answer "run-$3" ;;
   "api repos/spiceai/spiceai/commits/"*)
     path="${2#repos/spiceai/spiceai/commits/}"
@@ -78,14 +79,16 @@ local_sha=$(git rev-parse HEAD)
 other_sha=1111111111111111111111111111111111111111
 
 # Fixture helpers.
-pushed() { printf '{"sha":"%s"}\n' "$1" >"$fx/branch.json"; }
+# The branch tip by ref. branch.json (the commit-ish endpoint) deliberately
+# names another commit, as a tag of the same name would.
+pushed() { printf '{"object":{"sha":"%s"}}\n' "$1" >"$fx/ref.json"; printf '{"sha":"2222222222222222222222222222222222222222"}\n' >"$fx/branch.json"; }
 runs() { printf '%s\n' "${1:-[]}" >"$fx/runs.json"; }
 status() { printf '{"statuses":[{"context":"signoff","state":"%s","description":"%s"}]}\n' "$1" "${2:-}" >"$fx/status.json"; }
 after() { printf '{"statuses":[{"context":"signoff","state":"%s","description":"%s"}]}\n' "$1" "${2:-}" >"$fx/status-after.json"; }
 nostatus() { echo '{"statuses":[]}' >"$fx/status.json"; }
 pulls() { echo "${1:-[]}" >"$fx/pulls.json"; }
-checks() { printf '{"check_runs":[{"status":"%s","conclusion":%s,"started_at":"2026-12-14T00:00:00Z","html_url":"https://x/attestation"}]}\n' "$1" "$2" >"$fx/checks.json"; }
-run_view() { printf '{"status":"completed","conclusion":"%s","jobs":[]}\n' "$1" >"$fx/run-777.json"; }
+checks() { printf '{"check_runs":[{"id":10,"status":"%s","conclusion":%s,"started_at":"2026-12-14T00:00:00Z","html_url":"https://x/attestation"}]}\n' "$1" "$2" >"$fx/checks.json"; }
+run_view() { printf '{"status":"completed","conclusion":"%s","jobs":[]}\n' "$1" >"$fx/run-${2:-777}.json"; }
 reset() { rm -f "$fx"/*; pushed "$local_sha"; runs; nostatus; pulls; }
 dispatches() { [[ -f "$fx/dispatches" ]] && wc -l <"$fx/dispatches" | tr -d ' ' || echo 0; }
 run_subject() { out=$("$subject" remote "$@" 2>&1); rc=$?; }
@@ -166,6 +169,22 @@ reset; run_view success; after success "ok"; pulls '[{"number":42,"state":"open"
 follow_case "Attestation still running past the wait" 3 "still in_progress"
 reset; run_view success; after success "ok"
 follow_case "signed off, no PR" 0 "no open PR"
+
+# A re-requested Attestation run, queued, has no started_at yet: the newest run
+# (highest id) is the one that decides, not the earlier failure.
+reset; run_view success; after success "ok"; pulls '[{"number":42,"state":"open"}]'
+printf '{"check_runs":[{"id":10,"status":"completed","conclusion":"failure","started_at":"2026-12-14T00:00:00Z","html_url":"https://x/old"},{"id":11,"status":"queued","conclusion":null,"started_at":null,"html_url":"https://x/new"}]}\n' >"$fx/checks.json"
+follow_case "newest Attestation run is the one read" 3 "still queued"
+
+echo "## --replace --follow follows the new run, not the one it cancels"
+tests_run=$((tests_run + 1)); reset; touch "$fx/no-url"
+runs "[{\"databaseId\":555,\"status\":\"in_progress\",\"displayTitle\":\"Remote Sign-off (feature/x)\",\"headBranch\":\"feature/x\",\"headSha\":\"$local_sha\",\"url\":\"https://x/555\"}]"
+printf '%s\n' "[{\"databaseId\":555,\"status\":\"in_progress\",\"displayTitle\":\"Remote Sign-off (feature/x)\",\"headBranch\":\"feature/x\",\"headSha\":\"$local_sha\",\"url\":\"https://x/555\"},{\"databaseId\":556,\"status\":\"queued\",\"displayTitle\":\"Remote Sign-off (feature/x)\",\"headBranch\":\"feature/x\",\"headSha\":\"$local_sha\",\"url\":\"https://x/556\"}]" >"$fx/runs-after.json"
+run_view cancelled 555; run_view success 556; after success "ok"
+run_subject --replace --follow
+if (( rc == 0 )) && grep -q "runs/556" <<<"$out" && ! grep -q "run 555" <<<"$out"; then
+  pass_test "followed 556"
+else fail_test "rc=$rc out=$out"; fi
 
 echo
 echo "${tests_run} tests, ${failures} failures"

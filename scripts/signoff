@@ -3373,13 +3373,11 @@ cmd_install() {
   echo "${OK} '${TARGET_BRANCH}' now requires developer sign-off + the full merge-queue suite."
 }
 
-# Dispatch remote sign-off for the current branch (Git or JJ) on the GitHub
-# Actions Remote Sign-off workflow. Deliberately never SSH: ad-hoc hosts run
-# unaccountable checks, and the LAN lab boxes double as benchmark machines —
-# a workspace build there mid-run silently corrupts the measurement.
-# Branch names are validated to a safe charset so they cannot break shell
-# quoting or the workflow input parser.
-# Dispatch the Remote Sign-off workflow for the current branch's pushed tip.
+# Dispatch the Remote Sign-off workflow for the current branch's pushed tip
+# (Git or JJ). Deliberately never SSH: ad-hoc hosts run unaccountable checks,
+# and the LAN lab boxes double as benchmark machines — a workspace build there
+# mid-run silently corrupts the measurement. Branch names are validated to a
+# safe charset so they cannot break shell quoting or the workflow input parser.
 #
 #   --follow           Wait for the run, then read back the `signoff` status and
 #                      the PR's `Attestation` check, and exit by what they say
@@ -3456,7 +3454,9 @@ cmd_remote() {
   # The run signs off whatever the branch points at on GitHub when it checks
   # out, so say which commit that is, and refuse when it is not the one here.
   local sha local_sha
-  sha=$(gh api "repos/${repo}/commits/${branch}" --jq '.sha' 2>/dev/null) \
+  # By ref: `commits/<name>` takes any commit-ish, so a tag of the same name or
+  # a hex-looking branch name would resolve to another commit.
+  sha=$(gh api "repos/${repo}/git/ref/heads/${branch}" --jq '.object.sha' 2>/dev/null) \
     && [[ "$sha" =~ ^[0-9a-f]{40}$ ]] \
     || fail "branch '${branch}' is not on ${repo} — push it first"
   local_sha=$(revision_sha "$(current_revision false)") || local_sha=""
@@ -3510,13 +3510,15 @@ cmd_remote() {
     fi
     [[ -z "$dispatched" ]] || printf '%s\n' "$dispatched"
     # `gh workflow run` prints the created run's URL when GitHub returns it;
-    # otherwise find the newest run for this branch at this commit.
+    # otherwise find the run for this branch at this commit that was not in
+    # flight before the dispatch (one it cancels still shows as in flight).
     run_id=$(grep -oE '/actions/runs/[0-9]+' <<<"$dispatched" | head -n 1 | grep -oE '[0-9]+$' || true)
-    local tries=0
+    local tries=0 before
+    before=$(jq -c '[.[].databaseId]' <<<"$active")
     while [[ -z "$run_id" ]] && (( tries < 12 )); do
       run_id=$(gh run list --repo "$repo" --workflow signoff.yml --branch "$branch" --limit 20 \
         --json databaseId,displayTitle,headSha,status \
-        --jq "[.[] | select(.displayTitle == \"Remote Sign-off (${branch})\" and .headSha == \"${sha}\" and .status != \"completed\")][0].databaseId // empty" 2>/dev/null || true)
+        --jq "[.[] | select(.displayTitle == \"Remote Sign-off (${branch})\" and .headSha == \"${sha}\" and .status != \"completed\" and (.databaseId as \$id | ${before} | any(. == \$id) | not))] | max_by(.databaseId) | .databaseId // empty" 2>/dev/null || true)
       [[ -n "$run_id" ]] || { tries=$((tries + 1)); sleep 5; }
     done
     if [[ -z "$run_id" ]]; then
@@ -3578,7 +3580,7 @@ remote_report() {
   fi
   while true; do
     check=$(gh api "repos/${repo}/commits/${sha}/check-runs?check_name=Attestation" \
-      --jq '.check_runs | sort_by(.started_at) | last | "\(.status)\t\(.conclusion // "")\t\(.html_url)"' 2>/dev/null || true)
+      --jq '.check_runs | sort_by(.id) | last | "\(.status)\t\(.conclusion // "")\t\(.html_url)"' 2>/dev/null || true)
     if [[ -z "$check" || "$check" == "null"* ]]; then
       echo "  Attestation: not reported on ${sha:0:12} (PR #${prs})"
       return 3
