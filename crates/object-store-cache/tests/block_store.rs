@@ -22,7 +22,7 @@ limitations under the License.
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::FutureExt;
@@ -2606,10 +2606,10 @@ async fn reclaim_keeps_a_hot_idle_active_slab_over_a_cold_sealed_one() {
     );
 }
 
-/// Two copies of a block, a fill's and an upload's, in two slabs, the
-/// process stopped before the older copy's tombstone, with `fill` and
-/// `upload` the metadata each copy was written with. Returns the reopened
-/// store.
+/// Two copies of a block, a fill's and an upload's, in two slabs: the
+/// upload's written but not yet listed when the fill's is listed, and the
+/// process stopped before either copy's tombstone, with `fill` and `upload`
+/// the metadata each copy was written with. Returns the reopened store.
 async fn two_copies_after_a_crash(
     dir: &Path,
     fill: &StoredMeta,
@@ -2622,12 +2622,25 @@ async fn two_copies_after_a_crash(
         .put(&key(32), block(32, 1000), &StoredMeta::NONE, Stream::Upload)
         .await
         .expect("open the upload slab");
-    store
-        .put(&key(0), block(0, 1000), fill, Stream::Fill)
-        .await
-        .expect("fill");
+    // Holds the first put that reaches its written entry, the upload's: a
+    // put of a block already listed as of its version writes no copy, so the
+    // upload must pass that check before the fill's copy is listed.
     let held = HeldPut::new(upload.clone());
-    store.set_put_hook(hold_puts(vec![held.clone()], Arc::new(Notify::new())));
+    let first = Arc::new(AtomicUsize::new(0));
+    store.set_put_hook(SlabPutHook(Some(Arc::new({
+        let held = held.clone();
+        move |event| {
+            let held = held.clone();
+            let first = first.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first && matches!(event, SlabPutEvent::Written(_)) {
+                    held.reached.notify_one();
+                    held.release.notified().await;
+                }
+            }
+            .boxed()
+        }
+    }))));
     let uploading = {
         let store = Arc::clone(&store);
         let upload = upload.clone();
@@ -2638,6 +2651,10 @@ async fn two_copies_after_a_crash(
         })
     };
     held.reached.notified().await;
+    store
+        .put(&key(0), block(0, 1000), fill, Stream::Fill)
+        .await
+        .expect("fill");
     uploading.abort();
     assert!(uploading.await.expect_err("aborted put").is_cancelled());
     drop(store);

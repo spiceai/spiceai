@@ -650,7 +650,7 @@ async fn reopen_at_another_budget_keeps_old_slabs_readable_and_evictable() {
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     let slab_files = || -> std::collections::BTreeSet<String> {
-        std::fs::read_dir(tmp.path().join(testing::SLAB_DIR))
+        std::fs::read_dir(slab_dir(&blocks_dir(tmp.path())))
             .expect("slab dir")
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|ext| ext == "dat"))
@@ -690,7 +690,7 @@ async fn reopen_at_another_budget_keeps_old_slabs_readable_and_evictable() {
     let sizes: Vec<u64> = slab_files()
         .difference(&old)
         .map(|f| {
-            std::fs::metadata(tmp.path().join(testing::SLAB_DIR).join(f))
+            std::fs::metadata(slab_dir(&blocks_dir(tmp.path())).join(f))
                 .expect("stat slab")
                 .len()
         })
@@ -2264,7 +2264,7 @@ async fn eviction_weighs_both_streams_by_value() {
     assert!(stats.evicted_bytes_size >= 32 * MIB, "{stats:?}");
     assert_eq!(stats.dropped_bytes_no_room, 0, "{stats:?}");
     assert!(stats.used_bytes <= budget, "{stats:?}");
-    assert_eq!(dat_bytes(tmp.path()), stats.used_bytes);
+    assert_eq!(dat_bytes(&blocks_dir(tmp.path())), stats.used_bytes);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
