@@ -234,6 +234,24 @@
       "group": "caching-http"
     }
   ],
+  "results-cache-warmup-cluster": [
+    {
+      "run": "results-cache-warmup-cluster",
+      "who": "default",
+      "key": "assert-log: {\"count\":{\"Finished warming SQL results cache: stored 200 results\":1},\"lacks\":[\"failed to replay\"]}",
+      "kind": "other",
+      "signature": "2 log problems in <path>",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-warmup-cluster",
+      "who": "default",
+      "key": "http: {\"body\":\"SELECT id, status FROM orders WHERE id = 77\",\"headers\":{\"Cache-Control\":\"only-if-cached\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 504, expected 200; header results-cache-status: expected 'HIT', got []",
+      "group": "caching-http"
+    }
+  ],
   "search-only-if-cached": [
     {
       "run": "search-only-if-cached",

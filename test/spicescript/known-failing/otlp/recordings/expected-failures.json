@@ -1,4 +1,14 @@
 {
+  "otlp-cluster-scheduler-export": [
+    {
+      "run": "otlp-cluster-scheduler-export",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"resourceLogs\\\":[{\\\"scopeLogs\\\":[{\\\"logRecords\\\":[{\\\"timeUnixNano\\\":\\\"1700000000000000000\\\",\\\"body\\\":{\\\"stringValue\\\":\\\"x\\\"}}]}]}]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/logs\"}",
+      "kind": "status",
+      "signature": "status 503, expected 200",
+      "group": "otlp"
+    }
+  ],
   "otlp-json-invalid-numbers": [
     {
       "run": "otlp-json-invalid-numbers",
