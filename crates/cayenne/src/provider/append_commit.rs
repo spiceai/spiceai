@@ -182,7 +182,9 @@ impl PreparedResolvedAppend {
         if let Some(inlined_id) = held_tombstone.as_deref() {
             self.table.hold_tombstone_until_publish(inlined_id);
         }
-        if let Err(failure) = commit_metadata(catalog, &mut prepared, &manifest, full_text_run.as_ref()).await {
+        if let Err(failure) =
+            commit_metadata(catalog, &mut prepared, &manifest, full_text_run.as_ref()).await
+        {
             if !failure.keep_files
                 && let Some(inlined_id) = held_tombstone.as_deref()
             {
