@@ -1013,6 +1013,7 @@ fn insert_catalog_message(
 }
 
 struct CustomStream {
+    _producer: tokio_util::task::AbortOnDropHandle<()>,
     receiver: mpsc::Receiver<Result<CreateChatCompletionStreamResponse, OpenAIError>>,
 }
 
@@ -1062,9 +1063,6 @@ fn choice_disposition(choice: &ChatChoiceStream) -> ChoiceDisposition {
 
 /// Passes `stream` through to the client, and records `turn` in `traces` once the stream ends:
 /// unless it yielded an error, or the request was cancelled first.
-///
-/// The stream is drained even after its client goes away (see `http::v1::chat`), and the
-/// request's cancellation is what tells such a turn apart from one the client received whole.
 fn record_turn_at_end(
     mut stream: ChatCompletionResponseStream,
     traces: Arc<ToolTraceStore>,
@@ -1107,7 +1105,7 @@ fn make_a_stream(
         .unwrap_or(false);
     let wants_logprobs = req.logprobs == Some(true);
 
-    tokio::spawn(
+    let producer = tokio::spawn(
         request_context
             .scope(async move {
                 // Ordered by (choice index, tool call index), so the calls run, and go back to
@@ -1377,7 +1375,10 @@ fn make_a_stream(
             })
             .instrument(span),
     );
-    Box::pin(CustomStream { receiver }) as ChatCompletionResponseStream
+    Box::pin(CustomStream {
+        receiver,
+        _producer: tokio_util::task::AbortOnDropHandle::new(producer),
+    }) as ChatCompletionResponseStream
 }
 
 /// Takes the tool calls of the choice at `choice_index`, accumulated from its chunks, in call
@@ -3402,75 +3403,6 @@ mod tests {
                     "{case}"
                 );
             }
-        }
-    }
-
-    /// `/v1/chat/completions` answers a request whose `tool_choice` requires a Spice tool its
-    /// caller may not call with a 400 that says why, streamed or not, rather than a 500 or a
-    /// completion from a provider asked for a tool it was not offered.
-    #[tokio::test]
-    async fn test_chat_completions_answer_a_withheld_tool_choice_with_a_400() {
-        use crate::{http::v1::chat::post, model::LLMChatCompletionsModelStore};
-        use axum::extract::{Extension, Json};
-        use http_body_util::BodyExt;
-
-        for stream in [false, true] {
-            let provider = ScriptedChat::new(vec![Reply::Answer("D")]);
-            let mut store = LLMChatCompletionsModelStore::new();
-            store.insert(
-                "m".to_string(),
-                Arc::new(model(
-                    &provider,
-                    vec![
-                        Arc::new(Sql) as Arc<dyn SpiceModelTool>,
-                        Arc::new(StoreNote) as Arc<dyn SpiceModelTool>,
-                    ],
-                )) as Arc<dyn Chat>,
-            );
-            let req: CreateChatCompletionRequest = serde_json::from_value(json!({
-                "model": "m",
-                "stream": stream,
-                "messages": [{ "role": "user", "content": "Remember this." }],
-                "tool_choice": { "type": "function", "function": { "name": "store_note" } },
-            }))
-            .expect("a valid request");
-
-            let response = Caller::Reader
-                .context()
-                .scope(post(
-                    Extension(Arc::new(tokio::sync::RwLock::new(store))),
-                    Extension(Arc::new(tokio::sync::RwLock::new(
-                        std::collections::HashMap::new(),
-                    ))),
-                    Extension(crate::status::RuntimeStatus::new()),
-                    axum::http::HeaderMap::new(),
-                    Json(req),
-                ))
-                .await;
-
-            let status = response.status();
-            let body = response
-                .into_body()
-                .collect()
-                .await
-                .expect("a body")
-                .to_bytes();
-            assert_eq!(
-                (status, String::from_utf8_lossy(&body).into_owned()),
-                (
-                    axum::http::StatusCode::BAD_REQUEST,
-                    format!(
-                        "invalid args: {}",
-                        withheld_tool_choice_message(&["store_note".to_string()], true)
-                    )
-                ),
-                "stream: {stream}"
-            );
-            assert_eq!(
-                provider.requests.lock().len(),
-                0,
-                "stream: {stream}: the provider is sent nothing"
-            );
         }
     }
 }

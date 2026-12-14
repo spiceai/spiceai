@@ -1,5 +1,5 @@
 name: object-native-replicas
-duration: 625s
+duration: 365s
 tags: [long]
 description: >
   Three instances run the same Spicepod against one state location and one
@@ -12,9 +12,10 @@ description: >
   reports which instance writes a dataset, and a replica reports how far
   behind the writer it is. A replica query that runs longer than the data-file
   retention while the writer compacts and reclaims the files it captured stops
-  with an error rather than read them, and a replica query whose read of the
-  dataset head the location does not answer fails rather than answer from an
-  unconfirmed state. A graceful shutdown
+  with an error rather than read them, and a replica query whose view is
+  older than its one-second lag, and whose read of the dataset head the
+  location does not answer, fails rather than answer from an unconfirmed
+  state. A graceful shutdown
   hands its datasets over without a lease's lapse of ingest, and an instance
   that loses the state location but keeps its source stops consuming at once,
   so the instances taking over resume within a lease of the takeover. When a
@@ -35,15 +36,28 @@ sources:
   lake: { kind: rustfs, latency: 1ms }
 
 # Files a commit removes stay for 20 seconds rather than an hour, so a replica
-# query can outlive them within the run. Every instance on one location must
-# agree on it.
+# query can outlive them within the run, and a writer lease lasts 10 seconds
+# rather than 30, so writing moves between instances three times as fast.
+# Every instance on one location must agree on both.
 variants:
   a:
     spicepod:
       runtime: { state: { params: { s3_endpoint: '${sources.lake.endpoint}' } } }
-    env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' }
-  b: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
-  c: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
+    # Debug logs show when A flushes, compacts and reclaims `orders`, which the
+    # reclamation check below depends on, and the writer-lease renewals' repeated
+    # failures, which a check below looks for.
+    env:
+      SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20'
+      SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10'
+      SPICED_LOG: 'info,cayenne=debug'
+    # A writes each change to `orders` as a data file, so while it writes
+    # `orders` it retires and reclaims files within the run. B and C keep the
+    # default, under which changes stay inline in the dataset's log until
+    # hundreds wait there: once they take `orders` over, they write inline
+    # changes and deletions over A's files, and A reads them as a replica.
+    datasets: { orders: { acceleration: { params: { cayenne_inline_flush_max_segments: '1' } } } }
+  b: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20', SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10' } }
+  c: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20', SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '10' } }
 
 spicepod:
   version: v1
@@ -235,16 +249,28 @@ steps:
   - query: SELECT count(*) AS n, sum(o_total) AS total FROM orders
     eventually: 60s
     only: b
+  # B must not take writing `orders` while A is alive. spicescript gives each
+  # instance its own `SPICE_INSTANCE_ID`, so this covers distinct identities
+  # only; two live processes sharing one identity are covered by the Cayenne
+  # test `two_live_processes_of_one_identity_never_both_commit`. Only
+  # `orders` is checked: the balancing below hands B four other units from
+  # live A, and those handoffs log the same phrase, so a balancing round that
+  # overlaps this step must not fail it. B never takes `orders` (see below).
+  - assert-log:
+      lacks: ["Dataset 'orders' .*is now written by this instance"]
+    only: b
   - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
     expect: { rows: [['8']] }
     only: a
 
   # B writes fewer units than its share, so it asks A for them one at a time,
   # through the location, until the nine units are split five and four. No
-  # instance is killed.
-  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
+  # instance is killed. Four units move at most one per lease, so this takes
+  # about 45 s with the 10 s lease and over 120 s with the 30 s one: the limit
+  # fails if the shorter lease did not take effect.
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1 postgres-slot-onr-shared=s1,s2" }
     expect: { rows: [['5'], ['4']] }
-    eventually: 240s
+    eventually: 90s
     only: a
   # A never loaded `unloaded`, so B answers it from the source rather than from
   # its empty acceleration.
@@ -279,8 +305,8 @@ steps:
     eventually: 60s
     only: b
 
-  # A query on B plans its scan of `orders` from a head confirmed when it
-  # starts, then waits a minute for `slow` before it reads a file. Meanwhile A
+  # A query on B plans its scan of `orders` from a head confirmed within a
+  # second of its start, then waits a minute for `slow` before it reads a file. Meanwhile A
   # applies a change every second, compacts the files B's scan captured and,
   # 20 seconds later, deletes them. B's scan stops at the retention with an
   # error naming it, rather than read a deleted file.
@@ -294,22 +320,22 @@ steps:
     only: b
   - stop-background: { id: churn }
     only: a
-  # A reclaimed files while B's scan was held. Expected to fail until #17095:
-  # with file CDC durability, the only mode in the state location, A reclaims
-  # none within the minute.
+  # A reclaimed files while B's scan was held.
   - wait-metric: { name: cayenne_maintenance_reclaimed_files_total, labels: { table: orders, op: retired_dir_sweep }, above: 0, timeout: 60s }
     only: a
   - query: SELECT o_status, count(*) AS n, sum(o_total) AS total FROM orders GROUP BY o_status ORDER BY o_status
     eventually: 60s
     only: b
 
-  # While the location does not answer, a query on B fails rather than answer
-  # from a state it cannot confirm, and answers again once the location is
-  # back.
+  # While the location does not answer, a query on B fails once its view is
+  # older than its one-second lag rather than answer from a state it cannot
+  # confirm, and answers again once the location is back. A query within the
+  # lag of B's last refresh is served by that view, so this retries.
   - pause-source: lake
     only: b
   - query: SELECT count(*) AS n FROM orders
     expect-error: "did not respond, so the query fails rather than return results that may miss acknowledged writes. Retry once the location responds."
+    eventually: 30s
     only: b
   - unpause-source: lake
     only: b
@@ -320,9 +346,9 @@ steps:
   # C joins and takes its share: three units each.
   - start: {}
     only: c
-  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1 postgres-slot-onr-shared=s1,s2" }
     expect: { rows: [['3'], ['3'], ['3']] }
-    eventually: 300s
+    eventually: 120s
     only: a
   - query: SELECT o_status, count(*) AS n, sum(o_total) AS total FROM orders GROUP BY o_status ORDER BY o_status
     eventually: 60s
@@ -352,7 +378,7 @@ steps:
     only: a
 
   # A graceful shutdown hands C's units to A and B before anything else stops:
-  # ingest pauses for less than one lease (30s). B measures how far behind the
+  # ingest pauses for less than one lease (10s). B measures how far behind the
   # source the six tables written every 200 ms are, every 100 ms, across the
   # shutdown and the takeovers.
   - background:
@@ -368,17 +394,17 @@ steps:
       id: lag
       query: "SELECT (CAST(now() AS BIGINT) - CAST(min(latest) AS BIGINT)) / 1000000 AS lag_ms FROM (SELECT max(at) AS latest FROM d1 UNION ALL SELECT max(at) AS latest FROM d2 UNION ALL SELECT max(at) AS latest FROM d3 UNION ALL SELECT max(at) AS latest FROM d4 UNION ALL SELECT max(at) AS latest FROM d5 UNION ALL SELECT max(at) AS latest FROM d6) AS x"
       every: 100ms
-      measure: { column: lag_ms, below: 30000 }
+      measure: { column: lag_ms, below: 10000 }
     only: b
   - stop: {}
     only: c
-  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1 postgres-slot-onr-shared=s1,s2" }
     expect: { rows: [['5'], ['4']] }
     eventually: 240s
     only: a
   # Keep sampling for a whole lease after the handoff: the lag is the thing
   # under test, so the wait is time itself, not a readiness poll.
-  - sleep: 30s
+  - sleep: 10s
     only: b
   - stop-background: lag
     only: b
@@ -391,9 +417,9 @@ steps:
   # C starts again and takes its share back.
   - start: {}
     only: c
-  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1 postgres-slot-onr-shared=s1,s2" }
     expect: { rows: [['3'], ['3'], ['3']] }
-    eventually: 300s
+    eventually: 120s
     only: a
 
   # A loses the state location but keeps its source. Its writer leases lapse,
@@ -415,12 +441,37 @@ steps:
     expect: { rows: [['8', '8']] }
     eventually: 90s
     only: b
+  # A says what the lost location costs it: for each unit it writes, that it
+  # stops writing once the lease lapses; for each unit it follows, once, that
+  # it cannot take over writing, and its later failed renewals of that unit
+  # only at DEBUG (one of which is required here, so a unit did fail again).
+  - assert-log:
+      contains:
+        - "WARN .*Dataset '[^']+' \\(cayenne\\) could not renew its writer lease in the state location, so this instance stops writing once the lease lapses"
+        - "WARN .*could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops"
+        - "DEBUG .*could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops"
+      count:
+        "WARN .*Dataset 'orders' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 'd1' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 'd2' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 'd3' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 'd4' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 'd5' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 'd6' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 's1' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 's2' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*Dataset 'unloaded' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*The change source consumer 'postgres slot onr_shared' of datasets 's1', 's2' \\(cayenne\\) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+        "WARN .*The Cayenne object-native metastore could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops": '<=1'
+      lacks: ["Invalid operation: .*could not read or write its writer lease"]
+    eventually: 60s
+    only: a
   # A reaches the location again, follows B and C, and asks for its share back.
   - source-exec: { lake: proxy-enable }
     only: a
-  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1 postgres-slot-onr-shared=s1,s2" }
     expect: { rows: [['3'], ['3'], ['3']] }
-    eventually: 300s
+    eventually: 120s
     only: a
   - query: "SELECT t, n, last FROM (SELECT 'd1' AS t, count(*) AS n, max(id) AS last FROM d1 UNION ALL SELECT 'd2' AS t, count(*) AS n, max(id) AS last FROM d2 UNION ALL SELECT 'd3' AS t, count(*) AS n, max(id) AS last FROM d3 UNION ALL SELECT 'd4' AS t, count(*) AS n, max(id) AS last FROM d4 UNION ALL SELECT 'd5' AS t, count(*) AS n, max(id) AS last FROM d5 UNION ALL SELECT 'd6' AS t, count(*) AS n, max(id) AS last FROM d6 UNION ALL SELECT 's1' AS t, count(*) AS n, sum(v) AS last FROM s1 UNION ALL SELECT 's2' AS t, count(*) AS n, sum(v) AS last FROM s2) AS x ORDER BY t"
     eventually: 60s
@@ -434,10 +485,19 @@ steps:
   # expected to fail until #17086 on whichever of B and C took over (may-pass
   # for each): it finds the slot acknowledged past the recorded position and
   # rebuilds, which also reads the source (the check after these three). No
-  # member stalls.
+  # member stalls: expected to fail until #17291 on A (may-pass), whose change
+  # to `orders` fails to upload a deletion file when the location is lost
+  # while one is pending, so it detaches from the slot instead of releasing it.
   - assert-log: { lacks: 'will have its acceleration rebuilt from the source.*rebuild_cause="([^a]|a[^c])' }
   - assert-log: { lacks: 'will have its acceleration rebuilt from the source.*rebuild_cause="acknowledged_past"' }
   - assert-log: { lacks: "shared replication member detached; its last applied LSN" }
+  # A gave datasets up both ways: on request, and by losing the location. Its
+  # line for that names both causes rather than assert another instance took
+  # the dataset over.
+  - assert-log:
+      contains: ["INFO .*Dataset '[^']+' stopped consuming PostgreSQL replication slot '[^']+', because this instance no longer writes it: another Spice instance took it over, or this instance could not renew its writer lease in the state location in time"]
+      lacks: ["because another Spice instance writes it now"]
+    only: a
   # Moving a dataset reads nothing from its source: the instance taking over
   # resumes from what the location holds. Only A's first load read the nine
   # change-stream datasets; `unloaded`, refreshed in full, never loads.

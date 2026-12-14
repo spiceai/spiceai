@@ -65,6 +65,10 @@ impl AcceleratedStore for CayenneStore {
         self.0.quiesce().await;
     }
 
+    fn refuses_work_until_reload(&self) -> bool {
+        self.0.refuses_work_until_reload()
+    }
+
     async fn begin_staged_append(
         &self,
         data: SendableRecordBatchStream,
@@ -86,12 +90,20 @@ impl AcceleratedStore for CayenneStore {
         self.0.ensure_writes_allowed()
     }
 
+    fn refused_until_renewal(&self, error: &datafusion::error::DataFusionError) -> bool {
+        self.0.refused_until_renewal(error)
+    }
+
     async fn takes_versioned_append(&self) -> bool {
         self.0.takes_versioned_append().await
     }
 
     async fn prepare_scan_view_for_reads(&self) {
         self.0.prepare_scan_view_for_reads().await;
+    }
+
+    async fn follow_committed_revision(&self) -> Result<u64, BoxError> {
+        Ok(self.0.follow_committed_revision().await?)
     }
 
     fn snapshot_needs_in_memory_checkpoint(&self) -> bool {
@@ -133,6 +145,10 @@ impl AcceleratedStore for CayenneStore {
         after: Option<&(i64, Vec<u8>)>,
     ) -> Result<Vec<(Vec<u8>, i64)>, BoxError> {
         Ok(self.0.list_dirty_keys(limit, after).await?)
+    }
+
+    fn write_back_commit_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.0.write_back_commit_signal()
     }
 
     fn decode_pk_keys(&self, pk_bytes: &[Vec<u8>]) -> Result<Vec<ArrayRef>, BoxError> {

@@ -23,7 +23,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use super::{CLUSTER_ASSIGNMENT_INTERVAL, Instance, Options, executors_in_containers};
+use super::{CLUSTER_ASSIGNMENT_INTERVAL, Instance, Options, any_executors_in_containers};
 use crate::script::Script;
 
 /// The address a script's executors and sources meet at when its executors
@@ -35,7 +35,7 @@ pub(super) async fn bridge_address(
     options: &Options,
 ) -> Result<Option<std::net::IpAddr>> {
     if !cfg!(target_os = "linux")
-        || !executors_in_containers(script, options)
+        || !any_executors_in_containers(script, options)
         || !crate::docker::daemon_is_rootless().await
     {
         return Ok(None);

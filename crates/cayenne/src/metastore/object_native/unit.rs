@@ -151,6 +151,16 @@ pub(super) struct Units {
     leases: Path,
     settings: LeaseSettings,
     identity: Arc<str>,
+    /// The process this instance's leases name: once per OS process, matching
+    /// snapshot writer leases, so a sequential reopen in this process renews a
+    /// live lease this process still holds, while another process under the
+    /// same identity (for example a restarted pod) does not.
+    process: Arc<str>,
+    /// The state location, as the duplicate-identity error names it.
+    location: Arc<str>,
+    /// Set once this process has logged that another running process uses its
+    /// identity at this location.
+    logged_duplicate: AtomicBool,
     /// Set by the Spicepod, and by each catalog declaring the tables it finds.
     /// A declaration replaces the members it discovered and keeps those the
     /// Spicepod configures; a dataset's open log keeps the unit it opened
@@ -167,22 +177,36 @@ pub(super) struct Units {
 }
 
 impl Units {
+    /// The state location the duplicate-identity error names.
+    #[cfg(test)]
+    pub(super) fn location(&self) -> &str {
+        &self.location
+    }
+
     pub(super) fn new(
         store: Arc<dyn ObjectStore>,
         leases: Path,
         settings: LeaseSettings,
         groups: WriteUnits,
+        location: Arc<str>,
     ) -> Arc<Self> {
         let identity: Arc<str> = Arc::from(
             settings
                 .identity
                 .unwrap_or_else(util::instance_id::instance_id),
         );
+        let process: Arc<str> = settings.process.map_or_else(
+            || Arc::from(util::instance_id::process_id().to_string()),
+            Arc::from,
+        );
         Arc::new(Self {
             store,
             leases,
             settings,
             identity,
+            process,
+            location,
+            logged_duplicate: AtomicBool::new(false),
             configured: groups.consumers.keys().cloned().collect(),
             groups: parking_lot::RwLock::new(groups),
             by_key: Mutex::new(HashMap::new()),
@@ -233,11 +257,15 @@ impl Units {
         if let Some(unit) = by_key.get(&key).and_then(Weak::upgrade) {
             return unit;
         }
-        let holder = Holder::new(Arc::clone(&self.identity), uuid::Uuid::now_v7().to_string());
+        let holder = Holder::new(Arc::clone(&self.identity), self.process.to_string());
         let request = request_path(&path);
         let unit = Arc::new(UnitLease {
             units: Arc::downgrade(self),
-            lease: Lease::new(holder, self.settings.duration),
+            // The head's generation fences every commit of a previous holder,
+            // so a lease a previous run of this instance left is taken over at
+            // once rather than waited out (#17298).
+            lease: Lease::new(holder, self.settings.duration)
+                .taking_over_at_restart(Arc::clone(&self.location)),
             store: Arc::clone(&self.store),
             path,
             request,
@@ -248,6 +276,7 @@ impl Units {
             member_leases: Mutex::new(BTreeMap::new()),
             shared,
             member_held_elsewhere: AtomicBool::new(false),
+            lease_unavailable: AtomicBool::new(false),
             members: Mutex::new(Vec::new()),
             held: tokio::sync::Mutex::new(Held::default()),
             holder: Mutex::new(None),
@@ -255,6 +284,8 @@ impl Units {
             last_handoff: Mutex::new(None),
             keeper: AtomicBool::new(false),
             deadline: Mutex::new(None),
+            renewal_started_boot_ns: Mutex::new(None),
+            lapsed_at_boot_ns: Mutex::new(None),
         });
         by_key.retain(|_, unit| unit.strong_count() > 0);
         by_key.insert(key, Arc::downgrade(&unit));
@@ -642,6 +673,9 @@ pub(super) struct UnitLease {
     /// Whether another instance writes a member under its own lease, as last
     /// found, so the change is logged once.
     member_held_elsewhere: AtomicBool,
+    /// Whether a renewal failed to read or write the lease since the lease
+    /// last read, so a replica logs a failure once until it reads again.
+    lease_unavailable: AtomicBool,
     members: Mutex<Vec<Weak<Domain>>>,
     held: tokio::sync::Mutex<Held>,
     /// The instance that held the lease when it was last read.
@@ -655,6 +689,62 @@ pub(super) struct UnitLease {
     /// holds is renewed, on the boot clock, read without waiting for a
     /// renewal in flight.
     deadline: Mutex<Option<u64>>,
+    /// When the renewal in flight started, on the boot clock.
+    renewal_started_boot_ns: Mutex<Option<u64>>,
+    /// The deadline at which the members' writes were last suspended, on the
+    /// boot clock, so a resumption can say how late its renewal was.
+    lapsed_at_boot_ns: Mutex<Option<u64>>,
+}
+
+/// What to check when the writer lease cannot be reached.
+const CHECK_THE_STATE_LOCATION: &str = "Check that `runtime.state.location` is reachable with the credentials in `runtime.state.params`. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate";
+
+/// Why `subject` could not open: it could not read or write its writer lease.
+fn writer_lease_unavailable_on_open_message(
+    subject: &str,
+    cause: &dyn std::fmt::Display,
+) -> String {
+    format!(
+        "{subject} could not read or write its writer lease in the state location, so it cannot load. {CHECK_THE_STATE_LOCATION} Cause: {cause}"
+    )
+}
+
+/// Why `subject` could not renew or read its writer lease in the background, by what that
+/// stops: `holds` when this instance holds the lease.
+fn writer_lease_unavailable_message(
+    subject: &str,
+    holds: bool,
+    cause: &dyn std::fmt::Display,
+) -> String {
+    if holds {
+        format!(
+            "{subject} could not renew its writer lease in the state location, so this instance stops writing once the lease lapses, and another instance may take over. {CHECK_THE_STATE_LOCATION} Cause: {cause}"
+        )
+    } else {
+        format!(
+            "{subject} could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops. {CHECK_THE_STATE_LOCATION} Cause: {cause}"
+        )
+    }
+}
+
+/// Why `subject` stops writing at its lease's deadline: the renewal in flight
+/// for `in_flight`, if any, has not landed.
+fn late_renewal_message(subject: &str, in_flight: Option<std::time::Duration>) -> String {
+    let waited = in_flight.map_or_else(String::new, |in_flight| {
+        format!(" after the renewal waited {in_flight:.1?} on the state location")
+    });
+    format!(
+        "{subject} could not renew its writer lease before it could lapse{waited}, so this instance stops writing until a renewal lands. {CHECK_THE_STATE_LOCATION}"
+    )
+}
+
+/// Why `subject` writes again: its lease renewed `late` past the deadline
+/// still naming this instance.
+fn resumed_after_late_renewal_message(subject: &str, late: Option<std::time::Duration>) -> String {
+    let late = late.map_or_else(String::new, |late| format!(" {late:.1?}"));
+    format!(
+        "{subject} writes again: its writer lease renewed{late} after it could have lapsed, and no other instance took the lease meanwhile."
+    )
 }
 
 /// What reading the lease found.
@@ -744,6 +834,7 @@ impl UnitLease {
         // writes early on a suspend-inclusive clock to cover clock rate
         // differences; a failed clock read closes them until the next renewal.
         let started_boot_ns = crate::boot_clock::now_ns();
+        let previous_version = self.lease.last_seen_version();
         let role = self
             .lease
             .acquire(
@@ -753,13 +844,12 @@ impl UnitLease {
                 |previous| self.next_generation(previous, also),
             )
             .await
-            .map_err(|error| CatalogError::InvalidOperation {
-                message: format!(
-                    "{} could not read or write its writer lease:",
-                    self.subject()
-                ),
+            .map_err(|error| CatalogError::WriterLeaseUnavailable {
+                message: writer_lease_unavailable_on_open_message(&self.subject(), &error),
                 source: Box::new(error),
             })?;
+        self.lease_unavailable.store(false, Ordering::Release);
+        self.log_duplicate_identity(&role, previous_version.as_ref());
         let valid_until_boot_ns = started_boot_ns.map_or(0, |started| {
             holder_deadline_boot_ns(started, self.lease.duration())
         });
@@ -815,6 +905,30 @@ impl UnitLease {
             fresh,
             valid_until_boot_ns,
         })
+    }
+
+    /// Log, once, that another running process uses this instance's identity:
+    /// a live lease under our identity that another process renewed since we
+    /// last read it. A restart (for example a restarted pod, whose new process
+    /// has a new process ID) takes its previous run's lease over at its first
+    /// sight of it and logs nothing; the previous run, if it still runs, is
+    /// the process that finds the lease changed under it and logs.
+    fn log_duplicate_identity(&self, role: &Role, previous: Option<&UpdateVersion>) {
+        if let Role::Standby { holder, .. } = role
+            && holder.as_deref() == Some(self.lease.holder().identity())
+            && previous.is_some()
+            && previous != self.lease.last_seen_version().as_ref()
+            && let Some(units) = self.units.upgrade()
+            && !units.logged_duplicate.swap(true, Ordering::AcqRel)
+        {
+            tracing::error!(
+                "{}",
+                util::instance_id::duplicate_instance_message(
+                    self.lease.holder().identity(),
+                    units.location.as_ref(),
+                )
+            );
+        }
     }
 
     /// Move the lease this process holds to a generation above every member
@@ -897,7 +1011,7 @@ impl UnitLease {
         self.member_leases
             .lock()
             .entry(prefix.to_string())
-            .or_insert_with(|| Lease::new(self.lease.holder().clone(), self.lease.duration()))
+            .or_insert_with(|| self.lease.new_like())
             .clone()
     }
 
@@ -1092,6 +1206,34 @@ impl UnitLease {
         }
     }
 
+    /// Wait, at most one lease duration, for member `domain`'s data writes to
+    /// open, when this process took it over as the writer of a unit that
+    /// waits only for its other members to open (a dataset loading beside
+    /// it). A table opened before then is served as a replica and replaced
+    /// once the unit completes, so the dataset would be loaded twice although
+    /// its writer never changed. Returns at once for a member another
+    /// instance writes, or whose writes are open.
+    pub(super) async fn settle(&self, domain: &Domain) {
+        let alone = self.expected.lock().len() < 2;
+        if alone
+            || *domain.data_writes.watch().borrow()
+            || domain.writer_generation().await.is_none()
+        {
+            return;
+        }
+        let mut writes = domain.data_writes.watch();
+        if tokio::time::timeout(self.lease.duration(), writes.wait_for(|open| *open))
+            .await
+            .is_err()
+        {
+            tracing::debug!(
+                "{} has not opened every dataset it holds yet, so {} opens as a replica and is replaced once they open",
+                self.subject(),
+                super::subject(&domain.name)
+            );
+        }
+    }
+
     /// Record member `domain`, just opened, and open every member's data
     /// writes once all are written by this process.
     pub(super) async fn join(self: &Arc<Self>, domain: &Arc<Domain>) {
@@ -1112,19 +1254,21 @@ impl UnitLease {
         }
     }
 
-    /// Close every member's data writes the moment the lease could lapse
+    /// Suspend every member's data writes the moment the lease could lapse
     /// unless it was renewed before, however long a renewal in flight takes
     /// (the location may not answer at all). Each member's writes already
-    /// refuse past that deadline by themselves; closing them also tells the
-    /// runtime, which stops the members' change streams so the instance taking
-    /// over finds the source's consumer free.
+    /// refuse past that deadline by themselves. Only a suspension that lasts
+    /// another lease duration tells the runtime, which stops the members'
+    /// change streams so the instance taking over finds the source's consumer
+    /// free: a renewal that lands before then proves no other instance wrote.
     fn close_writes_at_deadline(self: &Arc<Self>) {
-        let unit = Arc::downgrade(self);
+        let weak = Arc::downgrade(self);
         let every = self.renew_every();
+        let grace_ns = u64::try_from(self.lease.duration().as_nanos()).unwrap_or(u64::MAX);
         tokio::spawn(async move {
             loop {
                 let deadline = {
-                    let Some(unit) = unit.upgrade() else {
+                    let Some(unit) = weak.upgrade() else {
                         break;
                     };
                     if unit.members().is_empty() {
@@ -1146,7 +1290,7 @@ impl UnitLease {
                     tokio::time::sleep(remaining.min(every)).await;
                     continue;
                 }
-                let Some(unit) = unit.upgrade() else {
+                let Some(unit) = weak.upgrade() else {
                     break;
                 };
                 // Renewed meanwhile: the deadline moved on.
@@ -1161,14 +1305,50 @@ impl UnitLease {
                 // instance took the lease meanwhile, so the writes resume
                 // under the same generation. One that finds another holder
                 // steps every member down.
+                let mut suspended = false;
                 for member in unit.members() {
-                    member.data_writes.suspend();
+                    suspended |= member.data_writes.suspend();
                 }
-                // The failed renewals are already logged, each with its cause.
-                tracing::debug!(
-                    "{} could not renew its writer lease before it could lapse; it stops writing until it renews",
-                    unit.subject()
-                );
+                // Already suspended, or closed by a step-down: this lapse is
+                // logged and timed by the suspension that began it.
+                if !suspended {
+                    continue;
+                }
+                *unit.lapsed_at_boot_ns.lock() = Some(deadline);
+                let in_flight = (*unit.renewal_started_boot_ns.lock())
+                    .zip(crate::boot_clock::now_ns())
+                    .map(|(started, now)| {
+                        std::time::Duration::from_nanos(now.saturating_sub(started))
+                    });
+                tracing::warn!("{}", late_renewal_message(&unit.subject(), in_flight));
+                drop(unit);
+                let publish_at = deadline.saturating_add(grace_ns);
+                loop {
+                    let Some(unit) = weak.upgrade() else {
+                        return;
+                    };
+                    let members = unit.members();
+                    // Resumed by a renewal, or closed by a step-down, which
+                    // tells the runtime by itself.
+                    if !members
+                        .iter()
+                        .any(|member| member.data_writes.is_suspended())
+                    {
+                        break;
+                    }
+                    // A clock that cannot be read counts as past it.
+                    let remaining =
+                        crate::boot_clock::now_ns().map_or(0, |now| publish_at.saturating_sub(now));
+                    if remaining == 0 {
+                        for member in &members {
+                            member.data_writes.publish_suspension();
+                        }
+                        break;
+                    }
+                    drop(members);
+                    drop(unit);
+                    tokio::time::sleep(std::time::Duration::from_nanos(remaining).min(every)).await;
+                }
             }
         });
     }
@@ -1248,8 +1428,9 @@ impl UnitLease {
         let unit = Arc::downgrade(self);
         let every = self.renew_every();
         tokio::spawn(async move {
+            let mut wait = every;
             loop {
-                tokio::time::sleep(every).await;
+                tokio::time::sleep(wait).await;
                 let Some(unit) = unit.upgrade() else {
                     break;
                 };
@@ -1259,26 +1440,48 @@ impl UnitLease {
                 if unit.members().is_empty() {
                     break;
                 }
-                unit.keep().await;
+                wait = if unit.keep().await {
+                    std::time::Duration::ZERO
+                } else {
+                    every
+                };
             }
         });
     }
 
-    /// One renewal: see [`Self::keep_while_open`].
-    pub(super) async fn keep(self: &Arc<Self>) {
+    /// One renewal: see [`Self::keep_while_open`]. Returns whether to renew
+    /// again at once, because the lease it holds lapses within a period.
+    pub(super) async fn keep(self: &Arc<Self>) -> bool {
         let mut held = self.held.lock().await;
         if self.units.upgrade().is_none_or(|units| units.closing()) || self.declined() {
-            return;
+            return false;
         }
-        let found = match self.find(&mut held, None).await {
+        let holds = held.generation != 0;
+        *self.renewal_started_boot_ns.lock() = crate::boot_clock::now_ns();
+        let found = self.find(&mut held, None).await;
+        *self.renewal_started_boot_ns.lock() = None;
+        let found = match found {
             Ok(found) => found,
             Err(error) => {
                 // Each member's writes close at the lease's deadline by
                 // themselves, so a writer that cannot renew sends no data
                 // write once another instance could take over; its commits
-                // are fenced by the head.
-                tracing::warn!("{error}");
-                return;
+                // are fenced by the head. A replica's failure stops nothing
+                // it does now, so it is logged once until the lease reads
+                // again; a holder's every failure brings the lapse closer.
+                let message = match &error {
+                    CatalogError::WriterLeaseUnavailable { source, .. } => {
+                        writer_lease_unavailable_message(&self.subject(), holds, source)
+                    }
+                    other => other.to_string(),
+                };
+                let repeated = !holds && self.lease_unavailable.swap(true, Ordering::AcqRel);
+                if repeated {
+                    tracing::debug!("{message}");
+                } else {
+                    tracing::warn!("{message}");
+                }
+                return false;
             }
         };
         // Declined while the request was in flight: hand back what it acquired
@@ -1287,7 +1490,7 @@ impl UnitLease {
             if matches!(found, Found::Holder { .. }) {
                 self.decline_held(&mut held).await;
             }
-            return;
+            return false;
         }
         match found {
             Found::Standby { holder } => {
@@ -1305,12 +1508,20 @@ impl UnitLease {
                         tracing::debug!("{error}");
                     }
                 }
+                false
             }
             Found::Holder {
                 generation,
                 fresh,
                 valid_until_boot_ns,
             } => {
+                // A renewal that landed late leaves less than a period, or
+                // nothing, before its own deadline: renew again at once rather
+                // than let the lease lapse a second time.
+                let now = crate::boot_clock::now_ns();
+                let every_ns = u64::try_from(self.renew_every().as_nanos()).unwrap_or(u64::MAX);
+                let mut renew_again =
+                    now.is_some_and(|now| valid_until_boot_ns.saturating_sub(now) < every_ns);
                 *self.holder.lock() = Some(self.identity().to_string());
                 match self.take_member_leases().await {
                     Ok(None) => {
@@ -1343,11 +1554,11 @@ impl UnitLease {
                             );
                         }
                         self.answer_handoff_request().await;
-                        return;
+                        return false;
                     }
                     Err(error) => {
                         tracing::warn!("{error}");
-                        return;
+                        return false;
                     }
                 }
                 if !fresh && self.written_at(generation).await {
@@ -1360,11 +1571,37 @@ impl UnitLease {
                     // A unit that still lacks members keeps its writes closed,
                     // and still answers handoff requests.
                     if self.complete(generation).await {
-                        self.open_writes(Some(valid_until_boot_ns));
+                        let suspended = self
+                            .members()
+                            .iter()
+                            .any(|member| member.data_writes.is_suspended());
+                        // Read again: the store requests since the renewal
+                        // landed may have taken it past its deadline.
+                        let lapsed = crate::boot_clock::now_ns()
+                            .is_none_or(|now| now >= valid_until_boot_ns);
+                        if suspended && lapsed {
+                            // Writes stay suspended until the renewal made at
+                            // once lands.
+                            *self.deadline.lock() = None;
+                            renew_again |= crate::boot_clock::now_ns().is_some();
+                        } else {
+                            self.open_writes(Some(valid_until_boot_ns));
+                            if suspended {
+                                let late = (*self.lapsed_at_boot_ns.lock())
+                                    .zip(crate::boot_clock::now_ns())
+                                    .map(|(lapsed, now)| {
+                                        std::time::Duration::from_nanos(now.saturating_sub(lapsed))
+                                    });
+                                tracing::info!(
+                                    "{}",
+                                    resumed_after_late_renewal_message(&self.subject(), late)
+                                );
+                            }
+                        }
                     }
                     drop(held);
                     self.answer_handoff_request().await;
-                    return;
+                    return renew_again;
                 }
                 // Some member is not written at this generation (a failed
                 // takeover, a member that opened as a replica, a commit whose
@@ -1375,10 +1612,10 @@ impl UnitLease {
                 } else {
                     match self.advance(&mut held, None).await {
                         Ok(Some(generation)) => generation,
-                        Ok(None) => return,
+                        Ok(None) => return false,
                         Err(error) => {
                             tracing::warn!("{error}");
-                            return;
+                            return false;
                         }
                     }
                 };
@@ -1403,6 +1640,7 @@ impl UnitLease {
                 if self.complete(generation).await {
                     self.open_writes(Some(valid_until_boot_ns));
                 }
+                renew_again
             }
         }
     }
@@ -1560,6 +1798,32 @@ fn holder_deadline_boot_ns(started_boot_ns: u64, duration: std::time::Duration) 
 mod tests {
     use super::HandoffRequest;
 
+    /// A failure to reach the writer lease says what this instance cannot do meanwhile, by
+    /// whether it holds the lease, without calling it an invalid operation.
+    #[test]
+    fn writer_lease_unavailable_message_says_what_stops() {
+        let cause = "Failed to read the lease at writer.json: Generic S3 error: connection refused";
+        let check = "Check that `runtime.state.location` is reachable with the credentials in `runtime.state.params`. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate";
+        assert_eq!(
+            super::writer_lease_unavailable_message("Dataset 'orders' (cayenne)", true, &cause),
+            format!(
+                "Dataset 'orders' (cayenne) could not renew its writer lease in the state location, so this instance stops writing once the lease lapses, and another instance may take over. {check} Cause: {cause}"
+            )
+        );
+        assert_eq!(
+            super::writer_lease_unavailable_message("Dataset 'orders' (cayenne)", false, &cause),
+            format!(
+                "Dataset 'orders' (cayenne) could not read its writer lease in the state location, so this instance cannot take over writing if the instance that writes stops. {check} Cause: {cause}"
+            )
+        );
+        assert_eq!(
+            super::writer_lease_unavailable_on_open_message("Dataset 'orders' (cayenne)", &cause),
+            format!(
+                "Dataset 'orders' (cayenne) could not read or write its writer lease in the state location, so it cannot load. {check} Cause: {cause}"
+            )
+        );
+    }
+
     #[test]
     fn lease_holder_deadline_includes_rate_margin() {
         assert_eq!(
@@ -1608,6 +1872,7 @@ mod tests {
     mod instances {
         use super::super::super::{Access, Domain, LeaseSettings, NativeCatalogConfig, WriteUnits};
         use super::super::{HandoffRequest, Units, request_path};
+        use super::{Captured, capture_logs};
         use object_store::{ObjectStore, ObjectStoreExt, PutPayload, memory::InMemory, path::Path};
         use std::sync::Arc;
 
@@ -1618,6 +1883,7 @@ mod tests {
                 access: Access::Leased(LeaseSettings {
                     duration: LEASE,
                     identity: Some(identity),
+                    process: None,
                 }),
                 ..NativeCatalogConfig::default()
             }
@@ -1634,8 +1900,10 @@ mod tests {
                 LeaseSettings {
                     duration: LEASE,
                     identity: Some(identity),
+                    process: None,
                 },
                 groups,
+                Arc::from("s3://bucket/state"),
             )
         }
 
@@ -2206,6 +2474,7 @@ mod tests {
                 access: Access::Leased(LeaseSettings {
                     duration: SHORT,
                     identity: Some(identity),
+                    process: None,
                 }),
                 ..NativeCatalogConfig::default()
             };
@@ -2218,8 +2487,10 @@ mod tests {
                     LeaseSettings {
                         duration: SHORT,
                         identity: Some(identity),
+                        process: None,
                     },
                     groups.clone(),
+                    Arc::from("s3://bucket/state"),
                 )
             };
             let open_as =
@@ -2286,5 +2557,172 @@ mod tests {
             );
             let _ = y;
         }
+
+        /// The error lines `logs` holds that name a duplicate identity.
+        fn duplicate_errors(logs: &Captured) -> Vec<String> {
+            logs.text()
+                .lines()
+                .filter(|line| line.contains("Another running instance uses SPICE_INSTANCE_ID"))
+                .map(str::to_string)
+                .collect()
+        }
+
+        /// The leases of one instance identity, as seen by the OS process `process`.
+        fn units_of_process(
+            store: &Arc<dyn ObjectStore>,
+            identity: &'static str,
+            process: &'static str,
+        ) -> Arc<Units> {
+            Units::new(
+                Arc::clone(store),
+                Path::from("leases"),
+                LeaseSettings {
+                    duration: LEASE,
+                    identity: Some(identity),
+                    process: Some(process),
+                },
+                WriteUnits::default(),
+                Arc::from("s3://bucket/state"),
+            )
+        }
+
+        /// A second live process of one identity takes the unit over once, at
+        /// its first sight of the lease, under a new generation that fences
+        /// the first; the first then stands by and logs one error, however
+        /// many times either renews after, and neither takes it back.
+        /// Process names are unique in the test binary, as first sights are
+        /// per process.
+        #[tokio::test]
+        async fn another_process_renewing_our_identity_logs_exactly_one_error() {
+            let (logs, _guard) = capture_logs();
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let first = units_of_process(&store, "x", "duplicate-test-p1");
+            let second = units_of_process(&store, "x", "duplicate-test-p2");
+            let holder = open(&store, &first, "x", "a", true).await;
+            keep(&holder).await;
+            let first_generation = holder.writer_generation().await;
+            assert!(first_generation.is_some(), "the first process writes");
+            let newcomer = open(&store, &second, "x", "a", false).await;
+            assert!(
+                newcomer.data_writes.allows(),
+                "the second process takes the unit over at its first sight"
+            );
+            let taken_at = newcomer.writer_generation().await;
+            assert!(
+                taken_at > first_generation,
+                "the takeover raises the generation: {taken_at:?} after {first_generation:?}"
+            );
+            assert_eq!(
+                head(&store, "a").await,
+                taken_at,
+                "the head is taken over at the new generation, which fences the first process"
+            );
+            for _ in 0..3 {
+                keep(&holder).await;
+                keep(&newcomer).await;
+                assert!(!holder.data_writes.allows(), "the first process stands by");
+                assert_eq!(holder.writer_generation().await, None);
+                assert_eq!(newcomer.writer_generation().await, taken_at);
+            }
+            let errors = duplicate_errors(&logs);
+            assert_eq!(errors.len(), 1, "one error per process, got {errors:?}");
+            assert!(
+                errors[0].contains("'x'") && errors[0].contains("'s3://bucket/state'"),
+                "{}",
+                errors[0]
+            );
+            assert!(
+                errors[0].contains("ERROR"),
+                "a duplicate identity is an error: {}",
+                errors[0]
+            );
+        }
+
+        /// A restart takes the unit its previous run left over at once,
+        /// without waiting for the lease to lapse, keeps it, and logs no
+        /// error: the previous run is no duplicate (#17298). Process names are
+        /// unique in the test binary, as first sights are per process.
+        #[tokio::test]
+        async fn a_restart_takes_its_previous_runs_unit_over_at_once_and_logs_no_error() {
+            let (logs, _guard) = capture_logs();
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let previous = units_of_process(&store, "x", "restart-test-p1");
+            let holder = open(&store, &previous, "x", "a", true).await;
+            keep(&holder).await;
+            let previous_generation = holder.writer_generation().await;
+            // The previous run stops renewing: its units go away with it.
+            let restarted = units_of_process(&store, "x", "restart-test-p2");
+            let writer = open(&store, &restarted, "x", "a", false).await;
+            assert!(writer.data_writes.allows(), "the restart writes at once");
+            let taken_at = writer.writer_generation().await;
+            assert!(
+                taken_at > previous_generation,
+                "the takeover raises the generation: {taken_at:?} after {previous_generation:?}"
+            );
+            for tick in 1..=5 {
+                keep(&writer).await;
+                assert_eq!(writer.writer_generation().await, taken_at, "renewal {tick}");
+            }
+            assert_eq!(
+                duplicate_errors(&logs),
+                Vec::<String>::new(),
+                "a lease nobody renews is a previous run, not a duplicate"
+            );
+            let _ = holder;
+        }
+    }
+
+    /// Everything the subscriber of [`capture_logs`] formatted.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Captured {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log buffer")).into_owned()
+        }
+    }
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Capture this thread's logs, until the guard drops: a `#[tokio::test]`
+    /// runs everything on this thread.
+    fn capture_logs() -> (
+        Captured,
+        (tracing::subscriber::DefaultGuard, tracing::Dispatch),
+    ) {
+        let logs = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        // tracing-core's single-dispatcher callsite cache consults the
+        // registering thread's default subscriber. Another test can register the
+        // duplicate-identity event without this subscriber; a second dispatcher
+        // makes its interest depend on all registered subscribers instead.
+        let callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+        (
+            logs,
+            (
+                tracing::subscriber::set_default(subscriber),
+                callsite_dispatch,
+            ),
+        )
     }
 }
