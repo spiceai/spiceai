@@ -123,7 +123,6 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     async fn stage_batch(
         &self,
         data: SendableRecordBatchStream,
-        target_partitions: usize,
         slice: &str,
         number: u64,
     ) -> Result<Vec<u8>, BoxError>;

@@ -89,7 +89,6 @@ impl AcceleratedStore for CayenneStore {
     async fn stage_batch(
         &self,
         data: SendableRecordBatchStream,
-        target_partitions: usize,
         slice: &str,
         number: u64,
     ) -> Result<Vec<u8>, BoxError> {
@@ -97,7 +96,6 @@ impl AcceleratedStore for CayenneStore {
             .0
             .stage_append_files(
                 data,
-                target_partitions,
                 cayenne::provider::StagedBatchId {
                     slice: slice.to_string(),
                     number,

@@ -350,7 +350,6 @@ async fn stage_as(
     provider
         .stage_append_files(
             stream,
-            1,
             StagedBatchId {
                 slice: slice.to_string(),
                 number,
@@ -811,7 +810,6 @@ async fn a_keyed_table_refuses_to_stage() {
     let error = provider
         .stage_append_files(
             stream,
-            1,
             StagedBatchId {
                 slice: "keyed".to_string(),
                 number: 1,
@@ -3659,13 +3657,89 @@ async fn a_staged_write_holds_no_encode_permit_while_its_file_uploads() {
     );
 }
 
-/// A small staged write asks the encode budget for the shards its size needs,
-/// one, not the table's whole write concurrency. Asking for 4 of a budget
-/// another writer holds 3 of, it waited out `DELTA_FULL_WIDTH_WAIT` for its
-/// full width before taking the one permit free, and on a budget of 7 only one
-/// such write could run at a time.
+/// A staged batch is one encode stream, so one file, however large it is
+/// next to the encode shard unit and however many encoders the table's writes
+/// may use: the stager runs its batches side by side, and a batch split across
+/// encoders would give compaction more, smaller files to merge (four per batch
+/// under the default write concurrency).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_small_staged_write_asks_for_one_encode_shard() {
+async fn a_staged_batch_is_one_encode_stream_and_one_file() {
+    let ctx = SessionContext::new();
+    // The write concurrency a table's tuning sets (4 in a default deployment),
+    // which a staged write ignores: it encodes on the one stream it is given.
+    let fixture = Fixture::with_config(
+        "staged_batch_one_file",
+        &ctx,
+        VortexConfig {
+            write_concurrency: Some(4),
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        fixture.provider.snapshot_write_concurrency(1),
+        4,
+        "premise: the table's writes fan out to 4 encode shards at one target partition"
+    );
+
+    // 2.5 million rows of two `Int64`s in 10 record batches, as a staged batch
+    // carries one per export: 40 MB in memory, more than two encode shard units
+    // (16 MiB at the default target file size). A sized write deals the record
+    // batches out to its encoders, so it would write a file per encoder.
+    let count: i64 = 2_500_000;
+    let ids: Vec<i64> = (0..count).collect();
+    let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+    let chunk = ids.len() / 10;
+    let batches: Vec<RecordBatch> = ids
+        .chunks(chunk)
+        .zip(values.chunks(chunk))
+        .map(|(ids, values)| id_value_batch(schema(), ids, values))
+        .collect();
+    assert_eq!(batches.len(), 10, "premise: ten record batches");
+    assert!(
+        batches
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum::<usize>()
+            > 2 * 16 * 1024 * 1024,
+        "premise: the batch is more than two encode shard units"
+    );
+    let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        schema(),
+        futures::stream::iter(batches.into_iter().map(Ok)),
+    ));
+    let staged = fixture
+        .provider
+        .stage_append_files(
+            stream,
+            StagedBatchId {
+                slice: "large".to_string(),
+                number: 1,
+            },
+        )
+        .await
+        .expect("stage the batch");
+
+    assert_eq!(
+        names(&staged).len(),
+        1,
+        "the batch is one file: {:?}",
+        names(&staged)
+    );
+    fixture.commit(staged).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
+        rows_of(ids),
+    );
+}
+
+/// A staged write asks the encode budget for its one encoder's permit, not
+/// the table's whole write concurrency. Asking for 4 of a budget another
+/// writer holds 3 of, it would wait out `DELTA_FULL_WIDTH_WAIT` for its full
+/// width before taking the one permit free, and on a budget of 7 only one such
+/// write could run at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_write_asks_for_one_encode_permit() {
     // Dropped after `_installed`, which removes the budget first.
     let _serialized = crate::provider::write_budget::GLOBAL_ENCODE_BUDGET_TEST_LOCK
         .lock()
@@ -3699,7 +3773,6 @@ async fn a_small_staged_write_asks_for_one_encode_shard() {
         .provider
         .stage_append_files(
             stream,
-            4,
             StagedBatchId {
                 slice: "small".to_string(),
                 number: 1,
@@ -3710,20 +3783,11 @@ async fn a_small_staged_write_asks_for_one_encode_shard() {
     let elapsed = start.elapsed();
     drop(held);
 
-    assert_eq!(
-        unpack_write_shape(
-            fixture
-                .provider
-                .last_write_shape
-                .load(std::sync::atomic::Ordering::Relaxed)
-        ),
-        (1, WriteShapeDecision::SizeBounded),
-        "the write is sized by its bytes, to one shard"
-    );
     assert!(
         elapsed < crate::provider::write_budget::DELTA_FULL_WIDTH_WAIT,
         "the write waited {elapsed:?} for permits it did not need"
     );
+    assert_eq!(names(&batch).len(), 1, "one file: {:?}", names(&batch));
     fixture.commit(batch).await;
     assert_eq!(
         collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
@@ -4596,7 +4660,6 @@ async fn a_cancelled_stage_leaves_no_write_behind() {
     ));
     let stage = provider.stage_append_files(
         stream,
-        1,
         StagedBatchId {
             slice: "s".to_string(),
             number: 1,
@@ -4622,7 +4685,6 @@ async fn a_cancelled_stage_leaves_no_write_behind() {
     provider
         .stage_append_files(
             stream,
-            1,
             StagedBatchId {
                 slice: "s".to_string(),
                 number: 1,

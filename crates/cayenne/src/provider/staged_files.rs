@@ -139,7 +139,7 @@ use snafu::ensure;
 
 use super::column_stats::ColumnStatsAccumulator;
 use super::delta_encoding::WritePolicy;
-use super::table::{CayenneTableProvider, record_cayenne_write_phase};
+use super::table::{CayenneTableProvider, EncodeFanOut, record_cayenne_write_phase};
 use super::uncommitted_files::UncommittedFiles;
 use super::{
     Error, Result, StagedAppendUnsupportedSnafu, StagedBatchConflictSnafu,
@@ -877,7 +877,10 @@ impl CayenneTableProvider {
     /// [`Self::commit_staged_files`] to commit. Nothing is visible until then.
     ///
     /// Takes no lock and draws no sequence, so any number of batches stage at
-    /// once. `target_partitions` caps the files written in parallel. `id`
+    /// once. Each batch is one encode stream, and so one file unless it holds
+    /// more than the table's target file size: the stager runs its batches
+    /// side by side, so splitting each across encoders would only make its
+    /// files smaller and more of them, each one for compaction to merge. `id`
     /// names the batch for its exactly-once commit.
     ///
     /// # Errors
@@ -890,7 +893,6 @@ impl CayenneTableProvider {
     pub async fn stage_append_files(
         &self,
         data: SendableRecordBatchStream,
-        target_partitions: usize,
         id: StagedBatchId,
     ) -> Result<StagedBatch> {
         self.ensure_stages_files()?;
@@ -921,9 +923,12 @@ impl CayenneTableProvider {
                 data,
                 self.target_file_size_bytes(),
                 &write_key,
-                target_partitions.max(1),
+                1,
                 None,
-                WritePolicy::DELTA,
+                WritePolicy {
+                    fan_out: EncodeFanOut::PerCaller,
+                    ..WritePolicy::DELTA
+                },
             )
             .await;
         let (rows, _, stats) = match written {
