@@ -485,15 +485,30 @@ jobs:
       # would write the output the next branch's sign-off trusts.
       - name: Choose the build cache
         if: inputs.build_cache != 'cold' && needs.resolve.outputs.is_fork != 'true'
+        # The helper needs Python 3.11+ (tomllib), and bare `python3` is not
+        # the same interpreter on every run of this pool (see the Makefile's
+        # PYTHON). With none new enough, the run builds cold.
         run: |
           set -euo pipefail
-          echo "SIGNOFF_WARM_ROOT=$(dirname "$RUNNER_WORKSPACE")/_signoff-warm-target" >> "$GITHUB_ENV"
+          for p in python3.14 python3.13 python3.12 python3.11 python3; do
+            command -v "$p" >/dev/null 2>&1 || continue
+            if "$p" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+              {
+                echo "SIGNOFF_WARM_PYTHON=$(command -v "$p")"
+                echo "SIGNOFF_WARM_ROOT=$(dirname "$RUNNER_WORKSPACE")/_signoff-warm-target"
+              } >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "::warning::No Python 3.11+ on this runner, so this sign-off builds from an empty target/"
 
       # Before the preflight below, which would otherwise count the kept output
       # against this run and fail it on disk.
       - name: Make room for the build
         if: env.SIGNOFF_WARM_ROOT != ''
-        run: python3 .trusted-ci/signoff_warm_target.py make-room --root "$SIGNOFF_WARM_ROOT" --min-free-gib 35
+        run: |
+          "$SIGNOFF_WARM_PYTHON" .trusted-ci/signoff_warm_target.py make-room --root "$SIGNOFF_WARM_ROOT" --min-free-gib 35 \
+            || echo "::warning::Could not check the room the kept build output leaves; the preflight below still checks the volume"
 
       - name: Check the work volume before setting up the toolchain
         run: .trusted-ci/signoff preflight-disk
@@ -543,7 +558,12 @@ jobs:
       - name: Reuse the build output the last sign-off kept
         id: warm_prepare
         if: env.SIGNOFF_WARM_ROOT != ''
-        run: python3 .trusted-ci/signoff_warm_target.py prepare --root "$SIGNOFF_WARM_ROOT" --checkout . --run "${{ github.run_id }}-${{ github.run_attempt }}"
+        # The helper turns its own failures into a cold build; `||` covers one
+        # it cannot reach (the interpreter dying), which links nothing.
+        run: |
+          "$SIGNOFF_WARM_PYTHON" .trusted-ci/signoff_warm_target.py prepare --root "$SIGNOFF_WARM_ROOT" --checkout . \
+            --run "${{ github.run_id }}-${{ github.run_attempt }}" \
+            || echo "::warning::Could not reuse the kept build output; building from an empty target/"
 
       - name: Sign off
         id: sign_off
@@ -621,14 +641,16 @@ jobs:
 
       # `always()`: a cancelled or failed run must unlink the checkout's
       # `target` too, or the next job in this checkout would build into the
-      # kept output. Only when prepare finished: a run cancelled inside it
-      # leaves its `open` marker, and the next sign-off clears the output.
+      # kept output. A run whose prepare did not finish only unlinks, and
+      # leaves its `open` marker, so the next sign-off clears the output.
       - name: Keep the build output for the next sign-off
-        if: always() && steps.warm_prepare.outcome == 'success'
+        if: always() && env.SIGNOFF_WARM_ROOT != ''
         run: |
-          python3 .trusted-ci/signoff_warm_target.py finish --root "$SIGNOFF_WARM_ROOT" --checkout . \
+          "$SIGNOFF_WARM_PYTHON" .trusted-ci/signoff_warm_target.py finish --root "$SIGNOFF_WARM_ROOT" --checkout . \
             --run "${{ github.run_id }}-${{ github.run_attempt }}" \
-            --outcome "${{ steps.sign_off.outcome == 'success' && 'pass' || 'fail' }}"
+            --prepared "${{ steps.warm_prepare.outcome == 'success' && 'yes' || 'no' }}" \
+            --outcome "${{ steps.sign_off.outcome == 'success' && 'pass' || 'fail' }}" \
+            || { rm -f target; echo "::warning::Could not tidy the kept build output; the next sign-off clears it"; }
 
       - name: Show sccache stats
         if: always() && (env.SCCACHE_SETUP == 'true')

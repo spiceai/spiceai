@@ -38,14 +38,20 @@ cat >"$stub/gh" <<'STUB'
 # Answers from $FX/<name>.json; applies --jq with the real jq.
 set -uo pipefail
 printf '%s\n' "$*" >>"$FX/calls"
-jqf=""
+jqf="" status="" limit=""
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
   [[ "${args[$i]}" == "--jq" ]] && jqf="${args[$((i + 1))]}"
+  [[ "${args[$i]}" == "--status" ]] && status="${args[$((i + 1))]}"
+  [[ "${args[$i]}" == "--limit" ]] && limit="${args[$((i + 1))]}"
 done
-answer() {  # answer FIXTURE
+answer() {  # answer FIXTURE, filtered by --status as gh filters a run list
   [[ -f "$FX/$1.json" ]] || { echo "gh: HTTP 404 ($1)" >&2; exit 1; }
-  if [[ -n "$jqf" ]]; then jq -r "$jqf" "$FX/$1.json"; else cat "$FX/$1.json"; fi
+  local data
+  data=$(cat "$FX/$1.json")
+  [[ -z "$status" ]] || data=$(jq --arg s "$status" '[.[] | select(.status == $s)]' <<<"$data")
+  [[ -z "$limit" ]] || data=$(jq --argjson n "$limit" '.[:$n]' <<<"$data")
+  if [[ -n "$jqf" ]]; then jq -r "$jqf" <<<"$data"; else printf '%s\n' "$data"; fi
 }
 case "$1 ${2:-}" in
   "auth "*) exit 0 ;;
@@ -55,6 +61,7 @@ case "$1 ${2:-}" in
     [[ -f "$FX/no-url" ]] || echo "https://github.com/spiceai/spiceai/actions/runs/777" ;;
   "run list") if [[ -f "$FX/dispatches" && -f "$FX/runs-after.json" ]]; then answer runs-after; else answer runs; fi ;;
   "api repos/spiceai/spiceai/git/ref/heads/"*) answer ref ;;
+  "api repos/spiceai/spiceai/pulls?"*) answer branch-prs ;;
   "run view") answer "run-$3" ;;
   "api repos/spiceai/spiceai/commits/"*)
     path="${2#repos/spiceai/spiceai/commits/}"
@@ -84,12 +91,12 @@ other_sha=1111111111111111111111111111111111111111
 pushed() { printf '{"object":{"sha":"%s"}}\n' "$1" >"$fx/ref.json"; printf '{"sha":"2222222222222222222222222222222222222222"}\n' >"$fx/branch.json"; }
 runs() { printf '%s\n' "${1:-[]}" >"$fx/runs.json"; }
 status() { printf '{"statuses":[{"context":"signoff","state":"%s","description":"%s"}]}\n' "$1" "${2:-}" >"$fx/status.json"; }
-after() { printf '{"statuses":[{"context":"signoff","state":"%s","description":"%s"}]}\n' "$1" "${2:-}" >"$fx/status-after.json"; }
+after() { printf '{"statuses":[{"context":"signoff","state":"%s","description":"%s","updated_at":"%s"}]}\n' "$1" "${2:-}" "${3:-2026-12-14T02:00:00Z}" >"$fx/status-after.json"; }
 nostatus() { echo '{"statuses":[]}' >"$fx/status.json"; }
 pulls() { echo "${1:-[]}" >"$fx/pulls.json"; }
 checks() { printf '{"check_runs":[{"id":10,"status":"%s","conclusion":%s,"started_at":"2026-12-14T00:00:00Z","html_url":"https://x/attestation"}]}\n' "$1" "$2" >"$fx/checks.json"; }
-run_view() { printf '{"status":"completed","conclusion":"%s","jobs":[]}\n' "$1" >"$fx/run-${2:-777}.json"; }
-reset() { rm -f "$fx"/*; pushed "$local_sha"; runs; nostatus; pulls; }
+run_view() { printf '{"status":"completed","conclusion":"%s","createdAt":"2026-12-14T01:00:00Z","jobs":[]}\n' "$1" >"$fx/run-${2:-777}.json"; }
+reset() { rm -f "$fx"/*; pushed "$local_sha"; runs; nostatus; pulls; echo '[]' >"$fx/branch-prs.json"; }
 dispatches() { [[ -f "$fx/dispatches" ]] && wc -l <"$fx/dispatches" | tr -d ' ' || echo 0; }
 run_subject() { out=$("$subject" remote "$@" 2>&1); rc=$?; }
 
@@ -133,6 +140,29 @@ if (( rc1 != 0 )) && [[ "$d1" == 0 ]] && (( rc == 0 )) && [[ "$(dispatches)" == 
   pass_test "refused, then --replace dispatched"
 else fail_test "rc1=$rc1 d1=$d1 rc=$rc dispatches=$(dispatches) out=$out"; fi
 
+echo "## a run dispatched for the branch's PR (pr_number): refused without --replace"
+tests_run=$((tests_run + 1)); reset; echo '[{"number":42}]' >"$fx/branch-prs.json"
+runs "[{\"databaseId\":558,\"status\":\"in_progress\",\"displayTitle\":\"Remote Sign-off (PR #42)\",\"headBranch\":\"trunk\",\"headSha\":\"$other_sha\",\"url\":\"https://x/558\"}]"
+run_subject
+if (( rc != 0 )) && [[ "$(dispatches)" == 0 ]] && grep -q "https://x/558" <<<"$out"; then
+  pass_test "refused, names run 558"
+else fail_test "rc=$rc dispatches=$(dispatches) out=$out"; fi
+
+echo "## the branch's PRs cannot be listed: refused without --replace"
+tests_run=$((tests_run + 1)); reset; rm -f "$fx/branch-prs.json"
+run_subject
+if (( rc != 0 )) && [[ "$(dispatches)" == 0 ]]; then
+  pass_test "refused"
+else fail_test "rc=$rc dispatches=$(dispatches) out=$out"; fi
+
+echo "## an active run beyond 100 completed ones is still seen"
+tests_run=$((tests_run + 1)); reset
+jq -n --arg sha "$local_sha" '[range(150) | {databaseId: (1000 + .), status: "completed", displayTitle: "Remote Sign-off (feature/x)", headBranch: "feature/x", headSha: $sha, url: "https://x/old"}] + [{databaseId: 559, status: "queued", displayTitle: "Remote Sign-off (feature/x)", headBranch: "feature/x", headSha: $sha, url: "https://x/559"}]' >"$fx/runs.json"
+run_subject
+if (( rc == 0 )) && [[ "$(dispatches)" == 0 ]] && grep -q "https://x/559" <<<"$out"; then
+  pass_test "found run 559"
+else fail_test "rc=$rc dispatches=$(dispatches) out=$out"; fi
+
 echo "## already signed off: nothing dispatched"
 tests_run=$((tests_run + 1)); reset; status success "Signed off"
 run_subject
@@ -169,6 +199,23 @@ reset; run_view success; after success "ok"; pulls '[{"number":42,"state":"open"
 follow_case "Attestation still running past the wait" 3 "still in_progress"
 reset; run_view success; after success "ok"
 follow_case "signed off, no PR" 0 "no open PR"
+
+# The PRs cannot be read: Attestation was never checked, so not 0.
+reset; run_view success; after success "ok"; rm -f "$fx/pulls.json"
+follow_case "PR lookup fails" 3 "could not list the open PRs"
+
+# The newest Attestation run finished before this sign-off was posted, red: it
+# judged the earlier status, not this one.
+reset; run_view success; after success "ok" "2026-12-14T02:00:00Z"; pulls '[{"number":42,"state":"open"}]'
+printf '{"check_runs":[{"id":10,"status":"completed","conclusion":"failure","started_at":"2026-12-14T00:00:00Z","completed_at":"2026-12-14T00:10:00Z","html_url":"https://x/old"}]}\n' >"$fx/checks.json"
+follow_case "Attestation older than the sign-off" 3 "has not re-read"
+
+# A replacing run that is cancelled: the earlier success still stands, but this
+# run reached no verdict of its own.
+reset; run_view cancelled; status success "earlier" ; after success "earlier" "2026-12-13T00:00:00Z"
+tests_run=$((tests_run + 1))
+run_subject --replace --follow
+if (( rc == 2 )) && grep -q "ended cancelled" <<<"$out"; then pass_test "--replace, run cancelled → 2"; else fail_test "rc=$rc out=$out"; fi
 
 # A re-requested Attestation run, queued, has no started_at yet: the newest run
 # (highest id) is the one that decides, not the earlier failure.

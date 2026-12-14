@@ -3466,27 +3466,36 @@ cmd_remote() {
     info "warning: signing off the pushed tip ${sha:0:12}, not the local ${local_sha:0:12}"
   fi
 
-  # A run already queued or running for this branch. A run `scripts/signoff
-  # remote` dispatched names the branch's tip as its head commit; one
-  # dispatched by hand from trunk (`gh workflow run signoff.yml -f branch=…`)
-  # names trunk's, so its commit is not known.
-  local active same other run_id=""
-  active=$(gh run list --repo "$repo" --workflow signoff.yml --limit 100 \
-    --json databaseId,status,displayTitle,headBranch,headSha,url \
-    --jq "[.[] | select(.displayTitle == \"Remote Sign-off (${branch})\" and .status != \"completed\")]") \
-    || fail "could not list Remote Sign-off runs on ${repo}"
-  same=$(jq -r --arg b "$branch" --arg s "$sha" \
-    '[.[] | select(.headBranch == $b and .headSha == $s)] | first | .databaseId // empty' <<<"$active")
-  other=$(jq -r --arg b "$branch" --arg s "$sha" \
-    '[.[] | select(.headBranch != $b or .headSha != $s)] | map("\(.status) \(.url)") | join("\n")' <<<"$active")
+  # Runs already queued or running for this branch: titled by the branch, or
+  # by one of its open PRs (`-f pr_number=N`). A run `scripts/signoff remote`
+  # dispatched names the branch's tip as its head commit; one dispatched from
+  # trunk (by hand, or by PR number) names trunk's, so its commit is not known.
+  # Listed status by status, so finished runs cannot crowd an active one out.
+  local active same older unknown run_id="" prs listing st
+  prs=$(gh api "repos/${repo}/pulls?head=${repo%%/*}:${branch}&state=open" --jq '[.[].number]' 2>/dev/null) \
+    || { (( replace )) || fail "could not list the open PRs of '${branch}', so a run dispatched for one of them may be in flight — pass --replace to dispatch anyway"; prs='[]'; }
+  listing="[]"
+  for st in queued in_progress waiting requested pending; do
+    listing=$(jq -s 'add' <(printf '%s' "$listing") <(gh run list --repo "$repo" --workflow signoff.yml --status "$st" --limit 100 \
+      --json databaseId,status,displayTitle,headBranch,headSha,url)) \
+      || fail "could not list Remote Sign-off runs on ${repo}"
+  done
+  active=$(jq -c --arg t "Remote Sign-off (${branch})" --argjson prs "$prs" \
+    'unique_by(.databaseId) | [.[] | select(.displayTitle == $t or (.displayTitle as $d | $prs | any("Remote Sign-off (PR #\(.))" == $d)))]' <<<"$listing")
+  same=$(jq -r --arg t "Remote Sign-off (${branch})" --arg b "$branch" --arg s "$sha" \
+    '[.[] | select(.displayTitle == $t and .headBranch == $b and .headSha == $s)] | first | .databaseId // empty' <<<"$active")
+  older=$(jq -r --arg t "Remote Sign-off (${branch})" --arg b "$branch" --arg s "$sha" \
+    '[.[] | select(.displayTitle == $t and .headBranch == $b and .headSha != $s)] | map("\(.status) \(.url)") | join("\n")' <<<"$active")
+  unknown=$(jq -r --arg t "Remote Sign-off (${branch})" --arg b "$branch" \
+    '[.[] | select(.displayTitle != $t or .headBranch != $b)] | map("\(.status) \(.url)") | join("\n")' <<<"$active")
 
   if (( ! replace )); then
     if [[ -n "$same" ]]; then
       echo "${OK} A Remote Sign-off for ${branch} @ ${sha:0:12} is already in flight: $(jq -r --argjson id "$same" '.[] | select(.databaseId == $id) | .url' <<<"$active")"
       (( follow )) || { echo "  Follow it with: scripts/signoff remote --follow"; return 0; }
       run_id="$same"
-    elif [[ -n "$other" ]] && jq -e --arg b "$branch" '[.[] | select(.headBranch != $b)] | length > 0' <<<"$active" >/dev/null; then
-      fail "a Remote Sign-off for '${branch}' is already in flight, for a commit this cannot tell (dispatched from another ref):"$'\n'"${other}"$'\n'"A new dispatch cancels it. Wait for it, or pass --replace"
+    elif [[ -n "$unknown" ]]; then
+      fail "a Remote Sign-off for '${branch}' is already in flight, for a commit this cannot tell (dispatched from another ref, or by PR number):"$'\n'"${unknown}"$'\n'"A new dispatch for the same commit cancels it. Wait for it, or pass --replace"
     fi
     if [[ -z "$run_id" && "$(signoff_state "$repo" "$sha")" == "success" ]]; then
       echo "${OK} ${sha:0:12} is already signed off — nothing dispatched (pass --replace to sign off again)"
@@ -3497,7 +3506,7 @@ cmd_remote() {
   fi
 
   if [[ -z "$run_id" ]]; then
-    [[ -z "$other" ]] || info "This dispatch cancels the run already in flight for an older commit of ${branch}:"$'\n'"${other}"
+    [[ -z "$older" ]] || info "This dispatch cancels the run already in flight for an older commit of ${branch}:"$'\n'"${older}"
     info "Dispatching GitHub Actions Remote Sign-off for ${branch} @ ${sha:0:12} on ${repo}…"
     local -a fields=(--raw-field "branch=${branch}")
     [[ -z "$build_cache" ]] || fields+=(--raw-field "build_cache=${build_cache}")
@@ -3531,7 +3540,9 @@ cmd_remote() {
   fi
 
   follow_remote_run "$repo" "$run_id"
-  remote_report "$repo" "$sha"
+  local run_end
+  run_end=$(gh run view "$run_id" --repo "$repo" --json conclusion,createdAt --jq '"\(.conclusion)\t\(.createdAt)"' 2>/dev/null) || run_end=""
+  remote_report "$repo" "$sha" "${run_end%%$'\t'*}" "${run_end#*$'\t'}"
 }
 
 # Print the run's progress, one line per change of step, until it completes.
@@ -3562,31 +3573,58 @@ follow_remote_run() {
 # Attestation check, waiting up to SIGNOFF_REMOTE_ATTESTATION_WAIT seconds
 # (default 900) for an Attestation run in progress. Exit status as cmd_remote's
 # with --follow.
+# RUN_CONCLUSION and RUN_CREATED, when given, are those of the run just
+# followed: a success posted before that run started is an earlier run's, and
+# when this one ended without succeeding it reached no verdict of its own.
 remote_report() {
-  local repo="$1" sha="$2" status state desc waited=0 wait="${SIGNOFF_REMOTE_ATTESTATION_WAIT:-900}" check prs
+  local repo="$1" sha="$2" run_conclusion="${3:-}" run_created="${4:-}"
+  local status state desc updated waited=0 wait="${SIGNOFF_REMOTE_ATTESTATION_WAIT:-900}" check prs
   status=$(gh api "repos/${repo}/commits/${sha}/status" \
-    --jq ".statuses // [] | map(select(.context == \"${STATUS_CONTEXT}\")) | .[0] | \"\(.state // \"none\")\t\(.description // \"\")\"") \
+    --jq ".statuses // [] | map(select(.context == \"${STATUS_CONTEXT}\")) | .[0] | \"\(.state // \"none\")\t\(.updated_at // \"\")\t\(.description // \"\")\"") \
     || { info "${NO} could not read the sign-off status of ${sha:0:12}"; return 2; }
-  state="${status%%$'\t'*}"; desc="${status#*$'\t'}"
+  state="${status%%$'\t'*}"; status="${status#*$'\t'}"
+  updated="${status%%$'\t'*}"; desc="${status#*$'\t'}"
+  if [[ "$state" == "success" && -n "$run_conclusion" && "$run_conclusion" != "success" \
+      && ( -z "$updated" || "$updated" < "$run_created" ) ]]; then
+    echo "${NO} the run ended ${run_conclusion} without a verdict of its own; ${sha:0:12} keeps an earlier sign-off (${desc})"
+    return 2
+  fi
   case "$state" in
     success) echo "${OK} signoff: success on ${sha:0:12} — ${desc}" ;;
     failure|error) echo "${NO} signoff: ${state} on ${sha:0:12} — ${desc}"; return 1 ;;
     *) echo "${NO} signoff: ${state} on ${sha:0:12} — the run reached no verdict${desc:+ (${desc})}; sign off again"; return 2 ;;
   esac
-  prs=$(gh api "repos/${repo}/commits/${sha}/pulls" --jq '[.[] | select(.state == "open") | .number] | map(tostring) | join(",")' 2>/dev/null || true)
+  if ! prs=$(gh api "repos/${repo}/commits/${sha}/pulls" --jq '[.[] | select(.state == "open") | .number] | map(tostring) | join(",")' 2>/dev/null); then
+    echo "${NO} could not list the open PRs of ${sha:0:12}, so its Attestation check was not read"
+    return 3
+  fi
   if [[ -z "$prs" ]]; then
     echo "  (no open PR has ${sha:0:12} as a commit, so there is no Attestation check to read)"
     return 0
   fi
   while true; do
     check=$(gh api "repos/${repo}/commits/${sha}/check-runs?check_name=Attestation" \
-      --jq '.check_runs | sort_by(.id) | last | "\(.status)\t\(.conclusion // "")\t\(.html_url)"' 2>/dev/null || true)
+      --jq '.check_runs | sort_by(.id) | last | "\(.status)\t\(.conclusion // "")\t\(.html_url)\t\(.completed_at // "")"' 2>/dev/null || true)
     if [[ -z "$check" || "$check" == "null"* ]]; then
       echo "  Attestation: not reported on ${sha:0:12} (PR #${prs})"
       return 3
     fi
-    if [[ "${check%%$'\t'*}" == "completed" ]]; then break; fi
-    (( waited < wait )) || { echo "  Attestation: still ${check%%$'\t'*} after ${wait}s — $(cut -f3 <<<"$check")"; return 3; }
+    # A red run that finished before the sign-off was posted judged an earlier
+    # status: wait for the one the sign-off re-requested.
+    local stale=0
+    if [[ "${check%%$'\t'*}" == "completed" && "$(cut -f2 <<<"$check")" != "success" \
+        && -n "$updated" && -n "$(cut -f4 <<<"$check")" && "$(cut -f4 <<<"$check")" < "$updated" ]]; then
+      stale=1
+    fi
+    if [[ "${check%%$'\t'*}" == "completed" ]] && (( ! stale )); then break; fi
+    if (( waited >= wait )); then
+      if (( stale )); then
+        echo "  Attestation: has not re-read the sign-off after ${wait}s (its last run, $(cut -f2 <<<"$check"), predates it) — $(cut -f3 <<<"$check")"
+      else
+        echo "  Attestation: still ${check%%$'\t'*} after ${wait}s — $(cut -f3 <<<"$check")"
+      fi
+      return 3
+    fi
     sleep 30; waited=$((waited + 30))
   done
   if [[ "$(cut -f2 <<<"$check")" == "success" ]]; then

@@ -54,10 +54,11 @@
 #                                 [--keep-free-gib N]
 #       After the sign-off, always (cancelled too): unlink, prune after a pass,
 #       clear if the volume is below the floor, close the run. Does nothing but
-#       unlink when run ID did not open the run.
+#       unlink when run ID did not open the run, or with --prepared no.
 #   signoff_warm_target.py clear --root R [--checkout C]
 #
-# Requires Python 3.11+ (tomllib), git, and for `prepare` cargo and make.
+# Requires git, and for `prepare` Python 3.11+ (tomllib), cargo and make; on an
+# older Python, prepare fails into a cold build.
 
 import argparse
 import collections
@@ -67,7 +68,7 @@ import re
 import shutil
 import subprocess
 import sys
-import tomllib
+import time
 
 G = 1 << 30
 HASH = re.compile(r"^(.*)-([0-9a-f]{16})(\..*)?$")
@@ -137,10 +138,10 @@ def clear(root, checkout=None, reason=""):
     if os.path.lexists(target):
         shutil.rmtree(target, ignore_errors=True)
     # Every record of what target/ held goes with it; `open` is the caller's.
-    for name in ("manifest.json", "Cargo.lock", "features", "build-inputs", "stamp"):
+    for name in ("manifest.json", "Cargo.lock", "features", "build-inputs", "stamp", "last-end"):
         try:
             os.unlink(os.path.join(state, name))
-        except FileNotFoundError:
+        except OSError:
             pass
     if reason:
         log(f"cleared target/: {reason}")
@@ -276,7 +277,7 @@ def build_inputs(checkout):
     if sys.platform == "darwin":
         parts.append(command_output(["xcrun", "--show-sdk-version"], checkout))
     with open(os.path.join(checkout, "Cargo.toml"), "rb") as f:
-        parts.append(repr(tomllib.load(f).get("profile")))
+        parts.append(repr(toml_load(f).get("profile")))
     for name in (".cargo/config.toml", ".cargo/config"):
         text = read_text(os.path.join(checkout, name))
         if text is not None:
@@ -417,10 +418,17 @@ def unit_graph(pdir):
     return graph, hashless
 
 
+def toml_load(f):
+    # Imported here, not at the top: an interpreter older than 3.11 then fails
+    # inside prepare's guard (a cold build) instead of failing the job.
+    import tomllib
+    return tomllib.load(f)
+
+
 def lock_keys(path):
     with open(path, "rb") as f:
         return {(p["name"], p.get("version"), p.get("source"), p.get("checksum"), tuple(sorted(p.get("dependencies", []))))
-                for p in tomllib.load(f)["package"]}
+                for p in toml_load(f)["package"]}
 
 
 def evict(target, new_lock, new_features, old_lock, old_features):
@@ -435,7 +443,7 @@ def evict(target, new_lock, new_features, old_lock, old_features):
     names = changed | {n.replace("-", "_") for n in changed}
     rdeps = collections.defaultdict(set)
     with open(new_lock, "rb") as f:
-        for p in tomllib.load(f)["package"]:
+        for p in toml_load(f)["package"]:
             for d in p.get("dependencies", []):
                 rdeps[d.split(" ")[0]].add(p["name"])
     freed = n = 0
@@ -518,6 +526,15 @@ def prune(target, stamp):
 
 
 def cmd_make_room(args):
+    try:
+        return make_room(args)
+    except Exception as e:  # noqa: BLE001 — never fail the job over the kept output
+        print(f"::warning::Could not check the room the kept build output leaves ({type(e).__name__}: {e}); clearing it", flush=True)
+        shutil.rmtree(paths(args.root)[1], ignore_errors=True)
+        return 0
+
+
+def make_room(args):
     root, target, _ = paths(args.root)
     if not os.path.isdir(target):
         return 0
@@ -538,6 +555,13 @@ def prepare(args):
         clear(root, checkout, "the last sign-off on this runner ended without closing its run, so another job may have written to it")
     # From here until `finish`, anything this run does to target/ is unaccounted for.
     write_atomic(open_marker, f"{args.run}\n")
+
+    # Cargo compares modification times, so a clock that moved back since the
+    # last run (an NTP step) could date a file this checkout writes before a
+    # unit built from other content.
+    last_end = read_text(os.path.join(state, "last-end"))
+    if os.path.isdir(target) and last_end and time.time_ns() < int(last_end):
+        clear(root, checkout, "the clock is earlier than when the last sign-off ended")
 
     inputs = build_inputs(checkout)
     features = gate_features(checkout)
@@ -595,6 +619,11 @@ def cmd_prepare(args):
 def finish(args):
     root, target, state = paths(args.root)
     unlink_checkout_target(os.path.abspath(args.checkout), target)
+    if args.prepared != "yes":
+        # Prepare did not finish (cancelled or failed inside it): leave `open`,
+        # so the next sign-off clears what it may have left half done.
+        log("prepare did not finish; left for the next sign-off to clear")
+        return 0
     opened = (read_text(os.path.join(state, "open")) or "").strip()
     if opened != args.run:
         # Not this run's: a run that died left it, and the next prepare clears
@@ -614,6 +643,8 @@ def finish(args):
             clear(root, reason=f"keeping its {size} GiB would leave {free} GiB free on the work volume, below the {args.keep_free_gib} GiB the runner's other jobs are left")
         else:
             log(f"kept target/ ({size} GiB) for the next sign-off on this runner; {free} GiB free")
+    if os.path.isdir(state):
+        write_atomic(os.path.join(state, "last-end"), str(time.time_ns()))
     try:
         os.unlink(os.path.join(state, "open"))
     except FileNotFoundError:
@@ -652,6 +683,8 @@ def main(argv):
     s.add_argument("--outcome", choices=("pass", "fail"), required=True)
     s.add_argument("--keep-free-gib", type=int, default=100)
     s.add_argument("--run", required=True)
+    s.add_argument("--prepared", choices=("yes", "no"), default="yes",
+                   help="whether this run's prepare step finished")
     s = sub.add_parser("clear")
     s.add_argument("--root", required=True)
     s.add_argument("--checkout")

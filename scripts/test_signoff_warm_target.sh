@@ -240,6 +240,63 @@ else
 fi
 python3 "$helper" finish --root "$root" --checkout "$repo" --run clean --outcome fail --keep-free-gib 0 >/dev/null 2>&1
 
+echo "## A clock earlier than the last run's end makes the next build cold"
+tests_run=$((tests_run + 1))
+signoff "$Z"
+echo 99999999999999999999 >"$root/state/last-end"
+signoff "$Z"
+if grep -q "clock is earlier" "$work/prepare.log" && compiled a && compiled b; then
+  pass_test "cleared and rebuilt"
+else
+  fail_test "$(cat "$work/prepare.log")"$'\n'"$log"
+fi
+
+echo "## finish after a prepare that did not finish leaves the marker"
+tests_run=$((tests_run + 1))
+job_checkout "$Z"; sleep 1
+python3 "$helper" prepare --root "$root" --checkout "$repo" --run half >/dev/null 2>&1
+python3 "$helper" finish --root "$root" --checkout "$repo" --run half --prepared no --outcome fail --keep-free-gib 0 >/dev/null 2>&1
+if [[ "$(cat "$root/state/open" 2>/dev/null)" == "half" && ! -e "$repo/target" ]]; then
+  pass_test "marker kept, link removed"
+else
+  fail_test "open='$(cat "$root/state/open" 2>/dev/null)' link=$(ls -ld "$repo/target" 2>&1)"
+fi
+python3 "$helper" clear --root "$root" --checkout "$repo" >/dev/null; rm -f "$root/state/open"
+
+echo "## make-room clears the output only below its floor"
+tests_run=$((tests_run + 1))
+signoff "$Z"
+python3 "$helper" make-room --root "$root" --min-free-gib 0 >/dev/null 2>&1
+kept=$([[ -d "$root/target/debug" ]] && echo 1 || echo 0)
+python3 "$helper" make-room --root "$root" --min-free-gib 1000000 >"$work/room.log" 2>&1
+if [[ "$kept" == 1 && ! -e "$root/target" ]] && grep -q "below 1000000 GiB" "$work/room.log"; then
+  pass_test "kept at 0, cleared at 1000000"
+else
+  fail_test "kept=$kept $(cat "$work/room.log")"
+fi
+
+echo "## Python older than 3.11 builds cold instead of failing"
+old_py=""
+for p in /usr/bin/python3 python3.9 python3.10; do
+  command -v "$p" >/dev/null 2>&1 || continue
+  "$p" -c 'import sys; raise SystemExit(0 if sys.version_info < (3, 11) else 1)' 2>/dev/null && { old_py="$p"; break; }
+done
+if [[ -z "$old_py" ]]; then
+  echo "  not run: no Python older than 3.11 here"
+else
+  tests_run=$((tests_run + 1))
+  signoff "$Z"
+  job_checkout "$Z"; sleep 1
+  "$old_py" "$helper" make-room --root "$root" --min-free-gib 0 >"$work/old.log" 2>&1; rc1=$?
+  "$old_py" "$helper" prepare --root "$root" --checkout "$repo" --run oldpy >>"$work/old.log" 2>&1; rc2=$?
+  if (( rc1 == 0 && rc2 == 0 )) && [[ ! -e "$repo/target" && ! -e "$root/target" ]] && grep -q "building cold" "$work/old.log"; then
+    pass_test "$old_py: exit 0, nothing linked, output cleared"
+  else
+    fail_test "rc1=$rc1 rc2=$rc2 $(cat "$work/old.log")"
+  fi
+  rm -f "$root/state/open"
+fi
+
 echo "## The disk floor clears the output"
 tests_run=$((tests_run + 1))
 signoff "$Z"
