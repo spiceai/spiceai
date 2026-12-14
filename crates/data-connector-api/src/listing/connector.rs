@@ -5172,13 +5172,14 @@ mod tests {
         let late = SAMPLED + 1;
         let json: Vec<String> = (1..=late)
             .map(|id| {
-                let (domain, tags) = if id == late {
-                    ("\"d0.com\"", "[\"a\"]")
+                let (domain, tags, meta) = if id == late {
+                    ("\"d0.com\"", "[\"a\"]", "\"x\"")
                 } else {
-                    ("null", "[]")
+                    ("null", "[]", "null")
                 };
                 format!(
-                    "{{\"id\":{id},\"domain\":{domain},\"tags\":{tags},\"empty\":[],\"other\":null}}"
+                    "{{\"id\":{id},\"domain\":{domain},\"tags\":{tags},\"empty\":[],\
+                     \"meta\":{{\"a\":{meta}}},\"part\":{{\"a\":1,\"b\":null}},\"other\":null}}"
                 )
             })
             .collect();
@@ -5189,6 +5190,11 @@ mod tests {
             .chain(csv.iter().cloned())
             .collect();
         let tags_type = DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)));
+        let meta_type = DataType::Struct(arrow_schema::Fields::from(vec![Field::new(
+            "a",
+            DataType::Utf8,
+            true,
+        )]));
         // Format parameters, file, lines, the names of the `id`, `domain` and `other`
         // columns, and whether the file has the `tags` and `empty` list columns.
         let cases = [
@@ -5240,6 +5246,15 @@ mod tests {
             if has_tags {
                 declared.push(Field::new("tags", tags_type.clone(), true));
                 declared.push(Field::new("empty", DataType::Utf8, true));
+                declared.push(Field::new("meta", meta_type.clone(), true));
+                declared.push(Field::new(
+                    "part",
+                    DataType::Struct(arrow_schema::Fields::from(vec![
+                        Field::new("a", DataType::Utf8, true),
+                        Field::new("b", DataType::Utf8, true),
+                    ])),
+                    true,
+                ));
             }
             dataset.schema = Some(Arc::new(Schema::new(declared)));
             let url = Url::parse(&table_url).expect("url");
@@ -5296,12 +5311,30 @@ mod tests {
                     DataType::List(Arc::new(Field::new_list_field(DataType::Null, true))),
                     "{label}: an empty array keeps its inferred list type when the declared type is not a list"
                 );
+                assert_eq!(
+                    type_of("meta"),
+                    meta_type,
+                    "{label}: a declared struct inferred from null children has its declared type"
+                );
+                let DataType::Struct(part) = type_of("part") else {
+                    panic!("{label}: `part` is a struct");
+                };
+                assert_eq!(
+                    ["a", "b"]
+                        .map(|name| part.find(name).map(|(_, field)| field.data_type().clone())),
+                    [Some(DataType::Int64), Some(DataType::Null)],
+                    "{label}: a declared struct with a child inferred from its values keeps its inferred type"
+                );
             }
 
             let ctx = SessionContext::new();
             ctx.register_table("list", provider)
                 .expect("register listing table");
-            let tag = if has_tags { ", max(tags[1])" } else { "" };
+            let tag = if has_tags {
+                ", max(tags[1]), max(meta['a'])"
+            } else {
+                ""
+            };
             let batches = ctx
                 .sql(&format!(
                     "SELECT count(*), count({domain}), max({domain}){tag} FROM list"
@@ -5330,12 +5363,17 @@ mod tests {
                     .to_string()
             };
             assert_eq!(
-                (count(0), count(1), string(2), has_tags.then(|| string(3))),
+                (
+                    count(0),
+                    count(1),
+                    string(2),
+                    has_tags.then(|| (string(3), string(4)))
+                ),
                 (
                     i64::try_from(late).expect("row count"),
                     1,
                     "d0.com".to_string(),
-                    has_tags.then(|| "a".to_string())
+                    has_tags.then(|| ("a".to_string(), "x".to_string()))
                 ),
                 "{label}"
             );
