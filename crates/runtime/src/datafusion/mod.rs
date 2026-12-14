@@ -1381,7 +1381,6 @@ fn initialization_error(error: DataFusionError, dataset_name: String) -> Error {
     }
 }
 
-/// A drain that never succeeds, for a failed build whose producers nothing stopped.
 /// Whether a full refresh of `dataset` takes a source schema change that its
 /// `on_schema_change` policy evolves in place, as registration does, rather than only at
 /// a restart. A full refresh re-reads every row, but only a Cayenne table in a file mode
@@ -1414,6 +1413,7 @@ fn full_refresh_takes_source_schema_changes(
             .is_some_and(|vectors| vectors.enabled)
 }
 
+/// A drain that never succeeds, for a failed build whose producers nothing stopped.
 fn unproven_cleanup() -> runtime_acceleration::change_sink::Publication {
     let (_, receiver) =
         tokio::sync::watch::channel(Some(Err(Arc::new(DataFusionError::Execution(

@@ -242,8 +242,9 @@ impl RefreshTask {
 /// The warning for a source schema change a full refresh could not widen the accelerated
 /// table to.
 fn evolution_failed_warning(dataset: &str, change: &str, cause: &str) -> String {
+    let cause = cause.trim_end().trim_end_matches('.');
     format!(
-        "Dataset '{dataset}': failed to apply widening schema evolution during refresh ({change}), so refreshes keep loading the columns the dataset has; a restart retries the evolution. Cause: {cause}. See: https://spiceai.org/docs/features/data-acceleration"
+        "Dataset '{dataset}': failed to apply widening schema evolution during refresh ({change}), so refreshes keep loading the columns the dataset has, and each full refresh tries the change again. Cause: {cause}. See: https://spiceai.org/docs/features/data-acceleration"
     )
 }
 
@@ -282,9 +283,11 @@ mod tests {
 
     #[test]
     fn the_warning_names_the_dataset_the_change_the_consequence_and_the_cause() {
+        // The cause as Cayenne reports a column type it cannot store, ending in a period.
+        let cause = "Execution error: Unsupported data type(s) in schema: 'iv' (type: Interval(MonthDayNano)). By default, unsupported types cause an error. To convert top-level unsupported columns to strings, set 'unsupported_type_action: string'; nested unsupported types must be removed or rewritten to preserve data correctness.";
         assert_eq!(
-            evolution_failed_warning("t", "1 added column (iv)", "Unsupported data type(s)"),
-            "Dataset 't': failed to apply widening schema evolution during refresh (1 added column (iv)), so refreshes keep loading the columns the dataset has; a restart retries the evolution. Cause: Unsupported data type(s). See: https://spiceai.org/docs/features/data-acceleration"
+            evolution_failed_warning("t", "1 added column (iv)", cause),
+            "Dataset 't': failed to apply widening schema evolution during refresh (1 added column (iv)), so refreshes keep loading the columns the dataset has, and each full refresh tries the change again. Cause: Execution error: Unsupported data type(s) in schema: 'iv' (type: Interval(MonthDayNano)). By default, unsupported types cause an error. To convert top-level unsupported columns to strings, set 'unsupported_type_action: string'; nested unsupported types must be removed or rewritten to preserve data correctness. See: https://spiceai.org/docs/features/data-acceleration"
         );
     }
 
