@@ -672,6 +672,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn text_match_exec_reports_its_metrics() {
+        use crate::generation::text_search::exec::TextMatchExec;
+        use datafusion::physical_plan::ExecutionPlan;
+
+        let (_, index) = indexed_table().await;
+        let field_index = Arc::new(
+            index
+                .full_text_search_field_index("content")
+                .expect("content is indexed"),
+        );
+        let exec = Arc::new(
+            TextMatchExec::try_new(&field_index, "failed OR cart".to_string(), None)
+                .expect("exec builds"),
+        );
+        let batches = datafusion::physical_plan::collect(
+            Arc::clone(&exec) as Arc<dyn ExecutionPlan>,
+            SessionContext::new().task_ctx(),
+        )
+        .await
+        .expect("exec runs");
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 3, "rows 1, 3 and 4 match");
+
+        let metrics = exec.metrics().expect("TextMatchExec reports metrics");
+        assert_eq!(
+            metrics.sum_by_name("matches").map(|m| m.as_usize()),
+            Some(3)
+        );
+        assert_eq!(metrics.output_rows(), Some(3));
+        assert_eq!(
+            metrics.sum_by_name("batches").map(|m| m.as_usize()),
+            Some(1)
+        );
+        assert!(metrics.sum_by_name("match_time").is_some());
+        assert!(metrics.sum_by_name("read_ids_time").is_some());
+        assert!(metrics.elapsed_compute().is_some());
+    }
+
+    #[tokio::test]
     async fn scan_applies_a_limit() {
         let ctx = SessionContext::new();
         ctx.register_table("m", Arc::new(provider("failed OR cart").await))

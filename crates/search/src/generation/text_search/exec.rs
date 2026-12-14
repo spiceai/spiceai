@@ -21,6 +21,7 @@ use datafusion::{
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
         execution_plan::{Boundedness, EmissionType},
+        metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet},
         stream::RecordBatchStreamAdapter,
     },
     prelude::Expr as LogicalExpr,
@@ -28,7 +29,7 @@ use datafusion::{
 
 use futures::StreamExt;
 
-use super::FullTextSearchFieldIndex;
+use super::{FullTextSearchFieldIndex, TextMatchMetrics};
 
 /// Executes a search on a [`FullTextSearchFieldIndex`] with a given query.
 pub struct FullTextSearchExec {
@@ -209,6 +210,7 @@ pub struct TextMatchExec {
     query: String,
     projection: Option<Vec<usize>>,
     plan_properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl TextMatchExec {
@@ -228,6 +230,7 @@ impl TextMatchExec {
             index: Arc::clone(index),
             query,
             projection: projection.cloned(),
+            metrics: ExecutionPlanMetricsSet::new(),
             plan_properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(schema),
                 Partitioning::UnknownPartitioning(1),
@@ -285,21 +288,40 @@ impl ExecutionPlan for TextMatchExec {
         Ok(Arc::clone(&self) as Arc<dyn ExecutionPlan>)
     }
 
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
     fn execute(
         &self,
-        _partition: usize,
+        partition: usize,
         _context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
+        let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let metrics = TextMatchMetrics {
+            match_time: MetricBuilder::new(&self.metrics).subset_time("match_time", partition),
+            read_ids_time: MetricBuilder::new(&self.metrics)
+                .subset_time("read_ids_time", partition),
+            matches: MetricBuilder::new(&self.metrics).counter("matches", partition),
+            // `elapsed_compute` is the sum of `match_time` and `read_ids_time`.
+            elapsed_compute: baseline.elapsed_compute().clone(),
+        };
+        let output_batches = MetricBuilder::new(&self.metrics).counter("batches", partition);
+
         let projection = self.projection.clone();
-        let batches = self.index.text_match(self.query.clone()).map(move |batch| {
-            let batch = batch?;
-            match &projection {
-                Some(proj) => batch
-                    .project(proj.as_slice())
-                    .map_err(DataFusionError::from),
-                None => Ok(batch),
-            }
-        });
+        let batches = self
+            .index
+            .text_match_with_metrics(self.query.clone(), metrics)
+            .map(move |batch| -> DataFusionResult<RecordBatch> {
+                let batch = batch?;
+                let batch = match &projection {
+                    Some(proj) => batch.project(proj.as_slice())?,
+                    None => batch,
+                };
+                baseline.record_output(batch.num_rows());
+                output_batches.add(1);
+                Ok(batch)
+            });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
             batches,

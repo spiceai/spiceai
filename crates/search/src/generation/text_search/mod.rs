@@ -35,7 +35,10 @@ use datafusion::{
     error::DataFusionError,
     execution::SendableRecordBatchStream,
     logical_expr::{Expr, TableProviderFilterPushDown},
-    physical_plan::stream::RecordBatchStreamAdapter,
+    physical_plan::{
+        metrics::{Count, Time},
+        stream::RecordBatchStreamAdapter,
+    },
 };
 
 use ::util::format_datafusion_error;
@@ -615,8 +618,18 @@ impl FullTextSearchFieldIndex {
     /// without a limit. Batches hold at most [`TEXT_MATCH_BATCH_SIZE`] rows.
     #[must_use]
     pub fn text_match(&self, query: String) -> SendableRecordBatchStream {
+        self.text_match_with_metrics(query, TextMatchMetrics::default())
+    }
+
+    /// [`Self::text_match`], recording its work in `metrics`.
+    #[must_use]
+    pub fn text_match_with_metrics(
+        &self,
+        query: String,
+        metrics: TextMatchMetrics,
+    ) -> SendableRecordBatchStream {
         let schema = self.primary_key_schema();
-        let strm = make_match_stream(self.clone(), query, Arc::clone(&schema));
+        let strm = make_match_stream(self.clone(), query, Arc::clone(&schema), metrics);
         Box::pin(RecordBatchStreamAdapter::new(schema, strm))
     }
 
@@ -801,6 +814,33 @@ impl SegmentCollector for SegmentDocAddressCollector {
     }
 }
 
+/// Work recorded by [`FullTextSearchFieldIndex::text_match_with_metrics`]. Times are measured
+/// inside the blocking tasks that do the work, so time spent on `spawn_blocking` threads counts.
+#[derive(Debug, Clone, Default)]
+pub struct TextMatchMetrics {
+    /// Running the query with the unscored collector, including sorting the hits.
+    pub match_time: Time,
+    /// Reading the hits' stored primary keys and building the Arrow arrays.
+    pub read_ids_time: Time,
+    /// Documents that matched.
+    pub matches: Count,
+    /// The sum of `match_time` and `read_ids_time`.
+    pub elapsed_compute: Time,
+}
+
+impl TextMatchMetrics {
+    fn record_match(&self, elapsed: std::time::Duration, matches: usize) {
+        self.match_time.add_duration(elapsed);
+        self.elapsed_compute.add_duration(elapsed);
+        self.matches.add(matches);
+    }
+
+    fn record_read_ids(&self, elapsed: std::time::Duration) {
+        self.read_ids_time.add_duration(elapsed);
+        self.elapsed_compute.add_duration(elapsed);
+    }
+}
+
 /// Stream for [`FullTextSearchFieldIndex::text_match`]. Matching collects only document
 /// addresses; stored primary keys are then read [`TEXT_MATCH_BATCH_SIZE`] documents at a time,
 /// so memory for stored values stays bounded by the batch size.
@@ -808,6 +848,7 @@ fn make_match_stream(
     fts: FullTextSearchFieldIndex,
     query: String,
     schema: SchemaRef,
+    metrics: TextMatchMetrics,
 ) -> impl Stream<Item = std::result::Result<RecordBatch, DataFusionError>> {
     stream! {
         // Take the searcher when the query runs, so a cached plan sees the latest commit.
@@ -816,8 +857,12 @@ fn make_match_stream(
 
         let blocking_fts = Arc::clone(&fts);
         let blocking_searcher = searcher.clone();
+        let blocking_metrics = metrics.clone();
         let hits = match tokio::task::spawn_blocking(move || {
-            blocking_fts.match_doc_addresses(&blocking_searcher, query.as_str())
+            let start = std::time::Instant::now();
+            let hits = blocking_fts.match_doc_addresses(&blocking_searcher, query.as_str());
+            blocking_metrics.record_match(start.elapsed(), hits.as_ref().map_or(0, Vec::len));
+            hits
         }).await {
             Ok(Ok(hits)) => hits,
             Ok(Err(e)) => {
@@ -837,8 +882,12 @@ fn make_match_stream(
             let blocking_searcher = searcher.clone();
             let batch_schema = Arc::clone(&schema);
             let chunk = chunk.to_vec();
+            let blocking_metrics = metrics.clone();
             match tokio::task::spawn_blocking(move || {
-                blocking_fts.primary_key_batch(&blocking_searcher, &chunk, &batch_schema)
+                let start = std::time::Instant::now();
+                let batch = blocking_fts.primary_key_batch(&blocking_searcher, &chunk, &batch_schema);
+                blocking_metrics.record_read_ids(start.elapsed());
+                batch
             }).await {
                 Ok(Ok(batch)) => yield Ok(batch),
                 Ok(Err(e)) => {
