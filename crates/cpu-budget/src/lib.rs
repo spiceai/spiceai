@@ -1397,13 +1397,13 @@ impl CpuBudget {
 
     /// Worker threads for the interactive query runtime, which runs queries
     /// that read a bounded set of rows by primary key apart from the analytical
-    /// queries on the `cpu` runtime: a fifth of the cores, at least two. A key
-    /// lookup costs milliseconds of CPU, so a few threads keep up with a high
-    /// lookup rate, and they are runnable beside the `cpu` runtime's rather
-    /// than queued behind its tasks.
+    /// queries on the `cpu` runtime, so a lookup is runnable beside that runtime's
+    /// tasks rather than queued behind them. Sized like the other dedicated
+    /// runtimes, because lookups alone can be a pod's whole load, and never below
+    /// two, so one long poll cannot stall every lookup.
     #[must_use]
     pub const fn interactive_query_worker_threads(&self) -> usize {
-        let threads = self.cores / 5;
+        let threads = self.dedicated_runtime_worker_threads();
         if threads < 2 { 2 } else { threads }
     }
 
@@ -2802,6 +2802,32 @@ mod tests {
             ],
             "a pool that stops tracking `cores` belongs in this list, and any message \
              saying \"every pool at N cores\" is wrong while the list is non-empty"
+        );
+    }
+
+    /// Key lookups can fill a pod on their own, so their pool has to grow with the
+    /// cores like the analytical pool does: with a fixed few threads, lookups queue
+    /// while most cores sit idle.
+    ///
+    /// Regression test for #15507.
+    #[test]
+    fn the_key_lookup_pool_grows_with_the_cores() {
+        let sizes: Vec<_> = ["1", "2", "3", "4", "8", "16", "64"]
+            .into_iter()
+            .map(|cores| {
+                let budget = CpuBudget::resolve(
+                    &CpuConfig::from_sources(None, None, Some(cores)),
+                    &host(64),
+                )
+                .expect("valid");
+                (budget.cores, budget.interactive_query_worker_threads())
+            })
+            .collect();
+
+        assert_eq!(
+            sizes,
+            vec![(1, 2), (2, 2), (3, 2), (4, 3), (8, 7), (16, 15), (64, 63)],
+            "(cores, key-lookup worker threads): one fewer than the cores, at least two"
         );
     }
 
