@@ -230,78 +230,13 @@ impl SearchQueryProvider {
         filters: &[Expr],
         search_index_schema: &DFSchemaRef,
     ) -> Result<LogicalPlan, DataFusionError> {
-        let mut base_table_cols: HashSet<String> = columns.into_iter().collect();
-        base_table_cols.remove(SEARCH_MATCH_COLUMN_NAME);
-        for f in search_index_schema.fields() {
-            base_table_cols.remove(f.name());
-        }
-
-        base_table_cols.extend(self.primary_key.clone());
-
-        // Include columns for all filters.
-        let before_final_filter: Vec<String> = filters
-            .iter()
-            .flat_map(|f| {
-                f.column_refs()
-                    .iter()
-                    .map(|c| c.name().to_string())
-                    .collect::<Vec<_>>()
-            })
-            // Sort for deterministic LogicalPlans
-            .collect::<HashSet<String>>()
-            .union(&base_table_cols)
-            .cloned()
-            .collect::<Vec<String>>()
-            .into_iter()
-            .sorted()
-            .collect();
-
-        let mut scan = LogicalPlanBuilder::scan(
-            "base_table",
-            Arc::new(DefaultTableSource::new(
-                Arc::clone(&self.table_provider) as Arc<dyn TableProvider>
-            )),
-            Some(projection_from_columns(
-                &self.table_provider.schema(),
-                &before_final_filter,
-            )),
-        )?;
-
-        if let Some(f) = self.base_table_filters(filters)? {
-            scan = scan.filter(f)?;
-        }
-
-        // Only return columns 1. asked for in projection or 2. Needed by filters but not in search schema.
-        // Previous projection `before_final_filter` included all columns needed by filters.
-        base_table_cols.extend(columns_missing_from(filters, search_index_schema));
-        scan.project(
-            base_table_cols
-                .iter()
-                .map(|c| SelectExpr::Expression(ident(c)))
-                .sorted_by_key(ToString::to_string), // Sort for deterministic LogicalPlans
-        )?
-        .build()
-    }
-
-    // Get filters that can be pushed down to the base table
-    fn base_table_filters(&self, filters: &[Expr]) -> Result<Option<Expr>, DataFusionError> {
-        let filter_refs: Vec<_> = filters.iter().collect();
-        let supported_filters = self
-            .table_provider
-            .supports_filters_pushdown(filter_refs.as_slice())?;
-
-        Ok(filters
-            .iter()
-            .zip(supported_filters.iter())
-            .filter_map(|(f, supp)| {
-                use datafusion::logical_expr::TableProviderFilterPushDown;
-                if matches!(supp, TableProviderFilterPushDown::Unsupported) {
-                    None
-                } else {
-                    Some(f.clone())
-                }
-            })
-            .reduce(Expr::and))
+        base_table_scan(
+            &self.table_provider,
+            &self.primary_key,
+            columns,
+            filters,
+            search_index_schema,
+        )
     }
 
     fn join_with_base(
@@ -693,6 +628,93 @@ impl TableProvider for SearchQueryProvider {
             .build()?;
         state.create_physical_plan(&final_plan).await
     }
+}
+
+/// The base-table side of a join with search hits, aliased `base_table`.
+///
+/// Projects `columns` (less those the hits provide, given by `search_index_schema`), the
+/// primary key, and the columns `filters` need that the hits do not have. Applies the
+/// filters `table` can take; the caller applies the rest. Shared by `text_search` and
+/// `text_match`, so both read the table the same way.
+pub(crate) fn base_table_scan(
+    table_provider: &Arc<dyn TableProvider>,
+    primary_key: &[String],
+    columns: Vec<String>,
+    filters: &[Expr],
+    search_index_schema: &DFSchemaRef,
+) -> Result<LogicalPlan, DataFusionError> {
+    let mut base_table_cols: HashSet<String> = columns.into_iter().collect();
+    base_table_cols.remove(SEARCH_MATCH_COLUMN_NAME);
+    for f in search_index_schema.fields() {
+        base_table_cols.remove(f.name());
+    }
+
+    base_table_cols.extend(primary_key.iter().cloned());
+
+    // Include columns for all filters.
+    let before_final_filter: Vec<String> = filters
+        .iter()
+        .flat_map(|f| {
+            f.column_refs()
+                .iter()
+                .map(|c| c.name().to_string())
+                .collect::<Vec<_>>()
+        })
+        // Sort for deterministic LogicalPlans
+        .collect::<HashSet<String>>()
+        .union(&base_table_cols)
+        .cloned()
+        .collect::<Vec<String>>()
+        .into_iter()
+        .sorted()
+        .collect();
+
+    let mut scan = LogicalPlanBuilder::scan(
+        "base_table",
+        Arc::new(DefaultTableSource::new(
+            Arc::clone(table_provider) as Arc<dyn TableProvider>
+        )),
+        Some(projection_from_columns(
+            &table_provider.schema(),
+            &before_final_filter,
+        )),
+    )?;
+
+    if let Some(f) = base_table_filters(table_provider, filters)? {
+        scan = scan.filter(f)?;
+    }
+
+    // Only return columns 1. asked for in projection or 2. Needed by filters but not in search schema.
+    // Previous projection `before_final_filter` included all columns needed by filters.
+    base_table_cols.extend(columns_missing_from(filters, search_index_schema));
+    scan.project(
+        base_table_cols
+            .iter()
+            .map(|c| SelectExpr::Expression(ident(c)))
+            .sorted_by_key(ToString::to_string), // Sort for deterministic LogicalPlans
+    )?
+    .build()
+}
+
+/// The conjunction of the `filters` that `table_provider` accepts for pushdown.
+pub(crate) fn base_table_filters(
+    table_provider: &Arc<dyn TableProvider>,
+    filters: &[Expr],
+) -> Result<Option<Expr>, DataFusionError> {
+    let filter_refs: Vec<_> = filters.iter().collect();
+    let supported_filters = table_provider.supports_filters_pushdown(filter_refs.as_slice())?;
+
+    Ok(filters
+        .iter()
+        .zip(supported_filters.iter())
+        .filter_map(|(f, supp)| {
+            if matches!(supp, TableProviderFilterPushDown::Unsupported) {
+                None
+            } else {
+                Some(f.clone())
+            }
+        })
+        .reduce(Expr::and))
 }
 
 // Convert to index projection for all unqualified column names. If c in `cols` is not in schema, it is ignored.

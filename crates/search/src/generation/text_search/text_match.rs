@@ -28,14 +28,19 @@ use arrow::{
 use async_trait::async_trait;
 use datafusion::{
     catalog::{Session, TableProvider},
-    common::{Column, JoinType, TableReference},
-    datasource::{TableType, provider_as_source},
+    common::{DFSchema, JoinType, NullEquality},
+    datasource::TableType,
     error::{DataFusionError, Result as DataFusionResult},
     logical_expr::{
         Expr, LogicalPlanBuilder, TableProviderFilterPushDown, expr_rewriter::unnormalize_cols,
         utils::conjunction,
     },
-    physical_plan::ExecutionPlan,
+    physical_expr::{PhysicalExprRef, expressions::Column as PhysicalColumn},
+    physical_plan::{
+        ExecutionPlan,
+        coalesce_partitions::CoalescePartitionsExec,
+        joins::{HashJoinExec, PartitionMode},
+    },
 };
 
 use tantivy::{
@@ -45,6 +50,8 @@ use tantivy::{
     schema::{Field, Schema, is_valid_field_name},
     tokenizer::TokenizerManager,
 };
+
+use crate::provider::base_table_scan;
 
 use super::{
     DocAddressCollector, FullTextSearchFieldIndex, exec::TextMatchExec,
@@ -181,23 +188,17 @@ impl TableProvider for TextMatchProvider {
     }
 }
 
-/// Alias of the table scan in the plan [`TantivyTextMatchBackend`] builds.
-const BASE_TABLE_ALIAS: &str = "text_match_base";
-/// Alias of the index hits in the plan [`TantivyTextMatchBackend`] builds.
-const HITS_ALIAS: &str = "text_match_hits";
-
 /// A [`TextMatchBackend`] over a Tantivy full-text index kept beside the table.
 ///
-/// The index returns the primary key of each matching document ([`TextMatchExec`]). A
-/// `LeftSemi` join on the primary key then keeps the table rows that have a hit:
+/// The index returns the primary key of each matching document ([`TextMatchExec`]). A hash
+/// join on the primary key then keeps the table rows that have a hit. The hits are the build
+/// side and the table is streamed through the probe side, as for `text_search`:
 ///
 /// ```text
-/// Limit (scan limit)
-///   Projection (scan projection)
-///     LeftSemi Join: base.pk = hits.pk
-///       Filter (pushed filters)
-///         TableScan: table
-///       TableScan: hits (TextMatchExec)
+/// [CoalescePartitions with fetch = scan limit]
+///   HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[pk = pk], projection = scan columns
+///     TextMatchExec                                   (build: hits)
+///     plan of: Filter (other filters) <- base_table_scan (probe: the table)
 /// ```
 ///
 /// The table decides which rows exist: a stale index entry whose key is not in the table
@@ -250,83 +251,78 @@ impl TextMatchBackend for TantivyTextMatchBackend {
             Some(projection) => Arc::new(schema.project(projection)?),
             None => Arc::clone(&schema),
         };
+        let output_columns: Vec<String> = output_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let filters = unnormalize_cols(request.filters.iter().cloned());
 
-        let mut base = LogicalPlanBuilder::scan(
-            BASE_TABLE_ALIAS,
-            provider_as_source(Arc::clone(&self.table)),
-            None,
-        )?;
-        if let Some(filter) = conjunction(unnormalize_cols(request.filters.iter().cloned())) {
+        let hits = TextMatchExec::try_new(&self.index, request.query.to_string(), None)
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+        let hits_schema = hits.schema();
+        let hits_df_schema = Arc::new(DFSchema::try_from(hits_schema.as_ref().clone())?);
+
+        // The table side, shared with `text_search`. It applies the filters the table accepts;
+        // the rest are applied here, before the join.
+        let mut base = LogicalPlanBuilder::from(base_table_scan(
+            &self.table,
+            &self.index.primary_key,
+            output_columns.clone(),
+            &filters,
+            &hits_df_schema,
+        )?);
+        let filter_refs: Vec<&Expr> = filters.iter().collect();
+        let unsupported = filters
+            .iter()
+            .zip(self.table.supports_filters_pushdown(&filter_refs)?)
+            .filter(|(_, support)| matches!(support, TableProviderFilterPushDown::Unsupported))
+            .map(|(f, _)| f.clone());
+        if let Some(filter) = conjunction(unsupported) {
             base = base.filter(filter)?;
         }
+        let base = state.create_physical_plan(&base.build()?).await?;
+        let base_schema = base.schema();
 
-        let hits = LogicalPlanBuilder::scan(
-            HITS_ALIAS,
-            provider_as_source(Arc::new(TextMatchHits {
-                index: Arc::clone(&self.index),
-                query: request.query.clone(),
-            })),
-            None,
-        )?
-        .build()?;
-
-        let (base_keys, hit_keys): (Vec<Column>, Vec<Column>) = self
+        let on = self
             .index
             .primary_key
             .iter()
-            .map(|pk| {
-                (
-                    Column::new(Some(TableReference::bare(BASE_TABLE_ALIAS)), pk),
-                    Column::new(Some(TableReference::bare(HITS_ALIAS)), pk),
-                )
-            })
-            .unzip();
+            .map(
+                |pk| -> DataFusionResult<(PhysicalExprRef, PhysicalExprRef)> {
+                    Ok((
+                        Arc::new(PhysicalColumn::new_with_schema(pk, &hits_schema)?)
+                            as PhysicalExprRef,
+                        Arc::new(PhysicalColumn::new_with_schema(pk, &base_schema)?)
+                            as PhysicalExprRef,
+                    ))
+                },
+            )
+            .collect::<DataFusionResult<Vec<_>>>()?;
+        let projection = output_columns
+            .iter()
+            .map(|name| base_schema.index_of(name))
+            .collect::<Result<Vec<_>, _>>()?;
 
-        let mut plan = base
-            .join(hits, JoinType::LeftSemi, (base_keys, hit_keys), None)?
-            .project(output_schema.fields().iter().map(|f| {
-                Expr::Column(Column::new(
-                    Some(TableReference::bare(BASE_TABLE_ALIAS)),
-                    f.name(),
-                ))
-            }))?;
-        if let Some(limit) = request.limit {
-            plan = plan.limit(0, Some(limit))?;
-        }
+        // `CollectLeft` with the hits on the left keeps them as the build side. `JoinSelection`
+        // swaps a `CollectLeft` join only when both inputs report a size and the left one is
+        // larger; `TextMatchExec` reports none, so the hits stay the build side.
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            Arc::new(hits),
+            base,
+            on,
+            None,
+            &JoinType::RightSemi,
+            Some(projection),
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
 
-        state.create_physical_plan(&plan.build()?).await
-    }
-}
-
-/// The primary keys of the documents that match a query, as a table for the join in
-/// [`TantivyTextMatchBackend::scan`].
-#[derive(Debug)]
-struct TextMatchHits {
-    index: Arc<FullTextSearchFieldIndex>,
-    query: TextMatchQuery,
-}
-
-#[async_trait]
-impl TableProvider for TextMatchHits {
-    fn schema(&self) -> SchemaRef {
-        self.index.primary_key_schema()
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Temporary
-    }
-
-    async fn scan(
-        &self,
-        _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
-        _filters: &[Expr],
-        _limit: Option<usize>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(
-            TextMatchExec::try_new(&self.index, self.query.to_string(), projection)
-                .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?,
-        ))
+        Ok(match request.limit {
+            Some(limit) => Arc::new(CoalescePartitionsExec::new(join).with_fetch(Some(limit))),
+            None => join,
+        })
     }
 }
 
@@ -665,8 +661,30 @@ mod tests {
             explain.contains("TextMatchExec q=failed, unscored"),
             "{explain}"
         );
-        // The physical planner may swap the join sides, so match either semi join.
-        assert!(explain.contains("Semi"), "{explain}");
+        // The hits are the build (left) side, and the table is streamed through the probe side.
+        assert!(
+            explain.contains("mode=CollectLeft, join_type=RightSemi"),
+            "{explain}"
+        );
+        let hits_at = explain.find("TextMatchExec").expect("hits are planned");
+        let table_at = explain.find("DataSourceExec").expect("table is planned");
+        assert!(hits_at < table_at, "hits must be the left input: {explain}");
+    }
+
+    #[tokio::test]
+    async fn scan_applies_a_limit() {
+        let ctx = SessionContext::new();
+        ctx.register_table("m", Arc::new(provider("failed OR cart").await))
+            .expect("table registers");
+        let batches = ctx
+            .sql("SELECT id FROM m LIMIT 2")
+            .await
+            .expect("query plans")
+            .collect()
+            .await
+            .expect("query runs");
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 2);
     }
 
     mod fallback {
