@@ -516,3 +516,78 @@ async fn the_files_a_pass_wrote_do_not_make_the_next_pass_due() {
     let expected: Vec<i64> = (0..next + ROWS_PER_WRITE).collect();
     assert_eq!(sorted_ids(provider).await, expected);
 }
+
+/// The files the last pass wrote are subtracted from the catalog's count as a
+/// number, which stays behind when retention removes those files in place. The
+/// credits each write adds still owe a pass once `trigger_files` files arrive,
+/// so new files are never held off by outputs that are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_files_owe_a_pass_when_the_outputs_subtracted_are_gone() {
+    let table = Keyless::seeded("outputs_gone").await;
+    let seeded = live_files(&table.provider).await;
+    let provider = &table.reopen().await;
+    let cfg = provider.context.compaction_picker_config();
+    let settle = || async {
+        wait_until(
+            || {
+                provider.post_write_compaction_state.load(Ordering::Acquire)
+                    == super::super::COALESCED_TASK_IDLE
+            },
+            "every pass returned",
+        )
+        .await;
+    };
+    assert!(
+        crate::provider::compaction::CompactionRunner::run_compaction_trigger(provider)
+            .await
+            .expect("the trigger"),
+        "the reopened table owes a pass for the files it found"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        settle().await;
+        let live = live_files(provider).await;
+        if live.iter().all(|live| !seeded.contains(live)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for every seeded file to be merged: {live:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    settle().await;
+    let outputs = live_files(provider).await;
+
+    // The exemption as it stands once retention removed outputs it counts: more
+    // files than the snapshot holds, so the catalog's count alone owes nothing.
+    provider
+        .small_files_owing_no_pass
+        .store(outputs.len() + 2 * cfg.trigger_files, Ordering::Release);
+    assert!(
+        !provider.small_file_pass_owed(&cfg),
+        "precondition: the count less the stale exemption owes no pass"
+    );
+
+    // A trigger's worth of new files: the writes' credits owe a pass, which merges.
+    let next = SEEDED_WRITES * ROWS_PER_WRITE;
+    let appended = i64::try_from(cfg.trigger_files).expect("fits");
+    for k in 0..appended {
+        insert_batch(provider, rows(next + k * ROWS_PER_WRITE, ROWS_PER_WRITE)).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        settle().await;
+        let live = live_files(provider).await;
+        if live.len() < outputs.len() + cfg.trigger_files {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no pass merged after a trigger's worth of new files: {live:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let expected: Vec<i64> = (0..next + appended * ROWS_PER_WRITE).collect();
+    assert_eq!(sorted_ids(provider).await, expected);
+}

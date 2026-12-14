@@ -4094,9 +4094,9 @@ pub struct CayenneTableProvider {
     /// Reset to 0 after a compaction rewrite. Conservative: can only cause
     /// extra listings, never missed compactions.
     ///
-    /// Read only where the catalog keeps no count of its committed files by size
-    /// ([`MetadataCatalog::committed_files_below`]); where it does, that count
-    /// decides ([`Self::small_file_pass_owed`]). Files the current snapshot
+    /// Where the catalog keeps no count of its committed files by size
+    /// ([`MetadataCatalog::committed_files_below`]) these alone decide; where it
+    /// does, they owe a pass beside that count ([`Self::small_file_pass_owed`]). Files the current snapshot
     /// already held when this instance opened the table are counted by its first
     /// compaction trigger ([`Self::count_small_files_found_at_open`]).
     new_files_since_last_compaction: Arc<AtomicUsize>,
@@ -27815,11 +27815,15 @@ impl CayenneTableProvider {
     /// Whether the current snapshot holds enough files a small-file pass could
     /// merge to be worth listing.
     ///
-    /// Where the catalog counts its committed files by size, that count decides:
-    /// at least `trigger_files` files below the mid tier's bound beyond those
+    /// Where the catalog counts its committed files by size, that count owes a
+    /// pass at `trigger_files` files below the mid tier's bound beyond those
     /// that owe no pass ([`Self::small_files_owing_no_pass`]), in a file set
     /// other than the one a pass last found nothing to merge in under the same
-    /// picker settings. The count follows every commit that changes the files, so it
+    /// picker settings. The credits this instance's writes add owe a pass too,
+    /// as where no count is kept: the files the last pass wrote are subtracted
+    /// as a number, which stays behind when retention removes them in place, and
+    /// the credits then still owe a pass once `trigger_files` files arrive. The
+    /// count follows every commit that changes the files, so it
     /// covers files this instance did not write, among them those the table held
     /// when it opened. It may count a few files at the mid bound that are above
     /// it, which costs a listing, never a missed pass.
@@ -27831,10 +27835,12 @@ impl CayenneTableProvider {
             Some(eligible) => {
                 small_file_decline_key(eligible.stamp, cfg)
                     != self.small_file_pass_declined_at.load(Ordering::Acquire)
-                    && eligible
+                    && (eligible
                         .at_most
                         .saturating_sub(self.small_files_owing_no_pass.load(Ordering::Acquire))
                         >= cfg.trigger_files
+                        || self.new_files_since_last_compaction.load(Ordering::Relaxed)
+                            >= cfg.trigger_files)
             }
             None => {
                 self.new_files_since_last_compaction.load(Ordering::Relaxed) >= cfg.trigger_files
@@ -28483,9 +28489,11 @@ impl CayenneTableProvider {
                     // that is not the one the write-driven task runs (as when the
                     // periodic tick ran this one). Ask again with the lock
                     // released, so a backlog drains without waiting for the next
-                    // write or tick. A pass that did not shrink asks for none.
+                    // write or tick. A pass that did not shrink asks for none. Taken
+                    // while the lock is held, so the signal is this pass's own.
+                    let shrank = self.subset_pass_shrank.swap(false, Ordering::AcqRel);
                     drop(compaction_guard);
-                    if self.subset_pass_shrank.swap(false, Ordering::AcqRel) {
+                    if shrank {
                         self.schedule_post_write_compaction();
                     }
                     return Ok(true);
@@ -32543,6 +32551,9 @@ impl CayenneTableProvider {
             {
                 Ok(true) => {
                     self.record_small_file_compact_path(LastSmallFileCompactPath::Subset);
+                    // This caller runs its next pass itself; the signal is for
+                    // the pass that asks for one once it releases the lock.
+                    self.subset_pass_shrank.store(false, Ordering::Release);
                     tracing::debug!(
                         target: "cayenne::compaction",
                         table = self.table_metadata.table_name.as_str(),
