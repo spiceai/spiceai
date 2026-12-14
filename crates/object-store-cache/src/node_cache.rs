@@ -19,17 +19,17 @@ limitations under the License.
 //!
 //! A read of a cacheable object is served in fixed-size blocks keyed by the
 //! store's namespace, the path, the block size and the block index. The
-//! object's size is part of its metadata, which every entry carries; blocks
-//! of an object whose size the block store does not hold are never served.
-//! A read of an object with no blocks of known size learns the size from the
-//! first GET it sends anyway (see [`crate::store`]):
+//! object's size is part of its metadata. Reads look up resident blocks
+//! only once the block store holds the object's size.
+//! A read of an object with no blocks of known size learns the size from a
+//! shared block's metadata or the first GET it sends (see [`crate::store`]):
 //!
 //! 1. **Every block is claimed** in the in-flight map first, under the
-//!    object's eviction generation. A block another read of the same
-//!    generation holds is awaited, for at most [`SHARED_FETCH_WAIT`];
-//!    a wait that times out, or whose fetch failed, reads those blocks from
-//!    the store directly. Claiming before looking up is what makes one fetch
-//!    per block hold: a block leaves the map only after its entry is written.
+//!    object's eviction generation. A block a read or committed upload of
+//!    the same generation holds is awaited, for at most [`SHARED_FETCH_WAIT`];
+//!    a wait that times out or a claim released without bytes sends the read
+//!    to the store. This includes failed fetches and uncut upload claims
+//!    released at a full lane. A write job keeps its claim until it finishes.
 //!    A fetch from before an eviction (a delete, rename, copy or upload of the
 //!    object through the wrapper) is never handed to a read that started after
 //!    it.
@@ -71,9 +71,10 @@ limitations under the License.
 //!   ticket in one step, with the object's size and version, and only when no
 //!   other change of the path started or ended while it was held, so every
 //!   later change fences the upload's blocks as it fences fetched ones. An
-//!   upload that fails, is aborted or is dropped removes its blocks. Uploads
-//!   claim no blocks: a read while the blocks are queued fetches from the
-//!   store rather than wait.
+//!   upload that fails, is aborted or is dropped removes its blocks. A
+//!   committed upload offers cut blocks until their writes finish. It claims
+//!   uncut blocks while it can cut them without waiting for the lane, and
+//!   releases those claims before waiting on a full lane.
 //!
 //! Space and eviction:
 //!
@@ -144,8 +145,8 @@ use crate::volume::{Reserve, Space, Statvfs, VolumeSpace, Watermarks, watermarks
 
 /// Size of the blocks objects are cached in.
 const BLOCK_BYTES: u64 = 1 << 20;
-/// How long a read waits on another read's fetch of the same block before
-/// reading the store itself.
+/// How long a read waits on a block another read is fetching, or a committed
+/// upload has yet to cut from its queue, before reading the store itself.
 const SHARED_FETCH_WAIT: Duration = Duration::from_secs(1);
 /// How long a read waits for the block store to look up resident blocks
 /// before reading them from the store instead (a stalled disk).
@@ -310,14 +311,17 @@ pub struct NodeCacheStats {
     /// Blocks reads served through the cache asked for.
     pub accesses: u64,
     /// Of `accesses`, blocks served without this read fetching them: from
-    /// resident blocks, or from a fetch another read had in flight.
+    /// resident blocks, from a fetch another read had in flight, or from a
+    /// committed upload's queue.
     pub hits: u64,
     /// Bytes reads of cacheable paths returned from blocks resident on this
     /// disk.
     pub warm_read_bytes: u64,
     /// Bytes reads of cacheable paths returned from the object store: fetched
     /// by the read, taken from another read's fetch in flight, read directly,
-    /// or passed to the store (a bypass). HEAD requests add nothing. Both
+    /// or passed to the store (a bypass). Bytes taken from a committed
+    /// upload's queue count here too, though they cost no store request:
+    /// they are not resident yet. HEAD requests add nothing. Both
     /// counts take a streamed body a chunk at a time as it reaches each one,
     /// so a body dropped early can count up to one chunk more than was read;
     /// a body passed to the store is counted as each of its pieces is read.
@@ -363,7 +367,8 @@ pub struct NodeCacheStats {
     /// Bytes not kept because their file changed while they were fetched or
     /// uploaded.
     pub dropped_bytes_changed: u64,
-    /// Waits on another read's fetch that timed out and read the store.
+    /// Waits on another read's fetch, or on a block a committed upload had
+    /// yet to cut, that timed out and read the store.
     pub shared_wait_timeouts: u64,
     /// Resident blocks whose read from the cache's disk (the wait for a read
     /// slot included) did not finish within the lookup deadline, so they were
@@ -473,7 +478,7 @@ fn add(counter: &AtomicU64, n: u64) {
 #[derive(Debug, Clone)]
 enum Slot {
     Pending,
-    /// The fetched block, with the object's metadata as its GET reported it.
+    /// A block with the object's metadata from a GET or a committed upload.
     Ready(Bytes, Arc<StoredMeta>),
     /// The leader read its requested part from a resident block. A waiter
     /// reads its own part from that block.
@@ -504,6 +509,22 @@ struct InFlight {
     map: HashMap<FlightKey, (u64, watch::Receiver<Slot>)>,
 }
 
+impl InFlight {
+    fn insert(&mut self, core: &Arc<Core>, key: FlightKey, slot: Slot) -> SlotGuard {
+        let (tx, rx) = watch::channel(slot);
+        self.next_id += 1;
+        let id = self.next_id;
+        self.map.insert(key, (id, rx));
+        SlotGuard {
+            core: Arc::clone(core),
+            key,
+            id,
+            tx,
+            listed: true,
+        }
+    }
+}
+
 /// The reads and entry writes of one object in progress, how many times the
 /// object was evicted while any were, and the holds of it in progress (for
 /// a change through the wrapper or a reconcile), during which nothing of it
@@ -525,6 +546,19 @@ struct Gate {
     /// had landed, with the generation it is of: merged into the object's
     /// record by the first entry write of that generation that lands.
     noted: Option<(u64, StoredMeta)>,
+    /// The upload offering bytes under this generation, if any.
+    offered: Weak<Mutex<Offered>>,
+}
+
+impl Gate {
+    fn advance(&mut self) {
+        self.generation += 1;
+        if let Some(offered) = std::mem::take(&mut self.offered).upgrade() {
+            let mut offered = offered.lock();
+            offered.invalidated = true;
+            offered.release_uncut();
+        }
+    }
 }
 
 /// Namespace → path → gate, for objects with reads in progress.
@@ -642,7 +676,7 @@ impl Hold {
                     writing.push(Arc::clone(path));
                 }
                 gate.held += 1;
-                gate.generation += 1;
+                gate.advance();
                 if self.kind == HoldKind::Change {
                     gate.changing += 1;
                     gate.changes += 1;
@@ -674,22 +708,26 @@ impl Hold {
     /// Releases this hold's only hold of `path`, taken for an upload the
     /// store now holds, moves the upload's `ticket` to the generation that
     /// starts, so its blocks still queued are written, and gives `object`'s
-    /// record `meta` (size and version), so the blocks already written are
-    /// served at once: all in one step under the gates lock, so no read or
-    /// change of the path comes between. False, leaving the hold to be
-    /// released as usual, when another change of the path is held, started or
-    /// ended since this hold evicted it, or the namespace is off: what the
-    /// store holds is then unknown.
+    /// record `meta` (size and version) and offers the queued blocks. This
+    /// happens before a reader can claim blocks in the new generation. An
+    /// overlapping change or disabled namespace refuses the release. Returns
+    /// whether the release was committed.
     fn release_to_upload(
         &self,
-        path: &str,
-        ticket: &Ticket,
-        object: &ObjectKey,
-        meta: &StoredMeta,
+        upload: &Upload,
+        meta: &Arc<StoredMeta>,
+        prepared: &PreparedClaims,
     ) -> bool {
+        let Upload {
+            path,
+            ticket,
+            object,
+            feeder,
+            ..
+        } = upload;
         let mut gates = self.core.gates.lock();
         let mut held = self.paths.lock();
-        let Some(entry) = held.get(path).copied() else {
+        let Some(entry) = held.get(path.as_ref()).copied() else {
             return false;
         };
         let Some(gate) = gates.get_mut(&self.ns.name, path) else {
@@ -704,14 +742,45 @@ impl Hold {
         {
             return false;
         }
-        held.remove(path);
+        let mut offered = feeder.offered.lock();
+        let next = offered.next;
+        let capacity = feeder.lane.capacity() as u64;
+        // The feeder can cut one more block before it tries to reserve a
+        // lane slot and releases claims it cannot resolve without waiting.
+        let prepared_end = prepared
+            .first
+            .saturating_add(u64::try_from(prepared.digests.len()).unwrap_or(u64::MAX));
+        let limit = prepared
+            .end
+            .min(next.saturating_add(capacity + 1))
+            .min(prepared_end);
+        // A preparation the feeder has passed only means fewer claims: later
+        // blocks are offered when cut, and a read of an unclaimed block downloads it.
+        let digests = if offered.feeder == FeederState::Cutting
+            && !offered.dropped_payload
+            && capacity > 0
+            && next >= prepared.first
+            && next < limit
+        {
+            prepared
+                .digests
+                .get(to_usize(next - prepared.first)..to_usize(limit - prepared.first))
+                .unwrap_or(&[])
+        } else {
+            &[]
+        };
+        // Register the admission before testing whether close has started.
+        let feeding = Pending::new(&self.core);
+        held.remove(path.as_ref());
         gate.held = 0;
         gate.changing = 0;
         gate.changes += 1;
+        // Taking the hold already invalidated the preceding generation's offers.
         gate.generation += 1;
-        ticket.generation.store(gate.generation, Ordering::SeqCst);
+        let generation = gate.generation;
+        ticket.generation.store(generation, Ordering::SeqCst);
         ticket.owns_hold.store(false, Ordering::SeqCst);
-        let _ = ticket.committed.set(meta.clone());
+        let _ = ticket.committed.set(Arc::clone(meta));
         let store = &self.core.store;
         if store
             .object_info(&object.store, &object.path, object.block_size)
@@ -720,10 +789,28 @@ impl Hold {
             store.note_meta(object, meta);
         } else {
             // None of its blocks has landed yet: the first to land takes it.
-            gate.noted = Some((gate.generation, meta.clone()));
+            gate.noted = Some((generation, meta.as_ref().clone()));
+        }
+        if !self.core.is_closed() {
+            gate.offered = Arc::downgrade(&feeder.offered);
+            // A reader stamped with the new generation must acquire this
+            // lock before claiming blocks, and invalidation takes `offered`.
+            let mut inflight = self.core.inflight.lock();
+            drop(held);
+            drop(gates);
+            offered.publish(&self.core, &mut inflight, generation, meta, next, digests);
+            if !offered.uncut.is_empty() {
+                offered.feeding = Some(feeding);
+            }
         }
         true
     }
+}
+
+struct PreparedClaims {
+    first: u64,
+    end: u64,
+    digests: Vec<Digest>,
 }
 
 impl Drop for Hold {
@@ -763,6 +850,8 @@ struct Core {
     /// the sketch's halving) is spawned on it.
     runtime: tokio::runtime::Handle,
     inflight: Mutex<InFlight>,
+    #[cfg(feature = "test-util")]
+    upload_cut_pause: Mutex<Option<Arc<UploadCutPause>>>,
     counters: Counters,
     /// Entry writes queued or running.
     pending: AtomicU64,
@@ -918,7 +1007,7 @@ struct Ticket {
     /// upload: its size and version. The ticket's blocks that name none (all
     /// but the last) are written with it, so a copy a read filled meanwhile
     /// is proven identical and kept.
-    committed: OnceLock<StoredMeta>,
+    committed: OnceLock<Arc<StoredMeta>>,
 }
 
 impl Ticket {
@@ -1006,10 +1095,13 @@ struct WriteJob {
     key: BlockKey,
     bytes: Bytes,
     meta: Arc<StoredMeta>,
-    ticket: Arc<Ticket>,
     cause: WriteCause,
-    /// The read's claim on the block; uploads take none.
+    /// A fetch's claim.
     _slot: Option<SlotGuard>,
+    /// An upload's ownership of a cut block and its slot.
+    offered: Option<CutBlockGuard>,
+    /// Dropped after the claims so the gate cannot reuse their generation.
+    ticket: Arc<Ticket>,
     _pending: Pending,
 }
 
@@ -1122,14 +1214,15 @@ pub(crate) struct ReadStamp(Arc<Ticket>);
 
 /// The bytes of a read served through the cache, one `Bytes` per block
 /// touched, the object's metadata as reported by a GET the read made or
-/// awaited (`None` when every block was resident), and
+/// awaited, or by the upload whose queued block it took (no modification
+/// time then; `None` when every block was resident), and
 /// the version every block was checked to be of, as far as it is known.
 pub(crate) struct Served {
     pub parts: Vec<Bytes>,
     pub fetched_meta: Option<Arc<StoredMeta>>,
     pub version: Pin,
     /// Bytes of `parts` read from resident blocks; the rest came from the
-    /// object store.
+    /// object store or a committed upload's queue.
     pub warm: u64,
 }
 
@@ -1424,6 +1517,102 @@ pub fn pending_claims(cache: &NodeCache) -> usize {
         .count()
 }
 
+#[cfg(feature = "test-util")]
+#[must_use]
+pub fn inflight_claims(cache: &NodeCache) -> usize {
+    cache.core.inflight.lock().map.len()
+}
+
+/// In-flight claims of this block across all generations.
+#[cfg(feature = "test-util")]
+#[must_use]
+pub fn block_claims(cache: &NodeCache, namespace: &str, path: &Path, index: u64) -> usize {
+    let digest = ObjectKey {
+        store: Arc::from(namespace),
+        path: Arc::from(path.as_ref()),
+        block_size: cache.block_bytes(),
+    }
+    .block(index)
+    .digest();
+    cache
+        .core
+        .inflight
+        .lock()
+        .map
+        .keys()
+        .filter(|(key, _)| *key == digest)
+        .count()
+}
+
+#[cfg(feature = "test-util")]
+#[must_use]
+pub fn upload_lane_full(cache: &NodeCache) -> bool {
+    cache.uploads.capacity() == 0
+}
+
+#[cfg(feature = "test-util")]
+#[must_use]
+pub fn ready_claim(cache: &NodeCache, namespace: &str, path: &Path, index: u64) -> bool {
+    let key = ObjectKey {
+        store: Arc::from(namespace),
+        path: Arc::from(path.as_ref()),
+        block_size: cache.block_bytes(),
+    };
+    let generation = path_generation(cache, namespace, path.as_ref());
+    cache
+        .core
+        .inflight
+        .lock()
+        .map
+        .get(&(key.block(index).digest(), generation))
+        .is_some_and(|(_, rx)| matches!(*rx.borrow(), Slot::Ready(..)))
+}
+
+/// The point at which a test pauses the next upload block's copy into carry.
+#[cfg(feature = "test-util")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadCutStage {
+    BeforeCopy,
+    AfterCopy,
+}
+
+#[cfg(feature = "test-util")]
+#[derive(Debug)]
+pub struct UploadCutPause {
+    index: u64,
+    stage: UploadCutStage,
+    reached: Notify,
+    resume: Notify,
+}
+
+#[cfg(feature = "test-util")]
+impl UploadCutPause {
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    pub fn resume(&self) {
+        self.resume.notify_one();
+    }
+}
+
+#[cfg(feature = "test-util")]
+#[must_use]
+pub fn pause_upload_cut(
+    cache: &NodeCache,
+    index: u64,
+    stage: UploadCutStage,
+) -> Arc<UploadCutPause> {
+    let pause = Arc::new(UploadCutPause {
+        index,
+        stage,
+        reached: Notify::new(),
+        resume: Notify::new(),
+    });
+    *cache.core.upload_cut_pause.lock() = Some(Arc::clone(&pause));
+    pause
+}
+
 /// The eviction generation of `path` in `namespace`, advanced by each
 /// eviction of it while it has reads, uploads or holds; 0 when it has none.
 #[cfg(feature = "test-util")]
@@ -1479,6 +1668,8 @@ impl NodeCache {
             store,
             runtime: runtime.clone(),
             inflight: Mutex::new(InFlight::default()),
+            #[cfg(feature = "test-util")]
+            upload_cut_pause: Mutex::new(None),
             counters: Counters::default(),
             pending: AtomicU64::new(0),
             idle: Notify::new(),
@@ -1787,11 +1978,18 @@ impl NodeCache {
         };
         let object = object_key(ns, location, core.tuning.block_bytes);
         let (feed, payloads) = mpsc::unbounded_channel();
+        let feeder = UploadFeeder {
+            offered: Arc::new(Mutex::new(Offered::default())),
+            lane: self.uploads.clone(),
+        };
         drop(core.runtime.spawn(feed_upload(
             Arc::clone(core),
             object.clone(),
-            Arc::clone(&ticket),
-            self.uploads.clone(),
+            feeder.clone(),
+            FeedingGuard {
+                offered: Arc::clone(&feeder.offered),
+                ticket: Arc::clone(&ticket),
+            },
             payloads,
         )));
         Upload {
@@ -1799,6 +1997,7 @@ impl NodeCache {
             hold: Some(hold),
             path,
             object,
+            feeder,
             ticket,
             feed: Some(feed),
             fed: 0,
@@ -1923,8 +2122,8 @@ impl NodeCache {
 
         // Claim every block before looking it up. A block leaves the in-flight
         // map only after its entry write finished, so a read that claims a
-        // block either waits on the fetch in progress or finds the entry on
-        // disk: never a second fetch.
+        // block either shares the fetch in progress or a committed upload's
+        // queued copy, or finds the entry on disk: never a second fetch.
         let (leading, waiting) = self.core.claim(&keys, true, ticket.generation());
         let mut blocks: Vec<Option<Bytes>> = vec![None; keys.len()];
         let part_of = |j: usize| {
@@ -2405,6 +2604,7 @@ impl FillPart {
                 ticket: Arc::clone(ticket),
                 cause: WriteCause::Fetch,
                 _slot: Some(slot),
+                offered: None,
                 _pending: Pending::new(core),
             });
             out.push((j, block));
@@ -2573,20 +2773,7 @@ impl Core {
                 wait.push((j, rx.clone()));
                 continue;
             }
-            let (tx, rx) = watch::channel(Slot::Pending);
-            inflight.next_id += 1;
-            let id = inflight.next_id;
-            inflight.map.insert(key, (id, rx));
-            lead.push((
-                j,
-                SlotGuard {
-                    core: Arc::clone(self),
-                    key,
-                    id,
-                    tx,
-                    listed: true,
-                },
-            ));
+            lead.push((j, inflight.insert(self, key, Slot::Pending)));
         }
         (lead, wait)
     }
@@ -2657,7 +2844,11 @@ impl Core {
         // put admitted just before the release may take it too: the bytes are
         // the same upload's, the commit succeeded, and no read fill can be
         // listed while the path was held.
-        let committed = ticket.committed.get().filter(|_| !names_version(meta));
+        let committed = ticket
+            .committed
+            .get()
+            .filter(|_| !names_version(meta))
+            .map(Arc::as_ref);
         match self.store.put(key, bytes, committed.unwrap_or(meta)).await {
             Ok(written) => {
                 let mut gates = self.gates.lock();
@@ -2682,7 +2873,7 @@ impl Core {
         let mut gates = self.gates.lock();
         if let Some(gate) = gates.get_mut(store, path) {
             gate.held = gate.held.saturating_sub(n);
-            gate.generation += 1;
+            gate.advance();
             if kind == HoldKind::Change {
                 gate.changing = gate.changing.saturating_sub(n);
                 gate.changes += 1;
@@ -2755,9 +2946,8 @@ impl Core {
         .await;
     }
 
-    /// Waits, until one shared deadline, for blocks other reads are fetching.
-    /// [`Shared::Missing`] for a block whose fetch failed or did not finish
-    /// in time.
+    /// Waits, until one shared deadline, for blocks a read or upload claimed.
+    /// [`Shared::Missing`] for a block left unresolved or not ready in time.
     async fn await_shared(&self, wait: Vec<Waiter>) -> Vec<(usize, Shared)> {
         if wait.is_empty() {
             return Vec::new();
@@ -2804,6 +2994,7 @@ impl Core {
             ticket,
             cause,
             _slot: slot,
+            offered,
             _pending: pending,
         } = job;
         // Declared in this order so the claim is released before the write
@@ -2811,6 +3002,7 @@ impl Core {
         // finished or dropped write is still offered from the in-flight map.
         let _pending = pending;
         let _slot = slot;
+        let _offered = offered;
         let len = bytes.len() as u64;
         if !self.may_put(&ticket) {
             self.count_dropped(DroppedReason::Changed, len);
@@ -3143,6 +3335,205 @@ enum Feed {
     },
 }
 
+/// Cut blocks share the write jobs' buffers, bounded by the upload lane,
+/// running writers and one block awaiting a lane reservation per feeder.
+/// An upload's uncut claims are bounded by the smaller of its backlog plus
+/// carry bytes divided by `tuning.block_bytes` (rounded up), and the lane's
+/// available slots at commit plus one. The process-wide bound is the sum
+/// over feeding uploads. The payload backlog is bounded and each feeder
+/// carries at most one block outside it.
+/// Lock order: gates, `Hold.paths`, `offered`, block store, in-flight map.
+#[derive(Debug, Default)]
+struct Offered {
+    next: u64,
+    cut: HashMap<u64, CutBlock>,
+    uncut: HashMap<u64, SlotGuard>,
+    dropped_payload: bool,
+    feeder: FeederState,
+    invalidated: bool,
+    /// Keeps `wait_idle` behind the release of all uncut claims on exit.
+    feeding: Option<Pending>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum FeederState {
+    #[default]
+    Cutting,
+    WaitingForLane,
+    Ended,
+}
+
+impl Offered {
+    fn release_uncut(&mut self) {
+        if let Some(slot) = self.uncut.values().next() {
+            let core = Arc::clone(&slot.core);
+            release_slots(
+                &core,
+                std::mem::take(&mut self.uncut).into_values().collect(),
+            );
+        }
+    }
+
+    fn publish(
+        &mut self,
+        core: &Arc<Core>,
+        inflight: &mut InFlight,
+        generation: u64,
+        meta: &Arc<StoredMeta>,
+        next: u64,
+        digests: &[Digest],
+    ) {
+        debug_assert!(
+            self.uncut.is_empty(),
+            "an upload publishes its offers once, before any block is uncut"
+        );
+        for block in self.cut.values_mut() {
+            block.offer(core, inflight, generation, meta);
+        }
+        for (index, digest) in (next..).zip(digests.iter().copied()) {
+            let key = (digest, generation);
+            // Inserting over a held guard would drop it, and its drop locks
+            // the in-flight map this caller already holds.
+            if !self.uncut.contains_key(&index) && !inflight.map.contains_key(&key) {
+                self.uncut
+                    .insert(index, inflight.insert(core, key, Slot::Pending));
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CutBlock {
+    digest: Digest,
+    bytes: Bytes,
+    slot: Option<SlotGuard>,
+}
+
+impl CutBlock {
+    /// Offers the block unless a read already leads it. It is not offered
+    /// again if that read fails: the next read then fetches the block, as it
+    /// would without the queue.
+    fn offer(
+        &mut self,
+        core: &Arc<Core>,
+        inflight: &mut InFlight,
+        generation: u64,
+        meta: &Arc<StoredMeta>,
+    ) {
+        let key = (self.digest, generation);
+        if self.slot.is_none() && !inflight.map.contains_key(&key) {
+            let ready = Slot::Ready(self.bytes.clone(), Arc::clone(meta));
+            self.slot = Some(inflight.insert(core, key, ready));
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CutBlockGuard {
+    offered: Arc<Mutex<Offered>>,
+    index: u64,
+}
+
+impl Drop for CutBlockGuard {
+    fn drop(&mut self) {
+        self.offered.lock().cut.remove(&self.index);
+    }
+}
+
+struct FeedingGuard {
+    offered: Arc<Mutex<Offered>>,
+    ticket: Arc<Ticket>,
+}
+
+impl Drop for FeedingGuard {
+    fn drop(&mut self) {
+        let mut offered = self.offered.lock();
+        offered.feeder = FeederState::Ended;
+        offered.release_uncut();
+        offered.feeding = None;
+    }
+}
+
+#[derive(Clone)]
+struct UploadFeeder {
+    offered: Arc<Mutex<Offered>>,
+    lane: mpsc::Sender<WriteJob>,
+}
+
+impl UploadFeeder {
+    fn cut(&self, job: &mut WriteJob, index: u64) {
+        let mut offered = self.offered.lock();
+        if offered.invalidated || job.ticket.core.is_closed() {
+            return;
+        }
+        offered.next = index + 1;
+        let mut block = CutBlock {
+            digest: job.key.digest(),
+            bytes: job.bytes.clone(),
+            slot: offered.uncut.remove(&index),
+        };
+        if let Some(meta) = job.ticket.committed.get() {
+            if let Some(slot) = &block.slot {
+                slot.ready(block.bytes.clone(), meta);
+            } else {
+                let core = &job.ticket.core;
+                block.offer(
+                    core,
+                    &mut core.inflight.lock(),
+                    job.ticket.generation(),
+                    meta,
+                );
+            }
+        }
+        offered.cut.insert(index, block);
+        job.offered = Some(CutBlockGuard {
+            offered: Arc::clone(&self.offered),
+            index,
+        });
+    }
+
+    async fn send(&self, mut job: WriteJob, index: u64) -> bool {
+        self.cut(&mut job, index);
+        match self.lane.try_reserve() {
+            Ok(permit) => permit.send(job),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                {
+                    let mut offered = self.offered.lock();
+                    offered.feeder = FeederState::WaitingForLane;
+                    offered.release_uncut();
+                }
+                let Ok(permit) = self.lane.reserve().await else {
+                    return false;
+                };
+                self.offered.lock().feeder = FeederState::Cutting;
+                permit.send(job);
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => return false,
+        }
+        tokio::task::consume_budget().await;
+        true
+    }
+}
+
+#[cfg(feature = "test-util")]
+async fn pause_cut(core: &Core, index: u64, stage: UploadCutStage) {
+    let pause = {
+        let mut hook = core.upload_cut_pause.lock();
+        if hook
+            .as_ref()
+            .is_some_and(|p| p.index == index && p.stage == stage)
+        {
+            hook.take()
+        } else {
+            None
+        }
+    };
+    if let Some(pause) = pause {
+        pause.reached.notify_one();
+        pause.resume.notified().await;
+    }
+}
+
 /// Turns an upload's payloads, in the order they were fed, into entry
 /// writes of `object`'s blocks under `ticket`: every block as soon as the
 /// bytes after it arrive, with no metadata, and the last one once the upload
@@ -3155,9 +3546,23 @@ enum Feed {
 async fn feed_upload(
     core: Arc<Core>,
     object: ObjectKey,
-    ticket: Arc<Ticket>,
-    lane: mpsc::Sender<WriteJob>,
+    feeder: UploadFeeder,
+    feeding: FeedingGuard,
     mut fed: mpsc::UnboundedReceiver<Feed>,
+) {
+    tokio::select! {
+        biased;
+        () = core.closed.cancelled() => {}
+        () = cut_upload(&core, &object, &feeding.ticket, &feeder, &mut fed) => {}
+    }
+}
+
+async fn cut_upload(
+    core: &Arc<Core>,
+    object: &ObjectKey,
+    ticket: &Arc<Ticket>,
+    feeder: &UploadFeeder,
+    fed: &mut mpsc::UnboundedReceiver<Feed>,
 ) {
     let b = core.tuning.block_bytes;
     let mut carry = BytesMut::new();
@@ -3168,10 +3573,11 @@ async fn feed_upload(
         key: object.block(index),
         bytes,
         meta,
-        ticket: Arc::clone(&ticket),
+        ticket: Arc::clone(ticket),
         cause: WriteCause::Upload,
         _slot: None,
-        _pending: Pending::new(&core),
+        offered: None,
+        _pending: Pending::new(core),
     };
     let none = Arc::new(StoredMeta::NONE);
     while let Some(item) = fed.recv().await {
@@ -3192,19 +3598,22 @@ async fn feed_upload(
                         }
                         if carry.len() as u64 == b {
                             let block = std::mem::take(&mut carry).freeze();
-                            if lane
-                                .send(emit(carry_index, block, Arc::clone(&none)))
+                            if !feeder
+                                .send(emit(carry_index, block, Arc::clone(&none)), carry_index)
                                 .await
-                                .is_err()
                             {
                                 return;
                             }
                         }
                         if carry.is_empty() {
                             carry_index = at / b;
+                            #[cfg(feature = "test-util")]
+                            pause_cut(core, carry_index, UploadCutStage::BeforeCopy).await;
                         }
                         let n = to_usize(b - carry.len() as u64).min(rest.len());
                         carry.extend_from_slice(&rest[..n]);
+                        #[cfg(feature = "test-util")]
+                        pause_cut(core, carry_index, UploadCutStage::AfterCopy).await;
                         at += n as u64;
                         rest = &rest[n..];
                     }
@@ -3214,10 +3623,9 @@ async fn feed_upload(
                 // A whole block before the gap is kept; a part of one is not.
                 if carry.len() as u64 == b {
                     let block = std::mem::take(&mut carry).freeze();
-                    if lane
-                        .send(emit(carry_index, block, Arc::clone(&none)))
+                    if !feeder
+                        .send(emit(carry_index, block, Arc::clone(&none)), carry_index)
                         .await
-                        .is_err()
                     {
                         return;
                     }
@@ -3230,7 +3638,9 @@ async fn feed_upload(
                 let end = carry_index * b + carry.len() as u64;
                 if !carry.is_empty() && meta.size == Some(end) {
                     let block = std::mem::take(&mut carry).freeze();
-                    let _ = lane.send(emit(carry_index, block, meta)).await;
+                    feeder
+                        .send(emit(carry_index, block, meta), carry_index)
+                        .await;
                 }
                 return;
             }
@@ -3273,6 +3683,8 @@ pub(crate) struct Upload {
     hold: Option<Hold>,
     path: Arc<str>,
     object: ObjectKey,
+    feeder: UploadFeeder,
+    /// Kept through cleanup of the feeder's claims.
     ticket: Arc<Ticket>,
     /// Closed when the upload ends.
     feed: Option<mpsc::UnboundedSender<Feed>>,
@@ -3306,6 +3718,7 @@ impl Upload {
                 _pending: pending,
             }
         } else {
+            self.feeder.offered.lock().dropped_payload = true;
             self.core.count_dropped(DroppedReason::QueueFull, len);
             Feed::Gap {
                 offset,
@@ -3322,22 +3735,33 @@ impl Upload {
     /// block follows. When another change of the path came between, the
     /// upload fails instead.
     pub(crate) async fn complete(mut self, put: &PutResult) {
-        let meta = StoredMeta {
+        let meta = Arc::new(StoredMeta {
             e_tag: put.e_tag.clone(),
             last_modified: None,
             version: put.version.clone(),
             size: Some(self.fed),
-        };
-        let released = self.hold.as_ref().is_some_and(|hold| {
-            hold.release_to_upload(&self.path, &self.ticket, &self.object, &meta)
         });
-        if !released {
+        let end = self.fed.div_ceil(self.core.tuning.block_bytes);
+        let max_window = self.feeder.lane.max_capacity() as u64 + 1;
+        let first = self.feeder.offered.lock().next;
+        let prepared = PreparedClaims {
+            first,
+            end,
+            digests: (first..end.min(first.saturating_add(max_window)))
+                .map(|index| self.object.block(index).digest())
+                .collect(),
+        };
+        let committed = self
+            .hold
+            .as_ref()
+            .is_some_and(|hold| hold.release_to_upload(&self, &meta, &prepared));
+        if !committed {
             self.fail().await;
             return;
         }
         if let Some(feed) = self.feed.take() {
             let _ = feed.send(Feed::Last {
-                meta: Arc::new(meta),
+                meta,
                 _pending: Pending::new(&self.core),
             });
         }
@@ -3535,6 +3959,41 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn offering_a_cut_block_keeps_its_existing_slot() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = NodeCache::open(NodeCacheConfig::new(tmp.path(), 64 << 20))
+            .await
+            .expect("cache");
+        let core = &cache.core;
+        let ns = core.namespace("s3://bucket/");
+        let digest = object_key(
+            &ns,
+            &Path::from("t/AlreadyOffered.vortex"),
+            core.tuning.block_bytes,
+        )
+        .block(0)
+        .digest();
+        let key = (digest, 7);
+        let mut inflight = core.inflight.lock();
+        let mut slot = inflight.insert(core, key, Slot::Pending);
+        let original = slot.id;
+        slot.unlist(&mut inflight);
+        // Model an empty map entry without letting an incorrect replacement
+        // deadlock the test by dropping a listed guard under this lock.
+        slot.listed = false;
+        let mut block = CutBlock {
+            digest,
+            bytes: Bytes::from_static(b"queued"),
+            slot: Some(slot),
+        };
+        block.offer(core, &mut inflight, key.1, &Arc::new(meta("etag")));
+        let listed = inflight.map.contains_key(&key);
+        drop(inflight);
+        assert_eq!(block.slot.as_ref().expect("existing slot").id, original);
+        assert!(!listed, "the call must not publish a replacement slot");
+    }
+
     /// A late block of an upload, written after a read filled the block with
     /// the store's e-tag, takes the upload's committed identity, proves the
     /// same version and is skipped. With no committed identity it names no
@@ -3566,7 +4025,7 @@ mod tests {
                 .expect("read fill");
             let ticket = core.enter(&ns, path.as_ref());
             if committed {
-                ticket.committed.set(meta("A")).expect("commit");
+                ticket.committed.set(Arc::new(meta("A"))).expect("commit");
             }
             outcomes.push(
                 core.put_entry(&ticket, &object.block(0), bytes.clone(), &StoredMeta::NONE)
