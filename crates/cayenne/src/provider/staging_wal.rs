@@ -1495,6 +1495,34 @@ struct LocatedStagingWal {
     location: String,
 }
 
+impl StagingWal {
+    /// Whether the recovery of a local table may stop on this WAL, found in
+    /// `write_dir`, and leave the table unopened. It stops on a write whose
+    /// target was the current snapshot and is not `current_snapshot`, the
+    /// table's now, and on one with a file in neither `write_dir` nor its
+    /// target's directory under `table_dir`. These are the tests
+    /// [`CayenneTableProvider::ensure_no_incomplete_write`] applies to a WAL
+    /// it has not discarded first, so `true` says the pass may stop here, not
+    /// that it does. Reads the filesystem, so it blocks.
+    pub(crate) fn may_stop_local_recovery(
+        &self,
+        write_dir: &std::path::Path,
+        table_dir: &std::path::Path,
+        current_snapshot: &str,
+    ) -> bool {
+        if self.target_kind == StagingWalTargetKind::CurrentSnapshot
+            && self.target_snapshot != current_snapshot
+        {
+            return true;
+        }
+        let target_dir = table_dir.join(&self.target_snapshot);
+        self.staged_files.iter().any(|file| {
+            std::fs::metadata(write_dir.join(file)).is_err()
+                && std::fs::metadata(target_dir.join(file)).is_err()
+        })
+    }
+}
+
 /// The bytes of a staging WAL file, as recovery reads them.
 #[derive(Debug)]
 pub(crate) enum StagingWalRead {

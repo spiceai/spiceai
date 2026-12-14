@@ -7458,9 +7458,7 @@ async fn inspect_stored_data_files(
                                 .map_err(|source| CatalogError::Io { source })?,
                         ),
                     };
-                    staged.get(&file.file_path).map_or(Err(source), |staged| {
-                        std::fs::metadata(staged).map(|metadata| (staged.clone(), metadata))
-                    })
+                    stat_staged_or_moved_in(staged.get(&file.file_path).cloned(), in_snapshot)
                 }
                 found => found.map(|metadata| (in_snapshot, metadata)),
             };
@@ -7533,6 +7531,25 @@ async fn inspect_stored_data_files(
     })?
 }
 
+/// The path and metadata of a recorded file that was not in its snapshot's
+/// directory a moment ago: at `in_staging`, where a flush left it, or else at
+/// `in_snapshot`, looked at again. A flush that is still running moves its
+/// file in and removes its WAL between the looks, and the file is then at
+/// neither place the first time each is looked at.
+fn stat_staged_or_moved_in(
+    in_staging: Option<std::path::PathBuf>,
+    in_snapshot: std::path::PathBuf,
+) -> std::io::Result<(std::path::PathBuf, std::fs::Metadata)> {
+    if let Some(in_staging) = in_staging {
+        match std::fs::metadata(&in_staging) {
+            Ok(metadata) => return Ok((in_staging, metadata)),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(source),
+        }
+    }
+    std::fs::metadata(&in_snapshot).map(|metadata| (in_snapshot, metadata))
+}
+
 /// The data files a flush of the write buffer left staged for `snapshot_id`
 /// under a table's staging directory, by file name, when it was interrupted
 /// between its commit and the move of its files. They are the files the
@@ -7543,11 +7560,14 @@ async fn inspect_stored_data_files(
 /// caller asks for the table's current snapshot only, the one recovery moves
 /// a flush's files into.
 ///
-/// None counts when recovery would move none: it refuses the table on a WAL
-/// at the top of the staging directory or on one whose intact bytes it cannot
-/// parse, before it moves any file, and a staging path that is not a
-/// directory stages nothing. The recorded files are then missing, as they are
-/// without a staged copy.
+/// None counts when recovery would leave the table unopened: it refuses the
+/// table on a WAL at the top of the staging directory, on one whose intact
+/// bytes it cannot parse, and on a write it may stop on
+/// ([`StagingWal::may_stop_local_recovery`]), wherever that write is in its
+/// pass. A staging path that is not a directory stages nothing. The recorded
+/// files are then missing, as they are without a staged copy.
+///
+/// [`StagingWal::may_stop_local_recovery`]: crate::provider::staging_wal::StagingWal::may_stop_local_recovery
 ///
 /// # Errors
 ///
@@ -7573,6 +7593,9 @@ fn staged_inline_flush_files(
         Err(source) if not_a_directory(&source) => return Ok(staged),
         Err(source) => return Err(source),
     }
+    let Some(table_dir) = staging_dir.parent() else {
+        return Ok(staged);
+    };
     let writes = match std::fs::read_dir(staging_dir) {
         Ok(writes) => writes,
         Err(source) if not_found(&source) || not_a_directory(&source) => return Ok(staged),
@@ -7597,6 +7620,9 @@ fn staged_inline_flush_files(
             StagingWalRead::Corrupt(_) => continue,
             StagingWalRead::Unreadable(_) => return Ok(HashMap::new()),
         };
+        if wal.may_stop_local_recovery(&write_dir, table_dir, snapshot_id) {
+            return Ok(HashMap::new());
+        }
         if wal.target_snapshot != snapshot_id || wal.replaces_inlined.is_empty() {
             continue;
         }
@@ -15206,6 +15232,15 @@ mod tests {
                 });
         }
 
+        // Recovery finishes that flush: its file is in the snapshot, and its
+        // staging is gone.
+        let flush_dir = table_dir
+            .join(crate::provider::constants::STAGING_DIR_NAME)
+            .join(format!("flush-into-{}", table.current_snapshot_id));
+        std::fs::rename(flush_dir.join("b.vortex"), snapshot_dir.join("b.vortex"))
+            .expect("move the staged file into the snapshot");
+        std::fs::remove_dir_all(&flush_dir).expect("remove the flush's staging");
+
         let protected_id = "protected-snapshot";
         catalog
             .set_snapshot_sequence(&table.table_id, protected_id, 7, None)
@@ -15253,11 +15288,13 @@ mod tests {
         );
     }
 
-    /// A staged file counts only when the table's recovery would move it.
-    /// Recovery refuses a table, before it moves any file, on a WAL at the top
-    /// of its staging directory and on a WAL whose intact bytes it cannot
-    /// parse, and a staging path that is not a directory stages nothing. In
-    /// each case the recorded file is missing, as it is without a staged copy.
+    /// A staged file counts only when the table's recovery would open the
+    /// table. Recovery refuses a table on a WAL at the top of its staging
+    /// directory, on a WAL whose intact bytes it cannot parse, on a write
+    /// whose target is no longer the current snapshot, and on a write with a
+    /// file in neither its staging directory nor its target; and a staging
+    /// path that is not a directory stages nothing. In each case the recorded
+    /// file is missing, as it is without a staged copy.
     #[tokio::test]
     async fn a_staged_file_does_not_count_when_recovery_would_move_none() {
         for (table_name, block) in [
@@ -15266,6 +15303,14 @@ mod tests {
                 "a WAL at the top of the staging directory",
             ),
             ("blocked_by_unread_wal", "a WAL that does not parse"),
+            (
+                "blocked_by_old_target",
+                "a write into a snapshot that is not current",
+            ),
+            (
+                "blocked_by_lost_file",
+                "a write with a file in neither place",
+            ),
             ("blocked_by_file", "a staging path that is a file"),
         ] {
             let (catalog, base_path, snapshot_dir, _db, _root) =
@@ -15300,6 +15345,46 @@ mod tests {
                     )
                     .expect("copy the flush's WAL to the top of the staging directory");
                 }
+                "a write into a snapshot that is not current" => {
+                    let other_write = staging_dir.join("another-write");
+                    std::fs::create_dir_all(&other_write)
+                        .expect("create another write's directory");
+                    std::fs::write(other_write.join("c.vortex"), [0_u8; 7])
+                        .expect("stage the other write's file");
+                    std::fs::write(
+                        other_write.join(crate::provider::constants::STAGING_WAL_FILENAME),
+                        serde_json::to_vec(&crate::provider::staging_wal::StagingWal {
+                            table_name: "stored".to_string(),
+                            target_snapshot: "an-earlier-snapshot".to_string(),
+                            target_kind:
+                                crate::provider::staging_wal::StagingWalTargetKind::CurrentSnapshot,
+                            staged_files: vec!["c.vortex".to_string()],
+                            created_at: "2026-01-01T00:00:00Z".to_string(),
+                            replaces_inlined: vec![],
+                        })
+                        .expect("encode the other write's WAL"),
+                    )
+                    .expect("write the other write's WAL");
+                }
+                "a write with a file in neither place" => {
+                    let other_write = staging_dir.join("another-write");
+                    std::fs::create_dir_all(&other_write)
+                        .expect("create another write's directory");
+                    std::fs::write(
+                        other_write.join(crate::provider::constants::STAGING_WAL_FILENAME),
+                        serde_json::to_vec(&crate::provider::staging_wal::StagingWal {
+                            table_name: "stored".to_string(),
+                            target_snapshot: table.current_snapshot_id.clone(),
+                            target_kind:
+                                crate::provider::staging_wal::StagingWalTargetKind::CurrentSnapshot,
+                            staged_files: vec!["lost.vortex".to_string()],
+                            created_at: "2026-01-01T00:00:00Z".to_string(),
+                            replaces_inlined: vec![],
+                        })
+                        .expect("encode the other write's WAL"),
+                    )
+                    .expect("write the other write's WAL");
+                }
                 "a WAL that does not parse" => {
                     let other_write = staging_dir.join("another-write");
                     std::fs::create_dir_all(&other_write)
@@ -15324,7 +15409,8 @@ mod tests {
                     SettingsChangeAction::Rebuild,
                 ))
                 .await
-                .expect_err("the recorded file is missing");
+                .err()
+                .unwrap_or_else(|| panic!("{block}: the recorded file is missing"));
             let CatalogError::StoredDataFilesRequireRebuild { damage, .. } = &error else {
                 panic!("{block}: expected StoredDataFilesRequireRebuild, got {error:?}");
             };
@@ -15336,10 +15422,109 @@ mod tests {
         }
     }
 
+    /// Another write's staging beside a flush's does not stop the flush's file
+    /// counting when recovery handles that write: one whose files are all
+    /// staged, and one whose files are already in the current snapshot.
+    #[tokio::test]
+    async fn a_staged_file_counts_beside_a_write_recovery_handles() {
+        let (catalog, base_path, snapshot_dir, _db, _root) =
+            table_with_stored_files("beside_a_write").await;
+        let table = catalog
+            .get_table("beside_a_write")
+            .await
+            .expect("get table");
+        let table_dir = snapshot_dir
+            .parent()
+            .expect("the snapshot directory has a table directory");
+        let staging_dir = table_dir.join(crate::provider::constants::STAGING_DIR_NAME);
+        std::fs::remove_file(snapshot_dir.join("b.vortex")).expect("remove a current file");
+        stage_flush_files(table_dir, &table.current_snapshot_id, &[("b.vortex", 20)]);
+        for (write, staged_file) in [
+            ("a-staged-append", "c.vortex"),
+            ("a-moved-append", "a.vortex"),
+        ] {
+            let write_dir = staging_dir.join(write);
+            std::fs::create_dir_all(&write_dir).expect("create the write's directory");
+            if staged_file == "c.vortex" {
+                std::fs::write(write_dir.join(staged_file), [0_u8; 7])
+                    .expect("stage the write's file");
+            }
+            std::fs::write(
+                write_dir.join(crate::provider::constants::STAGING_WAL_FILENAME),
+                serde_json::to_vec(&crate::provider::staging_wal::StagingWal {
+                    table_name: "stored".to_string(),
+                    target_snapshot: table.current_snapshot_id.clone(),
+                    target_kind:
+                        crate::provider::staging_wal::StagingWalTargetKind::CurrentSnapshot,
+                    staged_files: vec![staged_file.to_string()],
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                    replaces_inlined: vec![],
+                })
+                .expect("encode the write's WAL"),
+            )
+            .expect("write the write's WAL");
+        }
+        for settings_change in EVERY_SETTINGS_CHANGE {
+            catalog
+                .create_table(reopen_options(
+                    "beside_a_write",
+                    &base_path,
+                    settings_change,
+                ))
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{settings_change:?}: the flush's staged file counts: {error}")
+                });
+        }
+    }
+
+    /// A recorded file that was not in its snapshot a moment ago is found
+    /// where a flush staged it, and in the snapshot again when the flush moved
+    /// it in between the two looks, whether or not the staging listing still
+    /// named it. A file at neither place is not found.
+    #[test]
+    fn a_recorded_file_is_found_staged_or_moved_in() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let in_snapshot = dir.path().join("snapshot.vortex");
+        let in_staging = dir.path().join("staged.vortex");
+        let gone = dir.path().join("gone.vortex");
+        std::fs::write(&in_snapshot, [0_u8; 3]).expect("write the moved-in file");
+        std::fs::write(&in_staging, [0_u8; 4]).expect("write the staged file");
+
+        let found = |staged: Option<&std::path::Path>, snapshot: &std::path::Path| {
+            stat_staged_or_moved_in(
+                staged.map(std::path::Path::to_path_buf),
+                snapshot.to_path_buf(),
+            )
+            .map(|(path, metadata)| (path, metadata.len()))
+            .map_err(|source| source.kind())
+        };
+        assert_eq!(
+            found(Some(&in_staging), &gone),
+            Ok((in_staging.clone(), 4)),
+            "staged"
+        );
+        assert_eq!(
+            found(None, &in_snapshot),
+            Ok((in_snapshot.clone(), 3)),
+            "moved in, and no longer staged when staging was listed"
+        );
+        assert_eq!(
+            found(Some(&gone), &in_snapshot),
+            Ok((in_snapshot.clone(), 3)),
+            "moved in after staging was listed"
+        );
+        assert_eq!(
+            found(Some(&gone), &gone),
+            Err(std::io::ErrorKind::NotFound),
+            "at neither place"
+        );
+    }
+
     /// A snapshot directory that is gone is not damage when a flush left every
     /// recorded file staged for the current snapshot: recovery creates the
     /// directory again and moves the files in. With one recorded file not
-    /// staged, the directory is missing as before.
+    /// staged, the directory is reported missing.
     #[tokio::test]
     async fn a_missing_snapshot_directory_is_not_damage_when_a_flush_staged_every_file() {
         let (catalog, base_path, snapshot_dir, _db, _root) =

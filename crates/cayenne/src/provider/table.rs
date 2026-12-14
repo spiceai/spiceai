@@ -34324,8 +34324,8 @@ impl CayenneTableProvider {
 
     /// Rebuild the current snapshot's manifest from a listing of its directory,
     /// for a table that stages a write's files before it moves them there.
-    /// `None`, with nothing written, when the snapshot is no longer the current
-    /// one.
+    /// `None` when the snapshot is found replaced as the listed files' rows are
+    /// added: none is added then.
     ///
     /// The flush of such a table's inline rows commits its staged file's
     /// manifest row, and only then moves the file into the snapshot

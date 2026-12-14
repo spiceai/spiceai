@@ -1421,9 +1421,11 @@ async fn a_flush_cancelled_after_its_commit_refuses_writes_until_reopened(
             // that keeps serving until its restart runs it. A table that stages
             // its flush's file has that file's manifest row as the only proof the
             // flush committed, and the listing does not hold the file: the rebuild
-            // must leave the row. The rebuild is run here itself, since the pass
-            // the appends queued may already have run; the drain then ends this
-            // instance's maintenance before another opens the table.
+            // must leave the row. The keyed table stages no file: its flush wrote
+            // into a snapshot of its own, and its rows are left as any are. The
+            // rebuild is run here itself, since the pass the appends queued may
+            // already have run; the drain then ends this instance's maintenance
+            // before another opens the table.
             let named_by_the_commit = manifest_file_names(&fixture, &table_id).await?;
             assert!(
                 !named_by_the_commit.is_empty(),
@@ -1449,8 +1451,10 @@ async fn a_flush_cancelled_after_its_commit_refuses_writes_until_reopened(
             // against the manifest before the table opens, here under the rule of
             // a dataset that is dropped and reloaded from its source on any file
             // the manifest records and the check does not find. A table that
-            // stages its flush's file has that file recorded and not yet in its
-            // snapshot: the check finds it staged, and recovery moves it in.
+            // stages its flush's file, the one without a primary key, has that
+            // file recorded and not yet in its snapshot: the check finds it
+            // staged, and recovery moves it in. The keyed table's flush wrote its
+            // file into a snapshot of its own, where the check finds it.
             let loaded = Arc::new(
                 fixture
                     .data_store
@@ -1702,8 +1706,10 @@ fn a_manifest_rebuild_during_a_flush_keeps_the_rows_its_commit_wrote_sqlite() ->
 /// directory does not hold the file until the move: a manifest rebuilt as that
 /// listing would drop the row, and a flush interrupted before its move would
 /// lose its rows on reload. A rebuild after the move names the same files.
-/// For a table without a primary key and one with, on the SQLite metastore: a
-/// table in the object-native location runs no such rebuild.
+/// On the SQLite metastore: a table in the object-native location runs no
+/// such rebuild. The table without a primary key is the one that stages its
+/// flush's file. The keyed one writes its flush into a snapshot of its own,
+/// and is here to show the rebuild leaves that snapshot's rows too.
 async fn a_manifest_rebuild_during_a_flush_keeps_the_rows_its_commit_wrote(
     fixture: common::TestFixture,
 ) -> TestResult {
