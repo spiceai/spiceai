@@ -444,7 +444,7 @@ impl FileOpener for VortexOpener {
             // Resolved before the filter below so that a split whose byte range covers no
             // whole row group still short-circuits to an empty stream, rather than
             // reporting a pushdown failure it will never act on.
-            let row_range = match file.range {
+            let mut row_range = match file.range {
                 Some(file_range) => {
                     let natural_split_ranges = natural_split_ranges_for_file(
                         natural_split_ranges.as_ref(),
@@ -616,8 +616,16 @@ impl FileOpener for VortexOpener {
                         .map_err(|e| {
                             exec_datafusion_err!("Failed to evaluate Vortex zone pruning: {e}")
                         })?;
-                    if pruned.all_false() {
+                    let (Some(first), Some(last)) = (pruned.first(), pruned.last()) else {
                         return Ok(stream::empty().boxed());
+                    };
+                    // Scan only the rows between the first and last surviving zone: the scan
+                    // starts tasks for every split of its range, so on a sorted file a key
+                    // lookup would otherwise pay for the whole file to read one zone.
+                    if narrow_scan_enabled() {
+                        row_range = Some(
+                            prune_range.start + first as u64..prune_range.start + last as u64 + 1,
+                        );
                     }
                 }
 
@@ -781,6 +789,13 @@ fn key_equality(predicate: &PhysicalExprRef, column: &str, schema: &Schema) -> O
             }
             key_blocks::integer_literal(literal.value())
         })
+}
+
+/// Experiment only: `EXP_NARROW_SCAN=0` restores the whole-file scan.
+fn narrow_scan_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("EXP_NARROW_SCAN").as_deref() != Ok("0"));
+    *ENABLED
 }
 
 /// Reads the rows of `ranges` that satisfy `filter` straight from `reader`, one
