@@ -85,56 +85,56 @@ models:
       system_prompt: *system_prompt
 
 datasets:
-  - from: s3://spiceai-demo-datasets/tpch/customer/
+  - from: s3://spice-datasets-gjezag77s0hu/tpch/customer/
     name: customer
     params:
       file_format: parquet
       allow_http: true
     acceleration: *default_acceleration
 
-  - from: s3://spiceai-demo-datasets/tpch/lineitem/
+  - from: s3://spice-datasets-gjezag77s0hu/tpch/lineitem/
     name: lineitem
     params:
       file_format: parquet
       allow_http: true
     acceleration: *default_acceleration
 
-  - from: s3://spiceai-demo-datasets/tpch/nation/
+  - from: s3://spice-datasets-gjezag77s0hu/tpch/nation/
     name: nation
     params:
       file_format: parquet
       allow_http: true
     acceleration: *default_acceleration
 
-  - from: s3://spiceai-demo-datasets/tpch/orders/
+  - from: s3://spice-datasets-gjezag77s0hu/tpch/orders/
     name: orders
     params:
       file_format: parquet
       allow_http: true
     acceleration: *default_acceleration
 
-  - from: s3://spiceai-demo-datasets/tpch/part/
+  - from: s3://spice-datasets-gjezag77s0hu/tpch/part/
     name: part
     params:
       file_format: parquet
       allow_http: true
     acceleration: *default_acceleration
 
-  - from: s3://spiceai-demo-datasets/tpch/partsupp/
+  - from: s3://spice-datasets-gjezag77s0hu/tpch/partsupp/
     name: partsupp
     params:
       file_format: parquet
       allow_http: true
     acceleration: *default_acceleration
 
-  - from: s3://spiceai-demo-datasets/tpch/region/
+  - from: s3://spice-datasets-gjezag77s0hu/tpch/region/
     name: region
     params:
       file_format: parquet
       allow_http: true
     acceleration: *default_acceleration
 
-  - from: s3://spiceai-demo-datasets/tpch/supplier/
+  - from: s3://spice-datasets-gjezag77s0hu/tpch/supplier/
     name: supplier
     params:
       file_format: parquet
