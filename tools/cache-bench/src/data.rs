@@ -44,8 +44,11 @@ pub async fn load(
     };
     let factory = Arc::new(VortexFormatFactory::new().with_options(opts));
     // One partition keeps the source's sort order across the written files.
+    let mut config = SessionConfig::new().with_target_partitions(1);
+    // Names keep their spelling, as in Spice SQL.
+    config.options_mut().sql_parser.enable_ident_normalization = false;
     let mut builder = SessionStateBuilder::new()
-        .with_config(SessionConfig::new().with_target_partitions(1))
+        .with_config(config)
         .with_default_features()
         .with_table_factory(
             factory.get_ext().to_uppercase(),
