@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! `cache-bench suite <file>`: runs a TOML suite, one fresh process per run,
+//! `warm-tier-bench suite <file>`: runs a TOML suite, one fresh process per run,
 //! into one results directory: `results.jsonl`, the suite file, the command
 //! of every run, the sources (`src-<hash>/`) and `report.md`.
 //!
@@ -42,7 +42,7 @@ pub struct SuiteArgs {
     #[command(flatten)]
     pub store: StoreArgs,
     /// Parent of the results directory; overrides the suite's `output`.
-    #[arg(long, env = "CACHE_BENCH_RESULTS_DIR")]
+    #[arg(long, env = "WARM_TIER_BENCH_RESULTS_DIR")]
     pub out_dir: Option<PathBuf>,
     /// Latency profile for every run; overrides the suite's `profile`.
     #[arg(long)]
@@ -83,7 +83,7 @@ pub struct Arm {
     /// `workload` arguments of this arm (`--slab-mib 16`, `--canary slow-read`).
     #[serde(default)]
     pub args: Vec<String>,
-    /// Another build of `cache-bench` to run this arm with; default: this one.
+    /// Another build of `warm-tier-bench` to run this arm with; default: this one.
     pub bin: Option<PathBuf>,
 }
 
@@ -100,7 +100,7 @@ pub struct Step {
 }
 
 fn default_output() -> PathBuf {
-    PathBuf::from("cache-bench-results")
+    PathBuf::from("warm-tier-bench-results")
 }
 fn one() -> u64 {
     1

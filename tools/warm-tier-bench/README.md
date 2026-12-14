@@ -1,4 +1,4 @@
-# cache-bench
+# warm-tier-bench
 
 Measures the Cayenne warm tier (local disk) as it ships: `object_store_cache::NodeCache`,
 bound to a location the way `spiced` binds it (`cayenne::disk_cache::DiskCacheBinding`:
@@ -28,8 +28,8 @@ Build it one way only, so results compare (the report flags builds that
 differ):
 
 ```bash
-cargo build -p cache-bench --release
-B=target/release/cache-bench
+cargo build -p warm-tier-bench --release
+B=target/release/warm-tier-bench
 
 # Point lookups: cold (first lookup of each key), warm, after a restart.
 $B workload lookup --store mem --files 8 --file-mib 32 --keys 4096 --secs 10
@@ -45,12 +45,12 @@ $B workload replay --store mem --speed 4 \
   --log /path/to/access.log
 
 # A suite with its report.
-$B suite tools/cache-bench/suites/canary-slow-read.toml --store mem
+$B suite tools/warm-tier-bench/suites/canary-slow-read.toml --store mem
 ```
 
 Add `--out results.jsonl` to append the lines to a file (stdout always gets
 them), and `--name`, `--label`, `--tag` to label them. A run whose result
-line cannot be written fails. `cache-bench report DIR|FILE...` finds
+line cannot be written fails. `warm-tier-bench report DIR|FILE...` finds
 `suite.toml` beside the results; for results not written by `suite`, name
 the reference arm with `--reference <arm>`.
 
@@ -59,7 +59,7 @@ the reference arm with `--reference <arm>`.
 | `--store` | objects live in | latency added (`--profile`, default) |
 |---|---|---|
 | `mem` | process memory, written at the start of each run | `s3` |
-| `dir` | `--data-dir` (`CACHE_BENCH_DATA_DIR`); kept across runs, rewritten only when a size differs | `s3` |
+| `dir` | `--data-dir` (`WARM_TIER_BENCH_DATA_DIR`); kept across runs, rewritten only when a size differs | `s3` |
 | `s3` | an S3-compatible bucket (`--endpoint`, `--bucket`, `--prefix`, `AWS_*` credentials) | `none` |
 
 The latency model (`src/modeled.rs`), per GET: first byte log-normal, then the
@@ -86,12 +86,12 @@ temporary directory per run unless `--cache-dir` is given.
 ### Against RustFS
 
 ```bash
-docker run -d --name cache-bench-rustfs -p 9000:9000 \
+docker run -d --name warm-tier-bench-rustfs -p 9000:9000 \
   -e RUSTFS_ACCESS_KEY=cachebench -e RUSTFS_SECRET_KEY=cachebench-secret \
   rustfs/rustfs:1.0.0 /data
 export AWS_ACCESS_KEY_ID=cachebench AWS_SECRET_ACCESS_KEY=cachebench-secret AWS_REGION=us-east-1
-aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://cache-bench
-$B workload mix --store s3 --endpoint http://127.0.0.1:9000 --bucket cache-bench \
+aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://warm-tier-bench
+$B workload mix --store s3 --endpoint http://127.0.0.1:9000 --bucket warm-tier-bench \
   --size-scale 0.1 --warm-secs 10 --secs 20 --disk-mb 768
 ```
 
@@ -286,7 +286,7 @@ name = "shipped"
 [[arm]]
 name = "slab16"
 args = ["--slab-mib", "16"]
-# bin = "/path/to/other/cache-bench"   # another build: A/B of a code change
+# bin = "/path/to/other/warm-tier-bench"   # another build: A/B of a code change
 
 [[step]]
 kind = "scan-hot"
@@ -294,7 +294,7 @@ args = ["--disk-mb", "2048"]
 seed = 1
 ```
 
-`cache-bench suite FILE [--store …] [--profile …] [--out-dir …] [--dry-run]`
+`warm-tier-bench suite FILE [--store …] [--profile …] [--out-dir …] [--dry-run]`
 runs every step on every arm per repetition, the arm order rotated each
 repetition, one fresh process per run, into
 `<out-dir>/<name>-<timestamp>/`: `results.jsonl`, `suite.toml`,
@@ -389,7 +389,7 @@ $B a14 run --dir /tmp/a14 --cell footers-1tb-170 --arm disk --cache-dir /tmp/a14
 ```bash
 $B generate --sf 10                                   # DuckDB CLI on PATH
 $B ingest --parquet lineitem.parquet --table lineitem # alias: load
-$B upload --store s3 --endpoint http://127.0.0.1:9000 --bucket cache-bench --table lineitem
+$B upload --store s3 --endpoint http://127.0.0.1:9000 --bucket warm-tier-bench --table lineitem
 ```
 
 ## Sources with every result
@@ -398,13 +398,13 @@ $B upload --store s3 --endpoint http://127.0.0.1:9000 --bucket cache-bench --tab
 workspace commit and `dirty=yes|no|unknown`), `uncommitted.diff` (`git diff
 HEAD` over the whole workspace) and `untracked.txt` (SHA-256, size and path
 of each untracked, not ignored file; files over 64 MiB by size only, nested
-repositories by name; `cache-bench-data/` and `cache-bench-results/` are
+repositories by name; `warm-tier-bench-data/` and `warm-tier-bench-results/` are
 gitignored, at any depth), and in `BUILD` the profile (named by the output
 directory, so `release-lto` is not `release`), opt level, debug info,
 target, `RUSTFLAGS` and rustc version; features are not recorded, since a
 build script sees only its own crate's. The build script runs on every
 build, since any path in the workspace can change the diff: each cargo
-command that builds cache-bench recompiles it (about 1 s checked, 17 s
+command that builds warm-tier-bench recompiles it (about 1 s checked, 17 s
 release). `workload --out`, `a14 run`
 and `suite` write them next to their results as `src-<hash>/`, and every
 result line carries the hash (`src`). `report` recomputes it and stops when

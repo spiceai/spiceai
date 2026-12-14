@@ -64,21 +64,21 @@ pub struct StoreArgs {
     #[arg(
         long,
         alias = "remote-dir",
-        env = "CACHE_BENCH_DATA_DIR",
-        default_value = "cache-bench-data"
+        env = "WARM_TIER_BENCH_DATA_DIR",
+        default_value = "warm-tier-bench-data"
     )]
     pub data_dir: PathBuf,
     /// Backend of the remote store.
-    #[arg(long, value_enum, env = "CACHE_BENCH_STORE", default_value = "dir")]
+    #[arg(long, value_enum, env = "WARM_TIER_BENCH_STORE", default_value = "dir")]
     pub store: StoreKind,
     /// S3 endpoint URL, e.g. `http://127.0.0.1:9000` (omit for AWS S3).
-    #[arg(long, env = "CACHE_BENCH_S3_ENDPOINT")]
+    #[arg(long, env = "WARM_TIER_BENCH_S3_ENDPOINT")]
     pub endpoint: Option<String>,
     /// S3 bucket.
-    #[arg(long, env = "CACHE_BENCH_S3_BUCKET")]
+    #[arg(long, env = "WARM_TIER_BENCH_S3_BUCKET")]
     pub bucket: Option<String>,
     /// Key prefix under which `<table>/*.vortex` live in the bucket.
-    #[arg(long, env = "CACHE_BENCH_S3_PREFIX", default_value = "")]
+    #[arg(long, env = "WARM_TIER_BENCH_S3_PREFIX", default_value = "")]
     pub prefix: String,
 }
 
@@ -130,7 +130,7 @@ impl StoreArgs {
 
     fn s3(&self) -> Result<Arc<dyn ObjectStore>> {
         let Some(bucket) = &self.bucket else {
-            bail!("--store s3 needs --bucket (or CACHE_BENCH_S3_BUCKET)");
+            bail!("--store s3 needs --bucket (or WARM_TIER_BENCH_S3_BUCKET)");
         };
         let mut b = AmazonS3Builder::from_env().with_bucket_name(bucket);
         if std::env::var_os("AWS_REGION").is_none()

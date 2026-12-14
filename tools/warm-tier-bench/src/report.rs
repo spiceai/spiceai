@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! `cache-bench report <dir|file.jsonl>...`: Markdown tables of a results
+//! `warm-tier-bench report <dir|file.jsonl>...`: Markdown tables of a results
 //! directory (or result files): the source snapshot check, then per workload,
 //! phase and request class the tail latency of every arm per repetition with
 //! its counters, and each arm compared with the reference arm. A metric
@@ -221,7 +221,7 @@ pub fn render(
     let mut problems: Vec<String> = Vec::new();
     let (rows, dirs) = load_rows(paths)?;
     let mut o = String::new();
-    writeln!(o, "# cache-bench report\n")?;
+    writeln!(o, "# warm-tier-bench report\n")?;
     writeln!(
         o,
         "{} result lines from {}.\n",

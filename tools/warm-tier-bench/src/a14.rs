@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! `cache-bench a14`: plan Task A14 Step 2. Synthetic metastore objects (and
+//! `warm-tier-bench a14`: plan Task A14 Step 2. Synthetic metastore objects (and
 //! Vortex footer regions) of the counts and sizes `a14-non-vortex-reads.md`
 //! derives, read with the design's cold-open request pattern (head; then the
 //! checkpoint root and the tail batches in parallel; then pages; then deletion
@@ -311,7 +311,7 @@ fn cell(name: &str) -> Result<Cell> {
     cells()
         .into_iter()
         .find(|c| c.name == name)
-        .with_context(|| format!("unknown cell '{name}'; see `cache-bench a14 cells`"))
+        .with_context(|| format!("unknown cell '{name}'; see `warm-tier-bench a14 cells`"))
 }
 
 /// Object `i` of a group, named where Cayenne keeps it: footer-region files

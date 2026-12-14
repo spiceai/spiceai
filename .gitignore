@@ -23,9 +23,9 @@ spicepod.yaml
 
 target/
 
-# cache-bench data and results (tools/cache-bench)
-cache-bench-data/
-cache-bench-results/
+# warm-tier-bench data and results (tools/warm-tier-bench)
+warm-tier-bench-data/
+warm-tier-bench-results/
 
 # Debug binaries
 __debug_bin

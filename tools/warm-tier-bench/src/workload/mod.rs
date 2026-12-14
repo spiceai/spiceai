@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! `cache-bench workload <kind>`: drives the shipped warm tier
+//! `warm-tier-bench workload <kind>`: drives the shipped warm tier
 //! (`object_store_cache::NodeCache`, wrapped as Cayenne wraps it with
 //! `cayenne::disk_cache::DiskCacheBinding`) through its `ObjectStore`
 //! interface: reads with `get_range`, uploads with `put` and multipart, as
@@ -172,7 +172,7 @@ pub struct Common {
     #[arg(long, default_value_t = 10_000)]
     pub timeout_ms: u64,
     /// Key prefix of the workload's objects in the store (under `--prefix`).
-    #[arg(long, default_value = "cache-bench")]
+    #[arg(long, default_value = "warm-tier-bench")]
     pub root: String,
     /// Results file (JSON lines, appended); stdout always gets them too.
     #[arg(long)]
@@ -673,7 +673,7 @@ impl Env {
             (d.clone(), None)
         } else {
             let t = tempfile::Builder::new()
-                .prefix("cache-bench-")
+                .prefix("warm-tier-bench-")
                 .tempdir()
                 .context("creating a cache directory")?;
             (t.path().to_path_buf(), Some(Arc::new(t)))
@@ -699,7 +699,7 @@ impl Env {
         };
         let disk_bytes = common.disk_mb.unwrap_or(default_disk_mb) * MIB;
         let namespace = format!(
-            "cache-bench://{}/{}",
+            "warm-tier-bench://{}/{}",
             common.store.store.as_str(),
             common.root
         );

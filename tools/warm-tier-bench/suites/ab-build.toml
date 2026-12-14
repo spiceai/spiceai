@@ -1,4 +1,4 @@
-# A/B of a code change: the same workloads on two builds of cache-bench (for
+# A/B of a code change: the same workloads on two builds of warm-tier-bench (for
 # example trunk and a branch), interleaved, with an A/A pair. Set `bin` to the
 # other build's binary; an arm without `bin` runs this binary.
 name = "ab-build"
@@ -8,7 +8,7 @@ reference = "trunk"
 
 [[arm]]
 name = "trunk"
-bin = "/path/to/trunk/target/release/cache-bench"
+bin = "/path/to/trunk/target/release/warm-tier-bench"
 
 [[arm]]
 name = "branch"

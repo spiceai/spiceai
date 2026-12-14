@@ -27,10 +27,10 @@ limitations under the License.
 //! target, `RUSTFLAGS` and the rustc version. Features are not recorded:
 //! Cargo tells a build script only its own crate's, which say nothing here;
 //! each result line carries the binary's SHA-256 instead. `dirty=unknown` means
-//! git could not answer, and `cache-bench report` refuses such results. The
+//! git could not answer, and `warm-tier-bench report` refuses such results. The
 //! script runs on every build: any path in the workspace, dot paths and new
 //! ones included, can change the diff, and no watch list covers that. The hash is the first 8 hex digits of SHA-256 over
-//! each file in path order as `path NUL contents NUL`; `cache-bench report`
+//! each file in path order as `path NUL contents NUL`; `warm-tier-bench report`
 //! recomputes it from a snapshot directory the same way.
 
 use std::fmt::Write as _;

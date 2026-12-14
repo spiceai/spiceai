@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! The `cache-bench` binary's exit status on its results: `report` exits
+//! The `warm-tier-bench` binary's exit status on its results: `report` exits
 //! non-zero on results that cannot be used.
 
 #![expect(clippy::expect_used, reason = "test helpers")]
@@ -23,11 +23,11 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn bench(args: &[&str], cwd: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cache-bench"))
+    Command::new(env!("CARGO_BIN_EXE_warm-tier-bench"))
         .args(args)
         .current_dir(cwd)
         .output()
-        .expect("run cache-bench")
+        .expect("run warm-tier-bench")
 }
 
 /// A real lookup run reports cleanly with `--reference`; without a suite or

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! `cache-bench`: measures the Cayenne warm tier as it ships
+//! `warm-tier-bench`: measures the Cayenne warm tier as it ships
 //! (`object_store_cache::NodeCache`, bound as `cayenne::disk_cache` binds it)
 //! in front of an object store: open-loop workloads through its `ObjectStore`
 //! interface (`workload`), cold opens of metastore-like objects (`a14`), and
@@ -54,7 +54,11 @@ enum Cmd {
     /// Generate TPC-H `lineitem` with the `DuckDB` CLI and write it as Vortex
     /// files under `<data_dir>/<table>/`.
     Generate {
-        #[arg(long, env = "CACHE_BENCH_DATA_DIR", default_value = "cache-bench-data")]
+        #[arg(
+            long,
+            env = "WARM_TIER_BENCH_DATA_DIR",
+            default_value = "warm-tier-bench-data"
+        )]
         data_dir: PathBuf,
         /// TPC-H scale factor.
         #[arg(long, default_value_t = 10)]
@@ -72,7 +76,11 @@ enum Cmd {
     Ingest {
         #[arg(long)]
         parquet: PathBuf,
-        #[arg(long, env = "CACHE_BENCH_DATA_DIR", default_value = "cache-bench-data")]
+        #[arg(
+            long,
+            env = "WARM_TIER_BENCH_DATA_DIR",
+            default_value = "warm-tier-bench-data"
+        )]
         data_dir: PathBuf,
         #[arg(long, default_value = "lineitem")]
         table: String,

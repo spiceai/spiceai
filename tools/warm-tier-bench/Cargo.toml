@@ -1,5 +1,5 @@
 [package]
-name = "cache-bench"
+name = "warm-tier-bench"
 description = "Benchmark harness for the Cayenne warm tier in front of object storage"
 edition = { workspace = true }
 license = "Apache-2.0"
