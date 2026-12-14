@@ -119,7 +119,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [datafusion](#datafusion) | `94cf16c4038eadd2452cd6f8bf383100b22ef8f8` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d16a4c825c011b1e4bb96f997a2f1cf27e8faa64` | `spiceai-55` |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `670601671f2493cfe62b1f9c2843eefdd3a379d9` | `lukim/pg-pool-timeout-message` |
 | [delta-kernel-rs](#delta-kernel-rs) | `16ac28606464d742b6837de4a51f41011c3f6dc0` | `spiceai-0.27` |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
@@ -606,6 +606,10 @@ Between `b0464de` and `d16a4c8` (spiceai/datafusion-table-providers#132 and #133
 scan through one helper that keeps a filter the source does not accept out of the SQL and applies it locally (the
 SQL-scan row below; `core/src/sql/sql_provider_datafusion/mod.rs` and each backend's `sql_table.rs`), with its test,
 and moves its own federation pin to match this workspace's.
+Between `d16a4c8` and `6706016` (spiceai/datafusion-table-providers#140, not yet merged into `spiceai-55`), it changes
+only the PostgreSQL connection pool (`core/src/sql/db_connection_pool/postgrespool.rs`): a pool checkout fails as soon
+as a connection attempt fails instead of after bb8's connection timeout, with its test. No row below covers that file,
+and its own dependency pins are unchanged.
 
 The federation pin adds [#95](https://github.com/spiceai/datafusion-federation/pull/95) on `109661c`: unnamed computed projection outputs retain their logical names when local table qualifiers are replaced with remote ones. Its test dependency pins match the DataFusion revision used here. It then adds [#96](https://github.com/spiceai/datafusion-federation/pull/96) on `300acfc`: a grouping-set aggregate federated beneath a node that stays local is not asked for its internal grouping id. It then adds [#97](https://github.com/spiceai/datafusion-federation/pull/97) on `c5f1094`: the two rows below for a sort pushed into the federated scan that the executor would not run, and a `DISTINCT ON ... ORDER BY` kept above a federated scan, with their tests (`sql/mod.rs`, `sql/executor.rs`, `analyzer/mod.rs`).
 
