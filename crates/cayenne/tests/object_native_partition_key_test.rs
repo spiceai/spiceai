@@ -357,6 +357,9 @@ async fn the_sqlite_metastore_refuses_a_keyed_table() -> TestResult {
 
 const MIXED: &str = "mixed";
 
+/// 2026-11-01T00:00:00Z, the first hour of [`mixed_batch`]'s times.
+const MIXED_BASE_MICROS: i64 = 1_793_491_200_000_000;
+
 fn mixed_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -385,8 +388,7 @@ fn mixed_batch(ids: std::ops::Range<i64>) -> RecordBatch {
         Some(2.0),
     ];
     const TENANTS: [Option<&str>; 5] = [Some("t0"), Some("t1"), Some("t2"), None, Some("T1")];
-    // 2026-11-01T00:00:00Z.
-    const BASE_MICROS: i64 = 1_793_491_200_000_000;
+    const BASE_MICROS: i64 = MIXED_BASE_MICROS;
     let ids: Vec<i64> = ids.collect();
     let index =
         |id: i64, modulus: i64| usize::try_from(id.rem_euclid(modulus)).expect("small index");
@@ -456,7 +458,13 @@ async fn a_keyed_table_answers_every_filter_as_an_unkeyed_copy_does() -> TestRes
             )
             .await?,
     );
-    let batches = vec![mixed_batch(0..1_200), mixed_batch(1_200..2_400)];
+    // The third append is late: its rows are in the first hour, which earlier
+    // appends already wrote files for.
+    let batches = vec![
+        mixed_batch(0..1_200),
+        mixed_batch(1_200..2_400),
+        late_batch(2_400..3_600),
+    ];
     for batch in &batches {
         common::insert_batch(&table, batch.clone()).await?;
     }
@@ -522,6 +530,26 @@ async fn a_keyed_table_answers_every_filter_as_an_unkeyed_copy_does() -> TestRes
         "ts >= TIMESTAMP '2026-11-01 01:00:00' AND ts < TIMESTAMP '2026-11-01 02:00:00'",
         "ts IS NULL",
         "tenant = 't2' AND date_trunc('hour', ts) = TIMESTAMP '2026-11-01 03:00:00'",
+        "ts >= TIMESTAMP '2026-11-01 01:30:00'",
+        "ts > TIMESTAMP '2026-11-01 02:00:00'",
+        "ts >= TIMESTAMP '2026-11-01 02:00:00'",
+        "ts < TIMESTAMP '2026-11-01 02:00:00'",
+        "ts <= TIMESTAMP '2026-11-01 01:59:59.999999'",
+        "ts BETWEEN TIMESTAMP '2026-11-01 01:15:00' AND TIMESTAMP '2026-11-01 02:45:00'",
+        "TIMESTAMP '2026-11-01 03:00:00' <= ts",
+        "ts >= TIMESTAMP '2026-11-01T03:00:00+02:00'",
+        "ts >= TIMESTAMP '2026-11-01 01:00:00.0000005'",
+        "CAST(ts AS TIMESTAMP) >= TIMESTAMP '2026-11-01 02:00:00'",
+        "ts > TIMESTAMP '2026-11-01 05:00:00'",
+        "ts < TIMESTAMP '2026-11-01 00:00:00'",
+        "ts >= TIMESTAMP '2026-11-01 02:00:00' AND ts < TIMESTAMP '2026-11-01 01:00:00'",
+        "ts >= TIMESTAMP '2026-11-01 00:30:00' AND ts < TIMESTAMP '2026-11-01 00:45:00'",
+        "ts IS NULL OR ts >= TIMESTAMP '2026-11-01 03:00:00'",
+        "ts NOT BETWEEN TIMESTAMP '2026-11-01 01:00:00' AND TIMESTAMP '2026-11-01 02:00:00'",
+        "NOT (ts >= TIMESTAMP '2026-11-01 02:00:00')",
+        "tenant = 't1' AND ts >= TIMESTAMP '2026-11-01 02:30:00'",
+        "date_trunc('hour', ts) >= TIMESTAMP '2026-11-01 02:00:00'",
+        "ts >= now() - INTERVAL '1 hour'",
     ] {
         let expected = ids_where("oracle", filter).await?;
         selected += expected.len();
@@ -536,6 +564,167 @@ async fn a_keyed_table_answers_every_filter_as_an_unkeyed_copy_does() -> TestRes
         one_tenant < every_file,
         "one tenant's filter opens {one_tenant} of {every_file} files"
     );
+
+    // Without footer statistics only the key can skip a file: a range of the
+    // time column opens exactly the files of the hours it reaches. Compaction
+    // the writes triggered settles first, so the manifest read is the one the
+    // scans list.
+    table.drain_in_flight_maintenance().await?;
+    let unrestricted = SessionContext::new_with_config(
+        datafusion::prelude::SessionConfig::new().with_collect_statistics(false),
+    );
+    unrestricted.register_table(MIXED, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    let mixed = fixture.catalog.get_table(MIXED).await?;
+    let hour_tags: Vec<String> = fixture
+        .catalog
+        .get_snapshot_files(&mixed.table_id, &mixed.current_snapshot_id)
+        .await?
+        .into_iter()
+        .map(|file| file.partition_values.expect("every file records its key")[2].clone())
+        .collect();
+    let hour = |hour: i64| {
+        use runtime_table_partition::creator::filename::encode_key;
+        encode_key(&datafusion::scalar::ScalarValue::TimestampMicrosecond(
+            Some(MIXED_BASE_MICROS + hour * 3_600_000_000),
+            Some("UTC".into()),
+        ))
+        .expect("hour tag")
+    };
+    for (filter, hours) in [
+        ("ts >= TIMESTAMP '2026-11-01 03:00:00'", vec![3]),
+        (
+            "ts >= TIMESTAMP '2026-11-01 01:30:00' AND ts < TIMESTAMP '2026-11-01 02:00:00'",
+            vec![1, 2],
+        ),
+        ("ts < TIMESTAMP '2026-11-01 00:59:00'", vec![0]),
+    ] {
+        let expected_files = hour_tags
+            .iter()
+            .filter(|tag| hours.iter().any(|&h| **tag == hour(h)))
+            .count();
+        let (ids, files) = ids_and_files_where_in(&unrestricted, MIXED, filter).await?;
+        assert_eq!(
+            (ids, files),
+            (ids_where("oracle", filter).await?, expected_files),
+            "WHERE {filter} opens the files of hours {hours:?}"
+        );
+        assert!(
+            expected_files > 0 && expected_files < hour_tags.len(),
+            "WHERE {filter}: {expected_files} of {} files",
+            hour_tags.len()
+        );
+    }
+    Ok(())
+}
+
+/// Rows of [`mixed_batch`] whose times are all in the first hour.
+fn late_batch(ids: std::ops::Range<i64>) -> RecordBatch {
+    let batch = mixed_batch(ids.clone());
+    let times: Vec<Option<i64>> = ids
+        .map(|id| (id % 11 != 0).then(|| MIXED_BASE_MICROS + (id * 7 % 3_600) * 1_000_000))
+        .collect();
+    let mut columns = batch.columns().to_vec();
+    columns[3] =
+        Arc::new(arrow::array::TimestampMicrosecondArray::from(times).with_timezone("UTC"));
+    RecordBatch::try_new(mixed_schema(), columns).expect("late batch")
+}
+
+const ZONED: &str = "zoned";
+
+/// In New York, clocks went back at 2026-11-01T06:00Z, so the local hour 01:00
+/// came twice. A key `date_trunc('hour', ts)` in that zone is not monotonic in
+/// `ts`; every range answers as an unkeyed copy does.
+#[tokio::test]
+async fn a_key_in_a_zone_whose_clocks_go_back_answers_ranges_as_an_unkeyed_copy_does() -> TestResult
+{
+    // 2026-11-01T04:00Z to 08:00Z, a row every 30 s, and a NULL.
+    const START_MICROS: i64 = MIXED_BASE_MICROS + 4 * 3_600_000_000;
+    let fixture = common::TestFixture::new(common::BackendType::ObjectNative).await?;
+    let catalog: Arc<dyn MetadataCatalog> = Arc::clone(&fixture.catalog) as _;
+    let ctx = SessionContext::new();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "ts",
+            DataType::Timestamp(
+                arrow::datatypes::TimeUnit::Microsecond,
+                Some("America/New_York".into()),
+            ),
+            true,
+        ),
+    ]));
+    let ids: Vec<i64> = (0..481).collect();
+    let times: Vec<Option<i64>> = ids
+        .iter()
+        .map(|id| (*id != 480).then(|| START_MICROS + id * 30_000_000))
+        .collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(
+                arrow::array::TimestampMicrosecondArray::from(times)
+                    .with_timezone("America/New_York"),
+            ),
+        ],
+    )?;
+    let table = Arc::new(
+        fixture
+            .data_store
+            .create_with(
+                Arc::clone(&catalog),
+                ctx.runtime_env(),
+                CreateTableOptions {
+                    table_name: ZONED.to_string(),
+                    schema: Arc::clone(&schema),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: fixture.data_store.base_path(ZONED),
+                    partition_column: None,
+                    vortex_config: VortexConfig {
+                        inline_max_rows: 0,
+                        inline_max_bytes: 0,
+                        ..config()
+                    },
+                },
+                |builder| {
+                    builder.with_partition_key(vec![PartitionKeyField {
+                        name: "hour".to_string(),
+                        expression: "date_trunc('hour', ts)".to_string(),
+                        expr: datafusion::functions::expr_fn::date_trunc(lit("hour"), col("ts")),
+                    }])
+                },
+            )
+            .await?,
+    );
+    common::insert_batch(&table, batch.clone()).await?;
+    ctx.register_table(ZONED, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    ctx.register_table(
+        "oracle",
+        Arc::new(datafusion::datasource::MemTable::try_new(
+            schema,
+            vec![vec![batch]],
+        )?),
+    )?;
+    let mut selected = 0;
+    for filter in [
+        "ts >= TIMESTAMP '2026-11-01T05:45:00Z'",
+        "ts >= TIMESTAMP '2026-11-01T06:15:00Z'",
+        "ts < TIMESTAMP '2026-11-01T06:15:00Z'",
+        "ts BETWEEN TIMESTAMP '2026-11-01T05:30:00Z' AND TIMESTAMP '2026-11-01T06:30:00Z'",
+        "ts >= TIMESTAMP '2026-11-01T01:30:00-05:00'",
+    ] {
+        let oracle = ids_and_files_where_in(&ctx, "oracle", filter).await?.0;
+        selected += oracle.len();
+        assert_eq!(
+            ids_and_files_where_in(&ctx, ZONED, filter).await?.0,
+            oracle,
+            "WHERE {filter}"
+        );
+    }
+    assert!(selected > 0, "the filters select rows");
+    let (_, files) = ids_and_files_where_in(&ctx, ZONED, "true").await?;
+    assert!(files > 1, "the rows are in files of their keys: {files}");
     Ok(())
 }
 
