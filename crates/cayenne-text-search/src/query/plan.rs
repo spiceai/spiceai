@@ -339,9 +339,9 @@ impl<'a> Planner<'a> {
     }
 
     /// Record that Tantivy rejects the query, and drop this leaf.
-    fn reject(&mut self) -> Result<Option<Expr>> {
+    fn reject(&mut self) -> Option<Expr> {
         self.tantivy_rejects = true;
-        Ok(None)
+        None
     }
 
     /// Check a leaf's field. `None` means Tantivy rejects a leaf with no field.
@@ -362,12 +362,12 @@ impl<'a> Planner<'a> {
 
     fn leaf(&mut self, leaf: UserInputLeaf) -> Result<Option<Expr>> {
         match leaf {
-            UserInputLeaf::Literal(literal) => self.literal(literal),
+            UserInputLeaf::Literal(literal) => self.literal(&literal),
             UserInputLeaf::All => Ok(Some(Expr::Leaf(Leaf::All))),
             // Tantivy supports existence only for fast fields.
             UserInputLeaf::Exists { field } => {
                 self.targets_column(Some(&field))?;
-                self.reject()
+                Ok(self.reject())
             }
             UserInputLeaf::Range {
                 field,
@@ -375,10 +375,10 @@ impl<'a> Planner<'a> {
                 upper,
             } => {
                 if self.targets_column(field.as_deref())?.is_none() {
-                    return self.reject();
+                    return Ok(self.reject());
                 }
                 let (Some(lower), Some(upper)) = (self.bound(&lower), self.bound(&upper)) else {
-                    return self.reject();
+                    return Ok(self.reject());
                 };
                 if lower == Bound::Unbounded && upper == Bound::Unbounded {
                     return Ok(None);
@@ -387,14 +387,14 @@ impl<'a> Planner<'a> {
             }
             UserInputLeaf::Set { field, elements } => {
                 if self.targets_column(field.as_deref())?.is_none() {
-                    return self.reject();
+                    return Ok(self.reject());
                 }
                 let Some(mut elements) = elements
                     .iter()
                     .map(|element| self.single_token(element))
                     .collect::<Option<Vec<_>>>()
                 else {
-                    return self.reject();
+                    return Ok(self.reject());
                 };
                 elements.sort_unstable();
                 elements.dedup();
@@ -402,11 +402,11 @@ impl<'a> Planner<'a> {
             }
             UserInputLeaf::Regex { field, pattern } => {
                 if self.targets_column(field.as_deref())?.is_none() || !self.regexes_allowed {
-                    return self.reject();
+                    return Ok(self.reject());
                 }
                 match Regex::new(&pattern) {
                     Ok(regex) => Ok(Some(self.expansion(Pattern::Regex(regex)))),
-                    Err(_) => self.reject(),
+                    Err(_) => Ok(self.reject()),
                 }
             }
         }
@@ -449,7 +449,7 @@ impl<'a> Planner<'a> {
         intern(&mut self.term_ids, &mut self.plan_terms, term)
     }
 
-    fn literal(&mut self, literal: UserInputLiteral) -> Result<Option<Expr>> {
+    fn literal(&mut self, literal: &UserInputLiteral) -> Result<Option<Expr>> {
         let field = literal.field_name.as_deref().or(Some(self.column));
         self.targets_column(field)?;
 
@@ -477,10 +477,10 @@ impl<'a> Planner<'a> {
         if literal.prefix {
             // Tantivy needs at least one exact token before the prefix.
             let Some(((prefix, suffix_offset), phrase)) = tokens.split_last() else {
-                return self.reject();
+                return Ok(self.reject());
             };
             if phrase.is_empty() {
-                return self.reject();
+                return Ok(self.reject());
             }
             let terms = phrase
                 .iter()
