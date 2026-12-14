@@ -114,7 +114,7 @@ fn text_content(content: &Content) -> String {
         .parts
         .iter()
         .filter_map(|part| match part {
-            Part::Text { text } => Some(text.as_str()),
+            Part::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect()
@@ -177,9 +177,11 @@ mod tests {
             parts: vec![
                 Part::Text {
                     text: "hello ".to_string(),
+                    thought: false,
                 },
                 Part::Text {
                     text: "world".to_string(),
+                    thought: false,
                 },
             ],
         };

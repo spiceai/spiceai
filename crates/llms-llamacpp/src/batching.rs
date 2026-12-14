@@ -1146,7 +1146,7 @@ fn start<'m, S: Shared<'m>>(
         &mut target,
         &mut slot.cache,
         (&prompt, &namespace),
-        &out.stopping,
+        &out,
         defer,
     );
     let read = match read {
@@ -1699,7 +1699,7 @@ fn resume<'m, S: Shared<'m>>(
             &mut target,
             &mut slot.cache,
             (&running.history, &running.namespace),
-            &running.out.stopping,
+            &running.out,
             0,
         );
         if let Err(message) = read {

@@ -30,14 +30,20 @@ impl Content {
     pub fn user(text: impl Into<String>) -> Self {
         Self {
             role: Some("user".to_string()),
-            parts: vec![Part::Text { text: text.into() }],
+            parts: vec![Part::Text {
+                text: text.into(),
+                thought: false,
+            }],
         }
     }
 
     pub fn model(text: impl Into<String>) -> Self {
         Self {
             role: Some("model".to_string()),
-            parts: vec![Part::Text { text: text.into() }],
+            parts: vec![Part::Text {
+                text: text.into(),
+                thought: false,
+            }],
         }
     }
 }
@@ -47,6 +53,10 @@ impl Content {
 pub enum Part {
     Text {
         text: String,
+        /// True for a part that holds a summary of the model's thinking rather than its answer.
+        /// Gemini returns such parts only when `ThinkingConfig::include_thoughts` is set.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        thought: bool,
     },
     InlineData {
         #[serde(rename = "inlineData")]
@@ -402,5 +412,20 @@ mod tests {
         assert_eq!(usage.prompt_token_count, 0);
         assert_eq!(usage.total_token_count, 0);
         assert_eq!(usage.candidates_token_count, Some(5));
+    }
+
+    #[test]
+    fn a_thought_part_is_marked_and_an_answer_part_is_not() {
+        let thought: Part = serde_json::from_str(r#"{"text":"Weighing it up","thought":true}"#)
+            .expect("a thought part parses");
+        assert!(matches!(thought, Part::Text { thought: true, .. }));
+
+        let answer: Part = serde_json::from_str(r#"{"text":"42"}"#).expect("a text part parses");
+        assert!(matches!(answer, Part::Text { thought: false, .. }));
+        // A request's text parts serialize as before, without the flag.
+        assert_eq!(
+            serde_json::to_string(&answer).expect("serializes"),
+            r#"{"text":"42"}"#
+        );
     }
 }

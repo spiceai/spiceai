@@ -238,7 +238,7 @@ async fn a_second_tables_bake_waits_for_the_first_to_finish() {
 
     let concurrent = tokio::time::timeout(
         Duration::from_secs(60),
-        second.bake_seq_prefix_protected_snapshots_on_trigger(),
+        second.bake_seq_prefix_protected_snapshots_on_trigger(&mut false),
     )
     .await
     .expect("the second bake returns within 60 s")
@@ -329,7 +329,7 @@ async fn a_table_that_keeps_finding_the_slot_taken_waits_its_turn() {
     for skip in 1..=3 {
         assert!(
             !starved
-                .bake_seq_prefix_protected_snapshots_on_trigger()
+                .bake_seq_prefix_protected_snapshots_on_trigger(&mut false)
                 .await
                 .expect("triggered bake"),
             "skip {skip}: the slot is taken, so the triggered bake skips"
@@ -340,7 +340,7 @@ async fn a_table_that_keeps_finding_the_slot_taken_waits_its_turn() {
         let starved = Arc::clone(&starved);
         async move {
             starved
-                .bake_seq_prefix_protected_snapshots_on_trigger()
+                .bake_seq_prefix_protected_snapshots_on_trigger(&mut false)
                 .await
         }
     });

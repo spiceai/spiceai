@@ -95,7 +95,7 @@ jobs:
             exit 1
           fi
           # `flightsql` compiles the search tests that load a dataset from a second spiced over Flight SQL.
-          cargo test --locked --test integration_models -p runtime --features flightsql,models,metal,s3_vectors,kafka,extended_tests -- search
+          cargo test --locked --test integration_models -p runtime-http --features flightsql,models,runtime/metal,s3_vectors,kafka,extended_tests -- search
 
       - name: Push snapshots to branch
         # `cargo test` will fail if snapshot changes are needed. Always attempt

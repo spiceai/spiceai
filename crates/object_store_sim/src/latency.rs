@@ -128,7 +128,8 @@ impl Delay {
     /// The `z` of the 99th percentile of the standard normal distribution.
     const Z99: f64 = 2.326_347_874;
 
-    fn sample(&self, rng: &mut StdRng) -> Duration {
+    /// One delay drawn from `rng`.
+    pub fn sample(&self, rng: &mut StdRng) -> Duration {
         if self.median.is_zero() {
             return Duration::ZERO;
         }

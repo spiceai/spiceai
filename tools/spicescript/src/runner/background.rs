@@ -78,6 +78,7 @@ pub(super) fn start_background(
     let sql = instance.sql(&sql.replace("${round}", ROUND).replace("${now_us}", NOW))?;
     let mut tasks = Vec::new();
     for _ in 0..spec.concurrency {
+        let client = background_client(instance.spiced.api_key())?;
         let (halt, stats, round, sql, target, endpoint, every, expect, measure, lag) = (
             Arc::clone(&halt),
             Arc::clone(&stats),
@@ -91,7 +92,6 @@ pub(super) fn start_background(
             lag.clone(),
         );
         tasks.push(tokio::spawn(async move {
-            let client = reqwest::Client::new();
             while !halt.load(Ordering::Relaxed) {
                 let n = round.fetch_add(1, Ordering::Relaxed) + 1;
                 let sql = sql
@@ -148,6 +148,23 @@ pub(super) fn start_background(
 }
 
 /// Sends `sql` to `/v1/sql` and returns the JSON answer.
+/// A client for a background's `POST /v1/sql`, presenting `key`, the instance's default key, as
+/// every step that names no other key does: a `spiced` the runner configured with the instance's
+/// own key (see `default_api_key`) refuses a query without it.
+fn background_client(key: Option<&str>) -> Result<reqwest::Client> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(key) = key {
+        headers.insert(
+            "x-api-key",
+            key.parse()
+                .context("the API key is not a valid header value")?,
+        );
+    }
+    Ok(reqwest::Client::builder()
+        .default_headers(headers)
+        .build()?)
+}
+
 async fn post_sql(client: &reqwest::Client, endpoint: &str, sql: &str) -> Result<String> {
     let response = client
         .post(endpoint)
@@ -381,7 +398,9 @@ pub(super) async fn stop_background(
         task.await.context("background task panicked")?;
     }
     if let Some(lag) = &background.lag
-        && let Err(e) = lag.poll(&reqwest::Client::new()).await
+        && let Err(e) = lag
+            .poll(&background_client(instance.spiced.api_key())?)
+            .await
     {
         background.stats.lock().errors.push((
             chrono::Utc::now(),
@@ -547,6 +566,46 @@ fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A background's query presents the instance's default key, and none when it has none.
+    #[tokio::test]
+    async fn a_background_query_presents_the_instances_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (key, expected) in [(Some("spicescript-run-0"), true), (None, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let endpoint = format!("http://{}/v1/sql", listener.local_addr().expect("addr"));
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut request = vec![0; 4096];
+                let n = socket.read(&mut request).await.expect("read");
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n[]",
+                    )
+                    .await
+                    .expect("write");
+                String::from_utf8_lossy(&request[..n]).to_lowercase()
+            });
+            let client = background_client(key).expect("client");
+            let body = post_sql(&client, &endpoint, "SELECT 1")
+                .await
+                .expect("answer");
+            assert_eq!(body, "[]");
+            let request = server.await.expect("server");
+            assert_eq!(
+                request.contains("x-api-key: spicescript-run-0\r\n"),
+                expected,
+                "{key:?}: {request}"
+            );
+            assert_eq!(
+                request.contains("x-api-key"),
+                expected,
+                "{key:?}: {request}"
+            );
+        }
+    }
 
     #[test]
     fn a_background_that_never_succeeded_measured_nothing_and_fails() {

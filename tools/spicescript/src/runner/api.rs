@@ -375,6 +375,21 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
         .map(|(k, v)| Ok((k.clone(), instance.sql(v)?)))
         .collect::<Result<Vec<_>>>()?;
     let path = with_query(&instance.sql(&step.path)?, &query);
+    let json = step
+        .json
+        .iter()
+        .map(|a| a.substituted(&|text: &str| instance.sql(text)))
+        .collect::<Result<Vec<_>>>()?;
+    let body_contains = step
+        .body_contains
+        .as_deref()
+        .map(|text| instance.sql(text))
+        .transpose()?;
+    let expect_headers = step
+        .expect_headers
+        .iter()
+        .map(|(name, value)| Ok((name.clone(), instance.sql(value)?)))
+        .collect::<Result<Vec<_>>>()?;
     let instance_ref = &*instance;
     let outcome = loop {
         let result = async {
@@ -401,7 +416,7 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
             {
                 problems.push(format!("status {status}, expected {expected}"));
             }
-            for (name, value) in &step.expect_headers {
+            for (name, value) in &expect_headers {
                 let seen: Vec<&str> = got
                     .iter()
                     .filter(|(k, _)| k == name)
@@ -411,12 +426,22 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
                     problems.push(format!("header {name}: expected '{value}', got {seen:?}"));
                 }
             }
+            for (name, pattern) in &step.headers_match {
+                let seen: Vec<&str> = got
+                    .iter()
+                    .filter(|(k, _)| k == name)
+                    .map(|(_, v)| v.as_str())
+                    .collect();
+                if !seen.iter().any(|v| pattern.is_match(v)) {
+                    problems.push(format!("header {name}: expected /{pattern}/, got {seen:?}"));
+                }
+            }
             for name in &step.lacks_headers {
                 if let Some((_, v)) = got.iter().find(|(k, _)| k == name) {
                     problems.push(format!("header {name} should be absent, got '{v}'"));
                 }
             }
-            if let Some(needle) = &step.body_contains
+            if let Some(needle) = &body_contains
                 && !text.contains(needle.as_str())
             {
                 problems.push(format!("body lacks '{needle}': {}", one_line(&text, 200)));
@@ -437,7 +462,7 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
                     ));
                 }
             }
-            problems.extend(crate::json_assert::check_all(&step.json, &text));
+            problems.extend(crate::json_assert::check_all(&json, &text));
             ensure!(problems.is_empty(), "{}", problems.join("; "));
             let shown: Vec<String> = step
                 .expect_headers

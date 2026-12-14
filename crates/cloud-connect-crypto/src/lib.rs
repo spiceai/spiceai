@@ -20,7 +20,7 @@ limitations under the License.
 //! opened by the receiving instance:
 //!
 //! - **Inner** — the control plane seals the secret payload to the instance's
-//!   *enrolled* X25519 encryption key, the public half of which the instance
+//!   *enrolled* encryption key, the public half of which the instance
 //!   registers when it enrolls and rotates on every renewal. No component
 //!   between the control plane and the instance can open it.
 //! - **Outer** — the gateway seals that already-sealed envelope to the
@@ -31,6 +31,21 @@ limitations under the License.
 //!
 //! There is no plaintext delivery path: a payload that fails to open at either
 //! layer is rejected.
+//!
+//! # Suites
+//!
+//! A recipient key belongs to one of two HPKE suites ([`Suite`]), and each
+//! layer is sealed with its own recipient's suite:
+//!
+//! - **X25519** — `DHKEM(X25519, HKDF-SHA256)`, the original suite.
+//! - **X-Wing** — the hybrid of ML-KEM-768 and X25519
+//!   (draft-connolly-cfrg-xwing-kem). A payload recorded today stays sealed
+//!   unless *both* ML-KEM-768 and X25519 are broken, so a future quantum
+//!   computer that breaks X25519 alone does not open it.
+//!
+//! Every build of this crate seals to and opens both. Once every component
+//! runs such a build, a recipient moves to X-Wing by announcing or enrolling
+//! an X-Wing key, and nothing else changes. The README gives the order.
 //!
 //! # Why this is a crate
 //!
@@ -44,7 +59,7 @@ limitations under the License.
 //! This crate is the single Rust source for the parts every implementation must
 //! agree on:
 //!
-//! - the HPKE suite and `info` label ([`suite`]),
+//! - the HPKE suites and their `info` labels ([`suite`], [`Suite`]),
 //! - `key_id` derivation ([`derive_key_id`]),
 //! - both AAD forms **and the canonicalisation of their inputs**
 //!   ([`SecretAddress`]),
@@ -91,5 +106,6 @@ pub use keypair::{EncryptionKeypair, EncryptionKeyring};
 pub use recipient::{RecipientKey, SealLayer, Sealed};
 pub use suite::{
     AEAD_ID, AEAD_TAG_LEN, HPKE_INFO, KDF_ID, KEM_ID, MAX_SEALED_SECRETS_SIZE,
-    MAX_SECRET_PLAINTEXT_SIZE,
+    MAX_SECRET_PLAINTEXT_SIZE, Suite, XWING_ENC_LEN, XWING_HPKE_INFO, XWING_KEM_ID,
+    XWING_PRIVATE_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
