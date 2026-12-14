@@ -1,0 +1,398 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! When a keyless table in the object-native location owes a small-file pass:
+//! the catalog's count of committed files by size decides, so a table opened
+//! over a backlog merges it with no new write, and a snapshot a pass found
+//! nothing to merge in is not listed again until its files change.
+
+use super::*;
+use crate::metadata::ObjectStoreConfig;
+use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+use arrow::array::Int64Array;
+use object_store::memory::InMemory;
+
+const CATALOG_PREFIX: &str = "state/cayenne/v1/catalog";
+const LOCATION: &str = "s3://bucket/state/cayenne/v1";
+const ROWS_PER_WRITE: i64 = 3_000;
+const SEEDED_WRITES: i64 = 4;
+
+fn schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]))
+}
+
+fn rows(start: i64, n: i64) -> RecordBatch {
+    let ids: Vec<i64> = (start..start + n).collect();
+    // Values that do not compress, so each append's file is larger than a pass
+    // extends its pick by (see `Keyless::seeded`).
+    let values: Vec<i64> = ids
+        .iter()
+        .map(|id| {
+            #[expect(clippy::cast_sign_loss, reason = "ids are non-negative")]
+            let mixed = (*id as u64)
+                .wrapping_add(0x9E37_79B9_7F4A_7C15)
+                .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            #[expect(clippy::cast_possible_wrap, reason = "any bit pattern is a value")]
+            let value = (mixed ^ (mixed >> 31)) as i64;
+            value
+        })
+        .collect();
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Int64Array::from(values)),
+        ],
+    )
+    .expect("batch")
+}
+
+/// Every seeded id, once each, in order.
+fn every_id() -> Vec<i64> {
+    (0..SEEDED_WRITES * ROWS_PER_WRITE).collect()
+}
+
+/// A keyless table in the object-native location of an in-memory store, one
+/// file per append, seeded with [`SEEDED_WRITES`] appends while the compaction
+/// lock was held, so no pass merged any of them. A pass merges two files: with a
+/// 1 MiB target, a pass extends its pick only by files under 16 KiB
+/// (`append_only_merge_set`), and each seeded file is larger.
+struct Keyless {
+    name: &'static str,
+    bucket: Arc<dyn ObjectStore>,
+    data_url: String,
+    provider: CayenneTableProvider,
+}
+
+impl Keyless {
+    async fn seeded(name: &'static str) -> Self {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let catalog = Self::open_catalog(&bucket).await;
+        catalog.init().await.expect("init the catalog");
+        let data_url = format!(
+            "s3://bucket/{}/{}/data",
+            catalog.datasets_prefix(),
+            new_dataset_folder(name)
+        );
+        let ctx = SessionContext::new();
+        let vortex_config = VortexConfig {
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            inline_max_buffer_bytes: 0,
+            compaction_background_interval_ms: 3_600_000,
+            compaction_trigger_files: 2,
+            compaction_max_files_per_pick: 2,
+            target_vortex_file_size_mb: 1,
+            stream_publish_interval_ms: 0,
+            ..VortexConfig::default()
+        };
+        let provider = Self::builder(&bucket, &data_url, Arc::new(catalog), &ctx)
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config,
+            })
+            .await
+            .expect("create the keyless table");
+        assert!(
+            provider.pk_deletion_strategy.is_position_based()
+                && provider.data_in_object_native_location(),
+            "precondition: a keyless table in the object-native location"
+        );
+
+        let held = provider.hold_compaction().await;
+        for k in 0..SEEDED_WRITES {
+            insert_batch(&provider, rows(k * ROWS_PER_WRITE, ROWS_PER_WRITE)).await;
+        }
+        provider
+            .flush_pending_maintenance()
+            .await
+            .expect("the writes' maintenance runs while the lock is held");
+        wait_until(
+            || {
+                provider.post_write_compaction_state.load(Ordering::Acquire)
+                    == super::super::COALESCED_TASK_IDLE
+            },
+            "the post-write pass declined on the held lock and ended",
+        )
+        .await;
+        drop(held);
+        wait_until(
+            || {
+                !provider
+                    .manifest_rebuild_retry_scheduled
+                    .load(Ordering::Acquire)
+            },
+            "no manifest rebuild retry is pending to take the lock alone",
+        )
+        .await;
+        let files = live_files(&provider).await;
+        assert_eq!(
+            files.len(),
+            usize::try_from(SEEDED_WRITES).expect("fits"),
+            "precondition: one unmerged file per append"
+        );
+        let tiers = provider.context.compaction_picker_config().tiers;
+        let extends_below = super::super::append_only_mergeable_file_bytes(&tiers);
+        assert!(
+            files
+                .iter()
+                .all(|(_, size)| *size >= extends_below && *size < tiers.small_max_bytes),
+            "precondition: every seeded file is small but too large for a pass to extend its pick by ({files:?}, extends below {extends_below}, small below {})",
+            tiers.small_max_bytes
+        );
+        Self {
+            name,
+            bucket,
+            data_url,
+            provider,
+        }
+    }
+
+    async fn open_catalog(bucket: &Arc<dyn ObjectStore>) -> ObjectNativeCatalog {
+        ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(bucket),
+            ObjectStorePath::from(CATALOG_PREFIX),
+            LOCATION,
+        )
+        .await
+        .expect("open the object-native catalog")
+    }
+
+    fn builder(
+        bucket: &Arc<dyn ObjectStore>,
+        data_url: &str,
+        catalog: Arc<dyn MetadataCatalog>,
+        ctx: &SessionContext,
+    ) -> CayenneTableProviderBuilder {
+        CayenneTableProviderBuilder::new(catalog, ctx.runtime_env()).with_object_store(
+            ObjectStoreConfig {
+                url: url::Url::parse(data_url).expect("data url"),
+                store: Arc::clone(bucket),
+            },
+        )
+    }
+
+    /// The table as a new process opens it from the store alone.
+    async fn reopen(&self) -> CayenneTableProvider {
+        self.provider.quiesce().await;
+        let catalog = Self::open_catalog(&self.bucket).await;
+        let ctx = SessionContext::new();
+        Self::builder(&self.bucket, &self.data_url, Arc::new(catalog), &ctx)
+            .open(self.name)
+            .await
+            .expect("reopen the keyless table")
+    }
+}
+
+/// Polls `done` for up to 30 s.
+async fn wait_until(done: impl Fn() -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn live_files(provider: &CayenneTableProvider) -> Vec<(String, u64)> {
+    provider
+        .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
+        .await
+        .expect("list the current snapshot")
+}
+
+/// Every id the table returns, sorted, duplicates kept.
+async fn sorted_ids(provider: &CayenneTableProvider) -> Vec<i64> {
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(provider.clone_for_write()))
+        .expect("register");
+    let batches = ctx
+        .sql("SELECT id FROM t ORDER BY id")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("scan");
+    batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("an Int64 column")
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
+/// A table reopened over small files nobody merged (a restart, or a takeover of
+/// the dataset) merges them at its first compaction trigger, as the periodic
+/// tick runs it, with no new write. The trigger reads the catalog's count of the
+/// committed files by size, which the state read back from the store derives
+/// again; only writes add the small-file credits it falls back to elsewhere, so
+/// those would decline every trigger until the next write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reopened_table_merges_the_small_files_it_found() {
+    let table = Keyless::seeded("reopened_small_file_backlog").await;
+    let seeded = live_files(&table.provider).await;
+    let reopened = table.reopen().await;
+    assert_eq!(
+        reopened
+            .new_files_since_last_compaction
+            .load(Ordering::Acquire),
+        0,
+        "precondition: a reopened table starts with no small-file credits"
+    );
+    let cfg = reopened.context.compaction_picker_config();
+    let counted = reopened
+        .committed_compaction_eligible(&reopened.get_current_snapshot_id(), &cfg)
+        .expect("the object-native catalog counts its committed files by size");
+    assert_eq!(
+        (counted.at_least, counted.at_most),
+        (seeded.len(), seeded.len()),
+        "the catalog read back from the store counts every seeded file"
+    );
+
+    let compacted =
+        crate::provider::compaction::CompactionRunner::run_compaction_trigger(&reopened)
+            .await
+            .expect("the trigger");
+    assert!(
+        compacted,
+        "the first trigger after the reopen must merge the backlog"
+    );
+    assert!(
+        !reopened
+            .small_files_found_at_open_counted
+            .load(Ordering::Acquire),
+        "the trigger read the catalog's count, not the credits a listing at open seeds"
+    );
+    // The first pass ran outside the write-driven task, as the periodic tick
+    // runs it; the pass it asks for once it releases the lock, and the ones
+    // that pass asks for, merge the rest with no write or tick.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let live = live_files(&reopened).await;
+        if live.iter().all(|live| !seeded.contains(live)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for every seeded file to be merged: {live:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(sorted_ids(&reopened).await, every_id());
+}
+
+/// A pass that lists the current snapshot and finds nothing to merge stops the
+/// triggers listing it until its files change: the catalog's count of committed
+/// files does not change with a listing, so without the note every write and
+/// tick would list the snapshot again. A commit gives the file set a new stamp,
+/// and the next trigger lists it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_a_pass_found_nothing_to_merge_in_is_listed_again_once_its_files_change() {
+    let table = Keyless::seeded("declined_until_files_change").await;
+    let provider = &table.provider;
+    let cfg = provider.context.compaction_picker_config();
+    let settle = || async {
+        wait_until(
+            || {
+                provider.post_write_compaction_state.load(Ordering::Acquire)
+                    == super::super::COALESCED_TASK_IDLE
+            },
+            "every pass returned",
+        )
+        .await;
+    };
+
+    // Merge the seeded files down to one small file.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while live_files(provider).await.len() > 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the seeded files did not merge into one"
+        );
+        let _ = provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("a pass");
+        settle().await;
+    }
+    let merged = live_files(provider).await;
+    assert!(
+        merged[0].1 < cfg.tiers.small_max_bytes,
+        "precondition: the merged file is small: {merged:?}"
+    );
+
+    // One mid-tier file beside it: two files a pass could merge, but no tier holds
+    // two, so the pass the write runs finds nothing to merge.
+    let mid_rows = 40_000;
+    insert_batch(provider, rows(SEEDED_WRITES * ROWS_PER_WRITE, mid_rows)).await;
+    settle().await;
+    let live = live_files(provider).await;
+    assert_eq!(live.len(), 2, "nothing merged: {live:?}");
+    assert!(
+        live.iter()
+            .any(|(_, size)| *size >= cfg.tiers.small_max_bytes && *size < cfg.tiers.mid_max_bytes),
+        "precondition: the new file is in the mid tier: {live:?}"
+    );
+    let counted = provider
+        .committed_compaction_eligible(&provider.get_current_snapshot_id(), &cfg)
+        .expect("counted");
+    assert!(
+        counted.at_least >= cfg.trigger_files,
+        "precondition: the count alone would owe a pass: {counted:?}"
+    );
+    let found_nothing = provider
+        .compact_current_snapshot_small_files()
+        .await
+        .expect("a pass");
+    assert!(!found_nothing, "no tier holds two files");
+    assert!(
+        !provider.small_file_pass_owed(&cfg),
+        "a snapshot whose files did not change since a pass found nothing to merge is not listed again"
+    );
+
+    // A new small file changes the file set: the write's pass lists it again and
+    // merges the two small files.
+    let small_start = SEEDED_WRITES * ROWS_PER_WRITE + mid_rows;
+    insert_batch(provider, rows(small_start, ROWS_PER_WRITE)).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        settle().await;
+        let live = live_files(provider).await;
+        if live.len() == 2 && !live.iter().any(|file| merged.contains(file)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the two small files did not merge after the new one landed: {live:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let expected: Vec<i64> = (0..small_start + ROWS_PER_WRITE).collect();
+    assert_eq!(sorted_ids(provider).await, expected);
+}

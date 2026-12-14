@@ -4093,7 +4093,23 @@ pub struct CayenneTableProvider {
     /// expensive full snapshot listing + picker decision on every write.
     /// Reset to 0 after a compaction rewrite. Conservative: can only cause
     /// extra listings, never missed compactions.
+    ///
+    /// Read only where the catalog keeps no count of its committed files by size
+    /// ([`MetadataCatalog::committed_files_below`]); where it does, that count
+    /// decides ([`Self::small_file_pass_owed`]). Files the current snapshot
+    /// already held when this instance opened the table are counted by its first
+    /// compaction trigger ([`Self::count_small_files_found_at_open`]).
     new_files_since_last_compaction: Arc<AtomicUsize>,
+    /// Whether a compaction trigger of this instance counted the small files the
+    /// current snapshot held when the table opened
+    /// ([`Self::count_small_files_found_at_open`]).
+    small_files_found_at_open_counted: Arc<AtomicBool>,
+    /// The stamp of the committed file set a small-file pass last listed and
+    /// found nothing to merge in ([`cayenne_metastore_actions::FilesBelow::stamp`]),
+    /// or 0. Until a change to the current snapshot's files replaces the stamp,
+    /// the same listing would decline again, so no trigger lists it
+    /// ([`Self::small_file_pass_owed`]). Shared across writer clones.
+    small_file_pass_declined_at: Arc<AtomicU64>,
     /// Set when a subset rewrite of a table with no primary key aborted because a
     /// position delete landed during its encode. While it is set and the table holds
     /// position deletes, the current-snapshot pass takes the full rewrite, which holds
@@ -8370,11 +8386,28 @@ const fn rewrite_write_policy(is_sorted: bool) -> super::delta_encoding::WritePo
 }
 
 /// The bytes an append-only table's subset pass merges up to (see
-/// [`super::compaction::extend_candidate_to_bytes`]): a quarter of the Small tier's bound,
-/// 16 MiB at the default 256 MiB target file size.
+/// [`super::compaction::extend_candidate_to_bytes`]): four target files, 1 GiB at the default
+/// 256 MiB target file size.
+///
+/// A bulk load into such a table writes thousands of files of a few MiB or less. Each pass also
+/// links every file it does not merge into its new snapshot, so a pass that takes many of them
+/// drains the backlog in few passes for the same links, and it keeps up with the load where a
+/// pass of a few dozen files falls further behind.
 const fn append_only_merge_bytes(tiers: &super::compaction::CompactionTiers) -> u64 {
-    tiers.small_max_bytes / 4
+    tiers.mid_max_bytes.saturating_mul(4)
 }
+
+/// Files under this size join an append-only table's pass past the picker's candidate: a
+/// sixteenth of the Small tier's bound, 4 MiB at the default 256 MiB target file size. A larger
+/// small file is usually a merge output already, which waits for its tier's next pass rather
+/// than being rewritten with every batch of new files.
+const fn append_only_mergeable_file_bytes(tiers: &super::compaction::CompactionTiers) -> u64 {
+    tiers.small_max_bytes / 16
+}
+
+/// Most files an append-only table's pass merges past the picker's candidate, so a pass over a
+/// table of tiny files reads a bounded number of them however small they are.
+const APPEND_ONLY_MERGE_MAX_FILES: usize = 512;
 
 /// The last segment of a `/`-separated path: a manifest may name a file by a path
 /// relative to the table, and a position deletion vector by its full location.
@@ -16453,6 +16486,8 @@ impl CayenneTableProvider {
                 ResourceStarvationTracker::new(POSITION_COMPACTION_SKIP_WARN_AFTER),
             )),
             new_files_since_last_compaction: Arc::new(AtomicUsize::new(0)),
+            small_files_found_at_open_counted: Arc::new(AtomicBool::new(false)),
+            small_file_pass_declined_at: Arc::new(AtomicU64::new(0)),
             subset_rewrite_lost_to_delete: Arc::new(AtomicBool::new(false)),
             last_small_file_compact_path: Arc::new(AtomicU8::new(
                 LastSmallFileCompactPath::None as u8,
@@ -19222,6 +19257,8 @@ impl CayenneTableProvider {
             snapshot_scan_refs: Arc::clone(&self.snapshot_scan_refs),
             position_compaction_skip_streak: Arc::clone(&self.position_compaction_skip_streak),
             new_files_since_last_compaction: Arc::clone(&self.new_files_since_last_compaction),
+            small_files_found_at_open_counted: Arc::clone(&self.small_files_found_at_open_counted),
+            small_file_pass_declined_at: Arc::clone(&self.small_file_pass_declined_at),
             subset_rewrite_lost_to_delete: Arc::clone(&self.subset_rewrite_lost_to_delete),
             last_small_file_compact_path: Arc::clone(&self.last_small_file_compact_path),
             current_dir_generation: Arc::clone(&self.current_dir_generation),
@@ -27724,12 +27761,75 @@ impl CayenneTableProvider {
     }
 
     fn new_current_files_above_compaction_threshold(&self) -> bool {
-        let cfg = self.context.compaction_picker_config();
-        // `>=` matches the two schedulers that decide whether a pass is worth
-        // spawning (`schedule_post_write_compaction`, `run_one_compaction_pass`,
-        // both `< cfg.trigger_files`). A `>` here declined a pass at exactly
-        // `trigger_files` that they had just spawned.
-        self.new_files_since_last_compaction.load(Ordering::Relaxed) >= cfg.trigger_files
+        // The same test as the two schedulers that decide whether a pass is worth
+        // spawning (`post_write_compaction_due`, `run_one_compaction_pass`), so this
+        // never declines a pass they just spawned.
+        self.small_file_pass_owed(&self.context.compaction_picker_config())
+    }
+
+    /// The committed files of `snapshot_id` a small-file pass could merge: those
+    /// below the mid tier's bound ([`super::compaction::Tier::classify`]), as the
+    /// catalog counts them while records apply, whoever wrote them. `None` where
+    /// the catalog keeps no such count or cannot read it now.
+    fn committed_compaction_eligible(
+        &self,
+        snapshot_id: &str,
+        cfg: &super::compaction::CompactionPickerConfig,
+    ) -> Option<cayenne_metastore_actions::FilesBelow> {
+        self.catalog.committed_files_below(
+            &self.table_metadata.table_id,
+            snapshot_id,
+            cfg.tiers.mid_max_bytes,
+        )
+    }
+
+    /// Whether the current snapshot holds enough files a small-file pass could
+    /// merge to be worth listing.
+    ///
+    /// Where the catalog counts its committed files by size, that count decides:
+    /// at least `trigger_files` files below the mid tier's bound, in a file set
+    /// other than the one a pass last found nothing to merge in. The count follows every commit that changes the files, so it
+    /// covers files this instance did not write, among them those the table held
+    /// when it opened. It may count a few files at the mid bound that are above
+    /// it, which costs a listing, never a missed pass.
+    ///
+    /// Elsewhere the credits writes add decide
+    /// ([`Self::new_files_since_last_compaction`]).
+    fn small_file_pass_owed(&self, cfg: &super::compaction::CompactionPickerConfig) -> bool {
+        match self.committed_compaction_eligible(&self.get_current_snapshot_id(), cfg) {
+            Some(eligible) => {
+                eligible.stamp != self.small_file_pass_declined_at.load(Ordering::Acquire)
+                    && eligible.at_most >= cfg.trigger_files
+            }
+            None => {
+                self.new_files_since_last_compaction.load(Ordering::Relaxed) >= cfg.trigger_files
+            }
+        }
+    }
+
+    /// After a small-file pass listed `snapshot_id` and its selection found
+    /// nothing to merge: stop listing it until its files change. `stamp` is the
+    /// committed file set's stamp read before the listing
+    /// ([`Self::committed_compaction_eligible`]); a commit after that read gives
+    /// the snapshot a new stamp, so the next trigger lists it again. Without a
+    /// stamp, the pass retires the credits it saw
+    /// ([`Self::retire_listed_small_file_credits`]).
+    async fn note_small_file_pass_found_nothing(
+        &self,
+        snapshot_id: &str,
+        stamp: Option<u64>,
+        credits_seen: usize,
+        trigger_files: usize,
+    ) {
+        match stamp {
+            Some(stamp) => self
+                .small_file_pass_declined_at
+                .store(stamp, Ordering::Release),
+            None => {
+                self.retire_listed_small_file_credits(snapshot_id, credits_seen, trigger_files)
+                    .await;
+            }
+        }
     }
 
     /// Whether the current-snapshot full rewrite is the only pass that can shrink
@@ -28068,7 +28168,7 @@ impl CayenneTableProvider {
             None => None,
         };
 
-        let Some(_guard) = self.try_compaction_lock_exclusive() else {
+        let Some(compaction_guard) = self.try_compaction_lock_exclusive() else {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::SubsetCurrent,
@@ -28228,6 +28328,9 @@ impl CayenneTableProvider {
         let (snapshot_id, generation_before, _source_pin) =
             self.pin_current_snapshot_for_compaction();
         let credits_seen = self.new_files_since_last_compaction.load(Ordering::Acquire);
+        let listed_stamp = self
+            .committed_compaction_eligible(&snapshot_id, &cfg)
+            .map(|eligible| eligible.stamp);
         // Recorded rather than propagated bare: this pass has no wrapper to
         // catch its errors (unlike the protected-snapshot merge and the bake), so
         // a listing failure would be the one exit that leaves no outcome — and
@@ -28283,8 +28386,13 @@ impl CayenneTableProvider {
             // a pass that re-checks (with any retuned settings). A partitioned
             // table whose keys each hold one small file stays in this state,
             // however many keys it has.
-            self.retire_listed_small_file_credits(&snapshot_id, credits_seen, cfg.trigger_files)
-                .await;
+            self.note_small_file_pass_found_nothing(
+                &snapshot_id,
+                listed_stamp,
+                credits_seen,
+                cfg.trigger_files,
+            )
+            .await;
             return Ok(false);
         };
 
@@ -28328,6 +28436,13 @@ impl CayenneTableProvider {
                         CompactionKind::SubsetCurrent,
                         CompactionOutcome::Committed,
                     );
+                    // The commit asked for the next pass while this pass held the
+                    // lock, which turns away a pass that is not the one the
+                    // write-driven task runs (as when the periodic tick ran this
+                    // one). Ask again with the lock released, so a backlog drains
+                    // without waiting for the next write or tick.
+                    drop(compaction_guard);
+                    self.schedule_post_write_compaction();
                     return Ok(true);
                 }
                 Ok(false) => {
@@ -28375,6 +28490,51 @@ impl CayenneTableProvider {
             self.record_small_file_compact_path(LastSmallFileCompactPath::Full);
         }
         Ok(committed)
+    }
+
+    /// Count the small files the current snapshot held when this instance
+    /// opened the table into the small-file trigger credits, once per instance.
+    ///
+    /// Only writes add credits, so without this a table opened over a backlog of
+    /// small files (a restart, or a takeover of the dataset) would compact none of
+    /// it until new writes arrived: every trigger, the periodic one included,
+    /// declines below the trigger. The count is raised to, not added to, so files
+    /// appended since the open, already counted, are not counted twice. A pass
+    /// that then finds nothing to merge retires the credits as for any listing
+    /// ([`Self::retire_listed_small_file_credits`]). A listing that fails counts
+    /// nothing and leaves the count to the next trigger.
+    ///
+    /// Only where the catalog keeps no count of its committed files by size: one
+    /// that does counts the files the table opened with already
+    /// ([`Self::small_file_pass_owed`]).
+    async fn count_small_files_found_at_open(&self) {
+        let cfg = self.context.compaction_picker_config();
+        if self
+            .committed_compaction_eligible(&self.get_current_snapshot_id(), &cfg)
+            .is_some()
+        {
+            return;
+        }
+        if self
+            .small_files_found_at_open_counted
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let Ok(files) = self
+            .list_snapshot_files_with_sizes(&self.get_current_snapshot_id())
+            .await
+        else {
+            self.small_files_found_at_open_counted
+                .store(false, Ordering::Release);
+            return;
+        };
+        let small = files
+            .iter()
+            .filter(|(_, size)| super::compaction::Tier::classify(*size, &cfg.tiers).is_some())
+            .count();
+        self.new_files_since_last_compaction
+            .fetch_max(small, Ordering::AcqRel);
     }
 
     fn record_small_file_compact_path(&self, path: LastSmallFileCompactPath) {
@@ -28585,8 +28745,9 @@ impl CayenneTableProvider {
     }
 
     /// The files a small-file pass merges: the picker's candidate, which an append-only table
-    /// (no primary key) extends to [`append_only_merge_bytes`] of its tier's next-smallest files
-    /// ([`super::compaction::extend_candidate_to_bytes`]).
+    /// (no primary key) extends with its tier's next-smallest files under
+    /// [`append_only_mergeable_file_bytes`], to [`append_only_merge_bytes`] and
+    /// [`APPEND_ONLY_MERGE_MAX_FILES`] ([`super::compaction::extend_candidate_to_bytes`]).
     fn append_only_merge_set<'a>(
         &self,
         candidate: CompactionCandidate<&'a str>,
@@ -28600,7 +28761,11 @@ impl CayenneTableProvider {
             candidate,
             files,
             &cfg.tiers,
-            append_only_merge_bytes(&cfg.tiers),
+            super::compaction::MergeBudget {
+                bytes: append_only_merge_bytes(&cfg.tiers),
+                file_below_bytes: append_only_mergeable_file_bytes(&cfg.tiers),
+                files: APPEND_ONLY_MERGE_MAX_FILES,
+            },
         )
     }
 
@@ -29836,7 +30001,7 @@ impl CayenneTableProvider {
     /// the last compaction, or a protected-snapshot count/age trigger.
     fn post_write_compaction_due(&self) -> bool {
         let cfg = self.context.compaction_picker_config();
-        self.new_files_since_last_compaction.load(Ordering::Relaxed) >= cfg.trigger_files
+        self.small_file_pass_owed(&cfg)
             || self.protected_snapshot_maintenance_trigger().is_some()
             // A pending `auto` switch to key deletes is performed by the trigger.
             || self
@@ -32155,9 +32320,7 @@ impl CayenneTableProvider {
         // on every post-write trigger.
         let cfg = self.context.compaction_picker_config();
         let maintenance_trigger = self.protected_snapshot_maintenance_trigger();
-        if self.new_files_since_last_compaction.load(Ordering::Relaxed) < cfg.trigger_files
-            && maintenance_trigger.is_none()
-        {
+        if !self.small_file_pass_owed(&cfg) && maintenance_trigger.is_none() {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::SubsetCurrent,
@@ -32213,6 +32376,9 @@ impl CayenneTableProvider {
         let (snapshot_id, generation_before, _source_pin) =
             self.pin_current_snapshot_for_compaction();
         let credits_seen = self.new_files_since_last_compaction.load(Ordering::Acquire);
+        let listed_stamp = self
+            .committed_compaction_eligible(&snapshot_id, &cfg)
+            .map(|eligible| eligible.stamp);
         // Recorded rather than propagated bare, for the reason
         // `compact_current_snapshot_small_files` documents at the same call: this
         // pass has no wrapper to catch its errors, so a listing failure would be
@@ -32263,8 +32429,13 @@ impl CayenneTableProvider {
             // a pass that re-checks (with any retuned settings). A partitioned
             // table whose keys each hold one small file stays in this state,
             // however many keys it has.
-            self.retire_listed_small_file_credits(&snapshot_id, credits_seen, cfg.trigger_files)
-                .await;
+            self.note_small_file_pass_found_nothing(
+                &snapshot_id,
+                listed_stamp,
+                credits_seen,
+                cfg.trigger_files,
+            )
+            .await;
             return Ok(false);
         };
 
@@ -57708,6 +57879,7 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         let Some(_pass) = super::compaction::try_track_compaction_pass() else {
             return Ok(false);
         };
+        self.count_small_files_found_at_open().await;
         // The held-back notes as this pass found them, before any step below
         // reads what it chooses from. A bake or merge below that holds a snapshot
         // back makes a new note, which a retire of the one found here leaves.
@@ -105717,6 +105889,7 @@ mod tests {
     mod replica_read_deadline;
     mod retired_segment_release;
     mod scan_deletes_across_compaction;
+    mod small_file_pass_trigger;
     mod staged_publish_drain;
     mod update_visibility;
 }
