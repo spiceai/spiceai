@@ -3726,6 +3726,17 @@ async fn a_staged_batch_is_one_encode_stream_and_one_file() {
         "the batch is one file: {:?}",
         names(&staged)
     );
+    assert_eq!(
+        unpack_write_shape(
+            fixture
+                .provider
+                .last_write_shape
+                .load(std::sync::atomic::Ordering::Relaxed)
+        )
+        .0,
+        0,
+        "a staged write records no write shape: its one encoder says nothing about how the table's own writes are sharded"
+    );
     fixture.commit(staged).await;
     assert_eq!(
         collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
@@ -3783,6 +3794,17 @@ async fn a_staged_write_asks_for_one_encode_permit() {
     let elapsed = start.elapsed();
     drop(held);
 
+    assert_eq!(
+        unpack_write_shape(
+            fixture
+                .provider
+                .last_write_shape
+                .load(std::sync::atomic::Ordering::Relaxed)
+        )
+        .0,
+        0,
+        "a staged write records no write shape: its one encoder says nothing about how the table's own writes are sharded"
+    );
     assert!(
         elapsed < crate::provider::write_budget::DELTA_FULL_WIDTH_WAIT,
         "the write waited {elapsed:?} for permits it did not need"
@@ -3793,6 +3815,36 @@ async fn a_staged_write_asks_for_one_encode_permit() {
         collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
         rows_of(ids),
     );
+
+    // And it does take that permit: with the whole budget held, it waits.
+    let all = crate::provider::write_budget::acquire_encode_permits(
+        4,
+        crate::provider::delta_encoding::WriteClass::Delta,
+        false,
+    )
+    .await
+    .expect("the budget is installed");
+    let blocked_ids = [4];
+    let blocked = Box::pin(RecordBatchStreamAdapter::new(
+        schema(),
+        futures::stream::iter(vec![Ok(id_value_batch(schema(), &blocked_ids, &[40]))]),
+    ));
+    let waited = tokio::time::timeout(
+        crate::provider::write_budget::DELTA_FULL_WIDTH_WAIT * 3,
+        fixture.provider.stage_append_files(
+            blocked,
+            StagedBatchId {
+                slice: "small".to_string(),
+                number: 2,
+            },
+        ),
+    )
+    .await;
+    assert!(
+        waited.is_err(),
+        "a staged write with no encode permit free must wait for one, not encode without it"
+    );
+    drop(all);
 }
 
 /// A store that counts the size reads (`HEAD`s) of data files, each delayed
@@ -4098,6 +4150,56 @@ async fn a_batch_staged_elsewhere_for_a_partitioned_table_keeps_each_files_key()
     assert_eq!(
         collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
         rows_of([1, 2, 3, 4]),
+    );
+}
+
+/// A staged batch for a partitioned table, its keys interleaved across many
+/// record batches, is one file per key: its one encode stream holds each key's
+/// rows until the batch ends rather than closing a file at each change of key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_batch_of_interleaved_keys_is_one_file_per_key() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::partitioned("staged_interleaved_keys", &ctx, by_parity()).await;
+    // 8 record batches of 1,000 rows, each holding both keys.
+    let batches: Vec<_> = (0..8_i64)
+        .map(|chunk| {
+            let ids: Vec<i64> = (chunk * 1_000..(chunk + 1) * 1_000).collect();
+            let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+            Ok(id_value_batch(schema(), &ids, &values))
+        })
+        .collect();
+    let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        schema(),
+        futures::stream::iter(batches),
+    ));
+    let staged = fixture
+        .provider
+        .stage_append_files(
+            stream,
+            StagedBatchId {
+                slice: "interleaved".to_string(),
+                number: 1,
+            },
+        )
+        .await
+        .expect("stage the batch");
+    assert_eq!(
+        names(&staged).len(),
+        2,
+        "one file per key: {:?}",
+        names(&staged)
+    );
+    assert!(
+        staged
+            .files
+            .iter()
+            .all(|file| file.partition_values.is_some()),
+        "each file records its key"
+    );
+    fixture.commit(staged).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
+        rows_of(0..8_000),
     );
 }
 
