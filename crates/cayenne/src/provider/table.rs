@@ -13730,8 +13730,9 @@ impl CayenneTableProvider {
     /// committed state. Evicts the cached files of the table's dataset folder
     /// that the current snapshot does not name, retired files included: the
     /// retention keeps those in the object store for scans on an older
-    /// snapshot, which read them from there. Does nothing while the committed
-    /// state is not settled.
+    /// snapshot, which read them from there. Files a write of this process
+    /// still holds ([`super::uncommitted_files`]) are kept: its commit is about
+    /// to name them. Does nothing while the committed state is not settled.
     async fn reconcile_disk_cache(&self) {
         let Some(disk_cache) = self.disk_cache.as_deref() else {
             return;
@@ -13747,6 +13748,9 @@ impl CayenneTableProvider {
             return;
         };
         let table_name = self.table_metadata.table_name.as_str();
+        // Read before the committed files: a write stops holding its files only
+        // after its commit names them, so none is missing from both.
+        let held = self.uncommitted_files.held_keys();
         let files = match native.cacheable_files(&self.table_metadata.table_id).await {
             Ok(Some(files)) => files,
             Ok(None) => return,
@@ -13784,7 +13788,9 @@ impl CayenneTableProvider {
         // what this table's committed state does not name under it is
         // unreferenced.
         let evicted = cache
-            .evict_unreferenced(namespace, storage.prefix(), |path| keep.contains(path))
+            .evict_unreferenced(namespace, storage.prefix(), |path| {
+                keep.contains(path) || path.filename().is_some_and(|name| held.contains(name))
+            })
             .await;
         tracing::debug!(
             table = table_name,

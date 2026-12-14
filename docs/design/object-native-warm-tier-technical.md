@@ -283,10 +283,16 @@ the store; readers never delete data files at all.
 ### Reconciliation
 
 What happens: each table periodically compares the warm tier with its committed
-state and evicts every held file its current snapshot does not name.
+state and evicts every held file its current snapshot does not name, except
+the files a write of this process has not committed yet.
 
 The table reads its files from the object-native catalog
-(`cacheable_files`): live data files and deletion vectors. The crate's
+(`cacheable_files`): live data files and deletion vectors. It adds the files
+its own writes still hold (`uncommitted_files.rs`): a load uploads its files
+well before the commit that names them, and evicting them then would leave the
+warm tier empty once the load commits. A failed write stops holding its files;
+a cancelled one can hold them until the process restarts, and its blocks then
+leave only when their space is needed. The crate's
 `evict_unreferenced` takes the namespace, the dataset prefix and that keep
 set, walks only the objects under the prefix (resident or with reads in
 progress), and evicts the rest durably. Objects of other datasets are left
