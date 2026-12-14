@@ -336,10 +336,7 @@ fn fault_applies(step: &Step, instance: &Instance) -> bool {
         .as_object()
         .cloned()
         .unwrap_or_default();
-    let clustered = !instance.executors.is_empty();
-    applies(step, instance)
-        && when_matches(&step.when, &combo)
-        && step.cluster.is_none_or(|c| c == clustered)
+    applies(step, instance) && when_matches(&step.when, &combo)
 }
 
 /// One client: queries until the load ends, on the connection it was given

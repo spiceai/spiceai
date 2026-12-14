@@ -54,6 +54,18 @@ fn schema() -> SchemaRef {
 /// `name` under `runtime.params.cayenne_vnext: {flag}`, in `mode`, with its data and
 /// metastore under `base`.
 fn dataset(base: &Path, name: &str, flag: &str, mode: Mode) -> TestAccelerationSource {
+    dataset_on(base, base, name, flag, mode)
+}
+
+/// [`dataset`] on an instance whose metastore and local data are under `host`, with
+/// the state location under `base`.
+fn dataset_on(
+    base: &Path,
+    host: &Path,
+    name: &str,
+    flag: &str,
+    mode: Mode,
+) -> TestAccelerationSource {
     let mut app = AppBuilder::new("metastore-move")
         .with_runtime_params(
             [(CAYENNE_VNEXT_PARAM.to_string(), flag.to_string())]
@@ -74,12 +86,12 @@ fn dataset(base: &Path, name: &str, flag: &str, mode: Mode) -> TestAccelerationS
     });
     let mut params = vec![(
         "cayenne_metadata_dir".to_string(),
-        base.join("metadata").to_string_lossy().into_owned(),
+        host.join("metadata").to_string_lossy().into_owned(),
     )];
     if flag != "enabled" {
         params.push((
             "cayenne_file_path".to_string(),
-            base.join("data").to_string_lossy().into_owned(),
+            host.join("data").to_string_lossy().into_owned(),
         ));
     }
     TestAccelerationSource::new(name)
@@ -564,6 +576,203 @@ async fn a_placed_dataset_dropped_for_file_create_says_so_at_the_default_level()
     );
 }
 
+/// With the flag disabled, only an instance whose metadata directory has used the
+/// object-native metastore reads the state location for a dataset. An instance with
+/// a new metadata directory does not, so a dataset only the object-native metastore
+/// holds loads there from its source into `SQLite`, as a new dataset does, rather
+/// than being refused; an instance that has used that metastore refuses it.
+#[tokio::test]
+async fn with_the_flag_off_a_new_metadata_directory_loads_from_the_source_into_sqlite() {
+    let base = tempfile::tempdir().expect("temp dir");
+    let name = "flag_off_new_host";
+
+    let flag_on = dataset(base.path(), name, "enabled", Mode::File);
+    let (accelerator, table) = start(&flag_on).await;
+    load(&accelerator, &flag_on, &table, 0..1_000).await;
+    drop((accelerator, table));
+    assert_native_move_refused(&dataset(base.path(), name, "disabled", Mode::File)).await;
+
+    let host = tempfile::tempdir().expect("temp dir");
+    let new_host = dataset_on(base.path(), host.path(), name, "disabled", Mode::File);
+    let (accelerator, table) = start(&new_host).await;
+    let on_sqlite = files_outside_the_location(host.path())
+        .keys()
+        .any(|path| path.ends_with("cayenne.db"));
+    assert_eq!(
+        (
+            row_count(&table).await,
+            marked_loaded(&accelerator, &new_host).await,
+            on_sqlite
+        ),
+        (0, false, true),
+        "the new instance creates the dataset on SQLite, empty and not loaded"
+    );
+    load(&accelerator, &new_host, &table, 0..500).await;
+    assert_eq!(row_count(&table).await, 500, "it loads from its source");
+}
+
+/// Whether `outcome` refuses `source` as a move between metastores: `refused`, or
+/// `starts` for a success, or the error it fails with.
+fn flag_off_outcome<T>(
+    source: &TestAccelerationSource,
+    outcome: std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>,
+) -> String {
+    let Err(error) = outcome else {
+        return "starts".to_string();
+    };
+    let mut messages = vec![error.to_string()];
+    let mut cause = error.source();
+    while let Some(inner) = cause {
+        messages.push(inner.to_string());
+        cause = inner.source();
+    }
+    let refusal = format!(
+        "Dataset '{}' is accelerated in the object-native Cayenne metastore",
+        source.name()
+    );
+    if messages.iter().any(|message| message.contains(&refusal)) {
+        "refused".to_string()
+    } else {
+        format!("fails: {}", messages.join(": "))
+    }
+}
+
+/// What a flag-off `init` of `source` on `accelerator` does with a dataset only
+/// the object-native metastore holds.
+async fn flag_off_init(
+    accelerator: &CayenneAccelerator,
+    source: &TestAccelerationSource,
+) -> String {
+    flag_off_outcome(source, accelerator.init(source).await)
+}
+
+/// What creating the table of `source`, after its `init`, does on `accelerator`.
+async fn flag_off_create(
+    accelerator: &Arc<CayenneAccelerator>,
+    source: &TestAccelerationSource,
+) -> String {
+    let registry = Arc::new(AcceleratorEngineRegistry::new());
+    registry
+        .register_accelerator_engine(
+            Engine::Cayenne,
+            Arc::clone(accelerator) as Arc<dyn DataAccelerator>,
+        )
+        .await;
+    let acceleration = source.acceleration().expect("acceleration").clone();
+    let created = registry
+        .create_accelerator_table(
+            TableReference::bare(source.name().to_string()),
+            schema(),
+            None,
+            &acceleration,
+            source.secrets(),
+            Some(source),
+            Arc::new(SessionContext::new()),
+        )
+        .await;
+    flag_off_outcome(source, created.map_err(Into::into))
+}
+
+/// With the flag disabled, an instance asks the object-native metastore about a
+/// dataset whose metadata directory has used it and that its `SQLite` metastore
+/// does not hold, opening that metastore, and from then on about every dataset it
+/// starts or creates. The runtime initializes every dataset before it creates
+/// their tables, so a dataset with a new metadata directory that only the
+/// object-native metastore holds is refused when it creates its table, even when
+/// its `init` ran first; on an instance that never opens that metastore it loads
+/// into `SQLite`, including beside a dataset its `SQLite` metastore holds whose
+/// directory has also used the object-native one.
+#[tokio::test]
+async fn with_the_flag_off_a_new_metadata_directory_is_refused_once_the_instance_has_opened_the_object_native_metastore()
+ {
+    let base = tempfile::tempdir().expect("temp dir");
+    let (used, fresh) = ("flag_off_used_directory", "flag_off_new_directory");
+    // A dataset with a copy on each metastore: loaded with the flag off, then on.
+    let both = "flag_off_sqlite_and_used_directory";
+    {
+        let flag_off = dataset(base.path(), both, "disabled", Mode::File);
+        let (accelerator, table) = start(&flag_off).await;
+        load(&accelerator, &flag_off, &table, 0..1_000).await;
+    }
+    {
+        let accelerator = Arc::new(CayenneAccelerator::new());
+        for name in [used, fresh, both] {
+            let flag_on = dataset(base.path(), name, "enabled", Mode::File);
+            let (accelerator, table) = start_with(Arc::clone(&accelerator), &flag_on).await;
+            load(&accelerator, &flag_on, &table, 0..1_000).await;
+        }
+    }
+    let used_directory = dataset(base.path(), used, "disabled", Mode::File);
+    let fresh_on = |host: &Path| dataset_on(base.path(), host, fresh, "disabled", Mode::File);
+
+    // The runtime's order: each dataset's `init`, the new directory's first,
+    // then each table.
+    let first_host = tempfile::tempdir().expect("temp dir");
+    let fresh_first = fresh_on(first_host.path());
+    let accelerator = Arc::new(CayenneAccelerator::new());
+    let fresh_init_first = flag_off_init(&accelerator, &fresh_first).await;
+    let used_init_after = flag_off_init(&accelerator, &used_directory).await;
+    let fresh_created_after = flag_off_create(&accelerator, &fresh_first).await;
+    drop(accelerator);
+
+    // The dataset whose directory has used the metastore first.
+    let second_host = tempfile::tempdir().expect("temp dir");
+    let accelerator = Arc::new(CayenneAccelerator::new());
+    let used_init_first = flag_off_init(&accelerator, &used_directory).await;
+    let fresh_init_after = flag_off_init(&accelerator, &fresh_on(second_host.path())).await;
+    drop(accelerator);
+
+    // An instance with only the dataset with a new metadata directory.
+    let third_host = tempfile::tempdir().expect("temp dir");
+    let fresh_alone = fresh_on(third_host.path());
+    let accelerator = Arc::new(CayenneAccelerator::new());
+    let fresh_init_alone = flag_off_init(&accelerator, &fresh_alone).await;
+    let fresh_created_alone = flag_off_create(&accelerator, &fresh_alone).await;
+    let on_sqlite = files_outside_the_location(third_host.path())
+        .keys()
+        .any(|path| path.ends_with("cayenne.db"));
+    drop(accelerator);
+
+    // Beside a dataset its SQLite metastore holds, whose directory has used the
+    // object-native one: served from SQLite, it does not open that metastore.
+    let fourth_host = tempfile::tempdir().expect("temp dir");
+    let fresh_beside = fresh_on(fourth_host.path());
+    let accelerator = Arc::new(CayenneAccelerator::new());
+    let both_init = flag_off_init(
+        &accelerator,
+        &dataset(base.path(), both, "disabled", Mode::File),
+    )
+    .await;
+    let fresh_init_beside = flag_off_init(&accelerator, &fresh_beside).await;
+    let fresh_created_beside = flag_off_create(&accelerator, &fresh_beside).await;
+
+    assert_eq!(
+        (
+            [
+                fresh_init_first.as_str(),
+                used_init_after.as_str(),
+                fresh_created_after.as_str()
+            ],
+            [used_init_first.as_str(), fresh_init_after.as_str()],
+            [fresh_init_alone.as_str(), fresh_created_alone.as_str()],
+            on_sqlite,
+            [
+                both_init.as_str(),
+                fresh_init_beside.as_str(),
+                fresh_created_beside.as_str()
+            ],
+        ),
+        (
+            ["starts", "refused", "refused"],
+            ["refused", "refused"],
+            ["starts", "starts"],
+            true,
+            ["starts", "starts", "starts"],
+        ),
+        "the new directory's dataset is refused once the instance has opened the object-native metastore, at its table when its `init` ran first, and loads into SQLite on an instance that never opens it, a dataset served from SQLite included"
+    );
+}
+
 /// The other direction of the `cayenne-vnext` sequence: created in the object-native
 /// metastore with the flag on, explicitly recreated on `SQLite` with the flag off,
 /// then moved back by a `file_create` start with the flag on. A flag change alone is
@@ -858,6 +1067,399 @@ async fn shut_down_accelerator_releases_dir_while_still_referenced() {
         "the restarted accelerator must serve the rows the first one loaded"
     );
     drop((first, first_table));
+}
+
+/// `name` under `runtime.params.cayenne_vnext`, refreshed with `refresh_mode` and
+/// partitioned by `expressions`, the field of each named `k{index}`.
+fn partitioned_in_location(
+    base: &Path,
+    name: &str,
+    mode: Mode,
+    refresh_mode: RefreshMode,
+    expressions: &[&str],
+) -> TestAccelerationSource {
+    let mut source = dataset(base, name, "enabled", mode);
+    let mut acceleration = source.acceleration().expect("acceleration").clone();
+    acceleration.refresh_mode = Some(refresh_mode);
+    acceleration.partition_by = expressions
+        .iter()
+        .enumerate()
+        .map(
+            |(index, expression)| spicepod::partitioning::PartitionedBy {
+                name: format!("k{index}"),
+                expression: (*expression).to_string(),
+            },
+        )
+        .collect();
+    source.set_acceleration(acceleration);
+    source
+}
+
+/// The data files a plan opens.
+fn planned_files(plan: &dyn datafusion::physical_plan::ExecutionPlan) -> usize {
+    use datafusion::datasource::physical_plan::FileScanConfig;
+    use datafusion::datasource::source::DataSourceExec;
+    if let Some(config) = plan
+        .downcast_ref::<DataSourceExec>()
+        .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+    {
+        return config
+            .file_groups
+            .iter()
+            .map(datafusion_datasource::file_groups::FileGroup::len)
+            .sum();
+    }
+    plan.children()
+        .iter()
+        .map(|child| planned_files(child.as_ref()))
+        .sum()
+}
+
+/// The ids `SELECT id FROM t WHERE {filter}` returns, sorted, and the data files its
+/// plan opens. Planned through SQL, so the filter reaches the table the way a query
+/// pushes it down.
+async fn ids_and_files_where(table: &Arc<dyn TableProvider>, filter: &str) -> (Vec<i64>, usize) {
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::clone(table))
+        .expect("register the table");
+    let frame = ctx
+        .sql(&format!("SELECT id FROM t WHERE {filter}"))
+        .await
+        .expect("plan the query");
+    let plan = frame
+        .clone()
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+    let files = planned_files(plan.as_ref());
+    let mut ids = Vec::new();
+    for batch in frame.collect().await.expect("run the query") {
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id is Int64");
+        ids.extend(column.iter().map(|id| id.expect("id is not null")));
+    }
+    ids.sort_unstable();
+    (ids, files)
+}
+
+/// The partition key each data file of the dataset's current snapshot records.
+async fn file_tags(
+    accelerator: &CayenneAccelerator,
+    source: &TestAccelerationSource,
+) -> Vec<Option<Vec<String>>> {
+    let catalog = accelerator
+        .catalog_for_source(source)
+        .await
+        .expect("the dataset's catalog");
+    let table = catalog
+        .get_table(&source.name().to_string())
+        .await
+        .expect("the dataset's table");
+    catalog
+        .get_snapshot_files(&table.table_id, &table.current_snapshot_id)
+        .await
+        .expect("the snapshot's files")
+        .into_iter()
+        .map(|file| file.partition_values)
+        .collect()
+}
+
+/// A partitioned dataset under `runtime.params.cayenne_vnext` keeps its rows in one
+/// table: every data file holds the rows of one key and records that key, and a
+/// query whose filter fixes the key opens only that key's files and returns exactly
+/// the rows the filter selects.
+#[tokio::test]
+async fn a_partitioned_dataset_in_the_location_opens_only_the_files_of_its_filtered_key() {
+    let base = tempfile::tempdir().expect("temp dir");
+    let source = partitioned_in_location(
+        base.path(),
+        "tagged",
+        Mode::File,
+        RefreshMode::Append,
+        &["id % 4"],
+    );
+    let (accelerator, table) = start(&source).await;
+    load(&accelerator, &source, &table, 0..3_000).await;
+
+    let tags = file_tags(&accelerator, &source).await;
+    assert!(
+        tags.iter().all(Option::is_some),
+        "every file records its key: {tags:?}"
+    );
+    let distinct: std::collections::BTreeSet<_> = tags.iter().flatten().collect();
+    assert_eq!(distinct.len(), 4, "one key per residue of id % 4: {tags:?}");
+    let all_files = tags.len();
+
+    // Expected rows come from the loaded ids, not from the table.
+    let loaded = 0..3_000_i64;
+    let expect = |keep: &dyn Fn(i64) -> bool| loaded.clone().filter(|id| keep(*id)).collect();
+    let files_of_one_key = all_files / 4;
+    for (filter, expected, files, why) in [
+        (
+            "true",
+            expect(&|_| true),
+            all_files,
+            "no filter opens every file",
+        ),
+        (
+            "id % 4 = 1",
+            expect(&|id| id % 4 == 1),
+            files_of_one_key,
+            "a filter on the key expression opens its key's files",
+        ),
+        (
+            "id = 5",
+            vec![5],
+            files_of_one_key,
+            "an equality on the column opens the files of its key",
+        ),
+        (
+            "id IN (5, 6)",
+            vec![5, 6],
+            2 * files_of_one_key,
+            "an IN list opens the files of each of its keys",
+        ),
+        (
+            "id = 5 OR id = 9",
+            vec![5, 9],
+            files_of_one_key,
+            "an OR of equalities opens the files of their keys",
+        ),
+        (
+            "id % 4 IN (2, 3) AND id < 20",
+            expect(&|id| id % 4 >= 2 && id < 20),
+            2 * files_of_one_key,
+            "a conjunction keeps the keys its key filter allows",
+        ),
+        (
+            "id > 2990",
+            expect(&|id| id > 2990),
+            all_files,
+            "a range filter fixes no key, so no file is skipped by its key",
+        ),
+        (
+            "id % 4 = 7",
+            Vec::new(),
+            0,
+            "a key no row has opens no file",
+        ),
+    ] {
+        assert_eq!(
+            ids_and_files_where(&table, filter).await,
+            (expected, files),
+            "{why} (WHERE {filter})"
+        );
+    }
+}
+
+/// A partitioned dataset under `runtime.params.cayenne_vnext` keeps its rows in one
+/// table with one schema, so its schema evolves in place as an unpartitioned
+/// dataset's does, except for a column its key reads: each file's tag was computed
+/// at that column's type.
+#[tokio::test]
+async fn a_partitioned_dataset_in_the_location_evolves_in_place_except_its_key_columns() {
+    use arrow_tools::schema_evolution::WideningPlan;
+
+    let base = tempfile::tempdir().expect("temp dir");
+    let name = "evolving";
+    let source = partitioned_in_location(
+        base.path(),
+        name,
+        Mode::File,
+        RefreshMode::Append,
+        &["id % 4"],
+    );
+    let (accelerator, table) = start(&source).await;
+    load(&accelerator, &source, &table, 0..3_000).await;
+
+    let relax_key = WideningPlan {
+        added_columns: Vec::new(),
+        widened_columns: Vec::new(),
+        relaxed_nullability: vec!["id".to_string()],
+        evolved_schema: Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("v", DataType::Int64, false),
+        ])),
+    };
+    let error = accelerator
+        .evolve_table_schema(name, &source, &relax_key)
+        .await
+        .expect_err("a column the key reads keeps its type");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Invalid Cayenne acceleration configuration: Cannot evolve Cayenne schema for '{name}' in place: The column `id` is part of the dataset's primary key, a unique or index constraint, or its `partition_by`, and cannot be relaxed from non-nullable to nullable"
+        ),
+    );
+
+    let add_and_relax = WideningPlan {
+        added_columns: vec![Arc::new(Field::new("added", DataType::Utf8, true))],
+        widened_columns: Vec::new(),
+        relaxed_nullability: vec!["v".to_string()],
+        evolved_schema: Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, true),
+            Field::new("added", DataType::Utf8, true),
+        ])),
+    };
+    accelerator
+        .evolve_table_schema(name, &source, &add_and_relax)
+        .await
+        .expect("a column the key does not read evolves in place");
+    let stored = accelerator
+        .catalog_for_source(&source)
+        .await
+        .expect("the dataset's catalog")
+        .get_table(name)
+        .await
+        .expect("the dataset's table");
+    let fields: Vec<(&str, bool)> = stored
+        .schema
+        .fields()
+        .iter()
+        .map(|field| (field.name().as_str(), field.is_nullable()))
+        .collect();
+    assert_eq!(
+        (fields, stored.vortex_config.partition_spec.is_some()),
+        (vec![("id", false), ("v", true), ("added", true)], true),
+        "the stored schema evolved and the table kept its key"
+    );
+}
+
+/// A partitioned dataset under `runtime.params.cayenne_vnext` keeps the key its
+/// files are tagged with. A reformatted expression is the same key; any other key,
+/// or none, is refused with the fix unless the dataset is rebuilt from its source,
+/// and `mode: file_create` reloads it under the new key.
+#[tokio::test]
+async fn a_partitioned_dataset_in_the_location_keeps_its_key_until_reloaded() {
+    let base = tempfile::tempdir().expect("temp dir");
+    let name = "rekeyed";
+    let first = partitioned_in_location(
+        base.path(),
+        name,
+        Mode::File,
+        RefreshMode::Append,
+        &["id % 4"],
+    );
+    let (accelerator, table) = start(&first).await;
+    load(&accelerator, &first, &table, 0..3_000).await;
+    drop((accelerator, table));
+
+    let reformatted = partitioned_in_location(
+        base.path(),
+        name,
+        Mode::File,
+        RefreshMode::Append,
+        &["  id   %  4 "],
+    );
+    let (accelerator, table) = start(&reformatted).await;
+    assert_eq!(
+        row_count(&table).await,
+        3_000,
+        "a reformatted key keeps the table"
+    );
+    drop((accelerator, table));
+
+    for (expressions, configured) in [
+        (&["id % 8"][..], r#"'partition_by: [{"k0": "id % 8"}]'"#),
+        (&[][..], "no 'partition_by'"),
+    ] {
+        let changed = partitioned_in_location(
+            base.path(),
+            name,
+            Mode::File,
+            RefreshMode::Append,
+            expressions,
+        );
+        let accelerator = Arc::new(CayenneAccelerator::new());
+        let registry = Arc::new(AcceleratorEngineRegistry::new());
+        registry
+            .register_accelerator_engine(
+                Engine::Cayenne,
+                Arc::clone(&accelerator) as Arc<dyn DataAccelerator>,
+            )
+            .await;
+        accelerator.init(&changed).await.expect("init");
+        let acceleration = changed.acceleration().expect("acceleration").clone();
+        let error = registry
+            .create_accelerator_table(
+                TableReference::bare(name),
+                schema(),
+                None,
+                &acceleration,
+                changed.secrets(),
+                Some(&changed),
+                Arc::new(SessionContext::new()),
+            )
+            .await
+            .expect_err("another key is refused");
+        let data_accelerator_api::Error::EngineRejectedConfiguration { source } = error else {
+            panic!("refused as configuration, not retried: {error:?}");
+        };
+        assert_eq!(
+            source.to_string(),
+            format!(
+                r#"Failed to load dataset {name} (cayenne): its acceleration data was written with 'partition_by: [{{"k0": "id % 4"}}]', but the dataset now sets {configured}. Cayenne does not re-partition existing acceleration data. To keep using the existing data, set 'partition_by: [{{"k0": "id % 4"}}]'. To apply the new 'partition_by' instead, start Spice once with `acceleration.mode: file_create` to reload the dataset from the source. See: https://spiceai.org/docs/features/data-acceleration/partitioning"#
+            ),
+            "partition_by {expressions:?}"
+        );
+    }
+
+    let rebuilt = partitioned_in_location(
+        base.path(),
+        name,
+        Mode::File,
+        RefreshMode::Full,
+        &["id % 8"],
+    );
+    let accelerator = Arc::new(CayenneAccelerator::new());
+    let registry = Arc::new(AcceleratorEngineRegistry::new());
+    registry
+        .register_accelerator_engine(
+            Engine::Cayenne,
+            Arc::clone(&accelerator) as Arc<dyn DataAccelerator>,
+        )
+        .await;
+    accelerator.init(&rebuilt).await.expect("init");
+    let acceleration = rebuilt.acceleration().expect("acceleration").clone();
+    let error = registry
+        .create_accelerator_table(
+            TableReference::bare(name),
+            schema(),
+            None,
+            &acceleration,
+            rebuilt.secrets(),
+            Some(&rebuilt),
+            Arc::new(SessionContext::new()),
+        )
+        .await
+        .expect_err("a dataset rebuilt from its source is rebuilt under the new key");
+    assert!(
+        matches!(error, data_accelerator_api::Error::RebuildRequired { .. }),
+        "the runtime rebuilds it: {error:?}"
+    );
+    drop((accelerator, registry));
+
+    let reloaded = partitioned_in_location(
+        base.path(),
+        name,
+        Mode::FileCreate,
+        RefreshMode::Append,
+        &["id % 8"],
+    );
+    let (accelerator, table) = start(&reloaded).await;
+    assert_eq!(row_count(&table).await, 0, "file_create starts empty");
+    load(&accelerator, &reloaded, &table, 0..800).await;
+    let tags = file_tags(&accelerator, &reloaded).await;
+    let distinct: std::collections::BTreeSet<_> = tags.iter().flatten().collect();
+    assert_eq!(
+        (tags.iter().all(Option::is_some), distinct.len()),
+        (true, 8),
+        "reloaded under the new key: {tags:?}"
+    );
 }
 
 /// regression test: an `UPDATE` of a partitioned table's primary key, planned

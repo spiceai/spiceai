@@ -2648,6 +2648,15 @@ async fn executor_bind_app(
 
     let grpc_client = ClusterGrpcClientConfig::from_params(&app_def.runtime.params);
     let telemetry = app_def.runtime.telemetry.clone();
+    // The address resolves from this pod's environment, so a scheduler that
+    // started cleanly does not prove it.
+    if let Some(exporter) = &telemetry.otel_exporter {
+        crate::otel_push_exporter::validate_exporter(exporter).map_err(|message| {
+            FailedToStartClusterExecutor {
+                source: message.into(),
+            }
+        })?;
+    }
     rt.df.set_runtime_state_location(
         app_def
             .runtime
