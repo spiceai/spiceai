@@ -3763,6 +3763,7 @@ dependencies = [
  "object_store 0.13.2",
  "snafu",
  "tantivy",
+ "tantivy-fst",
  "tempfile",
  "tokio",
 ]
