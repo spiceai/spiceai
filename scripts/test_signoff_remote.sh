@@ -62,7 +62,12 @@ case "$1 ${2:-}" in
   "run list") if [[ -f "$FX/dispatches" && -f "$FX/runs-after.json" ]]; then answer runs-after; else answer runs; fi ;;
   "api repos/spiceai/spiceai/git/ref/heads/"*) answer ref ;;
   "api repos/spiceai/spiceai/pulls?"*) answer branch-prs ;;
-  "run view") answer "run-$3" ;;
+  "run view")
+    if [[ -f "$FX/run-view-fails-after-follow" ]]; then
+      n=$(cat "$FX/run-view-count" 2>/dev/null || echo 0); echo $((n + 1)) >"$FX/run-view-count"
+      (( n == 0 )) || { echo "gh: HTTP 502" >&2; exit 1; }
+    fi
+    answer "run-$3" ;;
   "api repos/spiceai/spiceai/commits/"*)
     path="${2#repos/spiceai/spiceai/commits/}"
     case "$path" in
@@ -151,7 +156,14 @@ else fail_test "rc=$rc dispatches=$(dispatches) out=$out"; fi
 echo "## the branch's PRs cannot be listed: refused without --replace"
 tests_run=$((tests_run + 1)); reset; rm -f "$fx/branch-prs.json"
 run_subject
-if (( rc != 0 )) && [[ "$(dispatches)" == 0 ]]; then
+if (( rc != 0 )) && [[ "$(dispatches)" == 0 ]] && grep -q "could not list the open PRs of 'feature/x'" <<<"$out"; then
+  pass_test "refused"
+else fail_test "rc=$rc dispatches=$(dispatches) out=$out"; fi
+
+echo "## the runs cannot be listed: refused, never read as none in flight"
+tests_run=$((tests_run + 1)); reset; rm -f "$fx/runs.json"
+run_subject
+if (( rc != 0 )) && [[ "$(dispatches)" == 0 ]] && grep -q "could not list Remote Sign-off runs" <<<"$out"; then
   pass_test "refused"
 else fail_test "rc=$rc dispatches=$(dispatches) out=$out"; fi
 
@@ -216,6 +228,13 @@ reset; run_view cancelled; status success "earlier" ; after success "earlier" "2
 tests_run=$((tests_run + 1))
 run_subject --replace --follow
 if (( rc == 2 )) && grep -q "ended cancelled" <<<"$out"; then pass_test "--replace, run cancelled → 2"; else fail_test "rc=$rc out=$out"; fi
+
+# The followed run cannot be read back: its conclusion is unknown, so an earlier
+# success on the commit must not read as this run's.
+tests_run=$((tests_run + 1)); reset; run_view cancelled; status success "earlier"; after success "earlier" "2026-12-13T00:00:00Z"
+touch "$fx/run-view-fails-after-follow"
+run_subject --replace --follow
+if (( rc == 2 )) && grep -q "could not read how run" <<<"$out"; then pass_test "--follow, run unreadable afterwards → 2"; else fail_test "rc=$rc out=$out"; fi
 
 # A re-requested Attestation run, queued, has no started_at yet: the newest run
 # (highest id) is the one that decides, not the earlier failure.

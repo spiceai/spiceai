@@ -135,14 +135,19 @@ def link_checkout_target(checkout, target):
 def clear(root, checkout=None, reason=""):
     root, target, state = paths(root)
     unlink_checkout_target(checkout, target)
-    if os.path.lexists(target):
+    if os.path.islink(target):
+        os.unlink(target)
+    elif os.path.lexists(target):
         shutil.rmtree(target, ignore_errors=True)
     # Every record of what target/ held goes with it; `open` is the caller's.
     for name in ("manifest.json", "Cargo.lock", "features", "build-inputs", "stamp", "last-end"):
         try:
             os.unlink(os.path.join(state, name))
-        except OSError:
+        except FileNotFoundError:
             pass
+    # Half removed is not cleared: whatever is left could be trusted later.
+    if os.path.lexists(target):
+        raise OSError(f"could not remove {target}")
     if reason:
         log(f"cleared target/: {reason}")
 
@@ -529,9 +534,20 @@ def cmd_make_room(args):
     try:
         return make_room(args)
     except Exception as e:  # noqa: BLE001 — never fail the job over the kept output
-        print(f"::warning::Could not check the room the kept build output leaves ({type(e).__name__}: {e}); clearing it", flush=True)
-        shutil.rmtree(paths(args.root)[1], ignore_errors=True)
+        print(f"::warning::Could not make room by removing the kept build output ({type(e).__name__}: {e}); the next sign-off will not trust what is left of it", flush=True)
+        mark_untrusted(args.root, "make-room")
         return 0
+
+
+def mark_untrusted(root, why):
+    """An `open` marker no run will close: the next prepare clears target/
+    (or refuses to link it, if that fails too)."""
+    try:
+        state = paths(root)[2]
+        os.makedirs(state, exist_ok=True)
+        write_atomic(os.path.join(state, "open"), f"untrusted:{why}\n")
+    except OSError:
+        pass
 
 
 def make_room(args):
@@ -612,7 +628,12 @@ def cmd_prepare(args):
         try:
             clear(args.root, args.checkout)
         except Exception as e2:  # noqa: BLE001
-            print(f"::warning::Could not clear the kept build output either: {e2}", flush=True)
+            # Nothing is linked, and `open` stays: exit non-zero so the
+            # workflow runs finish with --prepared no.
+            print(f"::warning::Could not clear the kept build output either ({e2}); building in the checkout", flush=True)
+            mark_untrusted(args.root, "prepare")
+            unlink_checkout_target(os.path.abspath(args.checkout), paths(args.root)[1])
+            return 1
         return 0
 
 

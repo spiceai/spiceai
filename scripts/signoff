@@ -3474,11 +3474,16 @@ cmd_remote() {
   local active same older unknown run_id="" prs listing st
   prs=$(gh api "repos/${repo}/pulls?head=${repo%%/*}:${branch}&state=open" --jq '[.[].number]' 2>/dev/null) \
     || { (( replace )) || fail "could not list the open PRs of '${branch}', so a run dispatched for one of them may be in flight — pass --replace to dispatch anyway"; prs='[]'; }
+  # Each page in a variable, never a process substitution: its exit status is
+  # lost there, and a failed listing would read as "nothing in flight".
+  local page
   listing="[]"
   for st in queued in_progress waiting requested pending; do
-    listing=$(jq -s 'add' <(printf '%s' "$listing") <(gh run list --repo "$repo" --workflow signoff.yml --status "$st" --limit 100 \
-      --json databaseId,status,displayTitle,headBranch,headSha,url)) \
-      || fail "could not list Remote Sign-off runs on ${repo}"
+    page=$(gh run list --repo "$repo" --workflow signoff.yml --status "$st" --limit 100 \
+      --json databaseId,status,displayTitle,headBranch,headSha,url) \
+      && jq -e 'type == "array"' <<<"$page" >/dev/null 2>&1 \
+      || fail "could not list Remote Sign-off runs on ${repo}, so a run in flight cannot be ruled out — pass --replace only if a dispatch may cancel one"
+    listing=$(jq -c --argjson p "$page" '. + $p' <<<"$listing")
   done
   active=$(jq -c --arg t "Remote Sign-off (${branch})" --argjson prs "$prs" \
     'unique_by(.databaseId) | [.[] | select(.displayTitle == $t or (.displayTitle as $d | $prs | any("Remote Sign-off (PR #\(.))" == $d)))]' <<<"$listing")
@@ -3541,7 +3546,9 @@ cmd_remote() {
 
   follow_remote_run "$repo" "$run_id"
   local run_end
-  run_end=$(gh run view "$run_id" --repo "$repo" --json conclusion,createdAt --jq '"\(.conclusion)\t\(.createdAt)"' 2>/dev/null) || run_end=""
+  run_end=$(gh run view "$run_id" --repo "$repo" --json conclusion,createdAt \
+    --jq '"\(.conclusion // "")\t\(.createdAt // "")"' 2>/dev/null) && [[ "$run_end" == ?*$'\t'?* ]] \
+    || { echo "${NO} could not read how run ${run_id} ended, so its verdict is not known — gh run view --repo ${repo} ${run_id}"; return 2; }
   remote_report "$repo" "$sha" "${run_end%%$'\t'*}" "${run_end#*$'\t'}"
 }
 
@@ -3573,6 +3580,13 @@ follow_remote_run() {
 # Attestation check, waiting up to SIGNOFF_REMOTE_ATTESTATION_WAIT seconds
 # (default 900) for an Attestation run in progress. Exit status as cmd_remote's
 # with --follow.
+# Seconds since the epoch of an ISO 8601 time, fractional seconds dropped;
+# empty when it cannot be read.
+iso_epoch() {
+  [[ -n "$1" ]] || return 0
+  jq -rn --arg t "$1" '$t | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601' 2>/dev/null || true
+}
+
 # RUN_CONCLUSION and RUN_CREATED, when given, are those of the run just
 # followed: a success posted before that run started is an earlier run's, and
 # when this one ended without succeeding it reached no verdict of its own.
@@ -3584,8 +3598,10 @@ remote_report() {
     || { info "${NO} could not read the sign-off status of ${sha:0:12}"; return 2; }
   state="${status%%$'\t'*}"; status="${status#*$'\t'}"
   updated="${status%%$'\t'*}"; desc="${status#*$'\t'}"
-  if [[ "$state" == "success" && -n "$run_conclusion" && "$run_conclusion" != "success" \
-      && ( -z "$updated" || "$updated" < "$run_created" ) ]]; then
+  local updated_s created_s
+  updated_s=$(iso_epoch "$updated"); created_s=$(iso_epoch "$run_created")
+  if [[ "$state" == "success" && -n "$run_conclusion" && "$run_conclusion" != "success" ]] \
+      && { [[ -z "$updated_s" || -z "$created_s" ]] || (( updated_s < created_s )); }; then
     echo "${NO} the run ended ${run_conclusion} without a verdict of its own; ${sha:0:12} keeps an earlier sign-off (${desc})"
     return 2
   fi
@@ -3611,9 +3627,10 @@ remote_report() {
     fi
     # A red run that finished before the sign-off was posted judged an earlier
     # status: wait for the one the sign-off re-requested.
-    local stale=0
+    local stale=0 completed_s
+    completed_s=$(iso_epoch "$(cut -f4 <<<"$check")")
     if [[ "${check%%$'\t'*}" == "completed" && "$(cut -f2 <<<"$check")" != "success" \
-        && -n "$updated" && -n "$(cut -f4 <<<"$check")" && "$(cut -f4 <<<"$check")" < "$updated" ]]; then
+        && -n "$updated_s" && -n "$completed_s" ]] && (( completed_s < updated_s )); then
       stale=1
     fi
     if [[ "${check%%$'\t'*}" == "completed" ]] && (( ! stale )); then break; fi

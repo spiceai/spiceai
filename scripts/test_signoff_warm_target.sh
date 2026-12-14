@@ -219,7 +219,7 @@ tests_run=$((tests_run + 1))
 job_checkout "$Z"; sleep 1
 python3 "$helper" prepare --root "$root" --checkout "$repo" --run mine >/dev/null 2>&1
 python3 "$helper" finish --root "$root" --checkout "$repo" --run other --outcome pass --keep-free-gib 0 >/dev/null 2>&1
-if [[ "$(cat "$root/state/open" 2>/dev/null)" == "mine" && ! -e "$repo/target" ]]; then
+if [[ "$(cat "$root/state/open" 2>/dev/null)" == "mine" && ! -L "$repo/target" && ! -e "$repo/target" ]]; then
   pass_test "marker kept, link removed"
 else
   fail_test "open='$(cat "$root/state/open" 2>/dev/null)' link=$(ls -ld "$repo/target" 2>&1)"
@@ -256,7 +256,7 @@ tests_run=$((tests_run + 1))
 job_checkout "$Z"; sleep 1
 python3 "$helper" prepare --root "$root" --checkout "$repo" --run half >/dev/null 2>&1
 python3 "$helper" finish --root "$root" --checkout "$repo" --run half --prepared no --outcome fail --keep-free-gib 0 >/dev/null 2>&1
-if [[ "$(cat "$root/state/open" 2>/dev/null)" == "half" && ! -e "$repo/target" ]]; then
+if [[ "$(cat "$root/state/open" 2>/dev/null)" == "half" && ! -L "$repo/target" && ! -e "$repo/target" ]]; then
   pass_test "marker kept, link removed"
 else
   fail_test "open='$(cat "$root/state/open" 2>/dev/null)' link=$(ls -ld "$repo/target" 2>&1)"
@@ -296,6 +296,25 @@ else
   fi
   rm -f "$root/state/open"
 fi
+
+echo "## Output that cannot be removed is never trusted"
+tests_run=$((tests_run + 1))
+# make-room cannot clear it: it marks the output untrusted and exits 0; the
+# next prepare cannot clear it either: it exits non-zero (the workflow then
+# runs finish with --prepared no) and links nothing.
+signoff "$Z"
+mkdir -p "$root/target/stuck"; touch "$root/target/stuck/f"; chmod 000 "$root/target/stuck"
+python3 "$helper" make-room --root "$root" --min-free-gib 1000000 >"$work/room.log" 2>&1; rc1=$?
+open_after=$(cat "$root/state/open" 2>/dev/null)
+job_checkout "$Z"; sleep 1
+python3 "$helper" prepare --root "$root" --checkout "$repo" --run stuck >"$work/prepare.log" 2>&1; rc2=$?
+chmod 755 "$root/target/stuck"
+if (( rc1 == 0 && rc2 != 0 )) && [[ -n "$open_after" && ! -L "$repo/target" && ! -e "$repo/target" ]]; then
+  pass_test "marked untrusted, prepare refused, nothing linked"
+else
+  fail_test "rc1=$rc1 rc2=$rc2 open='$open_after' $(cat "$work/room.log" "$work/prepare.log")"
+fi
+python3 "$helper" clear --root "$root" --checkout "$repo" >/dev/null 2>&1; rm -f "$root/state/open"
 
 echo "## The disk floor clears the output"
 tests_run=$((tests_run + 1))

@@ -558,12 +558,14 @@ jobs:
       - name: Reuse the build output the last sign-off kept
         id: warm_prepare
         if: env.SIGNOFF_WARM_ROOT != ''
-        # The helper turns its own failures into a cold build; `||` covers one
-        # it cannot reach (the interpreter dying), which links nothing.
+        # The helper turns what it can into a cold build and exits 0. Anything
+        # else (it could not clear the output, or the interpreter died) fails
+        # this step without failing the job, so the finish step below sees
+        # `--prepared no` and leaves the output for the next sign-off to clear.
+        continue-on-error: true
         run: |
           "$SIGNOFF_WARM_PYTHON" .trusted-ci/signoff_warm_target.py prepare --root "$SIGNOFF_WARM_ROOT" --checkout . \
-            --run "${{ github.run_id }}-${{ github.run_attempt }}" \
-            || echo "::warning::Could not reuse the kept build output; building from an empty target/"
+            --run "${{ github.run_id }}-${{ github.run_attempt }}"
 
       - name: Sign off
         id: sign_off
@@ -650,7 +652,7 @@ jobs:
             --run "${{ github.run_id }}-${{ github.run_attempt }}" \
             --prepared "${{ steps.warm_prepare.outcome == 'success' && 'yes' || 'no' }}" \
             --outcome "${{ steps.sign_off.outcome == 'success' && 'pass' || 'fail' }}" \
-            || { rm -f target; echo "::warning::Could not tidy the kept build output; the next sign-off clears it"; }
+            || { [[ ! -L target ]] || rm target; echo "::warning::Could not tidy the kept build output; the next sign-off clears it"; }
 
       - name: Show sccache stats
         if: always() && (env.SCCACHE_SETUP == 'true')
