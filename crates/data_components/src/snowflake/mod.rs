@@ -1087,7 +1087,7 @@ mod tests {
     #[test]
     fn snowflake_dialect_unparses_at_time_zone_as_convert_timezone() {
         use datafusion::logical_expr::expr::Cast;
-        use datafusion::logical_expr::{Expr, col};
+        use datafusion::logical_expr::{Expr, ident};
         use datafusion::sql::unparser::Unparser;
 
         let dialect = snowflake_dialect();
@@ -1095,7 +1095,7 @@ mod tests {
 
         // MQL_AT AT TIME ZONE 'UTC' AT TIME ZONE 'America/Los_Angeles'
         let inner = Expr::Cast(Cast::new(
-            Box::new(col("MQL_AT")),
+            Box::new(ident("MQL_AT")),
             DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
         ));
         let outer = Expr::Cast(Cast::new(

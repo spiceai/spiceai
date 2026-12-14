@@ -11,10 +11,13 @@
 -- plan-count cayenne-multi: 9 CayenneAccelerationExec
 -- plan-count cayenne-name: 4 CayenneAccelerationExec
 -- plan-count cayenne-date: 12 CayenneAccelerationExec
+-- plan-count cayenne-month: 12 CayenneAccelerationExec
+-- plan-count cayenne-user-month: 4 CayenneAccelerationExec
 -- plan-count object-native-bucket: 1 files_scanned=4
 -- plan-count object-native-multi: 1 files_scanned=9
 -- plan-count object-native-name: 1 files_scanned=4
 -- plan-count object-native-date: 1 files_scanned=12
+-- plan-count object-native-month: 1 files_scanned=12
 SELECT * FROM t;
 SELECT count(*) FROM t;
 -- With two key expressions, `id = 1` keeps the three keys of one id bucket.
@@ -42,10 +45,15 @@ SELECT id FROM t WHERE name = 'name3';
 SELECT id FROM t WHERE name IS NOT NULL AND id < 60;
 SELECT id, amount FROM t WHERE order_date >= DATE '2024-03-01' AND order_date < DATE '2024-04-01';
 -- plan-count cayenne-date: 1 CayenneAccelerationExec
+-- plan-count cayenne-month: 1 CayenneAccelerationExec
 -- plan-count object-native-date: 1 files_scanned=1
 -- plan-lacks object-native-date: files_scanned=10
 -- plan-lacks object-native-date: files_scanned=11
 -- plan-lacks object-native-date: files_scanned=12
+-- plan-count object-native-month: 1 files_scanned=1
+-- plan-lacks object-native-month: files_scanned=10
+-- plan-lacks object-native-month: files_scanned=11
+-- plan-lacks object-native-month: files_scanned=12
 SELECT id FROM t WHERE date_part('month', order_date) = 3;
 -- plan-count cayenne-bucket: 1 CayenneAccelerationExec
 -- plan-count cayenne-multi: 1 CayenneAccelerationExec

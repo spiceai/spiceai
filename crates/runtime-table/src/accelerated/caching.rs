@@ -37,7 +37,7 @@ use datafusion::execution::context::SessionState;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::{Expr, Operator, dml::InsertOp, not};
-use datafusion::logical_expr::{col, lit};
+use datafusion::logical_expr::{col, ident, lit};
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::{
@@ -608,7 +608,7 @@ fn request_entry_key(filters: &[Expr]) -> Option<String> {
         .flat_map(Expr::column_refs)
         .any(|c| c.name == REQUEST_BODY_COLUMN)
     {
-        canonical.push(col(REQUEST_BODY_COLUMN).eq(lit("")));
+        canonical.push(ident(REQUEST_BODY_COLUMN).eq(lit("")));
     }
     encode_request_key(&canonical)
 }
@@ -786,9 +786,9 @@ impl RequestEntryRestriction {
         let mut keys: Vec<_> = keys.iter().collect();
         keys.sort_unstable();
         Some(if keys.len() == 1 {
-            col(CACHE_REQUEST_COLUMN).eq(lit(keys[0].as_str()))
+            ident(CACHE_REQUEST_COLUMN).eq(lit(keys[0].as_str()))
         } else {
-            col(CACHE_REQUEST_COLUMN).in_list(
+            ident(CACHE_REQUEST_COLUMN).in_list(
                 keys.into_iter().map(|key| lit(key.as_str())).collect(),
                 false,
             )
@@ -849,8 +849,8 @@ pub fn decode_request_key(encoded: &str) -> Option<Vec<Expr>> {
                 .into_iter()
                 .find(|known| *known == name)?;
             Some(match value {
-                Some(value) => col(name).eq(lit(value)),
-                None => col(name).is_null(),
+                Some(value) => ident(name).eq(lit(value)),
+                None => ident(name).is_null(),
             })
         })
         .collect()
@@ -948,7 +948,7 @@ pub fn stamp_namespace_column(
 /// belonging to other principals are not visible to this request.
 #[must_use]
 pub fn namespace_filter_expr(namespace_id: &str) -> Expr {
-    col(CACHE_NAMESPACE_COLUMN).eq(lit(namespace_id))
+    ident(CACHE_NAMESPACE_COLUMN).eq(lit(namespace_id))
 }
 
 /// Extends a federated/source schema with [`CACHE_NAMESPACE_COLUMN`] so the
@@ -1049,7 +1049,7 @@ pub fn request_identity_filters(
         && cache_schema.column_with_name(REQUEST_BODY_COLUMN).is_some()
         && HttpTableProvider::request_filter_values(filters, REQUEST_BODY_COLUMN).is_empty()
     {
-        vec![col(REQUEST_BODY_COLUMN).eq(lit(""))]
+        vec![ident(REQUEST_BODY_COLUMN).eq(lit(""))]
     } else {
         Vec::new()
     }
@@ -1407,8 +1407,8 @@ fn equality_or_in(column: &str, values: &[Option<String>]) -> Option<Expr> {
     present.sort();
     match present.as_slice() {
         [] => None,
-        [one] => Some(col(column).eq(lit(one.as_str()))),
-        many => Some(col(column).in_list(
+        [one] => Some(ident(column).eq(lit(one.as_str()))),
+        many => Some(ident(column).in_list(
             many.iter().map(|value| lit(value.as_str())).collect(),
             false,
         )),
@@ -2625,7 +2625,7 @@ impl CacheRefreshHelper {
         // WHERE fetched_at <= threshold (data is at least TTL old)
         let filters =
             vec![
-                col(CACHE_REFRESHED_AT_COLUMN).lt_eq(lit(ScalarValue::TimestampNanosecond(
+                ident(CACHE_REFRESHED_AT_COLUMN).lt_eq(lit(ScalarValue::TimestampNanosecond(
                     Some(stale_threshold),
                     None,
                 ))),
@@ -2911,9 +2911,9 @@ impl CacheRefreshHelper {
             if let Some((idx, _)) = schema.column_with_name(column_name) {
                 let value = ScalarValue::try_from_array(batch.column(idx), row_idx)?;
                 if value.is_null() {
-                    filters.push(col(column_name).is_null());
+                    filters.push(ident(column_name).is_null());
                 } else {
-                    filters.push(col(column_name).eq(lit(value)));
+                    filters.push(ident(column_name).eq(lit(value)));
                 }
             }
         }
@@ -3597,7 +3597,7 @@ impl CacheRefreshHelper {
                         .column_with_name(CACHE_REQUEST_COLUMN)
                         .is_some()
                 {
-                    filters.push(col(CACHE_REQUEST_COLUMN).eq(lit(key.as_str())));
+                    filters.push(ident(CACHE_REQUEST_COLUMN).eq(lit(key.as_str())));
                 }
                 let predicate = combine_exprs_balanced(filters, Expr::and).ok_or_else(|| {
                     DataFusionError::Plan("A cached group requires a replacement predicate".into())

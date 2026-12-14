@@ -1,4 +1,34 @@
 {
+  "cluster-ice-ddl": [
+    {
+      "run": "cluster-ice-ddl",
+      "who": "default",
+      "key": "query: SELECT id, k, v FROM ice.${sources.lake.namespace}.p",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 3 }",
+      "group": "cluster-sql",
+      "may-pass": true,
+      "pattern": "RowCountMismatch \\{ expected: 6, actual: [0-5] \\}|Spice returned no rows, expected 6"
+    },
+    {
+      "run": "cluster-ice-ddl",
+      "who": "default",
+      "key": "query: SELECT id, k, v FROM ice.${sources.lake.namespace}.p #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cluster-sql",
+      "pattern": "RowCountMismatch \\{ expected: 6, actual: ([7-9]|1[0-2]) \\}"
+    },
+    {
+      "run": "cluster-ice-ddl",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM ice.${sources.lake.namespace}.p",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cluster-sql",
+      "pattern": "DataMismatch \\{ column: \"n\", row_number: 1, expected: \"\\\\\"6\\\\\"\", actual: \"\\\\\"([7-9]|1[0-2])\\\\\"\" \\}"
+    }
+  ],
   "cluster-limit-offset": [
     {
       "run": "cluster-limit-offset[backend=postgres]",

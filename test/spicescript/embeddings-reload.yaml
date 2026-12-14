@@ -1,0 +1,144 @@
+name: embeddings-reload
+duration: 3s
+description: >
+  An embedding model whose provider fails its first load loads once the
+  provider answers, without a restart, and the dataset that embeds with it
+  becomes ready. With the spicepod watched, a change to the model's endpoint
+  takes effect without a restart, and the dataset is embedded again with the
+  new endpoint; a removed model stops serving; a model added under a new
+  name loads, and a dataset that embeds with it loads.
+
+sources:
+  # An OpenAI-compatible embeddings API with two endpoints, `/a/v1` and
+  # `/b/v1`, each giving every text one fixed vector of its own.
+  api: { kind: mock-http }
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: embeddings-reload
+  embeddings:
+    - from: openai:mock-embedder
+      name: emb
+      params: { endpoint: '${sources.api.url}/a/v1', openai_api_key: test }
+  datasets:
+    - from: 'file://${sources.lake.path}/docs.csv'
+      name: docs
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne }
+      columns:
+        - name: body
+          embeddings: [{ from: emb, row_id: [id] }]
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  # One row, so each request embeds one text and the fixed answers fit it.
+  - source-exec:
+      lake: |
+        docs.csv: "id,body\n1,hello world\n"
+  - source-exec:
+      api:
+        - |
+          path: /a/v1/embeddings
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [1.0, 0.0]}], "model": "mock-embedder", "usage": {"prompt_tokens": 1, "total_tokens": 1}}'
+        - |
+          path: /b/v1/embeddings
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [0.0, 1.0]}], "model": "mock-embedder", "usage": {"prompt_tokens": 1, "total_tokens": 1}}'
+        # Later routes come first: the first request to `/a` fails with an
+        # error the OpenAI client does not retry, so the first load fails.
+        - |
+          path: /a/v1/embeddings
+          method: POST
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"error": {"message": "You exceeded your current quota.", "type": "insufficient_quota", "code": "insufficient_quota"}}'
+          times: 1
+
+  # The first load fails, then a retry loads the model, and the runtime
+  # becomes ready without a restart.
+  - start: { ready: false }
+  - wait-ready: { timeout: 120s }
+  - assert-log:
+      contains:
+        - 'Failed to load Embedding Model emb\.'
+        - 'Embedding Model emb ready'
+  - assert-status: { dataset: docs, status: Ready }
+    eventually: 30s
+  - query: SELECT id, array_element(body_embedding, 1) AS e0, array_element(body_embedding, 2) AS e1 FROM docs
+    expect: { rows: [['1', '1.0', '0.0']] }
+    eventually: 30s
+  - query: SELECT id FROM vector_search(docs, 'hello', 1)
+    expect: { rows: [['1']] }
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "emb", "input": "hello"}' }
+    expect: { status: 200, json: [ { pointer: /data/0/embedding/0, equals: 1 } ] }
+  - source-query: { api: count /b/v1/embeddings }
+    expect: { rows: [['0']] }
+
+  # A new endpoint: the model calls it, and the dataset is embedded again with it.
+  - edit-spicepod:
+      spicepod:
+        embeddings:
+          - from: openai:mock-embedder
+            name: emb
+            params: { endpoint: '${sources.api.url}/b/v1', openai_api_key: test }
+  - query: SELECT id, array_element(body_embedding, 1) AS e0, array_element(body_embedding, 2) AS e1 FROM docs
+    expect: { rows: [['1', '0.0', '1.0']] }
+    eventually: 120s
+  # `/a` fails from here on, so an answer shows that only `/b` is called.
+  - source-exec:
+      api: |
+        path: /a/v1/embeddings
+        status: 500
+        body: 'the old endpoint was called'
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "emb", "input": "hello"}' }
+    expect: { status: 200, json: [ { pointer: /data/0/embedding/1, equals: 1 } ] }
+    eventually: 30s
+  - query: SELECT id FROM vector_search(docs, 'hello', 1)
+    expect: { rows: [['1']] }
+  - assert-status: { dataset: docs, status: Ready }
+
+  # A removed model stops serving.
+  - edit-spicepod:
+      spicepod:
+        embeddings: []
+        datasets:
+          - from: 'file://${sources.lake.path}/docs.csv'
+            name: docs
+            params: { file_format: csv }
+            acceleration: { enabled: true, engine: cayenne }
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "emb", "input": "hello"}' }
+    expect: { status: 404 }
+    eventually: 60s
+  - assert-log: { contains: ['Embedding Model emb has been unloaded'] }
+
+  # A model added under a new name loads, and a dataset that embeds with it loads.
+  - edit-spicepod:
+      spicepod:
+        embeddings:
+          - from: openai:mock-embedder
+            name: emb_new
+            params: { endpoint: '${sources.api.url}/b/v1', openai_api_key: test }
+        datasets:
+          - from: 'file://${sources.lake.path}/docs.csv'
+            name: docs
+            params: { file_format: csv }
+            acceleration: { enabled: true, engine: cayenne }
+            columns:
+              - name: body
+                embeddings: [{ from: emb_new, row_id: [id] }]
+  - assert-status: { dataset: docs, status: Ready }
+    eventually: 120s
+  - query: SELECT id, array_element(body_embedding, 1) AS e0, array_element(body_embedding, 2) AS e1 FROM docs
+    expect: { rows: [['1', '0.0', '1.0']] }
+    eventually: 120s
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "emb_new", "input": "hello"}' }
+    expect: { status: 200, json: [ { pointer: /data/0/embedding/1, equals: 1 } ] }
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "emb", "input": "hello"}' }
+    expect: { status: 404 }
