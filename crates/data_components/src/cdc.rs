@@ -79,13 +79,14 @@ pub fn begin_shutdown() {
     CDC_SHUTDOWN_EPOCH.send_modify(|epoch| *epoch += 1);
 }
 
-/// Datasets that stop consuming their change source on purpose, by name: another
-/// Spice instance writes them now (see [`release_dataset`]).
+/// Datasets that stop consuming their change source on purpose, by name: this
+/// instance no longer writes them (see [`release_dataset`]).
 static RELEASED_DATASETS: LazyLock<Mutex<std::collections::HashSet<String>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
-/// Dataset `dataset` stops consuming its change source on purpose, because
-/// another Spice instance writes its acceleration now: the stream the runtime is
+/// Dataset `dataset` stops consuming its change source on purpose, because this
+/// instance no longer writes its acceleration (another instance took it over, or
+/// this instance's writer lease lapsed): the stream the runtime is
 /// about to stop is a departure, not a stalled consumer. Called just before the
 /// stream is stopped; the source consumes the mark when it sees the stream go
 /// ([`take_released_dataset`]), and a dataset that joins its source again

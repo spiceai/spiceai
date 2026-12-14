@@ -1199,6 +1199,10 @@ mod tests {
             self.inner.writer_role(source).await
         }
 
+        fn recreate_awaits_writer(&self, source: &dyn AccelerationSource) -> bool {
+            self.inner.recreate_awaits_writer(source)
+        }
+
         async fn shared_location_id(
             &self,
             source: &dyn AccelerationSource,

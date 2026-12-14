@@ -1,0 +1,153 @@
+name: cayenne-upsert-datalake
+duration: 83s
+description: >
+  A keyed Cayenne CDC acceleration (refresh_mode: changes) whose cold rows move
+  to a datalake tier in an S3-compatible bucket answers like PostgreSQL, and
+  like the same acceleration without the tier, while keys already in the
+  datalake are updated, updated again and deleted over five promotions, and
+  after a restart. No superseded value and no deleted key is visible, and point
+  lookups on keys outside every file's range return nothing.
+
+sources:
+  src: { kind: postgres }
+  # The datalake bucket of the tiered variant.
+  lake: { kind: rustfs }
+
+variants:
+  untiered: {}
+  tiered:
+    datasets:
+      t:
+        acceleration:
+          params:
+            cayenne_datalake_location: 's3://${sources.lake.bucket}/lake'
+            cayenne_datalake_s3_auth: key
+            cayenne_datalake_s3_key: '${sources.lake.key}'
+            cayenne_datalake_s3_secret: '${sources.lake.secret}'
+            cayenne_datalake_s3_endpoint: '${sources.lake.endpoint}'
+            cayenne_datalake_s3_region: us-east-1
+            cayenne_cluster_by: grp
+            cayenne_datalake_warm_max_files: '1'
+            cayenne_datalake_tiering_check_interval_ms: '200'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-upsert-datalake
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: postgres:public.t
+      name: t
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - generate:
+      src:
+        table: t
+        rows: 200000
+        seed: 41
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: grp, int: [1, 200] }
+          - { name: v, bigint: [0, 1000000] }
+          - { name: note, text: [3, 12], nulls: 0.1 }
+  - start: {}
+  - &totals
+    query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS sv, sum(grp) AS sg FROM t
+    eventually: 180s
+  # The tiered variant moved the loaded rows to its bucket.
+  - assert-objects: { source: lake, prefix: lake, min: 1 }
+    eventually: 120s
+    only: tiered
+
+  # Five rounds. Each updates the same keys again (v becomes minus the round),
+  # deletes keys, some of them updated before, and inserts new keys, then
+  # waits for the tiered variant's next promotion: after round k, more than k
+  # promotions since the start (the first moved the loaded rows).
+  - source-exec:
+      src:
+        - UPDATE t SET v = -1 WHERE id % 97 = 0
+        - DELETE FROM t WHERE id % 101 = 1 OR id % 97 = 0 AND id % 5 = 1
+        - INSERT INTO t SELECT 300000 + 1000 + g, g % 200 + 1, g, 'round 1' FROM generate_series(0, 499) g
+  - *totals
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: t, kind: datalake, outcome: committed }, above: 1, timeout: 120s }
+    only: tiered
+  - source-exec:
+      src:
+        - UPDATE t SET v = -2 WHERE id % 97 = 0
+        - DELETE FROM t WHERE id % 101 = 2 OR id % 97 = 0 AND id % 5 = 2
+        - INSERT INTO t SELECT 300000 + 2000 + g, g % 200 + 1, g, 'round 2' FROM generate_series(0, 499) g
+  - *totals
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: t, kind: datalake, outcome: committed }, above: 2, timeout: 120s }
+    only: tiered
+  - source-exec:
+      src:
+        - UPDATE t SET v = -3 WHERE id % 97 = 0
+        - DELETE FROM t WHERE id % 101 = 3 OR id % 97 = 0 AND id % 5 = 3
+        - INSERT INTO t SELECT 300000 + 3000 + g, g % 200 + 1, g, 'round 3' FROM generate_series(0, 499) g
+        - UPDATE t SET v = 7777 WHERE id BETWEEN 301000 AND 301099
+  - *totals
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: t, kind: datalake, outcome: committed }, above: 3, timeout: 120s }
+    only: tiered
+  - source-exec:
+      src:
+        - UPDATE t SET v = -4 WHERE id % 97 = 0
+        - DELETE FROM t WHERE id % 101 = 4 OR id % 97 = 0 AND id % 5 = 4
+        - INSERT INTO t SELECT 300000 + 4000 + g, g % 200 + 1, g, 'round 4' FROM generate_series(0, 499) g
+        - DELETE FROM t WHERE id BETWEEN 302000 AND 302049
+  - *totals
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: t, kind: datalake, outcome: committed }, above: 4, timeout: 120s }
+    only: tiered
+  - source-exec:
+      src:
+        - UPDATE t SET v = -5 WHERE id % 97 = 0
+        - DELETE FROM t WHERE id % 101 = 5
+        - INSERT INTO t SELECT 300000 + 5000 + g, g % 200 + 1, g, 'round 5' FROM generate_series(0, 499) g
+        # Keys deleted in round 1 come back with new values.
+        - INSERT INTO t SELECT g, 7, -100, 'back' FROM generate_series(1, 2000) g WHERE g % 101 = 1
+  - *totals
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: t, kind: datalake, outcome: committed }, above: 5, timeout: 120s }
+    only: tiered
+
+  - &checks
+    query: SELECT id, grp, v, note FROM t
+    eventually: 60s
+  - query: SELECT id, v FROM t WHERE id % 97 = 0 AND v <> -5
+  # Values every key has since moved past, and keys deleted: empty is the point.
+  - query: SELECT id FROM t WHERE v IN (-1, -2, -3, -4)
+    expect-empty: true
+  - query: SELECT id FROM t WHERE id IN (103, 205, 291, 307, 409, 302010)
+    expect-empty: true
+  - query: SELECT id FROM t WHERE id = 99999999
+    expect-empty: true
+  - query: SELECT id FROM t WHERE id = 250000
+    expect-empty: true
+  - query: SELECT id FROM t WHERE id = -1
+    expect-empty: true
+  # Present keys: loaded, updated, deleted and inserted again, and new.
+  # (Each list holds keys the source has, so none is empty.)
+  - query: SELECT id, grp, v, note FROM t WHERE id IN (5, 102, 485, 970, 199999, 301050, 305499)
+  - query: SELECT id, grp, v, note FROM t WHERE id = 485
+  - query: SELECT count(*) AS n FROM t WHERE id BETWEEN 301000 AND 302100
+  - query: SELECT grp, count(*) AS n, sum(v) AS sv FROM t GROUP BY grp
+
+  - restart: {}
+  - *totals
+  - *checks
+  - query: SELECT id FROM t WHERE v IN (-1, -2, -3, -4)
+    expect-empty: true
+  - query: SELECT id FROM t WHERE id IN (103, 205, 291, 307, 409, 302010)
+    expect-empty: true
+  - query: SELECT id, grp, v, note FROM t WHERE id IN (5, 102, 485, 970, 199999, 301050, 305499)

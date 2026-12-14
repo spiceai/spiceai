@@ -28,7 +28,7 @@ use datafusion::{
     error::DataFusionError,
     logical_expr::{Extension, LogicalPlan, Projection, TableScan, TableScanBuilder},
     optimizer::{ApplyOrder, OptimizerRule},
-    prelude::{Expr, col},
+    prelude::Expr,
     scalar::ScalarValue,
 };
 use runtime_datafusion_index::analyzer::IndexTableScanNode;
@@ -149,7 +149,7 @@ impl AvoidDerivedVectorColumnOnIndexRule {
                         .alias_qualified(table_ref, field.name()),
                 );
             } else if let Some(col_ref) = scan_col_iter.next() {
-                projections.push(col(col_ref));
+                projections.push(Expr::Column(col_ref));
             }
         }
 

@@ -103,11 +103,21 @@ async fn execute(
     query: &str,
     limit: usize,
 ) -> Vec<Hit> {
-    let request = SearchRequest {
-        query,
-        column: "body",
-        limit,
-    };
+    let request = SearchRequest::new(query, "body", limit);
+    search(store, runs, snapshot, &mut analyzer(), &request)
+        .await
+        .expect("execute query")
+}
+
+async fn execute_with_regexes(
+    store: &dyn ObjectStore,
+    runs: &[RunObject],
+    snapshot: &Snapshot<'_>,
+    query: &str,
+    limit: usize,
+) -> Vec<Hit> {
+    let mut request = SearchRequest::new(query, "body", limit);
+    request.allow_regexes();
     search(store, runs, snapshot, &mut analyzer(), &request)
         .await
         .expect("execute query")
@@ -184,6 +194,11 @@ async fn query_matches_snapshot() {
         "NOT timeout",
         "*",
         "missing",
+        "\"connection timeout\"~1",
+        "\"connection timeout\"~2",
+        "\"timeout connection\"~1",
+        "timeout^2",
+        "\"connection retry\"^3 OR timeout",
     ] {
         let hits = execute(&store, &runs, &snapshot, query, 100).await;
         writeln!(matches_by_query, "{query:?} => {:?}", addresses(&hits))
@@ -299,11 +314,7 @@ async fn skips_phrase_positions_for_rows_eliminated_by_required_terms() {
         addresses(&execute(&store, &runs, &snapshot, "\"red red\" AND blue", 5).await),
         [("a", 0)],
     );
-    let request = SearchRequest {
-        query: "\"red red\"",
-        column: "body",
-        limit: 5,
-    };
+    let request = SearchRequest::new("\"red red\"", "body", 5);
     assert!(matches!(
         search(&store, &runs, &snapshot, &mut analyzer(), &request).await,
         Err(Error::Format {
@@ -328,11 +339,7 @@ async fn missing_coverage_returns_an_error() {
         files: &files,
         total_field_bytes: 3,
     };
-    let request = SearchRequest {
-        query: "red",
-        column: "body",
-        limit: 1,
-    };
+    let request = SearchRequest::new("red", "body", 1);
     assert!(matches!(
         search(&store, &[], &snapshot, &mut analyzer(), &request).await,
         Err(Error::InvalidSnapshot {
@@ -361,11 +368,7 @@ async fn truncated_file_run_returns_a_read_error() {
         files: &files,
         total_field_bytes: 3,
     };
-    let request = SearchRequest {
-        query: "red",
-        column: "body",
-        limit: 1,
-    };
+    let request = SearchRequest::new("red", "body", 1);
     assert!(matches!(
         search(&store, &[run], &snapshot, &mut analyzer(), &request).await,
         Err(Error::Read { path, .. }) if path == Path::from("truncated")
@@ -392,4 +395,270 @@ async fn top_hits_include_later_batches_and_preserve_tie_order() {
     };
     let hits = execute(&store, &runs, &snapshot, "red", 2).await;
     assert_eq!(hits.iter().map(|hit| hit.row).collect::<Vec<_>>(), [299, 1]);
+}
+
+#[tokio::test]
+async fn sloppy_phrases_match_tantivy_scored_search() {
+    let store = InMemory::new();
+    let rows = [
+        "red fox jumps",
+        "red big fox jumps",
+        "jumps fox red",
+        "red fox big big jumps",
+        "red red fox fox jumps jumps",
+        "fox red jumps red fox",
+        "red the fox jumps",
+        "red x x x x x fox jumps",
+    ];
+    let runs = [upload(&store, "run", build_run(&[("r", &rows)])).await];
+    let files = BTreeMap::from([(
+        "r".to_owned(),
+        FileVisibility {
+            row_count: rows.len() as u64,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: rows.iter().map(|text| text.len() as u64).sum(),
+    };
+    // Expected rows come from Tantivy 0.26.1 `TopDocs` over the same rows and
+    // analyzer. Tantivy's match-only path also accepts rows 2 and 5 at `~2`,
+    // but its scored path, which `text_search` uses, does not.
+    for (query, expected) in [
+        ("\"red fox jumps\"~1", &[0, 1, 4, 6][..]),
+        ("\"red fox jumps\"~2", &[0, 1, 3, 4, 6]),
+        ("\"red fox jumps\"~3", &[0, 1, 3, 4, 5, 6]),
+        ("\"red fox jumps\"~4", &[0, 1, 2, 3, 4, 5, 6]),
+        ("\"red the fox\"~1", &[0, 1, 3, 4, 5, 6]),
+        ("\"red fox\"~5", &[0, 1, 2, 3, 4, 5, 6, 7]),
+    ] {
+        let hits = execute(&store, &runs, &snapshot, query, 100).await;
+        let expected = expected.iter().map(|&row| ("r", row)).collect::<Vec<_>>();
+        assert_eq!(addresses(&hits), expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn boosts_multiply_the_boosted_clause_score() {
+    let store = InMemory::new();
+    let rows = ["red fox", "red", "fox fox", "blue"];
+    let runs = [upload(&store, "run", build_run(&[("a", &rows)])).await];
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: rows.len() as u64,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: rows.iter().map(|text| text.len() as u64).sum(),
+    };
+    let scores = |hits: Vec<Hit>| {
+        hits.into_iter()
+            .map(|hit| (hit.row, hit.score))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let red = scores(execute(&store, &runs, &snapshot, "red", 10).await);
+    let fox = scores(execute(&store, &runs, &snapshot, "fox", 10).await);
+    let boosted = scores(execute(&store, &runs, &snapshot, "red^2.5 fox", 10).await);
+    let nested = scores(execute(&store, &runs, &snapshot, "(red OR fox)^0.5", 10).await);
+    assert_eq!(boosted.keys().copied().collect::<Vec<_>>(), [0, 1, 2]);
+    for (row, score) in &boosted {
+        let expected =
+            2.5 * red.get(row).copied().unwrap_or(0.0) + fox.get(row).copied().unwrap_or(0.0);
+        assert!(
+            (score - expected).abs() < 0.000_001,
+            "row {row}: {score} != {expected}"
+        );
+        let half = f32::midpoint(
+            red.get(row).copied().unwrap_or(0.0),
+            fox.get(row).copied().unwrap_or(0.0),
+        );
+        assert!(
+            (nested[row] - half).abs() < 0.000_001,
+            "row {row}: {} != {half}",
+            nested[row]
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejected_grammar_falls_back_to_optional_words() {
+    let store = InMemory::new();
+    let rows = ["billing review", "billing", "review", "other"];
+    let runs = [upload(&store, "run", build_run(&[("a", &rows)])).await];
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: rows.len() as u64,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: rows.iter().map(|text| text.len() as u64).sum(),
+    };
+    // Tantivy's grammar rejects each of these. The Tantivy-backed `text_search`
+    // then searches the lowercase words as optional terms.
+    for (query, expected) in [
+        ("billing\"", &[0, 1][..]),
+        ("\"billing REVIEW", &[0, 1, 2]),
+        ("billing AND (", &[0, 1]),
+        ("NOT", &[]),
+        // Tantivy's query parser also rejects these, for the whole query.
+        ("\"billing\"*", &[0, 1]),
+        ("[billing TO review]", &[0, 1, 2]),
+        ("body:* review", &[0, 2]),
+    ] {
+        let hits = execute(&store, &runs, &snapshot, query, 10).await;
+        let expected = expected.iter().map(|&row| ("a", row)).collect::<Vec<_>>();
+        assert_eq!(addresses(&hits), expected, "{query}");
+    }
+}
+
+async fn single_file(
+    store: &InMemory,
+    rows: &[&str],
+) -> (RunObject, BTreeMap<String, FileVisibility<'static>>) {
+    let run = upload(store, "run", build_run(&[("a", rows)])).await;
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: rows.len() as u64,
+            deleted_rows: &[],
+        },
+    )]);
+    (run, files)
+}
+
+#[tokio::test]
+async fn term_predicates_and_prefix_phrases_score_like_tantivy() {
+    let store = InMemory::new();
+    let rows = [
+        "red fox jumps",
+        "red fox jog red fox",
+        "blue fox",
+        "red fox",
+    ];
+    let (run, files) = single_file(&store, &rows).await;
+    let runs = [run];
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: rows.iter().map(|text| text.len() as u64).sum(),
+    };
+    // Rows and scores from Tantivy 0.26.1 `TopDocs` over the same rows, with
+    // regexes allowed. Range, set, regex and two-term prefix queries score a
+    // constant 1.
+    for (query, expected, score) in [
+        ("body:[blue TO fox]", &[0, 1, 2, 3][..], 1.0),
+        ("body:[blue TO fox]^3", &[0, 1, 2, 3], 3.0),
+        ("body: IN [blue jumps]", &[0, 2], 1.0),
+        ("body:/j.*/", &[0, 1], 1.0),
+        ("\"fox ju\"*", &[0], 1.0),
+        ("body:{* TO fox}", &[2], 1.0),
+        ("body:>red", &[], 1.0),
+    ] {
+        let hits = execute_with_regexes(&store, &runs, &snapshot, query, 10).await;
+        let expected = expected.iter().map(|&row| ("a", row)).collect::<Vec<_>>();
+        assert_eq!(addresses(&hits), expected, "{query}");
+        for hit in &hits {
+            assert!((hit.score - score).abs() < f32::EPSILON, "{query}: {hit:?}");
+        }
+    }
+    // With three or more terms, Tantivy scores a prefix phrase as the exact
+    // phrase before the prefix.
+    let prefix = execute(&store, &runs, &snapshot, "\"red fox j\"*", 10).await;
+    let phrase = execute(&store, &runs, &snapshot, "\"red fox\"", 10).await;
+    assert_eq!(addresses(&prefix), [("a", 0), ("a", 1)]);
+    for hit in &prefix {
+        let exact = phrase
+            .iter()
+            .find(|other| other.row == hit.row)
+            .expect("exact phrase hit");
+        assert!(
+            (hit.score - exact.score).abs() < f32::EPSILON,
+            "{hit:?} {exact:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn prefix_expands_to_the_first_fifty_terms() {
+    let store = InMemory::new();
+    let texts = (0..60)
+        .map(|row| format!("pre aa{:02}", 59 - row))
+        .chain(std::iter::once("pre ab".to_owned()))
+        .collect::<Vec<_>>();
+    let rows = texts.iter().map(String::as_str).collect::<Vec<_>>();
+    let (run, files) = single_file(&store, &rows).await;
+    let runs = [run];
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: rows.iter().map(|text| text.len() as u64).sum(),
+    };
+    // Tantivy keeps aa00 to aa49, which are rows 10 to 59.
+    let expected = (10..60).map(|row| ("a", row)).collect::<Vec<_>>();
+    for query in ["\"pre aa\"*", "\"pre a\"*"] {
+        let hits = execute(&store, &runs, &snapshot, query, 100).await;
+        assert_eq!(addresses(&hits), expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn predicates_on_other_columns_are_rejected() {
+    let store = InMemory::new();
+    let (run, files) = single_file(&store, &["red"]).await;
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 3,
+    };
+    for query in [
+        "title:red",
+        "title:[a TO b]",
+        "red OR title:/r.*/",
+        "title:*",
+    ] {
+        let request = SearchRequest::new(query, "body", 1);
+        assert!(
+            matches!(
+                search(
+                    &store,
+                    std::slice::from_ref(&run),
+                    &snapshot,
+                    &mut analyzer(),
+                    &request
+                )
+                .await,
+                Err(Error::Unsupported {
+                    syntax: "references to other columns"
+                })
+            ),
+            "{query}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn regexes_are_bare_words_unless_allowed() {
+    let store = InMemory::new();
+    let rows = ["red fox jumps", "blue fox", "j"];
+    let (run, files) = single_file(&store, &rows).await;
+    let runs = [run];
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: rows.iter().map(|text| text.len() as u64).sum(),
+    };
+    // By default Tantivy's query parser rejects a regex, so the whole query is
+    // searched as the words `body`, `j` and `red`.
+    let query = "body:/j.*/ OR red";
+    let words = execute(&store, &runs, &snapshot, query, 10).await;
+    assert_eq!(addresses(&words), [("a", 0), ("a", 2)]);
+    let regex = execute_with_regexes(&store, &runs, &snapshot, query, 10).await;
+    assert_eq!(addresses(&regex), [("a", 0), ("a", 2)]);
+    let only_regex = execute_with_regexes(&store, &runs, &snapshot, "body:/ju.*/", 10).await;
+    assert_eq!(addresses(&only_regex), [("a", 0)]);
+    let without_regexes = execute(&store, &runs, &snapshot, "body:/ju.*/", 10).await;
+    assert_eq!(addresses(&without_regexes), []);
 }

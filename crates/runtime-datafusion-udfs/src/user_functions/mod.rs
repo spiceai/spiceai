@@ -33,6 +33,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use datafusion::catalog::TableFunctionImpl;
+use datafusion::execution::config::SessionConfig;
 use datafusion::logical_expr::ScalarUDF;
 use datafusion::{
     common::TableReference,
@@ -189,11 +190,11 @@ fn split_scheme(from: &str) -> (String, &str) {
 /// Returns [`UserFunctionError`] when the `from:` scheme is unsupported,
 /// the SQL body is missing for a SQL function, or the tier-specific factory
 /// (`sql` / `remote`) returns a build error.
-pub async fn build_function(decl: &Function) -> Result<BuiltFunction> {
+pub async fn build_function(decl: &Function, config: &SessionConfig) -> Result<BuiltFunction> {
     let (scheme, _tail) = split_scheme(&decl.from);
 
     match scheme.as_str() {
-        "sql" => build_sql(decl).await,
+        "sql" => build_sql(decl, config).await,
         #[cfg(feature = "http-functions")]
         "http" | "https" => build_remote(decl),
         #[cfg(not(feature = "http-functions"))]
@@ -270,24 +271,25 @@ fn build_remote(decl: &Function) -> Result<BuiltFunction> {
     }
 }
 
-async fn build_sql(decl: &Function) -> Result<BuiltFunction> {
+async fn build_sql(decl: &Function, config: &SessionConfig) -> Result<BuiltFunction> {
     let body = resolve_body(decl).await?;
     match decl.kind {
         FunctionKind::Scalar => {
-            let udf =
-                sql::build_scalar_udf(decl, &body).map_err(|source| UserFunctionError::Sql {
-                    name: decl.name.clone(),
-                    source,
-                })?;
-            Ok(BuiltFunction::Scalar(udf))
-        }
-        FunctionKind::Table => {
-            let udtf = sql::build_table_udtf(decl, &body).await.map_err(|source| {
+            let udf = sql::build_scalar_udf(decl, &body, config).map_err(|source| {
                 UserFunctionError::Sql {
                     name: decl.name.clone(),
                     source,
                 }
             })?;
+            Ok(BuiltFunction::Scalar(udf))
+        }
+        FunctionKind::Table => {
+            let udtf = sql::build_table_udtf(decl, &body, config)
+                .await
+                .map_err(|source| UserFunctionError::Sql {
+                    name: decl.name.clone(),
+                    source,
+                })?;
             Ok(BuiltFunction::Table(udtf))
         }
     }
@@ -342,8 +344,12 @@ async fn resolve_optional_body(decl: &Function) -> Result<Option<String>> {
 /// functions paired with their source declaration (for diagnostics) and
 /// a vector of any per-function build errors. The caller decides whether
 /// to fail the startup on partial failure or log and continue.
+///
+/// `config` is the session config user SQL is parsed with, so function bodies
+/// read names and syntax as Spice queries do.
 pub async fn build_all(
     decls: &[Function],
+    config: &SessionConfig,
 ) -> (Vec<(Function, BuiltFunction)>, Vec<UserFunctionError>) {
     let mut built = Vec::with_capacity(decls.len());
     let mut errors = Vec::new();
@@ -355,7 +361,7 @@ pub async fn build_all(
                 continue;
             }
         };
-        match build_function(&decl).await {
+        match build_function(&decl, config).await {
             Ok(f) => built.push((decl, f)),
             Err(e) => errors.push(e),
         }
@@ -514,6 +520,7 @@ fn extract_tables_from_set_expr(
 
 #[cfg(test)]
 mod tests {
+    use super::sql::test_session_config;
     use super::*;
     use std::collections::HashMap;
 
@@ -558,7 +565,7 @@ mod tests {
     #[tokio::test]
     async fn unsupported_scheme_rejected() {
         let d = decl("file:///tmp/f", None);
-        let err = build_function(&d)
+        let err = build_function(&d, &test_session_config())
             .await
             .expect_err("file scheme unsupported in beta");
         let msg = err.to_string();
@@ -569,7 +576,9 @@ mod tests {
     #[tokio::test]
     async fn sql_missing_body_rejected() {
         let d = decl("sql", None);
-        let err = build_function(&d).await.expect_err("sql without body");
+        let err = build_function(&d, &test_session_config())
+            .await
+            .expect_err("sql without body");
         let msg = err.to_string();
         assert!(msg.contains("`body:` or `body_ref:`"), "{msg}");
     }
@@ -578,7 +587,7 @@ mod tests {
     async fn sql_conflicting_body_and_ref_rejected() {
         let mut d = decl("sql", Some("x"));
         d.body_ref = Some("./ignored.sql".into());
-        let err = build_function(&d)
+        let err = build_function(&d, &test_session_config())
             .await
             .expect_err("both body and body_ref");
         assert!(err.to_string().contains("mutually exclusive"));
@@ -593,7 +602,9 @@ mod tests {
         let mut d = decl("sql", None);
         d.body_ref = Some(tmp.to_string_lossy().into_owned());
         // Force known return type to avoid needing SQL planner in the test.
-        let built = build_function(&d).await.expect("builds");
+        let built = build_function(&d, &test_session_config())
+            .await
+            .expect("builds");
         match built {
             BuiltFunction::Scalar(udf) => {
                 assert_eq!(udf.name(), "f");
@@ -608,7 +619,9 @@ mod tests {
     async fn sql_body_ref_missing_file_surfaces_io_error() {
         let mut d = decl("sql", None);
         d.body_ref = Some("/nonexistent/path/to/body.sql".into());
-        let err = build_function(&d).await.expect_err("missing file");
+        let err = build_function(&d, &test_session_config())
+            .await
+            .expect_err("missing file");
         let msg = err.to_string();
         assert!(msg.contains("body_ref"), "{msg}");
     }
@@ -722,7 +735,7 @@ mod tests {
     #[tokio::test]
     async fn non_sql_with_body_rejected() {
         let d = decl("http://example.com/f", Some("x + 1"));
-        let err = build_function(&d)
+        let err = build_function(&d, &test_session_config())
             .await
             .expect_err("body forbidden on remote");
         assert!(err.to_string().contains("must not be set"));
@@ -732,7 +745,7 @@ mod tests {
     #[tokio::test]
     async fn http_scheme_rejected_without_feature() {
         let d = decl("http://example.com/f", None);
-        let err = build_function(&d)
+        let err = build_function(&d, &test_session_config())
             .await
             .expect_err("http functions require feature");
         let msg = err.to_string();
@@ -815,7 +828,9 @@ mod tests {
             as_tool: true,
             build: None,
         };
-        let built = build_function(&decl).await.expect("builds");
+        let built = build_function(&decl, &test_session_config())
+            .await
+            .expect("builds");
 
         let ctx = SessionContext::new();
         let udf = match built {
@@ -865,7 +880,9 @@ mod tests {
 
         let mut d = decl("sql", Some("x * 2"));
         d.name = "double_it".into();
-        let built = build_function(&d).await.expect("builds");
+        let built = build_function(&d, &test_session_config())
+            .await
+            .expect("builds");
 
         let ctx = SessionContext::new();
         let udf = match built {

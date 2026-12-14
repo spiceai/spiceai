@@ -259,6 +259,22 @@ exit_after=${SPICE_FAKE_EXIT_AFTER_TURN:-0}
 # both look like this to the script.
 sleep_secs=${SPICE_FAKE_SLEEP_SECONDS:-0}
 initial_sleep_secs=${SPICE_FAKE_INITIAL_SLEEP_SECONDS:-0}
+# Counts this launch in SPICE_FAKE_LAUNCH_FILE, so a test can tell how many REPLs
+# a script started. SPICE_FAKE_SLEEP_LAUNCHES limits the turn sleep to the first
+# that many launches, the way a provider stalls one request and answers the next;
+# 0 sleeps on every launch. SPICE_FAKE_SLEEP_TURN limits it to that turn; 0 sleeps
+# on every turn.
+launch=1
+if [ -n "${SPICE_FAKE_LAUNCH_FILE:-}" ]; then
+  IFS= read -r launches_before 2>/dev/null <"$SPICE_FAKE_LAUNCH_FILE" || true
+  launch=$((${launches_before:-0} + 1))
+  printf '%s\n' "$launch" >"$SPICE_FAKE_LAUNCH_FILE"
+fi
+sleep_launches=${SPICE_FAKE_SLEEP_LAUNCHES:-0}
+sleep_turn=${SPICE_FAKE_SLEEP_TURN:-0}
+if [ "$sleep_launches" -ne 0 ] && [ "$launch" -gt "$sleep_launches" ]; then
+  sleep_secs=0
+fi
 # A response that arrives in pieces, the way a streaming model answers: a few
 # filler lines spaced apart before the line the script is looking for.
 stream_lines=${SPICE_FAKE_STREAM_LINES:-0}
@@ -333,7 +349,7 @@ while IFS= read -r line; do
     exit 44
   fi
 
-  if [ "$sleep_secs" -gt 0 ]; then
+  if [ "$sleep_secs" -gt 0 ] && { [ "$sleep_turn" -eq 0 ] || [ "$turn" -eq "$sleep_turn" ]; }; then
     sleep "$sleep_secs"
   fi
 
@@ -444,6 +460,7 @@ assert_status 1
 assert_reports 'Waiting for the issue count'
 assert_reports 'exited with status 44'
 assert_silent_about 'spawn id'
+assert_silent_about 'asked once more'
 
 script_case 'chat_01_simple.exp when the REPL exits before answering' chat_01_simple.exp \
   SPICE_FAKE_EXIT_BEFORE_TURN=1
@@ -482,6 +499,7 @@ for script in chat_01.exp chat_01_simple.exp search_01.exp; do
   assert_reports 'connection refused'
   assert_silent_about 'returned expected'
   assert_silent_about 'Model confirmed access'
+  assert_silent_about 'asked once more'
 
   # The word on its own is not the marker: an answer about an error, or a search
   # result that contains one, is still an answer.
@@ -631,15 +649,67 @@ assert_reports 'no output from the REPL for 3s'
 assert_reports 'Waiting for the response to'
 assert_silent_about 'Model returned expected response'
 
-# chat_01.exp reads the same bound: a pause longer than it is reported from the
-# turn that was waiting.
+# chat_01.exp talks to a hosted model, so its first stall asks the question once
+# more in a new REPL; a second stall in the same run is reported from the turn
+# that was waiting. The cases that must pass use a 4s bound, so a slow start of
+# the new REPL on a busy runner does not read as a stall.
+launch_file="$work_dir/spice_launches"
+
+assert_launches() {
+  local actual
+  actual=$(cat "$launch_file" 2>/dev/null)
+  if [ "$actual" = "$1" ]; then
+    pass "starts the REPL $1 time(s)"
+  else
+    fail "expected $1 REPL launch(es), got \"$actual\""
+  fi
+}
+
+: >"$launch_file"
 script_case 'chat_01.exp when the model pauses for longer than the bound' chat_01.exp \
   SPICE_REPL_IDLE_TIMEOUT=1 \
-  SPICE_FAKE_SLEEP_SECONDS=3
+  SPICE_FAKE_SLEEP_SECONDS=3 \
+  SPICE_FAKE_LAUNCH_FILE="$launch_file"
 assert_status 1
-assert_reports 'no output from the REPL for 1s'
-assert_reports 'Waiting for the list of datasets'
+assert_reports 'Waiting for the list of datasets: no output from the REPL for 1s. A hosted model sometimes stops responding to a request'
+assert_reports 'The wait is bounded on silence'
 assert_silent_about 'Model confirmed access to all datasets'
+assert_launches 2
+
+for turn in 1 2 3; do
+  case $turn in
+  1) context='Waiting for the list of datasets' ;;
+  2) context='Waiting for the issue count' ;;
+  3) context='Waiting for the catalog page deals' ;;
+  esac
+  : >"$launch_file"
+  script_case "chat_01.exp when question $turn stalls and the question asked again is answered" chat_01.exp \
+    SPICE_REPL_IDLE_TIMEOUT=4 \
+    SPICE_FAKE_SLEEP_SECONDS=8 \
+    SPICE_FAKE_SLEEP_LAUNCHES=1 \
+    SPICE_FAKE_SLEEP_TURN="$turn" \
+    SPICE_FAKE_LAUNCH_FILE="$launch_file"
+  assert_status 0
+  assert_reports "$context: no output from the REPL for 4s. A hosted model sometimes stops responding to a request"
+  assert_reports 'Model confirmed access to all datasets'
+  assert_silent_about 'The wait is bounded on silence'
+  assert_launches 2
+done
+
+# One question asked again per run: a later stall in the new REPL fails.
+: >"$launch_file"
+script_case 'chat_01.exp when a later question stalls after one was asked again' chat_01.exp \
+  SPICE_REPL_IDLE_TIMEOUT=4 \
+  SPICE_FAKE_SLEEP_SECONDS=8 \
+  SPICE_FAKE_SLEEP_LAUNCHES=1 \
+  SPICE_FAKE_STALL_AFTER_TURN=2 \
+  SPICE_FAKE_LAUNCH_FILE="$launch_file"
+assert_status 1
+assert_reports 'Model confirmed access to all datasets'
+assert_reports 'Waiting for the issue count: no output from the REPL for 4s.'
+assert_reports 'The wait is bounded on silence'
+assert_silent_about 'Model returned expected response'
+assert_launches 2
 
 script_case 'chat_01_simple.exp when the idle bound is not a positive number' chat_01_simple.exp \
   SPICE_REPL_IDLE_TIMEOUT=soon

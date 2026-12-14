@@ -318,7 +318,7 @@ struct Pipeline {
 
 static PIPELINE: parking_lot::Mutex<Option<Pipeline>> = parking_lot::Mutex::new(None);
 
-/// Starts exporting to `config.endpoint` and arms `sink` with the result.
+/// Starts exporting to the collector `config` names and arms `sink` with the result.
 ///
 /// The export runs on a runtime this call creates, which [`shutdown`] stops.
 /// `headers` must already have secret templates resolved. `resource` describes

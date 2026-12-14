@@ -1,0 +1,100 @@
+name: search-cdc-index-consistency
+duration: 14s
+description: >
+  The full-text and vector indexes of a change-captured Cayenne dataset stay in
+  step with the table when the source deletes a key and writes it again (in one
+  transaction or in two), updates a key twice in one transaction, and inserts
+  rows and truncates the table in one transaction: text_search finds each new
+  text at its key once, never the replaced text or a truncated row, and
+  vector_search returns each key at most once.
+
+sources:
+  src: { kind: postgres }
+
+# The spicepod as written, and the same with the prototype object-native
+# Cayenne metastore (`runtime.params.cayenne_vnext`) in place of SQLite.
+variants:
+  as-written: federated
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: search-cdc-index-consistency
+  embeddings:
+    - from: model2vec:minishlab/potion-base-2M
+      name: potion
+  datasets:
+    - from: postgres:public.docs
+      name: docs
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+          embeddings: [{ from: potion, row_id: [id] }]
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE docs (id int PRIMARY KEY, body text NOT NULL);
+        INSERT INTO docs SELECT i, 'stone ' || i FROM generate_series(1, 10) i;
+  - start: { ready-timeout: 300s }
+  - query: SELECT id FROM text_search(docs, 'stone')
+    oracle-sql: SELECT id FROM docs WHERE body ILIKE '%stone%'
+
+  # id 1: deleted and written again in one transaction. id 2: the same in two
+  # transactions. id 3: updated twice in one transaction.
+  - source-exec:
+      src: |
+        BEGIN; DELETE FROM docs WHERE id = 1; INSERT INTO docs VALUES (1, 'zebra one'); COMMIT;
+        DELETE FROM docs WHERE id = 2;
+        INSERT INTO docs VALUES (2, 'yak two');
+        BEGIN; UPDATE docs SET body = 'walrus three' WHERE id = 3; UPDATE docs SET body = 'vulture three' WHERE id = 3; COMMIT;
+  - query: SELECT id, body FROM docs
+    oracle-sql: SELECT id, body FROM docs
+    eventually: 60s
+  - query: SELECT id FROM text_search(docs, 'zebra')
+    oracle-sql: SELECT id FROM docs WHERE body ILIKE '%zebra%'
+    eventually: 30s
+  - query: SELECT id FROM text_search(docs, 'yak')
+    oracle-sql: SELECT id FROM docs WHERE body ILIKE '%yak%'
+  - query: SELECT id FROM text_search(docs, 'vulture')
+    oracle-sql: SELECT id FROM docs WHERE body ILIKE '%vulture%'
+  # The first text of id 3 was replaced in the same transaction.
+  - query: SELECT id FROM text_search(docs, 'walrus')
+    oracle-sql: SELECT id FROM docs WHERE body ILIKE '%walrus%'
+    expect-empty: true
+  # Each key once in the full-text index: one row for each document.
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS keys FROM text_search(docs, 'stone zebra yak vulture three one two')
+    oracle-sql: SELECT count(*), count(DISTINCT id) FROM docs
+  # Each key at most once in the vector index, and every document in it.
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS keys FROM vector_search(docs, 'zebra')
+    oracle-sql: SELECT count(*), count(DISTINCT id) FROM docs
+  - query: SELECT id FROM vector_search(docs, 'zebra one') ORDER BY _score DESC, id LIMIT 1
+    expect: { rows: [['1']] }
+
+  # Rows inserted and truncated in one transaction, then new rows.
+  - source-exec:
+      src: |
+        BEGIN; INSERT INTO docs VALUES (50, 'tapir fifty'), (51, 'tapir fifty one'); TRUNCATE docs; COMMIT;
+        INSERT INTO docs VALUES (60, 'okapi sixty'), (61, 'okapi sixty one');
+  - query: SELECT id, body FROM docs
+    oracle-sql: SELECT id, body FROM docs
+    eventually: 60s
+  - query: SELECT id FROM text_search(docs, 'okapi')
+    oracle-sql: SELECT id FROM docs WHERE body ILIKE '%okapi%'
+    eventually: 30s
+  - query: SELECT id FROM text_search(docs, 'tapir')
+    oracle-sql: SELECT id FROM docs WHERE body ILIKE '%tapir%'
+    expect-empty: true
+  - query: SELECT id FROM text_search(docs, 'stone zebra yak vulture')
+    oracle-sql: SELECT id FROM docs WHERE body ~* '(stone|zebra|yak|vulture)'
+    expect-empty: true
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS keys FROM vector_search(docs, 'okapi')
+    oracle-sql: SELECT count(*), count(DISTINCT id) FROM docs
+
+  - assert-status: { dataset: docs, status: Ready }

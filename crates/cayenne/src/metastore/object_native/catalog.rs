@@ -837,6 +837,21 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .forget_retired_files(table_id, keys)
             .await
     }
+    async fn replaced_snapshots(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<Vec<(String, u64)>>> {
+        self.for_table(table_id).replaced_snapshots(table_id).await
+    }
+    async fn forget_replaced_snapshots(
+        &self,
+        table_id: &str,
+        snapshots: &[(String, u64)],
+    ) -> CatalogResult<bool> {
+        self.for_table(table_id)
+            .forget_replaced_snapshots(table_id, snapshots)
+            .await
+    }
     async fn upsert_snapshot_files(&self, files: &[SnapshotFile]) -> CatalogResult<()> {
         let Some(first) = files.first() else {
             return Ok(());
