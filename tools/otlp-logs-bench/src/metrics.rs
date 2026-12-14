@@ -446,6 +446,8 @@ mod tests {
             sustained_raw_mib_per_sec: 1.0,
             error_rate_pct: 0.0,
             export_latency: LatencySummary::from_durations(&[]),
+            export_samples: Vec::new(),
+            failed_export_samples: Vec::new(),
         }
     }
 
