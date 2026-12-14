@@ -376,6 +376,22 @@ impl Index for FullTextDatabaseIndex {
         self.reader.searcher().num_docs() == 0
     }
 
+    fn follows_committed_accelerator(&self) -> bool {
+        // Documents live in this process's tantivy store, not in the acceleration the
+        // replica already follows. A replica never runs refresh or the change stream, so
+        // it has to replay the committed table into this index and again when that table
+        // changes.
+        true
+    }
+
+    fn replica_has_no_stream(&self) {
+        // A replica never starts the dataset's change stream, so the index is filled only
+        // by replaying the committed acceleration. Clearing this flag lets that replay's
+        // `Append` windows defer and commit atomically, which a stream-attached index
+        // otherwise refuses because the stream writes outside the window.
+        self.stream_attached.store(false, Ordering::Release);
+    }
+
     async fn on_write_start(&self, window: WriteWindow) -> Result<(), DataFusionError> {
         // A stream-attached index never defers an `Append` window: its change/append stream
         // calls `compute_index` outside this lifecycle, and the shared writer cannot commit
@@ -784,6 +800,16 @@ impl FullTextDatabaseIndex {
     /// Deletes every document whose primary key matches a row of `keys` — the tantivy
     /// counterpart of `update_index`'s delete-then-insert, minus the insert.
     async fn delete_terms_for(&self, keys: &RecordBatch) -> Result<(), super::Error> {
+        // Without its key, a deleted row's document would silently stay searchable.
+        let missing: Vec<String> = self
+            .primary_key
+            .iter()
+            .filter(|column| keys.column_by_name(column).is_none())
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(super::Error::DeleteKeyMissing { columns: missing });
+        }
         let rb = if needs_unique_field(&self.primary_key, &self.search_fields) {
             vec![with_json_subset_column(
                 keys,
@@ -1693,6 +1719,32 @@ mod tests {
             vec![3],
             "id 3 stays"
         );
+    }
+
+    /// Keys without the index's `row_id` column cannot address a document, so the delete is
+    /// refused rather than leaving the deleted row searchable.
+    #[tokio::test]
+    async fn delete_by_keys_without_the_row_id_is_refused() {
+        let index = new_test_index();
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [1, 2]),
+                    ("content", Utf8, ["apple", "cherry"])
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("failed to compute_index");
+
+        let err = index
+            .delete_by_keys(record_batch!(("source_key", Int32, [2])).expect("key batch"))
+            .await
+            .expect_err("keys without the row_id must be refused");
+        let message = err.to_string();
+        assert!(message.contains("`id`"), "{message}");
+        assert!(message.contains("primary key"), "{message}");
+        assert_eq!(search_ids(&index, "cherry").await, vec![2]);
     }
 
     // Regression test for #12228.
@@ -2671,6 +2723,54 @@ mod tests {
             results.contains("apple banana"),
             "committed stream documents must survive a failed write window, got:\n{results}"
         );
+    }
+
+    /// A replica never starts the dataset's change stream. After
+    /// [`Index::replica_has_no_stream`], a replacing window may wipe the index, so a
+    /// replay of the committed table is not merged into documents the replica never
+    /// received from a stream.
+    #[tokio::test]
+    async fn a_replica_replace_clears_an_index_that_was_built_stream_attached() {
+        let index = FullTextDatabaseIndex::try_new(
+            create_test_table(),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &["content".to_string()],
+            true,
+        )
+        .expect("Failed to create FullTextDatabaseIndex");
+
+        index
+            .compute_index(vec![batch(&[1], &["apple"])])
+            .await
+            .expect("failed to compute_index");
+        assert_eq!(search_ids(&index, "apple").await, vec![1]);
+
+        assert!(
+            index.follows_committed_accelerator(),
+            "a full-text index lives outside the acceleration a replica follows"
+        );
+        index.replica_has_no_stream();
+        index
+            .on_write_start(WriteWindow::ReplaceAll)
+            .await
+            .expect("on_write_start failed");
+        index
+            .compute_index(vec![batch(&[2], &["banana"])])
+            .await
+            .expect("failed to compute_index");
+        index
+            .on_write_complete()
+            .await
+            .expect("on_write_complete failed");
+
+        assert_eq!(
+            search_ids(&index, "apple").await,
+            Vec::<i32>::new(),
+            "the replacing window must drop documents the committed table no longer holds"
+        );
+        assert_eq!(search_ids(&index, "banana").await, vec![2]);
     }
 
     /// A rebuild after the source lost history replaces the table in a `ReplaceAll` window.

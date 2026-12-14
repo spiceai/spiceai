@@ -34,6 +34,7 @@ use cayenne::metadata::{
 use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::common::stats::Precision;
 use datafusion::datasource::TableProvider;
 use datafusion::prelude::{SessionContext, col, lit};
 use datafusion_table_providers::util::{
@@ -5056,5 +5057,318 @@ async fn a_failed_request_of_a_placed_write_deletes_only_its_own_uploads() {
         (runs > 20, deletes > 0, violations),
         (true, true, Vec::<String>::new()),
         "{runs} failed runs: a LIST of the data path, or a delete of a key the run did not upload and the state did not retire"
+    );
+}
+
+/// Rows `SELECT count(*)` answers, and rows a full scan of `id` returns, which
+/// no statistics can answer.
+async fn count_star_and_scanned(ctx: &SessionContext, name: &str) -> (i64, usize) {
+    let batches = ctx
+        .sql(&format!("SELECT count(*) FROM {name}"))
+        .await
+        .expect("plan count")
+        .collect()
+        .await
+        .expect("execute count");
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("count")
+        .value(0);
+    let scanned: usize = ctx
+        .sql(&format!("SELECT id FROM {name}"))
+        .await
+        .expect("plan scan")
+        .collect()
+        .await
+        .expect("execute scan")
+        .iter()
+        .map(datafusion::arrow::array::RecordBatch::num_rows)
+        .sum();
+    (count, scanned)
+}
+
+/// A statistics update for rows an overwrite replaces races the overwrite's
+/// commit, and the process stops right after the second of the two commits
+/// lands. After a restart the statistics record describes the overwrite's rows
+/// (or none), and `COUNT(*)` matches a scan.
+///
+/// `update_first`: the update's blob upload is held before the overwrite
+/// starts, so the update is persisting when the overwrite reaches its commit.
+/// Otherwise the update starts while the overwrite's commit is in flight.
+async fn statistics_after_overwrite_race_then_restart(update_first: bool, overwrite_rows: i64) {
+    const WAIT: Duration = Duration::from_secs(10);
+    // How long a commit that the race may or may not produce is waited for.
+    const MAYBE: Duration = Duration::from_secs(2);
+    let (setup, catalog, table, ctx) = create("orders").await;
+    let log = setup
+        .data_prefix
+        .strip_suffix("/data")
+        .expect("data prefix")
+        .to_string();
+    let head = format!("{log}/head");
+    let blobs = format!("{log}/objects/blobs/");
+    let hold_next_commit = || {
+        let head = head.clone();
+        setup
+            .faults
+            .arm(Op::Cas, move |path| path.as_ref() == head, Fault::Hold);
+    };
+
+    run(
+        &ctx,
+        "INSERT INTO orders SELECT value AS id, value * 10 AS v FROM generate_series(1, 1000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    let table_id = catalog.get_table("orders").await.expect("table").table_id;
+    let recorded = catalog
+        .get_table_statistics(&table_id)
+        .await
+        .expect("read statistics")
+        .expect("first insert's statistics");
+    assert_eq!((recorded.num_rows, recorded.num_rows_exact), (1000, true));
+
+    // The second insert's statistics stay queued until released.
+    let hold = table
+        .hold_post_write_maintenance()
+        .expect("no maintenance pass is running");
+    run(
+        &ctx,
+        "INSERT INTO orders SELECT value AS id, value * 10 AS v FROM generate_series(1001, 1500)",
+    )
+    .await;
+
+    let overwrite_sql = format!(
+        "INSERT OVERWRITE orders SELECT value AS id, value * 10 AS v FROM generate_series(1, {overwrite_rows})"
+    );
+    let start_overwrite = |ctx: SessionContext, sql: String| {
+        tokio::spawn(async move {
+            ctx.sql(&sql)
+                .await
+                .expect("plan overwrite")
+                .collect()
+                .await
+                .map(|_| ())
+        })
+    };
+    let start_update = |table: Arc<CayenneTableProvider>| {
+        tokio::spawn(async move { table.flush_pending_maintenance().await })
+    };
+
+    // The first of the race's two commits lands and answers; the commit after
+    // it lands, but its response never returns, so nothing after it runs.
+    let (overwrite, update, first) = if update_first {
+        let prefix = blobs.clone();
+        setup.faults.arm(
+            Op::Put,
+            move |path| path.as_ref().starts_with(prefix.as_str()),
+            Fault::Hold,
+        );
+        drop(hold);
+        let update = start_update(Arc::clone(&table));
+        let blob = tokio::time::timeout(WAIT, setup.faults.wait_held(None))
+            .await
+            .expect("the statistics update starts its blob upload");
+        hold_next_commit();
+        let overwrite = start_overwrite(ctx.clone(), overwrite_sql);
+        // The overwrite may commit while the update's upload is held, or wait
+        // for the update to commit first.
+        let early = tokio::time::timeout(MAYBE, setup.faults.wait_held(Some(blob)))
+            .await
+            .ok();
+        setup.faults.deliver(blob).await.expect("the blob lands");
+        setup.faults.respond(blob).expect("release its response");
+        let first = match early {
+            Some(id) => id,
+            None => tokio::time::timeout(WAIT, setup.faults.wait_held(Some(blob)))
+                .await
+                .expect("the statistics update commits"),
+        };
+        (overwrite, update, first)
+    } else {
+        hold_next_commit();
+        let overwrite = start_overwrite(ctx.clone(), overwrite_sql);
+        let commit = tokio::time::timeout(WAIT, setup.faults.wait_held(None))
+            .await
+            .expect("the overwrite reaches its commit");
+        drop(hold);
+        let update = start_update(Arc::clone(&table));
+        // The update has taken the queued statistics to persist: on this
+        // single-threaded runtime it has run to the point where it waits for
+        // the overwrite's commit.
+        tokio::time::timeout(WAIT, async {
+            while table.statistics_queued() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the statistics update takes its queued statistics");
+        (overwrite, update, commit)
+    };
+    hold_next_commit();
+    setup
+        .faults
+        .deliver(first)
+        .await
+        .expect("the first commit lands");
+    setup.faults.respond(first).expect("release its response");
+    // With the overwrite's commit first, a commit after it is optional: the
+    // update may have nothing left to record.
+    let second = tokio::time::timeout(
+        if update_first { WAIT } else { MAYBE },
+        setup.faults.wait_held(Some(first)),
+    )
+    .await
+    .ok();
+    assert!(
+        second.is_some() || !update_first,
+        "the overwrite commits after the statistics update"
+    );
+    if let Some(second) = second {
+        setup
+            .faults
+            .deliver(second)
+            .await
+            .expect("the second commit lands");
+    }
+    // A hold no commit consumed would catch the restart's.
+    setup.faults.clear_rules();
+
+    // Restart: a new catalog and table over the same objects.
+    let (reopened_catalog, reopened, reopened_ctx) =
+        reopen_in(&setup.store, &setup.data_url, "orders").await;
+    let stored = reopened_catalog
+        .get_table_statistics(&table_id)
+        .await
+        .expect("read statistics")
+        .map(|s| (s.num_rows, s.num_rows_exact));
+    assert!(
+        stored.is_none_or(|(rows, exact)| rows == overwrite_rows || !exact),
+        "after the restart the statistics record describes the overwrite's {overwrite_rows} rows or claims no exact count: {stored:?}"
+    );
+    let optimizer_rows = reopened.optimizer_table_statistics().map(|s| s.num_rows);
+    let expected_rows = usize::try_from(overwrite_rows).expect("rows");
+    assert!(
+        !matches!(optimizer_rows, Some(Precision::Exact(rows)) if rows != expected_rows),
+        "after the restart the optimizer is given no stale exact row count: {optimizer_rows:?}"
+    );
+    let (count, scanned) = count_star_and_scanned(&reopened_ctx, "orders").await;
+    assert_eq!(
+        (count, scanned),
+        (overwrite_rows, expected_rows),
+        "COUNT(*) after the restart must match the overwrite's rows"
+    );
+    // A later append builds on the persisted record.
+    run(
+        &reopened_ctx,
+        "INSERT INTO orders SELECT value AS id, value * 10 AS v FROM generate_series(5001, 5005)",
+    )
+    .await;
+    reopened.flush_pending_maintenance().await.expect("flush");
+    let stored = reopened_catalog
+        .get_table_statistics(&table_id)
+        .await
+        .expect("read statistics")
+        .map(|s| (s.num_rows, s.num_rows_exact));
+    assert!(
+        stored.is_none_or(|(rows, exact)| rows == overwrite_rows + 5 || !exact),
+        "after a later append the statistics record counts its rows or claims no exact count: {stored:?}"
+    );
+    let (count, scanned) = count_star_and_scanned(&reopened_ctx, "orders").await;
+    assert_eq!(
+        (count, scanned),
+        (overwrite_rows + 5, expected_rows + 5),
+        "COUNT(*) after a later append must match a scan"
+    );
+    drop((overwrite, update, catalog, table, ctx));
+}
+
+/// Regression test for #17022.
+#[tokio::test]
+async fn overwrite_after_a_persisting_statistics_update_keeps_its_count_across_a_restart() {
+    statistics_after_overwrite_race_then_restart(true, 10).await;
+}
+
+/// Regression test for #17022.
+#[tokio::test]
+async fn empty_overwrite_after_a_persisting_statistics_update_keeps_no_count_across_a_restart() {
+    statistics_after_overwrite_race_then_restart(true, 0).await;
+}
+
+/// Regression test for #17022.
+#[tokio::test]
+async fn statistics_update_during_an_overwrite_commit_keeps_the_overwrite_count_across_a_restart() {
+    statistics_after_overwrite_race_then_restart(false, 10).await;
+}
+
+/// Regression test for #17022.
+#[tokio::test]
+async fn statistics_update_during_an_empty_overwrite_commit_keeps_no_count_across_a_restart() {
+    statistics_after_overwrite_race_then_restart(false, 0).await;
+}
+
+/// An overwrite records its statistics in its own commit: the refresh makes
+/// one log head commit, and stores the statistics blobs before it.
+#[tokio::test]
+async fn an_overwrite_records_its_statistics_in_its_own_commit() {
+    let (setup, catalog, table, ctx) = create("refreshed").await;
+    let log = setup
+        .data_prefix
+        .strip_suffix("/data")
+        .expect("data prefix")
+        .to_string();
+    let head = format!("{log}/head");
+    let blobs = format!("{log}/objects/blobs/");
+    run(
+        &ctx,
+        "INSERT INTO refreshed SELECT value AS id, value * 10 AS v FROM generate_series(1, 1000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+
+    let before = setup.faults.log().len();
+    run(
+        &ctx,
+        "INSERT OVERWRITE refreshed SELECT value AS id, value * 10 AS v FROM generate_series(1, 10)",
+    )
+    .await;
+    let requests = setup.faults.log()[before..].to_vec();
+    let commits: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| request.op == Op::Cas && request.path.as_ref() == head)
+        .map(|(position, _)| position)
+        .collect();
+    let blob_puts: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| request.op == Op::Put && request.path.as_ref().starts_with(&blobs))
+        .map(|(position, _)| position)
+        .collect();
+    assert_eq!(
+        commits.len(),
+        1,
+        "the overwrite makes one log head commit; requests at {commits:?}"
+    );
+    assert!(
+        !blob_puts.is_empty() && blob_puts.iter().all(|put| *put < commits[0]),
+        "the statistics blobs are stored before the commit: blob PUTs at {blob_puts:?}, commit at {commits:?}"
+    );
+    let table_id = catalog
+        .get_table("refreshed")
+        .await
+        .expect("table")
+        .table_id;
+    let stored = catalog
+        .get_table_statistics(&table_id)
+        .await
+        .expect("read statistics")
+        .map(|s| (s.num_rows, s.num_rows_exact));
+    assert_eq!(stored, Some((10, true)), "the overwrite's statistics");
+    assert_eq!(
+        count_and_sum(&ctx, "refreshed").await,
+        (10, expected_sum(1, 10))
     );
 }

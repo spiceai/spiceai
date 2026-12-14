@@ -1,5 +1,5 @@
 name: dynamodb-types
-duration: 16s
+duration: 10s
 tags: [long]
 description: >
   Every DynamoDB attribute type through the connector against LocalStack:

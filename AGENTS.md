@@ -4,7 +4,7 @@ Spice is a Rust SQL query, search, and LLM-inference engine for data apps and ag
 
 ## Data correctness — absolute top priority
 
-Query results must never be wrong; correctness beats performance, DX, and velocity. Verify transformations preserve row counts and key values. Test NULLs, empty sets, boundaries, coercions, and overflow. When unsure, return a structured error, never possibly-wrong data. Never corrupt data or drop errors silently.
+Query results must never be wrong; correctness beats performance, DX, and velocity. Verify transformations preserve row counts and key values. Test NULLs, empty sets, boundaries, coercions, overflow, and mixed-case column names. When unsure, return a structured error, never possibly-wrong data. Never corrupt data or drop errors silently.
 
 ## Simplicity at scale — product and architecture direction
 
@@ -16,7 +16,7 @@ Spice sells the simplest data and AI infrastructure to use and operate at massiv
 - **Durability matches the deployment.** Object-backed: acknowledged state survives losing any instance's disk or memory. File-backed: files may be authoritative, with storage, backup, recovery, and ownership defined. A local filesystem or embedded database alone promises no failover or disk-loss survival. Memory mode is volatile. Routine recovery is automatic within each mode's guarantees.
 - **Keep the correctness contract across the storage transition.** Conditional writes are per-object, so design explicit commit boundaries (including multi-table atomicity), fence stale writers at publication, handle ambiguous outcomes and retries, and protect readers and restore points from reclamation. Never acknowledge a source checkpoint before its state is as durable as promised. Prove it through the real engine and fault injection.
 - **One obvious operating path**: automatic placement, maintenance, tuning, and recovery. Expose intent and budgets (freshness, resources), not internals (metastore, compaction thresholds, lease timing). Keep status truthful and diagnostics actionable.
-- **Cayenne is the sole target accelerator** (memory and file/object modes). The DuckDB, SQLite, Turso, and PostgreSQL engines are removed. Retire Arrow and partitioned Arrow once Cayenne covers their uses and migrations. Removing an accelerator doesn't remove every use of its dependency: keep Arrow as a format, the data-source connectors, and useful differential oracles.
+- **Cayenne is the sole target accelerator** (memory and file/object modes). The Arrow, DuckDB, SQLite, Turso, and PostgreSQL engines are removed, and setting one fails with a migration error. Removing an accelerator doesn't remove every use of its dependency: keep Arrow as a format, the data-source connectors, and useful differential oracles.
 - **One metastore**: the object-native one, on the object-store interface (local or remote). SQLite stays Cayenne's metastore only until the object-native one covers its capabilities on both backends. Don't grow a second implementation of a metastore contract the object-native one will own.
 - **Delete scope.** Each proposal names the decisions, procedures, or infrastructure it removes. Consolidate duplicates. No new engines, modes, or knobs without a concrete user need. Remove an implementation only after coverage, migration, compatibility, and recovery are shown; never strand data.
 - **Local and on-prem are first-class**: no cloud credentials or object-store service needed. Local storage *is* the object-store interface, one implementation whose conditional writes and durable publication hold locally. Keep memory/local/object differences explicit.
@@ -93,7 +93,7 @@ Full workspace and release builds take 20–35 minutes.
 
 ```bash
 make install-dev        # dev build; release: make install
-SPICED_CUSTOM_FEATURES="postgres mysql" make build-runtime
+SPICED_CUSTOM_FEATURES="postgres mysql" make build-spiced
 make test               # unit tests
 make test-integration   # needs credentials (.env or `spice login`)
 ```
@@ -114,11 +114,12 @@ make test-integration   # needs credentials (.env or `spice login`)
 
 - **Separate Tokio runtimes** for HTTP (health, endpoints) and query execution. Never share handles; `/health` stays fast under any load.
 - **CPU sizing only through `crates/cpu-budget`**: call `cpu_budget::cpu_budget()` and the method named for your call site, and add a method rather than doing the arithmetic there. It resolves explicit config, then the cgroup quota, then a declared request (`SPICE_CPU_REQUEST_MILLICORES`, sized to a bounded burst), then affinity. A CPU share is never an input. Never call `available_parallelism()` or `num_cpus::get()`: they miss pods with only `requests.cpu` and size for the whole node. `clippy.toml` denies both; a justified exception needs `#[expect]` with a reason.
-- **Layout** (`crates/`): `runtime` (orchestration), `data_components` (`TableProvider`s), `app` (Spicepod), `runtime-datafusion*` and `datafusion-*` (DataFusion extensions), `llms`, `search`, `cayenne`, `accelerators/accelerator-*`, and `runtime-acceleration` (acceleration; Arrow in `runtime/src/dataaccelerator/`), `data-connectors/connector-*`, `runtime-*`. The root `Cargo.toml` `members` list is the full map.
+- **Layout** (`crates/`): `runtime` (orchestration), `data_components` (`TableProvider`s), `app` (Spicepod), `runtime-datafusion*` and `datafusion-*` (DataFusion extensions), `llms`, `search`, `cayenne`, `accelerators/accelerator-*`, `data-accelerator-api` (the accelerator contract), and `runtime-acceleration` (acceleration), `data-connectors/connector-*`, `runtime-*`. The root `Cargo.toml` `members` list is the full map.
 - **Crate layering (CI-enforced)**: tiers, low to high, are `foundation` → `shared-utility` → `accelerator`, `connector` (siblings) → `model-engine` → `runtime` → `extension-utility` → `extension` → `binary`. Normal dependencies point down only, and `runtime` must not depend on connectors, accelerators, or model engines (`layers.toml`, checked by `scripts/check_crate_layers.py`). New crate → add it to `layers.toml`, and name it for the subsystem that satisfies the contract (`data-*`, `runtime-*`, `-api` for interface crates; foundation utils unprefixed). When a lower tier needs something from a higher one, push the type or trait down. See `docs/dev/crate_layering.md`.
 - **A capability is a crate, not a `[feature]`.** `cfg(feature)` and `dep:` gates belong only in `spiced` and `spice`. Don't add capability features to library crates (the ones in `runtime` and `data_components` are legacy).
+- **Cayenne's metastore and data path follow the object-native design.** Before changing how Cayenne commits, stores, finds, reads, maintains, or reclaims its state or data files (in `crates/cayenne`: the metastore, catalog, writes, scans, compaction, orphan sweep, and warm tier; and `object_store_occ`, `object-store-cache`, `cayenne-metastore-actions`, `cayenne-metastore-model`), read `docs/design/object-native-metastore.md` (direction and decisions) and `docs/design/object-native-metastore-technical.md` (objects and rules), plus `docs/design/object-native-warm-tier-technical.md` for the warm tier. A change to the commit, lease, recovery, or GC protocol updates the design and the protocol model in the same PR, and the design cites the model runs that check it (`cayenne-metastore-model cite-check` checks in CI that cited runs exist).
 - Extension points: `docs/EXTENSIBILITY.md`. Acceleration wraps `AcceleratedTable` → `FederatedTable` → connector `TableProvider`.
-- **Cayenne doc**: when a PR changes `crates/cayenne` behavior, params, metastore schema, or CDC/compaction flows, update `docs/cayenne/cayenne.md` in the same PR where practical, wherever a reader would act on the change (ingestion, reads, sync, write/compaction, tiering, visibility; not bookkeeping). The doc must never describe behavior the code no longer has.
+- Update `docs/cayenne/cayenne.md` in separate documentation-only PRs, batching changes as needed to avoid merge conflicts with functionality PRs.
 
 ## Rust standards
 
@@ -235,7 +236,7 @@ Model it on `crates/data-connectors/connector-dynamodb`.
 
    Document the connector in README.md.
 
-For any feature: get the signed-off Enhancement first if it touches surface, check whether it needs a new extension point, test NULLs, empty sets, boundaries, coercions, and large datasets, and update the user docs.
+For any feature: get the signed-off Enhancement first if it touches surface, check whether it needs a new extension point, test NULLs, empty sets, boundaries, coercions, mixed-case column names, and large datasets, and update the user docs.
 
 ## Setup & references
 

@@ -40,6 +40,10 @@ impl MetadataCatalog for ObjectNativeCatalog {
         self
     }
 
+    fn unfenced(&self) -> Option<Arc<dyn MetadataCatalog>> {
+        None
+    }
+
     async fn commit_pending(&self) -> CatalogResult<()> {
         self.on_every_log(|domain| async move { domain.commit_pending().await })
             .await
@@ -75,8 +79,14 @@ impl MetadataCatalog for ObjectNativeCatalog {
     fn data_write_gate(&self, table_id: &str) -> crate::catalog::DataWriteGate {
         self.for_table(table_id).data_write_gate(table_id)
     }
-    async fn follow_commits(&self, table_id: &str) -> CatalogResult<u64> {
-        self.for_table(table_id).follow_commits(table_id).await
+    async fn follow_commits(
+        &self,
+        table_id: &str,
+        served_revision: u64,
+    ) -> CatalogResult<crate::catalog::FollowedCommits> {
+        self.for_table(table_id)
+            .follow_commits(table_id, served_revision)
+            .await
     }
     async fn init(&self) -> CatalogResult<()> {
         self.on_every_log(|domain| async move { domain.init().await })
@@ -85,6 +95,9 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
 
     async fn shutdown(&self) -> CatalogResult<()> {
+        // Hand every writer lease back first, each at a commit boundary, so
+        // another instance takes over at once.
+        self.release_writer_leases().await;
         self.on_every_log(|domain| async move { domain.shutdown().await })
             .await
             .map(|_| ())
@@ -103,12 +116,17 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
 
     async fn create_table(&self, options: CreateTableOptions) -> CatalogResult<String> {
-        let _ddl = self.ddl.lock().await;
-        if let Some(folder) = self.folder_named_by(&options.table_name, &options.base_path) {
-            // A create that names a folder whose deletion is pending keeps it.
-            self.dropping.lock().remove(&folder);
-        }
-        self.create_dataset(options).await
+        let name = options.table_name.clone();
+        let id = {
+            let _ddl = self.ddl.lock().await;
+            if let Some(folder) = self.folder_named_by(&options.table_name, &options.base_path) {
+                // A create that names a folder whose deletion is pending keeps it.
+                self.dropping.lock().remove(&folder);
+            }
+            self.create_dataset(options).await?
+        };
+        self.settle_writer(&name).await;
+        Ok(id)
     }
 
     async fn drop_table(&self, table_name: &str) -> CatalogResult<bool> {
@@ -162,6 +180,13 @@ impl MetadataCatalog for ObjectNativeCatalog {
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
         self.for_table(table_id).commit_pending_for(table_id).await
+    }
+
+    async fn settle_changes(&self) -> CatalogResult<()> {
+        // A dataset's changes apply to its in-process state before they are
+        // written, and every table opened on this catalog reads that state, so
+        // a change whose caller went away is already in what a read returns.
+        Ok(())
     }
 
     fn commits_source_positions(&self) -> bool {
@@ -338,9 +363,10 @@ impl MetadataCatalog for ObjectNativeCatalog {
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
-            .set_current_snapshot(table_id, replaced_snapshot_id, new_snapshot_id)
+            .set_current_snapshot(table_id, replaced_snapshot_id, new_snapshot_id, read_files)
             .await
     }
     async fn increment_sequence_number(&self, table_id: &str) -> CatalogResult<i64> {
@@ -490,6 +516,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         new_snapshot_id: &str,
         cutoff: i64,
         protected_snapshot_ids_to_clear: &[String],
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
             .commit_compaction_fenced(
@@ -498,6 +525,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 new_snapshot_id,
                 cutoff,
                 protected_snapshot_ids_to_clear,
+                read_files,
             )
             .await
     }
@@ -526,9 +554,17 @@ impl MetadataCatalog for ObjectNativeCatalog {
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
         files: Option<&[SnapshotFile]>,
+        table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
-            .commit_overwrite(table_id, new_snapshot_id, inlined, delete_files, files)
+            .commit_overwrite(
+                table_id,
+                new_snapshot_id,
+                inlined,
+                delete_files,
+                files,
+                table_statistics,
+            )
             .await
     }
     async fn add_partition(&self, partition: PartitionMetadata) -> CatalogResult<String> {
@@ -611,9 +647,13 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .remove_snapshot_files(table_id, snapshot_id, file_names)
             .await
     }
-    async fn verify_existing_stored_data_files(&self, table_name: &str) -> CatalogResult<()> {
+    async fn verify_existing_stored_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
         self.for_name(table_name)
-            .verify_existing_stored_data_files(table_name)
+            .verify_existing_stored_data_files(table_name, verify_digests)
             .await
     }
     async fn clear_snapshot_files(&self, table_id: &str) -> CatalogResult<()> {
@@ -624,12 +664,21 @@ impl MetadataCatalog for ObjectNativeCatalog {
     async fn commit_overwrite_to_cold(
         &self,
         table_id: &str,
+        replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
         keep: ColdTombstoneKeep<'_>,
+        read: Option<crate::catalog::DatalakeMoveRead<'_>>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
-            .commit_overwrite_to_cold(table_id, new_snapshot_id, cold_files, keep)
+            .commit_overwrite_to_cold(
+                table_id,
+                replaced_snapshot_id,
+                new_snapshot_id,
+                cold_files,
+                keep,
+                read,
+            )
             .await
     }
     async fn swap_cold_tier_files(
@@ -788,6 +837,21 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .forget_retired_files(table_id, keys)
             .await
     }
+    async fn replaced_snapshots(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<Vec<(String, u64)>>> {
+        self.for_table(table_id).replaced_snapshots(table_id).await
+    }
+    async fn forget_replaced_snapshots(
+        &self,
+        table_id: &str,
+        snapshots: &[(String, u64)],
+    ) -> CatalogResult<bool> {
+        self.for_table(table_id)
+            .forget_replaced_snapshots(table_id, snapshots)
+            .await
+    }
     async fn upsert_snapshot_files(&self, files: &[SnapshotFile]) -> CatalogResult<()> {
         let Some(first) = files.first() else {
             return Ok(());
@@ -803,5 +867,15 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 .await?;
         }
         Ok(())
+    }
+    async fn upsert_current_snapshot_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        files: &[SnapshotFile],
+    ) -> CatalogResult<()> {
+        self.for_table(table_id)
+            .upsert_current_snapshot_files(table_id, snapshot_id, files)
+            .await
     }
 }

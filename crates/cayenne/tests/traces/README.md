@@ -2,9 +2,9 @@
 
 Driver output of `cayenne-metastore-model` for the `transactions` family, replayed
 through two real dataset logs by
-`src/metastore/object_native/catalog/replay_tests.rs` (on `InMemory` and
+`src/metastore/object_native/transactions/replay_tests.rs` (on `InMemory` and
 `LocalConditionalPut::new_durable`). The module's doc comment gives the mapping
-from model actions to prototype calls and the guarantees checked after every
+from model actions to catalog calls and the guarantees checked after every
 action.
 
 | File | Run | Content |
@@ -25,7 +25,7 @@ Generated serially from the repository root (TRACE_JSON appends):
     EXHAUST=1 WALK=42:20:40 TRACE_JSON=$R/txn.jsonl target/release/cayenne-metastore-model run transactions-txn-1-exhaust
     EXHAUST=1 TRACE_JSON=$R/control-<c>.jsonl target/release/cayenne-metastore-model run transactions-txn-no-<c>-<bound>-exhaust
 
-The `no-reader-log` control has no counterpart: the prototype's readers never
+The `no-reader-log` control has no counterpart: the catalog's readers never
 read the decision object. `no-owner-resolve` removes a capability rather than
 breaking an invariant, and the positive set already reaches a non-owner
 `Resolve` after turnover. `no-roots` removes a participant's staged objects
@@ -35,9 +35,9 @@ the replay counts it rather than drives it.
 ## Coverage
 
 Every trace replays to its end on both backends: the model writes a `Prepare`
-only under the coordinator's lease, as the prototype does.
+only under the coordinator's lease, as the catalog does.
 
-A `Report` is the prototype's `confirmed_outcome`, which `commit_across` reports
+A `Report` is the catalog's `confirmed_outcome`, which `commit_across` reports
 by. The coordinator's retries until the deadline, the switch to an abort and the
 background finish are covered by `object_native_transaction_test`, not by
 replay.
@@ -46,15 +46,17 @@ The coordinator's removal is checked against the model's coordinator state,
 not driven through `commit_across`: the replay refuses `Forget(0)` while the
 model's coordinator has a `Prepare` in flight, which `commit_across` never does
 because it removes the records only after every `Prepare` it sent has returned
-(code inspection). Another process's removal is the prototype's
+(code inspection). Another process's removal is the catalog's
 `remove_if_finished`, from storage alone.
 
 ## Controls
 
 `control_*` replays each control's FAIL witnesses for the named property and
 requires every guarantee to hold; where the breaking step is a record, a
-decision or a removal, the prototype refuses it. With the matching safeguard
-removed from the prototype, each reports the broken guarantee instead:
+decision or a removal, the catalog refuses it. The checked-in tests replay
+only against the safe code. When each safeguard was removed from the
+code by hand, the control reported the broken guarantee below; that
+experiment is not a checked-in test, so it is not re-run:
 
 | Safeguard removed | Test | Reported |
 |---|---|---|
@@ -223,3 +225,39 @@ Effects of the controls on the real code:
 - `recreate-drops`: the copy survives, and the instances serving it keep
   answering. The refusal itself is the runtime's, so this witness shows only the
   Cayenne side.
+
+## `unknown-outcome`
+
+Driver output for the `unknown-outcome` family (`unknown_outcome.rs`), replayed
+by `object_native_commit_fault_test.rs` (`data_path::unknown_outcome_replay`)
+through a real table on an object-native location over a fault store.
+
+    cargo build --release -p cayenne-metastore-model
+    EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome.jsonl target/release/cayenne-metastore-model run unknown-outcome-wait-2-exhaust
+    EXHAUST=1 WALK=42:20:40 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome.jsonl target/release/cayenne-metastore-model run unknown-outcome-wait-2-exhaust
+    EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome-stale-read.jsonl target/release/cayenne-metastore-model run unknown-outcome-stale-read-2-exhaust
+    EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome-no-fence.jsonl target/release/cayenne-metastore-model run unknown-outcome-no-fence-2-exhaust
+
+Mapping:
+
+- `Plan`: the refresh's cursor query, `SELECT id`, whose row count gives the
+  batch it plans; it must equal the model's.
+- `Commit`: `INSERT` of the planned batch's ten ids.
+- `CommitLostLanded`: the insert starts, its data commit's head write (the one
+  naming `.vortex` files) is held, head reads start failing, the held write is
+  delivered and its response dropped. The step ends once the dataset reads its
+  state back; the insert keeps waiting to learn its outcome.
+- `CommitLostInFlight`: as above, without delivering the held write.
+- `Deliver`, `Drop`: the held write is delivered (it lands or fails its
+  condition), or never is.
+- `Recover`: the faults are cleared, and the step ends once the dataset no
+  longer reads its state back.
+- `Learn`: the waiting insert returns.
+
+After every step the table must answer exactly the rows the design published,
+or, while a write waits to learn its outcome, the rows the design publishes
+once it learns; during a read-back a query may also wait. A control's FAIL
+witness must break its property in the control, while the real table keeps the
+design's guarantees: in `stale-read` the control's write learns its outcome
+during the read-back, where the real write is still waiting; in `no-fence` the
+late copy fails its condition and the table holds each batch once.

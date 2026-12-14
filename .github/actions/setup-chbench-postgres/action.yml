@@ -28,8 +28,11 @@ runs:
       env:
         IMAGE: postgres:${{ inputs.version }}
       run: |
+        # Byte-order collation, matching Spice; the image default (en_US.utf8) sorts strings
+        # case-insensitively, so a reference ORDER BY on text fails the sort-order check.
         docker run -d --name chbench-pg \
           -e POSTGRES_USER=bench -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=chbench \
+          -e POSTGRES_INITDB_ARGS="--locale=C --encoding=UTF8" \
           -p 5432:5432 \
           --shm-size=4g \
           "${IMAGE}" \

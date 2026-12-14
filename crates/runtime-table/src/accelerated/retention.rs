@@ -60,14 +60,17 @@ fn strip_index_wrapper_layers(tbl: &Arc<dyn TableProvider>) -> Arc<dyn TableProv
 /// stops every walk but the write walk, so the write walk finds the table the delete
 /// reaches.
 fn deletes_evaluate_with_datafusion(provider: &Arc<dyn TableProvider>) -> bool {
-    let provider: &dyn std::any::Any = peel_to(provider, LayerWalk::Write).as_ref();
-    provider.is::<cayenne::CayenneTableProvider>()
-        || provider
-            .downcast_ref::<runtime_table_partition::provider::PartitionTableProvider>()
-            .is_some_and(|partitioned| {
-                let creator: &dyn std::any::Any = partitioned.creator().as_ref();
-                creator.is::<cayenne::CayennePartitionCreator>()
-            })
+    let peeled = peel_to(provider, LayerWalk::Write);
+    if data_accelerator_api::is_engine_table(peeled.as_ref()) {
+        return true;
+    }
+    let provider: &dyn std::any::Any = peeled.as_ref();
+    provider
+        .downcast_ref::<runtime_table_partition::provider::PartitionTableProvider>()
+        .is_some_and(|partitioned| {
+            let creator: &dyn std::any::Any = partitioned.creator().as_ref();
+            data_accelerator_api::is_engine_partition_creator(creator)
+        })
 }
 
 /// Resolves the index a retention delete should actually hit: for a compound (fallback-composed)

@@ -9,7 +9,7 @@ This script tests:
 4. UPDATE/INSERT/DELETE prepared statements
 
 Prerequisites:
-    pip install adbc-driver-flightsql pyarrow
+    pip install --require-hashes -r requirements.txt
 
 Usage:
     python test_flightsql_adbc.py [--host HOST] [--port PORT]
@@ -24,14 +24,14 @@ try:
     import adbc_driver_flightsql.dbapi as flight_sql
 except ImportError as e:
     print(f"Error: Missing required package: {e}")
-    print("Install with: pip install adbc-driver-flightsql pyarrow")
+    print("Install with: pip install --require-hashes -r requirements.txt")
     sys.exit(1)
 
 # The driver imports without pyarrow and only needs it once a query returns rows,
 # so check for it here rather than fail partway through the tests.
 if importlib.util.find_spec("pyarrow") is None:
     print("Error: Missing required package: No module named 'pyarrow'")
-    print("Install with: pip install adbc-driver-flightsql pyarrow")
+    print("Install with: pip install --require-hashes -r requirements.txt")
     sys.exit(1)
 
 

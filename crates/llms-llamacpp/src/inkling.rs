@@ -50,7 +50,7 @@ use llama_cpp::{Token, Vocab};
 use mistralrs_core::ToolCallResponse;
 use serde_json::value::RawValue;
 
-use crate::reply::{self, Held, Mark, Text};
+use crate::reply::{self, Block, Held, Mark, Text};
 
 const HEADER: &str = "<|message_model|>";
 const THINKING: &str = "<|content_thinking|>";
@@ -373,6 +373,16 @@ impl Reader {
             self.call(&name, &body);
         }
         std::mem::take(&mut self.calls)
+    }
+
+    /// Where in the reply the reader is.
+    pub(crate) fn block(&self) -> Block {
+        match &self.route {
+            Route::Between => Block::Between,
+            Route::Header(_) => Block::Header,
+            Route::Reasoning => Block::Reasoning,
+            Route::Content { .. } | Route::Call { .. } => Block::Body,
+        }
     }
 
     /// Where text read now goes ([`Reader::text`]), without reading it.

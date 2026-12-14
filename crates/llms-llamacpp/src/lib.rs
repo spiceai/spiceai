@@ -50,10 +50,10 @@ use async_openai::{
         ChatChoice, ChatChoiceStream, ChatCompletionMessageToolCall,
         ChatCompletionMessageToolCallChunk, ChatCompletionMessageToolCalls,
         ChatCompletionRequestMessage, ChatCompletionResponseMessage, ChatCompletionResponseStream,
-        ChatCompletionStreamResponseDelta, CompletionUsage, CreateChatCompletionRequest,
-        CreateChatCompletionResponse, CreateChatCompletionStreamResponse, FinishReason,
-        FunctionCall, FunctionCallStream, FunctionType, PromptTokensDetails, ResponseFormat, Role,
-        StopConfiguration,
+        ChatCompletionStreamResponseDelta, CompletionTokensDetails, CompletionUsage,
+        CreateChatCompletionRequest, CreateChatCompletionResponse,
+        CreateChatCompletionStreamResponse, FinishReason, FunctionCall, FunctionCallStream,
+        FunctionType, PromptTokensDetails, ResponseFormat, Role, StopConfiguration,
     },
 };
 use async_trait::async_trait;
@@ -96,7 +96,7 @@ mod harmony;
 mod inkling;
 mod reply;
 
-use reply::Reply;
+use reply::{Block, Reply};
 
 llms::register_local_chat_engine!(
     LLAMA_CPP,
@@ -378,6 +378,8 @@ struct Outcome {
     /// How many of the prompt's tokens were read from the cache rather than decoded.
     cached_tokens: u32,
     completion_tokens: u32,
+    /// How many of the completion tokens are reasoning ([`ReasoningCount`]).
+    reasoning_tokens: u32,
 }
 
 impl LlamaCpp {
@@ -802,7 +804,7 @@ impl Chat for LlamaCpp {
             index: 0,
             first: true,
             prompt: None,
-            completion_tokens: 0,
+            completion: Completion::default(),
             done: false,
         };
         let stream = futures::stream::unfold(state, move |mut state| {
@@ -868,15 +870,13 @@ impl Chat for LlamaCpp {
                         Some(Event::Done(outcome)) => {
                             state.choices.pop_front();
                             let prompt = *state.prompt.get_or_insert(outcome);
-                            state.completion_tokens = state
-                                .completion_tokens
-                                .saturating_add(outcome.completion_tokens);
+                            state.completion.add(&outcome);
                             // The next choice starts its own message; the last choice's
                             // final chunk carries the usage of them all.
                             state.done = state.choices.is_empty();
                             state.index += 1;
                             state.first = true;
-                            let usage = state.done.then(|| usage(&prompt, state.completion_tokens));
+                            let usage = state.done.then(|| usage(&prompt, state.completion));
                             break Ok(chunk(
                                 &id,
                                 &model,
@@ -914,7 +914,7 @@ impl Chat for LlamaCpp {
         req: CreateChatCompletionRequest,
     ) -> std::result::Result<CreateChatCompletionResponse, OpenAIError> {
         let mut choices = Vec::new();
-        let (mut prompt, mut completion_tokens) = (None, 0_u32);
+        let (mut prompt, mut completion) = (None, Completion::default());
         let namespace = caller().await;
         for (index, mut rx) in (0..).zip(self.submit(&req, &namespace)?) {
             let (mut reasoning, mut content, mut tool_calls) =
@@ -950,7 +950,7 @@ impl Chat for LlamaCpp {
             };
             // Every choice reads the same prompt, which counts once, as the first read it.
             prompt.get_or_insert(outcome);
-            completion_tokens = completion_tokens.saturating_add(outcome.completion_tokens);
+            completion.add(&outcome);
             choices.push(ChatChoice {
                 index,
                 message,
@@ -964,7 +964,7 @@ impl Chat for LlamaCpp {
             created: now(),
             model: req.model,
             choices,
-            usage: prompt.map(|prompt| usage(&prompt, completion_tokens)),
+            usage: prompt.map(|prompt| usage(&prompt, completion)),
             service_tier: None,
             system_fingerprint: None,
         })
@@ -981,8 +981,23 @@ struct StreamState {
     /// The first choice's outcome, whose prompt the usage counts.
     prompt: Option<Outcome>,
     /// The completion tokens of the choices streamed so far.
-    completion_tokens: u32,
+    completion: Completion,
     done: bool,
+}
+
+/// The completion tokens of a reply's choices, and how many of them are reasoning. A streamed
+/// reply and a whole one add up the same outcomes, so both report the same usage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Completion {
+    tokens: u32,
+    reasoning: u32,
+}
+
+impl Completion {
+    fn add(&mut self, outcome: &Outcome) {
+        self.tokens = self.tokens.saturating_add(outcome.completion_tokens);
+        self.reasoning = self.reasoning.saturating_add(outcome.reasoning_tokens);
+    }
 }
 
 /// A tool call as a streamed chunk carries it, whole, at position `index` among the calls.
@@ -2070,7 +2085,7 @@ fn read_prompt<'m>(
     target: &mut impl Target<'m>,
     cache: &mut PromptCache,
     (prompt, namespace): (&str, &CacheNamespace),
-    stopping: &AtomicBool,
+    output: &Output,
     defer: usize,
 ) -> std::result::Result<PromptRead, String> {
     let tokens = model
@@ -2080,8 +2095,7 @@ fn read_prompt<'m>(
     if tokens.is_empty() {
         return Err("the rendered prompt is empty".to_string());
     }
-    let (batch, cached, decoded) =
-        read_tokens(target, cache, (&tokens, namespace), stopping, defer)?;
+    let (batch, cached, decoded) = read_tokens(target, cache, (&tokens, namespace), output, defer)?;
     Ok(PromptRead {
         tokens,
         batch,
@@ -2101,7 +2115,7 @@ fn read_tokens<'m>(
     target: &mut impl Target<'m>,
     cache: &mut PromptCache,
     (tokens, namespace): (&[Token], &CacheNamespace),
-    stopping: &AtomicBool,
+    output: &Output,
     defer: usize,
 ) -> std::result::Result<(Batch, usize, usize), String> {
     let n_ctx = usize::try_from(target.context().n_ctx()).unwrap_or(usize::MAX);
@@ -2121,7 +2135,14 @@ fn read_tokens<'m>(
     // Each span is timed to its computation's end, so the reading's cost and the save's stay
     // apart; sampling, and the save itself, wait for that computation anyway.
     let started = Instant::now();
-    decode_span(target, &mut batch, tokens, start..split, stopping)?;
+    decode_span(
+        target,
+        &mut batch,
+        tokens,
+        start..split,
+        &output.events,
+        &output.stopping,
+    )?;
     target.context_mut().synchronize();
     let mut read = started.elapsed();
     if let Some(at) = checkpoint {
@@ -2134,7 +2155,14 @@ fn read_tokens<'m>(
         return Ok((batch, start, split));
     }
     let resumed = Instant::now();
-    decode_span(target, &mut batch, tokens, split..tokens.len(), stopping)?;
+    decode_span(
+        target,
+        &mut batch,
+        tokens,
+        split..tokens.len(),
+        &output.events,
+        &output.stopping,
+    )?;
     target.context_mut().synchronize();
     read += resumed.elapsed();
     cache.read(tokens.len() - start, read);
@@ -2148,10 +2176,11 @@ fn decode_span<'m>(
     batch: &mut Batch,
     tokens: &[Token],
     span: Range<usize>,
-    stopping: &AtomicBool,
+    output_events: &mpsc::Sender<Event>,
+    output_stopping: &Arc<AtomicBool>,
 ) -> std::result::Result<(), String> {
     for from in span.clone().step_by(PROMPT_BATCH) {
-        if stopping.load(Ordering::Relaxed) {
+        if output_events.is_closed() || output_stopping.load(Ordering::Relaxed) {
             return Err(DECODE_STOPPED.to_string());
         }
         let to = (from + PROMPT_BATCH).min(span.end);
@@ -2181,6 +2210,8 @@ struct Output {
     stops: StopMatcher,
     pending: Vec<u8>,
     produced: u32,
+    /// Which of the `produced` tokens are reasoning.
+    reasoned: ReasoningCount,
     reasoning: Option<TagReasoningContext>,
     tools: Option<ToolSplit>,
     reply: Option<Reply>,
@@ -2202,6 +2233,7 @@ impl Output {
             stops: StopMatcher::new(job.stop),
             pending: Vec::new(),
             produced: 0,
+            reasoned: ReasoningCount::default(),
             reasoning: job.reasoning,
             tools: job.tools.map(ToolSplit::new),
             reply: job.reply,
@@ -2293,10 +2325,30 @@ impl Output {
         {
             // A header names a channel and a recipient, or a block, which no stop sequence
             // applies to.
+            self.reasoned.header();
             reader.text(&String::from_utf8_lossy(&piece));
             return self.spent();
         }
-        self.bytes(&piece)
+        let thinking = self.thinking();
+        let finish = self.bytes(&piece);
+        // A tag that opens or closes a reasoning block is reasoning, as the block's body is. An
+        // opening tag spelled over several tokens counts from the token that completes it.
+        if thinking || self.thinking() {
+            self.reasoned.reasoning();
+        }
+        finish
+    }
+
+    /// Whether the reply is in a reasoning block: a format's, or one the reasoning parser's
+    /// tags open.
+    fn thinking(&self) -> bool {
+        match &self.reply {
+            Some(reader) => reader.block() == Block::Reasoning,
+            None => self
+                .reasoning
+                .as_ref()
+                .is_some_and(TagReasoningContext::is_in_think_block),
+        }
     }
 
     /// Reads a format's marker, which ends generation when `eog`.
@@ -2309,11 +2361,14 @@ impl Output {
             return Some(finish);
         }
         let reader = self.reply.as_mut()?;
+        let before = reader.block();
+        let mark = reader.mark(token);
         // A marker that does not end generation is a completion token, whatever it does.
         if !eog {
             self.produced += 1;
+            self.reasoned.marker(before, reader.block());
         }
-        match reader.mark(token) {
+        match mark {
             reply::Mark::Next => self.spent(),
             reply::Mark::Calls(calls) => Some(self.calls(None, calls)),
             reply::Mark::Done => Some(FinishReason::Stop),
@@ -2483,7 +2538,51 @@ impl Output {
             prompt_tokens: u32::try_from(prompt_tokens).unwrap_or(u32::MAX),
             cached_tokens: u32::try_from(self.cached).unwrap_or(u32::MAX),
             completion_tokens: self.produced,
+            reasoning_tokens: self.reasoned.tokens.min(self.produced),
         })
+    }
+}
+
+/// Counts the completion tokens that are reasoning: every token of a reasoning block, which is
+/// its body and the markers or tags that open and close it, and for a format's reply also the
+/// header that names it. A header's tokens are held until the marker that ends the header
+/// tells which block it opens. Tokens that end generation are not completion tokens, so they
+/// are not counted here either.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ReasoningCount {
+    tokens: u32,
+    /// The tokens of the header being read, whose block is not known yet.
+    header: u32,
+}
+
+impl ReasoningCount {
+    /// Counts a token of a header's text.
+    fn header(&mut self) {
+        self.header += 1;
+    }
+
+    /// Counts a token of a reasoning block.
+    fn reasoning(&mut self) {
+        self.tokens += 1;
+    }
+
+    /// Counts a format's marker, read in `before`, that leaves the reply in `after`.
+    fn marker(&mut self, before: Block, after: Block) {
+        match before {
+            // The marker that closes a reasoning block.
+            Block::Reasoning => self.tokens += 1,
+            // A marker in a header, or one that starts a header or a block.
+            Block::Between | Block::Header => self.header += 1,
+            // The marker that closes any other block.
+            Block::Body => self.header = 0,
+        }
+        match after {
+            Block::Reasoning if before != Block::Reasoning => {
+                self.tokens += std::mem::take(&mut self.header);
+            }
+            Block::Header | Block::Reasoning => {}
+            Block::Between | Block::Body => self.header = 0,
+        }
     }
 }
 
@@ -3337,17 +3436,23 @@ fn chunk(
 
 /// A reply's usage: its prompt, which counts once however many choices read it, with how many
 /// of its tokens the first choice read from the cache, and the completion tokens of every
-/// choice.
-fn usage(prompt: &Outcome, completion_tokens: u32) -> CompletionUsage {
+/// choice, with how many of them are reasoning. A reply with no reasoning reports 0, as the
+/// engine reads every token it generates.
+fn usage(prompt: &Outcome, completion: Completion) -> CompletionUsage {
     CompletionUsage {
         prompt_tokens: prompt.prompt_tokens,
-        completion_tokens,
-        total_tokens: prompt.prompt_tokens.saturating_add(completion_tokens),
+        completion_tokens: completion.tokens,
+        total_tokens: prompt.prompt_tokens.saturating_add(completion.tokens),
         prompt_tokens_details: Some(PromptTokensDetails {
             audio_tokens: None,
             cached_tokens: Some(prompt.cached_tokens),
         }),
-        completion_tokens_details: None,
+        completion_tokens_details: Some(CompletionTokensDetails {
+            accepted_prediction_tokens: None,
+            audio_tokens: None,
+            reasoning_tokens: Some(completion.reasoning),
+            rejected_prediction_tokens: None,
+        }),
     }
 }
 
@@ -3366,7 +3471,7 @@ fn now() -> u32 {
 /// The cache namespace of the caller this request runs for: its authenticated principal's, or
 /// the shared one of an unauthenticated or internal request, as the runtime scopes each request.
 async fn caller() -> CacheNamespace {
-    RequestContext::current(AsyncMarker::new().await).cache_namespace()
+    RequestContext::current(AsyncMarker::new().await).caller_namespace()
 }
 
 fn api_error(message: &str) -> OpenAIError {
@@ -4085,12 +4190,9 @@ mod tests {
     /// with `<|end|>`, as gpt-oss's own template renders one.
     const HARMONY_OPENS: &str = "{% for m in messages %}<|start|>{{ m.role }}{% if m.role == 'assistant' %}<|channel|>final{% endif %}<|message|>{{ m.content }}<|end|>{% endfor %}{% if add_generation_prompt %}<|start|>assistantOPENS{% endif %}";
 
-    /// The engine serving `template`, and the job it queues for a request with the fields
-    /// `request` sets (a question about France's capital, by default), and what that job sends.
-    fn harmony_job(
-        template: String,
-        request: serde_json::Value,
-    ) -> (LlamaCpp, String, Sampling, Output, mpsc::Receiver<Event>) {
+    /// An engine serving `template` for a model whose vocabulary holds Harmony's markers, with
+    /// no decode thread: the jobs it queues come out of the receiver.
+    fn harmony_engine(template: String) -> (LlamaCpp, std_mpsc::Receiver<Job>) {
         let (jobs, queued) = std_mpsc::channel();
         let llama = LlamaCpp {
             decoder: DecodeThread {
@@ -4110,6 +4212,16 @@ mod tests {
             reused_prompt_tokens: Arc::default(),
             prompt_ends_in_steps: Arc::default(),
         };
+        (llama, queued)
+    }
+
+    /// The engine serving `template`, and the job it queues for a request with the fields
+    /// `request` sets (a question about France's capital, by default), and what that job sends.
+    fn harmony_job(
+        template: String,
+        request: serde_json::Value,
+    ) -> (LlamaCpp, String, Sampling, Output, mpsc::Receiver<Event>) {
+        let (llama, queued) = harmony_engine(template);
         let mut req = serde_json::json!({
             "model": "gpt-oss",
             "messages": [{ "role": "user", "content": "What is the capital of France?" }],
@@ -5546,6 +5658,262 @@ mod tests {
         assert!(
             prompt.contains("<|message_user|><|content_text|>Weather in Paris?<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"unit\":\"c\"}}<|end_message|><|content_model_end_sampling|><|message_tool|><|content_text|>21C<|end_message|>"),
             "{prompt:?}"
+        );
+    }
+
+    /// How many tokens `generate_harmony` generates for `text`: one per marker, one per other
+    /// character.
+    fn harmony_tokens(text: &str) -> u32 {
+        harmony::spell(text)
+            .iter()
+            .map(|(marker, text)| match marker {
+                Some(_) => 1,
+                None => u32::try_from(text.chars().count()).expect("a short text"),
+            })
+            .sum()
+    }
+
+    /// Every token of an analysis message is reasoning: its header, its body and the `<|end|>`
+    /// that closes it. The final message's header and body are not.
+    #[test]
+    fn a_harmony_reply_counts_its_analysis_messages_as_reasoning() {
+        let analysis = "<|channel|>analysis<|message|>Add them.<|end|><|start|>assistant<|channel|>analysis<|message|>Check it.<|end|>";
+        let answer = "<|start|>assistant<|channel|>final<|message|>2 + 2 = 4";
+        let (mut out, _rx) = harmony_output(&[], &[], None);
+        let (finish, _) = generate_harmony(&mut out, &format!("{analysis}{answer}<|return|>"));
+        assert_eq!(finish, Some(FinishReason::Stop));
+        let outcome = out
+            .finish(FinishReason::Stop, 9)
+            .expect("the request succeeds");
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (
+                harmony_tokens(analysis),
+                harmony_tokens(analysis) + harmony_tokens(answer)
+            )
+        );
+    }
+
+    /// A call's header and arguments are the call, not reasoning.
+    #[test]
+    fn a_harmony_call_is_not_reasoning() {
+        let analysis = "<|channel|>analysis<|message|>Look it up.<|end|>";
+        let call = "<|start|>assistant<|channel|>commentary to=functions.get_weather<|message|>{\"city\":\"Paris\"}";
+        let (mut out, _rx) = harmony_output(&["get_weather"], &[], None);
+        let (finish, _) = generate_harmony(&mut out, &format!("{analysis}{call}<|call|>"));
+        assert_eq!(finish, Some(FinishReason::ToolCalls));
+        let outcome = out
+            .finish(FinishReason::ToolCalls, 9)
+            .expect("the request succeeds");
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (
+                harmony_tokens(analysis),
+                harmony_tokens(analysis) + harmony_tokens(call)
+            )
+        );
+    }
+
+    /// A reply that goes on in the analysis body the prompt opened counts the body and its
+    /// `<|end|>`; the prompt's own header is not a completion token.
+    #[test]
+    fn a_harmony_reply_that_goes_on_in_an_opened_analysis_counts_its_body() {
+        let (_llama, _, _, mut out, _rx) = harmony_job(
+            HARMONY_OPENS.replace("OPENS", "<|channel|>analysis<|message|>"),
+            serde_json::json!({}),
+        );
+        out.begin(true);
+        let analysis = "Recall it.<|end|>";
+        let answer = "<|start|>assistant<|channel|>final<|message|>Paris";
+        generate_harmony(&mut out, &format!("{analysis}{answer}<|return|>"));
+        let outcome = out
+            .finish(FinishReason::Stop, 1)
+            .expect("the request succeeds");
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (
+                harmony_tokens(analysis),
+                harmony_tokens(analysis) + harmony_tokens(answer)
+            )
+        );
+    }
+
+    /// How many tokens `generate_inkling` generates for `text`.
+    fn inkling_tokens(text: &str) -> u32 {
+        inkling::spell(text)
+            .iter()
+            .map(|(marker, text)| match marker {
+                Some(_) => 1,
+                None => u32::try_from(text.chars().count()).expect("a short text"),
+            })
+            .sum()
+    }
+
+    /// Every token of a thinking block is reasoning: its header, its body and the
+    /// `<|end_message|>` that closes it.
+    #[test]
+    fn an_inkling_reply_counts_its_thinking_block_as_reasoning() {
+        let thinking = "<|message_model|><|content_thinking|>Add them.<|end_message|>";
+        let answer = "<|message_model|><|content_text|>2 + 2 = 4<|end_message|>";
+        let (mut out, _rx) = inkling_output(&[], &[], None);
+        let (finish, _) = generate_inkling(
+            &mut out,
+            &format!("{thinking}{answer}<|content_model_end_sampling|>"),
+        );
+        assert_eq!(finish, Some(FinishReason::Stop));
+        let outcome = out
+            .finish(FinishReason::Stop, 9)
+            .expect("the request succeeds");
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (
+                inkling_tokens(thinking),
+                inkling_tokens(thinking) + inkling_tokens(answer)
+            )
+        );
+    }
+
+    /// The outcome of a reply of `pieces`, a token each, read with the parser chosen for
+    /// `template` and `prompt`.
+    fn tagged_outcome(template: &str, prompt: &str, pieces: &[&str]) -> Outcome {
+        let (events, _rx) = mpsc::channel(STREAM_BUFFER);
+        let job = Job {
+            prompt: String::new(),
+            namespace: CacheNamespace::Public,
+            limit: None,
+            sampling: Sampling::default(),
+            stop: Vec::new(),
+            reasoning: reasoning_parser(template, prompt),
+            tools: None,
+            reply: None,
+            require_tool_call: false,
+            stopping: Arc::default(),
+            events,
+        };
+        let (_, _, mut out) = Output::new(job);
+        for piece in pieces {
+            assert_eq!(
+                out.read(Token(100), false, || piece.as_bytes().to_vec()),
+                None
+            );
+        }
+        out.finish(FinishReason::Stop, 1)
+            .expect("the request succeeds")
+    }
+
+    /// The tags that open and close a reasoning block are reasoning, as its body is.
+    #[test]
+    fn a_think_tag_block_is_its_reasoning_tokens() {
+        let outcome = tagged_outcome(
+            THINKS,
+            "",
+            &["<think>", "Why", " not", "</think>", "4", "2"],
+        );
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (4, 6)
+        );
+        // a prompt that opens the block starts the reply inside it
+        let outcome = tagged_outcome(THINKS, "<think>\n", &["Why", "</think>", "42"]);
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (2, 3)
+        );
+        let outcome = tagged_outcome(
+            MISTRAL_THINK,
+            "[INST]Hi[/INST]",
+            &["[THINK]", "why", "[/THINK]", "42"],
+        );
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (3, 4)
+        );
+    }
+
+    /// A reply with no reasoning reports 0 reasoning tokens, not none: the engine reads every
+    /// token, so 0 is a count, as `OpenAI` reports it for a model that does not reason.
+    #[test]
+    fn a_reply_with_no_reasoning_reports_zero_reasoning_tokens() {
+        let outcome = tagged_outcome("{{ messages }}", "", &["<think>", "why", "</think>", "42"]);
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (0, 4)
+        );
+        let outcome = tagged_outcome(THINKS, "", &["4", "2"]);
+        assert_eq!(
+            (outcome.reasoning_tokens, outcome.completion_tokens),
+            (0, 2)
+        );
+        let mut completion = Completion::default();
+        completion.add(&outcome);
+        let details = usage(&outcome, completion)
+            .completion_tokens_details
+            .expect("the usage details its completion tokens");
+        assert_eq!(details.reasoning_tokens, Some(0));
+    }
+
+    /// The usage of a request for `n` choices of `reply`, each read as the decode thread reads
+    /// it, through the streamed API when `stream`: the usage of its last chunk.
+    async fn harmony_usage(reply: &'static str, n: usize, stream: bool) -> CompletionUsage {
+        let (llama, queued) = harmony_engine(HARMONY_OPENS.replace("OPENS", ""));
+        let req: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-oss",
+            "messages": [{ "role": "user", "content": "What is 2 + 2?" }],
+            "n": n,
+            "stream": stream,
+            "stream_options": stream.then_some(serde_json::json!({ "include_usage": true })),
+        }))
+        .expect("a request");
+        let decoder = std::thread::spawn(move || {
+            for _ in 0..n {
+                let (_, _, mut out) = Output::new(queued.recv().expect("a job per choice"));
+                out.begin(true);
+                let finish = generate_harmony(&mut out, reply)
+                    .0
+                    .expect("the reply ends at `<|return|>`");
+                let (events, stopping) = (out.events.clone(), Arc::clone(&out.stopping));
+                let outcome = out.finish(finish, 7).expect("the request succeeds");
+                send_unless_stopping(&events, &stopping, Event::Done(outcome));
+            }
+        });
+        let usage = if stream {
+            let chunks: Vec<_> = futures::StreamExt::collect(
+                llama.chat_stream(req).await.expect("the request streams"),
+            )
+            .await;
+            chunks
+                .into_iter()
+                .map(|chunk| chunk.expect("a chunk"))
+                .last()
+                .and_then(|chunk| chunk.usage)
+        } else {
+            llama
+                .chat_request(req)
+                .await
+                .expect("the request succeeds")
+                .usage
+        };
+        decoder.join().expect("the decoder finishes");
+        usage.expect("the reply reports its usage")
+    }
+
+    /// A streamed reply reports the same usage as the same reply asked for whole, with the
+    /// reasoning tokens of every choice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn streamed_and_whole_replies_report_the_same_reasoning_tokens() {
+        const ANALYSIS: &str = "<|channel|>analysis<|message|>Add them.<|end|>";
+        const REPLY: &str = "<|channel|>analysis<|message|>Add them.<|end|><|start|>assistant<|channel|>final<|message|>4<|return|>";
+        let whole = harmony_usage(REPLY, 2, false).await;
+        let streamed = harmony_usage(REPLY, 2, true).await;
+        assert_eq!(streamed, whole);
+        // every token of both choices but the `<|return|>` that ends each
+        let completion = 2 * (harmony_tokens(REPLY) - 1);
+        assert_eq!(whole.completion_tokens, completion);
+        assert_eq!(
+            whole
+                .completion_tokens_details
+                .and_then(|details| details.reasoning_tokens),
+            Some(2 * harmony_tokens(ANALYSIS))
         );
     }
 }

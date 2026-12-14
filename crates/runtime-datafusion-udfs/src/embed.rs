@@ -83,6 +83,24 @@ macro_rules! string_array_iter {
     }};
 }
 
+/// The most texts a list argument may hold, the same limit as the `OpenAI` embeddings API.
+const MAX_EMBED_LIST_ITEMS: usize = 2048;
+
+/// The most texts sent to the model in one call. It is the default query batch size, so a
+/// batch of that size or less is one call and only larger batches are split. The vector of
+/// every text in a call is held in memory until the call returns.
+const MAX_EMBED_CALL_TEXTS: usize = 8192;
+
+/// Refuse a list of more than [`MAX_EMBED_LIST_ITEMS`] texts.
+fn check_list_len(len: usize) -> DataFusionResult<()> {
+    if len > MAX_EMBED_LIST_ITEMS {
+        return exec_err!(
+            "{EMBED_UDF_NAME}: the list has {len} items, and one call may embed at most {MAX_EMBED_LIST_ITEMS}. Split the list across calls."
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct Embed {
     model_store: Arc<RwLock<EmbeddingModelStore>>,
@@ -139,9 +157,12 @@ impl Embed {
         Ok(ColumnarValue::Array(Arc::new(builder.finish())))
     }
 
+    /// Embed `sentences` into one row holding a list of vectors, each a list whose field is
+    /// named `vector_field`, as `return_type` declares for the argument.
     fn embed_multiple<'a>(
         model: &dyn llms::embeddings::Embed,
         sentences: impl Iterator<Item = Option<&'a str>>,
+        vector_field: &str,
     ) -> DataFusionResult<ColumnarValue> {
         let (lower, _) = sentences.size_hint();
         let mut is_valid = Vec::with_capacity(lower);
@@ -157,42 +178,48 @@ impl Embed {
             }
         }
 
-        // `embed_sync` yields the cache's shared handle; the empty case matches
-        // that shape rather than forcing the result back into an owned `Vec`.
-        let embeddings: Arc<Vec<Vec<f32>>> = if texts.is_empty() {
-            Arc::new(Vec::new())
-        } else {
-            model
-                .embed_sync(EmbeddingInput::StringArray(texts))
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-        };
-
-        let non_null_count = is_valid.iter().filter(|&&v| v).count();
-        if embeddings.len() != non_null_count {
-            return Err(DataFusionError::Execution(format!(
-                "Embedding model returned {} vectors for {non_null_count} non-null inputs (contract violation)",
-                embeddings.len(),
-            )));
-        }
-
-        let vector_size = embeddings.first().map_or(0, Vec::len);
+        // Sized for every vector up front, so the buffer is not grown by doubling.
+        let vector_size = usize::try_from(model.size()).unwrap_or(0);
         let mut builder = ListBuilder::with_capacity(
             ListBuilder::with_capacity(
-                PrimitiveBuilder::<Float32Type>::with_capacity(vector_size * non_null_count),
+                PrimitiveBuilder::<Float32Type>::with_capacity(vector_size * texts.len()),
                 is_valid.len(),
-            ),
+            )
+            .with_field(Arc::new(Field::new(vector_field, DataType::Float32, true))),
             1,
         );
 
-        let mut emb_idx = 0;
+        // The texts are embedded at most `MAX_EMBED_CALL_TEXTS` per model call, and each call's
+        // vectors are copied into the result before the next call.
+        let mut chunks = texts.chunks(MAX_EMBED_CALL_TEXTS);
+        let mut embedded: Arc<Vec<Vec<f32>>> = Arc::new(Vec::new());
+        let mut next = 0;
         for valid in is_valid {
-            if valid {
-                builder.values().values().append_slice(&embeddings[emb_idx]);
-                builder.values().append(true);
-                emb_idx += 1;
-            } else {
+            if !valid {
                 builder.values().append(false);
+                continue;
             }
+            if next == embedded.len() {
+                let Some(chunk) = chunks.next() else {
+                    return Err(DataFusionError::Execution(
+                        "Embedding model returned fewer vectors than non-null inputs (contract violation)".to_string(),
+                    ));
+                };
+                embedded = model
+                    .embed_sync(EmbeddingInput::StringArray(chunk.to_vec()))
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                if embedded.len() != chunk.len() {
+                    return Err(DataFusionError::Execution(format!(
+                        "Embedding model returned {} vectors for {} non-null inputs (contract violation)",
+                        embedded.len(),
+                        chunk.len(),
+                    )));
+                }
+                next = 0;
+            }
+            builder.values().values().append_slice(&embedded[next]);
+            builder.values().append(true);
+            next += 1;
         }
 
         builder.append(true);
@@ -256,7 +283,7 @@ impl ScalarUDFImpl for Embed {
             // An array representing multiple rows
             ColumnarValue::Array(arr) => {
                 let ColumnarValue::Array(embeddings) =
-                    Self::embed_multiple(&*model, string_array_iter!(arr))?
+                    Self::embed_multiple(&*model, string_array_iter!(arr), "item")?
                 else {
                     unreachable!(
                         "{EMBED_UDF_NAME}: embed_multiple must return ColumnarValue::Array by contract"
@@ -280,21 +307,24 @@ impl ScalarUDFImpl for Embed {
                     return exec_err!("{EMBED_UDF_NAME}: scalar list array is empty");
                 }
                 let inner_array = arr.value(0);
-                Self::embed_multiple(&*model, string_array_iter!(&inner_array))
+                check_list_len(inner_array.len())?;
+                Self::embed_multiple(&*model, string_array_iter!(&inner_array), "embedding")
             }
             ColumnarValue::Scalar(ScalarValue::List(arr)) => {
                 if arr.is_empty() {
                     return exec_err!("{EMBED_UDF_NAME}: scalar list array is empty");
                 }
                 let inner_array = arr.value(0);
-                Self::embed_multiple(&*model, string_array_iter!(&inner_array))
+                check_list_len(inner_array.len())?;
+                Self::embed_multiple(&*model, string_array_iter!(&inner_array), "embedding")
             }
             ColumnarValue::Scalar(ScalarValue::FixedSizeList(arr)) => {
                 if arr.is_empty() {
                     return exec_err!("{EMBED_UDF_NAME}: scalar list array is empty");
                 }
                 let inner_array = arr.value(0);
-                Self::embed_multiple(&*model, string_array_iter!(&inner_array))
+                check_list_len(inner_array.len())?;
+                Self::embed_multiple(&*model, string_array_iter!(&inner_array), "embedding")
             }
             unsupported_text_arg @ ColumnarValue::Scalar(_) => {
                 exec_err!("Unsupported text argument: {unsupported_text_arg}")
@@ -309,7 +339,7 @@ impl ScalarUDFImpl for Embed {
 
 #[cfg(test)]
 mod tests {
-    use crate::embed::{Embed, EmbeddingModelStore};
+    use crate::embed::{Embed, EmbeddingModelStore, MAX_EMBED_CALL_TEXTS, MAX_EMBED_LIST_ITEMS};
     use arrow::array::LargeListBuilder;
     use arrow::array::LargeStringArray;
     use arrow::array::StringBuilder;
@@ -593,5 +623,210 @@ mod tests {
                 _ => unreachable!("Expected array results for multiple inputs!"),
             }
         }
+    }
+
+    /// A model that counts its calls and the texts of the largest one, and returns a two-number
+    /// vector per text.
+    #[derive(Debug, Default)]
+    struct CountingModel {
+        calls: std::sync::atomic::AtomicUsize,
+        largest: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingModel {
+        fn vectors(
+            &self,
+            input: &async_openai::types::embeddings::EmbeddingInput,
+        ) -> Arc<Vec<Vec<f32>>> {
+            use async_openai::types::embeddings::EmbeddingInput;
+            use std::sync::atomic::Ordering;
+
+            let texts = match input {
+                EmbeddingInput::StringArray(texts) => texts.clone(),
+                _ => vec![String::new()],
+            };
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.largest.fetch_max(texts.len(), Ordering::SeqCst);
+            // Each vector carries the number in its text (`t17` -> 17.0), so a test can tell
+            // which text a row's vector came from.
+            Arc::new(
+                texts
+                    .iter()
+                    .map(|text| {
+                        vec![
+                            text.trim_start_matches('t').parse::<f32>().unwrap_or(-1.0),
+                            0.0,
+                        ]
+                    })
+                    .collect(),
+            )
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl llms::embeddings::Embed for CountingModel {
+        async fn embed(
+            &self,
+            input: async_openai::types::embeddings::EmbeddingInput,
+        ) -> llms::embeddings::Result<Arc<Vec<Vec<f32>>>> {
+            Ok(self.vectors(&input))
+        }
+
+        fn embed_sync(
+            &self,
+            input: async_openai::types::embeddings::EmbeddingInput,
+        ) -> llms::embeddings::Result<Arc<Vec<Vec<f32>>>> {
+            Ok(self.vectors(&input))
+        }
+
+        fn size(&self) -> i32 {
+            2
+        }
+    }
+
+    fn counting_udf() -> (Embed, Arc<CountingModel>) {
+        let model = Arc::new(CountingModel::default());
+        let mut store = std::collections::HashMap::new();
+        store.insert(
+            "counting".to_string(),
+            Arc::clone(&model) as Arc<dyn llms::embeddings::Embed>,
+        );
+        (Embed::new(Arc::new(RwLock::new(store))), model)
+    }
+
+    fn counting() -> ColumnarValue {
+        ColumnarValue::Scalar(datafusion::scalar::ScalarValue::Utf8(Some(
+            "counting".to_string(),
+        )))
+    }
+
+    /// The three kinds of list argument, each holding `items` texts.
+    fn lists_of(items: usize) -> Vec<ColumnarValue> {
+        use arrow::array::ListBuilder;
+        use datafusion::scalar::ScalarValue;
+
+        let mut list = ListBuilder::new(StringBuilder::new());
+        let mut large = LargeListBuilder::new(StringBuilder::new());
+        let mut fixed = FixedSizeListBuilder::new(
+            StringBuilder::new(),
+            i32::try_from(items).expect("a small list"),
+        );
+        for _ in 0..items {
+            list.values().append_value("a");
+            large.values().append_value("a");
+            fixed.values().append_value("a");
+        }
+        list.append(true);
+        large.append(true);
+        fixed.append(true);
+        vec![
+            ColumnarValue::Scalar(ScalarValue::List(Arc::new(list.finish()))),
+            ColumnarValue::Scalar(ScalarValue::LargeList(Arc::new(large.finish()))),
+            ColumnarValue::Scalar(ScalarValue::FixedSizeList(Arc::new(fixed.finish()))),
+        ]
+    }
+
+    fn list_type() -> DataType {
+        DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
+    }
+
+    /// A list over the limit is refused before the model is called; a list at the limit is
+    /// embedded in one call.
+    #[test]
+    fn a_list_over_the_item_limit_is_refused_before_embedding() {
+        for list in lists_of(MAX_EMBED_LIST_ITEMS + 1) {
+            let (udf, model) = counting_udf();
+            let err = udf
+                .invoke_with_args(create_scalar_function_args(&udf, list, counting(), 1))
+                .expect_err("a list over the limit");
+            assert!(err.to_string().contains("2049 items"), "{err}");
+            assert_eq!(model.calls(), 0);
+        }
+
+        for list in lists_of(MAX_EMBED_LIST_ITEMS) {
+            let (udf, model) = counting_udf();
+            udf.invoke_with_args(create_scalar_function_args(&udf, list, counting(), 1))
+                .expect("a list at the limit");
+            assert_eq!(model.calls(), 1);
+        }
+    }
+
+    /// A batch larger than the call limit is embedded in calls of at most the limit, and each
+    /// row gets the vector of its own text, with nulls where the text is null.
+    #[test]
+    fn a_column_of_texts_is_embedded_in_calls_of_at_most_the_limit() {
+        use arrow::array::{Array, StringArray};
+        use datafusion::common::cast::{as_float32_array, as_list_array};
+
+        let rows = 2 * MAX_EMBED_CALL_TEXTS + 5;
+        let texts: Vec<Option<String>> = (0..rows)
+            .map(|i| (i % 7 != 0).then(|| format!("t{i}")))
+            .collect();
+        let non_null = texts.iter().flatten().count();
+        let (udf, model) = counting_udf();
+        let column = ColumnarValue::Array(Arc::new(StringArray::from(texts.clone())));
+
+        let ColumnarValue::Array(embedded) = udf
+            .invoke_with_args(create_scalar_function_args(&udf, column, counting(), rows))
+            .expect("a column is embedded")
+        else {
+            panic!("a column is embedded as one vector per row");
+        };
+
+        assert_eq!(model.calls(), non_null.div_ceil(MAX_EMBED_CALL_TEXTS));
+        assert!(model.largest.load(std::sync::atomic::Ordering::SeqCst) <= MAX_EMBED_CALL_TEXTS);
+        let vectors = as_list_array(&embedded).expect("a list per row");
+        assert_eq!(vectors.len(), rows);
+        for (row, text) in texts.iter().enumerate() {
+            if text.is_none() {
+                assert!(vectors.is_null(row), "row {row} has no text");
+                continue;
+            }
+            let vector = vectors.value(row);
+            let number = as_float32_array(&vector).expect("floats").value(0);
+            #[expect(clippy::cast_precision_loss, reason = "row numbers are small")]
+            let expected = row as f32;
+            assert!(
+                (number - expected).abs() < f32::EPSILON,
+                "row {row} got the vector of text {number}"
+            );
+        }
+    }
+
+    /// A query fails when a function returns another type than it declared, so every kind of
+    /// argument must come back as `return_type` says.
+    #[test]
+    fn each_argument_kind_is_embedded_as_the_type_the_function_declares() {
+        use arrow::array::{Array, StringArray};
+
+        let (udf, _) = counting_udf();
+        let for_list = udf
+            .return_type(&[list_type()])
+            .expect("a list has a return type");
+        for list in lists_of(2) {
+            let ColumnarValue::Array(embedded) = udf
+                .invoke_with_args(create_scalar_function_args(&udf, list, counting(), 1))
+                .expect("a list is embedded")
+            else {
+                panic!("a list is embedded as one row of vectors");
+            };
+            assert_eq!(embedded.data_type(), &for_list);
+        }
+
+        let for_text = udf
+            .return_type(&[DataType::Utf8])
+            .expect("a text has a return type");
+        let column = ColumnarValue::Array(Arc::new(StringArray::from(vec!["a", "b"])));
+        let ColumnarValue::Array(embedded) = udf
+            .invoke_with_args(create_scalar_function_args(&udf, column, counting(), 2))
+            .expect("a column is embedded")
+        else {
+            panic!("a column is embedded as one vector per row");
+        };
+        assert_eq!(embedded.data_type(), &for_text);
     }
 }

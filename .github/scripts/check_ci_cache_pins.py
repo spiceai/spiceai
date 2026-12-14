@@ -105,6 +105,20 @@ def main() -> int:
                 f"{pdfium['tag']} (the asset's digest on the release page)."
             )
 
+    # test/object_store_occ/ci_store.sh reads these on the macOS WAL E2E job.
+    stores = pins["wal-e2e-stores"]
+    for name in ("go", "rustfs"):
+        pin = stores.get(name)
+        if pin is None:
+            errors.append(f"wal-e2e-stores.{name} is missing; ci_store.sh downloads it on macOS.")
+            continue
+        if not re.fullmatch(r"\d+\.\d+\.\d+", pin.get("version", "")):
+            errors.append(f"wal-e2e-stores.{name}.version '{pin.get('version')}' is not a release version.")
+        if "{version}" not in pin.get("url", ""):
+            errors.append(f"wal-e2e-stores.{name}.url must contain {{version}}.")
+        if not SHA256.fullmatch(pin.get("sha256", "")):
+            errors.append(f"wal-e2e-stores.{name}.sha256 is not a lowercase hex SHA-256.")
+
     for error in errors:
         print(f"::error file={PINS_PATH.relative_to(ROOT)}::{error}")
     if not errors:

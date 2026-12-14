@@ -29,6 +29,7 @@ use arrow::compute::{SortOptions, sort_to_indices, take};
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
+use data_components::flightsql::auth::FlightSqlAuth;
 use data_components::flightsql::{EndpointLocationGuard, FlightSqlClient};
 use datafusion::catalog::Session;
 use datafusion::common::Result as DataFusionResult;
@@ -201,6 +202,7 @@ impl FederatedTaskHistoryTable {
             cookie_store,
             table_ref,
             EndpointLocationGuard::default(),
+            Arc::new(FlightSqlAuth::none()),
         )
         .try_collect()
         .await

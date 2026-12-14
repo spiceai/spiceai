@@ -25,6 +25,24 @@ pub use util::{
     DATAFUSION_BUG_REPORT_MESSAGE, format_datafusion_error, sanitize_datafusion_error_message,
 };
 
+/// A scan captured a column whose values cannot safely be presented with the
+/// schema bound by its caller. The origin identifies that exact provider instance.
+#[derive(Debug, snafu::Snafu)]
+#[snafu(display(
+    "Column '{column}' of table '{table}' changed from {old_type} (nullable: {old_nullable}) to {new_type} (nullable: {new_nullable}) during query planning. Plan the query again with the current schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+))]
+pub struct ScanSchemaChanged {
+    pub table: String,
+    pub column: String,
+    pub old_type: arrow_schema::DataType,
+    pub new_type: arrow_schema::DataType,
+    pub old_nullable: bool,
+    pub new_nullable: bool,
+    pub planned: arrow_schema::SchemaRef,
+    pub captured: arrow_schema::SchemaRef,
+    pub origin: Option<std::sync::Weak<dyn datafusion::catalog::TableProvider>>,
+}
+
 #[derive(Debug)]
 pub enum SpiceExternalError {
     AccelerationNotReady {

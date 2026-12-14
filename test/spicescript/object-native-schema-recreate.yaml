@@ -1,5 +1,5 @@
 name: object-native-schema-recreate
-duration: 35s
+duration: 20s
 description: >
   Two instances share one object-native state location and one Postgres
   source, under full refresh. The source changes a column's type in a way no

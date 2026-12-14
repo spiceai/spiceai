@@ -1,0 +1,77 @@
+name: ai-functions-subquery
+duration: 3s
+description: >
+  A required constant of an AI function (the labels of `ai_classify`, the
+  condition of `ai_if`) can be an uncorrelated scalar subquery: Spice computes
+  it once and sends its value to the model, and a labels subquery that returns
+  one label per row is collected into one list. A correlated subquery, which
+  can change from row to row, is refused before any model call. A mock server
+  stands in for the chat model that answers the decisions.
+
+sources:
+  api: { kind: mock-http }
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: ai-functions-subquery
+  datasets:
+    - from: 'file:${sources.lake.path}/reviews.json'
+      name: reviews
+      params: { file_format: json, json_format: array }
+    - from: 'file:${sources.lake.path}/labels.json'
+      name: labels
+      params: { file_format: json, json_format: array }
+    - from: 'file:${sources.lake.path}/conditions.json'
+      name: conditions
+      params: { file_format: json, json_format: array }
+  models:
+    - from: openai:gpt-4o-mini
+      name: m
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test }
+
+steps:
+  - source-exec:
+      lake: |
+        reviews.json: |
+          [{"id": 1, "text": "Great product, works as described."}]
+        labels.json: |
+          [{"label": "positive"}, {"label": "negative"}, {"label": "neutral"}]
+        conditions.json: |
+          [{"id": 1, "cond": "Is the review happy?"}]
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"{\"answers\": {\"q\": {\"positive\": 0.9, \"negative\": 0.1}}}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - start: {}
+
+  # Labels from a subquery, one label per row, collected into one list.
+  - query: SELECT id, ai_classify(text, (SELECT array_agg(label ORDER BY label) FROM labels WHERE label <> 'neutral'), model => 'm') AS label FROM reviews
+    expect: { rows: [['1', positive]] }
+  # Spice accepts only an answer over exactly the labels it sent, and the answer names
+  # `positive` and `negative`, so both labels from the subquery reached the model. With all three
+  # labels from the subquery, the same answer lacks `neutral` and is refused, so the check is not
+  # vacuous.
+  - query: SELECT id, ai_classify(text, (SELECT array_agg(label) FROM labels), model => 'm') AS label FROM reviews
+    expect-error: "neutral"
+
+  # A condition from a subquery.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"{\"answers\": {\"q\": 0.9}}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - query: SELECT id, ai_if(text, (SELECT cond FROM conditions WHERE id = 1), model => 'm') AS happy FROM reviews
+    expect: { rows: [['1', 'true']] }
+  - source-query: { api: count /v1/chat/completions }
+    expect: { rows: [['9']] }
+
+  # A correlated subquery can change from row to row: refused while planning, before any model call.
+  - query: SELECT id, ai_if(text, (SELECT max(c.cond) FROM conditions c WHERE c.id = r.id), model => 'm') AS happy FROM reviews r
+    expect-error: 'must have one value for the whole query'
+  - source-query: { api: count /v1/chat/completions }
+    expect: { rows: [['9']] }

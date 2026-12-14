@@ -188,7 +188,10 @@ impl Source for Postgres {
             }
             (!buffer.is_empty()).then_some(Ok(buffer.into_bytes()))
         });
-        let copy = format!("COPY {table} ({}) FROM STDIN", columns.join(", "));
+        let copy = format!(
+            "COPY {table} ({}) FROM STDIN",
+            crate::generate::Dialect::Postgres.quote_all(columns)
+        );
         self.container
             .exec_with_input(&psql_command(namespace, &["-c", &copy]), &mut chunks)
             .await

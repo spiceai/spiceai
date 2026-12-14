@@ -351,16 +351,18 @@ impl ClientDriver {
 
     /// Renew the identity against the cloud `/renew` endpoint with a fresh
     /// keypair (every renewal rotates the keypair) and persist the rotated
-    /// identity.
+    /// identity. The fresh encryption key is of the same suite as the one it
+    /// replaces: moving an identity between suites is never a side effect of
+    /// renewing it.
     async fn renew_once(&mut self, client: &EnrollClient) -> Result<(), enroll::Error> {
         let Some(current) = self.identity.clone() else {
             return Ok(());
         };
-        let material = IdentityStore::generate_enrollment().map_err(|source| {
-            enroll::Error::ProofOfPossession {
+        let material = IdentityStore::generate_enrollment_for(current.encryption_suite()).map_err(
+            |source| enroll::Error::ProofOfPossession {
                 reason: format!("failed to generate renewal key material: {source}"),
-            }
-        })?;
+            },
+        )?;
         let expected_identifier = current.identifier.clone();
         let outcome = client.renew(&current, &material).await?;
 
@@ -605,11 +607,14 @@ impl ClientDriver {
         // and lose every other command with it.
         let session_key = match cloud_connect_crypto::EncryptionKeypair::generate() {
             Ok(keypair) => {
+                // The ids come from the key, so an announcement can never name
+                // a suite other than the one its key belongs to.
+                let suite = keypair.suite();
                 let announcement = proto::SecretsKey {
                     key_id: keypair.key_id().to_string(),
-                    kem_id: cloud_connect_crypto::KEM_ID,
-                    kdf_id: cloud_connect_crypto::KDF_ID,
-                    aead_id: cloud_connect_crypto::AEAD_ID,
+                    kem_id: suite.kem_id(),
+                    kdf_id: suite.kdf_id(),
+                    aead_id: suite.aead_id(),
                     public_key: keypair.public_key().to_vec(),
                 };
                 if tx
@@ -2163,6 +2168,154 @@ mod tests {
             "a bad renewal response must not change the durable identity"
         );
         server.abort();
+    }
+
+    /// A renewal rotates the encryption key, and the replacement must be of the
+    /// same suite as the key it replaces. Otherwise an identity that holds an
+    /// X-Wing key, restored or left by a build that enrolls them, would move
+    /// back to X25519 at its next renewal without anyone asking for it.
+    #[tokio::test]
+    async fn a_renewal_keeps_the_suite_of_the_encryption_key_it_replaces() {
+        use cloud_connect_crypto::Suite;
+
+        for (current, expected) in [
+            (Some(Suite::X25519), Suite::X25519),
+            (Some(Suite::XWing), Suite::XWing),
+            // An identity from before encrypted secret delivery has no key yet
+            // and gains an X25519 one, as a fresh enrollment does.
+            (None, Suite::X25519),
+        ] {
+            assert_eq!(
+                suite_a_renewal_submits(current).await,
+                expected,
+                "renewing an identity whose encryption key is {current:?}"
+            );
+        }
+    }
+
+    /// Runs one renewal of an identity whose encryption key is of `current`
+    /// (or that has none) and returns the suite of the encryption public key
+    /// the renew request carried. The server answers with a leaf for another
+    /// key, so the renewal is refused after the request has been sent.
+    async fn suite_a_renewal_submits(
+        current: Option<cloud_connect_crypto::Suite>,
+    ) -> cloud_connect_crypto::Suite {
+        let submitted: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+        let unrelated_key = rcgen::KeyPair::generate().expect("generate unrelated response key");
+        let unrelated_certificate = Arc::new(
+            rcgen::CertificateParams::new(Vec::<String>::new())
+                .expect("build unrelated response certificate")
+                .self_signed(&unrelated_key)
+                .expect("sign unrelated response certificate")
+                .pem(),
+        );
+        let recorder = Arc::clone(&submitted);
+        let app = axum::Router::new().route(
+            "/v1/cloud-connect/renew",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let certificate = Arc::clone(&unrelated_certificate);
+                let recorder = Arc::clone(&recorder);
+                async move {
+                    *recorder.lock().expect("record the renew request") = body
+                        .get("enc_pubkey_pem")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
+                    axum::Json(serde_json::json!({
+                        "identity_cert_pem": certificate.as_str(),
+                        "not_after": (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339(),
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind renewal server");
+        let address = listener.local_addr().expect("renewal server address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve the renewal response");
+        });
+
+        let dir = tempfile::tempdir().expect("create identity directory");
+        let identity_path = dir.path().join("identity.json");
+        let current_key = rcgen::KeyPair::generate().expect("generate current identity key");
+        let (enc_private_key_pem, enc_public_key_pem) = match current {
+            Some(suite) => {
+                let keypair = cloud_connect_crypto::EncryptionKeypair::generate_for(suite)
+                    .expect("generate the current encryption key");
+                (
+                    keypair.to_pkcs8_pem().to_string(),
+                    keypair.public_key_spki_pem(),
+                )
+            }
+            None => (String::new(), String::new()),
+        };
+        let mut identity = Identity {
+            identifier: "inst_renew_suite".to_string(),
+            identity_cert_pem: rcgen::CertificateParams::new(Vec::<String>::new())
+                .expect("build current identity certificate")
+                .self_signed(&current_key)
+                .expect("sign current identity certificate")
+                .pem(),
+            private_key_pem: current_key.serialize_pem(),
+            public_key_pem: current_key.public_key_pem(),
+            ca_bundle_pem: String::new(),
+            gateway_addr: "gateway.test:443".to_string(),
+            not_after_unix: Some(now_unix().saturating_add(60)),
+            enc_private_key_pem,
+            enc_public_key_pem,
+            enc_previous_private_key_pem: String::new(),
+            cache_key_b64: String::new(),
+            app_id: None,
+            org_name: None,
+            app_name: None,
+            monitor_url: None,
+            new_project_url: None,
+            control_plane_endpoint: None,
+        };
+        identity.ensure_cache_key();
+        IdentityStore::store(&identity_path, &identity).expect("store current identity");
+        let config = CloudConnectConfig {
+            enroll_endpoint: format!("http://{address}"),
+            gateway_endpoint: None,
+            ca_cert_pem: None,
+            insecure: true,
+            identity_path,
+            config_dir: dir.path().to_path_buf(),
+            instance_region: None,
+            runtime_version: "v0-test".to_string(),
+            heartbeat_interval: Duration::from_secs(30),
+            telemetry_interval: Duration::from_mins(1),
+            metrics_interval: Duration::from_secs(30),
+            renewal_lead: Duration::from_hours(12),
+            query_deadline: Duration::from_mins(1),
+        };
+        let enroll_client =
+            EnrollClient::new_allowing_http_for_test(&config).expect("renewal client");
+        let runtime: Arc<dyn RuntimeHandle> = Arc::new(crate::handlers::NoopRuntimeHandle);
+        let mut driver = ClientDriver::new(
+            config,
+            runtime,
+            crate::shutdown::Shutdown::new(),
+            Some(identity),
+            None,
+        );
+
+        driver
+            .renew_once(&enroll_client)
+            .await
+            .expect_err("a renewed leaf for another key must be rejected");
+        server.abort();
+
+        let submitted = submitted
+            .lock()
+            .expect("read the recorded renew request")
+            .clone()
+            .expect("the renew request carried an encryption public key");
+        cloud_connect_crypto::RecipientKey::from_spki_pem(&submitted)
+            .expect("the submitted encryption public key is an SPKI the crate reads")
+            .suite()
     }
 
     #[tokio::test]

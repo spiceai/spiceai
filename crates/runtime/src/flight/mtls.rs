@@ -36,7 +36,7 @@ limitations under the License.
 //!
 //! Unlike the HTTP path — which intercepts the rustls handshake at
 //! accept-time and pre-computes per-connection identities (see
-//! [`crate::http::mtls`]) — the Flight path receives the peer chain
+//! `runtime_http::mtls`) — the Flight path receives the peer chain
 //! per-request via tonic's extension mechanism. The leaf cert is
 //! re-parsed and re-hashed on every RPC. This is a deliberate
 //! trade-off: the call sites are cheap (one X.509 parse, one

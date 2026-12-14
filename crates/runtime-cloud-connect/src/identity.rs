@@ -148,7 +148,8 @@ pub struct Identity {
     /// "expires at the epoch" stay distinguishable.
     #[serde(default, deserialize_with = "deserialize_not_after")]
     pub not_after_unix: Option<u64>,
-    /// PEM-encoded PKCS#8 X25519 encryption private key. The control plane
+    /// PEM-encoded PKCS#8 encryption private key, of either suite
+    /// `cloud-connect-crypto` supports. The control plane
     /// HPKE-seals secret payloads to the matching public key; this key
     /// unseals them. Kept local (never sent). Rotated alongside the
     /// identity keypair on every renewal so the cloud can begin sealing
@@ -158,7 +159,7 @@ pub struct Identity {
     /// identity files written before this field existed still load.
     #[serde(default)]
     pub enc_private_key_pem: String,
-    /// PEM-encoded SPKI (RFC 8410) X25519 encryption public key, as sent
+    /// PEM-encoded SPKI encryption public key, as sent
     /// to the cloud in the enroll and renew requests (`enc_pubkey_pem`).
     /// Defaulted so older identity files still load.
     #[serde(default)]
@@ -425,7 +426,7 @@ impl Identity {
                     &self.enc_private_key_pem,
                 ) else {
                     return Some(
-                        "the secret-delivery private key is not valid X25519 key material",
+                        "the secret-delivery private key is not a valid encryption private key",
                     );
                 };
                 let Ok(public_key) = pem::parse(&self.enc_public_key_pem) else {
@@ -548,6 +549,28 @@ impl Identity {
         Ok(cloud_connect_crypto::EncryptionKeyring::new(
             current, previous,
         ))
+    }
+
+    /// The suite of the current encryption key. A renewal generates the
+    /// replacement in this suite.
+    ///
+    /// Read from the private key, which is the key this identity holds and
+    /// opens payloads with, so a public key that does not match it cannot
+    /// choose the suite. Only the key's algorithm identifier is read; the key
+    /// itself is never loaded or expanded here. An identity can reach a renewal without the check that
+    /// binds the two: one adopted from disk because another process published a
+    /// newer generation is not re-validated. Only when the private key is
+    /// missing or unreadable does the public key decide, and only when neither
+    /// can be read is the suite X25519, which is what a fresh enrollment gives
+    /// an identity that has no encryption key yet.
+    #[must_use]
+    pub fn encryption_suite(&self) -> cloud_connect_crypto::Suite {
+        cloud_connect_crypto::EncryptionKeypair::suite_of_pkcs8_pem(&self.enc_private_key_pem)
+            .or_else(|_| {
+                cloud_connect_crypto::RecipientKey::from_spki_pem(&self.enc_public_key_pem)
+                    .map(|key| key.suite())
+            })
+            .unwrap_or(cloud_connect_crypto::Suite::X25519)
     }
 
     /// Rotate the encryption key: `next` becomes current and the outgoing
@@ -1693,18 +1716,18 @@ impl IdentityStore {
 
     /// Generate fresh enrollment material: an ECDSA P-256 identity keypair
     /// with a PKCS#10 CSR for it, plus an X25519 encryption keypair, all
-    /// PEM-encoded. Called before the cloud enroll request — and again
-    /// before every renewal, since each renewal rotates both the identity
-    /// keypair and the encryption keypair — so the client proves possession
-    /// of its identity key (the CSR self-signature) before the cloud CA
-    /// issues the leaf certificate. The fresh X25519 keypair is sent to
-    /// the cloud on renew so it can begin sealing secrets to the new key.
+    /// PEM-encoded. Called before the cloud enroll request, so the client
+    /// proves possession of its identity key (the CSR self-signature) before
+    /// the cloud CA issues the leaf certificate. Every renewal rotates both
+    /// keypairs too, through [`IdentityStore::generate_enrollment_for`], and
+    /// sends the fresh encryption public key so the cloud can begin sealing
+    /// secrets to it.
     ///
     /// The CSR carries a stable common name and a `clientAuth` extended
     /// key usage so the issued leaf is directly usable as an mTLS client
     /// certificate. The encryption public key is sent at enroll and at
-    /// renewal (`enc_pubkey_pem`, RFC 8410 SPKI) for the cloud to HPKE-seal
-    /// secret payloads to.
+    /// renewal (`enc_pubkey_pem`, SPKI) for the cloud to HPKE-seal secret
+    /// payloads to.
     ///
     /// # Errors
     ///
@@ -1712,6 +1735,20 @@ impl IdentityStore {
     /// serialization fails, or [`Error::EncKeyGeneration`] if the
     /// encryption keypair cannot be generated or encoded.
     pub fn generate_enrollment() -> Result<EnrollmentMaterial> {
+        Self::generate_enrollment_for(cloud_connect_crypto::Suite::X25519)
+    }
+
+    /// [`IdentityStore::generate_enrollment`] with an encryption keypair of
+    /// `suite`. A renewal passes the suite of the key it replaces
+    /// ([`Identity::encryption_suite`]), so renewing never changes an
+    /// identity's suite.
+    ///
+    /// # Errors
+    ///
+    /// As [`IdentityStore::generate_enrollment`].
+    pub fn generate_enrollment_for(
+        suite: cloud_connect_crypto::Suite,
+    ) -> Result<EnrollmentMaterial> {
         let key_pair = KeyPair::generate().context(EnrollmentSnafu)?;
         let private_key_pem = key_pair.serialize_pem();
         let public_key_pem = key_pair.public_key_pem();
@@ -1729,7 +1766,7 @@ impl IdentityStore {
             .context(EnrollmentSnafu)?;
         let csr_pem = csr.pem().context(EnrollmentSnafu)?;
 
-        let (enc_private_key_pem, enc_public_key_pem) = generate_enc_keypair_pem()?;
+        let (enc_private_key_pem, enc_public_key_pem) = generate_enc_keypair_pem(suite)?;
 
         Ok(EnrollmentMaterial {
             private_key_pem,
@@ -1741,18 +1778,19 @@ impl IdentityStore {
     }
 }
 
-/// Generate an X25519 encryption keypair, returning `(private PKCS#8 PEM,
-/// public SPKI PEM)` — the RFC 8410 encodings the cloud expects in
-/// `enc_pubkey_pem` and that later unseal HPKE payloads locally. Delegates
+/// Generate an encryption keypair of `suite`, returning `(private PKCS#8 PEM,
+/// public SPKI PEM)` — the encodings the cloud expects in `enc_pubkey_pem`
+/// and that later unseal HPKE payloads locally. Delegates
 /// to `cloud-connect-crypto`, the single source of the sealed-secret wire
 /// crypto, so the keypair enrolled here is byte-compatible with the suite
 /// the cloud seals against.
-fn generate_enc_keypair_pem() -> Result<(String, String)> {
-    let keypair = cloud_connect_crypto::EncryptionKeypair::generate().map_err(|source| {
-        Error::EncKeyGeneration {
-            reason: source.to_string(),
-        }
-    })?;
+fn generate_enc_keypair_pem(suite: cloud_connect_crypto::Suite) -> Result<(String, String)> {
+    let keypair =
+        cloud_connect_crypto::EncryptionKeypair::generate_for(suite).map_err(|source| {
+            Error::EncKeyGeneration {
+                reason: source.to_string(),
+            }
+        })?;
     Ok((
         keypair.to_pkcs8_pem().to_string(),
         keypair.public_key_spki_pem(),
@@ -1769,12 +1807,12 @@ pub struct EnrollmentMaterial {
     pub private_key_pem: String,
     pub public_key_pem: String,
     pub csr_pem: String,
-    /// X25519 encryption private key (PKCS#8 PEM); persisted into the
+    /// Encryption private key (PKCS#8 PEM); persisted into the
     /// [`Identity`] at enroll and on each renewal alongside the rotated
     /// identity keypair.
     pub enc_private_key_pem: String,
-    /// X25519 encryption public key (RFC 8410 SPKI PEM); sent as the
-    /// enroll request's `enc_pubkey_pem`.
+    /// Encryption public key (SPKI PEM); sent as the enroll or renew
+    /// request's `enc_pubkey_pem`.
     pub enc_public_key_pem: String,
 }
 
@@ -1807,7 +1845,7 @@ impl EnrollmentMaterial {
         let Ok(enc_keypair) =
             cloud_connect_crypto::EncryptionKeypair::from_pkcs8_pem(&self.enc_private_key_pem)
         else {
-            return Some("the secret-delivery private key is not valid X25519 key material");
+            return Some("the secret-delivery private key is not a valid encryption private key");
         };
         let Ok(enc_public_key) = pem::parse(&self.enc_public_key_pem) else {
             return Some("the secret-delivery public key is not valid PEM");
@@ -4006,6 +4044,139 @@ mod tests {
             mat.csr_pem.contains("CERTIFICATE REQUEST"),
             "CSR must be a PKCS#10 PEM, got: {}",
             mat.csr_pem.lines().next().unwrap_or_default()
+        );
+    }
+
+    #[test]
+    fn enrollment_material_is_x25519_unless_another_suite_is_asked_for() {
+        use cloud_connect_crypto::{EncryptionKeypair, RecipientKey, Suite};
+
+        let suite_of = |material: &EnrollmentMaterial| {
+            RecipientKey::from_spki_pem(&material.enc_public_key_pem)
+                .expect("read the enrollment public key")
+                .suite()
+        };
+        assert_eq!(
+            suite_of(&IdentityStore::generate_enrollment().expect("generate")),
+            Suite::X25519
+        );
+        for suite in Suite::ALL {
+            let material = IdentityStore::generate_enrollment_for(suite).expect("generate");
+            assert_eq!(suite_of(&material), suite);
+            let keypair = EncryptionKeypair::from_pkcs8_pem(&material.enc_private_key_pem)
+                .expect("read the enrollment private key");
+            assert_eq!(keypair.suite(), suite);
+            assert_eq!(keypair.public_key_spki_pem(), material.enc_public_key_pem);
+        }
+    }
+
+    /// The suite follows the private key, the key the identity holds, even when
+    /// the public key beside it disagrees; the public key decides only when the
+    /// private key cannot be read, and X25519 only when neither can.
+    #[test]
+    fn the_encryption_suite_follows_the_private_key() {
+        use cloud_connect_crypto::{EncryptionKeypair, Suite};
+
+        let x25519 = EncryptionKeypair::generate_for(Suite::X25519).expect("X25519 key");
+        let xwing = EncryptionKeypair::generate_for(Suite::XWing).expect("X-Wing key");
+        let with_keys = |private_pem: &str, public_pem: &str| {
+            let mut identity = sample_identity();
+            identity.enc_private_key_pem = private_pem.to_string();
+            identity.enc_public_key_pem = public_pem.to_string();
+            identity.encryption_suite()
+        };
+        let x25519_private = x25519.to_pkcs8_pem().to_string();
+        let xwing_private = xwing.to_pkcs8_pem().to_string();
+
+        assert_eq!(
+            with_keys(&xwing_private, &x25519.public_key_spki_pem()),
+            Suite::XWing
+        );
+        assert_eq!(
+            with_keys(&x25519_private, &xwing.public_key_spki_pem()),
+            Suite::X25519
+        );
+        assert_eq!(
+            with_keys("not a key", &xwing.public_key_spki_pem()),
+            Suite::XWing
+        );
+        assert_eq!(with_keys(&xwing_private, "not a key"), Suite::XWing);
+        assert_eq!(with_keys("", ""), Suite::X25519);
+        assert_eq!(with_keys("not a key", "not a key"), Suite::X25519);
+    }
+
+    /// Reading an identity's encryption suite loads no key, whether it reads
+    /// the private key or falls back to the public one: a renewal only needs
+    /// the kind, and loading the key would leave on the stack what
+    /// `cloud-connect-crypto`'s README says loading leaves there. Loading the
+    /// key, the control, is counted.
+    #[test]
+    fn reading_the_encryption_suite_loads_no_key() {
+        use cloud_connect_crypto::{EncryptionKeypair, Suite};
+
+        let loaded = EncryptionKeypair::private_keys_constructed_on_this_thread;
+        for suite in Suite::ALL {
+            let keypair = EncryptionKeypair::generate_for(suite).expect("keygen");
+            let mut identity = sample_identity();
+            identity.enc_private_key_pem = keypair.to_pkcs8_pem().to_string();
+            identity.enc_public_key_pem = keypair.public_key_spki_pem();
+            let mut public_only = sample_identity();
+            public_only.enc_private_key_pem = "not a key".to_string();
+            public_only.enc_public_key_pem = keypair.public_key_spki_pem();
+
+            let before = loaded();
+            assert_eq!(identity.encryption_suite(), suite);
+            assert_eq!(public_only.encryption_suite(), suite);
+            assert_eq!(
+                loaded(),
+                before,
+                "{suite:?}: reading the suite loaded a key"
+            );
+
+            let reloaded = EncryptionKeypair::from_pkcs8_pem(&identity.enc_private_key_pem)
+                .expect("the key loads");
+            assert_eq!(reloaded.suite(), suite);
+            assert_eq!(loaded(), before + 1, "{suite:?}: a load is counted");
+        }
+    }
+
+    /// An identity whose encryption key is X-Wing passes the reconnectability
+    /// check, rotates into another X-Wing key, and keeps the outgoing key so a
+    /// payload sealed before the rotation still opens.
+    #[test]
+    fn an_xwing_identity_reconnects_and_rotates_within_its_suite() {
+        use cloud_connect_crypto::{EncryptionKeypair, SealLayer, Suite};
+
+        let first = EncryptionKeypair::generate_for(Suite::XWing).expect("generate an X-Wing key");
+        let mut identity = sample_identity();
+        identity.enc_private_key_pem = first.to_pkcs8_pem().to_string();
+        identity.enc_public_key_pem = first.public_key_spki_pem();
+        assert_eq!(identity.reconnect_validation_error(), None);
+        assert_eq!(identity.encryption_suite(), Suite::XWing);
+
+        let sealed_before = first
+            .recipient()
+            .seal(SealLayer::Inner, b"sealed before the rotation", b"aad")
+            .expect("seal to the first key");
+
+        let material = IdentityStore::generate_enrollment_for(identity.encryption_suite())
+            .expect("generate renewal material");
+        identity.rotate_encryption_key(material.enc_private_key_pem, material.enc_public_key_pem);
+        assert_eq!(identity.reconnect_validation_error(), None);
+        assert_eq!(identity.encryption_suite(), Suite::XWing);
+
+        let keyring = identity.encryption_keyring().expect("build the keyring");
+        assert_eq!(keyring.current().suite(), Suite::XWing);
+        assert_ne!(keyring.current_key_id(), first.key_id());
+        let retained = keyring
+            .select(first.key_id())
+            .expect("the outgoing key is retained for one rotation");
+        assert_eq!(
+            retained
+                .open(&sealed_before.enc, &sealed_before.ciphertext, b"aad")
+                .expect("a payload sealed before the rotation opens")
+                .as_slice(),
+            b"sealed before the rotation"
         );
     }
 

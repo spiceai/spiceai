@@ -852,7 +852,7 @@ impl ReciprocalRankFusion {
         if let Some(joined) = maybe_joined {
             tracing::trace!("{RRF_UDF_NAME} made reranked & fused DF for: {args:?}");
             let mut agg_cols =
-                vec![sum(col(RRF_FUSED_SCORE_COLUMN_NAME)).alias(RRF_FUSED_SCORE_COLUMN_NAME)];
+                vec![sum(ident(RRF_FUSED_SCORE_COLUMN_NAME)).alias(RRF_FUSED_SCORE_COLUMN_NAME)];
 
             // The first column is the score_expr, which gets special treatment above.
             // These are unaliased, because they get flattened by coalesce() in the first select.
@@ -866,7 +866,7 @@ impl ReciprocalRankFusion {
                     Some(
                         first_value(
                             ident(&cname),
-                            vec![col(RRF_FUSED_SCORE_COLUMN_NAME).sort(false, false)],
+                            vec![ident(RRF_FUSED_SCORE_COLUMN_NAME).sort(false, false)],
                         )
                         .alias(&cname),
                     )
@@ -877,7 +877,7 @@ impl ReciprocalRankFusion {
                 .select(columns)?
                 .aggregate(vec![join_key], agg_cols)?
                 .drop_columns(&[RRF_ROW_ID_COLUMN_NAME])?
-                .sort(vec![col(RRF_FUSED_SCORE_COLUMN_NAME).sort(false, false)])?;
+                .sort(vec![ident(RRF_FUSED_SCORE_COLUMN_NAME).sort(false, false)])?;
 
             // Apply the RRF-level limit so `FROM rrf(..., limit => N)` alone is
             // sufficient — users don't have to add an outer LIMIT clause.
@@ -1047,7 +1047,7 @@ impl ReciprocalRankFusion {
 
         Ok((
             prepared_dfs,
-            join_key.unwrap_or(col(RRF_ROW_ID_COLUMN_NAME)),
+            join_key.unwrap_or(ident(RRF_ROW_ID_COLUMN_NAME)),
         ))
     }
 
@@ -1233,6 +1233,26 @@ impl ScalarUDFImpl for ReciprocalRankFusion {
 }
 
 impl TableFunctionImpl for ReciprocalRankFusion {
+    /// Runs the fusion once for each row of a `LATERAL` input whose options read its
+    /// columns. The nested search calls take literal arguments only: `DataFusion` evaluates
+    /// an input-dependent argument for each row, and a search call is not an expression it
+    /// can evaluate.
+    fn bind_with_input(
+        &self,
+        args: datafusion::catalog::TableFunctionArgs,
+        input: &datafusion::common::DFSchema,
+    ) -> datafusion::common::Result<
+        Option<datafusion::physical_plan::table_function::TableFunctionBinding>,
+    > {
+        runtime_datafusion_udfs::lateral::bind_per_row(
+            RRF_UDF_NAME,
+            Arc::new(ReciprocalRankFusion::from_ctx(&self.session_context)),
+            &args,
+            input,
+            runtime_datafusion_udfs::lateral::NullRows::Skip,
+        )
+    }
+
     fn call(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
         let rrf_args = Arc::new(ReciprocalRankFusionArgs::from_udtf_exprs(args)?);
         let serializable_args = rrf_args.to_serializable()?;
