@@ -1,4 +1,30 @@
 {
+  "flight-sql-schema-metadata": [
+    {
+      "run": "flight-sql-schema-metadata",
+      "who": "cayenne",
+      "key": "query: SELECT id, s FROM t",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"s\", data_type: Utf8, metadata: {\"source_type\":\"text\"} }], metadata: {\"spice.accelerat",
+      "group": "sql-protocols"
+    },
+    {
+      "run": "flight-sql-schema-metadata",
+      "who": "cayenne",
+      "key": "query: SELECT id, s FROM t_view",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"s\", data_type: LargeUtf8 }], metadata: {\"spice.accelerator\":\"cayenne\",\"spice.inferred_primary_key\":\"[\\\"id\\\"]\",\"spice.inferred_sort_colu",
+      "group": "sql-protocols"
+    },
+    {
+      "run": "flight-sql-schema-metadata",
+      "who": "federated",
+      "key": "query: SELECT id, s FROM t_view",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"s\", data_type: LargeUtf8 }], metadata: {\"spice.inferred_primary_key\":\"[\\\"id\\\"]\",\"spice.inferred_sort_columns\":\"[{\\\"column\\\":\\\"id\\\",\\\"de",
+      "group": "sql-protocols"
+    }
+  ],
   "operator-values": [
     {
       "run": "sql-operator-values-known",

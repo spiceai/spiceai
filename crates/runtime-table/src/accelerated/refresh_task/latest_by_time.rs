@@ -62,7 +62,7 @@ fn spill_path(file: &Spill) -> Result<&std::path::Path, DataFusionError> {
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::prelude::{SessionConfig, SessionContext, col};
+use datafusion::prelude::{SessionConfig, SessionContext, ident};
 use futures::TryStreamExt;
 use runtime_acceleration::dataupdate::StreamingDataUpdate;
 use runtime_component::dataset::TimeFormat;
@@ -517,9 +517,9 @@ impl LatestByTime {
             .await
             .map_err(|e| spill_failed(&e))?
             .sort(vec![
-                col(KEY_HI).sort(true, false),
-                col(KEY_LO).sort(true, false),
-                col(SEQ).sort(true, false),
+                ident(KEY_HI).sort(true, false),
+                ident(KEY_LO).sort(true, false),
+                ident(SEQ).sort(true, false),
             ])?
             .execute_stream()
             .await

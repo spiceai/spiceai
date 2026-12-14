@@ -92,7 +92,7 @@ where
         })
         .collect::<crate::accelerated::Result<Vec<_>>>()?;
 
-    Ok(col(primary_key).in_list(values, false))
+    Ok(datafusion::logical_expr::ident(primary_key).in_list(values, false))
 }
 
 #[cfg(test)]
@@ -263,8 +263,8 @@ mod tests {
             assert_eq!(conditions.len(), 2, "Expected 2 AND conditions");
 
             // Verify we have conditions for both pk and sk
-            let has_pk = conditions.iter().any(|e| is_column_eq(e, "pk"));
-            let has_sk = conditions.iter().any(|e| is_column_eq(e, "sk"));
+            let has_pk = conditions.iter().any(|e| is_column_eq(e, "PK"));
+            let has_sk = conditions.iter().any(|e| is_column_eq(e, "SK"));
             assert!(has_pk, "Expected condition for pk");
             assert!(has_sk, "Expected condition for sk");
         } else {
@@ -432,13 +432,13 @@ mod tests {
                 && let Expr::Column(col) = binary.left.as_ref()
             {
                 match col.name.as_str() {
-                    "pk" => {
+                    "PK" => {
                         if let Expr::Literal(ScalarValue::Int64(Some(v)), _) = binary.right.as_ref()
                         {
                             pk_value = Some(*v);
                         }
                     }
-                    "sk" => {
+                    "SK" => {
                         if let Expr::Literal(ScalarValue::Utf8(Some(v)), _) = binary.right.as_ref()
                         {
                             sk_value = Some(v.clone());

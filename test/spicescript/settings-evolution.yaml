@@ -80,8 +80,19 @@ steps:
   - query: SELECT city, count(*), sum(fare) FROM trips WHERE city IN ('city 2', 'city 9') GROUP BY city
     eventually: 30s
 
+  # zstd for maintenance writes and delta level 5 for change writes: neither
+  # may write an encoding the file format does not permit. A full refresh right
+  # after the restart takes the overwrite path under zstd.
   - restart:
-      patch: { datasets: { trips: { acceleration: { params: { cayenne_compression_strategy: zstd, cayenne_delta_encoding: auto } } } } }
+      patch: { datasets: { trips: { acceleration: { params: { cayenne_compression_strategy: zstd, cayenne_delta_encoding: '5' } } } } }
+  # The SQLite metastore names the settings it applied in place.
+  - assert-log: { contains: ["`cayenne_delta_encoding`: 'auto' -> '5'"] }
+    except: object-native
+  - query: SELECT * FROM trips
+    eventually: 60s
+  - source-exec: { src: "UPDATE trips SET fare = fare + 3 WHERE id % 89 = 3" }
+  - refresh: trips
+    when: { refresh_mode: full }
   - query: SELECT * FROM trips
     eventually: 60s
   - source-exec: { src: "UPDATE trips SET city = 'renamed' WHERE id % 97 = 3; INSERT INTO trips VALUES (10003, 'city 3', 29.99, 'zstd'); DELETE FROM trips WHERE id = 30" }
