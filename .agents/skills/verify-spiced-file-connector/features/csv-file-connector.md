@@ -5,7 +5,7 @@ A CSV file dataset with `has_header` true binds columns by header name. Reorderi
 ## Sub-features
 
 - `csv-reorder` rewrites the same rows with columns swapped and keeps `sum(amount_cents)=300`, `sum(user_id)=30`.
-- `csv-rename` renames `amount_cents` to `amt`. Federated reads return `NULL` for `amount_cents` and one `WARN`. An Arrow refresh fails; status is `Error`; accelerated sums stay `300`/`30`.
+- `csv-rename` renames `amount_cents` to `amt`. Federated reads return `NULL` for `amount_cents` and one `WARN`. An accelerated refresh fails; status is `Error`; accelerated sums stay `300`/`30`.
 - `csv-restore` puts the original header back. Federated sums return; a refresh succeeds; status is `Ready`.
 - `csv-cluster-name-binding` a headered CSV scan serializes as a header-projection node, not a positional `CsvScan`. After the plan is decoded, a reordered header still returns `sum(amount_cents)=300`, `sum(user_id)=30`. Compression (`file_compression_type`) is carried on the node so a gzip/bzip2 scan still decompresses on the executor. Listed `ETag`/`version` travel as `repeated FileGeneration` because DataFusion's `PartitionedFile` proto drops them; older nodes without the field decode with no pin.
 - `csv-generation-pin` the header `get_range` and the inner `CsvOpener` `get` are pinned to the listed generation. When an `ETag` is present, only `If-Match` is sent (`version` stays unset so a versioned S3 GET does not require `s3:GetObjectVersion`). Version is used only when there is no ETag. A mid-scan replacement fails with a precondition that names the CSV and says to retry. Stores that list neither stay two unpinned reads. Proof is `pin_with_etag_does_not_send_version` and `replacing_the_object_between_header_and_data_reads_fails_the_scan`. The cluster codec round-trip asserts the ETag survives.
@@ -36,7 +36,7 @@ Preconditions:
 ## Gotchas
 
 - Do not treat an open port as ready. Wait for `/v1/ready`. A doctor transport failure (`curl` error / HTTP `000`) is unreachable and is refused. HTTP 503 after an expected refresh Error is still HTTP and is accepted.
-- A positional reader (the pre-fix runtime) swaps `300`/`30` after reorder and keeps serving the fourth column as `amount_cents` after rename. Those swapped or stale numbers are the trunk bug, not a pass.
+- A positional reader (the pre-fix runtime) swaps `300`/`30` after reorder and keeps serving the fourth column as `amount_cents` after rename. Those swapped or stale numbers are the bug this check guards against, not a pass.
 - Two datasets share `data/events.csv`. Rewrite the file once; query federated, then refresh accelerated.
 - `POST .../refresh` returns before the refresh finishes. Poll status only after a 2xx POST. A transport error or non-2xx response is a failed refresh, not a reason to poll.
 - After `csv_acc` is `Error`, `/v1/ready` may be `503`. Federated queries still run.

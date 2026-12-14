@@ -15,7 +15,8 @@ mod collect;
 mod format;
 mod reader;
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use object_store::{ObjectStore, ObjectStoreExt, UpdateVersion, path::Path};
@@ -26,7 +27,8 @@ use snafu::Snafu;
 use crate::{Expected, conditional_put, probe_conditional_writes};
 pub use collect::{Collected, Collector, DEFAULT_RETENTION};
 use format::{Batch, Checkpoint, decode_record};
-pub use format::{Group, Head, HeadLogConfig, Record, Spilled, WindowRecord};
+pub use format::{Group, Head, HeadLogConfig, Page, Record, Spilled, WindowRecord};
+use futures::{StreamExt, TryStreamExt};
 pub use reader::{DEFAULT_READ_CONCURRENCY, Opened, Poll, Reader, RecordWithCommit};
 
 /// A protocol, transport, or encoding error. An error never implies rejection.
@@ -156,6 +158,17 @@ pub struct Writer {
     state: HeadState,
     pending: Option<Vec<u8>>,
     checkpoint: Option<u64>,
+    /// Whether the recorded checkpoint lists its root as pages: its floor then
+    /// publishes with [`PAGED_CHECKPOINTS`] in the head's features.
+    checkpoint_paged: bool,
+    /// The digest of the recorded checkpoint's object, which its floor
+    /// publishes with.
+    checkpoint_digest: Vec<u8>,
+    /// The last checkpoint this writer staged. Only it may be recorded, only
+    /// while the floor it was staged on is still the head's (a paged checkpoint
+    /// reuses the floor's pages, and the collector keeps only what the floor
+    /// lists), and only once its upload has landed.
+    staged: Option<Staged>,
     sealing_error: Option<Error>,
     /// The newest batch this writer has created or confirmed, as its first
     /// commit number. Its records can be dropped without another request.
@@ -213,6 +226,9 @@ impl Writer {
             },
             pending: None,
             checkpoint: None,
+            checkpoint_paged: false,
+            checkpoint_digest: Vec::new(),
+            staged: None,
             sealing_error: None,
             sealed: None,
             sealing: None,
@@ -245,6 +261,9 @@ impl Writer {
             state,
             pending: None,
             checkpoint: None,
+            checkpoint_paged: false,
+            checkpoint_digest: Vec::new(),
+            staged: None,
             sealing_error: None,
             sealed: None,
             sealing: None,
@@ -283,10 +302,12 @@ impl Writer {
             if_none_match: self.state.version.e_tag.clone(),
             ..object_store::GetOptions::default()
         };
-        let result = match self
-            .store
-            .get_opts(&self.prefix.clone().join("head"), options)
-            .await
+        let result = match crate::immutable::get_durable_opts(
+            self.store.as_ref(),
+            &self.prefix.clone().join("head"),
+            options,
+        )
+        .await
         {
             Ok(result) => result,
             Err(object_store::Error::NotModified { .. }) => return Ok(None),
@@ -401,6 +422,10 @@ impl Writer {
         if let Some(floor) = self.checkpoint {
             head.floor = floor;
             head.batches.retain(|end| *end > floor);
+            head.floor_checkpoint.clone_from(&self.checkpoint_digest);
+            if self.checkpoint_paged && !head.features.iter().any(|f| f == PAGED_CHECKPOINTS) {
+                head.features.push(PAGED_CHECKPOINTS.into());
+            }
         }
         head.commit = head.commit.checked_add(1).ok_or_else(|| Error::Invalid {
             reason: "commit overflow".into(),
@@ -739,20 +764,93 @@ impl Writer {
     /// # Errors
     /// Returns an error for a non-boundary commit or a pending attempt.
     pub fn stage_checkpoint(
-        &self,
+        &mut self,
         at: u64,
         root: Bytes,
     ) -> Result<impl std::future::Future<Output = Result<()>> + Send + 'static> {
+        let landed = self.note_staged(at, false)?;
+        let staged = self.stage_checkpoint_body(at, landed, move || CheckpointBody::Root(root));
+        Ok(async move { staged.await.map(|_| ()) })
+    }
+
+    /// [`Self::stage_checkpoint`] with the root as the pages `encode` returns,
+    /// encoded on the rayon pool inside the upload so a large state's
+    /// encoding never holds up the commits beside it. The root is the pages'
+    /// concatenation. A page the floor's checkpoint lists is listed again by
+    /// reference; any other is written to `pages/<at>-<blake3 hex>`, so no
+    /// checkpoint relies on an object it did not write or find listed by the
+    /// floor: an object merely found present may be one a [`Collector`] is
+    /// deleting. A page without bytes must be listed by the floor, or the
+    /// upload fails. The floor publishes with [`PAGED_CHECKPOINTS`] in the
+    /// head's features, so a reader that cannot assemble pages refuses the log
+    /// rather than read an empty root. Unlike a whole root, its bytes depend on
+    /// the floor it was staged on: staging it again on another floor, after an
+    /// attempt that landed, fails the upload rather than accept the object the
+    /// store holds, whose pages that floor may not list and a collector may
+    /// delete.
+    /// # Errors
+    /// Returns an error for a non-boundary commit or a pending attempt.
+    pub fn stage_paged_checkpoint(
+        &mut self,
+        at: u64,
+        encode: impl FnOnce() -> Vec<PageOut> + Send + 'static,
+    ) -> Result<impl std::future::Future<Output = Result<CheckpointUpload>> + Send + 'static> {
+        let landed = self.note_staged(at, true)?;
+        Ok(self.stage_checkpoint_body(at, landed, move || CheckpointBody::Pages(encode())))
+    }
+
+    /// Check that a checkpoint at `at` may be staged now, and remember it as
+    /// the one [`Self::record_checkpoint`] may record. Returns where its upload
+    /// leaves the digest of the object that landed.
+    fn note_staged(&mut self, at: u64, paged: bool) -> Result<Arc<OnceLock<Vec<u8>>>> {
         if self.pending.is_some() {
             return invalid("cannot checkpoint with a pending attempt");
         }
         self.ensure_checkpoint_boundary(at)?;
+        // Restaging a commit in the other form would record its floor with the
+        // wrong feature for the checkpoint the store may already hold.
+        if matches!(&self.staged, Some(staged) if staged.at == at && staged.paged != paged) {
+            return invalid("a checkpoint at this commit is already staged in the other form");
+        }
+        let landed = Arc::new(OnceLock::new());
+        self.staged = Some(Staged {
+            at,
+            floor: self.state.head.floor,
+            paged,
+            landed: Arc::clone(&landed),
+        });
+        Ok(landed)
+    }
+
+    fn stage_checkpoint_body(
+        &self,
+        at: u64,
+        landed: Arc<OnceLock<Vec<u8>>>,
+        encode: impl FnOnce() -> CheckpointBody + Send + 'static,
+    ) -> impl std::future::Future<Output = Result<CheckpointUpload>> + Send + 'static {
         let store = Arc::clone(&self.store);
         let prefix = self.prefix.clone();
         let head = self.state.head.clone();
         let attempt_horizon = self.attempt_horizon;
-        Ok(async move {
+        async move {
             let head = &head;
+            let started = std::time::Instant::now();
+            // Encoding is CPU-bound: it runs on the rayon pool, and a panic in
+            // it fails this upload rather than the process.
+            let (send, receive) = tokio::sync::oneshot::channel();
+            rayon::spawn(move || {
+                let _ = send.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    encode,
+                )));
+            });
+            let Ok(Ok(body)) = receive.await else {
+                return invalid("checkpoint encoding panicked");
+            };
+            let mut upload = CheckpointUpload {
+                encode_us: started.elapsed().as_micros(),
+                ..CheckpointUpload::default()
+            };
+            let started = std::time::Instant::now();
             // The time is the store time of the batch that ends at `at`. That batch
             // was copied from a published head, so it was created after every commit
             // up to `at` was accepted, and its time bounds their acceptance from
@@ -778,8 +876,18 @@ impl Writer {
             .unwrap_or_default();
             let horizon = u64::try_from(attempt_horizon.as_millis()).unwrap_or(u64::MAX);
             let (mut attempts, mut seen_ms) = (Vec::new(), Vec::new());
+            // Each page the floor's checkpoint lists, by digest: its length
+            // and the checkpoint that wrote it.
+            let mut listed: std::collections::HashMap<Vec<u8>, (u64, u64)> =
+                std::collections::HashMap::new();
             if head.floor > 0 {
                 let previous = load_checkpoint(store.as_ref(), &prefix, head).await?;
+                listed.extend(
+                    previous
+                        .pages
+                        .iter()
+                        .map(|page| (page.digest.clone(), (page.len, page.at))),
+                );
                 // A checkpoint without times keeps all of its evidence, as if seen now.
                 let times = previous
                     .seen_ms
@@ -807,34 +915,101 @@ impl Writer {
                 attempts.push(entry.record.attempt_id);
                 seen_ms.push(now);
             }
+            upload.floor_us = started.elapsed().as_micros();
+            let started = std::time::Instant::now();
+            let (root, pages) = match body {
+                CheckpointBody::Root(root) => (root, Vec::new()),
+                CheckpointBody::Pages(pages) => {
+                    let mut refs = Vec::with_capacity(pages.len());
+                    let mut fresh: Vec<(Vec<u8>, Bytes)> = Vec::new();
+                    let mut written_fresh: HashSet<Vec<u8>> = HashSet::new();
+                    for page in pages {
+                        upload.pages += 1;
+                        upload.bytes += page.len;
+                        let written = match (listed.get(&page.digest), page.bytes) {
+                            (Some(&(len, written)), _) if len == page.len => written,
+                            (_, Some(bytes)) => {
+                                if written_fresh.insert(page.digest.clone()) {
+                                    fresh.push((page.digest.clone(), bytes));
+                                }
+                                at
+                            }
+                            (_, None) => {
+                                return invalid(
+                                    "a checkpoint page without bytes is not listed by the floor",
+                                );
+                            }
+                        };
+                        refs.push(Page {
+                            digest: page.digest,
+                            len: page.len,
+                            at: written,
+                        });
+                    }
+                    upload.uploaded_pages = fresh.len();
+                    upload.uploaded_bytes = fresh.iter().map(|(_, p)| p.len() as u64).sum();
+                    futures::stream::iter(fresh.into_iter().map(|(digest, page)| {
+                        let store = Arc::clone(&store);
+                        let path = page_path(&prefix, at, &digest);
+                        async move { immutable(store.as_ref(), &path, page).await }
+                    }))
+                    .buffer_unordered(reader::DEFAULT_READ_CONCURRENCY)
+                    .try_collect::<Vec<()>>()
+                    .await?;
+                    (Bytes::new(), refs)
+                }
+            };
+            upload.pages_us = started.elapsed().as_micros();
+            let started = std::time::Instant::now();
             let checkpoint = Checkpoint {
                 root,
                 attempts,
                 incarnation: head.incarnation.clone(),
                 commit: at,
                 seen_ms,
+                pages,
             };
+            let encoded = checkpoint.encode_to_vec();
+            upload.checkpoint_bytes = encoded.len() as u64;
+            let digest = blake3::hash(&encoded).as_bytes().to_vec();
             immutable(
                 store.as_ref(),
                 &numbered(&prefix, CHECKPOINTS, at),
-                checkpoint.encode_to_vec().into(),
+                encoded.into(),
             )
             .await?;
-            Ok(())
-        })
+            // `immutable` succeeds only when the object holds these bytes.
+            let _ = landed.set(digest);
+            upload.root_us = started.elapsed().as_micros();
+            Ok(upload)
+        }
     }
 
     /// Publish the floor of a checkpoint [`Self::stage_checkpoint`] uploaded
     /// with the next commit.
     /// # Errors
-    /// Returns an error for a pending attempt, or when `at` is no longer a
-    /// published batch boundary above the floor.
+    /// Returns an error for a pending attempt, when `at` is no longer a
+    /// published batch boundary above the floor, or when `at` is not the
+    /// checkpoint this writer last staged on the current floor.
     pub fn record_checkpoint(&mut self, at: u64) -> Result<()> {
         if self.pending.is_some() {
             return invalid("cannot checkpoint with a pending attempt");
         }
         self.ensure_checkpoint_boundary(at)?;
+        let Some(staged) = &self.staged else {
+            return invalid("only a checkpoint this writer staged can be recorded");
+        };
+        if staged.at != at || staged.floor != self.state.head.floor {
+            return invalid(
+                "only the checkpoint this writer last staged, on the current floor, can be recorded",
+            );
+        }
+        let Some(digest) = staged.landed.get() else {
+            return invalid("a checkpoint can be recorded only once its upload has landed");
+        };
+        self.checkpoint_digest.clone_from(digest);
         self.checkpoint = Some(at);
+        self.checkpoint_paged = staged.paged;
         Ok(())
     }
 
@@ -894,6 +1069,88 @@ fn spilled_path(prefix: &Path, commit: u64, attempt_id: &[u8]) -> Path {
 /// The directories of a log's immutable objects, below its head.
 const BATCHES: &str = "wal";
 const CHECKPOINTS: &str = "checkpoints";
+const PAGES: &str = "pages";
+
+/// The head feature of a log whose floor checkpoint may list its root as
+/// pages rather than carry it.
+pub const PAGED_CHECKPOINTS: &str = "paged-checkpoints";
+
+/// The object of a checkpoint page the checkpoint at `at` wrote.
+fn page_path(prefix: &Path, at: u64, digest: &[u8]) -> Path {
+    let hex = digest
+        .iter()
+        .fold(String::with_capacity(2 * digest.len()), |mut hex, b| {
+            use std::fmt::Write;
+            let _ = write!(hex, "{b:02x}");
+            hex
+        });
+    prefix.clone().join(PAGES).join(format!("{at:020}-{hex}"))
+}
+
+/// What a checkpoint upload wrote, and how long each of its steps took.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointUpload {
+    /// Pages the root has, and their bytes.
+    pub pages: usize,
+    pub bytes: u64,
+    /// Pages uploaded because the floor's checkpoint did not list them.
+    pub uploaded_pages: usize,
+    pub uploaded_bytes: u64,
+    /// The checkpoint object itself.
+    pub checkpoint_bytes: u64,
+    /// Microseconds spent encoding the root, reading the floor's checkpoint
+    /// and the records since it, writing pages, and writing the checkpoint.
+    pub encode_us: u128,
+    pub floor_us: u128,
+    pub pages_us: u128,
+    pub root_us: u128,
+}
+
+/// A page of a checkpoint's root: its BLAKE3 digest and length, and its bytes
+/// unless the floor's checkpoint lists it.
+#[derive(Clone, Debug)]
+pub struct PageOut {
+    digest: Vec<u8>,
+    len: u64,
+    bytes: Option<Bytes>,
+}
+
+impl PageOut {
+    /// A page with its bytes, named by their digest.
+    #[must_use]
+    pub fn new(bytes: Bytes) -> Self {
+        Self {
+            digest: blake3::hash(&bytes).as_bytes().to_vec(),
+            len: bytes.len() as u64,
+            bytes: Some(bytes),
+        }
+    }
+
+    /// A page the floor's checkpoint lists, by its digest and length, without
+    /// its bytes: staging fails if the floor does not list it.
+    #[must_use]
+    pub fn listed(digest: Vec<u8>, len: u64) -> Self {
+        Self {
+            digest,
+            len,
+            bytes: None,
+        }
+    }
+}
+
+/// A checkpoint a writer staged: its commit, the floor it was staged on,
+/// whether it is paged, and, once its upload lands, its object's digest.
+struct Staged {
+    at: u64,
+    floor: u64,
+    paged: bool,
+    landed: Arc<OnceLock<Vec<u8>>>,
+}
+
+enum CheckpointBody {
+    Root(Bytes),
+    Pages(Vec<PageOut>),
+}
 const SPILLED: &str = "records";
 fn numbered(prefix: &Path, directory: &str, number: u64) -> Path {
     prefix.clone().join(directory).join(format!("{number:020}"))
@@ -913,12 +1170,12 @@ pub async fn head_generation(store: &dyn ObjectStore, prefix: &Path) -> Result<O
     }
 }
 async fn read_head(store: &dyn ObjectStore, prefix: &Path) -> Result<HeadState> {
-    let result = store.get(&prefix.clone().join("head")).await?;
+    let result = crate::immutable::get_durable(store, &prefix.clone().join("head")).await?;
     decode_head(result).await
 }
 /// The head and its store time (`LastModified`, Unix milliseconds).
 async fn read_head_at(store: &dyn ObjectStore, prefix: &Path) -> Result<(HeadState, u64)> {
-    let result = store.get(&prefix.clone().join("head")).await?;
+    let result = crate::immutable::get_durable(store, &prefix.clone().join("head")).await?;
     let modified = u64::try_from(result.meta.last_modified.timestamp_millis()).unwrap_or_default();
     Ok((decode_head(result).await?, modified))
 }
@@ -933,22 +1190,12 @@ async fn decode_head(result: object_store::GetResult) -> Result<HeadState> {
     Ok(HeadState { head, version })
 }
 async fn immutable(store: &dyn ObjectStore, path: &Path, bytes: Bytes) -> Result<()> {
-    match conditional_put(store, path, bytes.clone().into(), &Expected::Absent).await {
-        Ok(_) => Ok(()),
-        Err(error) => {
-            // Even a transport error may mean the create landed.
-            match store.get(path).await {
-                Ok(result) => {
-                    if result.bytes().await? == bytes {
-                        Ok(())
-                    } else {
-                        invalid("immutable object already exists with different bytes")
-                    }
-                }
-                Err(object_store::Error::NotFound { .. }) => Err(error.into()),
-                Err(error) => Err(error.into()),
-            }
+    match crate::put_immutable(store, path, bytes).await {
+        Ok(()) => Ok(()),
+        Err(object_store::Error::AlreadyExists { .. }) => {
+            invalid("immutable object already exists with different bytes")
         }
+        Err(error) => Err(error.into()),
     }
 }
 async fn load_checkpoint(
@@ -961,10 +1208,59 @@ async fn load_checkpoint(
         .await?
         .bytes()
         .await?;
+    // A checkpoint that a collection deleted and a fenced writer created
+    // again has other bytes than the one the head published with its floor.
+    if !head.floor_checkpoint.is_empty()
+        && blake3::hash(&bytes).as_bytes()[..] != head.floor_checkpoint[..]
+    {
+        return invalid("checkpoint does not match head");
+    }
     let checkpoint = Checkpoint::decode(bytes)?;
     if checkpoint.incarnation != head.incarnation || checkpoint.commit != head.floor {
         return invalid("checkpoint does not match head");
     }
+    Ok(checkpoint)
+}
+
+/// The checkpoint the head names with its root assembled: a paged root is
+/// fetched page by page, each checked against its digest and length.
+async fn load_checkpoint_root(
+    store: &dyn ObjectStore,
+    prefix: &Path,
+    head: &Head,
+    concurrency: usize,
+) -> Result<Checkpoint> {
+    let mut checkpoint = load_checkpoint(store, prefix, head).await?;
+    if checkpoint.pages.is_empty() {
+        return Ok(checkpoint);
+    }
+    let requests: Vec<(Path, u64, Vec<u8>)> = checkpoint
+        .pages
+        .iter()
+        .map(|page| {
+            (
+                page_path(prefix, page.at, &page.digest),
+                page.len,
+                page.digest.clone(),
+            )
+        })
+        .collect();
+    let pages: Vec<Bytes> = futures::stream::iter(requests)
+        .map(move |(path, len, digest)| async move {
+            let bytes = store.get(&path).await?.bytes().await?;
+            if bytes.len() as u64 != len || blake3::hash(&bytes).as_bytes()[..] != digest[..] {
+                return invalid("checkpoint page does not match its digest");
+            }
+            Ok(bytes)
+        })
+        .buffered(concurrency)
+        .try_collect()
+        .await?;
+    let mut root = Vec::with_capacity(pages.iter().map(Bytes::len).sum());
+    for page in &pages {
+        root.extend_from_slice(page);
+    }
+    checkpoint.root = root.into();
     Ok(checkpoint)
 }
 
