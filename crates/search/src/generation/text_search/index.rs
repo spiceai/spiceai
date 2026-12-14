@@ -40,8 +40,8 @@ use snafu::{ResultExt, ensure};
 use spice_table::{Index, WriteWindow};
 use tantivy::merge_policy::LogMergePolicy;
 use tantivy::schema::{
-    DocParsingError, FieldEntry, IndexRecordOption, Schema, SchemaBuilder, TextFieldIndexing,
-    TextOptions, Type,
+    BytesOptions, DocParsingError, FieldEntry, IndexRecordOption, NumericOptions, Schema,
+    SchemaBuilder, TextFieldIndexing, TextOptions, Type,
 };
 use tantivy::{TantivyDocument, TantivyError};
 use tantivy_datafusion_filter::{
@@ -955,51 +955,57 @@ impl FullTextDatabaseIndex {
         )
     }
 
-    // Adds the Arrow [`Field`] as a stored and indexed field.
+    // Adds the Arrow [`Field`] as a stored and indexed field. With `fast`, the field is also a
+    // columnar fast field, so matches can read it without decoding stored documents.
     //
     // Note: for Utf8, does not tokenize.
     fn add_to_tantivy_schema(
         schema_builder: &mut SchemaBuilder,
         field: &Field,
+        fast: bool,
     ) -> Result<(), super::Error> {
+        let numeric = |opts: NumericOptions| {
+            if fast {
+                opts | tantivy::schema::FAST
+            } else {
+                opts
+            }
+        };
+        let stored_indexed =
+            || NumericOptions::default() | tantivy::schema::STORED | tantivy::schema::INDEXED;
         match field.data_type() {
             DataType::Float16 | DataType::Float32 | DataType::Float64 => {
-                schema_builder.add_f64_field(
-                    field.name().as_str(),
-                    tantivy::schema::STORED | tantivy::schema::INDEXED,
-                );
+                schema_builder.add_f64_field(field.name().as_str(), numeric(stored_indexed()));
             }
             DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-                schema_builder.add_u64_field(
-                    field.name().as_str(),
-                    tantivy::schema::STORED | tantivy::schema::INDEXED,
-                );
+                schema_builder.add_u64_field(field.name().as_str(), numeric(stored_indexed()));
             }
             DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-                schema_builder.add_i64_field(
-                    field.name().as_str(),
-                    tantivy::schema::STORED | tantivy::schema::INDEXED,
-                );
+                schema_builder.add_i64_field(field.name().as_str(), numeric(stored_indexed()));
             }
             DataType::Boolean => {
-                schema_builder.add_bool_field(
-                    field.name().as_str(),
-                    tantivy::schema::STORED | tantivy::schema::INDEXED,
-                );
+                schema_builder.add_bool_field(field.name().as_str(), numeric(stored_indexed()));
             }
 
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                 // [`tantivy::schema::STRING`] means we won't tokenize, important for primary key lookup via [`TermQuery`].
-                schema_builder.add_text_field(
-                    field.name().as_str(),
-                    tantivy::schema::STORED | tantivy::schema::STRING,
-                );
+                let opts = TextOptions::from(tantivy::schema::STORED | tantivy::schema::STRING);
+                let opts = if fast {
+                    opts | tantivy::schema::FAST
+                } else {
+                    opts
+                };
+                schema_builder.add_text_field(field.name().as_str(), opts);
             }
             DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
-                schema_builder.add_bytes_field(
-                    field.name().as_str(),
-                    tantivy::schema::STORED | tantivy::schema::INDEXED,
-                );
+                let opts =
+                    BytesOptions::default() | tantivy::schema::STORED | tantivy::schema::INDEXED;
+                let opts = if fast {
+                    opts | tantivy::schema::FAST
+                } else {
+                    opts
+                };
+                schema_builder.add_bytes_field(field.name().as_str(), opts);
             }
             dt => {
                 return Err(super::Error::PrimaryKeyInvalidType {
@@ -1027,7 +1033,8 @@ impl FullTextDatabaseIndex {
             let Some((_, field)) = schema.column_with_name(p) else {
                 return Err(super::Error::PrimaryKeyNotFound { column: p.clone() });
             };
-            Self::add_to_tantivy_schema(&mut schema_builder, field)?;
+            // Primary keys are fast fields, so `text_match` reads them without stored documents.
+            Self::add_to_tantivy_schema(&mut schema_builder, field, true)?;
         }
 
         // If we need `INDEX_UNIQUE_FIELD_NAME`, add to schema.
@@ -1048,7 +1055,7 @@ impl FullTextDatabaseIndex {
                 && !search_fields.contains(f)
                 && let Some((_, field)) = schema.column_with_name(f)
             {
-                Self::add_to_tantivy_schema(&mut schema_builder, field)?;
+                Self::add_to_tantivy_schema(&mut schema_builder, field, false)?;
             }
         }
 
@@ -3225,6 +3232,68 @@ mod tests {
             .collect();
         ids.sort_unstable();
         Ok(ids)
+    }
+
+    /// Primary keys are fast fields, so `text_match` reads ids without stored documents.
+    #[tokio::test]
+    async fn text_match_index_keeps_the_primary_key_as_a_fast_field() {
+        let index = text_match_index(&["alpha"]).await;
+        let schema = index.reader.searcher().schema().clone();
+        let id = schema.get_field("id").expect("id is in the index");
+        assert!(schema.get_field_entry(id).is_fast());
+    }
+
+    /// An index persisted before primary keys were fast fields still answers `text_match`, from
+    /// the stored primary keys.
+    #[tokio::test]
+    async fn text_match_reads_stored_ids_when_the_primary_key_is_not_a_fast_field() {
+        let contents = [
+            "error in payment",
+            "all good",
+            "payment error again",
+            "noise",
+        ];
+        let directory = tempfile::tempdir().expect("failed to create a temporary directory");
+        let mut schema_builder = tantivy::schema::Schema::builder();
+        schema_builder.add_i64_field("id", tantivy::schema::STORED | tantivy::schema::INDEXED);
+        schema_builder.add_text_field("content", tokenized_text_options());
+        drop(
+            tantivy::Index::create_in_dir(directory.path(), schema_builder.build())
+                .expect("failed to create an index without fast fields"),
+        );
+
+        let ids: Vec<i32> = (1..=4).collect();
+        let rb = batch(&ids, &contents);
+        let index = FullTextDatabaseIndex::try_new(
+            Arc::new(
+                MemTable::try_new(rb.schema(), vec![vec![rb.clone()]])
+                    .expect("Failed to create test table"),
+            ),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            Some(directory.path().to_path_buf()),
+            &[],
+            false,
+        )
+        .expect("an index without fast fields still opens");
+        index
+            .compute_index(vec![rb])
+            .await
+            .expect("failed to compute_index");
+        index.reader.reload().expect("failed to reload the reader");
+        let schema = index.reader.searcher().schema().clone();
+        assert!(
+            !schema
+                .get_field_entry(schema.get_field("id").expect("id is in the index"))
+                .is_fast()
+        );
+
+        let stored = text_match_ids(&index, "error").await.expect("query runs");
+        assert_eq!(stored, vec![1, 3]);
+        let fast = text_match_ids(&text_match_index(&contents).await, "error")
+            .await
+            .expect("query runs");
+        assert_eq!(fast, stored, "the fast and stored reads agree");
     }
 
     /// `text_match` is not capped like `text_search`: every matching row is returned.

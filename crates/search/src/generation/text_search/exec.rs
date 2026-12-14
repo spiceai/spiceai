@@ -21,7 +21,9 @@ use datafusion::{
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
         execution_plan::{Boundedness, EmissionType},
-        metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet},
+        metrics::{
+            BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, RecordOutput,
+        },
         stream::RecordBatchStreamAdapter,
     },
     prelude::Expr as LogicalExpr,
@@ -306,7 +308,6 @@ impl ExecutionPlan for TextMatchExec {
             // `elapsed_compute` is the sum of `match_time` and `read_ids_time`.
             elapsed_compute: baseline.elapsed_compute().clone(),
         };
-        let output_batches = MetricBuilder::new(&self.metrics).counter("batches", partition);
 
         let projection = self.projection.clone();
         let batches = self
@@ -318,9 +319,7 @@ impl ExecutionPlan for TextMatchExec {
                     Some(proj) => batch.project(proj.as_slice())?,
                     None => batch,
                 };
-                baseline.record_output(batch.num_rows());
-                output_batches.add(1);
-                Ok(batch)
+                Ok(batch.record_output(&baseline))
             });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),

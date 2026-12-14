@@ -48,6 +48,8 @@ use snafu::{ResultExt, Snafu};
 use tantivy::{
     DocAddress, DocId, IndexReader, Score, Searcher, SegmentOrdinal, SegmentReader, TantivyError,
     collector::{Collector, SegmentCollector, TopDocs},
+    columnar::Column,
+    fastfield::FastFieldReaders,
     query::{BooleanQuery, ConstScoreQuery, Occur, Query, QueryParser, QueryParserError},
     query_grammar::{Delimiter, UserInputAst, UserInputLeaf, UserInputLiteral},
     schema::{FieldType, OwnedValue},
@@ -649,6 +651,77 @@ impl FullTextSearchFieldIndex {
         hits: &[DocAddress],
         schema: &SchemaRef,
     ) -> std::result::Result<RecordBatch, DataFusionError> {
+        if let Some(batch) = self.fast_primary_key_batch(searcher, hits, schema)? {
+            return Ok(batch);
+        }
+        self.stored_primary_key_batch(searcher, hits, schema)
+    }
+
+    /// [`Self::primary_key_batch`] from fast fields: a columnar read per segment, with no
+    /// stored document to decode. `None` when a primary-key field is not a numeric fast field,
+    /// for example in an index built before primary keys were fast fields.
+    fn fast_primary_key_batch(
+        &self,
+        searcher: &Searcher,
+        hits: &[DocAddress],
+        schema: &SchemaRef,
+    ) -> std::result::Result<Option<RecordBatch>, DataFusionError> {
+        let mut arrays = Vec::with_capacity(self.primary_key.len());
+        for (pk, target) in self.primary_key.iter().zip(schema.fields()) {
+            let Ok(field) = self.index_schema.get_field(pk) else {
+                return Ok(None);
+            };
+            let entry = self.index_schema.get_field_entry(field);
+            if !entry.is_fast() {
+                return Ok(None);
+            }
+            let array: ArrayRef = match entry.field_type() {
+                FieldType::I64(_) => Arc::new(Int64Array::from(read_fast_column(
+                    searcher,
+                    hits,
+                    pk,
+                    |ff, name| ff.i64(name),
+                )?)),
+                FieldType::U64(_) => Arc::new(UInt64Array::from(read_fast_column(
+                    searcher,
+                    hits,
+                    pk,
+                    |ff, name| ff.u64(name),
+                )?)),
+                FieldType::F64(_) => Arc::new(Float64Array::from(read_fast_column(
+                    searcher,
+                    hits,
+                    pk,
+                    |ff, name| ff.f64(name),
+                )?)),
+                FieldType::Bool(_) => Arc::new(BooleanArray::from(read_fast_column(
+                    searcher,
+                    hits,
+                    pk,
+                    |ff, name| ff.bool(name),
+                )?)),
+                // Text and bytes fast fields hold dictionary ordinals; use stored values.
+                _ => return Ok(None),
+            };
+            let array = if array.data_type() == target.data_type() {
+                array
+            } else {
+                arrow::compute::cast(&array, target.data_type())?
+            };
+            arrays.push(array);
+        }
+        RecordBatch::try_new(Arc::clone(schema), arrays)
+            .map(Some)
+            .map_err(DataFusionError::from)
+    }
+
+    /// [`Self::primary_key_batch`] from stored documents.
+    fn stored_primary_key_batch(
+        &self,
+        searcher: &Searcher,
+        hits: &[DocAddress],
+        schema: &SchemaRef,
+    ) -> std::result::Result<RecordBatch, DataFusionError> {
         let pk_fields = self
             .primary_key
             .iter()
@@ -688,6 +761,32 @@ impl FullTextSearchFieldIndex {
 
         RecordBatch::try_new(Arc::clone(schema), arrays).map_err(DataFusionError::from)
     }
+}
+
+/// The first value of fast field `name` for each of `hits`, in order. `hits` must be sorted, as
+/// [`DocAddressCollector`] returns them, so each segment's documents are one contiguous run.
+fn read_fast_column<T>(
+    searcher: &Searcher,
+    hits: &[DocAddress],
+    name: &str,
+    open: impl Fn(&FastFieldReaders, &str) -> tantivy::Result<Column<T>>,
+) -> std::result::Result<Vec<Option<T>>, DataFusionError>
+where
+    T: PartialOrd + Copy + std::fmt::Debug + Send + Sync + 'static,
+{
+    let mut values = vec![None; hits.len()];
+    let mut doc_ids = Vec::new();
+    let mut start = 0;
+    for run in hits.chunk_by(|a, b| a.segment_ord == b.segment_ord) {
+        let segment = searcher.segment_reader(run[0].segment_ord);
+        let column = open(segment.fast_fields(), name)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        doc_ids.clear();
+        doc_ids.extend(run.iter().map(|addr| addr.doc_id));
+        column.first_vals(&doc_ids, &mut values[start..start + run.len()]);
+        start += run.len();
+    }
+    Ok(values)
 }
 
 /// Convert stored values of one tantivy field into an Arrow array of that field's type.

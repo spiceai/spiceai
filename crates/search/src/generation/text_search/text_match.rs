@@ -702,7 +702,7 @@ mod tests {
         );
         assert_eq!(metrics.output_rows(), Some(3));
         assert_eq!(
-            metrics.sum_by_name("batches").map(|m| m.as_usize()),
+            metrics.sum_by_name("output_batches").map(|m| m.as_usize()),
             Some(1)
         );
         assert!(metrics.sum_by_name("match_time").is_some());
