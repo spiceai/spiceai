@@ -21,11 +21,11 @@
 //! batches are committed, and the latest stamp among them) and
 //! a per-table mark; in its memory, when it last committed a batch of each
 //! slice, by its own clock (a slice it has not committed since it took over
-//! counts from the takeover). For a batch `n` of slice `s` it answers
-//! `expired` when the batch's files were written before the mark; otherwise
-//! it acknowledges a batch the counter already covers, commits the next one
-//! as a record and acknowledges it once the record is accepted, and drops one
-//! whose predecessor is not committed. It retires the slices it has not
+//! counts from the takeover). For a batch `n` of slice `s` it acknowledges a
+//! batch the counter already covers and drops one whose predecessor is not
+//! committed; otherwise it answers `expired` when the batch's stamp is
+//! before the mark, and commits it as a record, acknowledged once the record
+//! is accepted, when it is not. It retires the slices it has not
 //! committed for `delay` ticks: it drops their counters and raises the mark
 //! past the latest file time they hold, in the same record. A stager whose
 //! batch is answered `expired` stages its rows again in a new slice, and so
@@ -273,11 +273,9 @@ impl Protocol {
         } else {
             stamp
         };
-        if written < state.mark {
-            state.refused = true;
-            state.to_stager.push((batch, Answer::Expired));
-            return;
-        }
+        // As the publisher does: a batch its slice's counter covers is
+        // answered from the counter, one out of order is dropped, and only
+        // then is the batch's time compared with the mark.
         let count = state
             .counters
             .iter()
@@ -286,7 +284,17 @@ impl Protocol {
         if n <= count {
             state.duplicate_acked = true;
             state.to_stager.push((batch, Answer::Acked));
-        } else if n == count + 1 {
+            return;
+        }
+        if n != count + 1 {
+            return;
+        }
+        if written < state.mark {
+            state.refused = true;
+            state.to_stager.push((batch, Answer::Expired));
+            return;
+        }
+        {
             state.log.push(Committed {
                 batch,
                 mark: state.mark,
@@ -422,7 +430,7 @@ impl Model for Protocol {
             stamps.dedup();
             stamps
         };
-        let stage = |u: usize, actions: &mut Vec<Action>| {
+        let offer = |u: usize, actions: &mut Vec<Action>| {
             for &stamp in &stamps {
                 if !actions.contains(&Action::Stage(u, stamp)) {
                     actions.push(Action::Stage(u, stamp));
@@ -430,11 +438,11 @@ impl Model for Protocol {
             }
         };
         if let Some(u) = state.units.iter().position(|u| u.batch.is_none()) {
-            stage(u, actions);
+            offer(u, actions);
         }
         for (u, unit) in state.units.iter().enumerate() {
             if unit.answer == Some(Answer::Expired) && !unit.restaged {
-                stage(u, actions);
+                offer(u, actions);
             }
         }
         if state

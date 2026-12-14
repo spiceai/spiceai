@@ -2153,7 +2153,7 @@ pub fn runs() -> Vec<Run> {
             mode: "delay-equals-deadline",
             bound: 3,
             seed: None,
-            failure: "an expired batch is never committed",
+            failure: "every batch has an answer by its resend deadline",
         },
         Run {
             name: "publisher-retirement-expire-without-mark-3-exhaust",
