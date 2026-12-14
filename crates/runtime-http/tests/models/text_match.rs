@@ -16,7 +16,7 @@ limitations under the License.
 
 //! The `text_match(column, query)` predicate on an accelerated dataset with a full-text index:
 //! it returns the rows `text_search` returns for the same query, keeps the other `WHERE`
-//! predicates, accepts regexes, and rejects a column with no full-text index.
+//! predicates, accepts regexes, and gives the same answer on a column with no full-text index.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -155,16 +155,23 @@ async fn text_match_filters_rows_like_text_search() -> anyhow::Result<()> {
         vec![1, 2]
     );
 
-    let err = run_query(
-        &rt,
-        "SELECT id FROM logs WHERE text_match(service, 'checkout')",
-    )
-    .await
-    .expect_err("service has no full-text index");
-    assert!(
-        err.to_string()
-            .contains("full-text search index on column 'service'"),
-        "{err}"
+    // `service` has no full-text index, so this runs row by row and gives the same answer.
+    assert_eq!(
+        query_i64(
+            &rt,
+            "SELECT id FROM logs WHERE text_match(service, 'checkout') ORDER BY id"
+        )
+        .await?,
+        vec![1, 2, 5]
+    );
+    // Inside OR the index rewrite does not apply; the result must not change.
+    assert_eq!(
+        query_i64(
+            &rt,
+            "SELECT id FROM logs WHERE text_match(body, 'failed') OR service = 'cart' ORDER BY id"
+        )
+        .await?,
+        vec![1, 3, 4, 6]
     );
 
     rt.shutdown().await;

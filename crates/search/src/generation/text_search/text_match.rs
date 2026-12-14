@@ -17,10 +17,14 @@ limitations under the License.
 //! [`TextMatchProvider`]. The provider returns the table's rows that match the query, with the
 //! table's schema, and gets the matching rows from a [`TextMatchBackend`].
 
+use std::collections::HashMap;
 use std::fmt::{Debug, Display};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use arrow::datatypes::SchemaRef;
+use arrow::{
+    array::{Array, AsArray, BooleanArray},
+    datatypes::{DataType, SchemaRef},
+};
 use async_trait::async_trait;
 use datafusion::{
     catalog::{Session, TableProvider},
@@ -34,7 +38,18 @@ use datafusion::{
     physical_plan::ExecutionPlan,
 };
 
-use super::{FullTextSearchFieldIndex, exec::TextMatchExec};
+use tantivy::{
+    IndexBuilder, ReloadPolicy, TantivyDocument,
+    directory::RamDirectory,
+    query::Query,
+    schema::{Field, Schema, is_valid_field_name},
+    tokenizer::TokenizerManager,
+};
+
+use super::{
+    DocAddressCollector, FullTextSearchFieldIndex, exec::TextMatchExec,
+    index::tokenized_text_options, parse_text_match,
+};
 
 /// A `text_match` query string, in the Tantivy query syntax.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -315,6 +330,171 @@ impl TableProvider for TextMatchHits {
     }
 }
 
+/// Field name the fallback uses when the argument has no usable name.
+const DEFAULT_FIELD_NAME: &str = "text";
+/// Initial memory for the fallback's single-segment writer. Tantivy's minimum writer budget;
+/// the single-segment writer grows past it as needed and never flushes.
+const IN_MEMORY_WRITER_BUDGET: usize = 15_000_000;
+/// Parsed queries kept per [`InMemoryTextMatcher`]. The cache is cleared when it is full.
+const MAX_CACHED_QUERIES: usize = 256;
+
+/// Evaluates `text_match` row by row, for a column with no full-text index (or a plan the
+/// index rewrite does not apply to).
+///
+/// Each call builds a temporary in-memory Tantivy index over one batch, with the same
+/// tokenizer and query parsing as the full-text index, so both give the same answer. The
+/// schema and parsed queries are cached across batches; the index is rebuilt each batch.
+pub struct InMemoryTextMatcher {
+    tokenizers: TokenizerManager,
+    schemas: Mutex<HashMap<String, (Schema, Field)>>,
+    queries: Mutex<HashMap<(String, String), Box<dyn Query>>>,
+}
+
+impl Debug for InMemoryTextMatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryTextMatcher")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for InMemoryTextMatcher {
+    fn default() -> Self {
+        Self {
+            tokenizers: TokenizerManager::default(),
+            schemas: Mutex::new(HashMap::new()),
+            queries: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl InMemoryTextMatcher {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// For each row of `values` (a Utf8, LargeUtf8 or Utf8View array): `true` if it matches
+    /// `query`, `false` if not, and null if the row is null.
+    ///
+    /// `field_name` names the single indexed field, so field-qualified queries such as
+    /// `Body:/charg.*/` resolve. An invalid Tantivy field name falls back to a default name;
+    /// unqualified queries still work then.
+    pub fn evaluate(
+        &self,
+        field_name: &str,
+        values: &dyn Array,
+        query: &str,
+    ) -> DataFusionResult<BooleanArray> {
+        let rows: Vec<Option<&str>> = match values.data_type() {
+            DataType::Utf8 => values.as_string::<i32>().iter().collect(),
+            DataType::LargeUtf8 => values.as_string::<i64>().iter().collect(),
+            DataType::Utf8View => values.as_string_view().iter().collect(),
+            other => {
+                return Err(DataFusionError::Plan(format!(
+                    "text_match needs a string column as its first argument, but got {other}."
+                )));
+            }
+        };
+
+        let field_name = if is_valid_field_name(field_name) {
+            field_name
+        } else {
+            DEFAULT_FIELD_NAME
+        };
+        let (schema, field) = self.schema(field_name);
+        let query = self.query(field_name, &schema, field, query)?;
+
+        let tantivy_err = |e: tantivy::TantivyError| {
+            DataFusionError::Execution(format!("text_match: in-memory index failed: {e}"))
+        };
+        let mut writer = IndexBuilder::new()
+            .schema(schema)
+            .tokenizers(self.tokenizers.clone())
+            .single_segment_index_writer::<TantivyDocument>(
+                RamDirectory::create(),
+                IN_MEMORY_WRITER_BUDGET,
+            )
+            .map_err(tantivy_err)?;
+
+        // One segment, documents added in order: a document's `DocId` is its index in
+        // `doc_rows`, which maps it back to its row.
+        let mut doc_rows: Vec<usize> = Vec::with_capacity(rows.len());
+        for (row, text) in rows.iter().enumerate() {
+            let Some(text) = text else { continue };
+            let mut doc = TantivyDocument::new();
+            doc.add_text(field, text);
+            writer.add_document(doc).map_err(tantivy_err)?;
+            doc_rows.push(row);
+        }
+
+        let mut matched = vec![false; rows.len()];
+        if !doc_rows.is_empty() {
+            let index = writer.finalize().map_err(tantivy_err)?;
+            let reader = index
+                .reader_builder()
+                .reload_policy(ReloadPolicy::Manual)
+                .try_into()
+                .map_err(tantivy_err)?;
+            let hits = reader
+                .searcher()
+                .search(&*query, &DocAddressCollector)
+                .map_err(tantivy_err)?;
+            for hit in hits {
+                let row = (hit.segment_ord == 0)
+                    .then(|| doc_rows.get(hit.doc_id as usize))
+                    .flatten()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(format!(
+                            "text_match: in-memory index returned an unknown document {hit:?}"
+                        ))
+                    })?;
+                matched[*row] = true;
+            }
+        }
+
+        Ok(rows
+            .iter()
+            .zip(matched)
+            .map(|(value, is_match)| value.map(|_| is_match))
+            .collect())
+    }
+
+    /// The one-field schema for `field_name`, built once.
+    fn schema(&self, field_name: &str) -> (Schema, Field) {
+        let mut schemas = self.schemas.lock().unwrap_or_else(PoisonError::into_inner);
+        schemas
+            .entry(field_name.to_string())
+            .or_insert_with(|| {
+                let mut builder = Schema::builder();
+                let field = builder.add_text_field(field_name, tokenized_text_options());
+                (builder.build(), field)
+            })
+            .clone()
+    }
+
+    /// `query` parsed for the schema of `field_name`, cached by (field name, query text).
+    fn query(
+        &self,
+        field_name: &str,
+        schema: &Schema,
+        field: Field,
+        query: &str,
+    ) -> DataFusionResult<Box<dyn Query>> {
+        let key = (field_name.to_string(), query.to_string());
+        let mut queries = self.queries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(parsed) = queries.get(&key) {
+            return Ok(parsed.box_clone());
+        }
+        let parsed = parse_text_match(schema, Some(field), &self.tokenizers, query)
+            .map_err(|e| DataFusionError::Plan(format!("text_match: {e}")))?;
+        if queries.len() >= MAX_CACHED_QUERIES {
+            queries.clear();
+        }
+        queries.insert(key, parsed.box_clone());
+        Ok(parsed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -487,5 +667,111 @@ mod tests {
         );
         // The physical planner may swap the join sides, so match either semi join.
         assert!(explain.contains("Semi"), "{explain}");
+    }
+
+    mod fallback {
+        use arrow::array::{Array, BooleanArray, LargeStringArray, StringArray, StringViewArray};
+
+        use super::super::InMemoryTextMatcher;
+
+        fn rows() -> StringArray {
+            StringArray::from(vec![
+                Some("failed to place order"),
+                Some("order placed"),
+                None,
+                Some("connection refused"),
+                Some("orders shipped"),
+            ])
+        }
+
+        fn matches(field: &str, values: &dyn Array, query: &str) -> Vec<Option<bool>> {
+            InMemoryTextMatcher::new()
+                .evaluate(field, values, query)
+                .unwrap_or_else(|e| panic!("{query}: {e}"))
+                .iter()
+                .collect()
+        }
+
+        #[test]
+        fn matches_a_term_and_keeps_nulls() {
+            assert_eq!(
+                matches("Body", &rows(), "failed"),
+                vec![Some(true), Some(false), None, Some(false), Some(false)]
+            );
+        }
+
+        #[test]
+        fn matches_required_and_excluded_terms() {
+            assert_eq!(
+                matches("Body", &rows(), "+order -failed"),
+                vec![Some(false), Some(true), None, Some(false), Some(true)]
+            );
+            assert_eq!(
+                matches("Body", &rows(), "-order"),
+                vec![Some(false), Some(false), None, Some(true), Some(false)],
+                "a query of only excluded terms matches every other non-null row"
+            );
+        }
+
+        #[test]
+        fn matches_a_phrase() {
+            assert_eq!(
+                matches("Body", &rows(), "\"place order\""),
+                vec![Some(true), Some(false), None, Some(false), Some(false)]
+            );
+        }
+
+        #[test]
+        fn matches_a_field_qualified_regex() {
+            assert_eq!(
+                matches("Body", &rows(), "Body:/conn.*/"),
+                vec![Some(false), Some(false), None, Some(true), Some(false)]
+            );
+        }
+
+        #[test]
+        fn matches_stemmed_terms() {
+            // `orders` and `order` share the stem `order`.
+            assert_eq!(
+                matches("Body", &rows(), "orders"),
+                vec![Some(true), Some(true), None, Some(false), Some(true)]
+            );
+        }
+
+        #[test]
+        fn accepts_every_string_type() {
+            let large = LargeStringArray::from(vec![Some("order placed"), None]);
+            let view = StringViewArray::from(vec![Some("order placed"), None]);
+            assert_eq!(matches("Body", &large, "order"), vec![Some(true), None]);
+            assert_eq!(matches("Body", &view, "order"), vec![Some(true), None]);
+        }
+
+        #[test]
+        fn an_invalid_field_name_still_matches_unqualified_queries() {
+            assert_eq!(
+                matches("", &rows(), "failed"),
+                vec![Some(true), Some(false), None, Some(false), Some(false)]
+            );
+        }
+
+        #[test]
+        fn rejects_a_query_that_does_not_parse() {
+            let err = InMemoryTextMatcher::new()
+                .evaluate("Body", &rows(), "no_such_field:order")
+                .expect_err("a field the index does not have is an error");
+            assert!(err.to_string().contains("text_match"), "{err}");
+        }
+
+        #[test]
+        fn reuses_cached_queries_across_batches() {
+            let matcher = InMemoryTextMatcher::new();
+            let first: BooleanArray = matcher
+                .evaluate("Body", &rows(), "failed")
+                .expect("query runs");
+            let second: BooleanArray = matcher
+                .evaluate("Body", &rows(), "failed")
+                .expect("query runs");
+            assert_eq!(first, second);
+        }
     }
 }

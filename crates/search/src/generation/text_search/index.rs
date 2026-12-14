@@ -81,7 +81,8 @@ fn needs_unique_field(primary_key: &[String], search_fields: &[String]) -> bool 
 }
 
 /// A [`TextOptions`] for [`tantivy::schema::TEXT`] with [`EN_STEM_TOKENIZER_NAME`] tokenization.
-fn tokenized_text_options() -> TextOptions {
+/// The `text_match` in-memory fallback uses the same options, so both tokenize alike.
+pub(crate) fn tokenized_text_options() -> TextOptions {
     TextOptions::default().set_indexing_options(
         TextFieldIndexing::default()
             .set_index_option(IndexRecordOption::WithFreqsAndPositions)
@@ -3353,5 +3354,45 @@ mod tests {
                 .is_err(),
             "the stream fails too"
         );
+    }
+
+    /// The in-memory fallback and the full-text index return the same rows for a query.
+    #[tokio::test]
+    async fn text_match_fallback_agrees_with_the_index() {
+        let contents = [
+            "failed to place order",
+            "order placed",
+            "failed to load cart",
+            "cart loaded",
+            "connection refused",
+            "reconnecting to orders service",
+        ];
+        let index = text_match_index(&contents).await;
+        let matcher = crate::generation::text_search::text_match::InMemoryTextMatcher::new();
+        let values = StringArray::from(contents.to_vec());
+
+        for query in [
+            "failed",
+            "+failed +order",
+            "failed -cart",
+            "\"place order\"",
+            "content:/conn.*/",
+            "content:/.*nnec.*/",
+            "orders",
+            "-cart",
+            "failed OR cart",
+        ] {
+            let indexed = text_match_ids(&index, query).await.expect("query runs");
+            let matched = matcher
+                .evaluate("content", &values, query)
+                .expect("query runs");
+            let fallback: Vec<i32> = matched
+                .iter()
+                .enumerate()
+                .filter(|(_, hit)| *hit == Some(true))
+                .map(|(row, _)| i32::try_from(row + 1).expect("few rows"))
+                .collect();
+            assert_eq!(indexed, fallback, "query {query}");
+        }
     }
 }

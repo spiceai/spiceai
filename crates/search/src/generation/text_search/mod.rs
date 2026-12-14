@@ -561,6 +561,23 @@ fn parse_match_query(parser: &QueryParser, literal: &str) -> Result<Box<dyn Quer
     }
 }
 
+/// Parse a `text_match` query against `schema`. The index path and the in-memory fallback
+/// ([`text_match::InMemoryTextMatcher`]) both call this, so they accept the same syntax.
+pub(crate) fn parse_text_match(
+    schema: &tantivy::schema::Schema,
+    default_field: Option<tantivy::schema::Field>,
+    tokenizers: &TokenizerManager,
+    literal: &str,
+) -> Result<Box<dyn Query>> {
+    let mut parser = QueryParser::new(
+        schema.clone(),
+        default_field.into_iter().collect(),
+        tokenizers.clone(),
+    );
+    parser.allow_regexes();
+    parse_match_query(&parser, literal)
+}
+
 /// Unscored, unlimited matching for the `text_match` SQL predicate.
 impl FullTextSearchFieldIndex {
     /// Arrow schema of the primary-key columns, in primary-key order. Each column uses the
@@ -587,9 +604,11 @@ impl FullTextSearchFieldIndex {
     /// Parse `literal` as a `text_match` query on this index. Regex queries
     /// (`field:/pattern/`) are allowed. See [`parse_match_query`].
     pub fn parse_text_match_query(&self, literal: &str) -> Result<Box<dyn Query>> {
-        let mut parser = self.query_parser();
-        parser.allow_regexes();
-        parse_match_query(&parser, literal)
+        let default_field = self
+            .index_schema
+            .find_field(self.field.as_str())
+            .map(|(f, _)| f);
+        parse_text_match(&self.index_schema, default_field, &self.tokenizers, literal)
     }
 
     /// Stream the primary key of every document that matches `query`, without scoring and
@@ -730,7 +749,7 @@ fn owned_values_to_array(
 
 /// A tantivy [`Collector`] that keeps the address of every matching document and computes no
 /// scores, so tantivy can iterate the matching documents in blocks.
-struct DocAddressCollector;
+pub(crate) struct DocAddressCollector;
 
 impl Collector for DocAddressCollector {
     type Fruit = Vec<DocAddress>;
@@ -759,7 +778,7 @@ impl Collector for DocAddressCollector {
     }
 }
 
-struct SegmentDocAddressCollector {
+pub(crate) struct SegmentDocAddressCollector {
     segment_ord: SegmentOrdinal,
     docs: Vec<DocAddress>,
 }
