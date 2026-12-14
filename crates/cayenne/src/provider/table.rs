@@ -13750,8 +13750,8 @@ impl CayenneTableProvider {
         };
         let table_name = self.table_metadata.table_name.as_str();
         // Read before the recorded files: a write stops holding its files only
-        // after the catalog records them, so none is missing from both.
-        let held = self.uncommitted_files.held_keys();
+        // after the catalog records them, so none held here is missing from both.
+        let mut held = self.uncommitted_files.held_keys();
         let files = match native.cacheable_files(&self.table_metadata.table_id).await {
             Ok(Some(files)) => files,
             Ok(None) => return,
@@ -13785,6 +13785,10 @@ impl CayenneTableProvider {
             .chain(files.unpublished.iter().map(String::as_str))
             .map(|key| Self::retired_file_location(&root, key))
             .collect();
+        // A deletion vector can still be held after an overwrite retired it.
+        for key in &files.retired {
+            held.remove(key.rsplit('/').next().unwrap_or(key));
+        }
         // A data path belongs to one table, the only table in its dataset's
         // log (a partitioned dataset is one table whose files record their
         // partition key, and a new or rebuilt dataset gets a fresh folder), so

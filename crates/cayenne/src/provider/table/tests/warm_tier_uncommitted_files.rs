@@ -118,6 +118,10 @@ impl WarmTable {
 
     /// Loads the rows of write `k`.
     async fn load(&self, k: i64) {
+        self.write(k, InsertOp::Append).await;
+    }
+
+    async fn write(&self, k: i64, op: InsertOp) {
         let ids: Vec<i64> = (k * ROWS_PER_WRITE..(k + 1) * ROWS_PER_WRITE).collect();
         let batch = RecordBatch::try_new(
             schema(),
@@ -127,7 +131,15 @@ impl WarmTable {
             ],
         )
         .expect("batch");
-        insert_batch(&self.provider, batch).await;
+        let ctx = SessionContext::new();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], schema(), None).expect("source plan");
+        let insert = self
+            .provider
+            .insert_into(&ctx.state(), input, op)
+            .await
+            .expect("insert plan");
+        collect(insert, ctx.task_ctx()).await.expect("write");
     }
 
     /// Runs a cleanup round from `hook`, which a write or a compaction fires
@@ -204,5 +216,50 @@ async fn a_cleanup_before_a_compaction_commits_keeps_its_output() {
     assert!(
         table.cache.stats().evicted_bytes_unreferenced > 0,
         "the files the compaction replaced leave at the next round"
+    );
+}
+
+/// An overwrite retires the deletion vectors of the rows it replaces while the
+/// record of uncommitted files still names them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cleanup_after_an_overwrite_evicts_the_retired_deletion_vectors() {
+    let table = WarmTable::create("overwrite_vs_cleanup").await;
+    table.load(0).await;
+    table.load(0).await;
+    table.write(1, InsertOp::Overwrite).await;
+    table.cache.wait_idle().await;
+
+    let native = table
+        .provider
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("the object-native catalog");
+    let files = native
+        .cacheable_files(&table.provider.table_metadata.table_id)
+        .await
+        .expect("read the table's files")
+        .expect("the table's files are settled");
+    let held = table.provider.uncommitted_files.held_keys();
+    assert!(
+        files.retired.iter().any(|key| key
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| held.contains(name))),
+        "precondition: a retired deletion vector is still held: {held:?}, {:?}",
+        files.retired
+    );
+
+    table.provider.reconcile_disk_cache().await;
+    let live: u64 = files
+        .data
+        .iter()
+        .chain(&files.deletions)
+        .map(|file| file.size)
+        .sum();
+    assert_eq!(
+        table.cache.stats().resident_bytes,
+        live,
+        "only the live files stay"
     );
 }
