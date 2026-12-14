@@ -29,7 +29,7 @@
     {
       "run": "schema-add-column-full-refresh",
       "who": "block",
-      "key": "refresh: t #3",
+      "key": "refresh: t #4",
       "kind": "status",
       "signature": "refresh of 't' did not finish within <duration> (status: Ready)",
       "group": "schema-evolution"
@@ -45,7 +45,7 @@
     {
       "run": "schema-add-column-full-refresh",
       "who": "object-native",
-      "key": "refresh: t #3",
+      "key": "refresh: t #4",
       "kind": "status",
       "signature": "refresh of 't' did not finish within <duration> (status: Ready)",
       "group": "schema-evolution"

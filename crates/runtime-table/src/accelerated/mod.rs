@@ -130,17 +130,6 @@ pub enum Error {
     #[snafu(display("{message}"))]
     RefreshNotApplied { message: String },
 
-    /// A full refresh found a source schema change the dataset's `on_schema_change`
-    /// policy evolves, and could not evolve the accelerated table to it.
-    #[snafu(display(
-        "Failed to evolve the accelerated table of dataset {dataset_name} to its source's new schema ({change}), so the refresh loaded nothing and the dataset keeps serving its previous rows. Restart Spice to evolve it when the dataset registers. Cause: {source}. See: https://spiceai.org/docs/features/data-acceleration"
-    ))]
-    SourceSchemaNotEvolved {
-        dataset_name: String,
-        change: String,
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
-
     /// `refresh_mode: snapshot`: no snapshot of the dataset is published at the location.
     #[snafu(display(
         "No snapshot of the dataset is published at '{location}'. Ensure the location is correct and that a dataset with `acceleration.snapshots` enabled has published one. See: https://spiceai.org/docs/features/data-acceleration/snapshots"

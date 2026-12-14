@@ -38,9 +38,9 @@ use runtime_component::dataset::DatasetSpec;
 use runtime_component::schema_evolution::evolution_allowed;
 use runtime_datafusion::refresh_sql;
 use spice_table::LayerWalk;
-use util::RetryError;
 
 use super::RefreshTask;
+use super::changes::schema_evolution_first_warn;
 use crate::refresh_source::RefreshSource;
 use crate::table_provider_with_spicepod_metadata;
 
@@ -133,34 +133,35 @@ impl RefreshTask {
     pub(super) async fn take_source_schema_change_unless_overridden(
         &self,
         refresh: &super::Refresh,
-    ) -> Result<(), RetryError<super::super::Error>> {
-        if refresh.override_sql_raw.is_some() {
-            return Ok(());
+    ) {
+        if refresh.override_sql_raw.is_none() {
+            self.take_source_schema_change().await;
         }
-        self.take_source_schema_change().await
     }
 
     /// Before a full refresh reads, takes a source schema change the dataset's policy
     /// evolves: reads the source's schema again and, when it differs from the one the
     /// refresh reads through and the accelerated table takes it, widens the table in
     /// place when the change needs it, and makes the provider over the new schema the
-    /// one [`Self::source_provider`] returns. Any other change is left to the refresh to
-    /// report, as before.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error, which a retry may clear, when the table could not be widened.
-    async fn take_source_schema_change(&self) -> Result<(), RetryError<super::super::Error>> {
+    /// one [`Self::source_provider`] returns. Any other change, and a change the table
+    /// could not be widened to, is left to the refresh to read as before; a later refresh
+    /// tries again.
+    async fn take_source_schema_change(&self) {
         let Some(evolution) = &self.source_schema_evolution else {
-            return Ok(());
+            return;
         };
         // A table the engine cannot widen in place, such as one kept in partition
         // tables, keeps reading as before.
         let Some(store) =
             data_accelerator_api::find_engine_store(self.accelerator.as_ref(), LayerWalk::Write)
         else {
-            return Ok(());
+            return;
         };
+        // The refresh also writes the accelerations that follow this one (`localpod:`
+        // children), which keep the schema they were built with until they reload.
+        if !self.sink.read().await.synchronized_tables().is_empty() {
+            return;
+        }
         let current = match evolution.source.read_provider().await {
             Ok(provider) => table_provider_with_spicepod_metadata(
                 provider,
@@ -173,7 +174,7 @@ impl RefreshTask {
                     "Could not read the source schema of dataset {} again, so the refresh reads as before: {e}",
                     self.dataset_name
                 );
-                return Ok(());
+                return;
             }
         };
         let context = EvolutionContext {
@@ -184,7 +185,7 @@ impl RefreshTask {
             classify(&reading.schema(), &current.schema(), &context),
             SchemaEvolution::Identical
         ) {
-            return Ok(());
+            return;
         }
 
         let loaded_schema = match evolution.dataset.refresh_sql() {
@@ -196,7 +197,7 @@ impl RefreshTask {
                 ) {
                     Ok((_, schema)) => schema,
                     // The refresh reads as before and reports it.
-                    Err(_) => return Ok(()),
+                    Err(_) => return,
                 }
             }
             None => current.schema(),
@@ -209,30 +210,41 @@ impl RefreshTask {
                 if evolution_allowed(evolution.dataset.on_schema_change, &plan) =>
             {
                 let change = plan.describe();
-                {
+                let evolved = {
                     let _write = self.accelerator_write_mutex.lock().await;
                     store
                         .evolve_schema(&plan, evolution.acceleration_source.as_ref())
                         .await
-                        .map_err(|source| {
-                            RetryError::transient(super::super::Error::SourceSchemaNotEvolved {
-                                dataset_name: self.dataset_name.to_string(),
-                                change: change.clone(),
-                                source,
-                            })
-                        })?;
+                };
+                if let Err(e) = evolved {
+                    let dataset = self.dataset_name.to_string();
+                    if schema_evolution_first_warn(format!("{dataset}|refresh|{change}")) {
+                        tracing::warn!(
+                            dataset = %dataset,
+                            "{}",
+                            evolution_failed_warning(&dataset, &change, &e.to_string())
+                        );
+                    }
+                    return;
                 }
                 tracing::info!(
                     dataset = %self.dataset_name,
-                    "Dataset {} evolved its accelerated table to its source's new schema during refresh: {change}",
+                    "Dataset '{}' evolved its accelerated table to its source's new schema during refresh: {change}",
                     self.dataset_name
                 );
             }
-            SchemaEvolution::Widening(_) | SchemaEvolution::Incompatible { .. } => return Ok(()),
+            SchemaEvolution::Widening(_) | SchemaEvolution::Incompatible { .. } => return,
         }
         *evolution.adopted.write() = Some(current);
-        Ok(())
     }
+}
+
+/// The warning for a source schema change a full refresh could not widen the accelerated
+/// table to.
+fn evolution_failed_warning(dataset: &str, change: &str, cause: &str) -> String {
+    format!(
+        "Dataset '{dataset}': failed to apply widening schema evolution during refresh ({change}), so refreshes keep loading the columns the dataset has; a restart retries the evolution. Cause: {cause}. See: https://spiceai.org/docs/features/data-acceleration"
+    )
 }
 
 /// `incoming` with each column the table stores as the engine's rewrite of its type
@@ -258,4 +270,52 @@ fn in_stored_types(stored: &Schema, incoming: &Schema, rules: TypeRewriteRules) 
         })
         .collect();
     Schema::new_with_metadata(fields, incoming.metadata().clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+
+    use super::{evolution_failed_warning, in_stored_types};
+
+    #[test]
+    fn the_warning_names_the_dataset_the_change_the_consequence_and_the_cause() {
+        assert_eq!(
+            evolution_failed_warning("t", "1 added column (iv)", "Unsupported data type(s)"),
+            "Dataset 't': failed to apply widening schema evolution during refresh (1 added column (iv)), so refreshes keep loading the columns the dataset has; a restart retries the evolution. Cause: Unsupported data type(s). See: https://spiceai.org/docs/features/data-acceleration"
+        );
+    }
+
+    /// A table created when the engine kept only microsecond timestamps stores one for a
+    /// nanosecond source column: that is the engine's own rewrite, not a change of the
+    /// source, so it must not make every later change look incompatible.
+    #[test]
+    fn a_column_stored_as_the_engines_rewrite_of_its_type_takes_the_stored_type() {
+        let ts = |unit| DataType::Timestamp(unit, Some(Arc::from("UTC")));
+        let stored = Schema::new(vec![
+            Field::new("at", ts(TimeUnit::Microsecond), true),
+            Field::new("v", DataType::Int32, true),
+        ]);
+        let incoming = Schema::new(vec![
+            Field::new("at", ts(TimeUnit::Nanosecond), true),
+            Field::new("v", DataType::Int64, true),
+            Field::new("extra", DataType::Utf8, true),
+        ]);
+        let rules = cayenne::CAYENNE_TYPE_REWRITE_RULES;
+
+        let compared = in_stored_types(&stored, &incoming, rules);
+
+        assert_eq!(
+            compared,
+            Schema::new(vec![
+                Field::new("at", ts(TimeUnit::Microsecond), true),
+                Field::new("v", DataType::Int64, true),
+                Field::new("extra", DataType::Utf8, true),
+            ])
+        );
+        // Without the engine's rules, the source type stays.
+        assert_eq!(in_stored_types(&stored, &incoming, &[]), incoming);
+    }
 }

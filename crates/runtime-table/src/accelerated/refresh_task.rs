@@ -1057,16 +1057,13 @@ impl RefreshTask {
             }
             // A full refresh of a dataset whose append refresh follows its source's
             // commits reads the source pinned to its current commit and saves it, so the
-            // next append refresh reads only what lands after it.
-            //
-            // First it takes a source schema change the dataset's `on_schema_change`
-            // evolves, as a restart would; a one-off `refresh_sql` override leaves that to
-            // the next refresh.
-            RefreshMode::Full => match self
-                .take_source_schema_change_unless_overridden(refresh)
-                .await
-            {
-                Ok(()) => match self.pin_full_refresh(refresh).await {
+            // next append refresh reads only what lands after it. Before reading, a full
+            // refresh takes a source schema change the dataset's `on_schema_change`
+            // evolves, as a restart would.
+            RefreshMode::Full => {
+                self.take_source_schema_change_unless_overridden(refresh)
+                    .await;
+                match self.pin_full_refresh(refresh).await {
                     Ok(pinned) => {
                         let source = pinned.as_ref().map(|read| Arc::clone(&read.provider));
                         append_cursor_to_save = pinned.map(|read| read.cursor);
@@ -1082,9 +1079,8 @@ impl RefreshTask {
                         }
                     }
                     Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            },
+                }
+            }
             RefreshMode::Append => match self.get_incremental_append_update(refresh).await {
                 // The source holds nothing the acceleration lacks, decided from its
                 // metadata alone: no data was scanned.

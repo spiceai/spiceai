@@ -1382,6 +1382,38 @@ fn initialization_error(error: DataFusionError, dataset_name: String) -> Error {
 }
 
 /// A drain that never succeeds, for a failed build whose producers nothing stopped.
+/// Whether a full refresh of `dataset` takes a source schema change that its
+/// `on_schema_change` policy evolves in place, as registration does, rather than only at
+/// a restart. A full refresh re-reads every row, but only a Cayenne table in a file mode
+/// widens in place while it serves. A dataset whose queries write to its source or read
+/// it when the acceleration has no rows, or whose source carries search indexes or
+/// embeddings, also reads its source outside refreshes, through the provider built at
+/// registration, so it keeps that schema until a restart.
+fn full_refresh_takes_source_schema_changes(
+    dataset: &Dataset,
+    acceleration: &Acceleration,
+    refresh_mode: RefreshMode,
+) -> bool {
+    refresh_mode == RefreshMode::Full
+        && matches!(
+            dataset.on_schema_change,
+            OnSchemaChange::AppendNewColumns
+                | OnSchemaChange::SyncAllColumns
+                | OnSchemaChange::DropAndRecreate
+        )
+        && engine_supports_in_place_evolution(acceleration.engine)
+        && dataset.is_file_accelerated()
+        && !dataset.access().allows_write()
+        && !matches!(acceleration.on_zero_results, ZeroResultsAction::UseSource)
+        && !dataset.has_embeddings()
+        && !dataset.has_full_text_column()
+        && dataset.fts_engine().is_none()
+        && !dataset
+            .vectors
+            .as_ref()
+            .is_some_and(|vectors| vectors.enabled)
+}
+
 fn unproven_cleanup() -> runtime_acceleration::change_sink::Publication {
     let (_, receiver) =
         tokio::sync::watch::channel(Some(Err(Arc::new(DataFusionError::Execution(
@@ -4939,26 +4971,7 @@ impl DataFusion {
             // see the same columns they would have seen pre-isolation.
             accelerated_table_builder.user_facing_schema(Arc::clone(&refresh_schema));
         }
-        // A full refresh re-reads every row, so under a policy that evolves the table in
-        // place it can take a source schema change as registration would, rather than
-        // reading through the provider built here until a restart. A dataset whose queries
-        // also write to its source, or read it when the acceleration has no rows, uses the
-        // provider built here for that, so it keeps the source schema it registered with
-        // until a restart.
-        if refresh_mode == RefreshMode::Full
-            && matches!(
-                dataset.on_schema_change,
-                OnSchemaChange::AppendNewColumns
-                    | OnSchemaChange::SyncAllColumns
-                    | OnSchemaChange::DropAndRecreate
-            )
-            && engine_supports_in_place_evolution(acceleration_settings.engine)
-            && !dataset.access().allows_write()
-            && !matches!(
-                acceleration_settings.on_zero_results,
-                ZeroResultsAction::UseSource
-            )
-        {
+        if full_refresh_takes_source_schema_changes(dataset, &acceleration_settings, refresh_mode) {
             let dataset_arc = Arc::new(dataset.clone());
             accelerated_table_builder.source_schema_evolution(SourceSchemaEvolution::new(
                 ConnectorRefreshSource::new_arc(Arc::clone(&source), Arc::clone(&dataset_arc)),

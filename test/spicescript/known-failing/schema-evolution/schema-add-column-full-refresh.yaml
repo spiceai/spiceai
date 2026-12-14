@@ -45,7 +45,8 @@ steps:
     only: [append-new-columns, sync-all-columns]
   # A refresh after that reads the new column too, rather than loading NULL into
   # it through the columns the dataset registered with: a one-off refresh_sql
-  # override, and a type change that append_new_columns does not evolve.
+  # override, a refresh after a change the table cannot take, and a type change
+  # that append_new_columns does not evolve.
   - http:
       method: POST
       path: /v1/datasets/t/acceleration/refresh
@@ -56,6 +57,14 @@ steps:
   - query: SELECT count(*) AS n, count(extra) AS extras FROM t
     expect: { rows: [['50', '50']] }
     eventually: 30s
+    only: [append-new-columns, sync-all-columns]
+  # An added column of a type the acceleration cannot store is not taken, and
+  # refreshes keep loading the columns the dataset has.
+  - source-exec: { src: "ALTER TABLE t ADD COLUMN iv interval DEFAULT '1 day'" }
+    only: [append-new-columns, sync-all-columns]
+  - refresh: t
+    only: [append-new-columns, sync-all-columns]
+  - query: SELECT id, s, extra FROM t
     only: [append-new-columns, sync-all-columns]
   - source-exec: { src: "ALTER TABLE t ALTER COLUMN v TYPE bigint" }
     only: [append-new-columns, sync-all-columns]
