@@ -21,9 +21,11 @@ limitations under the License.
 //! indexes when they commit after that, but the plans and search caches learn of
 //! it only from [`cache::Caching::invalidate_for_refresh`], which runs once the
 //! refresh has returned. A result cached before the refresh would be served in
-//! between. A [`PublicationFence`] holds a [`cache::RefreshPublication`] from just
-//! before the first row becomes readable until the write returns, so in that
-//! window those caches answer from the accelerator instead.
+//! between. A [`PublicationFence`] holds a [`cache::RefreshPublication`] from before
+//! the first row can become readable until the write returns, so in that window
+//! the search cache answers from the accelerator instead. A write that publishes
+//! only once its input has ended begins the fence then; any other write begins it
+//! before it starts.
 
 use std::sync::{Arc, Weak};
 
@@ -33,9 +35,9 @@ use datafusion::common::TableReference;
 /// The publication of one refresh write, begun once and ended when dropped or
 /// when [`Self::end`] runs.
 ///
-/// Shared between the write's input stream, which begins it when the stream ends
-/// (an accelerator publishes only once it has read all of its input), and the
-/// refresh that ends it once the write has returned.
+/// Shared between the refresh, which begins it before a write that may publish as
+/// it reads and ends it once the write has returned, and the write's input
+/// stream, which begins it when the stream ends.
 #[derive(Debug, Clone)]
 pub(crate) struct PublicationFence {
     inner: Arc<FenceState>,
@@ -87,8 +89,8 @@ impl PublicationFence {
     }
 
     /// Records that the tables changed now and lets them back into the caches.
-    /// It never begins, so a write that ended before reading all its input, and
-    /// so published nothing, leaves the caches as they were.
+    /// It never begins: a write that ended before its fence began published
+    /// nothing, and leaves the caches as they were.
     pub(crate) fn end(&self) {
         let ended = std::mem::replace(&mut *self.inner.publication.lock(), Fence::Ended);
         // Dropped outside the lock: ending takes each cache's clock lock.

@@ -987,11 +987,13 @@ mod tests {
         ))
     }
 
-    /// A refresh keeps its dataset out of the plans and search caches from the end
-    /// of its write's input until the write returns (`refresh_task::publication`).
-    /// That is correct only if the accelerator makes nothing readable before its
-    /// input ends: a write whose input has sent its rows and not ended must leave
-    /// the table answering its old rows, for an overwrite and for an append.
+    /// A refresh that overwrites a table with no index keeps its dataset out of the
+    /// search cache only from the end of its write's input until the write returns
+    /// (`refresh_task::publication`). That is correct only if the accelerator makes
+    /// nothing of an overwrite readable before its input ends: an overwrite whose
+    /// input has sent its rows and not ended must leave the table answering its
+    /// old rows. (An append may publish as it reads, so it is fenced from before it
+    /// starts and is not held to this.)
     async fn assert_publishes_only_after_its_input_ends(
         table: Arc<dyn TableProvider>,
         schema: &SchemaRef,
@@ -1024,7 +1026,12 @@ mod tests {
                 vec![1, 2, 3],
                 vec![1, 2, 3],
             ),
-            ("append", InsertOp::Append, vec![4, 5], vec![1, 2, 3, 4, 5]),
+            (
+                "second overwrite",
+                InsertOp::Overwrite,
+                vec![4, 5],
+                vec![4, 5],
+            ),
         ] {
             let before = table_ids(&table).await;
             let (asked, release) = (
@@ -1048,7 +1055,7 @@ mod tests {
             assert_eq!(
                 table_ids(&table).await,
                 before,
-                "{name}: an {write} must publish nothing before its input ends"
+                "{name}: the {write} must publish nothing before its input ends"
             );
 
             release.notify_one();
@@ -1061,7 +1068,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_cayenne_refresh_write_publishes_nothing_before_its_input_ends() {
+    async fn a_cayenne_overwrite_publishes_nothing_before_its_input_ends() {
         use cayenne::metadata::{CreateTableOptions, VortexConfig};
         use cayenne::{CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog};
 
@@ -1101,7 +1108,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_arrow_refresh_write_publishes_nothing_before_its_input_ends() {
+    async fn an_arrow_overwrite_publishes_nothing_before_its_input_ends() {
         let schema = schema(vec![Field::new("id", DataType::Int64, false)]);
         let table: Arc<dyn TableProvider> = Arc::new(
             data_components::arrow::write::MemTable::try_new(Arc::clone(&schema), vec![vec![]])

@@ -236,6 +236,24 @@ pub(crate) fn collect_all_indexes(
         .collect()
 }
 
+/// Whether a refresh write of `op` can make rows readable before its input ends.
+/// See its use in `write_streaming_data_update`.
+fn publishes_as_it_reads(
+    op: InsertOp,
+    accelerator: &Arc<dyn datafusion::catalog::TableProvider>,
+    federated: &FederatedTable,
+    synchronized_tables: &[&SynchronizedTable],
+) -> bool {
+    op != InsertOp::Overwrite
+        || accelerator
+            .downcast_ref::<runtime_table_partition::provider::PartitionTableProvider>()
+            .is_some()
+        || !collect_all_indexes(accelerator, federated).is_empty()
+        || synchronized_tables
+            .iter()
+            .any(|table| !collect_indexes_from_provider(&table.child_accelerator()).is_empty())
+}
+
 /// Whether a successful refresh changed the accelerator's contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshOutcome {
@@ -1338,14 +1356,10 @@ impl RefreshTask {
             Some(published) => published.keep(source),
             None => source,
         };
-        // An accelerator publishes a write only once it has read all of its input
-        // (`sink::table`'s tests hold Cayenne and Arrow to it), so the tables are
-        // kept out of the caches from the end of the input until the write
-        // returns: no result cached before this refresh is served once its first
-        // row is readable.
-        //
-        // The tables are read under the sink lock the write holds, so they are
-        // exactly the dataset and the synchronized children this write rewrites.
+        // A refresh keeps its tables out of the caches while it publishes them, so
+        // no result cached before the refresh is served once its first row is
+        // readable. The tables are read under the sink lock the write holds, so
+        // they are exactly the dataset and the synchronized children it rewrites.
         let sink_lock = Arc::clone(&self.sink).read_owned().await;
         let mut written_tables = vec![self.dataset_name.clone()];
         written_tables.extend(
@@ -1355,6 +1369,22 @@ impl RefreshTask {
                 .map(SynchronizedTable::child_dataset_name),
         );
         let publication = publication::PublicationFence::new(self.caching.clone(), written_tables);
+        // An overwrite of an unpartitioned table that keeps no index makes nothing
+        // readable until its input has ended: an accelerator never shows half an
+        // overwrite (`sink::table`'s tests hold Cayenne and Arrow to it), so the
+        // fence opens when the input ends and the cache keeps serving while the
+        // source is read. Any other write may publish as it reads: Cayenne writes
+        // an unkeyed append in segments, an index computes and may store its
+        // entries while the input is read, and no test holds a partitioned table
+        // to it. Those keep the tables out of the caches from before the write.
+        if publishes_as_it_reads(
+            overwrite,
+            &self.accelerator,
+            &self.federated,
+            &sink_lock.synchronized_tables(),
+        ) {
+            publication.begin();
+        }
         let observed_record_batch_stream = RecordBatchStreamAdapter::new(
             Arc::clone(&schema),
             stream::unfold(
@@ -8277,5 +8307,139 @@ mod publication_tests {
             !f.search.tables_changed_since(&docs, cached_before),
             "a search cached before a refresh that published nothing is still served"
         );
+    }
+
+    /// Rows a write sends, then holds its input open until `release`, saying on
+    /// `asked` when the sink has taken the rows and asked for more.
+    fn rows_held_open(
+        schema: &SchemaRef,
+        ids: Vec<i32>,
+        update_type: UpdateType,
+        asked: Arc<Notify>,
+        release: Arc<Notify>,
+    ) -> StreamingDataUpdate {
+        let batch = RecordBatch::try_new(Arc::clone(schema), vec![Arc::new(Int32Array::from(ids))])
+            .expect("batch should be created");
+        let end = futures::stream::once(async move {
+            asked.notify_one();
+            release.notified().await;
+        })
+        .filter_map(|()| async { None::<datafusion::error::Result<RecordBatch>> });
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(schema),
+            futures::stream::iter(vec![Ok(batch)]).chain(end),
+        ));
+        StreamingDataUpdate::new(stream, update_type)
+    }
+
+    /// An index that keeps nothing of its own: enough for the refresh to see that
+    /// the dataset has one.
+    #[derive(Debug)]
+    struct AnyIndex;
+
+    impl spice_table::Index for AnyIndex {
+        fn name(&self) -> &'static str {
+            "any_index"
+        }
+        fn required_columns(&self) -> Vec<String> {
+            vec!["id".to_string()]
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Whether, while a write of `update_type` into `accelerator` has sent its
+    /// rows and its input is still open, the search cache refuses a search
+    /// cached before the write.
+    async fn refused_while_input_open(
+        accelerator: Arc<dyn TableProvider>,
+        update_type: UpdateType,
+    ) -> bool {
+        let schema = accelerator.schema();
+        let search =
+            cache::lru_cache::build_from_config::<CachedSearchResult>(&CacheConfig::default())
+                .expect("valid search cache")
+                .as_tabled_provider();
+        let caching = Arc::new(Caching::new().with_search_cache(Arc::clone(&search)));
+        let federated = Arc::new(FederatedTable::new_unchecked(Arc::new(
+            data_components::arrow::write::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                .expect("federated mem table should be created"),
+        )
+            as Arc<dyn TableProvider>));
+        let task = Arc::new(
+            RefreshTaskBuilder::new(
+                runtime_status::RuntimeStatus::new(),
+                TableReference::bare("docs"),
+                federated,
+                None,
+                accelerator,
+                Handle::current(),
+                Arc::new(Mutex::new(())),
+            )
+            .with_caching(Some(Arc::downgrade(&caching)))
+            .build(),
+        );
+        let docs: HashSet<TableReference> = HashSet::from([TableReference::bare("docs")]);
+        let cached_before = std::time::Instant::now();
+        let (asked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let update = rows_held_open(
+            &schema,
+            vec![1, 2, 3],
+            update_type,
+            Arc::clone(&asked),
+            Arc::clone(&release),
+        );
+        let write = tokio::spawn({
+            let task = Arc::clone(&task);
+            async move { task.write_streaming_data_update(None, update, None).await }
+        });
+        asked.notified().await;
+        let refused = search.tables_changed_since(&docs, cached_before);
+        release.notify_one();
+        write
+            .await
+            .expect("the write task should not panic")
+            .expect("the refresh write should succeed");
+        assert!(
+            search.tables_changed_since(&docs, cached_before),
+            "a search cached before the write is refused once it has returned"
+        );
+        refused
+    }
+
+    fn mem_table() -> Arc<dyn TableProvider> {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        Arc::new(
+            data_components::arrow::write::MemTable::try_new(schema, vec![vec![]])
+                .expect("accelerator mem table should be created"),
+        )
+    }
+
+    /// An overwrite of a table with no index publishes nothing until its input
+    /// ends, so the cache keeps serving while the source is read.
+    #[tokio::test]
+    async fn an_overwrite_keeps_the_cache_until_its_input_ends() {
+        assert!(!refused_while_input_open(mem_table(), UpdateType::Overwrite).await);
+    }
+
+    /// An append may publish as it reads (Cayenne writes an unkeyed append in
+    /// segments), so the cache refuses the table from before it starts.
+    #[tokio::test]
+    async fn an_append_keeps_the_table_out_of_the_cache_while_it_reads() {
+        assert!(refused_while_input_open(mem_table(), UpdateType::Append).await);
+    }
+
+    /// An index may compute and store its entries while the input is read, so an
+    /// overwrite of a table that keeps one is fenced from before it starts.
+    #[tokio::test]
+    async fn an_overwrite_of_an_indexed_table_keeps_it_out_of_the_cache_while_it_reads() {
+        let indexed: Arc<dyn TableProvider> = spice_table::SpiceTable::over(
+            Arc::new(spice_table::IndexLayer::with_indexes(vec![Arc::new(
+                AnyIndex,
+            )])),
+            mem_table(),
+        );
+        assert!(refused_while_input_open(indexed, UpdateType::Overwrite).await);
     }
 }
