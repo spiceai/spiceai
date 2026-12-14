@@ -1,0 +1,91 @@
+name: refresh-search-cache-window
+duration: 9s
+description: >
+  A refresh never lets the search results cache answer with a result read
+  before it. Once the refreshed rows are readable, a `/v1/search` cached before
+  the refresh is not a HIT: it is answered from the index while the refresh
+  finishes, then cached again from the refreshed rows. A refresh that has
+  finished (its `last_refresh` moved) answers the refreshed rows at once.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: refresh-search-cache-window
+  runtime:
+    caching:
+      search_results: { enabled: true, item_ttl: 10m }
+  datasets:
+    - from: 'file://${sources.lake.path}/docs/'
+      name: docs
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+
+steps:
+  # Enough rows that publishing the refresh (its write, then its full-text
+  # index) takes long enough to query in the middle of it.
+  - generate:
+      lake:
+        table: docs
+        rows: 200000
+        seed: 7
+        format: csv
+        files: 4
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: body, text: [5, 40] }
+  - source-exec:
+      lake: |
+        docs/marker.csv: |
+          id,body
+          9000001,marker before the refresh
+          9000002,marker before the refresh
+  - start: { ready-timeout: 300s }
+  - query: SELECT count(*) AS n FROM docs
+    expect: { rows: [['200002']] }
+    eventually: 60s
+
+  # Cache two searches that match nothing yet.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 0 }] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 0 }] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 0 }] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 0 }] }
+
+  # Start a refresh that puts `zuluzulu` in doc 9000001 and don't wait for it:
+  # wait only until that row is readable, then ask the cached search at once.
+  - source-exec:
+      lake: |
+        docs/marker.csv: |
+          id,body
+          9000001,zuluzulu after the first refresh
+          9000002,marker before the refresh
+  - refresh: { dataset: docs, wait: false }
+  - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT count(*) AS n FROM docs WHERE id = 9000001 AND body LIKE '%zuluzulu%'" }
+    expect: { status: 200, body-contains: '"n":1' }
+    eventually: 60s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
+    expect: { status: 200, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 9000001 }] }
+    eventually: 60s
+
+  # A refresh that has finished answers the refreshed rows at once.
+  - source-exec:
+      lake: |
+        docs/marker.csv: |
+          id,body
+          9000001,zuluzulu after the first refresh
+          9000002,yankeeyankee after the second refresh
+  - refresh: docs
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 9000002 }] }

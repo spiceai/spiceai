@@ -431,6 +431,14 @@ impl<
     ) -> bool {
         self.table_changes.changed_since(tables, since)
     }
+
+    fn begin_table_change(&self, table_ref: &TableReference) {
+        self.table_changes.begin_change(table_ref);
+    }
+
+    fn end_table_change(&self, table_ref: &TableReference, at: Instant) {
+        self.table_changes.end_change(table_ref, at);
+    }
 }
 
 #[cfg(test)]
