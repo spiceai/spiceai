@@ -171,24 +171,18 @@ async fn a_keyed_table_with_one_file_per_key_stops_listing_until_a_key_gains_a_f
             .expect("a declined pass is not an error"),
         "no key holds two files, so the pass declines"
     );
-    // The catalog still counts every key's file as one a pass could merge, so the
-    // count alone owes a pass; the declined pass noted the file set it listed, and
-    // until that set changes no trigger lists the table.
-    let cfg = provider.context.compaction_picker_config();
-    let counted = provider
-        .committed_compaction_eligible(&provider.get_current_snapshot_id(), &cfg)
-        .expect("the object-native catalog counts its committed files by size");
     assert_eq!(
         (
-            counted.at_least,
-            provider.small_file_pass_declined_at.load(Ordering::Acquire),
+            provider
+                .new_files_since_last_compaction
+                .load(Ordering::Acquire),
             provider.post_write_compaction_due(),
         ),
-        (keys, counted.stamp, false),
-        "the declined pass notes the file set it listed, so idle triggers stop listing the table"
+        (trigger - 1, false),
+        "the declined pass retires the credits it listed, so idle triggers stop listing the table"
     );
 
-    // A second file for one key changes the file set: the table is due a pass,
+    // A second file for one key: the write's credit makes the table due a pass,
     // which merges that key's two files.
     let second: Vec<i64> = (0..100).map(|i| 10_000_000 + i * KEYS).collect();
     insert_batch(&provider, rows(&second)).await;

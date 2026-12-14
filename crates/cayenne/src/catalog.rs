@@ -2082,8 +2082,8 @@ pub trait MetadataCatalog: Send + Sync {
     /// `size` bytes, with a stamp of that snapshot's file set, as the catalog's
     /// state keeps them while records apply
     /// ([`cayenne_metastore_actions::DataFiles`]). `None` when the catalog keeps
-    /// no such count, cannot read its committed state without waiting, or holds
-    /// no table `table_id`.
+    /// no such count, cannot read its committed state without waiting, holds no
+    /// table `table_id`, or is a replica of a log another instance writes.
     ///
     /// Reads without waiting: a compaction trigger asks it on every write.
     /// Wrappers must forward it to the state their commits apply to.

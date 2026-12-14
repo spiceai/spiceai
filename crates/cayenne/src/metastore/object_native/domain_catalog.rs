@@ -1494,9 +1494,11 @@ impl MetadataCatalog for Domain {
     ) -> Option<cayenne_metastore_actions::FilesBelow> {
         // The state as of the last change that returned
         // ([`super::slot::StateSlot::published`]): a commit in flight is not in it.
+        // Only the instance that writes the log answers: a replica commits no
+        // pass, so it owes none.
         Some(
             self.inner
-                .published()?
+                .published_by_writer()?
                 .state
                 .tables
                 .get(table_id)?

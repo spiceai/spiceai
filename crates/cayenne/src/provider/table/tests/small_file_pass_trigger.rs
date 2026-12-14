@@ -315,7 +315,40 @@ async fn a_reopened_table_merges_the_small_files_it_found() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_snapshot_a_pass_found_nothing_to_merge_in_is_listed_again_once_its_files_change() {
     let table = Keyless::seeded("declined_until_files_change").await;
-    let provider = &table.provider;
+
+    // Merge the seeded files down to one small file. Passes stop owing one while
+    // fewer than `trigger_files` files beyond the last pass's outputs are counted,
+    // so this setup forgets those outputs before each pass.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while live_files(&table.provider).await.len() > 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the seeded files did not merge into one"
+        );
+        table
+            .provider
+            .small_files_owing_no_pass
+            .store(0, Ordering::Release);
+        let _ = table
+            .provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("a pass");
+        wait_until(
+            || {
+                table
+                    .provider
+                    .post_write_compaction_state
+                    .load(Ordering::Acquire)
+                    == super::super::COALESCED_TASK_IDLE
+            },
+            "every pass returned",
+        )
+        .await;
+    }
+    // The rest runs as an instance that opened the table here, which owes a pass
+    // for every file the catalog counts.
+    let provider = &table.reopen().await;
     let cfg = provider.context.compaction_picker_config();
     let settle = || async {
         wait_until(
@@ -327,20 +360,6 @@ async fn a_snapshot_a_pass_found_nothing_to_merge_in_is_listed_again_once_its_fi
         )
         .await;
     };
-
-    // Merge the seeded files down to one small file.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while live_files(provider).await.len() > 1 {
-        assert!(
-            Instant::now() < deadline,
-            "the seeded files did not merge into one"
-        );
-        let _ = provider
-            .compact_current_snapshot_small_files()
-            .await
-            .expect("a pass");
-        settle().await;
-    }
     let merged = live_files(provider).await;
     assert!(
         merged[0].1 < cfg.tiers.small_max_bytes,
@@ -375,6 +394,26 @@ async fn a_snapshot_a_pass_found_nothing_to_merge_in_is_listed_again_once_its_fi
         !provider.small_file_pass_owed(&cfg),
         "a snapshot whose files did not change since a pass found nothing to merge is not listed again"
     );
+    // Adaptive tuning can raise the target file size with no write. At four
+    // times the target both files are Small, so the same file set holds a merge,
+    // and the decline no longer holds triggers off.
+    let raised_target = crate::provider::compaction::CompactionPickerConfig {
+        tiers: crate::provider::compaction::CompactionTiers::from_target_file_size_bytes(
+            cfg.tiers.mid_max_bytes * 4,
+        ),
+        ..cfg.clone()
+    };
+    assert!(
+        live_files(provider)
+            .await
+            .iter()
+            .all(|(_, size)| *size < raised_target.tiers.small_max_bytes),
+        "precondition: both files are Small at the raised target"
+    );
+    assert!(
+        provider.small_file_pass_owed(&raised_target),
+        "a decline under other picker settings does not hold off a pass the current ones may take"
+    );
 
     // A new small file changes the file set: the write's pass lists it again and
     // merges the two small files.
@@ -394,5 +433,86 @@ async fn a_snapshot_a_pass_found_nothing_to_merge_in_is_listed_again_once_its_fi
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let expected: Vec<i64> = (0..small_start + ROWS_PER_WRITE).collect();
+    assert_eq!(sorted_ids(provider).await, expected);
+}
+
+/// The files a pass wrote do not make the next pass due: only files it left
+/// unmerged and files written after it count toward `trigger_files`, as the
+/// credits writes add count them where the catalog keeps no count. Otherwise a
+/// pass whose outputs stay below the mid tier's bound would be owed again with
+/// every write and rewrite the same bytes back to back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_files_a_pass_wrote_do_not_make_the_next_pass_due() {
+    let table = Keyless::seeded("outputs_owe_no_pass").await;
+    let seeded = live_files(&table.provider).await;
+    let provider = &table.reopen().await;
+    let cfg = provider.context.compaction_picker_config();
+    let settle = || async {
+        wait_until(
+            || {
+                provider.post_write_compaction_state.load(Ordering::Acquire)
+                    == super::super::COALESCED_TASK_IDLE
+            },
+            "every pass returned",
+        )
+        .await;
+    };
+
+    // Four seeded files, two merged per pass: the first pass leaves its output
+    // and two unmerged files, which owe the second; the second leaves the first's
+    // output unmerged beside its own, one file short of the trigger.
+    assert!(
+        crate::provider::compaction::CompactionRunner::run_compaction_trigger(provider)
+            .await
+            .expect("the trigger"),
+        "the reopened table owes a pass for the files it found"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        settle().await;
+        let live = live_files(provider).await;
+        if live.iter().all(|live| !seeded.contains(live)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for every seeded file to be merged: {live:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    settle().await;
+    let outputs = live_files(provider).await;
+    let counted = provider
+        .committed_compaction_eligible(&provider.get_current_snapshot_id(), &cfg)
+        .expect("the object-native catalog counts its committed files by size");
+    assert_eq!(
+        (
+            outputs.len(),
+            counted.at_most,
+            provider.small_files_owing_no_pass.load(Ordering::Acquire),
+            provider.small_file_pass_owed(&cfg),
+        ),
+        (2, 2, 1, false),
+        "two passes' outputs, both counted and both small ({outputs:?}), and the last pass's own owes no pass"
+    );
+
+    // One more small file makes two beyond the last pass's output: a pass is
+    // owed, and the write's pass merges the two smallest.
+    let next = SEEDED_WRITES * ROWS_PER_WRITE;
+    insert_batch(provider, rows(next, ROWS_PER_WRITE)).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        settle().await;
+        let live = live_files(provider).await;
+        if live.len() == 2 && live.iter().filter(|file| outputs.contains(file)).count() == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the write's pass did not merge after a trigger's worth of new files: {live:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let expected: Vec<i64> = (0..next + ROWS_PER_WRITE).collect();
     assert_eq!(sorted_ids(provider).await, expected);
 }
