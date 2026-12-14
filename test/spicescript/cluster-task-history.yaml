@@ -1,0 +1,64 @@
+name: cluster-task-history
+duration: 66s
+description: >
+  On a scheduler with two executors, `runtime.task_history` holds the
+  scheduler's own `sql_query` rows, an async query (`POST /v1/queries`) of it
+  is refused with a message that names task history, and once an executor is
+  killed the table still answers within the query timeout instead of
+  blocking on the dead node.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-task-history
+  datasets:
+    - from: postgres:public.t
+      name: t
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, partition_by: ['bucket(4, id)'] }
+
+defaults:
+  cluster: { executors: 2 }
+  expect: { oracle: src }
+  # A task-history read must not block: each query gets 40 s.
+  query-timeout: 40s
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL);
+        INSERT INTO t SELECT i, i % 10 FROM generate_series(1, 1000) i;
+  - start: {}
+  - query: SELECT count(*) AS n FROM t
+  - query: SELECT sum(v) AS total FROM t
+  - query: SELECT id FROM t WHERE v = 3
+  - query: SELECT v, count(*) AS n FROM t GROUP BY v
+  - query: SELECT max(id) AS hi FROM t
+
+  # The scheduler's own rows are in the table it federates.
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: "SELECT task FROM runtime.task_history WHERE task = 'sql_query'" }
+    expect:
+      status: 200
+      json:
+        - { pointer: /*/task, equals: sql_query, count: '>=5' }
+    eventually: 60s
+
+  # Task history is read on the scheduler only, so an async (distributed) job of it fails.
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: "{\"sql\": \"SELECT task FROM runtime.task_history WHERE task = 'sql_query'\"}" }
+    expect: { status: 202 }
+    capture: { th: /query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.th}/status' }
+    expect:
+      status: 200
+      body-contains: task_history
+      json:
+        - { pointer: /status, equals: FAILED }
+    eventually: 60s
+
+  # With an executor gone, the read does not block the scheduler.
+  - kill-executor: 0
+  - query: SELECT count(*) > 0 AS any_rows FROM runtime.task_history WHERE task = 'sql_query'
+    expect: { rows: [['true']] }

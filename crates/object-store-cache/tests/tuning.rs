@@ -27,7 +27,8 @@ use object_store_cache::testing::{Eviction, Tuning, entry_len};
 use object_store_cache::{NodeCache, NodeCacheConfig};
 
 use crate::support::{
-    MIB, TestStore, TestVolume, all_paths, assert_same, data, open_retrying, put, slab_names, slice,
+    MIB, TestStore, TestVolume, all_paths, assert_same, blocks_dir, data, open_retrying, put,
+    slab_names, slice,
 };
 
 async fn open(dir: &std::path::Path, budget: u64, tuning: Tuning) -> Arc<NodeCache> {
@@ -49,7 +50,7 @@ fn wrap(cache: &Arc<NodeCache>, store: &Arc<TestStore>) -> Arc<dyn ObjectStore> 
 }
 
 fn dat_files(dir: &std::path::Path) -> usize {
-    slab_names(dir)
+    slab_names(&blocks_dir(dir))
         .iter()
         .filter(|n| {
             std::path::Path::new(n)

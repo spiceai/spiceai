@@ -1,0 +1,166 @@
+name: refresh-schedules-keep-running
+duration: 61s
+description: >
+  Timed refreshes and cron workers keep running through failures, bursts and
+  waits. A `refresh_cron` dataset whose first load failed (the source was down)
+  loads on its next tick. Cron and interval schedules keep running after a
+  source outage in which every run failed at once. While a manual refresh
+  waits out a long jitter, the dataset's own interval refresh still runs, a
+  second request to it returns at once, and a spicepod reload that adds a
+  dataset is not blocked. Bursts of manual refresh requests do not stop the
+  refresher, and a SQL worker on a cron schedule keeps running. Every answer is
+  checked against PostgreSQL.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: refresh-schedules-keep-running
+  datasets:
+    - from: postgres:public.t
+      name: cron_t
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_cron: '*/5 * * * * *' }
+    - from: postgres:public.t
+      name: interval_t
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 2s }
+    - from: postgres:public.t
+      name: jitter_t
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 2s }
+  workers:
+    - name: marker
+      cron: '*/5 * * * * *'
+      sql: SELECT 'worker-marker' AS marker
+
+defaults:
+  expect: { oracle: src }
+  spiced-args: [--pods-watcher-enabled]
+  single-node: the spicepod edit adds a dataset while the script runs
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id int PRIMARY KEY, v text);
+        INSERT INTO t SELECT i, 'v' || i FROM generate_series(1, 50) i;
+
+  # The first load fails with the source down; the cron dataset loads on a
+  # later tick once the source is back.
+  - stop-source: src
+  - start: { ready: false }
+  - assert-status: { dataset: cron_t, status: Error }
+  - start-source: src
+  - query: SELECT id, v FROM cron_t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
+  - query: SELECT id, v FROM interval_t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
+
+  # An outage in which every timed run fails at once; the schedules go on.
+  - stop-source: src
+  - sleep: 15s
+  - start-source: src
+  - source-exec: { src: "INSERT INTO t SELECT i, 'v' || i FROM generate_series(51, 60) i" }
+  - query: SELECT id, v FROM cron_t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
+  - query: SELECT id, v FROM interval_t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
+
+  # A manual refresh that may wait up to an hour of jitter. The dataset's
+  # interval refresh keeps running, and so do the other schedules.
+  - http: { method: POST, path: /v1/datasets/jitter_t/acceleration/refresh, headers: { content-type: application/json }, body: '{"refresh_jitter_max": "1h"}' }
+    expect: { status: 201 }
+  - source-exec: { src: "INSERT INTO t SELECT i, 'v' || i FROM generate_series(61, 70) i" }
+  - query: SELECT id, v FROM jitter_t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
+  - query: SELECT id, v FROM interval_t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
+  - query: SELECT id, v FROM cron_t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
+  # A second request while one may still wait returns at once.
+  - http: { method: POST, path: /v1/datasets/jitter_t/acceleration/refresh, headers: { content-type: application/json }, body: '{"refresh_jitter_max": "1h"}' }
+    expect: { status: 201 }
+
+  # A burst of 30 requests that do not wait, then one that does.
+  - &burst { refresh: { dataset: interval_t, wait: false } }
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - *burst
+  - refresh: interval_t
+  - source-exec: { src: "INSERT INTO t SELECT i, 'v' || i FROM generate_series(71, 80) i" }
+  - query: SELECT id, v FROM interval_t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
+
+  # A reload is not blocked behind a refresh that waits out its jitter.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - from: postgres:public.t
+            name: cron_t
+            params: ${sources.src.params}
+            acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_cron: '*/5 * * * * *' }
+          - from: postgres:public.t
+            name: interval_t
+            params: ${sources.src.params}
+            acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 2s }
+          - from: postgres:public.t
+            name: jitter_t
+            params: ${sources.src.params}
+            acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 2s }
+          - from: postgres:public.t
+            name: added
+            params: ${sources.src.params}
+            acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+  - query: SELECT id, v FROM added
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
+
+  # The cron worker keeps running: it has a run in every 12 s window for 20 s.
+  # The pattern is split so this query's own text does not match it.
+  - query: >
+      SELECT count(*) > 0 AS recent FROM runtime.task_history
+      WHERE input LIKE ('%worker' || '-marker%') AND start_time > now() - INTERVAL '12 seconds'
+    expect: { rows: [['true']] }
+    eventually: 30s
+  - query: >
+      SELECT count(*) > 0 AS recent FROM runtime.task_history
+      WHERE input LIKE ('%worker' || '-marker%') AND start_time > now() - INTERVAL '12 seconds'
+    expect: { rows: [['true']] }
+    consistently: 20s
+  - assert-log: { lacks: ['panicked'] }

@@ -71,7 +71,7 @@ const SUPPORTED_PARAMS: &[&str] = &[
 ];
 
 /// Whether `params` select `file_format: snapshot`.
-pub(crate) fn is_snapshot_format(params: &HashMap<String, String>) -> bool {
+pub fn is_snapshot_format<S: std::hash::BuildHasher>(params: &HashMap<String, String, S>) -> bool {
     params
         .get("file_format")
         .is_some_and(|format| format.trim().eq_ignore_ascii_case(SNAPSHOT_FILE_FORMAT))

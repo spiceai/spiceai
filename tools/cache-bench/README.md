@@ -1,6 +1,6 @@
 # cache-bench
 
-Measures the Cayenne node disk cache as it ships: `object_store_cache::NodeCache`,
+Measures the Cayenne warm tier (local disk) as it ships: `object_store_cache::NodeCache`,
 bound to a location the way `spiced` binds it (`cayenne::disk_cache::DiskCacheBinding`:
 data files and deletion vectors are cached, everything else passes through),
 in front of an object store. Every disk arm runs the shipped code; nothing in

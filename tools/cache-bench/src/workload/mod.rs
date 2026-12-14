@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! `cache-bench workload <kind>`: drives the shipped node disk cache
+//! `cache-bench workload <kind>`: drives the shipped warm tier
 //! (`object_store_cache::NodeCache`, wrapped as Cayenne wraps it with
 //! `cayenne::disk_cache::DiskCacheBinding`) through its `ObjectStore`
 //! interface: reads with `get_range`, uploads with `put` and multipart, as
@@ -75,7 +75,7 @@ pub enum Kind {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Arm {
-    /// The shipped node disk cache in front of the store.
+    /// The shipped warm tier in front of the store.
     Disk,
     /// The store alone: the no-cache baseline.
     None,

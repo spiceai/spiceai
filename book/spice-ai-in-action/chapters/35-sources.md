@@ -93,7 +93,7 @@ Dates are the publication dates recorded in the supplied website checkout. A pos
 
 ## F.4 Reading the engineering source
 
-The configuration contracts come from `crates/spicepod/src`, including datasets, views, acceleration, models, embeddings, authentication, and search-column settings. HTTP request and route checks used `crates/runtime/src/http/routes.rs`, `http/v1/query.rs`, `http/v1/search.rs`, and the request types in `crates/runtime-search`.
+The configuration contracts come from `crates/spicepod/src`, including datasets, views, acceleration, models, embeddings, authentication, and search-column settings. HTTP request and route checks used `crates/runtime-http/src/routes.rs`, `http/v1/query.rs`, `http/v1/search.rs`, and the request types in `crates/runtime-search`.
 
 Search score names and table-function behavior were cross-checked in `crates/search/src/lib.rs`, `crates/runtime-search/src/full_text_udtf.rs`, and `rrf.rs`, then exercised against the available runtime. Source-level behavior that was not run is identified as architectural or version-sensitive discussion rather than a reproduced guarantee.
 

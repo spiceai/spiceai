@@ -208,19 +208,20 @@ const UPLOAD_BLOCKS_IN_FLIGHT: usize = 64;
 /// upload anyway; past this the cache's disk is behind the store, and a
 /// payload that would exceed it is not cached rather than hold more memory.
 const WRITE_THROUGH_BACKLOG_BYTES: u64 = 256 << 20;
-/// Where earlier versions staged multipart uploads; removed when the cache
-/// opens.
-const LEGACY_STAGING_DIR: &str = "staging";
-/// Written, and synced, before a change goes ahead whose eviction could not
-/// be made durable; the next open discards the cache's entries while it is
-/// there, so entries that should have been removed are never served again.
+/// The blocks' folder in the cache directory: the directory is the warm tier's
+/// root, which holds the lock for the whole tier and one folder per component.
+pub const BLOCKS_DIR: &str = "blocks";
+/// Written in the blocks' folder, and synced, before a change goes ahead whose
+/// eviction could not be made durable; the next open discards the cache's
+/// entries while it is there, so entries that should have been removed are
+/// never served again.
 const DISCARD_MARKER: &str = "DISCARD";
 
 /// Where the cache lives and how much it may hold.
 #[derive(Debug, Clone)]
 pub struct NodeCacheConfig {
-    /// Directory for the cache's files; created if missing, readable by its
-    /// owner only.
+    /// The warm tier's root: the cache keeps its lock here and its files under
+    /// `blocks/`; created if missing, readable by its owner only.
     pub dir: PathBuf,
     /// Bytes on disk the cache may use at most, entry headers and space not
     /// yet reclaimed included. Less when the volume is short of free space.
@@ -433,6 +434,16 @@ pub struct NodeCacheStats {
     /// Of `accesses`, blocks served without this read fetching them: from
     /// resident blocks, or from a fetch another read had in flight.
     pub hits: u64,
+    /// Bytes reads of cacheable paths returned from blocks resident on this
+    /// disk.
+    pub warm_read_bytes: u64,
+    /// Bytes reads of cacheable paths returned from the object store: fetched
+    /// by the read, taken from another read's fetch in flight, read directly,
+    /// or passed to the store (a bypass). HEAD requests add nothing. Both
+    /// counts take a streamed body a chunk at a time as it reaches each one,
+    /// so a body dropped early can count up to one chunk more than was read;
+    /// a body passed to the store is counted as each of its pieces is read.
+    pub cold_read_bytes: u64,
     /// Block bytes reads fetched from object stores to fill the cache.
     pub fetched_bytes_query: u64,
     /// Block bytes of uploads through the wrapper written into the cache
@@ -507,16 +518,6 @@ pub struct NodeCacheStats {
 }
 
 impl NodeCacheStats {
-    /// Bytes the cache did not keep for `reason`.
-    #[must_use]
-    pub const fn dropped_bytes(&self, reason: DroppedReason) -> u64 {
-        match reason {
-            DroppedReason::QueueFull => self.dropped_bytes_queue_full,
-            DroppedReason::NoRoom => self.dropped_bytes_no_room,
-            DroppedReason::Changed => self.dropped_bytes_changed,
-        }
-    }
-
     /// Bytes the cache did not keep, across every reason.
     #[must_use]
     pub const fn dropped_bytes_total(&self) -> u64 {
@@ -527,26 +528,14 @@ impl NodeCacheStats {
 }
 
 /// Why bytes fetched or uploaded for the cache were not kept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DroppedReason {
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DroppedReason {
     /// The disk-write queue or write-through backlog was full.
     QueueFull,
     /// Admission found no room.
     NoRoom,
     /// The file changed while its block was fetched or uploaded.
     Changed,
-}
-
-impl DroppedReason {
-    /// The stable metric-label value.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::QueueFull => "queue_full",
-            Self::NoRoom => "no_room",
-            Self::Changed => "changed",
-        }
-    }
 }
 
 /// What a cache error interrupted, as counted in [`NodeCacheStats`].
@@ -564,6 +553,8 @@ enum ErrorOp {
 struct Counters {
     accesses: AtomicU64,
     hits: AtomicU64,
+    warm_read_bytes: AtomicU64,
+    cold_read_bytes: AtomicU64,
     fetched_query: AtomicU64,
     written_through: AtomicU64,
     fill_bytes: AtomicU64,
@@ -1322,6 +1313,9 @@ pub(crate) struct Served {
     pub parts: Vec<Bytes>,
     pub fetched_meta: Option<Arc<StoredMeta>>,
     pub version: Pin,
+    /// Bytes of `parts` read from resident blocks; the rest came from the
+    /// object store.
+    pub warm: u64,
 }
 
 /// Blocks by their position in a read.
@@ -1515,8 +1509,8 @@ async fn get_pinned(
     Ok((bytes, meta))
 }
 
-/// Opens the cache in `config.dir` with `tuning`: the block store under
-/// `slabs/`, the directory locked against other caches.
+/// Opens the cache in `config.dir` with `tuning`: the directory locked
+/// against other caches, the block store under `blocks/slabs/`.
 ///
 /// # Errors
 ///
@@ -1527,6 +1521,7 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
     {
         use crate::block_store::slab::SlabStore;
         use crate::error::JoinSnafu;
+        use crate::util::owner_dir;
         // Locked before anything in the directory is touched: the slab
         // store's open removes temporary files another cache could be
         // writing.
@@ -1534,26 +1529,24 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
         let lock = tokio::task::spawn_blocking(move || DirLock::acquire(&dir))
             .await
             .context(JoinSnafu)??;
-        // Entries an earlier process failed to evict are never served.
-        let marked = config.dir.clone();
-        tokio::task::spawn_blocking(move || discard_if_marked(&marked))
-            .await
-            .context(JoinSnafu)??;
-        // Upload parts the previous format staged here; uploads now write
-        // blocks directly, so nothing reads the directory.
-        let staging = config.dir.join(LEGACY_STAGING_DIR);
+        // The blocks touch only their own folder: other components of the
+        // tier may keep folders beside it in the locked directory.
+        let blocks = config.dir.join(BLOCKS_DIR);
+        let marked = blocks.clone();
         tokio::task::spawn_blocking(move || {
-            not_found_ok(std::fs::remove_dir_all(&staging)).context(IoSnafu {
-                action: "remove the upload staging left in",
-                path: staging,
-            })
+            owner_dir(&marked).context(IoSnafu {
+                action: "create",
+                path: marked.clone(),
+            })?;
+            // Entries an earlier process failed to evict are never served.
+            discard_if_marked(&marked)
         })
         .await
         .context(JoinSnafu)??;
         let slab_bytes = tuning
             .slab_override()
             .unwrap_or_else(|| slab_bytes(config.budget_bytes, tuning.block_bytes));
-        let store = SlabStore::open(&config.dir, slab_bytes).await?;
+        let store = SlabStore::open(&blocks, slab_bytes).await?;
         #[cfg(feature = "test-util")]
         {
             store.set_read_hook(tuning.read_hook.clone());
@@ -1584,7 +1577,8 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
 
 /// A cache over a block store the caller built (tests wrap the slab store
 /// with injected faults). `config.dir` is not locked; it is only where the
-/// volume's free space is read.
+/// volume's free space is read, and its `blocks/` where a discard marker is
+/// written.
 ///
 /// # Errors
 ///
@@ -1754,6 +1748,8 @@ impl NodeCache {
         NodeCacheStats {
             accesses: load(&c.accesses),
             hits: load(&c.hits),
+            warm_read_bytes: load(&c.warm_read_bytes),
+            cold_read_bytes: load(&c.cold_read_bytes),
             fetched_bytes_query: load(&c.fetched_query),
             written_through_bytes: load(&c.written_through),
             fill_bytes: load(&c.fill_bytes),
@@ -1934,6 +1930,27 @@ impl NodeCache {
         add(&self.core.counters.bypass_reads, 1);
     }
 
+    /// Counts the `parts` of a read as they are returned: `warm` of their
+    /// bytes from resident blocks, the rest from the object store. A range
+    /// read's parts are counted when it returns, a streamed body's one chunk
+    /// (up to 8 MiB) at a time as the body reaches it, so a body dropped early
+    /// can count up to one chunk more than its caller read.
+    pub(crate) fn count_served(&self, parts: &[Bytes], warm: u64) {
+        let bytes: u64 = parts.iter().map(|p| p.len() as u64).sum();
+        debug_assert!(warm <= bytes, "{warm} warm of {bytes} bytes read");
+        add(&self.core.counters.warm_read_bytes, warm);
+        add(
+            &self.core.counters.cold_read_bytes,
+            bytes.saturating_sub(warm),
+        );
+    }
+
+    /// Counts `bytes` a read of a path the cache can hold got from the object
+    /// store without going through its blocks.
+    pub(crate) fn count_passed(&self, bytes: u64) {
+        add(&self.core.counters.cold_read_bytes, bytes);
+    }
+
     /// Starts a write of `location` of `ns` through the wrapper: holds the
     /// path and evicts it durably, then returns the [`Upload`] its payloads
     /// are fed to. Until the upload completes, reads of the path go to the
@@ -2069,6 +2086,7 @@ impl NodeCache {
             parts: vec![bytes],
             fetched_meta: Some(Arc::new(meta)),
             version,
+            warm: 0,
         })
     }
 
@@ -2128,6 +2146,10 @@ impl NodeCache {
         // read from the store without writing them again, and dropping their
         // claims sends waiters there too.
         let mut found = Vec::new();
+        // Requested bytes served from resident blocks. Every other position
+        // is filled from the store: this read's GET, another read's GET in
+        // flight, or a direct GET.
+        let mut warm = 0;
         let (mut hit, to_fetch, mut unresolved) = self
             .lookup_into(
                 size,
@@ -2135,7 +2157,9 @@ impl NodeCache {
                 &part_of,
                 leading,
                 &mut blocks,
-                |slot: SlotGuard| {
+                |j, slot: SlotGuard| {
+                    let p = part_of(j);
+                    warm += p.end - p.start;
                     slot.resident();
                     found.push(slot);
                 },
@@ -2174,7 +2198,10 @@ impl NodeCache {
             }
         }
         let (resident_hits, missed, timed_out) = self
-            .lookup_into(size, &keys, &part_of, resident, &mut blocks, |()| {})
+            .lookup_into(size, &keys, &part_of, resident, &mut blocks, |j, ()| {
+                let p = part_of(j);
+                warm += p.end - p.start;
+            })
             .await;
         hit += resident_hits;
         unresolved.extend(missed.into_iter().map(|(j, ())| j));
@@ -2214,6 +2241,7 @@ impl NodeCache {
             parts,
             fetched_meta,
             version,
+            warm,
         })
     }
 
@@ -2254,6 +2282,9 @@ impl NodeCache {
         let mut full: Vec<Option<Bytes>> = vec![None; keys.len()];
         let mut version = ctx.pin.clone();
         let mut hit = 0;
+        // Requested bytes served from resident blocks; the rest of the range
+        // within the object came from the store.
+        let mut warm = 0;
         let mut unresolved = Vec::new();
         let mut shared_meta = None;
         for (j, got) in self.core.await_shared(waiting).await {
@@ -2289,10 +2320,23 @@ impl NodeCache {
             };
             let mut found = Vec::new();
             let (hits, missed, timed_out) = self
-                .lookup_into(size, &keys, &whole, lead, &mut full, |slot: SlotGuard| {
-                    slot.resident();
-                    found.push(slot);
-                })
+                .lookup_into(
+                    size,
+                    &keys,
+                    &whole,
+                    lead,
+                    &mut full,
+                    |j, slot: SlotGuard| {
+                        // A range starting past the object's end fails below.
+                        let span = block_span(b, size, first + j as u64);
+                        warm += range
+                            .end
+                            .min(span.end)
+                            .saturating_sub(range.start.max(span.start));
+                        slot.resident();
+                        found.push(slot);
+                    },
+                )
                 .await;
             release_slots(&self.core, found);
             hit += hits;
@@ -2365,15 +2409,16 @@ impl NodeCache {
             parts,
             fetched_meta,
             version,
+            warm,
         })
     }
 
     /// Looks up part `part_of(j)` of the block at each position `j` of `items`
     /// among the resident blocks, places each hit in `blocks` and calls
-    /// `on_hit` with its item. Returns the number of hits, the items whose
-    /// block is not resident, and the positions of the items whose lookup the
-    /// block store did not answer in time (every item then; their items are
-    /// dropped).
+    /// `on_hit` with its position and item. Returns the number of hits, the
+    /// items whose block is not resident, and the positions of the items whose
+    /// lookup the block store did not answer in time (every item then; their
+    /// items are dropped).
     async fn lookup_into<T>(
         &self,
         size: u64,
@@ -2381,7 +2426,7 @@ impl NodeCache {
         part_of: &(impl Fn(usize) -> Range<u64> + Sync),
         items: Vec<(usize, T)>,
         blocks: &mut [Option<Bytes>],
-        mut on_hit: impl FnMut(T),
+        mut on_hit: impl FnMut(usize, T),
     ) -> (u64, Vec<(usize, T)>, Vec<usize>) {
         let reads: Vec<(BlockKey, Range<u64>)> = items
             .iter()
@@ -2395,7 +2440,7 @@ impl NodeCache {
         for ((j, item), found) in items.into_iter().zip(found) {
             match found {
                 Some(bytes) => {
-                    on_hit(item);
+                    on_hit(j, item);
                     hits += 1;
                     blocks[j] = Some(bytes);
                 }
@@ -2881,7 +2926,7 @@ impl Core {
                 if let Err(source) = self.mark_for_discard(&e).await {
                     self.record_error(ErrorOp::Evict, format!(
                         "Failed to record in {} that the node cache must be discarded when it next opens, so after a restart it may list blocks of objects it could not evict. Check that the cache directory's disk is writable: {source}",
-                        self.config.dir.display()
+                        self.config.dir.join(BLOCKS_DIR).display()
                     ));
                 }
                 Err(e)
@@ -2894,7 +2939,7 @@ impl Core {
         if self.discard_marked.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let dir = self.config.dir.clone();
+        let dir = self.config.dir.join(BLOCKS_DIR);
         let reason = cause.to_string();
         let written = tokio::task::spawn_blocking(move || write_discard_marker(&dir, &reason))
             .await
@@ -3629,7 +3674,7 @@ fn write_discard_marker(dir: &std::path::Path, reason: &str) -> std::io::Result<
     sync_dir(dir)
 }
 
-/// With the discard marker in `dir`, removes every entry,
+/// With the discard marker in the blocks' folder `dir`, removes every entry,
 /// then the marker, so the cache opens empty; a crash part-way repeats it.
 fn discard_if_marked(dir: &std::path::Path) -> Result<()> {
     let marker = dir.join(DISCARD_MARKER);

@@ -51,6 +51,7 @@ pub struct QueryBuilder {
     query_id: Uuid,
     cancellation_token: Option<CancellationToken>,
     read_only: bool,
+    read_only_for_every_caller: bool,
     results_cache_mode: ResultsCacheMode,
     runtime_binding: QueryRuntimeBinding,
     emit_tracker: bool,
@@ -69,6 +70,7 @@ impl QueryBuilder {
             table_allowlist: None,
             cancellation_token: None,
             read_only: false,
+            read_only_for_every_caller: false,
             results_cache_mode: ResultsCacheMode::default(),
             runtime_binding: QueryRuntimeBinding::QueryRuntime,
             emit_tracker: true,
@@ -92,6 +94,7 @@ impl QueryBuilder {
             table_allowlist: None,
             cancellation_token: None,
             read_only: false,
+            read_only_for_every_caller: false,
             results_cache_mode: ResultsCacheMode::default(),
             runtime_binding: QueryRuntimeBinding::QueryRuntime,
             emit_tracker: true,
@@ -117,6 +120,7 @@ impl QueryBuilder {
             query_id: new_query_id(),
             table_allowlist: None,
             read_only: false,
+            read_only_for_every_caller: false,
             cancellation_token: None,
             results_cache_mode: ResultsCacheMode::default(),
             runtime_binding: QueryRuntimeBinding::QueryRuntime,
@@ -183,6 +187,16 @@ impl QueryBuilder {
     #[must_use]
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    /// Enforce read-only SQL execution, as [`Self::read_only`] does, for a query that is
+    /// read-only whoever asks (SQL a model generated, a peer's read): a refusal does not tell
+    /// the caller to use credentials that may write, which would not help.
+    #[must_use]
+    pub fn read_only_for_every_caller(mut self) -> Self {
+        self.read_only = true;
+        self.read_only_for_every_caller = true;
         self
     }
 
@@ -275,6 +289,7 @@ impl QueryBuilder {
             query_id: self.query_id,
             cancellation_token: self.cancellation_token,
             read_only: self.read_only,
+            read_only_for_every_caller: self.read_only_for_every_caller,
             results_cache_mode: self.results_cache_mode,
             runtime_binding: self.runtime_binding,
             serialized_plan_cache_key: self.serialized_plan_cache_key,
@@ -310,7 +325,7 @@ mod tests {
 
     /// Query metrics are emitted from `QueryTracker::finish`, so the tracker must
     /// be built even when task history is disabled. End-to-end coverage:
-    /// `crates/runtime/tests/metrics.rs`.
+    /// `crates/runtime-http/tests/metrics.rs`.
     #[tokio::test]
     async fn tracker_is_built_when_task_history_is_disabled() {
         let query = QueryBuilder::new("SELECT 1", datafusion_with_task_history(false)).build();

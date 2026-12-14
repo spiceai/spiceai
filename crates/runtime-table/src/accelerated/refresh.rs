@@ -773,19 +773,33 @@ fn time_format_mismatch_fix(data_type: &arrow::datatypes::DataType, format_key: 
     }
 }
 
+/// The format a time column is read with when its Spicepod sets none.
+const DEFAULT_TIME_FORMAT: TimeFormat = TimeFormat::Timestamp;
+
+/// The error for a time column whose data type does not match its format: `time_format` is the
+/// format the Spicepod sets, or `None` when it sets none and [`DEFAULT_TIME_FORMAT`] applies.
 fn time_format_mismatch_message(
     table_name: &str,
     column_name: &str,
-    time_format: TimeFormat,
+    time_format: Option<TimeFormat>,
     data_type: &arrow::datatypes::DataType,
     keys: TimeFormatConfigKeys,
 ) -> String {
+    let format_key = keys.format;
+    let configured = match time_format {
+        Some(format) => format!(
+            "`{format_key}` is configured as '{}'",
+            time_format_spicepod_name(format)
+        ),
+        None => format!(
+            "`{format_key}` is not set, so it defaults to '{}'",
+            time_format_spicepod_name(DEFAULT_TIME_FORMAT)
+        ),
+    };
     format!(
-        "`{column_key}` '{column_name}' in dataset '{table_name}' has data type '{data_type}', but `{format_key}` is configured as '{format}'. {fix} See: {TIME_FORMAT_DOCS}",
+        "`{column_key}` '{column_name}' in dataset '{table_name}' has data type '{data_type}', but {configured}. {fix} See: {TIME_FORMAT_DOCS}",
         column_key = keys.column,
-        format_key = keys.format,
-        format = time_format_spicepod_name(time_format),
-        fix = time_format_mismatch_fix(data_type, keys.format),
+        fix = time_format_mismatch_fix(data_type, format_key),
     )
 }
 
@@ -847,8 +861,7 @@ fn validate_time_format_for_column(
         return Ok(());
     }
 
-    let time_format = time_format.unwrap_or(TimeFormat::Timestamp);
-    if time_format_matches_data_type(data_type, time_format) {
+    if time_format_matches_data_type(data_type, time_format.unwrap_or(DEFAULT_TIME_FORMAT)) {
         return Ok(());
     }
 
@@ -1311,6 +1324,128 @@ impl Refresher {
             }
             Ok(None) => Ok(()),
             Err(source) => Err(super::Error::FailedToRebuildIndex {
+                dataset_name: self.dataset_name.to_string(),
+                source,
+            }),
+        }
+    }
+
+    /// A replica never starts this dataset's change stream. Indexes that skip a
+    /// replacing window while a stream is attached must clear that attachment
+    /// before the replica replays the committed acceleration.
+    pub(crate) fn prepare_replica_indexes(&self) {
+        for index in crate::accelerated::refresh_task::collect_all_indexes(
+            &self.accelerator,
+            &self.federated,
+        ) {
+            index.replica_has_no_stream();
+        }
+    }
+
+    /// The indexes of this dataset a replica keeps in step with the committed
+    /// acceleration ([`spice_table::Index::follows_committed_accelerator`]).
+    fn replica_following_indexes(&self) -> Vec<Arc<dyn spice_table::Index + Send + Sync>> {
+        crate::accelerated::refresh_task::collect_all_indexes(&self.accelerator, &self.federated)
+            .into_iter()
+            .filter(|index| index.follows_committed_accelerator())
+            .collect()
+    }
+
+    /// Whether the source provider is still deferred, so indexes layered over it
+    /// have not attached yet.
+    pub(crate) fn source_pending(&self) -> bool {
+        self.federated.try_table_provider_sync().is_none()
+    }
+
+    /// Waits for a source provider that was deferred at the replica's first look
+    /// to resolve. Returns `true` when it resolved to a real provider, whether
+    /// this call waited for it or another task resolved it first, so the caller
+    /// looks again for indexes layered over the source. `false` when it fell back
+    /// (cancelled during shutdown, or the task panicked).
+    pub(crate) async fn resolve_deferred_source(&self) -> bool {
+        self.federated.try_wait_table_provider().await.is_ok()
+    }
+
+    /// Whether any index of this dataset needs a replica to replay the
+    /// committed acceleration into it. When none does, the replica has nothing
+    /// to follow beyond what Cayenne's own view refresh already does.
+    pub(crate) fn has_replica_following_indexes(&self) -> bool {
+        !self.replica_following_indexes().is_empty()
+    }
+
+    /// Confirm the object-native dataset head and return the catalog revision
+    /// this acceleration now holds. `Ok(None)` when the accelerator has no
+    /// engine store (it is not Cayenne).
+    pub(crate) async fn follow_committed_revision(
+        &self,
+    ) -> std::result::Result<Option<u64>, data_accelerator_api::store::BoxError> {
+        let Some(store) = data_accelerator_api::find_engine_store(
+            self.accelerator.as_ref(),
+            spice_table::LayerWalk::Write,
+        ) else {
+            return Ok(None);
+        };
+        store.follow_committed_revision().await.map(Some)
+    }
+
+    /// Replays the rows the accelerator holds through every index of this dataset
+    /// that reports [`spice_table::Index::follows_committed_accelerator`], in a
+    /// replacing window so a later writer refresh is not merged into a stale
+    /// replica index.
+    pub(crate) async fn replace_sidecar_indexes_from_accelerator(&self) -> super::Result<()> {
+        if self.refresh_mode().await == RefreshMode::Caching {
+            return Ok(());
+        }
+
+        let indexes = self.replica_following_indexes();
+        if indexes.is_empty() {
+            return Ok(());
+        }
+        // Only replicas replay here. An index that attached since the last look
+        // (over a source that resolved late) is put in replica mode before its
+        // first window, so it never reaches a shared tier or re-embeds.
+        for index in &indexes {
+            index.replica_has_no_stream();
+        }
+
+        let _write_guard = self.accelerator_write_mutex.lock().await;
+        let start = std::time::Instant::now();
+        let dataset_name = self.dataset_name.clone();
+        let accelerator = Arc::clone(&self.accelerator);
+        let runtime_env = self.query_runtime_env.clone().unwrap_or_else(|| {
+            runtime_object_store::registry::default_runtime_env(self.io_runtime.clone())
+        });
+        let replace = async move {
+            super::index_rebuild::replace_indexes_from_accelerator(
+                &dataset_name,
+                &accelerator,
+                &indexes,
+                runtime_env,
+            )
+            .await
+        };
+        let result = match &self.cpu_runtime {
+            // Owned so that aborting the follower (table shutdown) aborts the replay
+            // too, rather than detaching it past the write guard it runs under.
+            Some(cpu_runtime) => tokio_util::task::AbortOnDropHandle::new(cpu_runtime.spawn(
+                tracing::Instrument::instrument(replace, tracing::Span::current()),
+            ))
+            .await
+            .unwrap_or_else(|e| Err(datafusion::error::DataFusionError::External(Box::new(e)))),
+            None => replace.await,
+        };
+
+        match result {
+            Ok(Some(rows)) => {
+                tracing::debug!(
+                    "Rebuilt the search index of dataset '{}' from {rows} committed row(s) in {}ms.",
+                    self.dataset_name,
+                    start.elapsed().as_millis()
+                );
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(source) => Err(super::Error::FailedToFollowReplicaIndex {
                 dataset_name: self.dataset_name.to_string(),
                 source,
             }),
@@ -3011,6 +3146,30 @@ mod tests {
         let (_refresher, refresh_completion, trigger, open, entered, refresh_handle) =
             started_gated_refresher().await;
 
+        // A full refresher with no checkpoint schedules a startup refresh, which
+        // races a trigger sent now. Let it finish with the gate open first, so
+        // the refresh the gate holds below is the one this test triggers, and
+        // its id is issued before the waiters are taken.
+        open.send_replace(true);
+        assert_eq!(
+            timeout(Duration::from_secs(5), refresh_completion.any().wait())
+                .await
+                .expect("the startup refresh completes"),
+            crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered,
+            "the startup refresh succeeds"
+        );
+        open.send_replace(false);
+        let settled = refresh_completion.completed_requests();
+        assert_eq!(
+            refresh_completion.issued_requests(),
+            settled,
+            "no refresh may be pending once the startup refresh has completed"
+        );
+
+        // Taken before the trigger, so it is answered by the triggered refresh
+        // itself: how the test knows that refresh finished without polling.
+        let first_done = refresh_completion.next();
+
         // Trigger the first refresh and wait until it is inside the source scan,
         // where the gate holds it. It cannot complete from here.
         let mut entered_rx = entered.subscribe();
@@ -3022,30 +3181,39 @@ mod tests {
 
         // Independent waiters, both taken with that refresh in flight: one to
         // prove it does not answer them, one left for the refresh triggered
-        // afterwards. `first_done` is how the test knows the first refresh
-        // finished without polling for it.
+        // afterwards.
         let in_flight_waiter = refresh_completion.next();
         let next_request_waiter = refresh_completion.next();
-        let first_done = refresh_completion.any();
         assert_eq!(
-            refresh_completion.completed_requests(),
-            0,
-            "the gate must hold the first refresh open until its waiters are taken"
+            (
+                refresh_completion.issued_requests(),
+                refresh_completion.completed_requests()
+            ),
+            (settled + 1, settled),
+            "the held refresh must be the triggered one, numbered before its waiters were taken and not yet complete"
         );
 
         open.send_replace(true);
-        timeout(Duration::from_secs(5), first_done.wait())
-            .await
-            .expect("the released refresh completes");
+        assert_eq!(
+            timeout(Duration::from_secs(5), first_done.wait())
+                .await
+                .expect("the released refresh completes"),
+            crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered,
+            "the released refresh succeeds"
+        );
 
         let _ = timeout(Duration::from_millis(500), in_flight_waiter.wait())
             .await
             .expect_err("a refresh already running when the waiter was taken must not answer it");
 
         trigger.send(None).await.expect("trigger is accepted");
-        timeout(Duration::from_secs(5), next_request_waiter.wait())
-            .await
-            .expect("the refresh requested after the waiter must answer it");
+        assert_eq!(
+            timeout(Duration::from_secs(5), next_request_waiter.wait())
+                .await
+                .expect("the refresh requested after the waiter must answer it"),
+            crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered,
+            "the refresh requested after the waiter succeeds"
+        );
 
         drop(refresh_handle);
     }
@@ -4733,7 +4901,7 @@ mod tests {
             time_format_mismatch_message(
                 "events",
                 "ts",
-                TimeFormat::UnixSeconds,
+                Some(TimeFormat::UnixSeconds),
                 &DataType::Utf8,
                 TIME_COLUMN_FORMAT_KEYS,
             )
@@ -4765,7 +4933,7 @@ mod tests {
             time_format_mismatch_message(
                 "events",
                 "ts",
-                TimeFormat::UnixSeconds,
+                Some(TimeFormat::UnixSeconds),
                 &data_type,
                 TIME_COLUMN_FORMAT_KEYS,
             )
@@ -4875,7 +5043,7 @@ mod tests {
             time_format_mismatch_message(
                 "events",
                 "day",
-                TimeFormat::UnixSeconds,
+                Some(TimeFormat::UnixSeconds),
                 &DataType::Date32,
                 TIME_PARTITION_FORMAT_KEYS,
             )
@@ -4891,6 +5059,24 @@ mod tests {
         assert!(
             message.contains("`time_partition_column` 'day'"),
             "{message}"
+        );
+    }
+
+    /// A Spicepod that sets no `time_format` is not told it configured the default.
+    #[test]
+    fn test_validate_time_column_without_time_format_says_it_defaulted() {
+        let refresh = Refresh::new(RefreshMode::Append).time_column("ts".to_string());
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        )]));
+        let err = refresh
+            .validate_time_format("events", &schema)
+            .expect_err("the default `timestamp` format does not match a timestamptz column");
+        assert_eq!(
+            err.to_string(),
+            "`time_column` 'ts' in dataset 'events' has data type 'Timestamp(µs, \"UTC\")', but `time_format` is not set, so it defaults to 'timestamp'. Set `time_format` to `timestamptz`. See: https://spiceai.org/docs/reference/spicepod/datasets#time_format"
         );
     }
 

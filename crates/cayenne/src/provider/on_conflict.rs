@@ -111,10 +111,11 @@ pub(crate) enum TombstoneActivation {
     /// It commits inactive; the publish activates it in memory and queues its
     /// durable flip.
     AtPublish,
-    /// It commits active, in the record that makes the replacement live (a
-    /// keyed write into a new protected snapshot at final keys), and its id is
-    /// in the table's `inlined_tombstones_awaiting_publish` until the publish,
-    /// which then neither activates it in memory nor queues a flip.
+    /// It commits active, in the record that makes the replacement live, and
+    /// the publish neither activates it in memory nor queues a flip. Its id is
+    /// in the table's `inlined_tombstones_awaiting_publish` from before the
+    /// commit until the publish, which removes it; a write that did not commit
+    /// removes it too, and one whose outcome is unknown keeps it.
     Committed,
 }
 
@@ -503,6 +504,26 @@ pub(crate) struct RowCountExactnessTaintingDeletionSink {
     pub(crate) inner: Arc<dyn DeletionSink>,
 }
 
+/// The outermost sink of a user `DELETE`: it admits the delete as one write
+/// (`super::hand_over`) and runs the sinks it wraps within it, so what they
+/// change before the inner delete (the row count's exactness) and after it
+/// (the in-memory tier) is part of the write a take-over waits for.
+pub(crate) struct AdmittedDeletionSink {
+    pub(crate) table: CayenneTableProvider,
+    pub(crate) inner: Arc<dyn DeletionSink>,
+}
+
+#[async_trait]
+impl DeletionSink for AdmittedDeletionSink {
+    async fn delete_from(
+        &self,
+        context: Arc<TaskContext>,
+    ) -> std::result::Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        let permit = self.table.admit_write()?;
+        permit.within(self.inner.delete_from(context)).await
+    }
+}
+
 #[async_trait]
 impl DeletionSink for RowCountExactnessTaintingDeletionSink {
     async fn delete_from(
@@ -693,6 +714,8 @@ impl DeletionSink for InlineAwareDeletionSink {
             Some(self.table.write_lock_arc().lock_owned().await)
         };
         self.table.ensure_publication_outcome_known()?;
+        // The delete runs until this drops (`super::hand_over`).
+        let _permit = self.table.admit_write()?;
         self.table.mark_maintained_aggregates_stale();
         if position_based {
             // As `PkKeysetInvalidatingDeletionSink` does before a delete it cannot
@@ -749,6 +772,13 @@ impl DeletionSink for InlineAwareDeletionSink {
             let awaiting_publish = self
                 .table
                 .hold_replaced_inlined_entries(&inline_rewrite.replaced);
+            if let Some(prepared) = &mut prepared_file_delete {
+                prepared.catalog_commit_started(
+                    self.table.metadata_catalog(),
+                    self.table.table_id(),
+                    Some(self.table.publication_outcome_flag()),
+                );
+            }
             if let Err(error) = self
                 .table
                 .metadata_catalog()
@@ -764,6 +794,9 @@ impl DeletionSink for InlineAwareDeletionSink {
                 )
                 .await
             {
+                if let Some(prepared) = &mut prepared_file_delete {
+                    prepared.catalog_commit_returned_error();
+                }
                 self.table
                     .release_replaced_inlined_entries(&awaiting_publish);
                 return Err(Box::new(error));

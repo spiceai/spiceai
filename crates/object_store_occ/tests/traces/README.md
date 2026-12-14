@@ -6,7 +6,7 @@ changes the files; every set must still replay.
 
 The fault-store, commit, source and window replays run against InMemory and
 LocalConditionalPut::new_durable. The window replay maps every model action:
-each Checkpoint(c) writes the prototype checkpoint at commit c and the next
+each Checkpoint(c) writes the checkpoint at commit c and the next
 accepted commit publishes the floor, Gc runs the head log's `Collector`, Tick
 runs the store's clock one retention ahead, Restart starts a new collector, and
 Query reads the head and holds the reads of what it lists at a read gate.
@@ -97,7 +97,7 @@ batch and verifies the failed-poll cursor stays unchanged.
 | window | Append(z) | Prepare, persist, held commit, deliver, respond with exactly sized record. Refuse drops if batch create remains gated. |
 | window | Observe | Refresh pending-copy list from inline sealing attempts. |
 | window | Create(j) | Apply pending immutable copy j with gate temporarily open. |
-| window | Checkpoint(c) | publish_checkpoint(c, serialized serial prefix [..c]) on the current writer, which is kept for the next prepare so the next accepted commit publishes the floor. Model `c` is a listed batch end or the record before the window; commits number from 1, so model `c` is prototype commit `c`. A refusal fails the replay. |
+| window | Checkpoint(c) | publish_checkpoint(c, serialized serial prefix [..c]) on the current writer, which is kept for the next prepare so the next accepted commit publishes the floor. Model `c` is a listed batch end or the record before the window; commits number from 1, so model `c` is head-log commit `c`. A refusal fails the replay. |
 | window | Gc | `Collector::collect` on a collector kept across the trace, with a one-hour retention (zero under the `GcEarly` control). |
 | window | Tick | Let a running query finish (below), then run the store's clock ahead by exactly the retention, so a floor stamped before the Tick is due after it and not before. |
 | window | Restart | Replace the collector with a new one, which knows no stamps. |

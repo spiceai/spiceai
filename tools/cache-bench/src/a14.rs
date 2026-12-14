@@ -19,7 +19,7 @@ limitations under the License.
 //! derives, read with the design's cold-open request pattern (head; then the
 //! checkpoint root and the tail batches in parallel; then pages; then deletion
 //! vectors), 16 requests in flight, from the modeled store or from a filled
-//! `object_store_cache::NodeCache` (the shipped node disk cache, default
+//! `object_store_cache::NodeCache` (the shipped warm tier, default
 //! tuning: 1 MiB blocks, caching what `spiced` caches: data files and
 //! deletion vectors, not metastore objects).
 //!

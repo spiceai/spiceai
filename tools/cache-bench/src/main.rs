@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! `cache-bench`: measures the shipped Cayenne node disk cache
+//! `cache-bench`: measures the Cayenne warm tier as it ships
 //! (`object_store_cache::NodeCache`, bound as `cayenne::disk_cache` binds it)
 //! in front of an object store: open-loop workloads through its `ObjectStore`
 //! interface (`workload`), cold opens of metastore-like objects (`a14`), and
@@ -42,7 +42,7 @@ use crate::store::StoreArgs;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Benchmark harness for the node disk cache in front of object storage"
+    about = "Benchmark harness for the warm tier in front of object storage"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -90,13 +90,13 @@ enum Cmd {
         #[arg(long, default_value = "lineitem")]
         table: String,
     },
-    /// Open-loop workloads through the node disk cache.
+    /// Open-loop workloads through the warm tier.
     Workload {
         #[command(subcommand)]
         kind: Box<workload::Kind>,
     },
     /// Synthetic metastore objects and footer regions read with the cold-open
-    /// request pattern, from the modeled store or a filled disk cache.
+    /// request pattern, from the modeled store or a filled warm tier.
     A14(a14::A14Args),
     /// Run a suite file: every step on every arm, repeated, into one results
     /// directory with its sources and report.
