@@ -32225,6 +32225,7 @@ impl CayenneTableProvider {
                     .merge(
                         QueuedStatistics {
                             stats,
+                            flushed: None,
                             live_rows_delta,
                             live_rows_delta_count: u64::from(live_rows_delta != 0),
                         },
@@ -32244,6 +32245,39 @@ impl CayenneTableProvider {
             }
         }
 
+        self.spawn_post_write_maintenance_loop();
+    }
+
+    /// Hand the statistics of the rows an inline flush wrote to its data file
+    /// to the next maintenance pass, which records them with the statistics of
+    /// the writes that are waiting for it.
+    ///
+    /// The flush writes no statistics itself: its caller holds `write_lock`,
+    /// and a statistics write made there is one more durable write that every
+    /// append waits for. The rows were counted when they were buffered, so the
+    /// pass adds no row and no null for them, only their distinct-value
+    /// sketches and their bounds (see [`QueuedStatistics::flushed`]).
+    ///
+    /// Call it holding `write_lock`, which whatever advances the statistics
+    /// epoch holds, so the epoch read here is the one the rows are visible
+    /// under. The pass drops what is queued under an epoch that an overwrite
+    /// or a full rewrite has since recorded statistics for.
+    fn queue_flushed_statistics(&self, stats: Arc<ColumnStatsAccumulator>) {
+        {
+            let mut maintenance_state = self.post_write_maintenance.state.lock();
+            let statistics_epoch = self.post_write_maintenance.statistics_epoch();
+            maintenance_state
+                .statistics
+                .entry(statistics_epoch)
+                .or_default()
+                .merge(
+                    QueuedStatistics {
+                        flushed: Some(stats),
+                        ..QueuedStatistics::default()
+                    },
+                    self.table_schema().as_ref(),
+                );
+        }
         self.spawn_post_write_maintenance_loop();
     }
 
@@ -37937,6 +37971,25 @@ impl CayenneTableProvider {
         };
         self.compact_protected_snapshots_subset_with(Some(write), usize::MAX)
             .await
+    }
+
+    /// `write_lock` for a maintenance step that may be skipped: at once when it
+    /// is free, also while the table closes; otherwise once its holder
+    /// releases it, or `None` once [`Self::quiesce`] closes maintenance first,
+    /// so that closing never waits for a writer.
+    async fn write_lock_unless_closing_behind_a_writer(
+        &self,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let write_lock = self.write_lock_arc();
+        if let Ok(free) = Arc::clone(&write_lock).try_lock_owned() {
+            return Some(free);
+        }
+        let mut closed = self.maintenance_close.subscribe();
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => None,
+            write = write_lock.lock_owned() => Some(write),
+        }
     }
 
     /// `write_lock`, once the writers that hold it or queued for it before have
@@ -44236,6 +44289,29 @@ impl CayenneTableProvider {
         queued: BTreeMap<u64, QueuedStatistics>,
         delta_is_exact: bool,
     ) -> (u64, bool) {
+        // A record written for flushes alone restates the table's row count as
+        // this process last recorded it. Whatever replaces the table's rows or
+        // its statistics record holds `write_lock` until it has recorded its
+        // own (an overwrite until it finishes, a move to the datalake until it
+        // re-baselines), so that record waits for the lock, as a flush's own
+        // statistics write did when it ran under it. Nothing is appending
+        // then: every append queues statistics of its own, which this pass
+        // would be recording. `write_lock` before the statistics lock, the
+        // order every writer takes them in.
+        let flushes_alone = queued
+            .values()
+            .all(|queued| queued.stats.is_none() && queued.live_rows_delta_count == 0);
+        let _write_guard = if flushes_alone {
+            let Some(write_guard) = self.write_lock_unless_closing_behind_a_writer().await else {
+                // The table is closing while a writer holds the lock. What the
+                // flushes had to add sizes joins and answers no query, and
+                // nothing else was queued.
+                return (0, false);
+            };
+            Some(write_guard)
+        } else {
+            None
+        };
         let _stats_persistence_guard = self.table_statistics_persistence_lock.lock().await;
         let counted_below = self.post_write_maintenance.counted_below_epoch();
         let mut counted = 0_u64;
@@ -44249,22 +44325,109 @@ impl CayenneTableProvider {
             }
         }
         let Some(stats) = pending.stats else {
-            return (counted, false);
+            // Only flushes queued statistics: nothing to count.
+            let persisted = match pending.flushed {
+                Some(flushed) => self.record_flushed_statistics_locked(&flushed).await,
+                None => false,
+            };
+            return (counted, persisted);
         };
         let persisted = self
-            .persist_table_stats_locked(
+            .persist_table_stats_locked_with_flushed(
                 &stats,
                 RowCountUpdate::Delta {
                     delta: pending.live_rows_delta,
                     exact: delta_is_exact,
                 },
                 false,
+                pending.flushed.as_deref(),
             )
             .await;
         if persisted {
             counted = counted.saturating_add(pending.live_rows_delta_count);
         }
         (counted, persisted)
+    }
+
+    /// Add what inline flushes have to add to the table's statistics record
+    /// for the rows they wrote, when no write's statistics are being recorded
+    /// with them: the rows' distinct-value sketches, and their bounds. The row
+    /// count and the null counts stay as the writes that buffered the rows
+    /// recorded them. Returns whether a record was written. The caller holds
+    /// `table_statistics_persistence_lock`.
+    ///
+    /// Nothing is written when the table's schema is no longer the one the
+    /// flushes encoded under, or when the table has no statistics record: the
+    /// buffered writes' own statistics create it, and a record made here would
+    /// state a row count before theirs has landed. A failed write costs a
+    /// join-size estimate, and is not retried.
+    async fn record_flushed_statistics_locked(&self, flushed: &ColumnStatsAccumulator) -> bool {
+        if flushed.schema() != self.table_schema().as_ref() {
+            return false;
+        }
+        let cached = self.table_statistics.read().raw.clone();
+        let existing = match cached {
+            Some(existing) => existing,
+            None => {
+                match Self::read_persisted_table_statistics(&self.catalog, &self.table_metadata)
+                    .await
+                {
+                    PersistedTableStatistics::Present(existing) => existing,
+                    PersistedTableStatistics::Absent | PersistedTableStatistics::Unreadable => {
+                        return false;
+                    }
+                }
+            }
+        };
+        let (statistics_blob, ndv_sketches) = Self::with_flushed_statistics(
+            flushed,
+            existing.statistics_blob.clone(),
+            existing.ndv_sketches.clone(),
+        );
+        if statistics_blob == existing.statistics_blob && ndv_sketches == existing.ndv_sketches {
+            return false;
+        }
+        let record = TableStatistics {
+            statistics_blob,
+            ndv_sketches,
+            // This write changes no count, so it never makes one exact: a
+            // count whose exactness is in doubt stays in doubt, also one that
+            // is only not being served as exact for now.
+            num_rows_exact: existing.num_rows_exact
+                && !self.row_count_taint_pending.load(Ordering::Acquire)
+                && self.table_statistics.read().count_exact,
+            ..existing
+        };
+        if let Err(error) = self.catalog.upsert_table_statistics(&record).await {
+            tracing::debug!(
+                table = %self.table_metadata.table_name,
+                %error,
+                "Failed to record the statistics of rows moved into a data file; the table's distinct-value estimates do not include them"
+            );
+            return false;
+        }
+        self.table_stats_recorded(record);
+        true
+    }
+
+    /// `statistics_blob` and `ndv_sketches` with what inline flushes add for
+    /// the rows they wrote: each column's bounds widened to the rows
+    /// ([`ColumnStatsAccumulator::widened_bounds_blob`]; a blob that cannot be
+    /// widened stays as it is), and the rows' distinct-value sketches merged
+    /// in.
+    fn with_flushed_statistics(
+        flushed: &ColumnStatsAccumulator,
+        statistics_blob: Vec<u8>,
+        ndv_sketches: Option<Vec<u8>>,
+    ) -> (Vec<u8>, Option<Vec<u8>>) {
+        let statistics_blob = flushed
+            .widened_bounds_blob(&statistics_blob)
+            .unwrap_or(statistics_blob);
+        let mut sketches = flushed.to_ndv_sketches();
+        if let Some(recorded) = ndv_sketches.as_deref() {
+            sketches.merge_serialized(recorded);
+        }
+        (statistics_blob, sketches.serialize().or(ndv_sketches))
     }
 
     /// Take the statistics persistence lock, for an overwrite that commits its
@@ -44666,12 +44829,40 @@ impl CayenneTableProvider {
         num_rows_update: RowCountUpdate,
         replace_aggregate: bool,
     ) -> bool {
-        let Some(stats) = self
+        self.persist_table_stats_locked_with_flushed(
+            accumulator,
+            num_rows_update,
+            replace_aggregate,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::persist_table_stats_locked`], with what inline flushes add for
+    /// the rows they wrote (`flushed`) in the same record; see
+    /// [`Self::with_flushed_statistics`].
+    async fn persist_table_stats_locked_with_flushed(
+        &self,
+        accumulator: &ColumnStatsAccumulator,
+        num_rows_update: RowCountUpdate,
+        replace_aggregate: bool,
+        flushed: Option<&ColumnStatsAccumulator>,
+    ) -> bool {
+        let Some(mut stats) = self
             .prepare_table_stats_locked(accumulator, num_rows_update, replace_aggregate)
             .await
         else {
             return false;
         };
+        // Flushed rows of another schema's columns add nothing: the record
+        // just prepared is at the live schema.
+        if let Some(flushed) = flushed.filter(|flushed| flushed.schema() == accumulator.schema()) {
+            (stats.statistics_blob, stats.ndv_sketches) = Self::with_flushed_statistics(
+                flushed,
+                std::mem::take(&mut stats.statistics_blob),
+                stats.ndv_sketches.take(),
+            );
+        }
         #[cfg(test)]
         {
             let hook = self.test_statistics_publish_hook.lock().take();
@@ -52319,13 +52510,7 @@ impl CayenneTableProvider {
             }
         }
 
-        // Persist table stats from the checkpoint write (best-effort; logs on
-        // error). The flushed rows were already counted on insert (inline-data
-        // commit) — this only moves them from the metastore to Vortex files — so
-        // the live count is `Unchanged`; only the min/max/NDV blob re-merges
-        // (idempotently).
-        self.persist_table_stats(&stats, RowCountUpdate::Unchanged)
-            .await;
+        self.queue_flushed_statistics(stats);
         // A flush can make a pass due that no later write would schedule: its
         // files count toward the small-file trigger, and a keyed flush adds a
         // protected snapshot.

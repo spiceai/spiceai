@@ -746,6 +746,265 @@ fn versioned_batch(schema: &SchemaRef, ids: &[i64], version: u64) -> RecordBatch
     .expect("versioned batch")
 }
 
+/// `logs_schema` with a nullable column, so a statistics record has null
+/// counts to keep.
+fn nullable_logs_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, false),
+        Field::new("trace", DataType::Int64, true),
+    ]))
+}
+
+/// Rows of [`nullable_logs_schema`]: every fourth `trace` is null.
+fn nullable_logs_batch(schema: &SchemaRef, ids: std::ops::Range<i64>) -> RecordBatch {
+    let bodies: Vec<String> = ids.clone().map(|id| format!("log line {id}")).collect();
+    let trace: Int64Array = ids.clone().map(|id| (id % 4 != 0).then_some(id)).collect();
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(ids)),
+            Arc::new(StringArray::from(bodies)),
+            Arc::new(trace),
+        ],
+    )
+    .expect("nullable logs batch")
+}
+
+async fn create_nullable_logs_table(
+    fixture: &common::TestFixture,
+    name: &str,
+    runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+) -> Result<CayenneTableProvider, Box<dyn std::error::Error>> {
+    fixture
+        .data_store
+        .create(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            runtime_env,
+            CreateTableOptions {
+                table_name: name.to_string(),
+                schema: nullable_logs_schema(),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: fixture.data_store.base_path(name),
+                partition_column: None,
+                vortex_config: inline_config(),
+            },
+        )
+        .await
+}
+
+/// What the table's statistics record states: its row count, whether that
+/// count is exact, the bounds of `id`, the null count of `trace`, and the
+/// distinct values its sketches estimate for `id` and `trace` (`None` without
+/// a sketch).
+#[derive(Debug, PartialEq, Eq)]
+struct RecordedStatistics {
+    rows: i64,
+    rows_exact: bool,
+    id_bounds: Option<(i64, i64)>,
+    trace_nulls: Option<usize>,
+    distinct_ids: Option<u64>,
+    distinct_traces: Option<u64>,
+}
+
+async fn recorded_statistics(
+    fixture: &common::TestFixture,
+    table_id: &str,
+) -> Result<RecordedStatistics, Box<dyn std::error::Error>> {
+    let record = fixture
+        .catalog
+        .get_table_statistics(table_id)
+        .await?
+        .ok_or("the table has a statistics record")?;
+    let schema = nullable_logs_schema();
+    let columns = cayenne::stats::deserialize_file_statistics(&record.statistics_blob, &schema)?;
+    let sketches = record
+        .ndv_sketches
+        .as_deref()
+        .and_then(cayenne::hll::NdvSketches::deserialize);
+    let columns =
+        cayenne::stats::file_statistics_to_df(&columns, &schema, record.num_rows).column_statistics;
+    let id_bound = |bound: &datafusion::common::stats::Precision<
+        datafusion::scalar::ScalarValue,
+    >| match bound.get_value() {
+        Some(datafusion::scalar::ScalarValue::Int64(Some(id))) => Some(*id),
+        _ => None,
+    };
+    Ok(RecordedStatistics {
+        rows: record.num_rows,
+        rows_exact: record.num_rows_exact,
+        id_bounds: id_bound(&columns[0].min_value).zip(id_bound(&columns[0].max_value)),
+        trace_nulls: columns[2].null_count.get_value().copied(),
+        distinct_ids: sketches.as_ref().and_then(|s| s.estimate(0)),
+        distinct_traces: sketches.as_ref().and_then(|s| s.estimate(2)),
+    })
+}
+
+#[test]
+fn a_flush_leaves_its_statistics_to_the_maintenance_pass_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::Sqlite,
+        a_flush_leaves_its_statistics_to_the_maintenance_pass,
+    )
+}
+
+#[test]
+fn a_flush_leaves_its_statistics_to_the_maintenance_pass_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        a_flush_leaves_its_statistics_to_the_maintenance_pass,
+    )
+}
+
+/// A flush writes no statistics itself: it commits its file and the removal
+/// of the entries whose rows the file holds, one record in an object-native
+/// log, and queues the rows' statistics for the table's maintenance pass. A
+/// statistics write of its own would be one more durable write made under the
+/// table's write lock, which every append waits for.
+///
+/// The pass then adds, for the flushed rows, only what the writes that
+/// buffered them left out: the rows' distinct-value sketches. Those writes
+/// already counted the rows and their nulls, and counting the nulls again
+/// would state twice as many as the column holds.
+async fn a_flush_leaves_its_statistics_to_the_maintenance_pass(
+    fixture: common::TestFixture,
+) -> TestResult {
+    let schema = nullable_logs_schema();
+    let runtime_env = SessionContext::new().runtime_env();
+    let name = "flush_statistics";
+    let table = Arc::new(create_nullable_logs_table(&fixture, name, runtime_env).await?);
+    let table_id = table.table_id().to_string();
+    // Two appends stay under the corpus size that makes a flush due, so the
+    // only flushes are the ones below.
+    common::insert_batch(&table, nullable_logs_batch(&schema, 0..1_000)).await?;
+    common::insert_batch(&table, nullable_logs_batch(&schema, 1_000..2_000)).await?;
+    table.drain_in_flight_maintenance().await?;
+    assert_eq!(
+        fixture.catalog.get_inlined_data_count(&table_id).await?,
+        2_000,
+        "both appends are buffered"
+    );
+    assert_eq!(
+        recorded_statistics(&fixture, &table_id).await?,
+        RecordedStatistics {
+            rows: 2_000,
+            rows_exact: true,
+            id_bounds: Some((0, 1_999)),
+            // Every fourth of 2,000 rows.
+            trace_nulls: Some(500),
+            distinct_ids: None,
+            distinct_traces: None,
+        },
+        "the buffered appends record their rows, and leave the sketches to the flush"
+    );
+    assert!(!table.statistics_queued(), "no statistics wait for a pass");
+    let commits_before = fixture.object_native_head_commit(name).await?;
+
+    assert_eq!(table.checkpoint_inlined_data().await?, 2_000);
+
+    assert!(
+        table.statistics_queued(),
+        "the flush queued its rows' statistics for the maintenance pass"
+    );
+    let commits_after = fixture.object_native_head_commit(name).await?;
+    // Counted while the statistics still wait: the pass, which runs after a
+    // delay, has then committed nothing of its own.
+    if let Some((before, after)) = commits_before
+        .zip(commits_after)
+        .filter(|_| table.statistics_queued())
+    {
+        assert_eq!(
+            after - before,
+            1,
+            "the flush's file and the removal of its entries are one record, and it commits no other"
+        );
+    }
+    assert_eq!(
+        fixture.catalog.get_inlined_data_count(&table_id).await?,
+        0,
+        "the flush removed the entries it wrote to its file"
+    );
+
+    table.drain_in_flight_maintenance().await?;
+    let flushed = recorded_statistics(&fixture, &table_id).await?;
+    eprintln!(
+        "FLUSH_STATISTICS backend={} after the flush and the pass: {flushed:?}",
+        fixture.backend_type.name()
+    );
+    assert_eq!(
+        (
+            flushed.rows,
+            flushed.rows_exact,
+            flushed.id_bounds,
+            flushed.trace_nulls
+        ),
+        (2_000, true, Some((0, 1_999)), Some(500)),
+        "the row count, the bounds and the null count stay as the appends recorded them"
+    );
+    // 2,000 ids and 1,500 traces, each distinct, within the sketch's error
+    // (under 2% at this size).
+    assert!(
+        flushed
+            .distinct_ids
+            .is_some_and(|ids| (1_900..=2_100).contains(&ids)),
+        "the pass recorded the 2,000 distinct ids: {:?}",
+        flushed.distinct_ids
+    );
+    assert!(
+        flushed
+            .distinct_traces
+            .is_some_and(|traces| (1_425..=1_575).contains(&traces)),
+        "the pass recorded the 1,500 distinct traces: {:?}",
+        flushed.distinct_traces
+    );
+
+    // A third append whose own statistics still wait for the pass when its
+    // rows are flushed: one pass records both, and counts the rows once.
+    common::insert_batch(&table, nullable_logs_batch(&schema, 2_000..3_000)).await?;
+    assert_eq!(table.checkpoint_inlined_data().await?, 1_000);
+    table.drain_in_flight_maintenance().await?;
+    let settled = recorded_statistics(&fixture, &table_id).await?;
+    assert_eq!(
+        (
+            settled.rows,
+            settled.rows_exact,
+            settled.id_bounds,
+            settled.trace_nulls
+        ),
+        (3_000, true, Some((0, 2_999)), Some(750)),
+        "the third append's rows and nulls are counted once"
+    );
+    assert!(
+        settled
+            .distinct_ids
+            .is_some_and(|ids| (2_850..=3_150).contains(&ids)),
+        "both flushes' sketches cover the 3,000 distinct ids: {:?}",
+        settled.distinct_ids
+    );
+    assert_eq!(
+        scan_rows_len(Arc::clone(&table)).await?,
+        3_000,
+        "every row is read once"
+    );
+    Ok(())
+}
+
+/// How many rows the table returns.
+async fn scan_rows_len(table: Arc<CayenneTableProvider>) -> Result<usize, String> {
+    let ctx = SessionContext::new();
+    ctx.register_table("logs", table)
+        .map_err(|e| e.to_string())?;
+    let batches = ctx
+        .sql("SELECT id FROM logs")
+        .await
+        .map_err(|e| e.to_string())?
+        .collect()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(batches.iter().map(RecordBatch::num_rows).sum())
+}
+
 #[test]
 fn a_scan_proceeds_while_a_primary_key_flush_encodes_sqlite() -> Result<(), String> {
     common::run_with_backend_blocking(
