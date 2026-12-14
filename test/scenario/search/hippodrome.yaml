@@ -1,0 +1,286 @@
+# Log search latency: the 57 queries of Datadog's Hippodrome log search benchmark, which are
+# the searchbench queries (https://github.com/quickwit-oss/searchbench, Apache-2.0) that all four
+# engines of run set `runs/hippo-20261105` answer. The SQL is translated from that run set's
+# ClickHouse queries (`runs/hippo-20261105/clickhouse-pr17/queries.sql`). Each comment gives the
+# searchbench query id and tags. For the spicepods in test/spicepods/scenario/sf1/search/hippodrome/.
+#
+# Known gap: `text_search` returns at most 10000 rows, so a count, group-by or time-window
+# filter over a term with more than 10000 matches only sees the 10000 best-scored rows.
+#
+# Not run yet: the queries that expand a token pattern (regexp, prefix, `LIKE` wildcards) against
+# the index's term dictionary. They are kept below, commented out, as their ClickHouse SQL.
+name: hippodrome
+
+queries:
+  # Q01 task=count filter=term freq=hi
+  - name: q01
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, 'error', "Body", 10000)
+
+  # Q02 task=count filter=term freq=lo
+  - name: q02
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, 'payment', "Body", 10000)
+
+  # Q03 task=count filter=and freq=hi (AND, 2 tokens)
+  - name: q03
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, '+failed +order', "Body", 10000)
+
+  # Q04 task=count filter=and freq=hi (AND, 4 tokens)
+  - name: q04
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, '+failed +charge +card +cache', "Body", 10000)
+
+  # Q05 task=count filter=and freq=lo (AND, 8 tokens)
+  - name: q05
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, '+failed +send +order +confirmation +email +service +expected +post', "Body", 10000)
+
+  # Q06 task=count filter=or freq=hi (OR, 2 tokens)
+  - name: q06
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, '+(error failed)', "Body", 10000)
+
+  # Q07 task=count filter=or freq=hi (OR, 4 tokens)
+  - name: q07
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, '+(connection request conversion post)', "Body", 10000)
+
+  # Q08 task=count filter=or freq=mid (OR, 8 tokens)
+  - name: q08
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, '+(payment exception refused send confirmation email expected deadline)', "Body", 10000)
+
+  # Q09 task=count filter=or,minmatch freq=hi (>=2 of 4)
+  - name: q09
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, '(+error +failed) (+error +charge) (+error +cache) (+failed +charge) (+failed +cache) (+charge +cache)', "Body", 10000)
+
+  # Q10 task=count filter=phrase freq=mid (phrase, 2 tokens)
+  - name: q10
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, '"place order"', "Body", 10000)
+
+  # Q11 task=count filter=phrase freq=mid (phrase, 4 tokens)
+  - name: q11
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, '"failed to place order"', "Body", 10000)
+
+  # Q12 task=count filter=phrase freq=lo (phrase, 8 tokens)
+  - name: q12
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, '"post to email service expected 200 got 500"', "Body", 10000)
+
+  # Q14 task=count filter=phrase,or freq=hi (phrase OR term)
+  - name: q14
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, '"failed to place order" charge', "Body", 10000)
+
+  # Q15 task=count filter=phrase,and freq=mid (phrase AND term)
+  - name: q15
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, '+"failed to place order" +charge', "Body", 10000)
+
+  # Q16 task=count filter=regexp freq=hi (charg.*)
+  # - name: q16
+  #   sql: SELECT count() FROM otel_logs WHERE hasAnyTokens(Body, (SELECT groupUniqArray(token) FROM mergeTreeTextIndex(currentDatabase(), otel_logs, text_idx) WHERE match(token, '^charg.*$')));
+
+  # Q17 task=count filter=regexp freq=hi (ord.*)
+  # - name: q17
+  #   sql: SELECT count() FROM otel_logs WHERE hasAnyTokens(Body, (SELECT groupUniqArray(token) FROM mergeTreeTextIndex(currentDatabase(), otel_logs, text_idx) WHERE match(token, '^ord.*$')));
+
+  # Q18 task=count filter=regexp freq=mid (conn.*)
+  # - name: q18
+  #   sql: SELECT count() FROM otel_logs WHERE hasAnyTokens(Body, (SELECT groupUniqArray(token) FROM mergeTreeTextIndex(currentDatabase(), otel_logs, text_idx) WHERE match(token, '^conn.*$')));
+
+  # Q19 task=count filter=regexp freq=hi (single-char wildcard mid: c.che -> cache)
+  # - name: q19
+  #   sql: SELECT count() FROM otel_logs WHERE hasAnyTokens(Body, (SELECT groupUniqArray(token) FROM mergeTreeTextIndex(currentDatabase(), otel_logs, text_idx) WHERE match(token, '^c.che$')));
+
+  # Q20 task=count filter=prefix freq=mid (conn)
+  # - name: q20
+  #   sql: SELECT count() FROM otel_logs WHERE hasAnyTokens(Body, (SELECT groupUniqArray(token) FROM mergeTreeTextIndex(currentDatabase(), otel_logs, text_idx) WHERE startsWith(token, 'conn')));
+
+  # Q21 task=count filter=prefix freq=hi (charg)
+  # - name: q21
+  #   sql: SELECT count() FROM otel_logs WHERE hasAnyTokens(Body, (SELECT groupUniqArray(token) FROM mergeTreeTextIndex(currentDatabase(), otel_logs, text_idx) WHERE startsWith(token, 'charg')));
+
+  # Q25 task=count filter=like freq=mid (prefix wildcard conn%)
+  # - name: q25
+  #   sql: SELECT count() FROM otel_logs WHERE hasAnyTokens(Body, (SELECT groupUniqArray(token) FROM mergeTreeTextIndex(currentDatabase(), otel_logs, text_idx) WHERE startsWith(token, 'conn')));
+
+  # Q26 task=count filter=like freq=hi (suffix wildcard %tion)
+  # - name: q26
+  #   sql: SELECT count() FROM otel_logs WHERE position(lower(Body), 'tion') > 0 AND arrayExists(x -> endsWith(x, 'tion'), tokens(lower(Body), 'splitByNonAlpha'));
+
+  # Q27 task=count filter=like freq=mid (middle wildcard %nnec%)
+  # - name: q27
+  #   sql: SELECT count() FROM otel_logs WHERE position(lower(Body), 'nnec') > 0 AND arrayExists(x -> position(x, 'nnec') > 0, tokens(lower(Body), 'splitByNonAlpha'));
+
+  # Q28 task=count filter=and,negation freq=hi (error but NOT cache)
+  - name: q28
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, '+error -cache', "Body", 10000)
+
+  # Q29 task=count filter=or,negation freq=hi (error/failed, excluding charge)
+  - name: q29
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, '+(error failed) -charge', "Body", 10000)
+
+  # Q30 task=count filter=term,window freq=hi (term + Timestamp BETWEEN 6h)
+  - name: q30
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, 'error', "Body", 10000) WHERE "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00'
+
+  # Q31 task=count filter=and,window freq=hi (term + service + Timestamp BETWEEN 6h)
+  - name: q31
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, 'failed', "Body", 10000) WHERE "ServiceName" = 'frontend' AND "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00'
+
+  # Q32 task=count filter=or,window freq=mid (8-token OR within a BETWEEN 6h window)
+  - name: q32
+    sql: >-
+      SELECT count(*) FROM text_search(otel_logs, '+(payment exception refused send confirmation email expected deadline)', "Body", 10000) WHERE "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00'
+
+  # Q54 task=group_by filter=or freq=hi (key=SeverityText, ordered)
+  - name: q54
+    sql: >-
+      SELECT "SeverityText", count(*) AS cnt FROM text_search(otel_logs, '+(error failed)', "Body", 10000) GROUP BY "SeverityText" ORDER BY cnt DESC
+
+  # Q55 task=group_by filter=term freq=hi (key=SeverityText, ordered)
+  - name: q55
+    sql: >-
+      SELECT "SeverityText", count(*) AS cnt FROM text_search(otel_logs, 'charge', "Body", 10000) GROUP BY "SeverityText" ORDER BY cnt DESC
+
+  # Q56 task=group_by filter=and freq=hi (key=SeverityText, NO order by)
+  - name: q56
+    sql: >-
+      SELECT "SeverityText", count(*) AS cnt FROM text_search(otel_logs, '+failed +order', "Body", 10000) GROUP BY "SeverityText"
+
+  # Q57 task=group_by filter=or freq=hi (key=ScopeName, top 20 ordered)
+  - name: q57
+    sql: >-
+      SELECT "ScopeName", count(*) AS cnt FROM text_search(otel_logs, '+(error failed)', "Body", 10000) GROUP BY "ScopeName" ORDER BY cnt DESC LIMIT 20
+
+  # Q58 task=group_by filter=regexp freq=hi (key=ScopeName)
+  # - name: q58
+  #   sql: SELECT ScopeName, count() AS cnt FROM otel_logs WHERE hasAnyTokens(Body, (SELECT groupUniqArray(token) FROM mergeTreeTextIndex(currentDatabase(), otel_logs, text_idx) WHERE match(token, '^charg.*$'))) GROUP BY ScopeName ORDER BY cnt DESC LIMIT 20;
+
+  # Q60 task=group_by filter=or freq=hi (key=ScopeName, NO order by)
+  - name: q60
+    sql: >-
+      SELECT "ScopeName", count(*) AS cnt FROM text_search(otel_logs, '+(error failed)', "Body", 10000) GROUP BY "ScopeName"
+
+  # Q61 task=group_by filter=term freq=hi (key=minute)
+  - name: q61
+    sql: >-
+      SELECT date_trunc('minute', "Timestamp") AS minute, count(*) AS cnt FROM text_search(otel_logs, 'error', "Body", 10000) GROUP BY minute ORDER BY minute
+
+  # Q62 task=group_by filter=and freq=hi (key=minute)
+  - name: q62
+    sql: >-
+      SELECT date_trunc('minute', "Timestamp") AS minute, count(*) AS cnt FROM text_search(otel_logs, '+failed +order', "Body", 10000) GROUP BY minute ORDER BY minute
+
+  # Q63 task=group_by filter=phrase freq=mid (key=minute)
+  - name: q63
+    sql: >-
+      SELECT date_trunc('minute', "Timestamp") AS minute, count(*) AS cnt FROM text_search(otel_logs, '"failed to place order"', "Body", 10000) GROUP BY minute ORDER BY minute
+
+  # Q64 task=group_by filter=or freq=hi (key=minute)
+  - name: q64
+    sql: >-
+      SELECT date_trunc('minute', "Timestamp") AS minute, count(*) AS cnt FROM text_search(otel_logs, '+(error failed charge)', "Body", 10000) GROUP BY minute ORDER BY minute
+
+  # Q65 task=group_by filter=term freq=hi (key=minute, NO order by)
+  - name: q65
+    sql: >-
+      SELECT date_trunc('minute', "Timestamp") AS minute, count(*) AS cnt FROM text_search(otel_logs, 'error', "Body", 10000) GROUP BY minute
+
+  # Q66 task=group_by filter=and freq=hi (key=SeverityText, Body term + indexed service)
+  - name: q66
+    sql: >-
+      SELECT "SeverityText", count(*) AS cnt FROM text_search(otel_logs, 'failed', "Body", 10000) WHERE "ServiceName" = 'frontend' GROUP BY "SeverityText" ORDER BY cnt DESC
+
+  # Q67 task=group_by filter=or freq=hi (two keys: SeverityText, ScopeName)
+  - name: q67
+    sql: >-
+      SELECT "SeverityText", "ScopeName", count(*) AS cnt FROM text_search(otel_logs, '+(error failed)', "Body", 10000) GROUP BY "SeverityText", "ScopeName" ORDER BY cnt DESC LIMIT 20
+
+  # Q68 task=recent filter=and,window freq=hi (recent failed-order logs from checkout)
+  - name: q68
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "SeverityText", "Body" FROM text_search(otel_logs, '+failed +order', "Body", 10000) WHERE "ServiceName" = 'checkout' AND "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY "Timestamp" DESC LIMIT 100
+
+  # Q69 task=recent filter=or,window freq=hi (recent error/failed/charge, severity>=warn)
+  - name: q69
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "SeverityText", "Body" FROM text_search(otel_logs, '+(error failed charge)', "Body", 10000) WHERE "SeverityNumber" >= 13 AND "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY "Timestamp" DESC LIMIT 100
+
+  # Q70 task=recent filter=term,window freq=hi (recent error logs in a 6h window)
+  - name: q70
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "SeverityText", "Body" FROM text_search(otel_logs, 'error', "Body", 10000) WHERE "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' ORDER BY "Timestamp" DESC LIMIT 100
+
+  # Q71 task=recent filter=phrase,window freq=mid (recent 'failed to place order')
+  - name: q71
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "SeverityText", "Body" FROM text_search(otel_logs, '"failed to place order"', "Body", 10000) WHERE "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' ORDER BY "Timestamp" DESC LIMIT 100
+
+  # Q72 task=recent filter=and,window freq=hi (recent payment charges)
+  - name: q72
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "SeverityText", "Body" FROM text_search(otel_logs, 'charge', "Body", 10000) WHERE "ServiceName" = 'payment' AND "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY "Timestamp" DESC LIMIT 100
+
+  # Q73 task=recent filter=window (pure time-series tail: recent cart logs, no text search)
+  - name: q73
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "SeverityText", "Body" FROM otel_logs WHERE "ServiceName" = 'cart' AND "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY "Timestamp" DESC LIMIT 100
+
+  # Q74 task=recent filter=regexp,window freq=hi (recent charg* logs in a 6h window)
+  # - name: q74
+  #   sql: SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE hasAnyTokens(Body, (SELECT groupUniqArray(token) FROM mergeTreeTextIndex(currentDatabase(), otel_logs, text_idx) WHERE match(token, '^charg.*$'))) AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' ORDER BY Timestamp DESC LIMIT 100;
+
+  # Q75 task=recent filter=or,window freq=mid (recent connection/request/conversion logs)
+  - name: q75
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "SeverityText", "Body" FROM text_search(otel_logs, '+(connection request conversion)', "Body", 10000) WHERE "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY "Timestamp" DESC LIMIT 100
+
+  # Q76 task=recent filter=and,window freq=hi (checkout failed&order, NO order by)
+  - name: q76
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "SeverityText", "Body" FROM text_search(otel_logs, '+failed +order', "Body", 10000) WHERE "ServiceName" = 'checkout' AND "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100
+
+  # Q77 task=recent filter=or,window freq=hi (error/failed/charge sev>=warn, NO order by)
+  - name: q77
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "SeverityText", "Body" FROM text_search(otel_logs, '+(error failed charge)', "Body", 10000) WHERE "SeverityNumber" >= 13 AND "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100
+
+  # Q78 task=recent filter=term,window freq=hi (error 6h, NO order by)
+  - name: q78
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "SeverityText", "Body" FROM text_search(otel_logs, 'error', "Body", 10000) WHERE "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' LIMIT 100
+
+  # Q79 task=recent filter=phrase,window freq=mid (failed to place order 6h, NO order by)
+  - name: q79
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "SeverityText", "Body" FROM text_search(otel_logs, '"failed to place order"', "Body", 10000) WHERE "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' LIMIT 100
+
+  # Q80 task=recent filter=and,window freq=hi (payment charges, NO order by)
+  - name: q80
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "SeverityText", "Body" FROM text_search(otel_logs, 'charge', "Body", 10000) WHERE "ServiceName" = 'payment' AND "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100
+
+  # Q81 task=recent filter=window (cart tail, NO order by, no text search)
+  - name: q81
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "SeverityText", "Body" FROM otel_logs WHERE "ServiceName" = 'cart' AND "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100
+
+  # Q82 task=recent filter=regexp,window freq=hi (charg.* 6h, NO order by)
+  # - name: q82
+  #   sql: SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE position(lower(Body), 'charg') > 0 AND arrayExists(x -> match(x, '^charg.*$'), tokens(lower(Body), 'splitByNonAlpha')) AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' LIMIT 100;
+
+  # Q83 task=recent filter=or,window freq=mid (connection/request/conversion, NO order by)
+  - name: q83
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "SeverityText", "Body" FROM text_search(otel_logs, '+(connection request conversion)', "Body", 10000) WHERE "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100
