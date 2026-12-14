@@ -546,6 +546,53 @@ pub fn deny_spice_specific_functions_excluding(native: &[&str]) -> std::sync::Ar
     std::sync::Arc::new(FunctionSupportBuilder::new().native(native).build())
 }
 
+/// Whether `function` calls the models of the runtime evaluating it: `embed`,
+/// `rerank`, and the asynchronous model functions (`ai`, `ai_if`, …). Another
+/// Spice runtime given the call would use its own models, or have none.
+#[must_use]
+pub fn calls_local_models(function: &datafusion::logical_expr::ScalarUDF) -> bool {
+    function.as_async().is_some() || matches!(function.name(), "embed" | "rerank")
+}
+
+/// The [`FunctionSupport`] for a backend that is itself a Spice runtime reached
+/// through the SQL unparser. It has the same built-in and Spice functions,
+/// including the [`DATAFUSION_CAST_BUILTINS`], which it evaluates by the same
+/// rules, so those federate. What stays local:
+///
+/// * the [`PLAN_INTROSPECTION_BUILTINS`], which that runtime would answer about
+///   its own plan rather than this one;
+/// * user-registered functions, which are this runtime's own; the per-call
+///   check reads the registry live, for the reason [`FunctionSupportBuilder::build`]
+///   gives;
+/// * functions that call this runtime's models ([`calls_local_models`]);
+/// * calls whose clauses the unparser drops ([`aggregate_clauses_survive_unparsing`],
+///   [`window_clauses_survive_unparsing`]): `string_agg(s, '|' ORDER BY i)` would
+///   reach that runtime as `string_agg(s, '|')` and come back in its scan order.
+#[must_use]
+pub fn spice_runtime_function_support() -> FunctionSupport {
+    let denied = user_function_names()
+        .into_iter()
+        .chain(
+            PLAN_INTROSPECTION_BUILTINS
+                .iter()
+                .map(|name| (*name).to_string()),
+        )
+        .collect();
+    FunctionSupport::new(Some(FunctionRestriction::Deny(denied)), None, None)
+        .with_scalar_call_support(std::sync::Arc::new(
+            |call: &ScalarFunction, _scope: Option<&datafusion::common::DFSchema>| {
+                !is_user_function(call.func.name()) && !calls_local_models(&call.func)
+            },
+        ))
+        .with_aggregate_call_support(std::sync::Arc::new(|call: &AggregateFunction| {
+            !is_user_function(call.func.name())
+                && aggregate_clauses_survive_unparsing(call, |_| false)
+        }))
+        .with_window_call_support(std::sync::Arc::new(|call: &WindowFunction| {
+            !is_user_function(call.fun.name()) && window_clauses_survive_unparsing(call)
+        }))
+}
+
 /// Full deny-list as a value — every Spice function, every user-registered one,
 /// the [`DATAFUSION_CAST_BUILTINS`] and the [`PLAN_INTROSPECTION_BUILTINS`] — for
 /// any SQL connector whose unparser dialect has no Spice-function carve-out. See

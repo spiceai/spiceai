@@ -201,7 +201,7 @@ fn delegating_table(provider: &dyn TableProvider) -> Option<&FlightTable> {
     // dataset holds (its `refresh_sql`, for one), so an accelerated dataset is
     // searched locally or not at all.
     spice_table::find_concrete::<FlightTable>(provider, LayerWalk::Passthrough)
-        .filter(|table| table.substrait)
+        .filter(|table| table.substrait.is_some())
 }
 
 /// The upstream's schema for `provider`'s table, when search over `provider` is
