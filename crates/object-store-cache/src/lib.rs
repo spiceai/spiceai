@@ -30,7 +30,9 @@ limitations under the License.
 //! object sizes survive a restart; a caller evicts objects it no longer
 //! references with [`NodeCache::evict_unreferenced`], and the wrapper evicts
 //! durably what its own writes, renames and deletes change; and one cache at
-//! a time may open a directory. The cache's directory and files are readable by
+//! a time may open a directory. The directory is the warm tier's root: it
+//! holds the tier's lock and the blocks' folder, `blocks/`, and the cache
+//! touches nothing else in it. The cache's directory and files are readable by
 //! their owner only.
 //!
 //! The cache needs Unix file APIs; on other platforms [`NodeCache::open`]
@@ -47,9 +49,7 @@ mod util;
 mod volume;
 
 pub use error::{Error, Result};
-pub use node_cache::{
-    DroppedReason, NodeCache, NodeCacheConfig, NodeCacheStats, volume_floor_bytes,
-};
+pub use node_cache::{NodeCache, NodeCacheConfig, NodeCacheStats, volume_floor_bytes};
 pub use store::Cacheable;
 pub use volume::{Space, Statvfs, VolumeSpace};
 
@@ -70,7 +70,8 @@ pub mod testing {
         Reclaimed, StoreCounters, StoredMeta, Stream,
     };
     pub use crate::node_cache::{
-        Tuning, freeing_bytes, open_with, path_generation, pending_claims, with_block_store,
+        BLOCKS_DIR, Tuning, freeing_bytes, open_with, path_generation, pending_claims,
+        with_block_store,
     };
     pub use crate::volume::Reserve;
 }

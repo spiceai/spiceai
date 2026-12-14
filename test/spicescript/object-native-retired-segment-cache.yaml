@@ -3,7 +3,7 @@ duration: 40s
 description: >
   The decoded Vortex segments of a Cayenne data file that compaction retired
   leave a replica's shared segment cache when the replica follows the head
-  that retired them, not an hour later, and with the node disk cache off. A
+  that retired them, not an hour later, and with the warm tier holding nothing. A
   replica neither compacts nor deletes files, so following the head is how it
   learns of the retirement. A replica scan that planned its read before a
   compaction and opens the compacted files after it holds their release
@@ -25,7 +25,7 @@ spicepod:
   kind: Spicepod
   name: object-native-retired-segment-cache
   runtime:
-    params: { cayenne_vnext: enabled }
+    params: { cayenne_vnext: enabled, cayenne_warm_tier_mb: '0' }
     task_history: { enabled: false }
     caching: { sql_results: { enabled: false } }
     state:

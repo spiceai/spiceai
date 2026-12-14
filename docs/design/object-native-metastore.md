@@ -498,11 +498,11 @@ until they are written to a file. Large values (schemas, table statistics, the P
 immutable blobs named by their content; each reference carries the object's
 BLAKE3 digest, which checks its bytes. Per-file statistics are part of each
 file's entry, not objects of their own. Opening a dataset reads the latest
-checkpoint plus the records after it. Today a checkpoint is one object holding
-the whole state as one record. The target is a small root plus sorted,
-size-bounded pages that rewrites only the pages that changed, with the PK index
-as one of its collections, so it never needs history GC has removed; when to
-switch is an [open decision](object-native-metastore-technical.md#open-decisions).
+checkpoint plus the records after it. A checkpoint lists the state as
+content-defined pages of about 16 KiB and uploads only the pages its floor's
+checkpoint does not list, so it never needs history GC has removed. Pages
+sorted by collection, with the PK index as one of them and loaded when first
+needed, are an [open decision](object-native-metastore-technical.md#open-decisions).
 *Details:* [What the state holds](object-native-metastore-technical.md#what-the-state-holds).
 
 **S2. Small writes are buffered; the inline tier is retired once its

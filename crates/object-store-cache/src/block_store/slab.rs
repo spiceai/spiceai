@@ -15,7 +15,8 @@ limitations under the License.
 */
 
 //! Packed slab files: `<dir>/slabs/slab-<id>.dat`, append-only, each entry in
-//! the shared format (4 KiB header page, then the data padded to 4 KiB).
+//! the shared format (4 KiB header page, then the data padded to 4 KiB). A
+//! node cache's `<dir>` is the blocks' folder in its directory, `blocks/`.
 //!
 //! - **Writes** reserve an offset in their stream's active slab under a lock
 //!   and write outside it, so writes run concurrently. Uploads and read fills
@@ -154,7 +155,8 @@ impl Layout {
         }
     }
 }
-/// The block store's subdirectory of the cache directory.
+
+/// The slab store's subdirectory of the directory it opens in.
 pub const SLAB_DIR: &str = "slabs";
 /// Slab indexes loaded concurrently at open.
 const OPEN_CONCURRENCY: usize = 8;
@@ -2346,7 +2348,7 @@ impl BlockStore for SlabStore {
         bytes: Bytes,
         meta: &StoredMeta,
         stream: Stream,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let enc = Arc::clone(key.encoded());
         let entry_len = entry_len(bytes.len() as u64);
         let lane = self.lane(stream);
@@ -2359,14 +2361,35 @@ impl BlockStore for SlabStore {
             }
         );
         codec::check_entry(enc.len(), bytes.len())?;
-        // Checked again when the entry is listed: a put of another version
-        // may be listed while this one is written.
-        ensure!(
-            self.objects.lock().admits(key.object(), meta),
-            OtherVersionSnafu {
-                path: &*key.object().path,
+        {
+            // Index before objects, the order `complete` takes them in.
+            let index = self.index.read();
+            let mut objects = self.objects.lock();
+            // Checked again when the entry is listed: a put of another version
+            // may be listed while this one is written.
+            ensure!(
+                objects.admits(key.object(), meta),
+                OtherVersionSnafu {
+                    path: &*key.object().path,
+                }
+            );
+            // The object's recorded version is proven to be this write's (an
+            // e-tag or a version named on both sides, equal) and the listed
+            // copy has this write's length: a read filled the block while an
+            // upload's copy was queued. The copy is kept: another would only
+            // supersede it at the cost of a synced tombstone. The bytes
+            // themselves are not compared; any other case is replaced.
+            if index
+                .get(&key.digest())
+                .is_some_and(|loc| loc.data_len as usize == bytes.len())
+                && objects
+                    .meta_of(key.object())
+                    .is_some_and(|m| m.proves_same_version(meta))
+            {
+                objects.note_meta(key.object(), meta);
+                return Ok(false);
             }
-        );
+        }
         let data_len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
         let meta_enc = meta.encode();
         // No await between reserving and handing the reservation to the
@@ -2467,7 +2490,7 @@ impl BlockStore for SlabStore {
             }
             .fail()
         } else {
-            Ok(())
+            Ok(true)
         };
         // The first error: the entry's own write, then the index writes, then
         // the tombstone, then the refusal. An index that failed is rebuilt by

@@ -39,7 +39,7 @@ pub use format::footer_statistics;
 pub use format::singleton_distinct_count;
 pub use segment_cache::{
     cached_segment_count, install_process_segment_cache, process_segment_cache_capacity_bytes,
-    register_segment_cache_metrics,
+    register_segment_cache_metrics, segment_cache_hit_bytes,
 };
 pub use sink::MAX_REPORTED_PARTITION_KEY_BYTES;
 pub use sorted_file::{SortedColumn, SortedFileOrder};
