@@ -201,3 +201,108 @@ impl ExecutionPlan for FullTextSearchExec {
         Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), s)))
     }
 }
+
+/// Streams the primary key of every document in a [`FullTextSearchFieldIndex`] that matches a
+/// `text_match` query. Documents are not scored and the result has no limit.
+pub struct TextMatchExec {
+    index: Arc<FullTextSearchFieldIndex>,
+    query: String,
+    projection: Option<Vec<usize>>,
+    plan_properties: Arc<PlanProperties>,
+}
+
+impl TextMatchExec {
+    /// `projection` indexes into [`FullTextSearchFieldIndex::primary_key_schema`].
+    pub fn try_new(
+        index: &Arc<FullTextSearchFieldIndex>,
+        query: String,
+        projection: Option<&Vec<usize>>,
+    ) -> Result<Self, ArrowError> {
+        let schema = index.primary_key_schema();
+        let schema = match projection {
+            Some(proj) => Arc::new(schema.project(proj.as_slice())?),
+            None => schema,
+        };
+
+        Ok(Self {
+            index: Arc::clone(index),
+            query,
+            projection: projection.cloned(),
+            plan_properties: Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(schema),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )),
+        })
+    }
+}
+
+impl std::fmt::Debug for TextMatchExec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextMatchExec")
+            .field("index", &self.index)
+            .field("query", &self.query)
+            .field("projection", &self.projection)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DisplayAs for TextMatchExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
+        write!(f, "TextMatchExec q={}, unscored", self.query)
+    }
+}
+
+impl ExecutionPlan for TextMatchExec {
+    fn name(&self) -> &'static str {
+        "TextMatchExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.plan_properties
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        ) -> datafusion::error::Result<
+            datafusion::common::tree_node::TreeNodeRecursion,
+        >,
+    ) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::clone(&self) as Arc<dyn ExecutionPlan>)
+    }
+
+    fn execute(
+        &self,
+        _partition: usize,
+        _context: Arc<datafusion::execution::TaskContext>,
+    ) -> DataFusionResult<SendableRecordBatchStream> {
+        let projection = self.projection.clone();
+        let batches = self.index.text_match(self.query.clone()).map(move |batch| {
+            let batch = batch?;
+            match &projection {
+                Some(proj) => batch
+                    .project(proj.as_slice())
+                    .map_err(DataFusionError::from),
+                None => Ok(batch),
+            }
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            batches,
+        )))
+    }
+}

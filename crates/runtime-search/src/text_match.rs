@@ -1,0 +1,636 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! `text_match(column, query)`: a boolean full-text predicate for `WHERE` clauses.
+//!
+//! Unlike `text_search`, it does not score or rank, and it has no row limit, so a count,
+//! `GROUP BY` or time-window filter sees every matching row:
+//!
+//! ```sql
+//! SELECT count(*) FROM logs WHERE text_match("Body", '+failed +order') AND "Service" = 'checkout'
+//! ```
+//!
+//! [`TextMatchUdf`] is only a marker. [`TextMatchToIndexScan`] removes it from the filter and
+//! replaces the table scan with a [`TextMatchProvider`] that reads the matches from the column's
+//! full-text index:
+//!
+//! ```text
+//! Filter: text_match(Body, 'q') AND Service = 'checkout'      Filter: Service = 'checkout'
+//!   TableScan: logs                                      =>     TableScan: logs (TextMatchProvider)
+//! ```
+//!
+//! `push_down_filter` then pushes the other predicates into the new scan.
+
+use std::sync::{Arc, LazyLock};
+
+use arrow_schema::DataType;
+use datafusion::{
+    catalog::TableProvider,
+    common::{
+        Column, plan_err,
+        tree_node::{Transformed, TreeNode},
+    },
+    datasource::{provider_as_source, source_as_provider},
+    error::{DataFusionError, Result as DataFusionResult},
+    logical_expr::{
+        ColumnarValue, DocSection, Documentation, Expr, Filter, LogicalPlan, ScalarUDFImpl,
+        Signature, SubqueryAlias, TableScan, Volatility,
+        expr::ScalarFunction,
+        utils::{conjunction, split_conjunction},
+    },
+    optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule},
+    scalar::ScalarValue,
+};
+use datafusion_expr::ScalarFunctionArgs;
+use search::generation::text_search::{
+    index::FullTextDatabaseIndex,
+    text_match::{TantivyTextMatchBackend, TextMatchProvider, TextMatchQuery},
+};
+
+use crate::table_provider_explorer::TableProviderExplorer;
+
+pub const TEXT_MATCH_UDF_NAME: &str = "text_match";
+runtime_udfs_api::register_spice_function!(TEXT_MATCH_SPICE_FUNCTION, TEXT_MATCH_UDF_NAME);
+
+/// Name of [`TextMatchToIndexScan`] in the optimizer's rule list.
+pub const TEXT_MATCH_TO_INDEX_SCAN_RULE_NAME: &str = "text_match_to_index_scan";
+
+static TEXT_MATCH_SIGNATURE: LazyLock<Signature> =
+    LazyLock::new(|| Signature::any(2, Volatility::Stable));
+
+static TEXT_MATCH_DOCUMENTATION: LazyLock<Documentation> = LazyLock::new(|| Documentation {
+    doc_section: DocSection::default(),
+    description: "True for rows whose column matches a full-text query. Unlike text_search, \
+        matches are not scored or limited. Use it as a top-level AND condition of a WHERE \
+        clause on a column with full_text_search enabled."
+        .to_string(),
+    syntax_example: "text_match(column, 'query')".to_string(),
+    sql_example: Some(
+        "SELECT count(*) FROM logs \
+         WHERE text_match(body, '+failed +order') AND service = 'checkout'"
+            .to_string(),
+    ),
+    arguments: Some(vec![
+        (
+            "column".to_string(),
+            "Column with a full-text search index.".to_string(),
+        ),
+        (
+            "query".to_string(),
+            "String literal in the full-text query syntax: terms, +required, -excluded, \
+             \"phrases\", AND/OR/NOT, and field:/regex/."
+                .to_string(),
+        ),
+    ]),
+    alternative_syntax: None,
+    related_udfs: None,
+});
+
+/// The `text_match` scalar function. It has no row-by-row implementation:
+/// [`TextMatchToIndexScan`] must remove it from the plan.
+#[derive(Debug, Default, PartialEq, Eq, Hash)]
+pub struct TextMatchUdf;
+
+impl TextMatchUdf {
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl ScalarUDFImpl for TextMatchUdf {
+    fn name(&self) -> &str {
+        TEXT_MATCH_UDF_NAME
+    }
+
+    fn signature(&self) -> &Signature {
+        &TEXT_MATCH_SIGNATURE
+    }
+
+    fn documentation(&self) -> Option<&Documentation> {
+        Some(&*TEXT_MATCH_DOCUMENTATION)
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DataFusionResult<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    /// Reached only when [`TextMatchToIndexScan`] could not rewrite the call, for example
+    /// inside an `OR`, in a `SELECT` list, or on a table it cannot see through.
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
+        plan_err!(
+            "{TEXT_MATCH_UDF_NAME} can only be used in a WHERE clause on a column with full_text_search enabled, as a top-level AND condition directly over the table (not inside OR or NOT, and at most once per table)."
+        )
+    }
+}
+
+fn is_text_match(expr: &Expr) -> bool {
+    matches!(expr, Expr::ScalarFunction(f) if f.func.inner().is::<TextMatchUdf>())
+}
+
+fn contains_text_match(expr: &Expr) -> DataFusionResult<bool> {
+    expr.exists(|e| Ok(is_text_match(e)))
+}
+
+/// The arguments of one `text_match(column, 'query')` call.
+#[derive(Debug)]
+struct TextMatchCall {
+    column: Column,
+    query: TextMatchQuery,
+}
+
+impl TextMatchCall {
+    fn try_from_function(function: &ScalarFunction) -> DataFusionResult<Self> {
+        let [column, query] = function.args.as_slice() else {
+            return plan_err!(
+                "{TEXT_MATCH_UDF_NAME} takes two arguments, a column and a query string, but got {}.",
+                function.args.len()
+            );
+        };
+        let Expr::Column(column) = column else {
+            return plan_err!(
+                "The first argument of {TEXT_MATCH_UDF_NAME} must be a column, but got {column}."
+            );
+        };
+        let Expr::Literal(
+            ScalarValue::Utf8(Some(query))
+            | ScalarValue::LargeUtf8(Some(query))
+            | ScalarValue::Utf8View(Some(query)),
+            _,
+        ) = query
+        else {
+            return plan_err!(
+                "The second argument of {TEXT_MATCH_UDF_NAME} must be a string literal, but got {query}."
+            );
+        };
+        Ok(Self {
+            column: column.clone(),
+            query: TextMatchQuery::new(query.clone()),
+        })
+    }
+}
+
+/// The plans this rule accepts as the input of the filter: a table scan, optionally renamed by
+/// a `FROM t AS alias`.
+enum ScanInput<'a> {
+    Scan(&'a TableScan),
+    Aliased(&'a SubqueryAlias, &'a TableScan),
+}
+
+impl<'a> ScanInput<'a> {
+    fn find(plan: &'a LogicalPlan) -> Option<Self> {
+        match plan {
+            LogicalPlan::TableScan(scan) => Some(Self::Scan(scan)),
+            LogicalPlan::SubqueryAlias(alias) => match alias.input.as_ref() {
+                LogicalPlan::TableScan(scan) => Some(Self::Aliased(alias, scan)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn scan(&self) -> &'a TableScan {
+        match self {
+            Self::Scan(scan) | Self::Aliased(_, scan) => *scan,
+        }
+    }
+
+    /// This input with its table scan replaced by `scan`.
+    fn with_scan(&self, scan: TableScan) -> DataFusionResult<LogicalPlan> {
+        let scan = LogicalPlan::TableScan(scan);
+        match self {
+            Self::Scan(_) => Ok(scan),
+            Self::Aliased(alias, _) => Ok(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                Arc::new(scan),
+                alias.alias.clone(),
+            )?)),
+        }
+    }
+}
+
+/// Rewrites `Filter(text_match(col, 'q') AND rest) -> TableScan(t)` to
+/// `Filter(rest) -> TableScan(t)`, where the new scan reads only the rows of `t` that match `q`
+/// (see [`TextMatchProvider`]).
+///
+/// It must run before `push_down_filter`, so that `rest` is pushed into the new scan.
+///
+/// The call is left in place, so [`TextMatchUdf::invoke_with_args`] reports the error, when:
+/// - it is inside `OR`, `NOT` or another expression, or in a `SELECT` list;
+/// - a filter holds more than one `text_match` call;
+/// - the filter is not directly over a table scan (or an aliased table scan).
+///
+/// A call on a column with no full-text index, or with arguments that are not a column and a
+/// string literal, is a planning error.
+#[derive(Debug)]
+pub struct TextMatchToIndexScan<E: TableProviderExplorer> {
+    explorer: E,
+}
+
+impl<E: TableProviderExplorer> TextMatchToIndexScan<E> {
+    #[must_use]
+    pub fn new(explorer: E) -> Self {
+        Self { explorer }
+    }
+
+    fn try_rewrite(&self, filter: &Filter) -> DataFusionResult<Option<LogicalPlan>> {
+        let (calls, rest): (Vec<&Expr>, Vec<&Expr>) = split_conjunction(&filter.predicate)
+            .into_iter()
+            .partition(|e| is_text_match(e));
+        let [Expr::ScalarFunction(call)] = calls.as_slice() else {
+            return Ok(None);
+        };
+        for expr in &rest {
+            if contains_text_match(expr)? {
+                return Ok(None);
+            }
+        }
+        let Some(input) = ScanInput::find(filter.input.as_ref()) else {
+            return Ok(None);
+        };
+        let scan = input.scan();
+        for expr in &scan.filters {
+            if contains_text_match(expr)? {
+                return Ok(None);
+            }
+        }
+        let Ok(table) = source_as_provider(&scan.source) else {
+            return Ok(None);
+        };
+
+        let call = TextMatchCall::try_from_function(call)?;
+        let provider = self.text_match_provider(&scan.table_name.to_string(), table, call)?;
+
+        let mut new_scan = scan.clone();
+        new_scan.source = provider_as_source(Arc::new(provider));
+        let new_input = input.with_scan(new_scan)?;
+
+        let plan = match conjunction(rest.into_iter().cloned()) {
+            Some(predicate) => {
+                LogicalPlan::Filter(Filter::try_new(predicate, Arc::new(new_input))?)
+            }
+            None => new_input,
+        };
+        Ok(Some(plan))
+    }
+
+    /// A [`TextMatchProvider`] over `table`, using the full-text index of `call.column`.
+    fn text_match_provider(
+        &self,
+        table_name: &str,
+        table: Arc<dyn TableProvider>,
+        call: TextMatchCall,
+    ) -> DataFusionResult<TextMatchProvider> {
+        let column = call.column.name.as_str();
+        let index = self
+            .explorer
+            .find_index::<FullTextDatabaseIndex>(&table)
+            .and_then(|(indexes, _)| {
+                indexes
+                    .into_iter()
+                    .find(|index| index.search_fields.iter().any(|f| f == column))
+            });
+        let Some(index) = index else {
+            return plan_err!(
+                "{TEXT_MATCH_UDF_NAME} needs a full-text search index on column '{column}' of table '{table_name}'. Enable full_text_search on the column."
+            );
+        };
+        let field_index = index
+            .full_text_search_field_index(column)
+            .map_err(|e| DataFusionError::Plan(format!("{TEXT_MATCH_UDF_NAME}: {e}")))?;
+        let backend = TantivyTextMatchBackend::new(field_index, Arc::clone(&table));
+        TextMatchProvider::try_new(Arc::new(backend), call.query)
+    }
+}
+
+impl<E: TableProviderExplorer> OptimizerRule for TextMatchToIndexScan<E> {
+    fn name(&self) -> &str {
+        TEXT_MATCH_TO_INDEX_SCAN_RULE_NAME
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::TopDown)
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> DataFusionResult<Transformed<LogicalPlan>> {
+        let LogicalPlan::Filter(filter) = &plan else {
+            return Ok(Transformed::no(plan));
+        };
+        match self.try_rewrite(filter)? {
+            Some(rewritten) => Ok(Transformed::yes(rewritten)),
+            None => Ok(Transformed::no(plan)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{Int64Array, RecordBatch, record_batch};
+    use datafusion::{
+        catalog::TableProvider,
+        common::tree_node::{TreeNode, TreeNodeRecursion},
+        datasource::{MemTable, source_as_provider},
+        error::DataFusionError,
+        execution::SessionStateBuilder,
+        logical_expr::{LogicalPlan, ScalarUDF},
+        optimizer::{Optimizer, OptimizerContext, OptimizerRule},
+        prelude::SessionContext,
+    };
+    use search::generation::text_search::{
+        index::FullTextDatabaseIndex, text_match::TextMatchProvider,
+    };
+    use spice_table::{Index, IndexLayer, LayerWalk, SpiceTable};
+
+    use super::{TEXT_MATCH_TO_INDEX_SCAN_RULE_NAME, TextMatchToIndexScan, TextMatchUdf};
+    use crate::table_provider_explorer::TableProviderExplorer;
+
+    /// Finds indexes through [`SpiceTable`] index layers, as the runtime does.
+    #[derive(Debug, Clone)]
+    struct LayerExplorer;
+
+    impl TableProviderExplorer for LayerExplorer {
+        fn find_concrete<'a, T: TableProvider + 'static>(
+            &self,
+            _tbl: &'a Arc<dyn TableProvider>,
+        ) -> Option<&'a T> {
+            None
+        }
+
+        fn find_index<'a, T: Index + 'static>(
+            &self,
+            tbl: &'a Arc<dyn TableProvider>,
+        ) -> Option<(Vec<&'a T>, Arc<dyn TableProvider>)> {
+            spice_table::nodes(tbl.as_ref(), LayerWalk::Index).find_map(|node| {
+                let found: Vec<&T> = node
+                    .indexes()
+                    .iter()
+                    .filter_map(|index| index.as_any().downcast_ref::<T>())
+                    .collect();
+                (!found.is_empty()).then(|| (found, Arc::clone(node.below())))
+            })
+        }
+
+        fn not_ready_error(&self, _tbl: &Arc<dyn TableProvider>) -> Option<DataFusionError> {
+            None
+        }
+    }
+
+    fn logs_batch() -> RecordBatch {
+        record_batch!(
+            ("id", Int64, [1, 2, 3, 4, 5]),
+            (
+                "service",
+                Utf8,
+                ["checkout", "checkout", "cart", "cart", "checkout"]
+            ),
+            (
+                "body",
+                Utf8,
+                [
+                    "failed to place order",
+                    "order placed",
+                    "failed to load cart",
+                    "cart loaded",
+                    "connection refused"
+                ]
+            )
+        )
+        .expect("valid test batch")
+    }
+
+    /// `logs`: `body` has a full-text index keyed on `id`; `service` has none.
+    async fn logs_table() -> Arc<dyn TableProvider> {
+        let batch = logs_batch();
+        let base: Arc<dyn TableProvider> = Arc::new(
+            MemTable::try_new(batch.schema(), vec![vec![batch.clone()]]).expect("valid test table"),
+        );
+        let index = FullTextDatabaseIndex::try_new(
+            Arc::clone(&base),
+            vec!["body".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &[],
+            false,
+        )
+        .expect("valid full-text index");
+        index
+            .compute_index(vec![batch])
+            .await
+            .expect("documents are indexed");
+        index.reader.reload().expect("reader reloads");
+        SpiceTable::over(
+            Arc::new(IndexLayer::with_indexes(vec![Arc::new(index)])),
+            base,
+        ) as Arc<dyn TableProvider>
+    }
+
+    /// The default optimizer rules, with [`TextMatchToIndexScan`] placed before
+    /// `push_down_filter` as the runtime places it.
+    fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
+        let mut rules = Optimizer::new().rules;
+        let at = rules
+            .iter()
+            .position(|rule| rule.name() == "push_down_filter")
+            .expect("push_down_filter is a default rule");
+        rules.insert(at, Arc::new(TextMatchToIndexScan::new(LayerExplorer)));
+        rules
+    }
+
+    async fn context() -> SessionContext {
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_optimizer_rules(optimizer_rules())
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        ctx.register_udf(ScalarUDF::from(TextMatchUdf::new()));
+        ctx.register_table("logs", logs_table().await)
+            .expect("table registers");
+        ctx
+    }
+
+    /// The SQL planner's plan for `sql`, after only [`TextMatchToIndexScan`] has run.
+    async fn rewrite_only(sql: &str) -> Result<LogicalPlan, DataFusionError> {
+        let ctx = context().await;
+        let plan = ctx.sql(sql).await?.logical_plan().clone();
+        let rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
+            vec![Arc::new(TextMatchToIndexScan::new(LayerExplorer))];
+        Optimizer::with_rules(rules).optimize(plan, &OptimizerContext::new(), |_, _| {})
+    }
+
+    /// Whether any table scan in `plan` reads from a [`TextMatchProvider`].
+    fn scans_text_match_provider(plan: &LogicalPlan) -> bool {
+        let mut found = false;
+        plan.apply(|node| {
+            if let LogicalPlan::TableScan(scan) = node
+                && source_as_provider(&scan.source)
+                    .is_ok_and(|p| p.downcast_ref::<TextMatchProvider>().is_some())
+            {
+                found = true;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("plan walk does not fail");
+        found
+    }
+
+    async fn ids(ctx: &SessionContext, sql: &str) -> Vec<i64> {
+        let batches = ctx
+            .sql(sql)
+            .await
+            .expect("query plans")
+            .collect()
+            .await
+            .expect("query runs");
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("first column is Int64")
+                    .iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn rewrites_text_match_and_keeps_the_other_predicates() {
+        let plan = rewrite_only(
+            "SELECT id FROM logs WHERE text_match(body, '+failed +order') AND service = 'checkout' AND id > 0",
+        )
+        .await
+        .expect("plan rewrites");
+        assert!(scans_text_match_provider(&plan));
+        insta::assert_snapshot!(
+            "text_match_and_other_predicates",
+            plan.display_indent().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn rewrites_text_match_through_a_table_alias() {
+        let plan = rewrite_only("SELECT l.id FROM logs AS l WHERE text_match(l.body, 'failed')")
+            .await
+            .expect("plan rewrites");
+        assert!(scans_text_match_provider(&plan));
+        insta::assert_snapshot!("text_match_aliased", plan.display_indent().to_string());
+    }
+
+    #[tokio::test]
+    async fn leaves_text_match_inside_or_unchanged() {
+        let plan = rewrite_only(
+            "SELECT id FROM logs WHERE text_match(body, 'failed') OR service = 'cart'",
+        )
+        .await
+        .expect("plan does not fail");
+        assert!(!scans_text_match_provider(&plan));
+        insta::assert_snapshot!("text_match_inside_or", plan.display_indent().to_string());
+    }
+
+    #[tokio::test]
+    async fn leaves_text_match_in_a_projection_unchanged() {
+        let plan = rewrite_only("SELECT id, text_match(body, 'failed') AS hit FROM logs")
+            .await
+            .expect("plan does not fail");
+        assert!(!scans_text_match_provider(&plan));
+        insta::assert_snapshot!(
+            "text_match_in_projection",
+            plan.display_indent().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_text_match_on_a_column_with_no_index() {
+        let err = rewrite_only("SELECT id FROM logs WHERE text_match(service, 'checkout')")
+            .await
+            .expect_err("service has no full-text index");
+        let message = err.to_string();
+        assert!(
+            message.contains("full-text search index on column 'service'"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_a_query_that_is_not_a_string_literal() {
+        let err = rewrite_only("SELECT id FROM logs WHERE text_match(body, service)")
+            .await
+            .expect_err("the query must be a literal");
+        assert!(err.to_string().contains("string literal"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn runs_text_match_with_other_predicates() {
+        let ctx = context().await;
+        assert_eq!(
+            ids(
+                &ctx,
+                "SELECT id FROM logs WHERE text_match(body, 'failed') ORDER BY id"
+            )
+            .await,
+            vec![1, 3]
+        );
+        assert_eq!(
+            ids(
+                &ctx,
+                "SELECT id FROM logs WHERE text_match(body, '+failed +order') AND service = 'checkout' ORDER BY id"
+            )
+            .await,
+            vec![1]
+        );
+        assert_eq!(
+            ids(
+                &ctx,
+                "SELECT count(*) FROM logs WHERE text_match(body, 'body:/conn.*/ OR cart')"
+            )
+            .await,
+            vec![3]
+        );
+    }
+
+    #[tokio::test]
+    async fn text_match_left_in_place_fails_at_execution() {
+        let ctx = context().await;
+        let err = ctx
+            .sql("SELECT id FROM logs WHERE text_match(body, 'failed') OR service = 'cart'")
+            .await
+            .expect("query plans")
+            .collect()
+            .await
+            .expect_err("text_match inside OR cannot run");
+        assert!(
+            err.to_string()
+                .contains("can only be used in a WHERE clause"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rule_name_is_stable() {
+        assert_eq!(
+            TextMatchToIndexScan::new(LayerExplorer).name(),
+            TEXT_MATCH_TO_INDEX_SCAN_RULE_NAME
+        );
+    }
+}

@@ -3163,4 +3163,195 @@ mod tests {
                 .expect("a tokenizer-only difference must not reject the persisted index"),
         );
     }
+
+    /// A full-text index over `contents`, keyed on `id` (1-based row number), with every
+    /// document indexed and visible to the reader.
+    async fn text_match_index(contents: &[&str]) -> FullTextDatabaseIndex {
+        let ids: Vec<i32> = (1..=i32::try_from(contents.len()).expect("few rows")).collect();
+        let rb = batch(&ids, contents);
+        let index = FullTextDatabaseIndex::try_new(
+            Arc::new(
+                MemTable::try_new(rb.schema(), vec![vec![rb.clone()]])
+                    .expect("Failed to create test table"),
+            ),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &[],
+            false,
+        )
+        .expect("Failed to create FullTextDatabaseIndex");
+        index
+            .compute_index(vec![rb])
+            .await
+            .expect("failed to compute_index");
+        index.reader.reload().expect("failed to reload the reader");
+        index
+    }
+
+    /// The sorted `id`s `text_match` returns for `query` on `content`.
+    async fn text_match_ids(
+        index: &FullTextDatabaseIndex,
+        query: &str,
+    ) -> Result<Vec<i32>, DataFusionError> {
+        let search_index = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex");
+        let batches: Vec<RecordBatch> = search_index
+            .text_match(query.to_string())
+            .try_collect()
+            .await?;
+        assert!(
+            batches
+                .iter()
+                .all(|b| b.num_rows() <= super::super::TEXT_MATCH_BATCH_SIZE),
+            "text_match batches are bounded"
+        );
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                assert_eq!(batch.num_columns(), 1, "text_match returns only the key");
+                batch
+                    .column_by_name("id")
+                    .expect("results carry the id column")
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int32Array>()
+                    .expect("id keeps the table's Int32 type")
+                    .iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    /// `text_match` is not capped like `text_search`: every matching row is returned.
+    #[tokio::test]
+    async fn text_match_returns_every_match_beyond_the_search_limit() {
+        const ROWS: usize = 12_345;
+        let contents: Vec<String> = (0..ROWS)
+            .map(|i| {
+                if i % 5 == 0 {
+                    format!("rare event {i}")
+                } else {
+                    format!("common event {i}")
+                }
+            })
+            .collect();
+        let contents: Vec<&str> = contents.iter().map(String::as_str).collect();
+        let index = text_match_index(&contents).await;
+
+        let all = text_match_ids(&index, "event").await.expect("query runs");
+        assert_eq!(all.len(), ROWS, "every document matches 'event'");
+        assert_eq!(
+            all,
+            (1..=i32::try_from(ROWS).expect("fits")).collect::<Vec<_>>()
+        );
+
+        let common = text_match_ids(&index, "common").await.expect("query runs");
+        assert_eq!(common.len(), ROWS - ROWS.div_ceil(5));
+    }
+
+    #[tokio::test]
+    async fn text_match_supports_required_and_excluded_terms() {
+        let index = text_match_index(&[
+            "dolphins play",
+            "dolphins furiously",
+            "pearls and dolphins",
+            "pearls furiously",
+        ])
+        .await;
+        assert_eq!(
+            text_match_ids(&index, "+dolphins -furiously")
+                .await
+                .expect("query runs"),
+            vec![1, 3]
+        );
+        assert_eq!(
+            text_match_ids(&index, "dolphins AND NOT furiously")
+                .await
+                .expect("query runs"),
+            vec![1, 3]
+        );
+        assert_eq!(
+            text_match_ids(&index, "-dolphins")
+                .await
+                .expect("query runs"),
+            vec![4],
+            "a query of only excluded terms matches every other document"
+        );
+    }
+
+    #[tokio::test]
+    async fn text_match_supports_phrases() {
+        let index = text_match_index(&[
+            "failed to place order",
+            "order failed to place",
+            "place order",
+        ])
+        .await;
+        assert_eq!(
+            text_match_ids(&index, "\"failed to place order\"")
+                .await
+                .expect("query runs"),
+            vec![1]
+        );
+        assert_eq!(
+            text_match_ids(&index, "\"place order\"")
+                .await
+                .expect("query runs"),
+            vec![1, 3]
+        );
+    }
+
+    #[tokio::test]
+    async fn text_match_supports_regexes() {
+        let index = text_match_index(&[
+            "connection refused",
+            "reconnecting now",
+            "cache miss",
+            "order placed",
+        ])
+        .await;
+        assert_eq!(
+            text_match_ids(&index, "content:/conn.*/")
+                .await
+                .expect("query runs"),
+            vec![1],
+            "a regex matches whole indexed terms, so 'reconnecting' does not match 'conn.*'"
+        );
+        assert_eq!(
+            text_match_ids(&index, "content:/.*nnec.*/")
+                .await
+                .expect("query runs"),
+            vec![1, 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn text_match_rejects_an_invalid_query() {
+        let index = text_match_index(&["connection refused"]).await;
+        let search_index = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex");
+
+        // `text_search` falls back to a bag-of-words match; `text_match` must not.
+        let err = search_index
+            .parse_text_match_query("no_such_field:refused")
+            .expect_err("a field the index does not have is an error");
+        assert!(
+            matches!(
+                err,
+                crate::generation::text_search::Error::InvalidTextSearchQueryError { .. }
+            ),
+            "{err}"
+        );
+        assert!(
+            text_match_ids(&index, "no_such_field:refused")
+                .await
+                .is_err(),
+            "the stream fails too"
+        );
+    }
 }
