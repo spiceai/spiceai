@@ -2676,10 +2676,10 @@ impl Core {
                 self.disable(ns, &e);
                 // Survives a restart, which forgets the namespace is off.
                 if let Err(source) = self.mark_for_discard(&e).await {
-                    self.record_error(ErrorOp::Evict, format!(
-                        "Failed to record in {} that the node cache must be discarded when it next opens, so after a restart it may list blocks of objects it could not evict. Check that the cache directory's disk is writable: {source}",
-                        self.config.dir.join(BLOCKS_DIR).display()
-                    ));
+                    self.record_error(
+                        ErrorOp::Evict,
+                        discard_marker_failed_message(&self.config.dir.join(BLOCKS_DIR), &source),
+                    );
                 }
                 Err(e)
             }
@@ -2709,10 +2709,7 @@ impl Core {
         if ns.disabled.set(cause.to_string()).is_ok() {
             self.turned_off.notify_one();
         }
-        self.record_error(ErrorOp::Evict, format!(
-            "Failed to evict objects of namespace '{}' from the node cache, so the cache is off for that namespace until it is opened again: {cause}",
-            ns.name
-        ));
+        self.record_error(ErrorOp::Evict, eviction_failed_message(&ns.name, cause));
     }
 
     /// Waits until no entry write of any of the objects at `paths` is
@@ -3461,10 +3458,43 @@ fn slab_bytes(budget: u64, block_bytes: u64) -> u64 {
     aligned.max(entry)
 }
 
+/// The error recorded when the discard marker cannot be written in `blocks`.
+fn discard_marker_failed_message(
+    blocks: &std::path::Path,
+    source: &dyn std::fmt::Display,
+) -> String {
+    format!(
+        "Failed to record in {} that the warm tier's blocks must be discarded when it next opens, so after a restart it may list blocks of objects it could not evict. Check that the disk that holds the warm tier is writable: {source}",
+        blocks.display()
+    )
+}
+
+/// The error recorded when evicting the objects of namespace `ns` failed.
+fn eviction_failed_message(ns: &str, cause: &dyn std::fmt::Display) -> String {
+    format!(
+        "Failed to evict objects of namespace '{ns}' from the warm tier's blocks, so the warm tier serves nothing for that namespace until it is opened again: {cause}"
+    )
+}
+
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eviction_error_messages_name_the_warm_tier_in_full() {
+        assert_eq!(
+            discard_marker_failed_message(
+                std::path::Path::new("/srv/.spice/data/warm/blocks"),
+                &"disk full"
+            ),
+            "Failed to record in /srv/.spice/data/warm/blocks that the warm tier's blocks must be discarded when it next opens, so after a restart it may list blocks of objects it could not evict. Check that the disk that holds the warm tier is writable: disk full"
+        );
+        assert_eq!(
+            eviction_failed_message("s3://bucket/state/", &"disk full"),
+            "Failed to evict objects of namespace 's3://bucket/state/' from the warm tier's blocks, so the warm tier serves nothing for that namespace until it is opened again: disk full"
+        );
+    }
 
     fn meta(e_tag: &str) -> StoredMeta {
         StoredMeta {
