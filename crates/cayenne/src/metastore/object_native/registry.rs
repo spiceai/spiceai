@@ -1234,6 +1234,24 @@ impl ObjectNativeCatalog {
     pub async fn cacheable_files(&self, table_id: &str) -> CatalogResult<Option<CacheableFiles>> {
         self.for_table(table_id).cacheable_files(table_id).await
     }
+    /// The keys of `table_id`'s retired files that are not deleted yet, on the
+    /// writer or a replica, for releasing what the caches hold of them; never
+    /// a license to delete one. `None` when [`Self::cacheable_files`] is, or
+    /// when the dataset's log is no longer at `revision`, the revision the
+    /// caller's table has loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::TableNotFound`] for a table the catalog does not hold.
+    pub async fn retired_files_to_release(
+        &self,
+        table_id: &str,
+        revision: u64,
+    ) -> CatalogResult<Option<Vec<String>>> {
+        self.for_table(table_id)
+            .retired_files_to_release(table_id, revision)
+            .await
+    }
     /// Open the logs of datasets the registry names that this catalog has not
     /// opened yet: datasets another instance created since this one opened.
     async fn open_new_dataset_logs(&self) -> CatalogResult<()> {
@@ -1360,6 +1378,24 @@ impl ObjectNativeCatalog {
             .datasets
             .get(name)
             .is_some_and(|domain| domain.inner.reading_back.lock().is_some())
+    }
+
+    /// Table membership for accelerator initialization, which retries pending
+    /// recovery itself. Other datasets' logs do not participate in this lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns a catalog read error, including pending recovery when the table's
+    /// committed state cannot yet be read.
+    #[doc(hidden)]
+    pub async fn contains_table_for_initialization(&self, name: &str) -> CatalogResult<bool> {
+        Ok(self
+            .for_name(name)
+            .read_for_initialization()
+            .await?
+            .list_table_names()
+            .iter()
+            .any(|table| table == name))
     }
 
     /// Follow requests to reopen dataset `name` from what committed while this

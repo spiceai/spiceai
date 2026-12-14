@@ -795,6 +795,7 @@ fn manifest_rows(table_id: &str, snapshot_id: &str, files: &[&str]) -> Vec<Snaps
             max_sequence: n,
             digest: Some(format!("xxh3-128:{n:032x}")),
             recorded_statistics: None,
+            partition_values: None,
         })
         .collect()
 }

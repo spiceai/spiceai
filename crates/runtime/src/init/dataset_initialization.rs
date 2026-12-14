@@ -968,6 +968,13 @@ mod tests {
 
     #[async_trait]
     impl DataAccelerator for FlakyInitAccelerator {
+        fn supports_scan_replanning(
+            &self,
+            _provider: &dyn datafusion::catalog::TableProvider,
+        ) -> bool {
+            false
+        }
+
         fn ddl_handler(&self) -> Arc<dyn datafusion_ddl::CatalogDdlHandler> {
             data_accelerator_api::DataAccelerator::ddl_handler(
                 &accelerator_cayenne::CayenneAccelerator::default(),
@@ -1190,6 +1197,10 @@ mod tests {
             source: &dyn AccelerationSource,
         ) -> Option<data_accelerator_api::WriterRole> {
             self.inner.writer_role(source).await
+        }
+
+        fn recreate_awaits_writer(&self, source: &dyn AccelerationSource) -> bool {
+            self.inner.recreate_awaits_writer(source)
         }
 
         async fn shared_location_id(

@@ -14,7 +14,7 @@ This directory is the maintained source for verifying user-visible file-connecto
 
 - HTTP SQL is the harness: `POST /v1/sql` with aliased `sum(amount_cents)` and `sum(user_id)`.
 - Federated datasets (`csv_fed`, `json_fed`, `json_array_fed`, `json_ptr_fed`) see file rewrites on the next query.
-- Arrow-accelerated datasets (`csv_acc`, `json_acc`, `json_array_acc`, `json_ptr_acc`) see file rewrites only after `POST /v1/datasets/<name>/acceleration/refresh` completes.
+- Accelerated datasets (`csv_acc`, `json_acc`, `json_array_acc`, `json_ptr_acc`) see file rewrites only after `POST /v1/datasets/<name>/acceleration/refresh` completes.
 - Capture `/v1/datasets?status=true` and the `spiced` log at every step.
 - Restore the baseline files at the end of a mutating journey. Keep proof artifacts.
 
@@ -29,5 +29,5 @@ This directory is the maintained source for verifying user-visible file-connecto
 
 ## Features
 
-- [CSV file connector](./csv-file-connector.md) covers header reorder, column rename, restore, cluster codec name-binding (including listed `FileGeneration`), and mid-scan generation pinning (If-Match when an ETag is listed) on federated and Arrow-accelerated CSV.
-- [JSON file connector](./json-file-connector.md) covers object-key reorder, column rename, restore, populated-to-empty, an unregistered key that changes type after registration, and a flattened object that becomes null, on federated and Arrow-accelerated JSONL, `file_format: json` (array), and `json_pointer`.
+- [CSV file connector](./csv-file-connector.md) covers header reorder, column rename, restore, cluster codec name-binding (including listed `FileGeneration`), and mid-scan generation pinning (If-Match when an ETag is listed) on federated and accelerated CSV.
+- [JSON file connector](./json-file-connector.md) covers object-key reorder, column rename, restore, populated-to-empty, an unregistered key that changes type after registration, and a flattened object that becomes null, on federated and accelerated JSONL, `file_format: json` (array), and `json_pointer`.

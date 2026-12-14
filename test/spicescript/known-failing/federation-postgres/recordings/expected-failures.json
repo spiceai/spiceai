@@ -1,4 +1,22 @@
 {
+  "postgres-datafusion-functions": [
+    {
+      "run": "postgres-datafusion-functions",
+      "who": "federated",
+      "key": "query: SELECT id, to_unixtime(ts) FROM t",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Failed to execute query.\\nQuery execution failed.\\nERROR: function to_unixtime(timestamp without time zone) does not exist\\nHINT: No function matches the given name and argument types. You might need to ad",
+      "group": "federation-postgres"
+    },
+    {
+      "run": "postgres-datafusion-functions",
+      "who": "federated",
+      "key": "query: SELECT id, to_char(ts, '%Y-%m-%d') FROM t",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"to_char(t.ts,Utf8(\\\"%Y-%m-%d\\\"))\", row_number: 1, expected: \"\\\"2024-05-24\\\"\", actual: \"\\\"%4-%m-%6\\\"\" }",
+      "group": "federation-postgres"
+    }
+  ],
   "postgres-timestamp-before-epoch": [
     {
       "run": "postgres-timestamp-before-epoch",

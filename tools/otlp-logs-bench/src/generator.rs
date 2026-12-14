@@ -74,6 +74,11 @@ impl PreBuiltBatchRing {
     }
 
     #[must_use]
+    pub fn from_batches(batches: Vec<PreEncodedBatch>) -> Self {
+        Self { batches }
+    }
+
+    #[must_use]
     pub fn get(&self, index: usize) -> &PreEncodedBatch {
         &self.batches[index % self.batches.len()]
     }
@@ -259,7 +264,8 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
-fn now_unix_nanos() -> u64 {
+#[must_use]
+pub fn now_unix_nanos() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(1_765_000_000_000_000_000, |d| {

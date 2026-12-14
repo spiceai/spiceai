@@ -215,7 +215,13 @@ impl vortex_datafusion::VortexWriteObserver for WriteObserver {
         file.arrays.push(Arc::clone(column));
     }
 
-    fn file_written(&self, path: &Path, _size: u64, footer: &vortex::file::Footer) {
+    fn file_written(
+        &self,
+        path: &Path,
+        _size: u64,
+        footer: &vortex::file::Footer,
+        _partition: Option<&[datafusion::scalar::ScalarValue]>,
+    ) {
         let Some(name) = path.filename() else {
             return;
         };

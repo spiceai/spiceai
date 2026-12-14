@@ -853,6 +853,7 @@ impl ObjectNativeCatalog {
         new_snapshot_id: &str,
         clear: Option<(i64, &[String])>,
         index: &super::CompactionIndex,
+        read_files: Option<&[String]>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
             .publish_compacted_current(
@@ -861,6 +862,7 @@ impl ObjectNativeCatalog {
                 new_snapshot_id,
                 clear,
                 Some(index),
+                read_files,
             )
             .await
     }
@@ -883,31 +885,6 @@ impl ObjectNativeCatalog {
                 Some(files),
                 Some(run),
             )
-            .await
-    }
-
-    /// Publish the protected snapshot's files and index run together.
-    pub(crate) async fn publish_protected_with_full_text_run(
-        &self,
-        snapshot_id: &str,
-        sequence: i64,
-        files: &[crate::metadata::SnapshotFile],
-        run: &crate::metadata::IndexRunRecord,
-    ) -> CatalogResult<()> {
-        self.for_table(&run.table_id)
-            .publish_protected_with_full_text_run(snapshot_id, sequence, files, run)
-            .await
-    }
-
-    /// Name the append's data files and full-text run in one fenced record.
-    pub(crate) async fn append_with_full_text_run(
-        &self,
-        snapshot_id: &str,
-        files: &[crate::metadata::SnapshotFile],
-        run: &crate::metadata::IndexRunRecord,
-    ) -> CatalogResult<()> {
-        self.for_table(&run.table_id)
-            .append_with_full_text_run(snapshot_id, files, run)
             .await
     }
 
