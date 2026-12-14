@@ -5,24 +5,32 @@ name: hippodrome-otel_logs_1m-cayenne[file]-fts
 # Log search latency benchmark, with the 57 Hippodrome queries of searchbench
 # (https://github.com/quickwit-oss/searchbench, run set `runs/hippo-20261105`), for
 # `testoperator run bench` with the scenario query file `test/scenario/search/hippodrome.yaml`:
-#   testoperator run bench -p <this file> -d <data dir> --query-set scenario \
+#   testoperator run bench -p <this file> --query-set scenario \
 #     --scenario-query-file test/scenario/search/hippodrome.yaml --disable-caching
 #
 # Full-text arm: `text_match` on `Body` is answered from the full-text index of the column.
 # Compare with `otel_logs_1m-cayenne[file].yaml`, which has no index.
 #
-# Data: the first 1,000,000 rows of searchbench's `otel_logs` corpus, in
-# `<data dir>/otel_logs_1m/part_000.parquet`; `scripts/searchbench_slice_otel_logs.py --rows 1000000` writes it.
+# Data: the first 1,000,000 rows of searchbench's `otel_logs` corpus, at
+# `s3://benchmarks/searchbench/otel_logs_1m/part_000.parquet` in the store that the
+# `S3_*` secrets name (locally, `testoperator object-store`).
+# `scripts/searchbench_slice_otel_logs.py --rows 1000000` writes it.
 runtime:
   caching:
     sql_results:
       enabled: false
 
 datasets:
-  - from: file:data/otel_logs_1m/part_000.parquet
+  - from: s3://benchmarks/searchbench/otel_logs_1m/part_000.parquet
     name: otel_logs_raw
     params:
       file_format: parquet
+      allow_http: true
+      s3_auth: key
+      s3_endpoint: ${secrets:S3_ENDPOINT}
+      s3_key: ${secrets:S3_KEY}
+      s3_secret: ${secrets:S3_SECRET}
+      s3_session_token: ${secrets:S3_SESSION_TOKEN}
 
 views:
   # The corpus has no unique column, and the full-text index needs a row id, so the view adds
