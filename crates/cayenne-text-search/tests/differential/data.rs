@@ -3,10 +3,7 @@
 // Regenerate with extract_queries.py and gen_differential_data.py in this directory.
 pub const QUERIES: &[(&str, &str)] = &[
     (r"cooking", r"tantivy-0.26.1/examples/warmer.rs:157"),
-    (
-        r"sycamore spring",
-        r"tantivy-0.26.1/examples/snippet.rs:51",
-    ),
+    (r"sycamore spring", r"tantivy-0.26.1/examples/snippet.rs:51"),
     (
         r"target:submit-button",
         r"tantivy-0.26.1/examples/json_field.rs:61",
@@ -39,10 +36,7 @@ pub const QUERIES: &[(&str, &str)] = &[
         r"attributes.event_type:holiday-sale",
         r"tantivy-0.26.1/examples/json_field.rs:102",
     ),
-    (
-        r"sea whale",
-        r"tantivy-0.26.1/examples/basic_search.rs:195",
-    ),
+    (r"sea whale", r"tantivy-0.26.1/examples/basic_search.rs:195"),
     (
         r"title:sea^20 body:whale^70",
         r"tantivy-0.26.1/examples/basic_search.rs:226",
@@ -71,14 +65,8 @@ pub const QUERIES: &[(&str, &str)] = &[
         r#"ip:"2001:0db8:85a3:0000:0000:8a2e:0370:7334""#,
         r"tantivy-0.26.1/examples/ip_field.rs:104",
     ),
-    (
-        r"broom",
-        r"tantivy-0.26.1/examples/custom_collector.rs:176",
-    ),
-    (
-        r"ken",
-        r"tantivy-0.26.1/examples/custom_tokenizer.rs:101",
-    ),
+    (r"broom", r"tantivy-0.26.1/examples/custom_collector.rs:176"),
+    (r"ken", r"tantivy-0.26.1/examples/custom_tokenizer.rs:101"),
     (
         r#"title:"the Frankenstein""#,
         r"tantivy-0.26.1/examples/stop_words.rs:104",
@@ -114,10 +102,7 @@ pub const QUERIES: &[(&str, &str)] = &[
         r"facet:/A",
         r"tantivy-0.26.1/src/collector/facet_collector.rs:714",
     ),
-    (
-        r"haleurs flamands",
-        r"tantivy-0.26.1/src/snippet/mod.rs:40",
-    ),
+    (r"haleurs flamands", r"tantivy-0.26.1/src/snippet/mod.rs:40"),
     (r"e", r"tantivy-0.26.1/src/snippet/mod.rs:699"),
     (r"a", r"tantivy-0.26.1/src/snippet/mod.rs:704"),
     (r"a b", r"tantivy-0.26.1/src/snippet/mod.rs:712"),
@@ -150,10 +135,7 @@ pub const QUERIES: &[(&str, &str)] = &[
         r"json.k8s.container.name:prometheus",
         r"tantivy-0.26.1/src/indexer/mod.rs:115",
     ),
-    (
-        r"json.somekey:1",
-        r"tantivy-0.26.1/src/indexer/mod.rs:145",
-    ),
+    (r"json.somekey:1", r"tantivy-0.26.1/src/indexer/mod.rs:145"),
     (
         r"Prometheus",
         r"tantivy-0.26.1/src/indexer/index_writer.rs:515",
@@ -162,10 +144,7 @@ pub const QUERIES: &[(&str, &str)] = &[
         r"(+a +b) d",
         r"tantivy-0.26.1/src/query/boolean_query/mod.rs:47",
     ),
-    (
-        r"+a",
-        r"tantivy-0.26.1/src/query/boolean_query/mod.rs:57",
-    ),
+    (r"+a", r"tantivy-0.26.1/src/query/boolean_query/mod.rs:57"),
     (
         r"+a +b +c",
         r"tantivy-0.26.1/src/query/boolean_query/mod.rs:71",
@@ -174,10 +153,7 @@ pub const QUERIES: &[(&str, &str)] = &[
         r"+a +(b c)",
         r"tantivy-0.26.1/src/query/boolean_query/mod.rs:77",
     ),
-    (
-        r"+a b",
-        r"tantivy-0.26.1/src/query/boolean_query/mod.rs:91",
-    ),
+    (r"+a b", r"tantivy-0.26.1/src/query/boolean_query/mod.rs:91"),
     (
         r"facet:/root/branch/leaf",
         r"tantivy-0.26.1/src/query/query_parser/query_parser.rs:1212",
@@ -578,10 +554,7 @@ pub const QUERIES: &[(&str, &str)] = &[
         r"hemoglobin AND year:[1970 TO 1990]",
         r"tantivy-0.26.1/src/query/range_query/range_query.rs:498",
     ),
-    (
-        r"glow",
-        r"tantivy-0.26.1/src/collector/sort_key/mod.rs:282",
-    ),
+    (r"glow", r"tantivy-0.26.1/src/collector/sort_key/mod.rs:282"),
     (r"a a", r"vendor/tantivy-query-grammar/src/lib.rs:38"),
     (
         r"title:hello OR title:x",

@@ -472,11 +472,10 @@ async fn boosts_multiply_the_boosted_clause_score() {
             (score - expected).abs() < 0.000_001,
             "row {row}: {score} != {expected}"
         );
-        let half =
-            f32::midpoint(
-                red.get(row).copied().unwrap_or(0.0),
-                fox.get(row).copied().unwrap_or(0.0),
-            );
+        let half = f32::midpoint(
+            red.get(row).copied().unwrap_or(0.0),
+            fox.get(row).copied().unwrap_or(0.0),
+        );
         assert!(
             (nested[row] - half).abs() < 0.000_001,
             "row {row}: {} != {half}",
