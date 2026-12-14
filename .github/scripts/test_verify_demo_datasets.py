@@ -232,6 +232,13 @@ class VerifyDemoDatasetsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("uses ref or dependencies", result.stdout)
 
+    def test_spicepod_ref_in_flow_or_quoted_form_also_fails(self):
+        for text in ("datasets:\n  - {ref: datasets/taxi}\n", "'dependencies': [a]\n", '"ref": x\n'):
+            (self.tmp / "pod.yaml").write_text(text)
+            result = self.run_script("verify", "--spicepod", str(self.tmp / "pod.yaml"))
+            self.assertEqual(result.returncode, 1, text)
+            self.assertIn("uses ref or dependencies", result.stdout)
+
     def test_lint_covers_https_references(self):
         files = {"crates/t.rs": "\"https://spiceai-demo-datasets.s3.amazonaws.com/tpch/orders/\" \"https://s3.us-west-2.amazonaws.com/spiceai-demo-datasets/tpch/nation/\""}
         result = self.run_script("lint", files=files)

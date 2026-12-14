@@ -171,7 +171,9 @@ def spicepod_datasets(manifest: dict, spicepod: Path) -> list[str]:
     text = spicepod.read_text()
     # This reads the file's text, not the configuration spiced resolves from it. Refuse what it
     # cannot see through, rather than report a Spicepod that reads the bucket as one that does not.
-    if re.search(r"^\s*(?:-\s*)?(?:ref|dependencies)\s*:", text, re.M):
+    # Any spelling of the key counts (block or flow mapping, quoted or not): a false alarm costs a
+    # failed job and a look, a miss reads the bucket unverified.
+    if re.search(r"""(?<![\w-])["']?(?:ref|dependencies)["']?\s*:""", text):
         raise Failure(f"{spicepod} uses ref or dependencies, which this check cannot follow to the datasets they add.")
     pattern = reference_pattern(manifest)
     found_urls = len(pattern.findall(text))
