@@ -5032,6 +5032,52 @@ async fn an_idle_slice_is_retired_and_its_late_batches_refused() {
     );
 }
 
+/// A stamped batch refused where it was staged leaves its files: a copy of
+/// its declaration sent later is trusted without its files being read, so
+/// the files must still be there when it commits. The copy commits and every
+/// row it acknowledges reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_of_a_stamped_batch_refused_where_it_was_staged_commits_its_rows() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_refused_local_copy", &ctx).await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let mut local = stage_as(provider, &[10, 11], "a", 1).await;
+    assert!(
+        local.written_not_before_ms.is_some(),
+        "precondition: the batch is stamped"
+    );
+    let copy = declaration_of(provider, &local).await.encode();
+    let sizes = fixture.stored_sizes(&local).await;
+    local.files[0].size += 1;
+    let error = provider
+        .commit_staged_files(local)
+        .await
+        .expect_err("a declaration that differs from the files written is refused");
+    assert!(
+        matches!(&error, Error::StagedBatchRefused { reason, .. }
+            if reason == "its declared files differ from the files written for it"),
+        "refused for its declaration, got: {error}"
+    );
+    assert_eq!(
+        fixture
+            .stored_sizes(&StagedBatch::decode(&copy).expect("decode"))
+            .await,
+        sizes,
+        "the refused stamped batch's files are kept"
+    );
+    assert_eq!(
+        commit_encoded(provider, &copy)
+            .await
+            .expect("the copy commits"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([1, 10, 11])
+    );
+}
+
 /// A slice's file time is the latest of its batches', not its last batch's:
 /// a batch may be stamped earlier than its predecessor (an unstamped batch is
 /// dated by its file, the next by the log head's older time). Retiring the

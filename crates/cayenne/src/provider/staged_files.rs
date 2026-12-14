@@ -704,8 +704,21 @@ struct AcceptedBatch {
     stats: Arc<ColumnStatsAccumulator>,
     /// When the store wrote its files; `None` for a batch of no files.
     written: Option<WrittenSpan>,
-    staged_here: bool,
+    /// Whether its files are deleted when it does not commit
+    /// ([`discards_on_failure`]).
+    discard_on_failure: bool,
     _commit_hold: CommitHold,
+}
+
+/// Whether a batch staged in this process, `stamped` or not, has its files
+/// deleted when its commit fails or is refused. A stamped batch's files are
+/// kept for the orphan sweep: a copy of its declaration sent later is
+/// committed without its files being read, so they must still be there, and
+/// the sweep's age check refuses a copy older than the files it may have
+/// removed. An unstamped copy has its files read, and is refused once they
+/// are gone.
+const fn discards_on_failure(staged_here: bool, stamped: bool) -> bool {
+    staged_here && !stamped
 }
 
 /// What recording a round's batches did.
@@ -1428,7 +1441,7 @@ impl CayenneTableProvider {
         let (stats, written) = match checked {
             Ok(result) => result,
             Err(error) => {
-                if staged_here {
+                if discards_on_failure(staged_here, written_not_before_ms.is_some()) {
                     // Under the write lock, before the stager's hold ends:
                     // the files this process wrote for the batch.
                     self.discard_staged_files(&write_key).await;
@@ -1485,7 +1498,7 @@ impl CayenneTableProvider {
             stats,
             written,
             committed_position: committed,
-            staged_here,
+            discard_on_failure: discards_on_failure(staged_here, written_not_before_ms.is_some()),
             _commit_hold: commit_hold,
         })
     }
@@ -1526,7 +1539,7 @@ impl CayenneTableProvider {
                 Err(source) => {
                     let message = source.to_string();
                     for (reply, batch) in accepted {
-                        if batch.staged_here && batch.rows > 0 {
+                        if batch.discard_on_failure && batch.rows > 0 {
                             self.discard_staged_files(&batch.write_key).await;
                         }
                         recorded.answers.push((reply, Err(catalog_error(&message))));
