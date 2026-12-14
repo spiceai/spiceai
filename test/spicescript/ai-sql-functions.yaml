@@ -1,0 +1,148 @@
+name: ai-sql-functions
+duration: 7s
+description: >
+  The ai() SQL function works in GROUP BY, ORDER BY and window functions, and
+  two aggregates over calls to different models each get their own model's
+  answer, not one answer twice. A decision function (ai_classify) whose model
+  answers 400 invalid_request_error is not retried: with `on_error => 'null'`
+  each row is asked exactly once, and without it the query fails with an
+  error that does not tell the user to retry. A DELETE or UPDATE whose
+  condition calls a model (ai_if) is refused while it is planned, naming the
+  computed column, before any model call or write. A mock server stands in
+  for four OpenAI-compatible models: `a` answers A, `b` answers B, `c`
+  refuses every request once the runtime is up, and `d` is only named by the
+  refused DML.
+
+sources:
+  api: { kind: mock-http }
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: ai-sql-functions
+  models:
+    - { from: 'openai:gpt-4o-mini', name: a, params: { endpoint: '${sources.api.url}/a/v1', openai_api_key: test } }
+    - { from: 'openai:gpt-4o-mini', name: b, params: { endpoint: '${sources.api.url}/b/v1', openai_api_key: test } }
+    - { from: 'openai:gpt-4o-mini', name: c, params: { endpoint: '${sources.api.url}/c/v1', openai_api_key: test } }
+    - { from: 'openai:gpt-4o-mini', name: d, params: { endpoint: '${sources.api.url}/d/v1', openai_api_key: test } }
+  datasets:
+    - { from: 'postgres:public.t', name: t, params: '${sources.src.params}' }
+    - from: postgres:public.t_w
+      name: t_w
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id int PRIMARY KEY, x text NOT NULL);
+        INSERT INTO t SELECT i, 'message ' || i FROM generate_series(1, 10) i;
+        CREATE TABLE t_w (id int PRIMARY KEY, x text NOT NULL);
+        INSERT INTO t_w SELECT i, 'message ' || i FROM generate_series(1, 10) i;
+  # Each model's health check at start asks for one JSON body.
+  - source-exec:
+      api:
+        - |
+          path: /a/v1/chat/completions
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"A"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /b/v1/chat/completions
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"B"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /c/v1/chat/completions
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"C"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /d/v1/chat/completions
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"D"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - start: {}
+  # ai() asks for a stream: the route added last wins.
+  - source-exec:
+      api:
+        - |
+          path: /a/v1/chat/completions
+          method: POST
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"role":"assistant","content":"A"},"finish_reason":null}]}
+
+            data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+            data: [DONE]
+
+        - |
+          path: /b/v1/chat/completions
+          method: POST
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"role":"assistant","content":"B"},"finish_reason":null}]}
+
+            data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+            data: [DONE]
+
+        - |
+          path: /c/v1/chat/completions
+          method: POST
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"The prompt is not valid for this model.","type":"invalid_request_error","param":null,"code":"invalid_prompt"}}'
+
+  # ai() in GROUP BY, ORDER BY and a window function.
+  - query: SELECT ai(x, 'a') AS k, count(*) AS n FROM t GROUP BY ai(x, 'a')
+    expect: { rows: [[A, '10']] }
+  - query: SELECT ai(x, 'a') AS k, count(*) AS n FROM t GROUP BY k
+    expect: { rows: [[A, '10']] }
+  - query: SELECT id, x FROM t ORDER BY ai(x, 'a'), id
+    oracle-sql: SELECT id, x FROM t ORDER BY id
+  - query: SELECT id, count(*) OVER (PARTITION BY ai(x, 'a')) AS n FROM t
+    oracle-sql: SELECT id, 10 FROM t
+  - query: SELECT id, rank() OVER (ORDER BY ai(x, 'b'), id) AS r FROM t
+    oracle-sql: SELECT id, rank() OVER (ORDER BY id) FROM t
+  # Two aggregates over different models: each its own answer.
+  - query: SELECT max(ai(x, 'a')) AS ma, max(ai(x, 'b')) AS mb FROM t
+    expect: { rows: [[A, B]] }
+  - query: SELECT min(ai(x, 'b')) AS mb, max(ai(x, 'a')) AS ma, count(DISTINCT ai(x, 'a')) AS d FROM t
+    expect: { rows: [[B, A, '1']] }
+
+  # A client error is not retried: with on_error => 'null' each row is asked
+  # exactly once (the first request is the model's health check at start).
+  # Without it the query stops at a failed row, and its error does not
+  # advise a retry.
+  - source-query: { api: count /c/v1/chat/completions }
+    expect: { rows: [['1']] }
+  - query: SELECT id, ai_classify(x, ['p', 'q'], model => 'c', on_error => 'null') AS k FROM t
+    oracle-sql: SELECT id, NULL::text FROM t
+  - source-query: { api: count /c/v1/chat/completions }
+    expect: { rows: [['11']] }
+  - http: { path: /v1/sql, body: "SELECT id, ai_classify(x, ['p', 'q'], model => 'c') AS k FROM t" }
+    expect: { body-contains: Invalid evaluation request, body-lacks: Retry }
+  - query: SELECT id, ai_classify(x, ['p', 'q'], model => 'c') AS k FROM t
+    expect-error: Invalid evaluation request
+
+  # `d` has had only its health check.
+  - source-query: { api: count /d/v1/chat/completions }
+    expect: { rows: [['1']] }
+  - spice-exec: DELETE FROM t_w WHERE ai_if(x, 'is spam', model => 'd')
+    expect-error: a value computed for each row
+  - spice-exec: UPDATE t_w SET x = 'changed' WHERE ai_if(x, 'is spam', model => 'd')
+    expect-error: a value computed for each row
+  - source-query: { api: count /d/v1/chat/completions }
+    expect: { rows: [['1']] }
+  - query: SELECT * FROM t_w
+  # A plain condition still writes.
+  - spice-exec: DELETE FROM t_w WHERE id = 2
+  - query: SELECT * FROM t_w
+    oracle-sql: SELECT * FROM t_w WHERE id <> 2

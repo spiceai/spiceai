@@ -44,8 +44,9 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::support::{
-    AllocatedVolume, FaultStore, MIB, TestStore, allocated_under, assert_same, config, data,
-    is_not_found, names_in, open_retrying, poll_until, put, slab_files, slice, to_usize,
+    AllocatedVolume, FaultStore, MIB, TestStore, allocated_under, assert_same, blocks_dir, config,
+    data, is_not_found, names_in, open_retrying, poll_until, put, slab_dir, slab_files, slice,
+    to_usize,
 };
 
 const NS: &str = "s3://bucket/";
@@ -843,7 +844,9 @@ async fn metadata_learned_before_the_entries_land_is_kept() {
     let p = Path::from("t/put.vortex");
     let bytes = data(4, MIB + 117);
     let want = {
-        let slabs = SlabStore::open(tmp.path(), 64 * MIB).await.expect("slabs");
+        let slabs = SlabStore::open(&blocks_dir(tmp.path()), 64 * MIB)
+            .await
+            .expect("slabs");
         let gated = Arc::new(FaultStore::new(slabs));
         gated.gate_puts.store(true, Ordering::SeqCst);
         let cache = testing::with_block_store(
@@ -1105,17 +1108,6 @@ async fn concurrent_puts_reads_and_heads_stay_correct() {
             cached.head(&p).await.expect("head"),
             store.inner.inner.head(&p).await.expect("store head")
         );
-    }
-}
-
-/// The files under the cache's `staging/` directory, by name.
-fn staging_files(dir: &std::path::Path) -> Vec<String> {
-    match std::fs::read_dir(dir.join("staging")) {
-        Ok(entries) => entries
-            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-            .collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => panic!("read staging: {e}"),
     }
 }
 
@@ -1795,16 +1787,6 @@ async fn failed_complete_or_dropped_upload_admits_nothing() {
     }
 }
 
-/// Staged bytes left by a crash are removed when the cache opens.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn staging_left_by_a_crash_is_removed_at_open() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    std::fs::create_dir_all(tmp.path().join("staging")).expect("mkdir");
-    std::fs::write(tmp.path().join("staging").join("7.part"), b"left over").expect("write");
-    let _cache = open(tmp.path()).await;
-    assert_eq!(staging_files(tmp.path()), Vec::<String>::new());
-}
-
 /// An upload's block queued behind a full fill queue is among the next entry
 /// writes, not behind every queued fill: read fills do not starve uploads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1870,18 +1852,24 @@ async fn upload_is_written_while_a_long_read_fills_the_queue() {
 // Uploads written as their bytes arrive
 // ---------------------------------------------------------------------------
 
-/// The entries of the cache directory other than its slabs and its lock.
+/// The entries of the cache directory other than its lock and its blocks'
+/// folder, and of the blocks' folder other than its slabs.
 fn files_outside_slabs(dir: &std::path::Path) -> Vec<String> {
+    let in_blocks = names_in(&blocks_dir(dir))
+        .into_iter()
+        .filter(|n| n != testing::SLAB_DIR)
+        .map(|n| format!("{}/{n}", testing::BLOCKS_DIR));
     names_in(dir)
         .into_iter()
-        .filter(|n| n != testing::SLAB_DIR && n != "lock")
+        .filter(|n| n != testing::BLOCKS_DIR && n != "lock")
+        .chain(in_blocks)
         .collect()
 }
 
 /// Copies the slab files of the cache in `from` into `to`: what a crash at
 /// this moment leaves on disk, with no destructor run.
 fn snapshot_slabs(from: &std::path::Path, to: &std::path::Path) {
-    let (src, dst) = (from.join(testing::SLAB_DIR), to.join(testing::SLAB_DIR));
+    let (src, dst) = (slab_dir(&blocks_dir(from)), slab_dir(&blocks_dir(to)));
     std::fs::create_dir_all(&dst).expect("slab dir");
     for name in names_in(&src) {
         std::fs::copy(src.join(&name), dst.join(&name)).expect("copy slab file");

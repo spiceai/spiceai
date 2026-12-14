@@ -19,10 +19,14 @@ limitations under the License.
 //! checkpoint that encodes a state as one record.
 
 pub mod proto;
+pub mod snapshots;
 pub mod state;
 
 pub use proto::{Action, ObjRef, Record, action::Kind};
+pub use snapshots::{Manifest, SnapshotDelta};
 pub use state::{ApplyError, DatasetState, Prepared, TableState};
 
 pub mod checkpoint;
 pub use checkpoint::{state_as_record, state_as_root};
+pub mod pages;
+pub use pages::{PageEncoder, state_as_root_pages};

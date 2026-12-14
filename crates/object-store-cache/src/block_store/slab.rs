@@ -15,7 +15,8 @@ limitations under the License.
 */
 
 //! Packed slab files: `<dir>/slabs/slab-<id>.dat`, append-only, each entry in
-//! the shared format (4 KiB header page, then the data padded to 4 KiB).
+//! the shared format (4 KiB header page, then the data padded to 4 KiB). A
+//! node cache's `<dir>` is the blocks' folder in its directory, `blocks/`.
 //!
 //! - **Writes** reserve an offset in the one active slab under a lock and write
 //!   outside it, so writes run concurrently. A full slab is sealed: once its
@@ -112,7 +113,7 @@ use crate::util::{not_found_ok, owner_dir, owner_open, remove_if_exists, sync_di
 
 /// Default slab size.
 pub const DEFAULT_SLAB_BYTES: u64 = 256 << 20;
-/// The block store's subdirectory of the cache directory.
+/// The slab store's subdirectory of the directory it opens in.
 pub const SLAB_DIR: &str = "slabs";
 /// Slab indexes loaded concurrently at open.
 const OPEN_CONCURRENCY: usize = 8;

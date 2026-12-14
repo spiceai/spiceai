@@ -55,6 +55,12 @@ pub(crate) fn add_files(
                         blob: recorded.blob.clone(),
                         schema: recorded.schema,
                     }),
+                partition: f
+                    .partition_values
+                    .as_ref()
+                    .map(|values| proto::PartitionValues {
+                        values: values.clone(),
+                    }),
             })
             .collect(),
         upsert,
@@ -80,6 +86,14 @@ pub(crate) fn forget_retired(table_id: &str, keys: &[String]) -> Action {
     Action::new(Kind::ForgetRetired(proto::FileKeys {
         table_id: table_id.to_string(),
         keys: keys.to_vec(),
+    }))
+}
+
+pub(crate) fn forget_snapshots(table_id: &str, snapshot_ids: &[String]) -> Action {
+    Action::new(Kind::ForgetSnapshots(proto::RemoveBySnapshot {
+        table_id: table_id.to_string(),
+        select: Select::Listed as i32,
+        snapshot_ids: snapshot_ids.to_vec(),
     }))
 }
 
