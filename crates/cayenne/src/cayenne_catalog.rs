@@ -7478,7 +7478,7 @@ async fn inspect_stored_data_files(
                         // contents no longer hash to the digest recorded when it
                         // was written decodes into wrong rows, not an error.
                         match crate::provider::file_digest::check_file(stored, || {
-                            std::fs::File::open(&path)
+                            open_staged_or_moved_in(&path, &snapshot_dir.join(&file.file_path))
                         }) {
                             Ok(crate::provider::file_digest::DigestCheck::Mismatch) => {
                                 damage.corrupted.push(file.file_path.clone());
@@ -7548,6 +7548,21 @@ fn stat_staged_or_moved_in(
         }
     }
     std::fs::metadata(&in_snapshot).map(|metadata| (in_snapshot, metadata))
+}
+
+/// Open a recorded file at `path`, where it was found, or at `in_snapshot`
+/// when it is no longer there: a flush that is still running moves a file
+/// found staged into its snapshot before the file is read.
+fn open_staged_or_moved_in(
+    path: &std::path::Path,
+    in_snapshot: &std::path::Path,
+) -> std::io::Result<std::fs::File> {
+    match std::fs::File::open(path) {
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound && path != in_snapshot => {
+            std::fs::File::open(in_snapshot)
+        }
+        opened => opened,
+    }
 }
 
 /// The data files a flush of the write buffer left staged for `snapshot_id`
@@ -15481,7 +15496,8 @@ mod tests {
     /// A recorded file that was not in its snapshot a moment ago is found
     /// where a flush staged it, and in the snapshot again when the flush moved
     /// it in between the two looks, whether or not the staging listing still
-    /// named it. A file at neither place is not found.
+    /// named it. A file at neither place is not found. A file found staged is
+    /// read from the snapshot when the flush moved it in before the read.
     #[test]
     fn a_recorded_file_is_found_staged_or_moved_in() {
         let dir = tempfile::tempdir().expect("a temporary directory");
@@ -15516,6 +15532,26 @@ mod tests {
         );
         assert_eq!(
             found(Some(&gone), &gone),
+            Err(std::io::ErrorKind::NotFound),
+            "at neither place"
+        );
+
+        let read = |path: &std::path::Path, snapshot: &std::path::Path| {
+            open_staged_or_moved_in(path, snapshot)
+                .and_then(|mut file| {
+                    let mut bytes = Vec::new();
+                    std::io::Read::read_to_end(&mut file, &mut bytes).map(|_| bytes.len())
+                })
+                .map_err(|source| source.kind())
+        };
+        assert_eq!(read(&in_staging, &in_snapshot), Ok(4), "still staged");
+        assert_eq!(
+            read(&gone, &in_snapshot),
+            Ok(3),
+            "moved in after it was found staged"
+        );
+        assert_eq!(
+            read(&gone, &gone),
             Err(std::io::ErrorKind::NotFound),
             "at neither place"
         );
