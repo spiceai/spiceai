@@ -258,8 +258,7 @@ async fn run_export_writer(
                 samples.failed.push(sample);
                 counters.record_timeout(batch.rows);
                 let Some(channel) =
-                    connect_until_stopped(&url, keepalive, &stop, &counters.connect_failures)
-                        .await
+                    connect_until_stopped(&url, keepalive, &stop, &counters.connect_failures).await
                 else {
                     break;
                 };
@@ -370,9 +369,12 @@ pub async fn run_workload(
         LogBatchGenerator::new(cfg.seed, 9999, cfg.services, cfg.needle_token.clone());
     let warmup_batch = warmup_gen.next_batch(cfg.batch_size.min(100));
     let mut warmup_client = LogsServiceClient::new(
-        connect_bounded(&grpc_endpoint(writer_flight_url.clone(), cfg.grpc_keepalive)?)
-            .await
-            .context("Failed to connect OTLP gRPC client for warmup")?,
+        connect_bounded(&grpc_endpoint(
+            writer_flight_url.clone(),
+            cfg.grpc_keepalive,
+        )?)
+        .await
+        .context("Failed to connect OTLP gRPC client for warmup")?,
     );
     tokio::time::timeout(
         cfg.export_timeout,
@@ -509,14 +511,13 @@ pub async fn run_workload(
                         // Counted like a writer timeout, so the saved result records it.
                         probe_export_timeouts.fetch_add(1, Ordering::Relaxed);
                         counters.record_timeout(1);
-                        let Some(channel) =
-                            connect_until_stopped(
-                                &writer_url,
-                                keepalive,
-                                &stop,
-                                &counters.connect_failures,
-                            )
-                            .await
+                        let Some(channel) = connect_until_stopped(
+                            &writer_url,
+                            keepalive,
+                            &stop,
+                            &counters.connect_failures,
+                        )
+                        .await
                         else {
                             break;
                         };
@@ -1013,7 +1014,12 @@ mod tests {
         assert_eq!(samples.failed.len() as u64, timed_out);
         let timeout_ms = export_timeout.as_secs_f64() * 1000.0;
         assert!(samples.timed_out_ms.iter().all(|ms| *ms >= timeout_ms));
-        assert!(samples.failed.iter().all(|sample| sample.latency_ms >= timeout_ms));
+        assert!(
+            samples
+                .failed
+                .iter()
+                .all(|sample| sample.latency_ms >= timeout_ms)
+        );
         // One connection to start and one after each timed-out export, except possibly the
         // last, whose reconnect stops because the run has stopped.
         let connections = accepted.load(Ordering::Relaxed);
