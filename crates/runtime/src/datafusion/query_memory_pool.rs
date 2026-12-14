@@ -15,7 +15,9 @@ limitations under the License.
 */
 
 //! Query-operator memory pool: greedy, with a reserved slice that spillable
-//! consumers (`ExternalSorter`, grouped hash aggregate) cannot take.
+//! consumers (`ExternalSorter`, grouped hash aggregate) cannot take. Backs both
+//! the query pool and the dedicated Cayenne compaction pool, whose sorted
+//! rewrites hit the same sorter-starves-scan failure.
 //!
 //! `DataFusion`'s `GreedyMemoryPool` lets the first `try_grow` win. An
 //! `ExternalSorter` (`can_spill: true`) only spills when that grow *fails*, so
@@ -39,7 +41,8 @@ use parking_lot::Mutex;
 /// `cayenne_scan` batch (1 MiB) can still allocate after a large sort.
 const SPILLABLE_HEADROOM_DIVISOR: usize = 16;
 
-/// Query pool used by `RuntimeEnv`: tracked consumers, spillable headroom.
+/// Query (and compaction) pool used by `RuntimeEnv`: tracked consumers,
+/// spillable headroom.
 #[must_use]
 pub(crate) fn tracked_query_memory_pool(
     pool_size: usize,

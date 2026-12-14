@@ -103,7 +103,12 @@ async fn a_reload_sees_the_replaced_providers_uploads_in_flight() {
     let held = "01b0000000000000000000000000000d_00000.vortex";
     let files = replaced.uncommitted_files();
     files.begin_final_key_write("w-in-flight", "current", None);
-    files.note("w-in-flight", held, 8, None);
+    files.note(
+        "w-in-flight",
+        held,
+        8,
+        crate::provider::uncommitted_files::WrittenFileRecord::default(),
+    );
 
     // A run file over it, written and not yet registered.
     let (run_name, run_bytes) = run_file(held);

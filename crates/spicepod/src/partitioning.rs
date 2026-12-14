@@ -16,14 +16,127 @@ limitations under the License.
 
 #[cfg(feature = "schemars")]
 use schemars::JsonSchema;
+use std::ops::ControlFlow;
+
 use serde::ser::{SerializeSeq, Serializer};
 use serde::{Deserialize, Deserializer, Serialize};
+use sqlparser::{
+    ast::{
+        Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName,
+        ObjectNamePart, Value, visit_expressions_mut,
+    },
+    dialect::PostgreSqlDialect,
+    parser::Parser,
+    tokenizer::Token,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct PartitionedBy {
     pub name: String,
     pub expression: String,
+}
+
+/// The calendar-field shorthands a `partition_by` expression may use, each the
+/// `date_part` field it stands for.
+const DATE_PART_SHORTHANDS: [&str; 3] = ["year", "month", "day"];
+
+/// Expands each `YEAR(x)`, `MONTH(x)` and `DAY(x)` call in a `partition_by`
+/// expression to `date_part('year', x)`, `date_part('month', x)` and
+/// `date_part('day', x)`, the calls the shorthands stand for. The query engine
+/// has no `year`, `month` or `day` function, so each reader of a dataset's
+/// partition expression needs the `date_part` form.
+///
+/// A shorthand whose name is in `user_functions` (compared case-insensitively)
+/// is left as written: it calls the user's function. The name matches
+/// case-insensitively and only unquoted (`"year"(x)` names a function called
+/// `year`), and only a call with one plain argument expands. An expression
+/// without a shorthand, or one that does not parse, is returned unchanged, so
+/// the engine reports its own error for it.
+#[must_use]
+pub fn expand_date_part_shorthands<'a>(
+    expression: &'a str,
+    user_functions: &[&str],
+) -> std::borrow::Cow<'a, str> {
+    let dialect = PostgreSqlDialect {};
+    let Ok(mut parser) = Parser::new(&dialect).try_with_sql(expression) else {
+        return expression.into();
+    };
+    let Ok(mut expr) = parser.parse_expr() else {
+        return expression.into();
+    };
+    if parser.peek_token().token != Token::EOF {
+        return expression.into();
+    }
+
+    let mut expanded = false;
+    let _ = visit_expressions_mut(&mut expr, |expr| {
+        if let Expr::Function(function) = expr
+            && expand_date_part_shorthand(function, user_functions)
+        {
+            expanded = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+
+    if expanded {
+        expr.to_string().into()
+    } else {
+        expression.into()
+    }
+}
+
+/// Rewrites `function` to its `date_part` call when it is a calendar-field
+/// shorthand, and returns whether it was one.
+fn expand_date_part_shorthand(function: &mut Function, user_functions: &[&str]) -> bool {
+    let [ObjectNamePart::Identifier(name)] = function.name.0.as_slice() else {
+        return false;
+    };
+    if name.quote_style.is_some() {
+        return false;
+    }
+    let Some(field) = DATE_PART_SHORTHANDS
+        .iter()
+        .find(|field| name.value.eq_ignore_ascii_case(field))
+    else {
+        return false;
+    };
+    if user_functions
+        .iter()
+        .any(|user_function| user_function.eq_ignore_ascii_case(field))
+    {
+        return false;
+    }
+    if function.uses_odbc_syntax
+        || !matches!(function.parameters, FunctionArguments::None)
+        || function.filter.is_some()
+        || function.null_treatment.is_some()
+        || function.over.is_some()
+        || !function.within_group.is_empty()
+    {
+        return false;
+    }
+    let FunctionArguments::List(arguments) = &mut function.args else {
+        return false;
+    };
+    if arguments.duplicate_treatment.is_some()
+        || !arguments.clauses.is_empty()
+        || !matches!(
+            arguments.args.as_slice(),
+            [FunctionArg::Unnamed(FunctionArgExpr::Expr(_))]
+        )
+    {
+        return false;
+    }
+
+    function.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new("date_part"))]);
+    arguments.args.insert(
+        0,
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(
+            Value::SingleQuotedString((*field).to_string()).with_empty_span(),
+        ))),
+    );
+    true
 }
 
 #[cfg(feature = "schemars")]
@@ -168,6 +281,53 @@ partition_by:
         assert_eq!(result.partition_by[2].name, "day");
         assert_eq!(result.partition_by[2].expression, "DAY(created_at)");
         Ok(())
+    }
+
+    #[test]
+    fn date_part_shorthands_expand() {
+        for (expression, expanded) in [
+            ("YEAR(ts)", "date_part('year', ts)"),
+            ("Month(ts)", "date_part('month', ts)"),
+            ("day(\"My Col\")", "date_part('day', \"My Col\")"),
+            (
+                "concat(YEAR(ts), '-', MONTH(ts))",
+                "concat(date_part('year', ts), '-', date_part('month', ts))",
+            ),
+            ("year(year(ts))", "date_part('year', date_part('year', ts))"),
+            ("YEAR(ts) % 4", "date_part('year', ts) % 4"),
+        ] {
+            assert_eq!(
+                expand_date_part_shorthands(expression, &[]),
+                expanded,
+                "{expression}"
+            );
+        }
+
+        // A user's function of the same name keeps its call; the others expand.
+        assert_eq!(
+            expand_date_part_shorthands("concat(year(ts), month(ts))", &["Year"]),
+            "concat(year(ts), date_part('month', ts))"
+        );
+
+        // Left exactly as written: no shorthand, a quoted (user-named) function,
+        // a call that is not a single plain argument, and SQL that does not parse.
+        for expression in [
+            "date_part('year', ts)",
+            "date_trunc('day',\n  ts)",
+            "bucket(100, user_id)",
+            "\"My Col\"",
+            "concat(name, ': ', 'it''s')",
+            "\"year\"(ts)",
+            "year(ts, 1)",
+            "year()",
+            "year(DISTINCT ts)",
+            "my_schema.year(ts)",
+            "year",
+            "YEAR(ts",
+            "YEAR(ts) extra",
+        ] {
+            assert_eq!(expand_date_part_shorthands(expression, &[]), expression);
+        }
     }
 
     #[test]

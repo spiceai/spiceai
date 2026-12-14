@@ -80,6 +80,8 @@ inputs:
         - 'scripts/check_cayenne_data_path_fs.py'
         - 'scripts/test_check_cayenne_data_path_fs.py'
         - 'scripts/cayenne_data_path_fs_allowlist.json'
+        - 'scripts/check_column_names.py'
+        - 'scripts/test_check_column_names.py'
         # Imported by the guards above, so it changes what each of them enforces; its
         # harness runs in `lint-rust` too.
         - 'scripts/rust_guard_common.py'

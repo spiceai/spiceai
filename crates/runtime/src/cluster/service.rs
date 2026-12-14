@@ -559,7 +559,7 @@ impl ClusterService for ClusterServiceImpl {
         let query_result = self
             .datafusion
             .query_builder(&local_sql)
-            .read_only(true)
+            .read_only_for_every_caller()
             .for_peer_scheduler_read()
             .build()
             .run()

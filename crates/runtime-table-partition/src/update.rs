@@ -43,7 +43,7 @@ use datafusion::common::tree_node::TreeNode;
 use datafusion::datasource::provider_as_source;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SessionState, TaskContext};
-use datafusion::logical_expr::{Expr, LogicalPlanBuilder, cast, col, lit};
+use datafusion::logical_expr::{Expr, LogicalPlanBuilder, cast, ident, lit};
 use datafusion::physical_plan::execute_stream;
 use futures::TryStreamExt;
 
@@ -184,7 +184,7 @@ impl CrossPartitionKeyCheck<'_> {
             .map(|(column, data_type)| {
                 let value = assigned
                     .get(column.as_str())
-                    .map_or_else(|| col(column.as_str()), |expr| (*expr).clone());
+                    .map_or_else(|| ident(column.as_str()), |expr| (*expr).clone());
                 cast(value, data_type.clone()).alias(column.as_str())
             })
             .collect();
@@ -195,7 +195,7 @@ impl CrossPartitionKeyCheck<'_> {
             .iter()
             .zip(&types)
             .map(|(column, data_type)| {
-                cast(col(column.as_str()), data_type.clone()).alias(column.as_str())
+                cast(ident(column.as_str()), data_type.clone()).alias(column.as_str())
             })
             .collect();
 
@@ -285,6 +285,7 @@ fn count_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::logical_expr::col;
 
     fn partitioned_by(expression: Expr) -> Vec<PartitionedBy> {
         vec![PartitionedBy {
