@@ -1395,12 +1395,12 @@ impl CpuBudget {
         if reserved == 0 { 1 } else { reserved }
     }
 
-    /// Worker threads for the interactive query runtime, which runs queries
-    /// that read a bounded set of rows by primary key apart from the analytical
-    /// queries on the `cpu` runtime, so a lookup is runnable beside that runtime's
-    /// tasks rather than queued behind them. Sized like the other dedicated
-    /// runtimes, because lookups alone can be a pod's whole load, and never below
-    /// two, so one long poll cannot stall every lookup.
+    /// Worker threads for the interactive query runtime, which plans uncached SQL
+    /// to classify it and runs the queries that read a bounded set of rows by
+    /// primary key, so a lookup does not queue behind the `cpu` runtime's
+    /// analytical tasks. Sized like the other dedicated runtimes, because lookups
+    /// alone can be a pod's whole load, and never below two, so one long poll
+    /// cannot stall every lookup.
     #[must_use]
     pub const fn interactive_query_worker_threads(&self) -> usize {
         let threads = self.dedicated_runtime_worker_threads();
@@ -2805,32 +2805,6 @@ mod tests {
         );
     }
 
-    /// Key lookups can fill a pod on their own, so their pool has to grow with the
-    /// cores like the analytical pool does: with a fixed few threads, lookups queue
-    /// while most cores sit idle.
-    ///
-    /// Regression test for #15507.
-    #[test]
-    fn the_key_lookup_pool_grows_with_the_cores() {
-        let sizes: Vec<_> = ["1", "2", "3", "4", "8", "16", "64"]
-            .into_iter()
-            .map(|cores| {
-                let budget = CpuBudget::resolve(
-                    &CpuConfig::from_sources(None, None, Some(cores)),
-                    &host(64),
-                )
-                .expect("valid");
-                (budget.cores, budget.interactive_query_worker_threads())
-            })
-            .collect();
-
-        assert_eq!(
-            sizes,
-            vec![(1, 2), (2, 2), (3, 2), (4, 3), (8, 7), (16, 15), (64, 63)],
-            "(cores, key-lookup worker threads): one fewer than the cores, at least two"
-        );
-    }
-
     /// Lowering to a fractional ceiling resizes no pool but still fixes the reported
     /// busy fraction, so the warning must keep it as a remedy while scoping the
     /// "unchanged" claim to pool sizes.
@@ -3249,6 +3223,7 @@ mod tests {
                     b.cores(),
                     b.main_runtime_worker_threads(),
                     b.dedicated_runtime_worker_threads(),
+                    b.interactive_query_worker_threads(),
                     b.target_partitions(),
                     b.cayenne_encode_permits(),
                     b.cayenne_write_concurrency_ceiling(),
@@ -3262,13 +3237,13 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                //  cores main dedicated partitions encode wc pool embed duckdb
-                vec![1, 1, 1, 1, 1, 1, 2, 1, 1],
-                vec![2, 2, 1, 2, 1, 2, 2, 2, 2],
-                vec![4, 4, 3, 4, 2, 4, 4, 4, 4],
-                vec![16, 16, 15, 16, 12, 16, 16, 16, 16],
-                vec![64, 64, 63, 64, 48, 64, 32, 64, 64],
-                vec![384, 384, 383, 384, 288, 384, 32, 384, 384],
+                //  cores main dedicated interactive partitions encode wc pool embed duckdb
+                vec![1, 1, 1, 2, 1, 1, 1, 2, 1, 1],
+                vec![2, 2, 1, 2, 2, 1, 2, 2, 2, 2],
+                vec![4, 4, 3, 3, 4, 2, 4, 4, 4, 4],
+                vec![16, 16, 15, 15, 16, 12, 16, 16, 16, 16],
+                vec![64, 64, 63, 63, 64, 48, 64, 32, 64, 64],
+                vec![384, 384, 383, 383, 384, 288, 384, 32, 384, 384],
             ]
         );
     }
