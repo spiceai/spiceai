@@ -2849,6 +2849,14 @@ impl MetadataCatalog for CayenneCatalog {
         &self,
         publications: &[crate::catalog::CatalogPublication<'_>],
     ) -> CatalogResult<()> {
+        if publications
+            .iter()
+            .any(|publication| publication.full_text_run.is_some())
+        {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Full-text run publication requires the object-native catalog".to_owned(),
+            });
+        }
         if publications.is_empty() {
             return Ok(());
         }
@@ -3597,6 +3605,11 @@ impl MetadataCatalog for CayenneCatalog {
     }
 
     async fn commit_mem_tier_durable(&self, mut commit: MemTierDurableCommit) -> CatalogResult<()> {
+        if commit.full_text_run.is_some() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Full-text run publication requires the object-native catalog".to_owned(),
+            });
+        }
         commit.ensure_names_only_the_required_snapshot()?;
         let table_id = &commit.table_id;
         ensure_reinsert_keys_have_key_based_delete_file(
@@ -4531,9 +4544,15 @@ impl MetadataCatalog for CayenneCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::OverwriteManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
+        if manifest.is_some_and(|manifest| manifest.full_text_run.is_some()) {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Full-text runs require the object-native catalog".to_owned(),
+            });
+        }
+        let files = manifest.map(|manifest| manifest.files);
         // Same retry-on-conflict shape as commit_compaction; the only
         // additional work happens inside the transaction via
         // commit_overwrite_in_txn below. Retrying is safe with an inline payload:
