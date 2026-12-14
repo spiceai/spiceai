@@ -3042,6 +3042,8 @@ mod tests {
     #[tokio::test]
     async fn filtered_projected_scan_and_point_read_access_each_segment_once() -> anyhow::Result<()>
     {
+        use datafusion::arrow::datatypes::Int64Type;
+
         let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let path = "filtered_projected_once.vortex";
         let ids: Vec<i64> = (1..=12_000).collect();
@@ -3068,12 +3070,8 @@ mod tests {
         let collect_pairs = |batches: &[RecordBatch]| -> Vec<(i64, i64)> {
             let mut pairs = Vec::new();
             for batch in batches {
-                let ids = batch
-                    .column(0)
-                    .as_primitive::<datafusion::arrow::datatypes::Int64Type>();
-                let vs = batch
-                    .column(1)
-                    .as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+                let ids = batch.column(0).as_primitive::<Int64Type>();
+                let vs = batch.column(1).as_primitive::<Int64Type>();
                 for row in 0..batch.num_rows() {
                     pairs.push((ids.value(row), vs.value(row)));
                 }
@@ -3089,7 +3087,8 @@ mod tests {
 
         let shared_cache = SharedSegmentCache::new(64 << 20, false, "test_filtered_projected");
 
-        // Filtered + projected scans (`WHERE v = 13` and multi-conjunct `WHERE v >= 13 AND v <= 13`):
+        // Filtered + projected scans (`WHERE v = 13` and non-mergeable multi-conjunct
+        // `WHERE v = 13 AND v <> 14`, which `find_between` leaves as two conjuncts):
         // warm the footer and segment caches on the first scan, then verify subsequent scans with
         // the cached footer access 3 segments (`v` zones, `v` data, `id` data) with 3 hits, not 4+.
         let run_scan = |filter: PhysicalExprRef| {
@@ -3111,7 +3110,7 @@ mod tests {
         };
         let single_scan_filter = logical2physical(&col("v").eq(lit(13_i64)), &file_schema);
         let multi_scan_filter = logical2physical(
-            &col("v").gt_eq(lit(13_i64)).and(col("v").lt_eq(lit(13_i64))),
+            &col("v").eq(lit(13_i64)).and(col("v").not_eq(lit(14_i64))),
             &file_schema,
         );
         // Warm footer and segment caches.
