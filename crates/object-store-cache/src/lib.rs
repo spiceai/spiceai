@@ -49,7 +49,7 @@ mod util;
 mod volume;
 
 pub use error::{Error, Result};
-pub use node_cache::{NodeCache, NodeCacheConfig, NodeCacheStats, volume_floor_bytes};
+pub use node_cache::{BLOCKS_DIR, NodeCache, NodeCacheConfig, NodeCacheStats, volume_floor_bytes};
 pub use store::Cacheable;
 pub use volume::{Space, Statvfs, VolumeSpace};
 
