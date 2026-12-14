@@ -277,7 +277,11 @@ async fn a_refused_cache_is_closed() {
     second.wait_idle().await;
     assert_eq!(second.stats().entries, 1, "the put was written through");
     drop(store);
-    let idx = second_dir.path().join("slabs").join("slab-00000000.idx");
+    let idx = second_dir
+        .path()
+        .join("blocks")
+        .join("slabs")
+        .join("slab-00000000.idx");
     assert!(!idx.exists(), "the slab being written has no index yet");
     assert!(!cayenne::disk_cache::install(
         second,
@@ -356,13 +360,16 @@ async fn install_warns_about_cache_files_dropped_or_unindexed_at_open() {
         cache.close().await.expect("close the cache");
     }
     std::fs::write(
-        dir.path().join("slabs").join("slab-00000000.idx"),
+        dir.path()
+            .join("blocks")
+            .join("slabs")
+            .join("slab-00000000.idx"),
         b"not a slab index",
     )
     .expect("corrupt the first file's index");
     // The second file is rescanned at open, and its index cannot be written:
     // a directory is where the index's temporary file goes.
-    let slabs = dir.path().join("slabs");
+    let slabs = dir.path().join("blocks").join("slabs");
     std::fs::remove_file(slabs.join("slab-00000001.idx")).expect("remove the second index");
     std::fs::create_dir(slabs.join("slab-00000001.idx.tmp")).expect("block the index write");
 
@@ -473,8 +480,13 @@ fn a_failed_close_is_reported_even_when_the_reporter_is_never_polled() {
     }));
     // The close cannot write the index of the file being written: a
     // directory is where the index's temporary file goes.
-    std::fs::create_dir(dir.path().join("slabs").join("slab-00000000.idx.tmp"))
-        .expect("block the index write");
+    std::fs::create_dir(
+        dir.path()
+            .join("blocks")
+            .join("slabs")
+            .join("slab-00000000.idx.tmp"),
+    )
+    .expect("block the index write");
 
     let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
     let writer = Capture(Arc::clone(&captured));

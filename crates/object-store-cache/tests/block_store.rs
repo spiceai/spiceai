@@ -1276,10 +1276,13 @@ async fn unreadable_slab_files_fail_the_open_and_are_kept() {
     // directory is in its place) and slab 1 has no index and a `.dat` that
     // cannot be opened.
     let tmp = tempfile::tempdir().expect("tempdir");
+    // The slab store sits where the cache keeps its blocks.
+    let dir = tmp.path().join(object_store_cache::testing::BLOCKS_DIR);
+    let dir = dir.as_path();
     let len = 4096;
     let slab = 3 * entry_len(len as u64);
     {
-        let store = SlabStore::open(tmp.path(), slab).await.expect("open");
+        let store = SlabStore::open(dir, slab).await.expect("open");
         for i in 0..9 {
             store
                 .put(&key(i), block(i, len), &StoredMeta::NONE)
@@ -1288,33 +1291,33 @@ async fn unreadable_slab_files_fail_the_open_and_are_kept() {
         }
         store.close().await.expect("close");
     }
-    let slabs = tmp.path().join("slabs");
+    let slabs = slab_dir(dir);
     std::fs::remove_file(slabs.join("slab-00000000.idx")).expect("rm idx 0");
     std::fs::create_dir(slabs.join("slab-00000000.idx")).expect("idx 0 dir");
     std::fs::remove_file(slabs.join("slab-00000001.idx")).expect("rm idx 1");
     set_mode(&slabs.join("slab-00000001.dat"), 0o000);
-    let names = slab_names(tmp.path());
-    let dats = slab_files(tmp.path(), "dat");
+    let names = slab_names(dir);
+    let dats = slab_files(dir, "dat");
 
-    let opened = SlabStore::open(tmp.path(), slab).await;
+    let opened = SlabStore::open(dir, slab).await;
     assert!(
         opened.is_err(),
         "the open must fail with two unreadable slabs"
     );
-    assert_eq!(slab_names(tmp.path()), names, "no file changed");
+    assert_eq!(slab_names(dir), names, "no file changed");
     let cache = object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig {
         budget_bytes: 64 * MIB as u64,
         ..crate::support::config(tmp.path())
     })
     .await;
     assert!(cache.is_err(), "the cache stays off: {:?}", cache.err());
-    assert_eq!(slab_names(tmp.path()), names, "no file changed");
-    assert_eq!(slab_files(tmp.path(), "dat"), dats, "no slab changed");
+    assert_eq!(slab_names(dir), names, "no file changed");
+    assert_eq!(slab_files(dir, "dat"), dats, "no slab changed");
 
     // Once the files can be read, every block is served again.
     std::fs::remove_dir(slabs.join("slab-00000000.idx")).expect("rm idx 0 dir");
     set_mode(&slabs.join("slab-00000001.dat"), 0o600);
-    let store = SlabStore::open(tmp.path(), slab).await.expect("reopen");
+    let store = SlabStore::open(dir, slab).await.expect("reopen");
     assert_eq!(store.counters().quarantined_slabs, 0);
     for i in 0..9 {
         assert!(
