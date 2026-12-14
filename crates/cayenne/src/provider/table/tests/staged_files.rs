@@ -4230,9 +4230,10 @@ async fn a_stamped_batch_reads_none_of_its_files() {
     );
 }
 
-/// A batch's stamp is no later than the store wrote any of its files, on the
-/// writer and on a replica, and is the time of the dataset's log head as
-/// last written before the batch was staged.
+/// A batch's stamp is when the store wrote the oldest of its files, read
+/// from the store, on the writer and on a replica; a batch staged next within
+/// `STAMP_REFRESH` carries a stamp from those reads, no later than the store
+/// wrote its own files.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_stamp_is_no_later_than_its_files() {
     let ctx = SessionContext::new();
@@ -4241,36 +4242,56 @@ async fn a_batch_stamp_is_no_later_than_its_files() {
     insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
     let replica_ctx = SessionContext::new();
     let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
-    for (stager, ids) in [(provider, [10, 11]), (&replica, [20, 21])] {
-        let head = provider
-            .swept_store_time()
-            .await
-            .expect("read the log head's time");
-        // A store clock tick between the log head's write and the files'.
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let batch = stage_on(stager, &ids).await;
+    let written = |batch: &StagedBatch| {
+        let keys: Vec<ObjectStorePath> = batch
+            .files
+            .iter()
+            .map(|file| fixture.file_key(file))
+            .collect();
+        let bucket = Arc::clone(&fixture.bucket);
+        async move {
+            let mut times = Vec::new();
+            for key in keys {
+                times.push(
+                    bucket
+                        .head(&key)
+                        .await
+                        .expect("the batch's file is stored")
+                        .last_modified
+                        .timestamp_millis(),
+                );
+            }
+            times
+        }
+    };
+    for (stager, first, next) in [(provider, [10, 11], [12]), (&replica, [20, 21], [22])] {
+        let batch = stage_on(stager, &first).await;
         let stamp = batch
             .written_not_before_ms
             .expect("a staged batch is stamped");
-        assert!(
-            stamp >= head,
-            "the stamp {stamp} is the log head's time {head} or later"
+        let times = written(&batch).await;
+        assert_eq!(
+            Some(stamp),
+            times.iter().copied().min(),
+            "the first batch is stamped with when the store wrote its oldest file"
         );
-        for file in &batch.files {
-            let written = fixture
-                .bucket
-                .head(&fixture.file_key(file))
-                .await
-                .expect("the batch's file is stored")
-                .last_modified
-                .timestamp_millis();
-            assert!(
-                stamp < written,
-                "the stamp {stamp} is before the store wrote '{}' at {written}",
-                file.name
-            );
-        }
+        // A store clock tick between the two batches' files.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let following = stage_on(stager, &next).await;
+        let next_stamp = following
+            .written_not_before_ms
+            .expect("a staged batch is stamped");
+        let next_times = written(&following).await;
+        assert!(
+            next_times.iter().all(|written| next_stamp < *written),
+            "the next batch's stamp {next_stamp} is before the store wrote its files at {next_times:?}"
+        );
+        assert!(
+            next_stamp >= stamp,
+            "the next batch's stamp {next_stamp} is no earlier than the first's {stamp}"
+        );
         fixture.commit(batch).await;
+        fixture.commit(following).await;
     }
 }
 
@@ -5141,6 +5162,66 @@ async fn a_late_copy_of_a_batch_stamped_after_its_successor_is_refused() {
         collect_id_value_pairs(&ctx, provider, fixture.name).await,
         rows_of([1, 10, 11, 20]),
         "every batch committed once"
+    );
+}
+
+/// A batch staged on a dataset idle for hours carries a stamp close to when
+/// its files were written, not the time of the dataset's last commit: a
+/// commit and an orphan sweep landing while it is on its way do not refuse it
+/// as staged long before the sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_batch_on_an_idle_dataset_commits_after_a_sweep() {
+    const MINUTE: i64 = 60_000;
+    // An instant of store time: 2001-09-09.
+    const T0: i64 = 1_000_000_000_000;
+    let ctx = SessionContext::new();
+    let store = Arc::new(ClockedStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>,
+        T0,
+    ));
+    let fixture = Fixture::in_bucket(
+        "staged_idle_then_fresh",
+        &ctx,
+        VortexConfig::default(),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+
+    // Two hours later by the store's clock, the dataset idle since, a replica
+    // stages a batch; then another write commits and a sweep runs.
+    store.set(T0 + 120 * MINUTE);
+    let fresh = stage_as(&replica, &[20, 21], "a", 1).await.encode();
+    let stamp = StagedBatch::decode(&fresh)
+        .expect("decode")
+        .written_not_before_ms
+        .expect("stamped");
+    assert!(
+        stamp >= T0 + 120 * MINUTE,
+        "the stamp {stamp} is the time its files were written, not the idle log head's"
+    );
+    store.set(T0 + 121 * MINUTE);
+    insert_batch(provider, id_value_batch(schema(), &[2], &[20])).await;
+    provider.wait_for_orphan_sweep().await;
+    let sweep = provider
+        .sweep_orphan_files_now()
+        .await
+        .expect("run the orphan sweep");
+    assert_eq!(sweep.skipped, None, "precondition: the sweep ran");
+
+    assert_eq!(
+        commit_encoded(provider, &fresh)
+            .await
+            .expect("the fresh batch commits"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([1, 2, 20, 21])
     );
 }
 
