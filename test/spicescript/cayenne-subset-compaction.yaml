@@ -1,5 +1,5 @@
 name: cayenne-subset-compaction
-duration: 4s
+duration: 33s
 description: >
   Small-file compaction of a Cayenne file-mode table with no primary key merges
   only the files it picks, also when the table has `cayenne_sort_columns`: a
@@ -73,6 +73,9 @@ spicepod:
           cayenne_compaction_max_files_per_pick: '4'
     # No primary key and no deletes, merging two files at a time while writes
     # land: each pass carries the files appended during it into its snapshot.
+    # At a 1 MB target a pass extends its pick only by files under 16 KiB, and
+    # each write here is a file of about 35 KB, so a pass takes two files rather
+    # than every small file the table holds.
     - from: postgres:public.concurrent_src
       name: concurrent_ev
       params: ${sources.src.params}
@@ -86,6 +89,7 @@ spicepod:
         params:
           cayenne_compaction_trigger_files: '2'
           cayenne_compaction_max_files_per_pick: '2'
+          cayenne_target_file_size_mb: '1'
 
 defaults:
   expect: { oracle: src }
