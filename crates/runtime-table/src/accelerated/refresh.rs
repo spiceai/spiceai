@@ -1657,7 +1657,8 @@ impl Refresher {
 
         refresh_task_runner = refresh_task_runner
             .with_cpu_runtime(self.cpu_runtime.clone())
-            .with_data_update_publisher(self.data_update_publisher.clone());
+            .with_data_update_publisher(self.data_update_publisher.clone())
+            .with_caching(self.caching.clone());
 
         if let Some(ref resource_monitor) = self.resource_monitor {
             refresh_task_runner =

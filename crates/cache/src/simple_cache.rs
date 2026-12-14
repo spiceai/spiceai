@@ -308,6 +308,14 @@ impl<
     ) -> bool {
         true
     }
+
+    /// Nothing to mark: [`Self::tables_changed_since`] already answers `true`
+    /// for every table, which is what a mark would make it answer.
+    fn begin_table_change(&self, _table_ref: &TableReference) {}
+
+    /// Nothing to end or record, for the reason [`Self::begin_table_change`] has
+    /// nothing to mark.
+    fn end_table_change(&self, _table_ref: &TableReference, _at: std::time::Instant) {}
 }
 
 #[cfg(test)]

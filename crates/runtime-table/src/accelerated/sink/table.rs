@@ -934,4 +934,208 @@ mod tests {
         let changes = narrowing_schema_cast_changes(&ns, &ns, CAYENNE_TYPE_REWRITE_RULES);
         assert!(changes.is_empty(), "{changes:?}");
     }
+
+    /// The ids a table answers, sorted.
+    async fn table_ids(table: &Arc<dyn TableProvider>) -> Vec<i64> {
+        use arrow::array::{Array, Int64Array};
+        let ctx = util::session_state::session_context();
+        let plan = table
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect("scan should plan");
+        let mut ids: Vec<i64> = collect(plan, ctx.task_ctx())
+            .await
+            .expect("scan should run")
+            .iter()
+            .flat_map(|batch| {
+                let column = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column is Int64");
+                (0..column.len())
+                    .map(|row| column.value(row))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// A write's input that sends `ids`, then, when the sink asks for more, says
+    /// so on `asked` and does not end until `release`.
+    fn input_that_ends_on_release(
+        schema: &SchemaRef,
+        ids: Vec<i64>,
+        asked: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) -> Pin<Box<dyn RecordBatchStream + Send>> {
+        use arrow::array::{Int64Array, RecordBatch};
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use futures::StreamExt;
+
+        let batch = RecordBatch::try_new(Arc::clone(schema), vec![Arc::new(Int64Array::from(ids))])
+            .expect("batch");
+        let end = futures::stream::once(async move {
+            asked.notify_one();
+            release.notified().await;
+        })
+        .filter_map(|()| async { None::<datafusion::error::Result<RecordBatch>> });
+        Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(schema),
+            futures::stream::iter([Ok(batch)]).chain(end),
+        ))
+    }
+
+    /// A refresh that overwrites a table with no index keeps its dataset out of the
+    /// search cache only from the end of its write's input until the write returns
+    /// (`refresh_task::publication`). That is correct only if the accelerator makes
+    /// nothing of an overwrite readable before its input ends: an overwrite whose
+    /// input has sent its rows and not ended must leave the table answering its
+    /// old rows. (An append may publish as it reads, so it is fenced from before it
+    /// starts and is not held to this.)
+    async fn assert_publishes_only_after_its_input_ends(
+        table: Arc<dyn TableProvider>,
+        schema: &SchemaRef,
+        name: &str,
+    ) {
+        let sink = Arc::new(TableSink::new(Arc::clone(&table), name.to_string()));
+        let (asked, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        release.notify_one();
+        sink.insert_into(
+            input_that_ends_on_release(
+                schema,
+                vec![10, 11],
+                Arc::clone(&asked),
+                Arc::clone(&release),
+            ),
+            InsertOp::Overwrite,
+            &super::super::RefreshWrite::default(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{name}: seeding failed: {error:?}"));
+        assert_eq!(table_ids(&table).await, vec![10, 11], "{name}: seeded");
+
+        for (write, op, ids, after) in [
+            (
+                "overwrite",
+                InsertOp::Overwrite,
+                vec![1, 2, 3],
+                vec![1, 2, 3],
+            ),
+            (
+                "second overwrite",
+                InsertOp::Overwrite,
+                vec![4, 5],
+                vec![4, 5],
+            ),
+        ] {
+            let before = table_ids(&table).await;
+            let (asked, release) = (
+                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(tokio::sync::Notify::new()),
+            );
+            let input =
+                input_that_ends_on_release(schema, ids, Arc::clone(&asked), Arc::clone(&release));
+            let pending = tokio::spawn({
+                let sink = Arc::clone(&sink);
+                async move {
+                    sink.insert_into(input, op, &super::super::RefreshWrite::default())
+                        .await
+                }
+            });
+            asked.notified().await;
+            // The sink has taken every row and asked for more. Give a writer that
+            // publishes rows as they arrive the time to do so before looking: this
+            // asserts that something does not happen, which only a wait can show.
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            assert_eq!(
+                table_ids(&table).await,
+                before,
+                "{name}: the {write} must publish nothing before its input ends"
+            );
+
+            release.notify_one();
+            pending
+                .await
+                .expect("the write task should not panic")
+                .unwrap_or_else(|error| panic!("{name}: {write} failed: {error:?}"));
+            assert_eq!(table_ids(&table).await, after, "{name}: {write} published");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cayenne_overwrite_publishes_nothing_before_its_input_ends() {
+        use cayenne::metadata::{CreateTableOptions, VortexConfig};
+        use cayenne::{CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!(
+                "sqlite://{}",
+                dir.path().join("catalog.db").display()
+            ))
+            .expect("catalog"),
+        );
+        catalog.init().await.expect("catalog init");
+        let schema = schema(vec![Field::new("id", DataType::Int64, false)]);
+        let table = Arc::new(
+            CayenneTableProviderBuilder::new(
+                Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+                util::session_state::session_context().runtime_env(),
+            )
+            .create(CreateTableOptions {
+                table_name: "publishes_at_input_end".to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: dir.path().join("data").to_string_lossy().to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig::default(),
+            })
+            .await
+            .expect("create table"),
+        );
+        table.init_scan_view_cache();
+        let layered: Arc<dyn TableProvider> = SpiceTable::over(
+            Arc::new(PassThroughLayer),
+            Arc::clone(&table) as Arc<dyn TableProvider>,
+        );
+        assert_publishes_only_after_its_input_ends(layered, &schema, "cayenne").await;
+    }
+
+    /// No test holds a partitioned table to publishing only at the end of its
+    /// input, so a refresh fences it from before an overwrite starts. The check
+    /// has to find the partitions under the layers and the `Poly` wrapper a
+    /// dataset stacks over them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_partitioned_table_is_fenced_from_before_an_overwrite() {
+        let table = LayeredPartitionedCayenne::new().await;
+        let source = crate::federated::FederatedTable::new_unchecked(Arc::new(
+            data_components::arrow::write::MemTable::try_new(
+                Arc::clone(&table.schema),
+                vec![vec![]],
+            )
+            .expect("mem table"),
+        ));
+        assert!(crate::accelerated::refresh_task::publishes_as_it_reads(
+            InsertOp::Overwrite,
+            &table.layered,
+            &source,
+            &[],
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_arrow_overwrite_publishes_nothing_before_its_input_ends() {
+        let schema = schema(vec![Field::new("id", DataType::Int64, false)]);
+        let table: Arc<dyn TableProvider> = Arc::new(
+            data_components::arrow::write::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                .expect("mem table"),
+        );
+        assert_publishes_only_after_its_input_ends(table, &schema, "arrow").await;
+    }
 }
