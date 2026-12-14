@@ -626,8 +626,8 @@ lock, the blocks touch nothing outside `blocks/`.
 
 `<id>` is a zero-padded `u32`, never reused. A slab holds up to 16 MiB, or an
 eighth of the budget when that is less, so the two active slabs leave room for
-sealed ones to reclaim. Slabs of another size, written by an earlier version or
-under another budget, stay readable. Uploads and read fills each append to
+sealed ones to reclaim. Slabs of another size already in this folder stay
+readable. Uploads and read fills each append to
 their own active slab; a full one is sealed and never appended to again. The
 directory and its folders are mode `0700` and every file `0600`, whatever the
 umask.
@@ -700,9 +700,9 @@ Opening the warm tier rebuilds the in-memory index from the slabs:
 6. **Resolve duplicates.** An object whose entries name more than one version
    (a crash beat a refused entry's tombstone) keeps none: slab numbers and
    offsets follow reservation, not admission, so neither tells which version
-   was admitted. So does an object with two copies of a block not both
-   known to be of one version (an upload's copy has no version until the
-   upload completes). Otherwise a block in two slabs keeps its newest copy. Dropped entries and
+   was admitted. So does an object with two copies of a block not proven
+   to be of one version: both must name the same e-tag or version id (an
+   upload's copy has no version until the upload completes). Otherwise a block in two slabs keeps its newest copy. Dropped entries and
    older copies are tombstoned (or their slab quarantined). A second crash
    part way through these tombstones can leave one version listed, possibly
    the refused one; an object never lists two.
@@ -711,7 +711,8 @@ A clean close skips queued writes, waits for running ones, seals the active
 slabs and writes their indexes, so the next open reads indexes only. The runtime
 closes the warm tier at shutdown, after compaction drains and the catalogs close,
 within up to 30 s (the runtime's default shutdown timeout). A kill skips the close and the next open rescans
-the two active slabs (at most 16 MiB each).
+the slabs without an index: the two active ones (at most 16 MiB each) and any
+sealed one whose last write was still in flight.
 
 ### Sizing and mount rules
 

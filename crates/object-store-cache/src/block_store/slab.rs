@@ -1011,11 +1011,6 @@ type Indexed = (
     HashSet<ObjectKey>,
 );
 
-/// True when `meta` names a version: a size, an e-tag or a version id.
-fn names_version(meta: &StoredMeta) -> bool {
-    meta.size.is_some() || meta.e_tag.is_some() || meta.version.is_some()
-}
-
 /// The index of `loaded`'s entries, the older copies of blocks listed in
 /// more than one slab (to tombstone), and the objects with two copies of a
 /// block not known to be of one version.
@@ -1056,7 +1051,9 @@ fn index_copies(loaded: &[Loaded]) -> Indexed {
                     slab_meta(old.slab, &e.object),
                     slab_meta(slab.id, &e.object),
                 );
-                if !(names_version(a) && names_version(b) && a.same_version(b)) {
+                // The rule a put skips a listed block by: an equal size
+                // alone proves nothing.
+                if !a.proves_same_version(b) {
                     differing.insert((*e.object).clone());
                 }
                 superseded.entry(old.slab).or_default().push(old.offset);

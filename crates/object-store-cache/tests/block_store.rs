@@ -2650,7 +2650,9 @@ async fn two_copies_after_a_crash(
                 .await
         })
     };
-    held.reached.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), held.reached.notified())
+        .await
+        .expect("the upload's copy was written");
     store
         .put(&key(0), block(0, 1000), fill, Stream::Fill)
         .await
@@ -2670,6 +2672,30 @@ async fn copies_naming_no_version_are_dropped_after_reopen() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let reopened = two_copies_after_a_crash(tmp.path(), &StoredMeta::NONE, &StoredMeta::NONE).await;
     assert_no_version_listed(&*reopened, &[key(0)]).await;
+}
+
+/// Two copies that agree only on the object's size are not proven to be of
+/// one version, nor are two that name an e-tag and a version id with none
+/// in common: the object keeps neither.
+#[tokio::test]
+async fn copies_agreeing_only_on_size_are_dropped_after_reopen() {
+    let sized = StoredMeta {
+        size: Some(1000),
+        ..StoredMeta::NONE
+    };
+    let versioned = StoredMeta {
+        version: Some("v1".to_string()),
+        ..sized.clone()
+    };
+    let tagged = StoredMeta {
+        size: Some(1000),
+        ..e_tag("A")
+    };
+    for (fill, upload) in [(&sized, &sized), (&tagged, &sized), (&tagged, &versioned)] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let reopened = two_copies_after_a_crash(tmp.path(), fill, upload).await;
+        assert_no_version_listed(&*reopened, &[key(0)]).await;
+    }
 }
 
 /// Two copies of one version whose metadata differ only in modification
