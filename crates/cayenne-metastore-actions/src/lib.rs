@@ -28,3 +28,5 @@ pub use state::{ApplyError, DatasetState, Prepared, TableState};
 
 pub mod checkpoint;
 pub use checkpoint::{state_as_record, state_as_root};
+pub mod pages;
+pub use pages::{PageEncoder, state_as_root_pages};

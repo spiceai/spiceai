@@ -562,6 +562,18 @@ async fn a_replica_takes_over_when_the_writer_stops() {
             .contains("accepts no change from this table"),
         "{refused}"
     );
+    let before_takeover = b
+        .ctx
+        .table_provider("before_takeover")
+        .await
+        .expect("the table opened before the takeover");
+    assert!(
+        !before_takeover
+            .downcast_ref::<CayenneTableProvider>()
+            .expect("a Cayenne table")
+            .refused_until_renewal(&refused),
+        "a table opened before a takeover reloads rather than takes the write again"
+    );
     assert_eq!(b.count_and_sum().await, expected(1..=200));
 }
 
@@ -781,10 +793,18 @@ async fn a_late_renewal_at_the_same_generation_is_not_a_change_of_writer() {
     let refused = a
         .insert(101, 200)
         .await
-        .expect_err("past its lease's deadline, A sends no write")
-        .to_string();
-    assert!(refused.contains("writer lease is late"), "{refused}");
-    assert!(!refused.contains("another Spice instance"), "{refused}");
+        .expect_err("past its lease's deadline, A sends no write");
+    let message = refused.to_string();
+    assert!(message.contains("writer lease is late"), "{message}");
+    assert!(!message.contains("another Spice instance"), "{message}");
+    let table = a.ctx.table_provider(TABLE).await.expect("A's table");
+    let table = table
+        .downcast_ref::<CayenneTableProvider>()
+        .expect("a Cayenne table");
+    assert!(
+        table.refused_until_renewal(&refused),
+        "a write the late renewal refused is sent again"
+    );
 
     a.requests.open_reads();
     let deadline = Instant::now() + lease;
@@ -798,6 +818,10 @@ async fn a_late_renewal_at_the_same_generation_is_not_a_change_of_writer() {
         }
     }
     assert_eq!(a.count_and_sum().await, expected(1..=200));
+    assert!(
+        table.refused_until_renewal(&refused),
+        "the refusal is told apart after the renewal lands too"
+    );
     stopped.abort();
     assert!(
         !stopped.await.unwrap_or(false),

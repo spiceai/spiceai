@@ -688,6 +688,47 @@ Findings and limits:
   may happen later and are guaranteed only within T. The orphan sweep has no age floor here. Deletes go one
   key per request; batching and forgetting per batch are not modeled.
 
+## Checkpoint pages
+
+The `checkpoint-pages*` runs check how a checkpoint reuses the pages of the
+one before it, and how the collector deletes pages. The writer stages a
+checkpoint from the floor's: a page whose content the floor's checkpoint
+lists is listed again by reference, and any other is uploaded under a name
+that carries the staging checkpoint's commit. Uploads take one step per page,
+and the writer may abandon an attempt, leaving its pages behind. Recording a
+checkpoint moves the floor. The collector chooses any recorded floor up to the
+current one, as a floor that came due after the retention may be older than
+the current one, or one below a floor another collector already collected at.
+It lists the pages written at or below it that its checkpoint does not list,
+and deletes them later, with the checkpoints below it. A deleted checkpoint
+reads as gone, and the collector then lists no page. A fenced writer's delayed
+upload can create it again (`Recreate`), listing no page; its digest is not
+the one the head published with the floor, so the collector treats it as gone. A reader
+polls the floor and later reads its checkpoint's pages; one whose checkpoint
+was deleted polls again, which the `window` family's retention covers.
+
+| Property | Checked as |
+|---|---|
+| Retained checkpoints are whole | Every page listed by the checkpoint collected at, or by any recorded checkpoint above it, is present |
+| A retained checkpoint reads whole | A reader of a retained checkpoint finds all its pages |
+| A page is listed again by a later checkpoint, an abandoned attempt's page is collected | Reachable (`sometimes`) |
+
+Bounds: three attempts, two page contents. `checkpoint-pages` holds
+exhaustively (31,260 states). Controls, each failing "retained checkpoints are
+whole":
+
+| Run | Removes |
+|---|---|
+| `checkpoint-pages-reuse-found-present` | reuse only from the floor: a page found present with the right content is reused, though the collector may have chosen it |
+| `checkpoint-pages-reuse-older-floor` | the chain: a page an older recorded checkpoint lists is reused though the floor's does not list it, so the floor collected at does not protect it |
+| `checkpoint-pages-collect-ignores-floor` | the floor bound: pages written above the floor, by an upload still running, are collected |
+| `checkpoint-pages-collect-ignores-listing` | the listing: every page written below the floor is collected |
+| `checkpoint-pages-collect-trusts-recreated` | the digest check: a collector behind another reads a checkpoint created again at its floor, which lists no page, and collects pages later checkpoints reuse |
+
+Limits: one writer, besides a fenced one re-creating a deleted checkpoint;
+staging, uploads and recording are one attempt at a time,
+as the catalog runs them; time is not modeled, the `window` family covers it.
+
 ## Replaced snapshots as deltas
 
 The `snapshot-deltas*` runs check how a table's state keeps a snapshot that a

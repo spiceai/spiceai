@@ -210,8 +210,8 @@ impl StateSlot {
     }
 
     /// Publish `inner`'s state for reads, or withdraw it while the log serves
-    /// none. The lease's state is shared, not copied: a change copies a shared
-    /// state first ([`Inner::apply_record`]), so a state that changed is never
+    /// none. The lease's state is shared, not copied: a change replaces the state
+    /// with a new one ([`Inner::apply_next`]), so a state that changed is never
     /// the one already published, and a lease that changed nothing publishes
     /// nothing.
     fn publish(&self, inner: &Inner) {

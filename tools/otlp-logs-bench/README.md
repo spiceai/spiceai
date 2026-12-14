@@ -17,6 +17,8 @@ Every run outputs two unbounded numbers (higher is better, gated on zero lost ro
 | Freshness Lag | 15% | `1,000 ms` |
 | S3 Efficiency | 10% | `500 ops / 1M rows` |
 
+An export that gets no reply within `--export-timeout-secs` (default 30, at least 1), from a writer or from the freshness probe, counts as failed and as `timed_out_exports`, and its sender reconnects, so a lost reply can't hang the run. The error rate is failed exports over all writer and probe exports. The server may still have stored a timed-out export's rows (`timed_out_rows`), so the exact row-count check can then fail; the invalid reason says when every node's surplus fits in those rows.
+
 ## Usage
 
 ```bash

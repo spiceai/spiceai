@@ -1,6 +1,6 @@
-# Cayenne object-native disk cache: technical design
+# Cayenne object-native warm tier: technical design
 
-Status: implemented, off by default
+Status: implemented, on by default
 ([#16893](https://github.com/spiceai/spiceai/pull/16893)). User-facing surface:
 Enhancement [#15971](https://github.com/spiceai/spiceai/issues/15971).
 
@@ -16,15 +16,21 @@ Enhancement [#15971](https://github.com/spiceai/spiceai/issues/15971).
 - It is a generic `ObjectStore` wrapper that stores 1 MiB byte blocks of
   write-once files. It knows nothing about Vortex; one path rule decides what
   it may hold, and each table's committed state decides what it keeps.
-- It is off by default: `runtime.params.cayenne_vnext_disk_cache: enabled`
-  turns it on, under `cayenne_vnext: enabled`. Size and directory are
-  automatic.
+- It is on wherever it applies (an `s3://`
+  location under `cayenne_vnext: enabled`, outside a cluster), with no
+  switch. Size and directory are automatic; `cayenne_warm_tier_mb` and
+  `cayenne_warm_tier_path` set them ([Sizing](#sizing)).
 - Losing it costs only refetches. Results are identical with it on or off.
 
-Code: the `object-store-cache` crate is the cache (block store, read and
-write paths, eviction); `crates/cayenne/src/disk_cache.rs`, the table provider
-and `crates/accelerators/accelerator-cayenne/src/disk_cache.rs` decide whether
-it is on, what it may hold, and reconcile it with committed state.
+The warm tier is the tier as a whole: its directory, that directory's volume
+and its size. The blocks are one component of it, kept in `blocks/`; the lock
+in the tier's root is held for the whole tier.
+
+Code: the `object-store-cache` crate is the warm tier's block component (block
+store, read and write paths, eviction); `crates/cayenne/src/disk_cache.rs`, the
+table provider and `crates/accelerators/accelerator-cayenne/src/disk_cache.rs`
+decide whether it is on, what it may hold, and reconcile it with committed
+state.
 
 ## Where a read is served from
 
@@ -35,10 +41,10 @@ two are copies, and losing them costs only refetches.
 | Where | Holds | Size | After a restart | Point lookups, data 5.7× the memory cache |
 |---|---|---|---|---|
 | **Memory (hot):** footer cache and segment cache | Decoded Vortex footers and column segments | Segment cache 1/64 of memory, 256 MiB–2 GiB by default | Empty | 4,509 q/s with all data in memory |
-| **Local disk (warm):** this cache | Raw 1 MiB blocks of data files and deletion vectors | GiB to TB, automatic ([sizing](#sizing)) | Kept | 3,908 q/s, P99 6.4 ms |
+| **Local disk (warm):** the warm tier | Raw 1 MiB blocks of data files and deletion vectors | GiB to TB, automatic ([sizing](#sizing)) | Kept | 3,908 q/s, P99 6.4 ms |
 | **Object store (cold):** the location | Every file; the only authoritative copy | Unbounded | Kept | 646 q/s, P99 35 ms |
 
-*Lookups: an earlier version of this cache, a local S3-compatible store behind a proxy adding 20 ms, 16 clients,
+*Lookups: an earlier version of the warm tier, a local S3-compatible store behind a proxy adding 20 ms, 16 clients,
 one run per arm, every answer checked. Details under
 [Performance](#performance).*
 
@@ -49,7 +55,7 @@ flowchart TB
   F -- miss --> DS
   S -- miss --> DS["DatasetScopedStore (dataset prefix)"]
   W["Writer: put, upload, delete"] --> DS
-  DS --> C["Disk cache wrapper"]
+  DS --> C["Warm tier wrapper"]
   C -- "hit" --> D[("Slabs on local disk")]
   C -- "miss: merged ranged GET" --> M["MeteredStore (cayenne_data)"]
   C -- "HEAD, conditional reads, other paths" --> M
@@ -57,85 +63,84 @@ flowchart TB
   R["Reconciler per table"] -. "evict what the table no longer names" .-> C
 ```
 
-The cache sits between each dataset's scoped store and the metered location
+The warm tier sits between each dataset's scoped store and the metered location
 store, so it sees only byte-range reads and writes of objects; the Vortex
-reader and its memory caches are unchanged. Because the cache sits above the
+reader and its memory caches are unchanged. Because the warm tier sits above the
 meter, `state_store_request_duration_ms{feature="cayenne_data"}` and the
 `state_store_read_bytes_total` and `state_store_write_bytes_total` counters
-for that feature count only real store traffic: for reads of cacheable
-files, only misses; writes,
+for that feature count only real store traffic: for reads of files the
+warm tier may hold, only the blocks not on local disk; writes,
 deletes, listings, HEADs and other paths pass through unchanged. The metastore's own store (heads, batches,
-checkpoints) is separate and does not pass through the cache.
+checkpoints) is separate and does not pass through the warm tier.
 
-One cache serves the whole process: one directory, one budget and one
-read-frequency estimate, shared by every dataset. It is called a cache, not a tier,
-because it is a disposable copy; in Cayenne "tier" names where a dataset's
-authoritative files live.
+One warm tier serves the whole process: one directory, one budget and one
+read-frequency estimate, shared by every dataset. It sits between memory (hot)
+and the object store (cold); the code calls it the disk cache.
 
 ## Goals and non-goals
 
 Goals, in priority order:
 
-1. **Same rows, always.** Identical results with the cache on or off. A file
-   the table no longer names is never served. A cache error never fails a
+1. **Same rows, always.** Identical results with the warm tier on or off. A file
+   the table no longer names is never served. A warm tier error never fails a
    read the store can serve.
-2. **One cache for every write-once file Cayenne reads from the store:** data
+2. **One warm tier for every write-once file Cayenne reads from the store:** data
    files with their footers, deletion vectors, and the files this instance
-   just wrote; checkpoint pages later, without a second cache.
+   just wrote; checkpoint pages later, without a second one.
 3. **Data larger than memory at close to local-disk speed**, for lookups and
    analytical queries, also while rows are inserted, updated and deleted. The
    yardstick is reading the same files from local disk; through `spiced`
    that comparison is not measured yet ([Performance](#performance)).
-4. **A restart keeps the cache.** The first queries after a restart are served
+4. **A restart keeps the warm tier.** The first queries after a restart are served
    from disk.
-5. **Lookups on cached data keep answering while the store is slow or down**
+5. **Lookups on data in the warm tier keep answering while the store is slow or down**
    (on the writer in v1). A file this instance uploaded reports the Unix epoch
    as its modification time ([Limitations](#limitations)).
 6. **Nothing to set in the common case.** Disk and memory are bounded, and
-   cache work stays off the query path.
+   warm tier work stays off the query path.
 
 Non-goals for v1:
 
-- **A format-aware disk cache** (Vortex segments on disk). See
+- **A format-aware warm tier** (Vortex segments on disk). See
   [Decisions](#decisions).
 - **Prefetch on a new node or reader.** Held until measured through `spiced`.
 - **Keeping a dataset fully local** ("keep-local"). Needs its own
   Enhancement.
-- **A cache shared between instances**, peer fetch, or a faster second bucket.
-- **`file://` locations.** Already local disk; no cache is installed.
+- **A warm tier shared between instances**, peer fetch, or a faster second bucket.
+- **`file://` locations.** Already local disk; no warm tier is installed.
 - **Cluster mode.** A cluster scheduler or executor keeps Cayenne data on
-  local disk, so there is nothing to cache.
+  local disk, so there is nothing for a warm tier to hold.
 
 ## Decisions
 
 | Decision | Chosen over | What decided it | Section |
 |---|---|---|---|
-| **One generic byte cache under the object-store interface** | A cache of Vortex segments inside the reader; the two side by side | It holds data, footers, deletion vectors and uploaded files in one cache, and can take checkpoint pages later; a segment cache holds Vortex data only and needs a second cache for the rest. 9 of 15 systems reviewed keep raw bytes on disk; 3 of them add a format-aware cache in memory, as Cayenne does. Cost: about 8 % fewer warm lookups per second than a segment cache with data 5.7× memory (3,908 against 4,236 q/s, one run each) and 16–24 % fewer at 92× (2,833–2,943 against 3,516–3,735, three runs each), through `spiced` on prototypes. A reader change that asks the cache for exact segments recovers most of it: 3,419–3,530 q/s at 92×. The first analytical scan is faster: 1,373 against 2,430 ms, 439 against 1,522 requests (prototype harness, three repetitions) | [What is cached](#what-is-cached) |
+| **One generic warm tier of raw bytes under the object-store interface** | A cache of Vortex segments inside the reader; the two side by side | It holds data, footers, deletion vectors and uploaded files in one place, and can take checkpoint pages later; a segment cache holds Vortex data only and needs a second cache for the rest. 9 of 15 systems reviewed keep raw bytes on disk; 3 of them add a format-aware cache in memory, as Cayenne does. Cost: about 8 % fewer warm lookups per second than a segment cache with data 5.7× memory (3,908 against 4,236 q/s, one run each) and 16–24 % fewer at 92× (2,833–2,943 against 3,516–3,735, three runs each), through `spiced` on prototypes. A reader change that asks the warm tier for exact segments recovers most of it: 3,419–3,530 q/s at 92×. The first analytical scan is faster: 1,373 against 2,430 ms, 439 against 1,522 requests (prototype harness, three repetitions) | [What the warm tier holds](#what-the-warm-tier-holds) |
 | **Blocks packed into append-only 256 MiB slab files** | One file per block, one sparse file per object, fixed slots | Layout benchmark (storage layer, macOS): all four layouts passed the crash gate and read equally fast; fixed slots took 2.5× the disk per useful byte; one file per block or per object means 1.9–2.6 M files per TB against 4,096 slabs. Kept on one condition: uploads and read fills must write to separate slabs, or a mixed workload refetches 3–5× more. Not met yet: both share one slab ([Limitations](#limitations)) | [On-disk format](#on-disk-format) |
 | **1 MiB blocks** | 256 KiB, 2 MiB, whole files | First-lookup P99 125 / 126 ms at 1 MiB, 137 / 158 at 256 KiB, 143 / 127 at 2 MiB, noise 12.7 / 10.4 ms (prototype harness, S3 Standard profile). Whole files: first lookup 304–633 ms, and thrashing under a 512 MiB budget | [Read path](#read-path) |
-| **Write-through: uploads are cached as they are written** | Read-through only | CH-benCH SF1 (a mixed transactional and analytical benchmark) data-file reads from the store per 15 min 3,811 / 3,506 → 281 / 388; first join after a full refresh 28–56 → 7–16 ms; 8 of 22 queries faster, none slower (write-through prototype, two runs per arm) | [Write path](#write-path) |
-| **Evict a file at the first reconcile after it leaves the snapshot** | A retention clock in the cache; leaving it to space eviction | What the cache holds follows committed state, with no clock to tune. A scan of an older snapshot still reads a retired file from the store | [Reconciliation](#reconciliation) |
+| **Write-through: uploads are kept as they are written** | Read-through only | CH-benCH SF1 (a mixed transactional and analytical benchmark) data-file reads from the store per 15 min 3,811 / 3,506 → 281 / 388; first join after a full refresh 28–56 → 7–16 ms; 8 of 22 queries faster, none slower (write-through prototype, two runs per arm) | [Write path](#write-path) |
+| **Evict a file at the first reconcile after it leaves the snapshot** | A retention clock in the warm tier; leaving it to space eviction | What the warm tier holds follows committed state, with no clock to tune. A scan of an older snapshot still reads a retired file from the store | [Reconciliation](#reconciliation) |
 | **Free space a whole slab at a time, the slab worth least per byte by a read-frequency estimate** | Per-block LRU or W-TinyLFU (`moka`) | Slabs can only be freed whole, so per-block verdicts would be advice. Frequency and LRU were within noise (refetch ratio 1.127 against 1.125, spread 0.013; prototype harness) | [Budget and eviction](#budget-and-eviction) |
-| **Admit every block a read fetches** | A scan rule that streams large reads past the cache | A read streams in 8 MiB chunks, so admission does not hold a large read in memory; a new node that runs only analytical queries still warms. Cost through `spiced`: after a full scan through a 512 MiB cache, the next hot phase refetched 100–121 GETs; P99 unchanged, P99.9 about 28 ms for about one second | [Budget and eviction](#budget-and-eviction) |
+| **Admit every block a read fetches** | A scan rule that streams large reads past the warm tier | A read streams in 8 MiB chunks, so admission does not hold a large read in memory; a new node that runs only analytical queries still warms. Cost through `spiced`: after a full scan through a 512 MiB cache, the next hot phase refetched 100–121 GETs; P99 unchanged, P99.9 about 28 ms for about one second | [Budget and eviction](#budget-and-eviction) |
 | **No prefetch in v1** | Footers, deletion vectors or whole files fetched when a table opens | Read-through plus write-through cover the cases measured through `spiced`; prefetch is held until measured through `spiced` | |
-| **Off by default, one switch** | On by default | On by default once the figures are rerun on the shipped code, two write streams, Linux runs and real S3 | [#15971](https://github.com/spiceai/spiceai/issues/15971) |
+| **On by default, no switch** | Off by default behind a switch, as first shipped in #16893 | A switch is one more decision for every user; a size of `0` already makes the warm tier hold nothing, and one that cannot hold data reports capacity `0` | [#15971](https://github.com/spiceai/spiceai/issues/15971) |
 
 ## How it works
 
-### What is cached
+### What the warm tier holds
 
-The cache holds committed data files (`.vortex`, outside any `_staging*`
+It holds committed data files (`.vortex`, outside any `_staging*`
 directory) and deletion vectors (`.arrow` under `deletions/`) under a dataset
 folder's data path, `<location>/cayenne/v1/datasets/<folder>/data/`.
 Everything else passes to the store unchanged. A block is named by store,
-path, block size and block number ([keys](#cache-identity-and-keys)). Cached
+path, block size and block number ([keys](#identity-and-keys)). These
 files are written once under unique names, so a resident block never needs
 checking against the store again.
 
 The rule is one predicate, `DiskCacheBinding::cacheable` in
 `crates/cayenne/src/disk_cache.rs`. It classifies only the part of a path
 under a dataset's data path (`DataFileKind::of`), so the location's own prefix
-never makes an object cacheable. It relies on three things Cayenne already
+never makes an object eligible. It relies on three things Cayenne already
 guarantees:
 
 - **Unique names.** Each write mints a fresh UUIDv7 write id; deletion vectors
@@ -147,7 +152,7 @@ guarantees:
 - **One store per dataset.** Every data read, put and delete goes through the
   dataset's `DatasetScopedStore`, which refuses paths outside its prefix.
 
-Never cached, passed to the store unchanged:
+Never held, passed to the store unchanged:
 
 | Request | Why |
 |---|---|
@@ -156,14 +161,14 @@ Never cached, passed to the store unchanged:
 | Heads, manifests, batches, checkpoints, staged files | Rewritten, conditionally replaced, or not committed |
 | Lookup-index runs (`_lookup_index/**/*.run`) | Written with an unconditional `put` under a name not derived from their bytes, so a path can hold other bytes later |
 | Lists, and empty or invalid ranges | The store returns its own result or error |
-| Any location that is not `s3://` | No cache is opened |
+| Any location that is not `s3://` | No warm tier is opened |
 
 ### Read path
 
 What happens: a read is split into 1 MiB blocks. Blocks on disk are read and
 verified; missing blocks are fetched from the store in merged GETs, handed to
 the query, and written to disk afterwards. Two reads of one block cost one
-GET. A slow or failing cache disk sends the read to the store.
+GET. A slow or failing warm tier disk sends the read to the store.
 
 1. **Size.** The object's size comes from its record, which every entry
    carries and which survives a restart. With no size on record, the read
@@ -182,7 +187,7 @@ GET. A slow or failing cache disk sends the read to the store.
    range, independent runs on up to 16 blocking threads. Each entry's header,
    key, length and per-chunk CRC32C are checked; a corrupt entry is tombstoned
    and refetched. A lookup the disk does not answer within 1 s is counted in
-   `cayenne_disk_cache_timeouts` and those blocks are read from the store,
+   `cayenne_tier_errors{operation="read_timeout"}` and those blocks are read from the store,
    not written again.
 4. **Fetch.** Missing blocks are grouped into runs of consecutive blocks, each
    one ranged GET of at most 8 MiB, 16 GETs in flight per read, each GET its
@@ -196,8 +201,8 @@ GET. A slow or failing cache disk sends the read to the store.
 6. **Write after return.** Fetched blocks are queued for writing and the read
    returns at once. The queue holds 256 blocks (twice one read's 16 × 8 MiB
    burst) and four writes run at once; a GET's blocks are queued all or none,
-   and a GET with no room is dropped and counted
-   (`dropped_bytes{reason="queue_full"}`). The queue and writers hold at most
+   and a GET with no room is dropped and counted in the warm tier's statistics
+   (not published as a metric). The queue and writers hold at most
    256 × 1 MiB + 5 × 8 MiB = 296 MiB. A block stays in the in-flight map until
    its write finishes, so a read in between gets it from memory.
 
@@ -207,24 +212,24 @@ caller, so a slow consumer stops further fetches and memory stays bounded.
 Every read is pinned to one version of the object (e-tag or version, sent as
 `If-Match` or a version); if the object changes through the wrapper or around
 it, the stream ends with an error rather than mixing bytes of two versions. A
-reconcile that evicts the file, or the cache turning off, is not a change:
+reconcile that evicts the file, or the warm tier turning off, is not a change:
 the stream finishes from the store, still pinned, and admits nothing more.
 `get_ranges` serves its ranges four at a time under the same checks.
 
 **Compaction** reads data files through the same wrapped store as queries, so
-on the writer it is served, fills the cache and counts in the sketch like a
+on the writer it is served, fills the warm tier and counts in the sketch like a
 query.
 
 ### Write path
 
 What happens: deletes, renames, copies and uploads through the wrapper evict
 the path durably before the store sees them, so a deleted file is never
-served, even after a restart. An upload's bytes are written to the cache as
+served, even after a restart. An upload's bytes are written to the warm tier as
 it runs and served only once the store holds the file. Neither the upload nor
-any read waits on the cache's disk.
+any read waits on the warm tier's disk.
 
 **Evict before delete.** For each batch of a `delete_stream` (at most 1,024
-paths), the cacheable paths are evicted durably (removed from the index,
+paths), the paths the warm tier may hold are evicted durably (removed from the index,
 fenced, tombstoned) before the batch goes to the store, and no fill of them
 lands until the store reports them deleted. Every data delete reaches
 `delete_stream`: the retirement sweep, the orphan sweep, dropped folders and
@@ -232,10 +237,10 @@ lands until the store reports them deleted. Every data delete reaches
 store and not resident: one refetch. Puts, uploads and copies evict their
 target, and renames their source and target, the same way.
 
-**If durable eviction fails**, the cache turns itself off for that namespace,
-writes and syncs `<cache dir>/DISCARD`, and forwards the change. The next open
+**If durable eviction fails**, the warm tier turns itself off for that namespace,
+writes and syncs `<warm tier dir>/blocks/DISCARD`, and forwards the change. The next open
 finds the marker and starts empty. If the marker cannot be written either,
-the failure is counted and the change still goes ahead: the cache never
+the failure is counted and the change still goes ahead: the warm tier never
 blocks a delete or overwrite. It then relies on write-once names: entries left
 behind belong to a path never written again, and the next reconcile or
 reclaim removes them.
@@ -272,13 +277,13 @@ rather than wait. A reconcile leaves alone a path still uploading.
 **Out-of-band changes.** A read the store answers with `NotFound` forgets the
 object. A read that sees another size or version evicts the path. A rewrite
 around the wrapper whose reads are all served from disk is not seen, which is
-why the path rule admits only write-once files. The cache never deletes from
+why the path rule admits only write-once files. The warm tier never deletes from
 the store; readers never delete data files at all.
 
 ### Reconciliation
 
-What happens: each table periodically compares the cache with its committed
-state and evicts every cached file its current snapshot does not name.
+What happens: each table periodically compares the warm tier with its committed
+state and evicts every held file its current snapshot does not name.
 
 The table reads its files from the object-native catalog
 (`cacheable_files`): live data files and deletion vectors. The crate's
@@ -287,8 +292,8 @@ set, walks only the objects under the prefix (resident or with reads in
 progress), and evicts the rest durably. Objects of other datasets are left
 alone. A retired file is evicted at the first round after it retires: its
 retention (`DATA_FILE_RETENTION`, one hour) keeps it in the store for scans
-of older snapshots, which read it from there and may cache it again until
-the next round. The cache keeps no retention clock
+of older snapshots, which read it from there and may admit it again until
+the next round. The warm tier keeps no retention clock
 (`CayenneTableProvider::reconcile_disk_cache` in
 `crates/cayenne/src/provider/table.rs`, `reconcile_rounds` in
 `crates/cayenne/src/disk_cache.rs`).
@@ -303,31 +308,83 @@ Rounds start at most once a second and stop when the table is dropped. A
 round does nothing while committed state is unsettled (a change applied but
 not committed, a commit of unknown outcome, a transaction that reserves the
 table). A failed round evicts nothing and logs a WARN at most once a minute
-per dataset. Removals missed while the cache was off are caught by the round
-each table runs when it next opens with the cache.
+per dataset. Removals missed while the warm tier was off are caught by the round
+each table runs when it next opens with the warm tier.
 
 ### Budget and eviction
 
-What happens: the cache grows until it reaches its budget or the volume's
+What happens: the warm tier grows until it reaches its budget or the volume's
 free space falls to a reserve, whichever comes first. When it must shrink, it
 deletes whole slabs, starting with the slab whose live blocks are read least
 per byte.
 
 #### Sizing
 
-| Situation | Budget |
-|---|---|
-| `cayenne_disk_cache_mb` set | That value; `0` turns the cache off |
-| `cayenne_disk_cache_path` set, no size | The whole volume less the reserve |
-| Neither set, not in a container | Half the volume |
-| Size not set, volume size unreadable | An eighth of memory, clamped to 2–16 GiB |
-| Neither set, in a container | An eighth of memory, clamped to 2–16 GiB |
+`cayenne_warm_tier_mb`, when set, is the budget on any mount; `0` makes the
+warm tier hold nothing. Otherwise:
 
-A container sees the node's disk, not its own storage limit, so there the
-default comes from memory, and it applies only when the cache directory is on
-a mount of its own; in-memory and network filesystems are refused. The rules
-are under [Sizing and mount rules](#sizing-and-mount-rules); the parameters
-and log texts are in [#15971](https://github.com/spiceai/spiceai/issues/15971).
+| Where the warm directory is | Nothing set | `cayenne_warm_tier_path` set, no size |
+|---|---|---|
+| Not in a container | Half the volume | The whole volume less the reserve |
+| In a container, on a volume of its own | Half the volume | The whole volume less the reserve |
+| In a container, on its root filesystem or an `emptyDir`, storage limit declared | Half of the limit | Half of the limit |
+| The same, no storage limit declared | Holds nothing | An eighth of memory, clamped to 2–16 GiB |
+| Volume size unreadable | An eighth of memory, clamped to 2–16 GiB | An eighth of memory, clamped to 2–16 GiB |
+| In-memory or network filesystem | Holds nothing | Holds nothing |
+
+A container sees the node's disk, not its own storage limit, so on its root
+filesystem or an `emptyDir` the budget comes from the limit the deployment
+declares in `SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES`. The deployment sets it
+only when the pod has an ephemeral-storage limit, as the Helm chart does: for
+a container without one, the Kubernetes downward API reports the node's
+allocatable storage. An `emptyDir` with its own `sizeLimit` is not visible to
+Spice; when that limit is below the size Spice would pick (half of the pod's
+ephemeral-storage limit, or an eighth of memory for a path with no limit
+declared), set `cayenne_warm_tier_mb`. The rules are under
+[Sizing and mount rules](#sizing-and-mount-rules); the parameters and log
+texts are in [#15971](https://github.com/spiceai/spiceai/issues/15971).
+
+Where it applies but cannot hold data (a size of `0`, a refused or locked
+directory, an unsupported platform), the warm tier publishes
+`cayenne_capacity_bytes{tier="warm"}` and `cayenne_resident_bytes{tier="warm"}`
+at `0` and no other series, and logs one line with the reason: INFO when Spice
+chose it, WARN when a setting the user gave could not be honoured. A warm tier
+that opened but has no room now (free space below the reserve) keeps every
+series, with capacity `0`, and grows when space frees up. Where it does not
+apply it publishes and logs nothing, unless a warm tier setting other than a
+size of `0` alone was given, which gets one WARN.
+
+A reason the settings give at startup (a size of `0` or not a number, an
+empty path) publishes the two zeros from the start. Otherwise no series is published before the first Cayenne catalog
+opens the warm tier: from then on, every series if it opened, or the two
+zeros if it could not.
+
+Where it holds data it also publishes `cayenne_read_bytes`, the bytes reads
+were served, by tier:
+
+- `warm` and `cold` start at `0`: the bytes each read of a data file or
+  deletion vector asked for that came from resident blocks (`warm`) or from
+  the store (`cold`, including bytes taken from another read's fetch in
+  flight and reads passed to the store). Footers count here too. A range read
+  is counted when it returns, a streamed body one chunk (up to 8 MiB) at a
+  time as it reaches each chunk, so a body dropped early can count up to one
+  chunk more than was read; a body passed to the store is counted as each of
+  its pieces is read.
+- `hot` counts every Vortex segment cache hit in the process since it
+  started, in whole segment buffers, so it is not `0` when the series first
+  appears. The segment cache is one per process: `hot` includes hits on
+  Vortex files outside the location, and those of a format's private segment
+  cache, which stay in the total after that cache is dropped. It never
+  includes file footers.
+
+Two numbers judge the warm tier:
+
+1. The hot share, `hot / (hot + warm + cold)`: how much memory already serves.
+2. The cold share of what memory did not serve, `cold / (warm + cold)`. Low
+   means the warm tier holds the working set. If it stays high, compare
+   `cayenne_resident_bytes` with `cayenne_capacity_bytes`: at capacity, the
+   data in use is larger than the warm tier; below capacity and growing, it
+   is still filling.
 
 #### Watermarks
 
@@ -338,17 +395,17 @@ The budget follows the volume (`watermarks` in
   runtime's mark, or a memory limit on an image root,
   `max(4 GiB, 15 % of the volume)`, since a shared node disk is evicted under
   pressure.
-- `high = min(budget, cache bytes on disk + volume free bytes − reserve)`.
+- `high = min(budget, warm tier bytes on disk + volume free bytes − reserve)`.
 - `low = 90 % × high`; while free space is below the reserve, lower by up to
-  `min(5 % of the volume, 10 % of high)`, so a cache other writers pushed
+  `min(5 % of the volume, 10 % of high)`, so a warm tier other writers pushed
   under the reserve gives back that much more.
 
 "Bytes on disk" counts whole slab files, including headers, padding and
 removed entries not yet reclaimed. The volume is re-read every 5 s, by a
 background task and by entry writes. A write that would cross `high`, or a
-check that finds the cache above it, reclaims down to `low`. Admission is
+check that finds the warm tier above it, reclaims down to `low`. Admission is
 checked and reserved in one step. A volume whose space cannot be read keeps
-the last watermarks, or, before the first measurement, holds the cache at its
+the last watermarks, or, before the first measurement, holds the warm tier at its
 current size: it never assumes the budget is free. The
 reserve exists because acceleration files, logs and spill files share the
 volume.
@@ -377,7 +434,7 @@ space can only be freed a slab at a time, so per-block verdicts would only be
 advice, and a second per-block index would duplicate the slab index's
 memory. On the prototype harness, frequency-based eviction and LRU were
 within noise (refetch ratio 1.127 against 1.125, spread 0.013); that run
-streamed scans past the cache, which the current code does not. Among the
+streamed scans past the warm tier, which the current code does not. Among the
 analytics engines' disk caches studied (ClickHouse, StarRocks, Doris, Velox,
 Trino, Alluxio), none uses W-TinyLFU on disk; they use LRU, SLRU or region
 scores, and rely on a read-path hint to keep scans out. This design keeps the
@@ -386,16 +443,16 @@ block is admitted.
 
 ### Failures
 
-What happens: every cache failure turns into a store read or a refetch,
+What happens: every warm tier failure turns into a store read or a refetch,
 never a failed query or a wrong row.
 
 | Failure | What happens |
 |---|---|
-| Directory unwritable, locked by another cache in this or another process, or unreadable at open | No cache for the run; one WARN with the cause; reads go to the store. An unreadable slab keeps every file, so the next start opens it again |
-| Filesystem type of the directory unknown (Linux, `/proc/self/mountinfo` unreadable or silent) | No cache for the run, one WARN even for the default: the volume may be in memory or remote |
+| Directory unwritable, locked by another warm tier in this or another process, or unreadable at open | The warm tier holds nothing for the run; one WARN with the cause; reads go to the store. An unreadable slab keeps every file, so the next start opens it again |
+| Filesystem type of the directory unknown (Linux, `/proc/self/mountinfo` unreadable or silent) | The warm tier holds nothing for the run, one WARN even for the default: the volume may be in memory or remote |
 | Directory unwritable or deleted while running | Entry writes fail and are counted; reads go to the store |
 | Disk full, or volume filled by another writer | The write fails and is counted, or the next check (within 5 s) lowers the watermarks and reclaims |
-| Slow or stuck disk | Writes are off the query path; a lookup not answered within 1 s goes to the store and counts in `cayenne_disk_cache_timeouts` |
+| Slow or stuck disk | Writes are off the query path; a lookup not answered within 1 s goes to the store and counts in `cayenne_tier_errors{operation="read_timeout"}` |
 | Shared fetch stalls | The waiter gives up after 1 s and reads the store |
 | Corrupt entry | Fails its CRC, length or key check: counted, tombstoned, refetched |
 | Corrupt index or tombstone file at open | That slab is dropped; the others open; one WARN counts them |
@@ -403,7 +460,7 @@ never a failed query or a wrong row.
 | Store outage | Resident blocks are served with their size from disk and no HEAD, including a file this instance uploaded, whose modification time reads as the Unix epoch. Misses fail with the store's error. Writer only in v1 |
 | Live file deleted from the store out of band | A resident copy is still served until reconciliation evicts it; a node without it fails with the existing missing-file error |
 | Crash or kill | The unsealed slab is rescanned and its torn tail dropped: only refetches |
-| Eviction cannot be made durable | The cache turns off for that namespace and writes the discard marker; the change proceeds |
+| Eviction cannot be made durable | The warm tier turns off for that namespace and writes the discard marker; the change proceeds |
 | Close at shutdown fails or takes over 30 s | One WARN; the next open rescans the last slab |
 
 ## Performance
@@ -418,11 +475,11 @@ Figures marked "prototype harness" come from a benchmark of an earlier
 prototype of this design, outside `spiced`, before the slab format and the
 current eviction rule. They are kept only where no newer figure exists.
 
-**Read-through**, an earlier version of this cache (before the current on-disk
+**Read-through**, an earlier version of the warm tier (before the current on-disk
 format and write-through), 20 ms added latency, 20 M rows in 8 files (1,468 MiB),
 memory segment cache 256 MiB (data about 5.7× larger), one run per arm:
 
-| Case | No disk cache | Disk cache | All data in memory |
+| Case | No warm tier | Warm tier | All data in memory |
 |---|---|---|---|
 | Point lookups, 16 clients, q/s (P99) | 646 (35 ms) | 3,908 (6.4 ms) | 4,509 (6.5 ms) |
 | Analytical queries under about 2,100 inserts, updates and deletes per second, writer / reader, q/s | 6.3 / 5.1 | 98 / 37 | not measured |
@@ -448,20 +505,20 @@ Standard latency, two runs per arm:
 | First join after a full refresh | 28–56 ms | 7–16 ms |
 | First point lookup after a refresh | no change | no change |
 
-All store requests in that CH-benCH run (900 s, one run per arm): no cache
+All store requests in that CH-benCH run (900 s, one run per arm): no warm tier
 41,172; read-through 24,038 (−42 %); with write-through 20,563 (−50 %). The
-cache removes only data-file reads; leases, heads, checkpoints, WAL,
+warm tier removes only data-file reads; leases, heads, checkpoints, WAL,
 lookup-index runs, lists and writes are the same in every arm.
 
 **Scans and eviction**, 512 MiB budget, 1,468 MiB of
-data: each full scan writes about 1,280 MiB through the cache. The next hot
+data: each full scan writes about 1,280 MiB through the warm tier. The next hot
 lookup phase refetched 100–121 GETs (118–140 MiB of a 325–372 MiB hot set);
 P50 and P99 did not move; P99.9 was 27.8 ms over the 15 s after the scan
 against 12.8 ms later, the cost confined to about the first second. At
 1,024 MiB the loss fell to 33–77 GETs but did not vanish: a slab mixing
 refilled hot blocks with scan blocks is lost at each scan.
 
-**Index at scale** (index benchmark of the cache crate, APFS SSD,
+**Index at scale** (index benchmark of the `object-store-cache` crate, APFS SSD,
 one run per size):
 
 | Entries | Reopen with index | Index lost (full rescan) | Process RSS after reopen |
@@ -480,22 +537,22 @@ after 5 kills per layout; a flipped byte reads as a miss.
 
 **Against local files**, prototype harness only (Vortex reader on TPC-H SF10
 `lineitem`, simulated S3 latency): warm point-lookup P99 2.3–2.8 ms with the
-disk cache against 2.1–2.5 ms reading the same files from local disk; with
+warm tier against 2.1–2.5 ms reading the same files from local disk; with
 the page cache bypassed, 0.85–1.13× of local files at P99.
 
 ## Limitations
 
-- **The slowest queries speed up only when the hot data fits in the cache.**
-  When the data queries keep returning to is larger than the cache, some of
+- **The slowest queries speed up only when the hot data fits in the warm tier.**
+  When the data queries keep returning to is larger than the warm tier, some of
   those reads still go to the store, so P99 stays at store latency; typical
   queries still get faster.
 - **A full scan can push hot blocks out.** Every fetched block is admitted;
-  after a scan through a 512 MiB cache the hot set refetched 100–121 GETs.
+  after a scan through a 512 MiB warm tier the hot set refetched 100–121 GETs.
   Not measured on the current code at larger budgets.
 - **A file this instance did not write is fetched on its first read**: on a
   new node, a reader, or after starting on an empty disk.
 - **Uploads and read fills share one slab.** A workload that mixes ingest
-  with reads loses 3–5× more cached data than with separate slabs (layout
+  with reads loses 3–5× more resident data than with separate slabs (layout
   benchmark).
 - **Restarts need a volume that outlives the process.** On an `emptyDir` or
   a container's writable layer a pod restart starts cold.
@@ -504,26 +561,26 @@ the page cache bypassed, 0.85–1.13× of local files at P99.
   whatever is resident. Every instance on a shared location other than the
   writer lease's holder is a replica.
 - **A file this instance uploaded reports the Unix epoch as its modification
-  time**, because an upload records none. Query reads reach the cache through
+  time**, because an upload records none. Query reads reach the warm tier through
   `get_opts` (the Vortex reader's ranged reads), which uses only the size and
   the bytes, so they need no HEAD, during a store outage too. A HEAD still
   returns the store's own time.
 - **Nodes can differ for a file deleted out of band** until reconciliation.
-- **Compaction reads fill the writer's cache**, and its retired inputs hold
+- **Compaction reads fill the writer's warm tier**, and its retired inputs hold
   budget until the next reconcile.
 - **Startup waits for the index.** The first object-native catalog waits for
-  the cache to open: about 1 s at 10.5 M entries, 78 s if the index files
+  the warm tier to open: about 1 s at 10.5 M entries, 78 s if the index files
   were lost.
 - **Index memory is not bounded by the instance's memory** (about 170 bytes
   per entry).
-- **Platforms.** Unix only; elsewhere the cache reports it is unsupported.
+- **Platforms.** Unix only; elsewhere the warm tier reports it is unsupported.
   Filesystem detection is Linux-only. A second runtime in one process keeps
-  the first runtime's cache.
-- **Backups** of `.spice/data` should exclude `cache/`.
+  the first runtime's warm tier.
+- **Backups** of `.spice/data` should exclude `warm/`.
 
 ## Reference
 
-### Cache identity and keys
+### Identity and keys
 
 **Namespace.** A block key starts with a namespace naming the backend: the
 hex BLAKE3 hash of scheme, endpoint, bucket and prefix, each length-prefixed,
@@ -556,23 +613,24 @@ the GET's buffer.
 
 ### On-disk format
 
-Under `.spice/data/cache/objects/` by default (or `cayenne_disk_cache_path`);
-everything under `.spice/data/cache/` is disposable:
+Under `.spice/data/warm/` by default (or `cayenne_warm_tier_path`); the
+directory is disposable:
 
 ```text
-<dir>/lock                    exclusive lock, taken before anything else
-<dir>/DISCARD                 present: the next open removes every slab
-<dir>/slabs/slab-<id>.dat     packed entries, append-only
-<dir>/slabs/slab-<id>.idx     index of a sealed slab
-<dir>/slabs/slab-<id>.del     tombstones for entries removed from the slab
+<dir>/lock                           exclusive lock for the whole tier, taken before anything else
+<dir>/blocks/DISCARD                 present: the next open removes every slab
+<dir>/blocks/slabs/slab-<id>.dat     packed entries, append-only
+<dir>/blocks/slabs/slab-<id>.idx     index of a sealed slab
+<dir>/blocks/slabs/slab-<id>.del     tombstones for entries removed from the slab
 ```
 
-An open also removes a `<dir>/staging` directory that earlier versions left.
+The root holds the tier's lock and one folder per component; besides the
+lock, the blocks touch nothing outside `blocks/`.
 
 `<id>` is a zero-padded `u32`, never reused. A slab holds up to 256 MiB, or a
 quarter of the budget when that is less. One active slab takes appends; a
-full one is sealed and never appended to again. The directory is mode `0700`
-and every file `0600`, whatever the umask.
+full one is sealed and never appended to again. The directory and its folders
+are mode `0700` and every file `0600`, whatever the umask.
 
 **Entry.** A 4 KiB header page, then the block's bytes padded to 4 KiB, so
 data is page-aligned; one positional write covers the entry.
@@ -607,7 +665,7 @@ entries: digest [16], offset u64, data length u32, object ordinal u32
 CRC32C of everything before it
 ```
 
-The object table gives a restarted cache each object's size and metadata
+The object table gives a restarted warm tier each object's size and metadata
 without the store, and lists a namespace's objects for eviction.
 
 **Tombstones.** Removing an entry (a removal, an eviction, a corrupt entry, a
@@ -619,12 +677,11 @@ is verified before it is served.
 
 ### Recovery
 
-Opening the cache rebuilds the in-memory index from the slabs:
+Opening the warm tier rebuilds the in-memory index from the slabs:
 
-1. **Lock** `<dir>/lock` (non-blocking, exclusive). A second cache, in this
+1. **Lock** `<dir>/lock` (non-blocking, exclusive). A second warm tier, in this
    or another process, fails with "locked". The lock dies with the process. A
-   `DISCARD` marker empties the directory first, and a legacy `staging`
-   directory is removed.
+   `blocks/DISCARD` marker empties `blocks/slabs` first.
 2. **List.** `*.tmp` files are removed, and any `.idx` or `.del` whose `.dat`
    is gone, so a later slab never inherits it.
 3. **Load each slab**, eight at once. A sealed slab reads its `.idx`. The slab
@@ -644,7 +701,7 @@ Opening the cache rebuilds the in-memory index from the slabs:
 
 A clean close skips queued writes, waits for running ones, seals the active
 slab and writes its index, so the next open reads indexes only. The runtime
-closes the cache at shutdown, after compaction drains and the catalogs close,
+closes the warm tier at shutdown, after compaction drains and the catalogs close,
 within up to 30 s (the runtime's default shutdown timeout). A kill skips the close and the next open rescans
 one slab (at most 256 MiB).
 
@@ -653,26 +710,31 @@ one slab (at most 256 MiB).
 A container sees the node's disk, not its own ephemeral-storage limit, and a
 pod over that limit, or on a node under disk pressure, is evicted by the
 kubelet; hence the memory-based default there (read from the Kubernetes
-documentation, not observed on a cluster). In a container the default is on
-only when the cache directory is on a mount of its own (a persistent volume,
-host path or Docker volume). On the container's root filesystem (`/` when it
-is `overlay` or `aufs`, or any root when a container runtime left its mark) or
-a Kubernetes `emptyDir`, both the node's disk, the default stays off with one
-INFO line, and a path without a size gets the eighth of memory. In-memory
+documentation, not observed on a cluster). In a container, a warm directory
+on a mount of its own (a persistent volume, host path or Docker volume) is
+sized from that volume. On the container's root filesystem (`/` when it is
+`overlay` or `aufs`, or any root when a container runtime left its mark) or a
+Kubernetes `emptyDir`, both the node's disk, the warm tier takes half of the
+storage limit `SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES` declares (a positive
+number of bytes; unset, empty, `0` or not a number declares none); with no
+limit declared the default holds nothing with one INFO line, and a path
+without a size gets the eighth of memory. The limit never raises or caps a
+configured size. In-memory
 filesystems (tmpfs, ramfs) and network or remote filesystems (NFS, SMB, Ceph,
 Lustre, 9p, virtiofs, and FUSE, `fuse` or `fuse.<subtype>` such as
 `fuse.fuse-overlayfs`, but not `fuseblk`) are refused, with a WARN when the
-cache was configured explicitly. Detection reads `/proc/self/mountinfo` and is
-Linux-only; when it cannot tell the directory's filesystem type, the cache
-stays off with a WARN. A
+warm tier was configured explicitly. Detection reads `/proc/self/mountinfo` and is
+Linux-only: on other platforms no filesystem is refused and the size comes
+from the volume. On Linux, when it cannot tell the directory's filesystem
+type, the warm tier holds nothing, with a WARN. A
 container is recognised by `KUBERNETES_SERVICE_HOST`, `/.dockerenv`,
 `/run/.containerenv`, or a cgroup memory limit; under a memory limit alone,
 `/` counts as the container's root only when it is an image filesystem, so a
-host's ext4 or XFS root keeps the default. The decision
+host's ext4 or XFS root is a volume of its own. The decision
 is made once at startup (`disk_cache_decision`, `budget_for_mount` and
 `install` in `crates/accelerators/accelerator-cayenne/src/disk_cache.rs`;
 mount classification in `disk_cache_volume`,
-`crates/data-accelerator-api/src/storage.rs`) and the cache opens when the
+`crates/data-accelerator-api/src/storage.rs`) and the warm tier opens when the
 first object-native catalog is created. The parameters, defaults and log
 texts are specified in [#15971](https://github.com/spiceai/spiceai/issues/15971).
 
@@ -713,14 +775,14 @@ the entry written.
 | A shared S3 Express tier | Adds infrastructure and a user decision; point P99 31–80 ms without a disk tier, so it does not replace one (prototype harness) |
 | Compressed blocks | Vortex files compress only a further ×1.04 (lz4) to ×1.15 (zstd) |
 | A protected class for footers | Within noise (148 against 141 ms after a scan, noise 16.5 ms; prototype harness) |
-| Reader range merging tuned for cached files | 2–3 % gain, inside the 4 % run-to-run spread (`spiced`) |
+| Reader range merging tuned for files in the warm tier | 2–3 % gain, inside the 4 % run-to-run spread (`spiced`) |
 
 ### Invariants
 
 Each names what keeps it.
 
 1. **Never serve bytes for a path whose content differs from the store's.**
-   Only allowlisted, write-once kinds are cached; the key carries the backend
+   Only allowlisted, write-once kinds are held; the key carries the backend
    namespace; a block is served only for the size its object's record holds;
    the full key is compared on read; a fill checks the size the store
    reports.
@@ -732,23 +794,23 @@ Each names what keeps it.
    slab; older copies of a block are tombstoned at open.
 4. **A deleted object is never served after a restart.** `delete_stream`
    makes each batch's eviction durable before it forwards the batch; if it
-   cannot, the discard marker empties the cache at the next open; if the
+   cannot, the discard marker empties the warm tier at the next open; if the
    marker cannot be written either, write-once names keep the left-behind
    entries from being served as another object's bytes.
 5. **No fill that started before an eviction lands after it.** Generation
    fences per object.
 6. **At most one fetch per block in flight**, unless a waiter's bounded wait
    expires.
-7. **A cache error never fails a read the store can serve**, and entry writes
+7. **A warm tier error never fails a read the store can serve**, and entry writes
    never delay a read.
-8. **Disk use stays at or under the high watermark** for writes the cache
+8. **Disk use stays at or under the high watermark** for writes the warm tier
    admits; admission is atomic.
-9. **Two caches never share a directory.** An exclusive lock, held until the
+9. **Two warm tiers never share a directory.** An exclusive lock, held until the
    last task that can touch the files is gone.
 10. **No HEAD, conditional read, or non-allowlisted path is served from the
-    cache**, no read holds more than 16 chunks in memory, and no read hands
+    warm tier**, no read holds more than 16 chunks in memory, and no read hands
     out bytes of two versions of an object.
 11. **An index or tombstone file never outlives its slab**, and slab numbers
     are never reused.
 12. **A crash at any point costs only refetches.**
-13. **The cache never deletes from the store.**
+13. **The warm tier never deletes from the store.**
