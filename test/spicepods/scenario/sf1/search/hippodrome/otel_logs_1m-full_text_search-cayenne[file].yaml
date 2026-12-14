@@ -1,12 +1,15 @@
 version: v1
 kind: Spicepod
-name: hippodrome-otel_logs_1m-cayenne[file]
+name: hippodrome-otel_logs_1m-cayenne[file]-fts
 
 # Log search latency benchmark, with the 57 Hippodrome queries of searchbench
 # (https://github.com/quickwit-oss/searchbench, run set `runs/hippo-20261105`), for
 # `testoperator run bench` with the scenario query file `test/scenario/search/hippodrome.yaml`:
 #   testoperator run bench -p <this file> -d <data dir> --query-set scenario \
 #     --scenario-query-file test/scenario/search/hippodrome.yaml --disable-caching
+#
+# Full-text arm: `text_match` on `Body` is answered from the full-text index of the column.
+# Compare with `otel_logs_1m-cayenne[file].yaml`, which has no index.
 #
 # Data: the first 1,000,000 rows of searchbench's `otel_logs` corpus (searchbench's
 # `otel_logs_1m` smoke scale), in `<data dir>/otel_logs_1m/part_000.parquet`. The corpus is in a
