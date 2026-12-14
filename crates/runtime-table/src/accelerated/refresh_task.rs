@@ -1343,10 +1343,18 @@ impl RefreshTask {
         // kept out of the caches from the end of the input until the write
         // returns: no result cached before this refresh is served once its first
         // row is readable.
-        let publication = publication::PublicationFence::new(
-            self.caching.clone(),
-            self.get_dataset_names().await,
+        //
+        // The tables are read under the sink lock the write holds, so they are
+        // exactly the dataset and the synchronized children this write rewrites.
+        let sink_lock = Arc::clone(&self.sink).read_owned().await;
+        let mut written_tables = vec![self.dataset_name.clone()];
+        written_tables.extend(
+            sink_lock
+                .synchronized_tables()
+                .into_iter()
+                .map(SynchronizedTable::child_dataset_name),
         );
+        let publication = publication::PublicationFence::new(self.caching.clone(), written_tables);
         let observed_record_batch_stream = RecordBatchStreamAdapter::new(
             Arc::clone(&schema),
             stream::unfold(
@@ -1441,7 +1449,6 @@ impl RefreshTask {
         );
 
         let record_batch_stream = Box::pin(observed_record_batch_stream);
-        let sink_lock = Arc::clone(&self.sink).read_owned().await;
 
         let _lock_guard = self.accelerator_write_mutex.lock().await;
         // Ordering versions by time, the refresh may have counted the rows it did not

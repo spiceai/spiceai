@@ -575,7 +575,6 @@ fn first_error<const N: usize>(outcomes: [Result<()>; N]) -> Result<()> {
 /// rows, and recording a change that did not happen only costs a cache entry.
 #[must_use = "the tables stay out of the caches only while this is held"]
 pub struct RefreshPublication {
-    plans: Option<Arc<dyn TabledCacheProvider<LogicalPlan> + Send + Sync>>,
     search: Option<Arc<dyn TabledCacheProvider<CachedSearchResult> + Send + Sync>>,
     tables: Vec<TableReference>,
 }
@@ -599,11 +598,8 @@ impl std::fmt::Debug for RefreshPublication {
 impl Drop for RefreshPublication {
     fn drop(&mut self) {
         let at = std::time::Instant::now();
-        for table in &self.tables {
-            if let Some(plans) = &self.plans {
-                plans.end_table_change(table, at);
-            }
-            if let Some(search) = &self.search {
+        if let Some(search) = &self.search {
+            for table in &self.tables {
                 search.end_table_change(table, at);
             }
         }
@@ -683,26 +679,26 @@ impl Caching {
     }
 
     /// Starts publishing a refresh of `tables`: until the returned
-    /// [`RefreshPublication`] is dropped, the caches [`Self::invalidate_for_refresh`]
-    /// covers neither serve nor store a result that reads one of them, and
-    /// dropping it records that they changed at that instant.
+    /// [`RefreshPublication`] is dropped, the search cache neither serves nor
+    /// stores a result that reads one of them, and dropping it records that they
+    /// changed at that instant.
     ///
     /// [`Self::invalidate_for_refresh`] can only run once the refreshed rows are
-    /// readable, and a result cached before the refresh would be served until it
+    /// readable, and a search cached before the refresh would be served until it
     /// does. Begin this before the first refreshed row becomes readable and drop it
-    /// once every row and index is, and no result read before the refresh is
+    /// once every row and index is, and no search read before the refresh is
     /// served after the refresh starts to show.
+    ///
+    /// The plans cache is not marked: a plan is checked against the tables it
+    /// scans, not against when they changed, so a refresh that keeps the schema
+    /// leaves it valid.
     pub fn begin_refresh_publication(&self, tables: Vec<TableReference>) -> RefreshPublication {
-        for table in &tables {
-            if let Some(plans) = &self.plans {
-                plans.begin_table_change(table);
-            }
-            if let Some(search) = &self.search {
+        if let Some(search) = &self.search {
+            for table in &tables {
                 search.begin_table_change(table);
             }
         }
         RefreshPublication {
-            plans: self.plans.clone(),
             search: self.search.clone(),
             tables,
         }
@@ -748,10 +744,11 @@ impl Caching {
 ///
 /// Client writes (DML and Flight `do_put`), dataset reload and unload stamp
 /// the SQL results cache's clock. Accelerated refresh, CDC and retention stamp
-/// the plans and search caches' clocks, and mark a table as changing while they
-/// publish its rows ([`Caching::begin_refresh_publication`]): those rows become
-/// readable before the stamp can be recorded, and a mark is what keeps a result
-/// read before them out of the cache meanwhile.
+/// the search cache's clock once they have written. A refresh's write also marks
+/// its tables as changing while it publishes their rows
+/// ([`Caching::begin_refresh_publication`]): the rows are readable before the
+/// write returns, and the mark is what keeps a search read before them out of
+/// the cache meanwhile.
 ///
 /// Eviction removes resident entries, but an in-flight query can publish after
 /// eviction completes. Every hit therefore consults the clock: an entry whose
