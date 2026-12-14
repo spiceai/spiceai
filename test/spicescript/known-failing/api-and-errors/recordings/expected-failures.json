@@ -47,7 +47,7 @@
       "who": "default",
       "key": "assert-status: {\"dataset\":\"s3_bad_secret\",\"message-contains\":\"Authentication failed\",\"status\":\"Error\"}",
       "kind": "error",
-      "signature": "expected a message containing 'Authentication failed', saw status=Error ready=false message=Cannot connect to the dataset s3_bad_secret (s3). Object Store error: Generic S3 error: Error performing list request: Error performing GET http://127.0.0.1:<port>\u2026",
+      "signature": "expected a message containing 'Authentication failed', saw status=Error ready=false message=Cannot connect to the dataset s3_bad_secret (s3). Object Store error: Generic S3 error: Error performing list request: Error performing GET http://127.0.0.1:<port>…",
       "group": "api-and-errors"
     },
     {
@@ -55,7 +55,7 @@
       "who": "default",
       "key": "assert-status: {\"dataset\":\"mg_bad_host\",\"message-contains\":\"Ensure that the host and port are correctly configured\",\"status\":\"Error\"}",
       "kind": "error",
-      "signature": "expected a message containing 'Ensure that the host and port are correctly configured', saw status=Error ready=false message=Failed to initialize data connector: Cannot connect to the dataset mg_bad_host (mongodb). Failed to connect to MongoDB: Kind: Server selection timeout: No avail\u2026",
+      "signature": "expected a message containing 'Ensure that the host and port are correctly configured', saw status=Error ready=false message=Failed to initialize data connector: Cannot connect to the dataset mg_bad_host (mongodb). Failed to connect to MongoDB: Kind: Server selection timeout: No avail…",
       "group": "api-and-errors"
     },
     {
@@ -82,6 +82,24 @@
       "key": "query: SELECT max(f), min(f) FROM p",
       "kind": "wrong-answer",
       "signature": "the HTTP JSON answer differs from Flight's: DataMismatch { column: \"max(p.f)\", row_number: 1, expected: \"None\", actual: \"\\\"NaN\\\"\" }",
+      "group": "api-and-errors"
+    }
+  ],
+  "http-request-body-limit": [
+    {
+      "run": "http-request-body-limit",
+      "who": "default",
+      "key": "source-exec: {\"poster\":\"cat > /tmp/post.py <<'PY'\\nimport gzip, http.client, json, sys\\nhost, port, key = sys.argv[1], int(sys.argv[2]), sys.argv[3]\\ndef post(path, ctype, body, encoding=None):\\n conn = http.client.HTTPConnection(host, port, timeout=60)\\n headers = {'content-type': ctype, 'x-api-key': key}\\n if encoding:\\n headers['content-encoding'] = encoding\\n conn.request('POST', path, body=body, headers=headers)\\n r = conn.getresponse()\\n return r.status, r.read()[:200].decode(errors='replace')\\ndef logs(n):\\n recs = [{'timeUnixNano': str(1900000000000000000 + i), 'body': {'stringValue': 'record-%d' % i}} for i in range(n)]\\n return json.dumps({'resourceLogs': [{'scopeLogs': [{'logRecords': recs}]}]}).encode()\\ndef metrics(n):\\n pts = [{'timeUnixNano': str(1900000000000000000 + i), 'asInt': str(i)} for i in range(n)]\\n return json.dumps({'resourceMetrics': [{'scopeMetrics': [{'metrics': [{'name': 'big', 'gauge': {'dataPoints': pts}}]}]}]}).encode()\\nMiB = 1048576\\ncases = [\\n ('logs just under 2 MiB', '/v1/logs', 'application/json', logs(19000), None),\\n ('logs 3 MiB', '/v1/logs', 'application/json', logs(30000), None),\\n ('logs 3 MiB, gzip', '/v1/logs', 'application/json', gzip.compress(logs(30000)), 'gzip'),\\n ('metrics 3 MiB', '/v1/metrics', 'application/json', metrics(45000), None),\\n ('sql 3 MiB', '/v1/sql', 'text/plain', (\\\"SELECT length('\\\" + 'x' * (3 * MiB) + \\\"') AS n\\\").encode(), None),\\n]\\nbad = 0\\nfor name, path, ctype, body, enc in cases:\\n status, text = post(path, ctype, body, enc)\\n print('%-24s %8.2f MiB status %s %s' % (name, len(body) / MiB, status, text if status != 200 else ''), file=sys.stderr)\\n if status != 200:\\n bad += 1\\nsys.exit(1 if bad else 0)\\nPY\\npython3 /tmp/post.py ${instance.host_from_container} ${instance.http_port} ${instance.api_key}\\n\"}",
+      "kind": "other",
+      "signature": "`sh -c cat > <path> <<'PY'",
+      "group": "api-and-errors"
+    },
+    {
+      "run": "http-request-body-limit",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM otel_logs",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"79000\\\"\", actual: \"\\\"49000\\\"\" }",
       "group": "api-and-errors"
     }
   ],
@@ -126,6 +144,48 @@
       "key": "http: {\"body\":\"{\\\"refresh_sql\\\": \\\"DELETE FROM t\\\"}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"PATCH\",\"path\":\"/v1/datasets/t/acceleration\"}",
       "kind": "status",
       "signature": "status 500, expected 400",
+      "group": "api-and-errors"
+    }
+  ],
+  "sql-json-u64-parameters": [
+    {
+      "run": "sql-json-u64-parameters",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"sql\\\": \\\"SELECT $1 AS v, arrow_typeof($1) AS t\\\", \\\"parameters\\\": [9223372036854775808]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
+      "kind": "other",
+      "signature": "body does not match /\"v\":9223372036854775808/: [{\"t\":\"Float64\",\"v\":9.<id>+18}]; body does not match /\"t\":\"UInt64\"/: [{\"t\":\"Float64\",\"v\":9.<id>+18}]",
+      "group": "api-and-errors"
+    },
+    {
+      "run": "sql-json-u64-parameters",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"sql\\\": \\\"SELECT $1 AS v, arrow_typeof($1) AS t\\\", \\\"parameters\\\": [18446744073709551615]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
+      "kind": "other",
+      "signature": "body does not match /\"v\":18446744073709551615/: [{\"t\":\"Float64\",\"v\":1.<id>+19}]; body does not match /\"t\":\"UInt64\"/: [{\"t\":\"Float64\",\"v\":1.<id>+19}]",
+      "group": "api-and-errors"
+    },
+    {
+      "run": "sql-json-u64-parameters",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"sql\\\": \\\"SELECT $1 = $2 AS same\\\", \\\"parameters\\\": [18446744073709551615, 18446744073709551614]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
+      "kind": "other",
+      "signature": "body lacks '\"same\":false': [{\"same\":true}]",
+      "group": "api-and-errors"
+    },
+    {
+      "run": "sql-json-u64-parameters",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"sql\\\": \\\"SELECT label FROM hashes WHERE h = $1\\\", \\\"parameters\\\": [18446744073709551614]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
+      "kind": "other",
+      "signature": "json '': length 2, expected 1 (1 of 1 values fail); json '/0/label': expected \"max-1\", got \"max\" (1 of 1 values fail); the body was:",
+      "group": "api-and-errors"
+    },
+    {
+      "run": "sql-json-u64-parameters",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"sql\\\": \\\"SELECT label FROM hashes WHERE h = $1\\\", \\\"parameters\\\": [18446744073709551615]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
+      "kind": "other",
+      "signature": "json '': length 2, expected 1 (1 of 1 values fail); the body was:",
       "group": "api-and-errors"
     }
   ]

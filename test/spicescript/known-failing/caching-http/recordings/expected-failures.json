@@ -69,5 +69,179 @@
       "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for tenant_people: Acceleration not ready; loading initial data for tenant_people",
       "group": "caching-http"
     }
+  ],
+  "results-cache-client-key-directives": [
+    {
+      "run": "results-cache-client-key-directives",
+      "who": "plan-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 1 AS n FROM v\",\"headers\":{\"Cache-Control\":\"only-if-cached\",\"Spice-Cache-Key\":\"k9\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 200, expected 504; header results-cache-status should be absent, got 'HIT'",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-client-key-directives",
+      "who": "plan-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 1 AS n FROM v\",\"headers\":{\"Cache-Control\":\"min-fresh=1\",\"Spice-Cache-Key\":\"k9\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "header results-cache-status: expected 'MISS', got [\"HIT\"]",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-client-key-directives",
+      "who": "plan-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 2 AS n FROM v\",\"headers\":{\"Cache-Control\":\"max-stale=3\",\"Spice-Cache-Key\":\"k9\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "header results-cache-status: expected 'MISS', got [\"HIT\"]",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-client-key-directives",
+      "who": "plan-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 3 AS n FROM v\",\"headers\":{\"Cache-Control\":\"only-if-cached\",\"Spice-Cache-Key\":\"k9\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 504, expected 200; header results-cache-status: expected 'HIT', got []",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-client-key-directives",
+      "who": "plan-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 3 AS n FROM v\",\"headers\":{\"Cache-Control\":\"min-fresh=1\",\"Spice-Cache-Key\":\"k9\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "header results-cache-status: expected 'HIT', got [\"MISS\"]",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-client-key-directives",
+      "who": "plan-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 3 AS n FROM v\",\"headers\":{\"Cache-Control\":\"only-if-cached\",\"Spice-Cache-Key\":\"other\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 200, expected 504; header results-cache-status should be absent, got 'HIT'",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-client-key-directives",
+      "who": "plan-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 3 AS n FROM v\",\"headers\":{\"Cache-Control\":\"only-if-cached\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 200, expected 504; header results-cache-status should be absent, got 'HIT'",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-client-key-directives",
+      "who": "sql-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 3 AS n FROM v\",\"headers\":{\"Cache-Control\":\"only-if-cached\",\"Spice-Cache-Key\":\"k9\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 504, expected 200; header results-cache-status: expected 'HIT', got []",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-client-key-directives",
+      "who": "sql-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 3 AS n FROM v\",\"headers\":{\"Cache-Control\":\"min-fresh=1\",\"Spice-Cache-Key\":\"k9\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "header results-cache-status: expected 'HIT', got [\"MISS\"]",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-client-key-directives",
+      "who": "sql-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 3 AS n FROM v\",\"headers\":{\"Cache-Control\":\"only-if-cached\",\"Spice-Cache-Key\":\"other\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 200, expected 504; header results-cache-status should be absent, got 'HIT'",
+      "group": "caching-http"
+    }
+  ],
+  "results-cache-directive-case": [
+    {
+      "run": "results-cache-directive-case",
+      "who": "plan-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 1 AS n FROM v\",\"headers\":{\"Cache-Control\":\"No-Cache\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "header results-cache-status: expected 'BYPASS', got [\"HIT\"]",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-directive-case",
+      "who": "plan-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 1 AS n FROM v\",\"headers\":{\"Cache-Control\":\"NO-CACHE\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "header results-cache-status: expected 'BYPASS', got [\"HIT\"]",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-directive-case",
+      "who": "plan-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 2 AS n FROM v\",\"headers\":{\"Cache-Control\":\"Only-If-Cached\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 200, expected 504; header results-cache-status should be absent, got 'MISS'",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-directive-case",
+      "who": "plan-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 2 AS n FROM v\",\"headers\":{\"Cache-Control\":\"ONLY-IF-CACHED\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 200, expected 504; header results-cache-status should be absent, got 'HIT'",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-directive-case",
+      "who": "plan-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 1 AS n FROM v\",\"headers\":{\"Cache-Control\":\"MIN-FRESH=100\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "header results-cache-status: expected 'MISS', got [\"HIT\"]",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-directive-case",
+      "who": "sql-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 1 AS n FROM v\",\"headers\":{\"Cache-Control\":\"No-Cache\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "header results-cache-status: expected 'BYPASS', got [\"HIT\"]",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-directive-case",
+      "who": "sql-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 1 AS n FROM v\",\"headers\":{\"Cache-Control\":\"NO-CACHE\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "header results-cache-status: expected 'BYPASS', got [\"HIT\"]",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-directive-case",
+      "who": "sql-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 2 AS n FROM v\",\"headers\":{\"Cache-Control\":\"Only-If-Cached\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 200, expected 504; header results-cache-status should be absent, got 'MISS'",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-directive-case",
+      "who": "sql-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 2 AS n FROM v\",\"headers\":{\"Cache-Control\":\"ONLY-IF-CACHED\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 200, expected 504; header results-cache-status should be absent, got 'HIT'",
+      "group": "caching-http"
+    },
+    {
+      "run": "results-cache-directive-case",
+      "who": "sql-key",
+      "key": "http: {\"body\":\"SELECT count(*) + 1 AS n FROM v\",\"headers\":{\"Cache-Control\":\"MIN-FRESH=100\"},\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "header results-cache-status: expected 'MISS', got [\"HIT\"]",
+      "group": "caching-http"
+    }
+  ],
+  "search-only-if-cached": [
+    {
+      "run": "search-only-if-cached",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"text\\\": \\\"delta\\\", \\\"datasets\\\": [\\\"docs\\\"], \\\"limit\\\": 5}\",\"headers\":{\"Cache-Control\":\"only-if-cached\",\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/search\"}",
+      "kind": "status",
+      "signature": "status 200, expected 504",
+      "group": "caching-http"
+    }
   ]
 }

@@ -1,0 +1,104 @@
+{
+  "otlp-json-invalid-numbers": [
+    {
+      "run": "otlp-json-invalid-numbers",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"resourceMetrics\\\":[{\\\"scopeMetrics\\\":[{\\\"metrics\\\":[{\\\"name\\\":\\\"bad_text\\\",\\\"gauge\\\":{\\\"dataPoints\\\":[{\\\"timeUnixNano\\\":\\\"1700000000000000001\\\",\\\"asInt\\\":\\\"abc\\\"}]}}]}]}]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/metrics\"}",
+      "kind": "status",
+      "signature": "status 200, expected 400",
+      "group": "otlp"
+    },
+    {
+      "run": "otlp-json-invalid-numbers",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"resourceMetrics\\\":[{\\\"scopeMetrics\\\":[{\\\"metrics\\\":[{\\\"name\\\":\\\"bad_float_text\\\",\\\"gauge\\\":{\\\"dataPoints\\\":[{\\\"timeUnixNano\\\":\\\"1700000000000000002\\\",\\\"asInt\\\":\\\"1.5\\\"}]}}]}]}]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/metrics\"}",
+      "kind": "status",
+      "signature": "status 200, expected 400",
+      "group": "otlp"
+    },
+    {
+      "run": "otlp-json-invalid-numbers",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"resourceMetrics\\\":[{\\\"scopeMetrics\\\":[{\\\"metrics\\\":[{\\\"name\\\":\\\"bad_overflow\\\",\\\"gauge\\\":{\\\"dataPoints\\\":[{\\\"timeUnixNano\\\":\\\"1700000000000000003\\\",\\\"asInt\\\":\\\"9223372036854775808\\\"}]}}]}]}]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/metrics\"}",
+      "kind": "status",
+      "signature": "status 200, expected 400",
+      "group": "otlp"
+    },
+    {
+      "run": "otlp-json-invalid-numbers",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"resourceMetrics\\\":[{\\\"scopeMetrics\\\":[{\\\"metrics\\\":[{\\\"name\\\":\\\"bad_double\\\",\\\"gauge\\\":{\\\"dataPoints\\\":[{\\\"timeUnixNano\\\":\\\"1700000000000000004\\\",\\\"asDouble\\\":\\\"x\\\"}]}}]}]}]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/metrics\"}",
+      "kind": "status",
+      "signature": "status 200, expected 400",
+      "group": "otlp"
+    },
+    {
+      "run": "otlp-json-invalid-numbers",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM otel_metrics WHERE value_int IS NULL AND value_double IS NULL",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"4\\\"\" }",
+      "group": "otlp"
+    }
+  ],
+  "otlp-json-special-doubles": [
+    {
+      "run": "otlp-json-special-doubles",
+      "who": "default",
+      "key": "query: SELECT metric_name, value_double IS NULL AS is_null FROM otel_metrics WHERE metric_name IN ('plain', 'nan', 'inf', 'ninf') ORDER BY metric_name",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"is_null\", row_number: 1, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
+      "group": "otlp"
+    },
+    {
+      "run": "otlp-json-special-doubles",
+      "who": "default",
+      "key": "query: SELECT isnan(value_double) AS nan FROM otel_metrics WHERE metric_name = 'nan'",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"nan\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"None\" }",
+      "group": "otlp"
+    },
+    {
+      "run": "otlp-json-special-doubles",
+      "who": "default",
+      "key": "query: SELECT value_double = arrow_cast('Infinity', 'Float64') AS inf, value_double > 1e308 AS big FROM otel_metrics WHERE metric_name = 'inf'",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"inf\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"None\" }",
+      "group": "otlp"
+    },
+    {
+      "run": "otlp-json-special-doubles",
+      "who": "default",
+      "key": "query: SELECT value_double = arrow_cast('-Infinity', 'Float64') AS ninf FROM otel_metrics WHERE metric_name = 'ninf'",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"ninf\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"None\" }",
+      "group": "otlp"
+    },
+    {
+      "run": "otlp-json-special-doubles",
+      "who": "default",
+      "key": "query: SELECT isnan(sum) AS nan FROM otel_metrics WHERE metric_name = 'hist_nan'",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
+      "group": "otlp"
+    }
+  ],
+  "otlp-metrics-queryable-before-first-export": [
+    {
+      "run": "otlp-metrics-queryable-before-first-export",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM otel_metrics",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. table 'spice.public.otel_metrics' not found: table 'spice.public.otel_metrics' not found",
+      "group": "otlp"
+    },
+    {
+      "run": "otlp-metrics-queryable-before-first-export",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM (SELECT metric_name, series_hash, count, bucket_counts, quantiles FROM otel_metrics) t",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. table 'spice.public.otel_metrics' not found: table 'spice.public.otel_metrics' not found",
+      "group": "otlp"
+    }
+  ]
+}

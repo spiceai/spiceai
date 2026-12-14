@@ -1,0 +1,50 @@
+# Known failing: OTLP/JSON doubles written as the strings "NaN", "Infinity" and
+# "-Infinity" (the protobuf JSON mapping for special floats) are stored as NULL
+# with a 200 answer, while the same values sent as protobuf are stored as NaN
+# and the infinities.
+name: otlp-json-special-doubles
+duration: 12s
+description: >
+  A gauge point whose `asDouble` is "NaN", "Infinity" or "-Infinity" in OTLP/JSON
+  is stored with that value, as the same point in protobuf is, and so is a
+  histogram `sum` of "NaN".
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-json-special-doubles
+  datasets:
+    - from: sink:otel_metrics
+      name: otel_metrics
+      access: read_write
+      params: { otlp_metrics: all }
+      time_column: time_unix_nano
+      time_format: unix_nanos
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, primary_key: '(time_unix_nano, series_hash)' }
+
+steps:
+  - start: {}
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: >-
+        {"resourceMetrics":[{"scopeMetrics":[{"metrics":[
+        {"name":"plain","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":1.25}]}},
+        {"name":"nan","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":"NaN"}]}},
+        {"name":"inf","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":"Infinity"}]}},
+        {"name":"ninf","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":"-Infinity"}]}},
+        {"name":"hist_nan","histogram":{"aggregationTemporality":1,"dataPoints":[{"timeUnixNano":"1700000000000000000","count":"1","sum":"NaN","explicitBounds":[],"bucketCounts":["1"]}]}}
+        ]}]}]}
+    expect: { status: 200 }
+  - query: SELECT metric_name, value_double IS NULL AS is_null FROM otel_metrics WHERE metric_name IN ('plain', 'nan', 'inf', 'ninf') ORDER BY metric_name
+    expect: { rows: [[inf, 'false'], [nan, 'false'], [ninf, 'false'], [plain, 'false']] }
+    eventually: 30s
+  - query: SELECT isnan(value_double) AS nan FROM otel_metrics WHERE metric_name = 'nan'
+    expect: { rows: [['true']] }
+  - query: SELECT value_double = arrow_cast('Infinity', 'Float64') AS inf, value_double > 1e308 AS big FROM otel_metrics WHERE metric_name = 'inf'
+    expect: { rows: [['true', 'true']] }
+  - query: SELECT value_double = arrow_cast('-Infinity', 'Float64') AS ninf FROM otel_metrics WHERE metric_name = 'ninf'
+    expect: { rows: [['true']] }
+  - query: SELECT isnan(sum) AS nan FROM otel_metrics WHERE metric_name = 'hist_nan'
+    expect: { rows: [['true']] }
