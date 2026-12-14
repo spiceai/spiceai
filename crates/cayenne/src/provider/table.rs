@@ -2049,6 +2049,11 @@ struct VisibleMemTierSegment {
 /// clone never double-pins.
 #[derive(Clone)]
 struct RawScanInput {
+    /// `scan_input_version` read under the capture's fence, before any other
+    /// field. A write published before the fence was taken is in this capture
+    /// and counted here, so only a write that lands during the capture makes the
+    /// version move past it.
+    scan_input_version: u64,
     /// Per-shard immutable mem-tier snapshots (`ArcSwap::load_full` per shard).
     /// Empty in file mode. At N==1 this is the single shard, matching the prior
     /// single `.tier().load_full()` capture.
@@ -3264,6 +3269,11 @@ pub struct CayenneTableProvider {
     /// after Stage A, then Stage B takes this lock for move + listing cache
     /// invalidation so readers still observe one ordered visibility boundary.
     visibility_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Signalled after a transaction that marked durable write-back keys has
+    /// committed and published, so the backlog gauge can count the new markers
+    /// at once instead of when the next delivery attempt returns. Shared across
+    /// writer clones, like the locks above.
+    write_back_commits: Arc<tokio::sync::Notify>,
     /// Makes the deletion-view, protected-snapshots, and inlined-data
     /// visibility appear to change atomically to scans.
     ///
@@ -3429,6 +3439,10 @@ pub struct CayenneTableProvider {
     /// capture now retries when the counter moved. Consumed on first fire.
     #[cfg(test)]
     test_post_scan_input_capture_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired in `capture_raw_scan_input` just before it waits for
+    /// `listing_fence.read()`. Consumed on first fire.
+    #[cfg(test)]
+    test_pre_scan_capture_fence_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam after selecting a scan view, before building its file plan.
     /// Consumed on first fire, outside the listing fence.
     #[cfg(test)]
@@ -16206,6 +16220,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_post_scan_input_capture_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_pre_scan_capture_fence_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_post_scan_view_selection_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_post_snapshot_list_hook: Arc::new(ParkingMutex::new(None)),
@@ -16308,6 +16324,7 @@ impl CayenneTableProvider {
             dataset_name,
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
             visibility_lock: Arc::new(tokio::sync::Mutex::new(())),
+            write_back_commits: Arc::new(tokio::sync::Notify::new()),
             scan_state_lock: Arc::new(tokio::sync::RwLock::new(())),
             table_writes,
             last_query_ns: Arc::new(AtomicU64::new(u64::MAX)),
@@ -16762,6 +16779,17 @@ impl CayenneTableProvider {
     #[must_use]
     pub fn is_durable_write_back(&self) -> bool {
         self.durable_write_back
+    }
+
+    /// Signalled each time a committed transaction leaves new durable
+    /// write-back markers, so a watcher can re-count the backlog right away.
+    ///
+    /// Uses [`tokio::sync::Notify::notify_one`], so a commit that lands while the
+    /// watcher is busy leaves a permit and is never missed. The signal says only
+    /// that the marker set grew; the count comes from the catalog.
+    #[must_use]
+    pub fn write_back_commit_signal(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.write_back_commits)
     }
 
     /// The shared [`RuntimeEnv`] this provider was created with — carries the
@@ -18993,6 +19021,7 @@ impl CayenneTableProvider {
             dataset_name: self.dataset_name.clone(),
             write_lock: Arc::clone(&self.write_lock), // Shared across all clones for same table
             visibility_lock: Arc::clone(&self.visibility_lock),
+            write_back_commits: Arc::clone(&self.write_back_commits),
             scan_state_lock: Arc::clone(&self.scan_state_lock),
             table_writes: self.table_writes.clone(),
             last_query_ns: Arc::clone(&self.last_query_ns),
@@ -19043,6 +19072,8 @@ impl CayenneTableProvider {
             test_schema_statistics_lock_probe: Arc::clone(&self.test_schema_statistics_lock_probe),
             #[cfg(test)]
             test_post_scan_input_capture_hook: Arc::clone(&self.test_post_scan_input_capture_hook),
+            #[cfg(test)]
+            test_pre_scan_capture_fence_hook: Arc::clone(&self.test_pre_scan_capture_fence_hook),
             #[cfg(test)]
             test_post_scan_view_selection_hook: Arc::clone(
                 &self.test_post_scan_view_selection_hook,
@@ -42621,6 +42652,21 @@ impl CayenneTableProvider {
         !self.table_writes.allows() && self.data_in_object_native_location()
     }
 
+    /// Whether `error` is this table's refusal of a write while the renewal of
+    /// this instance's writer lease is late ([`Self::ensure_writes_allowed`]):
+    /// the write changed nothing, and succeeds if sent again once the renewal
+    /// lands.
+    #[must_use]
+    pub fn refused_until_renewal(&self, error: &DataFusionError) -> bool {
+        matches!(
+            error.find_root(),
+            DataFusionError::Execution(message)
+                if *message == crate::metastore::object_native::late_renewal_message(
+                    &self.table_metadata.table_name,
+                )
+        )
+    }
+
     /// Refuse a write this table may not make now, before any of it is
     /// planned: another instance writes the dataset, or this one may not write
     /// from this table yet (see [`crate::catalog::DataWriteGate::refusal`]).
@@ -45500,9 +45546,17 @@ impl CayenneTableProvider {
         // fence across all three captures here guarantees this scan observes that
         // publish either fully or not at all — never the new snapshot's rows without
         // the deletes that hide the old versions.
+        #[cfg(test)]
+        {
+            let hook = self.test_pre_scan_capture_fence_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
         let listing_fence_wait_start = Instant::now();
         let _fence = self.listing_fence.read().await;
         self.record_listing_fence_wait_duration(listing_fence_wait_start.elapsed());
+        let scan_input_version = self.scan_input_version.load(Ordering::Acquire);
 
         // Capture EVERY shard's in-memory CDC tier with a per-shard atomic `ArcSwap`
         // load (each an O(1) `Arc` clone — no copy), pinning N immutable `MemTier`
@@ -45648,6 +45702,7 @@ impl CayenneTableProvider {
         };
 
         Ok(RawScanInput {
+            scan_input_version,
             mem_tier_shards,
             maintained_aggregate_epoch,
             deletion_snapshot,
@@ -46441,7 +46496,6 @@ impl CayenneTableProvider {
                 view.raw.scan_guard.files_current_at(files_current_at);
                 view
             };
-            let order_before = self.scan_input_version.load(Ordering::Acquire);
             let (structural_version, raw) = match self
                 .structural_version
                 .read_validated_async(|| self.capture_raw_scan_input())
@@ -46466,7 +46520,7 @@ impl CayenneTableProvider {
             self.run_test_post_scan_input_capture_hook().await;
 
             let order_after = self.scan_input_version.load(Ordering::Acquire);
-            if order_before != order_after {
+            if raw.scan_input_version != order_after {
                 if *attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
                     return Err(datafusion_common::DataFusionError::Execution(format!(
                         "Scan of table {} could not capture a stable scan view across \
@@ -96857,6 +96911,84 @@ mod tests {
             collect_segment_pairs(&after.visible_segments),
             vec![(1, 10), (2, 20), (3, 30)],
             "UntilInvalidated must keep serving the post-write view"
+        );
+    }
+
+    /// Arms `slot` to write one row before each of the next `remaining` captures
+    /// takes the listing fence.
+    fn write_before_each_capture_fence(
+        slot: &Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+        writer: CayenneTableProvider,
+        task_ctx: Arc<datafusion::execution::TaskContext>,
+        id: i64,
+        remaining: u32,
+    ) {
+        if remaining == 0 {
+            return;
+        }
+        let next = Arc::clone(slot);
+        *slot.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let schema = Arc::clone(&writer.table_metadata.schema);
+                let _ = writer
+                    .write_cdc_append_stream(
+                        single_batch_stream(id_value_batch(schema, &[id], &[id * 10])),
+                        &task_ctx,
+                    )
+                    .await
+                    .expect("write before the capture takes the fence");
+                let writer = writer.clone_for_write();
+                write_before_each_capture_fence(&next, writer, task_ctx, id + 1, remaining - 1);
+            })
+        }));
+    }
+
+    /// A write that completes before a capture takes the listing fence is in
+    /// that capture, so it does not make the capture retry: a writer that always
+    /// gets in first cannot exhaust the retries.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scan_view_capture_includes_a_write_made_before_the_fence() {
+        let ctx = SessionContext::new();
+        let runtime_env = ctx.runtime_env();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "scan_view_capture_write_before_fence",
+            Arc::clone(&runtime_env),
+            VortexConfig {
+                cdc_durability: crate::metadata::CdcDurability::Memory,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                inline_max_rows: 1024,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        provider.install_slot_advancer(Arc::new(NoopSlotAdvancer));
+
+        let _ = provider
+            .write_cdc_append_stream(
+                single_batch_stream(id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20])),
+                &ctx.task_ctx(),
+            )
+            .await
+            .expect("seed");
+
+        let retries = CayenneTableProvider::MAX_STRUCTURAL_CAPTURE_RETRIES;
+        write_before_each_capture_fence(
+            &provider.test_pre_scan_capture_fence_hook,
+            provider.clone_for_write(),
+            ctx.task_ctx(),
+            3,
+            retries + 1,
+        );
+        let view = provider
+            .scan_view_at_current_input(ScanViewReuse::UntilInvalidated)
+            .await
+            .expect("scan while a write lands before each capture's fence");
+        provider.test_pre_scan_capture_fence_hook.lock().take();
+        assert_eq!(
+            collect_segment_pairs(&view.visible_segments),
+            vec![(1, 10), (2, 20), (3, 30)],
+            "the capture includes the write made before it took the fence"
         );
     }
 
