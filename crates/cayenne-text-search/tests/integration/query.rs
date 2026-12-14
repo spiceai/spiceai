@@ -473,7 +473,10 @@ async fn boosts_multiply_the_boosted_clause_score() {
             "row {row}: {score} != {expected}"
         );
         let half =
-            0.5 * (red.get(row).copied().unwrap_or(0.0) + fox.get(row).copied().unwrap_or(0.0));
+            f32::midpoint(
+                red.get(row).copied().unwrap_or(0.0),
+                fox.get(row).copied().unwrap_or(0.0),
+            );
         assert!(
             (nested[row] - half).abs() < 0.000_001,
             "row {row}: {} != {half}",
@@ -657,9 +660,6 @@ async fn regexes_are_bare_words_unless_allowed() {
     assert_eq!(addresses(&regex), [("a", 0), ("a", 2)]);
     let only_regex = execute_with_regexes(&store, &runs, &snapshot, "body:/ju.*/", 10).await;
     assert_eq!(addresses(&only_regex), [("a", 0)]);
-    assert!(
-        execute(&store, &runs, &snapshot, "body:/ju.*/", 10)
-            .await
-            .is_empty()
-    );
+    let without_regexes = execute(&store, &runs, &snapshot, "body:/ju.*/", 10).await;
+    assert_eq!(addresses(&without_regexes), []);
 }

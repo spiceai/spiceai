@@ -8,7 +8,7 @@ class Case:
     source: str  # "file:line"
 
 def rust_str(s: str) -> str:
-    n = 1
+    n = 0
     while '"' + '#' * n in s:
         n += 1
     return 'r' + '#' * n + '"' + s + '"' + '#' * n
