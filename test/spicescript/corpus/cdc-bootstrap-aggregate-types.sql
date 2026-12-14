@@ -17,6 +17,6 @@ SELECT count(*) AS n FROM m WHERE d IS NULL;
 SELECT min(d) AS lo, max(d) AS hi, sum(d) AS sd, avg(d) AS ad FROM m;
 SELECT min(s) AS lo, max(s) AS hi, sum(s) AS ss FROM m;
 SELECT min(b) AS lo, max(b) AS hi FROM m;
-SELECT id, g, d, f, s, b FROM m WHERE id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 100001, 100002, 100003) ORDER BY id;
+SELECT id, g, d, f, s, b FROM m WHERE id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 90000001, 90000002, 90000003) ORDER BY id;
 SELECT g, count(*) AS cnt FROM m GROUP BY g HAVING count(*) >= 1;
 SELECT g, min(id) AS lo, max(id) AS hi FROM m GROUP BY g;

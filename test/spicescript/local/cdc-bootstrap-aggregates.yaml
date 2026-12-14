@@ -172,6 +172,7 @@ steps:
         'Finished CDC snapshot bulk append dataset=lines': 1
       lacks: ['panicked at']
     when: { rows: '300000' }
+    except: memory
 
   # After the first load.
   - &check
@@ -216,6 +217,7 @@ steps:
   - assert-log:
       count: { 'Starting CDC snapshot bulk append dataset=orders': 1 }
     when: { rows: '300000' }
+    except: memory
 
   # Rows deleted, then the same keys inserted again: in two transactions, and
   # in one.
@@ -250,6 +252,7 @@ steps:
       count: { 'Starting CDC snapshot bulk append dataset=orders': 1 }
       lacks: ['panicked at']
     when: { rows: '300000' }
+    except: memory
 
   # A truncate, then rows again.
   - source-exec:

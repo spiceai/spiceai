@@ -139,6 +139,40 @@
       "group": "cdc-postgres"
     }
   ],
+  "postgres-cdc-initial-snapshot-disabled": [
+    {
+      "run": "postgres-cdc-initial-snapshot-disabled",
+      "who": "object-native",
+      "key": "query: SELECT count(*) AS n FROM t",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"100\\\"\" }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-initial-snapshot-disabled",
+      "who": "object-native",
+      "key": "query: SELECT id, v FROM t",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 1, actual: 101 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-initial-snapshot-disabled",
+      "who": "sqlite",
+      "key": "query: SELECT count(*) AS n FROM t",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"100\\\"\" }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-initial-snapshot-disabled",
+      "who": "sqlite",
+      "key": "query: SELECT id, v FROM t",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 1, actual: 101 }",
+      "group": "cdc-postgres"
+    }
+  ],
   "postgres-cdc-mixed-case-key-aggregates": [
     {
       "run": "postgres-cdc-mixed-case-key-aggregates",

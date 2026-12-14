@@ -1,0 +1,49 @@
+# Known failing: `pg_replication_initial_snapshot: disabled` does not disable
+# the initial snapshot. The documentation says `disabled` "streams changes only
+# (pre-seed the accelerator yourself)", but a dataset that starts with an empty
+# acceleration and a new slot loads every row of the table
+# ("dataset joined shared replication slot ... snapshot=true").
+name: postgres-cdc-initial-snapshot-disabled
+duration: 60s
+description: >
+  A PostgreSQL CDC dataset with `pg_replication_initial_snapshot: disabled`
+  and a table that already has rows starts empty, and holds only the rows that
+  are inserted afterwards.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  sqlite: {}
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-cdc-initial-snapshot-disabled
+  datasets:
+    - from: postgres:public.t
+      name: t
+      params:
+        $merge: ${sources.src.params}
+        pg_replication_initial_snapshot: disabled
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+defaults:
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id bigint PRIMARY KEY, v text NOT NULL);
+        INSERT INTO t SELECT g, 'initial ' || g FROM generate_series(1, 100) g;
+  - start: {}
+  - query: SELECT count(*) AS n FROM t
+    expect: { rows: [['0']] }
+    eventually: 30s
+  - source-exec:
+      src: |
+        INSERT INTO t VALUES (1000, 'inserted after the start');
+  - query: SELECT id, v FROM t
+    expect: { rows: [['1000', 'inserted after the start']] }
+    eventually: 30s

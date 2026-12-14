@@ -84,7 +84,7 @@ steps:
           CASE WHEN x % 7 = 0 THEN NULL WHEN x % 11 = 0 THEN 1000000000000000 - x WHEN x % 13 = 0 THEN -1000000000000000 + x ELSE (x::bigint * 1000003) % 1000000007 - 500000000 END
         FROM generate_series(1, ${matrix.rows}) x;
         -- A group whose rows are all NULL, and a group of one row.
-        INSERT INTO m VALUES (100001, 'allnull', NULL, NULL, NULL, NULL), (100002, 'allnull', NULL, NULL, NULL, NULL), (100003, 'single', -0.01, -0.125, -1, -1), (100005, 'g1', 5.00, 0.5, 5, 5), (100006, 'maxb', 1.00, 1.0, 32767, 9223372036854775800), (100007, 'minb', -1.00, -1.0, -32768, -9223372036854775800);
+        INSERT INTO m VALUES (90000001, 'allnull', NULL, NULL, NULL, NULL), (90000002, 'allnull', NULL, NULL, NULL, NULL), (90000003, 'single', -0.01, -0.125, -1, -1), (90000005, 'g1', 5.00, 0.5, 5, 5), (90000006, 'maxb', 1.00, 1.0, 32767, 9223372036854775800), (90000007, 'minb', -1.00, -1.0, -32768, -9223372036854775800);
   - start: { ready-timeout: 600s }
   - assert-status: { dataset: m, ready: true }
   - &check
@@ -94,15 +94,15 @@ steps:
   # Values turn to NULL and back; group keys turn to NULL and back.
   - source-exec:
       src: |
-        UPDATE m SET d = NULL WHERE id % 3 = 0 AND id < 100000;
-        UPDATE m SET g = NULL WHERE id % 10 = 1 AND id < 100000;
-        UPDATE m SET d = 12.34, f = 0.5, s = 5, b = 5 WHERE id IN (100001, 100002);
+        UPDATE m SET d = NULL WHERE id % 3 = 0 AND id <= ${matrix.rows};
+        UPDATE m SET g = NULL WHERE id % 10 = 1 AND id <= ${matrix.rows};
+        UPDATE m SET d = 12.34, f = 0.5, s = 5, b = 5 WHERE id IN (90000001, 90000002);
   - *check
   - source-exec:
       src: |
-        UPDATE m SET d = (id % 100)::numeric WHERE d IS NULL AND id < 100000;
-        UPDATE m SET g = 'g' || (id % 8) WHERE g IS NULL AND id % 10 = 1 AND id < 100000;
-        UPDATE m SET d = NULL, f = NULL, s = NULL, b = NULL WHERE id IN (100001, 100002);
+        UPDATE m SET d = (id % 100)::numeric WHERE d IS NULL AND id <= ${matrix.rows};
+        UPDATE m SET g = 'g' || (id % 8) WHERE g IS NULL AND id % 10 = 1 AND id <= ${matrix.rows};
+        UPDATE m SET d = NULL, f = NULL, s = NULL, b = NULL WHERE id IN (90000001, 90000002);
   - *check
 
   # Extremes retracted, a group emptied, and the same group inserted again.
@@ -114,8 +114,8 @@ steps:
   - *check
   - source-exec:
       src: |
-        INSERT INTO m VALUES (100003, 'single', 9999999999.99, 1e100, 32767, 4000000000000000000);
-        INSERT INTO m VALUES (100004, 'single', -9999999999.99, -1e100, -32768, -4000000000000000000);
+        INSERT INTO m VALUES (90000003, 'single', 9999999999.99, 1e100, 32767, 4000000000000000000);
+        INSERT INTO m VALUES (90000004, 'single', -9999999999.99, -1e100, -32768, -4000000000000000000);
   - *check
 
   # Inserts, after a restart.
@@ -131,8 +131,8 @@ steps:
   - kill-spiced: {}
   - source-exec:
       src: |
-        UPDATE m SET d = d + 1 WHERE id % 4 = 0 AND d IS NOT NULL AND id < 100000;
-        DELETE FROM m WHERE id % 17 = 0 AND id < 100000;
+        UPDATE m SET d = d + 1 WHERE id % 4 = 0 AND d IS NOT NULL AND id <= ${matrix.rows};
+        DELETE FROM m WHERE id % 17 = 0 AND id <= ${matrix.rows};
         INSERT INTO m SELECT 2000000 + x, 'down', x::numeric, x, 1, x FROM generate_series(1, 100) x;
   - start: { ready-timeout: 600s }
   - *check

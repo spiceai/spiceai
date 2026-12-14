@@ -1,0 +1,209 @@
+# Fails today in `disabled` mode: the setting does not stop the initial
+# snapshot. See known-failing/cdc-postgres/postgres-cdc-initial-snapshot-disabled.yaml.
+name: postgres-cdc-initial-snapshot-modes
+duration: 200s
+tags: [long]
+description: >
+  A PostgreSQL CDC dataset (`refresh_mode: changes`) on Cayenne with
+  `pg_replication_initial_snapshot` set to `auto`, `always` or `disabled`
+  loads a table that has rows before the first start. `auto` and `always`
+  hold every row. `disabled` runs no snapshot, so it holds only the rows that
+  change afterwards (inserted or updated, and not deleted), which a `touched`
+  column marks in the source. Each mode then follows inserts, updates and
+  deletes, and a restart and a kill with changes made while spiced was down:
+  `auto` resumes, `always` loads the table again and so holds the source's
+  rows whatever happened while it was down, and `disabled` applies the changes
+  from its slot.
+
+sources:
+  src: { kind: postgres }
+
+matrix:
+  mode: [auto, always, disabled]
+
+variants:
+  sqlite-default: {}
+  object-native: object-native
+  file-durability:
+    datasets: { '*': { acceleration: { params: { cayenne_cdc_durability: file } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-cdc-initial-snapshot-modes
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: postgres:public.t
+      name: t
+      params:
+        $merge: ${sources.src.params}
+        pg_replication_initial_snapshot: '${matrix.mode}'
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id bigint PRIMARY KEY, v text NOT NULL, touched boolean NOT NULL DEFAULT false);
+        INSERT INTO t SELECT g, 'initial ' || g FROM generate_series(1, 1000) g;
+  - start: { ready-timeout: 300s }
+
+  # What the dataset holds before any change: every row, or none.
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 60s
+    when: { mode: auto }
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 60s
+    when: { mode: always }
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t WHERE touched
+    eventually: 60s
+    expect-empty: true
+    when: { mode: disabled }
+  - query: SELECT count(*) AS n, sum(id) AS si FROM t
+    oracle-sql: SELECT count(*) AS n, sum(id) AS si FROM t
+    eventually: 60s
+    when: { mode: auto }
+  - query: SELECT count(*) AS n, sum(id) AS si FROM t
+    oracle-sql: SELECT count(*) AS n, sum(id) AS si FROM t
+    eventually: 60s
+    when: { mode: always }
+  - query: SELECT count(*) AS n, sum(id) AS si FROM t
+    oracle-sql: SELECT count(*) AS n, sum(id) AS si FROM t WHERE touched
+    eventually: 60s
+    when: { mode: disabled }
+
+  # Inserts, updates and deletes while spiced runs.
+  - source-exec:
+      src: |
+        INSERT INTO t SELECT 5000 + g, 'new ' || g, true FROM generate_series(1, 200) g;
+        UPDATE t SET v = 'updated', touched = true WHERE id % 10 = 0 AND id <= 1000;
+        DELETE FROM t WHERE id % 7 = 0 AND id <= 1000;
+        DELETE FROM t WHERE id % 11 = 0 AND id > 5000;
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 60s
+    when: { mode: auto }
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 60s
+    when: { mode: always }
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t WHERE touched
+    eventually: 60s
+    when: { mode: disabled }
+  - query: SELECT count(*) AS n, sum(id) AS si FROM t
+    oracle-sql: SELECT count(*) AS n, sum(id) AS si FROM t
+    eventually: 60s
+    when: { mode: auto }
+  - query: SELECT count(*) AS n, sum(id) AS si FROM t
+    oracle-sql: SELECT count(*) AS n, sum(id) AS si FROM t
+    eventually: 60s
+    when: { mode: always }
+  - query: SELECT count(*) AS n, sum(id) AS si FROM t
+    oracle-sql: SELECT count(*) AS n, sum(id) AS si FROM t WHERE touched
+    eventually: 60s
+    when: { mode: disabled }
+
+  # A clean restart.
+  - restart: {}
+  - wait-ready: { timeout: 300s }
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 60s
+    when: { mode: auto }
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 60s
+    when: { mode: always }
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t WHERE touched
+    eventually: 60s
+    when: { mode: disabled }
+  - query: SELECT count(*) AS n, sum(id) AS si FROM t
+    oracle-sql: SELECT count(*) AS n, sum(id) AS si FROM t
+    eventually: 60s
+    when: { mode: auto }
+  - query: SELECT count(*) AS n, sum(id) AS si FROM t
+    oracle-sql: SELECT count(*) AS n, sum(id) AS si FROM t
+    eventually: 60s
+    when: { mode: always }
+  - query: SELECT count(*) AS n, sum(id) AS si FROM t
+    oracle-sql: SELECT count(*) AS n, sum(id) AS si FROM t WHERE touched
+    eventually: 60s
+    when: { mode: disabled }
+
+  # Changes made while spiced is stopped.
+  - stop: {}
+  - source-exec:
+      src: |
+        INSERT INTO t SELECT 9000 + g, 'while stopped ' || g, true FROM generate_series(1, 100) g;
+        UPDATE t SET v = 'updated while stopped', touched = true WHERE id % 13 = 0 AND id <= 1000;
+        DELETE FROM t WHERE id % 17 = 0 AND id <= 1000;
+  - start: { ready-timeout: 300s }
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 60s
+    when: { mode: auto }
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 60s
+    when: { mode: always }
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t WHERE touched
+    eventually: 60s
+    when: { mode: disabled }
+  - query: SELECT count(*) AS n, sum(id) AS si FROM t
+    oracle-sql: SELECT count(*) AS n, sum(id) AS si FROM t
+    eventually: 60s
+    when: { mode: auto }
+  - query: SELECT count(*) AS n, sum(id) AS si FROM t
+    oracle-sql: SELECT count(*) AS n, sum(id) AS si FROM t
+    eventually: 60s
+    when: { mode: always }
+  - query: SELECT count(*) AS n, sum(id) AS si FROM t
+    oracle-sql: SELECT count(*) AS n, sum(id) AS si FROM t WHERE touched
+    eventually: 60s
+    when: { mode: disabled }
+
+  # A kill, and more changes while it is down.
+  - kill-spiced: {}
+  - source-exec:
+      src: |
+        INSERT INTO t SELECT 12000 + g, 'while killed ' || g, true FROM generate_series(1, 100) g;
+        DELETE FROM t WHERE id % 19 = 0 AND id <= 1000;
+        UPDATE t SET v = 'updated while killed', touched = true WHERE id % 23 = 0 AND id <= 1000;
+  - start: { ready-timeout: 300s }
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 60s
+    when: { mode: auto }
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 60s
+    when: { mode: always }
+  - query: SELECT id, v FROM t
+    oracle-sql: SELECT id, v FROM t WHERE touched
+    eventually: 60s
+    when: { mode: disabled }
+  - query: SELECT count(*) AS n, sum(id) AS si FROM t
+    oracle-sql: SELECT count(*) AS n, sum(id) AS si FROM t
+    eventually: 60s
+    when: { mode: auto }
+  - query: SELECT count(*) AS n, sum(id) AS si FROM t
+    oracle-sql: SELECT count(*) AS n, sum(id) AS si FROM t
+    eventually: 60s
+    when: { mode: always }
+  - query: SELECT count(*) AS n, sum(id) AS si FROM t
+    oracle-sql: SELECT count(*) AS n, sum(id) AS si FROM t WHERE touched
+    eventually: 60s
+    when: { mode: disabled }
+  - assert-log:
+      lacks: ['panicked at']
