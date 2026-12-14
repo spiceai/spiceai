@@ -431,6 +431,21 @@ gh workflow run signoff.yml -f branch=<your-branch>   # prints the created run's
 gh run watch <run-id>                                  # the number that URL ends in
 ```
 
+`scripts/signoff remote` (what `make signoff-remote` runs) checks before it
+dispatches. It refuses when the branch's pushed tip is not your local tip,
+because the run signs off the pushed tip (`-f` signs that one anyway). It does
+nothing when a run for that commit is already queued or running, or when the
+commit is already signed off. A run for an older commit of the branch is
+cancelled by the new dispatch, and the script says so. It refuses when a run of
+unknown commit is in flight for the branch (one dispatched by hand from
+`trunk`). `--replace` dispatches in every case.
+
+`--follow` waits for the run, printing one line per step, then reads back the
+`signoff` status and the PR's **Attestation** check. It exits 0 when both
+passed (or there is no PR), 1 when the checks failed, 2 when the run reached no
+verdict, and 3 when the commit is signed off but **Attestation** is not green.
+Use it from scripts and agents that need the outcome rather than a URL.
+
 Sign-off runs only where it is accountable: your machine, your own Amber box
 (below), or the Actions runner. It deliberately never SSHes into ad-hoc hosts —
 the LAN lab boxes double as benchmark machines, and a workspace build there
@@ -533,6 +548,35 @@ this verdict replaced, so it can finish green and needs re-running by hand. A
 HEAD that only merges the base branch cannot inherit past the failure, because
 **Attestation** rejects a failed sign-off on HEAD before it looks for one to
 inherit.
+
+#### The runner keeps its build output
+
+Every job's `actions/checkout` runs `git clean -ffdx`, which deletes the
+checkout's `target/`, so a remote sign-off used to build the whole workspace
+from the compiler cache every time. Now each runner instance keeps one
+`target/` beside its checkout (`<work root>/_signoff-warm-target`) and links it
+in for the length of a sign-off (`scripts/signoff_warm_target.py`):
+
+- Cargo still decides what to rebuild. Between two sign-offs, other jobs check
+  other commits out into the same checkout and stamp the files they change
+  with the current time. So each sign-off records every tracked file's blob and
+  modification time. The next one puts the recorded time back on each file
+  whose blob is unchanged, which is what a direct checkout from the last
+  sign-off's commit would have left. A restored time is always one at which the
+  same content really was there, so nothing built from other content looks
+  fresh.
+- Only sign-offs write it: the link is removed when the run ends, cancelled or
+  not. A run that never closed (the runner died) makes the next one clear it.
+- It is cleared when the toolchain, a native build tool, a cargo profile or the
+  cargo config changes. Units a `Cargo.lock` change leaves dead are evicted
+  before the build, and units a passing run did not read are pruned after it.
+- It is cleared whenever keeping it would leave the work volume under 100 GiB
+  free, because the runner is shared with every other workflow's builds.
+- Fork PRs always build cold: their build scripts would write the output the
+  next branch's sign-off trusts.
+
+`-f build_cache=cold` (or `scripts/signoff remote --build-cache cold`) builds
+from an empty `target/` and leaves any kept one alone.
 
 A branch whose sign-off keeps running out of budget is contending for the pool
 rather than doing anything wrong. Remote runs already skip the branch-scoped
@@ -1083,7 +1127,7 @@ stays off.
 | Stage | Trigger | Checks |
 | --- | --- | --- |
 | Local | `make signoff` | skip Rust if no Rust-affecting files in the branch diff; else targeted `make lint-rust PACKAGES=… FEATURES=…` + `make nextest-packages PACKAGES=… FEATURES=…` (features from the workspace resolve), full `make lint-rust`, `make nextest verify-cli` |
-| Remote | `make signoff-remote` | the same checks via the self-hosted `signoff.yml` workflow, without the targeted pre-checks (`run_targeted_prechecks=true` restores them); posts `signoff` |
+| Remote | `make signoff-remote` | the same checks via the self-hosted `signoff.yml` workflow, without the targeted pre-checks (`run_targeted_prechecks=true` restores them), reusing the runner's kept build output; posts `signoff` |
 | Amber | `make signoff-amber` | the same checks in your own Amber box, without the targeted pre-checks (`--targeted` restores them); your machine posts `signoff` |
 | Pull request | `pull_request` | **Attestation** (validates the sign-off, or auto-passes a branch with no Rust-affecting files, a pure revert, or a single-commit Dependabot bump) + PR hygiene; merge-queue check names report lightweight skipped/passthrough results |
 | Merge queue | `merge_group` | the full required suite (below) + advisory niche checks |

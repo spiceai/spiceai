@@ -18,6 +18,10 @@
 #   4. Unit tests + CLI verification (make nextest verify-cli)
 #   5. Post signoff status + re-run Attestation if needed
 #
+# Steps 3-4 build into the `target/` the last sign-off on this runner kept,
+# unless `build_cache` is `cold` or the PR is from a fork (see "Choose the
+# build cache" below and scripts/signoff_warm_target.py).
+#
 # The checks run under an explicit budget below the pool's ~360-minute job wall,
 # so a run that overruns fails legibly and clears the pending status it posted
 # rather than being terminated as `cancelled` with nothing to show for it.
@@ -86,6 +90,18 @@ on:
         required: false
         type: boolean
         default: false
+      # `warm` keeps this runner's cargo build output (`target/`) for the next
+      # sign-off on it, and reuses the one the last sign-off kept; `cold`
+      # builds from an empty `target/` as every run did before. A fork PR
+      # always builds cold. See scripts/signoff_warm_target.py.
+      build_cache:
+        description: 'Reuse the build output the last sign-off on this runner kept (warm), or build from an empty target/ (cold)'
+        required: false
+        type: choice
+        default: warm
+        options:
+          - warm
+          - cold
       runs_on:
         description: 'The type of runner to use for the sign-off job'
         required: false
@@ -416,6 +432,7 @@ jobs:
           git archive "$TRUSTED_SHA" .github/actions | tar -x -C .trusted-ci --strip-components=1
           git show "${TRUSTED_SHA}:scripts/signoff" > .trusted-ci/signoff
           chmod +x .trusted-ci/signoff
+          git show "${TRUSTED_SHA}:scripts/signoff_warm_target.py" > .trusted-ci/signoff_warm_target.py
           echo "Saved trusted CI helpers from ${TRUSTED_SHA} (this workflow file's own commit) to .trusted-ci/"
 
       - name: Fetch and check out fork head commit
@@ -459,6 +476,25 @@ jobs:
       #
       # `.trusted-ci/signoff`, not the working tree's copy: this runs before any
       # of the branch's code, and a fork PR must not choose its own floor.
+      # The kept build output lives beside the checkout, under this runner
+      # instance's own work root, never inside it: every job's checkout runs
+      # `git clean -ffdx`, which deletes the checkout's `target/`. The `_`
+      # prefix keeps scripts/reclaim_runner_disk.sh from treating it as an
+      # unused workspace; it still prunes files there no build touched in a
+      # week, which cargo then rebuilds. Never for a fork PR: its build scripts
+      # would write the output the next branch's sign-off trusts.
+      - name: Choose the build cache
+        if: inputs.build_cache != 'cold' && needs.resolve.outputs.is_fork != 'true'
+        run: |
+          set -euo pipefail
+          echo "SIGNOFF_WARM_ROOT=$(dirname "$RUNNER_WORKSPACE")/_signoff-warm-target" >> "$GITHUB_ENV"
+
+      # Before the preflight below, which would otherwise count the kept output
+      # against this run and fail it on disk.
+      - name: Make room for the build
+        if: env.SIGNOFF_WARM_ROOT != ''
+        run: python3 .trusted-ci/signoff_warm_target.py make-room --root "$SIGNOFF_WARM_ROOT" --min-free-gib 35
+
       - name: Check the work volume before setting up the toolchain
         run: .trusted-ci/signoff preflight-disk
 
@@ -501,6 +537,13 @@ jobs:
 
       - name: Set up cc
         uses: $/.github/actions/setup-cc
+
+      # After the toolchain steps: it records the toolchain and native tools
+      # the output was built with, and resolves the gate's features with cargo.
+      - name: Reuse the build output the last sign-off kept
+        id: warm_prepare
+        if: env.SIGNOFF_WARM_ROOT != ''
+        run: python3 .trusted-ci/signoff_warm_target.py prepare --root "$SIGNOFF_WARM_ROOT" --checkout . --run "${{ github.run_id }}-${{ github.run_attempt }}"
 
       - name: Sign off
         id: sign_off
@@ -575,6 +618,17 @@ jobs:
         run: |
           .trusted-ci/signoff clear-pending \
             "Remote sign-off ended without posting a verdict — sign off again"
+
+      # `always()`: a cancelled or failed run must unlink the checkout's
+      # `target` too, or the next job in this checkout would build into the
+      # kept output. Only when prepare finished: a run cancelled inside it
+      # leaves its `open` marker, and the next sign-off clears the output.
+      - name: Keep the build output for the next sign-off
+        if: always() && steps.warm_prepare.outcome == 'success'
+        run: |
+          python3 .trusted-ci/signoff_warm_target.py finish --root "$SIGNOFF_WARM_ROOT" --checkout . \
+            --run "${{ github.run_id }}-${{ github.run_attempt }}" \
+            --outcome "${{ steps.sign_off.outcome == 'success' && 'pass' || 'fail' }}"
 
       - name: Show sccache stats
         if: always() && (env.SCCACHE_SETUP == 'true')

@@ -131,6 +131,7 @@ build_fixture() {
     printf '#!/usr/bin/env bash\necho OLD-SIGNOFF\n' >scripts/signoff
     chmod +x scripts/signoff
     printf 'name: setup-rust\n# OLD-ACTION\n' >.github/actions/setup-rust/action.yml
+    printf '# OLD-WARM-TARGET\n' >scripts/signoff_warm_target.py
     git_quiet add -A
     git_quiet commit -m "old"
     git_quiet branch branch-under-test
@@ -138,6 +139,7 @@ build_fixture() {
     # The NEW helper, on trunk: this is what github.sha points at.
     printf '#!/usr/bin/env bash\ncase "${1:-}" in correct-cancelled) echo NEW-SIGNOFF;; esac\n' >scripts/signoff
     printf 'name: setup-rust\n# NEW-ACTION\n' >.github/actions/setup-rust/action.yml
+    printf '# NEW-WARM-TARGET\n' >scripts/signoff_warm_target.py
     git_quiet add -A
     git_quiet commit -m "new"
   ) || return 1
@@ -205,6 +207,13 @@ echo "the trusted composite actions come from the same commit"
 assert_contains "trusted action" "NEW-ACTION" "$clone/.trusted-ci/actions/setup-rust/action.yml"
 assert_absent "the branch's action must not be what runs" "OLD-ACTION" \
   "$clone/.trusted-ci/actions/setup-rust/action.yml"
+
+# The warm-target helper decides what build output the run trusts, and links
+# it into the checkout, so it is held to the same rule.
+echo "the trusted warm-target helper comes from the same commit"
+assert_contains "trusted warm-target helper" "NEW-WARM-TARGET" "$clone/.trusted-ci/signoff_warm_target.py"
+assert_absent "the branch's warm-target helper must not be what runs" "OLD-WARM-TARGET" \
+  "$clone/.trusted-ci/signoff_warm_target.py"
 
 # Later steps invoke `.trusted-ci/signoff` directly, so the bit has to survive
 # the extraction — `git show` writes a plain file, unlike the `cp` this replaced.

@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# Copyright 2024-2026 The Spice.ai OSS Authors
+#
+# Tests for `scripts/signoff remote`: what it dispatches, what it refuses, and
+# what `--follow` reports. A dispatch cancels any run already in flight for the
+# branch (the workflow keeps one per branch), and a run signs off the branch's
+# pushed tip, so the cases that matter are the ones where dispatching would
+# throw away a run or sign off a commit the caller did not mean.
+#
+# No network and no credentials: a stub `gh` answers from fixture JSON, and
+# applies each call's own `--jq` filter with the real jq, so the filters in the
+# subject are what is tested. Every dispatch the stub receives is recorded.
+#
+# Usage: scripts/test_signoff_remote.sh
+
+set -uo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+subject="$script_dir/signoff"
+
+tests_run=0
+failures=0
+fail_test() { failures=$((failures + 1)); echo "  FAIL: $1"; }
+pass_test() { echo "  ok: $1"; }
+
+for tool in git jq; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "$tool not found — required"; exit 1; }
+done
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+stub="$work/bin"
+fx="$work/fixtures"
+mkdir -p "$stub" "$fx"
+
+cat >"$stub/gh" <<'STUB'
+#!/usr/bin/env bash
+# Answers from $FX/<name>.json; applies --jq with the real jq.
+set -uo pipefail
+printf '%s\n' "$*" >>"$FX/calls"
+jqf=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  [[ "${args[$i]}" == "--jq" ]] && jqf="${args[$((i + 1))]}"
+done
+answer() {  # answer FIXTURE
+  [[ -f "$FX/$1.json" ]] || { echo "gh: HTTP 404 ($1)" >&2; exit 1; }
+  if [[ -n "$jqf" ]]; then jq -r "$jqf" "$FX/$1.json"; else cat "$FX/$1.json"; fi
+}
+case "$1 ${2:-}" in
+  "auth "*) exit 0 ;;
+  "repo view") echo "spiceai/spiceai" ;;
+  "workflow run")
+    printf '%s\n' "$*" >>"$FX/dispatches"
+    echo "https://github.com/spiceai/spiceai/actions/runs/777" ;;
+  "run list") answer runs ;;
+  "run view") answer "run-$3" ;;
+  "api repos/spiceai/spiceai/commits/"*)
+    path="${2#repos/spiceai/spiceai/commits/}"
+    case "$path" in
+      # After a dispatch, the status the run left (status-after), if set.
+      */status) if [[ -f "$FX/dispatches" && -f "$FX/status-after.json" ]]; then answer status-after; else answer status; fi ;;
+      */pulls) answer pulls ;;
+      *check-runs*) answer checks ;;
+      *) answer "branch" ;;
+    esac ;;
+  *) echo "stub gh: unexpected: $*" >&2; exit 64 ;;
+esac
+STUB
+chmod +x "$stub/gh"
+export PATH="$stub:$PATH" FX="$fx" SIGNOFF_REMOTE_POLL_SECONDS=0 SIGNOFF_REMOTE_ATTESTATION_WAIT=0
+
+repo="$work/repo"
+git init -q -b feature/x "$repo"
+cd "$repo" || exit 1
+git -c user.email=t@e -c user.name=t commit -q --allow-empty -m one
+local_sha=$(git rev-parse HEAD)
+other_sha=1111111111111111111111111111111111111111
+
+# Fixture helpers.
+pushed() { printf '{"sha":"%s"}\n' "$1" >"$fx/branch.json"; }
+runs() { printf '%s\n' "${1:-[]}" >"$fx/runs.json"; }
+status() { printf '{"statuses":[{"context":"signoff","state":"%s","description":"%s"}]}\n' "$1" "${2:-}" >"$fx/status.json"; }
+after() { printf '{"statuses":[{"context":"signoff","state":"%s","description":"%s"}]}\n' "$1" "${2:-}" >"$fx/status-after.json"; }
+nostatus() { echo '{"statuses":[]}' >"$fx/status.json"; }
+pulls() { echo "${1:-[]}" >"$fx/pulls.json"; }
+checks() { printf '{"check_runs":[{"status":"%s","conclusion":%s,"started_at":"2026-12-14T00:00:00Z","html_url":"https://x/attestation"}]}\n' "$1" "$2" >"$fx/checks.json"; }
+run_view() { printf '{"status":"completed","conclusion":"%s","jobs":[]}\n' "$1" >"$fx/run-777.json"; }
+reset() { rm -f "$fx"/*; pushed "$local_sha"; runs; nostatus; pulls; }
+dispatches() { [[ -f "$fx/dispatches" ]] && wc -l <"$fx/dispatches" | tr -d ' ' || echo 0; }
+run_subject() { out=$("$subject" remote "$@" 2>&1); rc=$?; }
+
+echo "## an unpushed tip is refused"
+tests_run=$((tests_run + 1)); reset; pushed "$other_sha"
+run_subject
+if (( rc != 0 )) && [[ "$(dispatches)" == 0 ]] && grep -q "push first" <<<"$out"; then
+  pass_test "refused, nothing dispatched"
+else fail_test "rc=$rc dispatches=$(dispatches) out=$out"; fi
+
+echo "## -f signs off the pushed tip anyway"
+tests_run=$((tests_run + 1)); reset; pushed "$other_sha"
+run_subject -f
+if (( rc == 0 )) && [[ "$(dispatches)" == 1 ]] && grep -q "branch=feature/x" "$fx/dispatches"; then
+  pass_test "dispatched"
+else fail_test "rc=$rc dispatches=$(dispatches) out=$out"; fi
+
+echo "## a run for the pushed tip already in flight: no second dispatch"
+tests_run=$((tests_run + 1)); reset
+runs "[{\"databaseId\":555,\"status\":\"in_progress\",\"displayTitle\":\"Remote Sign-off (feature/x)\",\"headBranch\":\"feature/x\",\"headSha\":\"$local_sha\",\"url\":\"https://x/555\"}]"
+run_subject
+if (( rc == 0 )) && [[ "$(dispatches)" == 0 ]] && grep -q "already in flight: https://x/555" <<<"$out"; then
+  pass_test "points at run 555"
+else fail_test "rc=$rc dispatches=$(dispatches) out=$out"; fi
+
+echo "## a run for an older commit of the branch: dispatch, and say it is cancelled"
+tests_run=$((tests_run + 1)); reset
+runs "[{\"databaseId\":556,\"status\":\"queued\",\"displayTitle\":\"Remote Sign-off (feature/x)\",\"headBranch\":\"feature/x\",\"headSha\":\"$other_sha\",\"url\":\"https://x/556\"}]"
+run_subject
+if (( rc == 0 )) && [[ "$(dispatches)" == 1 ]] && grep -q "cancels the run already in flight" <<<"$out"; then
+  pass_test "dispatched, cancellation named"
+else fail_test "rc=$rc dispatches=$(dispatches) out=$out"; fi
+
+echo "## a run of unknown commit (dispatched from trunk): refused without --replace"
+tests_run=$((tests_run + 1)); reset
+runs "[{\"databaseId\":557,\"status\":\"in_progress\",\"displayTitle\":\"Remote Sign-off (feature/x)\",\"headBranch\":\"trunk\",\"headSha\":\"$other_sha\",\"url\":\"https://x/557\"}]"
+run_subject
+rc1=$rc d1=$(dispatches)
+run_subject --replace
+if (( rc1 != 0 )) && [[ "$d1" == 0 ]] && (( rc == 0 )) && [[ "$(dispatches)" == 1 ]]; then
+  pass_test "refused, then --replace dispatched"
+else fail_test "rc1=$rc1 d1=$d1 rc=$rc dispatches=$(dispatches) out=$out"; fi
+
+echo "## already signed off: nothing dispatched"
+tests_run=$((tests_run + 1)); reset; status success "Signed off"
+run_subject
+if (( rc == 0 )) && [[ "$(dispatches)" == 0 ]] && grep -q "already signed off" <<<"$out"; then
+  pass_test "no dispatch"
+else fail_test "rc=$rc dispatches=$(dispatches) out=$out"; fi
+
+echo "## --build-cache is passed to the workflow"
+tests_run=$((tests_run + 1)); reset
+run_subject --build-cache cold
+if (( rc == 0 )) && grep -q "build_cache=cold" "$fx/dispatches"; then
+  pass_test "build_cache=cold sent"
+else fail_test "rc=$rc out=$out"; fi
+
+echo "## --follow exit statuses"
+follow_case() {  # follow_case NAME WANT_RC WANT_TEXT: fixtures already set
+  tests_run=$((tests_run + 1))
+  run_subject --follow
+  if (( rc == $2 )) && grep -qF "$3" <<<"$out" && [[ "$(dispatches)" == 1 ]]; then
+    pass_test "$1 → $rc"
+  else
+    fail_test "$1: rc=$rc want $2, text '$3'"$'\n'"$out"
+  fi
+}
+reset; run_view success; after success "Signed off by t via remote"; pulls '[{"number":42,"state":"open"}]'; checks completed '"success"'
+follow_case "signed off, Attestation green" 0 "Attestation: success (PR #42)"
+reset; run_view failure; after failure "lint failed"
+follow_case "checks failed" 1 "signoff: failure on"
+reset; run_view cancelled; after pending "Remote sign-off ended without posting a verdict"
+follow_case "no verdict" 2 "reached no verdict"
+reset; run_view success; after success "ok"; pulls '[{"number":42,"state":"open"}]'; checks completed '"failure"'
+follow_case "signed off, Attestation red" 3 "Attestation: failure (PR #42)"
+reset; run_view success; after success "ok"; pulls '[{"number":42,"state":"open"}]'; checks in_progress null
+follow_case "Attestation still running past the wait" 3 "still in_progress"
+reset; run_view success; after success "ok"
+follow_case "signed off, no PR" 0 "no open PR"
+
+echo
+echo "${tests_run} tests, ${failures} failures"
+(( failures == 0 ))

@@ -20,6 +20,9 @@ on:
       - 'scripts/test_signoff_batch.py'
       - 'scripts/signoff-amber'
       - 'scripts/test_signoff_amber.sh'
+      - 'scripts/test_signoff_remote.sh'
+      - 'scripts/signoff_warm_target.py'
+      - 'scripts/test_signoff_warm_target.sh'
       - 'Makefile'
       - '.config/nextest.toml'
       - '.github/workflows/signoff_script_test.yml'
@@ -35,6 +38,9 @@ on:
       - 'scripts/test_signoff_batch.py'
       - 'scripts/signoff-amber'
       - 'scripts/test_signoff_amber.sh'
+      - 'scripts/test_signoff_remote.sh'
+      - 'scripts/signoff_warm_target.py'
+      - 'scripts/test_signoff_warm_target.sh'
       - 'Makefile'
       - '.config/nextest.toml'
       - '.github/workflows/signoff_script_test.yml'
@@ -92,6 +98,16 @@ jobs:
       # Its runner half needs Linux (flock, getent, GNU tail), as in a box.
       - name: Run signoff-amber tests
         run: bash scripts/test_signoff_amber.sh
+
+      # `scripts/signoff remote` against a stub gh that answers from fixtures
+      # and records dispatches: no workflow is dispatched.
+      - name: Run signoff remote tests
+        run: bash scripts/test_signoff_remote.sh
+
+      # A real cargo build of a three-crate workspace in a temp git repository
+      # (no dependencies, no network), checked out the way a runner's jobs do.
+      - name: Run warm build output tests
+        run: bash scripts/test_signoff_warm_target.sh
 
   test-attestation-refresh:
     environment: secret-free

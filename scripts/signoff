@@ -3379,8 +3379,43 @@ cmd_install() {
 # a workspace build there mid-run silently corrupts the measurement.
 # Branch names are validated to a safe charset so they cannot break shell
 # quoting or the workflow input parser.
+# Dispatch the Remote Sign-off workflow for the current branch's pushed tip.
+#
+#   --follow           Wait for the run, then read back the `signoff` status and
+#                      the PR's `Attestation` check, and exit by what they say
+#                      (below) — for an agent or script that needs the outcome,
+#                      not a URL to watch.
+#   --replace          Dispatch even when a run for this branch is already queued
+#                      or running. The workflow keeps one run per branch, so the
+#                      new run cancels it.
+#   --build-cache warm|cold
+#                      Passed to the workflow (default: its own, warm).
+#   -f, --force        Dispatch though the local tip is not the pushed one (the
+#                      run signs off the pushed tip either way).
+#
+# Exit status with --follow: 0 when the pushed tip is signed off and its
+# Attestation check (if it has a PR) passed; 1 when the checks failed; 2 when
+# the run ended without a verdict (cancelled, or a runner fault); 3 when it is
+# signed off but Attestation did not pass. Without --follow: 0 once dispatched,
+# or when a run for the pushed tip is already in flight or it is already signed
+# off.
 cmd_remote() {
+  local follow=0 replace=0 force=0 build_cache=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --follow)  follow=1; shift ;;
+      --replace) replace=1; shift ;;
+      -f|--force) force=1; shift ;;
+      --build-cache)
+        [[ $# -ge 2 && ( "$2" == "warm" || "$2" == "cold" ) ]] \
+          || fail "--build-cache takes warm or cold"
+        build_cache="$2"; shift 2 ;;
+      -h|--help) cmd_help; exit 0 ;;
+      *) fail "unknown option for remote: $1 (see: scripts/signoff --help)" ;;
+    esac
+  done
   require_tools
+  require_jq
 
   local branch
   if [[ "$VCS" == "jj" ]]; then
@@ -3418,24 +3453,146 @@ cmd_remote() {
   local repo
   repo=$(repo_slug) || fail "could not resolve GitHub repo for workflow dispatch"
 
-  info "Dispatching GitHub Actions Remote Sign-off for ${branch} on ${repo}…"
-  # --repo so non-colocated JJ workspaces (no .git) still resolve the remote;
-  # --raw-field avoids shell re-quoting pitfalls; the branch was validated above.
-  local dispatched run_id
-  if ! dispatched=$(gh workflow run signoff.yml --repo "$repo" --ref "${branch}" --raw-field "branch=${branch}" 2>&1); then
-    printf '%s\n' "$dispatched" >&2
-    fail "failed to dispatch signoff.yml"
+  # The run signs off whatever the branch points at on GitHub when it checks
+  # out, so say which commit that is, and refuse when it is not the one here.
+  local sha local_sha
+  sha=$(gh api "repos/${repo}/commits/${branch}" --jq '.sha' 2>/dev/null) \
+    && [[ "$sha" =~ ^[0-9a-f]{40}$ ]] \
+    || fail "branch '${branch}' is not on ${repo} — push it first"
+  local_sha=$(revision_sha "$(current_revision false)") || local_sha=""
+  if [[ "$local_sha" != "$sha" ]]; then
+    (( force )) \
+      || fail "the pushed tip of '${branch}' is ${sha:0:12}, but the local tip is ${local_sha:0:12} — push first (the run signs off the pushed tip), or pass -f to sign off ${sha:0:12}"
+    info "warning: signing off the pushed tip ${sha:0:12}, not the local ${local_sha:0:12}"
   fi
-  [[ -z "$dispatched" ]] || printf '%s\n' "$dispatched"
-  # `gh run watch` takes a run ID, not a workflow. `gh workflow run` prints the
-  # created run's URL when GitHub returns it; otherwise find the newest run by
-  # the title `signoff.yml` gives a branch dispatch.
-  run_id=$(grep -oE '/actions/runs/[0-9]+' <<<"$dispatched" | head -n 1 | grep -oE '[0-9]+$' || true)
-  if [[ -n "$run_id" ]]; then
-    echo "${OK} Dispatched. Watch with: gh run watch --repo ${repo} ${run_id}"
-  else
-    echo "${OK} Dispatched. Watch with: gh run watch --repo ${repo} \"\$(gh run list --repo ${repo} --workflow signoff.yml --limit 50 --json databaseId,displayTitle --jq '[.[] | select(.displayTitle == \"Remote Sign-off (${branch})\")][0].databaseId')\""
+
+  # A run already queued or running for this branch. A run `scripts/signoff
+  # remote` dispatched names the branch's tip as its head commit; one
+  # dispatched by hand from trunk (`gh workflow run signoff.yml -f branch=…`)
+  # names trunk's, so its commit is not known.
+  local active same other run_id=""
+  active=$(gh run list --repo "$repo" --workflow signoff.yml --limit 100 \
+    --json databaseId,status,displayTitle,headBranch,headSha,url \
+    --jq "[.[] | select(.displayTitle == \"Remote Sign-off (${branch})\" and .status != \"completed\")]") \
+    || fail "could not list Remote Sign-off runs on ${repo}"
+  same=$(jq -r --arg b "$branch" --arg s "$sha" \
+    '[.[] | select(.headBranch == $b and .headSha == $s)] | first | .databaseId // empty' <<<"$active")
+  other=$(jq -r --arg b "$branch" --arg s "$sha" \
+    '[.[] | select(.headBranch != $b or .headSha != $s)] | map("\(.status) \(.url)") | join("\n")' <<<"$active")
+
+  if (( ! replace )); then
+    if [[ -n "$same" ]]; then
+      echo "${OK} A Remote Sign-off for ${branch} @ ${sha:0:12} is already in flight: $(jq -r --argjson id "$same" '.[] | select(.databaseId == $id) | .url' <<<"$active")"
+      (( follow )) || { echo "  Follow it with: scripts/signoff remote --follow"; return 0; }
+      run_id="$same"
+    elif [[ -n "$other" ]] && jq -e --arg b "$branch" '[.[] | select(.headBranch != $b)] | length > 0' <<<"$active" >/dev/null; then
+      fail "a Remote Sign-off for '${branch}' is already in flight, for a commit this cannot tell (dispatched from another ref):"$'\n'"${other}"$'\n'"A new dispatch cancels it. Wait for it, or pass --replace"
+    fi
+    if [[ -z "$run_id" && "$(signoff_state "$repo" "$sha")" == "success" ]]; then
+      echo "${OK} ${sha:0:12} is already signed off — nothing dispatched (pass --replace to sign off again)"
+      (( follow )) || return 0
+      remote_report "$repo" "$sha"
+      return $?
+    fi
   fi
+
+  if [[ -z "$run_id" ]]; then
+    [[ -z "$other" ]] || info "This dispatch cancels the run already in flight for an older commit of ${branch}:"$'\n'"${other}"
+    info "Dispatching GitHub Actions Remote Sign-off for ${branch} @ ${sha:0:12} on ${repo}…"
+    local -a fields=(--raw-field "branch=${branch}")
+    [[ -z "$build_cache" ]] || fields+=(--raw-field "build_cache=${build_cache}")
+    # --repo so non-colocated JJ workspaces (no .git) still resolve the remote;
+    # --raw-field avoids shell re-quoting pitfalls; the branch was validated above.
+    local dispatched
+    if ! dispatched=$(gh workflow run signoff.yml --repo "$repo" --ref "${branch}" "${fields[@]}" 2>&1); then
+      printf '%s\n' "$dispatched" >&2
+      fail "failed to dispatch signoff.yml"
+    fi
+    [[ -z "$dispatched" ]] || printf '%s\n' "$dispatched"
+    # `gh workflow run` prints the created run's URL when GitHub returns it;
+    # otherwise find the newest run for this branch at this commit.
+    run_id=$(grep -oE '/actions/runs/[0-9]+' <<<"$dispatched" | head -n 1 | grep -oE '[0-9]+$' || true)
+    local tries=0
+    while [[ -z "$run_id" ]] && (( tries < 12 )); do
+      run_id=$(gh run list --repo "$repo" --workflow signoff.yml --branch "$branch" --limit 20 \
+        --json databaseId,displayTitle,headSha,status \
+        --jq "[.[] | select(.displayTitle == \"Remote Sign-off (${branch})\" and .headSha == \"${sha}\" and .status != \"completed\")][0].databaseId // empty" 2>/dev/null || true)
+      [[ -n "$run_id" ]] || { tries=$((tries + 1)); sleep 5; }
+    done
+    if [[ -z "$run_id" ]]; then
+      echo "${OK} Dispatched. Find the run with: gh run list --repo ${repo} --workflow signoff.yml --branch ${branch}"
+      (( follow )) && return 2
+      return 0
+    fi
+    echo "${OK} Dispatched: https://github.com/${repo}/actions/runs/${run_id}"
+    (( follow )) || { echo "  Watch with: gh run watch --repo ${repo} ${run_id}   (or: scripts/signoff remote --follow)"; return 0; }
+  fi
+
+  follow_remote_run "$repo" "$run_id"
+  remote_report "$repo" "$sha"
+}
+
+# Print the run's progress, one line per change of step, until it completes.
+# SIGNOFF_REMOTE_POLL_SECONDS sets the interval (default 60).
+follow_remote_run() {
+  local repo="$1" run_id="$2" poll="${SIGNOFF_REMOTE_POLL_SECONDS:-60}" view line last="" misses=0
+  echo "Following run ${run_id} (one line per step; checks take one to four hours)…"
+  while true; do
+    if ! view=$(gh run view "$run_id" --repo "$repo" --json status,conclusion,jobs 2>/dev/null); then
+      misses=$((misses + 1))
+      (( misses < 10 )) || { info "${NO} could not read run ${run_id} ten times in a row — follow it with: gh run watch --repo ${repo} ${run_id}"; return 2; }
+      sleep "$poll"; continue
+    fi
+    misses=0
+    line=$(jq -r '
+      ([.jobs[]? | select(.name | startswith("Sign off"))] | first) as $j
+      | if .status == "completed" then "run \(.status): \(.conclusion)"
+        elif $j == null then "run \(.status)"
+        else "\($j.status): \(([$j.steps[]? | select(.status == "in_progress")] | first | .name) // "waiting for a runner")"
+        end' <<<"$view")
+    [[ "$line" == "$last" ]] || { echo "  $(date -u +%H:%M:%SZ) ${line}"; last="$line"; }
+    [[ "$(jq -r '.status' <<<"$view")" == "completed" ]] && return 0
+    sleep "$poll"
+  done
+}
+
+# Read back what the sign-off left on SHA: the `signoff` status, then the PR's
+# Attestation check, waiting up to SIGNOFF_REMOTE_ATTESTATION_WAIT seconds
+# (default 900) for an Attestation run in progress. Exit status as cmd_remote's
+# with --follow.
+remote_report() {
+  local repo="$1" sha="$2" status state desc waited=0 wait="${SIGNOFF_REMOTE_ATTESTATION_WAIT:-900}" check prs
+  status=$(gh api "repos/${repo}/commits/${sha}/status" \
+    --jq ".statuses // [] | map(select(.context == \"${STATUS_CONTEXT}\")) | .[0] | \"\(.state // \"none\")\t\(.description // \"\")\"") \
+    || { info "${NO} could not read the sign-off status of ${sha:0:12}"; return 2; }
+  state="${status%%$'\t'*}"; desc="${status#*$'\t'}"
+  case "$state" in
+    success) echo "${OK} signoff: success on ${sha:0:12} — ${desc}" ;;
+    failure|error) echo "${NO} signoff: ${state} on ${sha:0:12} — ${desc}"; return 1 ;;
+    *) echo "${NO} signoff: ${state} on ${sha:0:12} — the run reached no verdict${desc:+ (${desc})}; sign off again"; return 2 ;;
+  esac
+  prs=$(gh api "repos/${repo}/commits/${sha}/pulls" --jq '[.[] | select(.state == "open") | .number] | map(tostring) | join(",")' 2>/dev/null || true)
+  if [[ -z "$prs" ]]; then
+    echo "  (no open PR has ${sha:0:12} as a commit, so there is no Attestation check to read)"
+    return 0
+  fi
+  while true; do
+    check=$(gh api "repos/${repo}/commits/${sha}/check-runs?check_name=Attestation" \
+      --jq '.check_runs | sort_by(.started_at) | last | "\(.status)\t\(.conclusion // "")\t\(.html_url)"' 2>/dev/null || true)
+    if [[ -z "$check" || "$check" == "null"* ]]; then
+      echo "  Attestation: not reported on ${sha:0:12} (PR #${prs})"
+      return 3
+    fi
+    if [[ "${check%%$'\t'*}" == "completed" ]]; then break; fi
+    (( waited < wait )) || { echo "  Attestation: still ${check%%$'\t'*} after ${wait}s — $(cut -f3 <<<"$check")"; return 3; }
+    sleep 30; waited=$((waited + 30))
+  done
+  if [[ "$(cut -f2 <<<"$check")" == "success" ]]; then
+    echo "${OK} Attestation: success (PR #${prs}) — $(cut -f3 <<<"$check")"
+    return 0
+  fi
+  echo "${NO} Attestation: $(cut -f2 <<<"$check") (PR #${prs}) — $(cut -f3 <<<"$check")"
+  return 3
 }
 
 cmd_help() {
@@ -3445,7 +3602,13 @@ scripts/signoff ${VERSION} — local CI attestation for Spice.ai
 Developers:
   make signoff                 Run lint + unit tests, then sign off on HEAD
   make signoff-remote          Dispatch GHA Remote Sign-off for the current branch
-  scripts/signoff remote       Same as make signoff-remote (Git + JJ)
+  scripts/signoff remote [--follow] [--replace] [--build-cache warm|cold] [-f]
+                               Same as make signoff-remote (Git + JJ). Refuses an
+                               unpushed tip; does nothing when a run for the
+                               pushed tip is in flight or it is signed off
+                               (--replace dispatches anyway). --follow waits, then
+                               exits 0 signed off + Attestation green, 1 checks
+                               failed, 2 no verdict, 3 Attestation not green
   scripts/signoff -f           Sign off even with a dirty/unpushed tree
   scripts/signoff --no-verify  Sign off without running checks (honor system)
   scripts/signoff --note TEXT  Add TEXT to the sign-off description; with
