@@ -39,9 +39,6 @@ use cayenne::{CayenneTableProvider, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::prelude::{SessionContext, col, lit};
 use datafusion_expr::dml::InsertOp;
-use datafusion_table_providers::util::{
-    column_reference::ColumnReference, on_conflict::OnConflict,
-};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use object_store::memory::InMemory;
@@ -116,9 +113,6 @@ struct NodeStore {
     delete_watch: Mutex<Option<DeleteWatch>>,
     /// Whether the watched file was resident at each delete of it received.
     cached_at_delete: Arc<Mutex<Vec<bool>>>,
-    /// While set, uploads of lookup-index files wait.
-    hold_index_puts: AtomicBool,
-    held_index_puts: AtomicUsize,
 }
 
 impl NodeStore {
@@ -131,8 +125,6 @@ impl NodeStore {
             fail_deletes: AtomicBool::new(false),
             delete_watch: Mutex::new(None),
             cached_at_delete: Arc::new(Mutex::new(Vec::new())),
-            hold_index_puts: AtomicBool::new(false),
-            held_index_puts: AtomicUsize::new(0),
         })
     }
 
@@ -164,21 +156,6 @@ impl NodeStore {
         Ok(())
     }
 
-    /// Waits while uploads of lookup-index files are held and `location` is one.
-    async fn admit_put(&self, location: &Path) -> object_store::Result<()> {
-        self.check_online(location)?;
-        if !location.as_ref().contains("/_lookup_index/") {
-            return Ok(());
-        }
-        if self.hold_index_puts.load(Ordering::SeqCst) {
-            self.held_index_puts.fetch_add(1, Ordering::SeqCst);
-        }
-        while self.hold_index_puts.load(Ordering::SeqCst) {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        Ok(())
-    }
-
     fn note_read(&self, location: &Path) {
         if cayenne::dataset_storage::DataFileKind::of(location.as_ref()).is_some() {
             self.data_reads.fetch_add(1, Ordering::SeqCst);
@@ -200,7 +177,7 @@ impl ObjectStore for NodeStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.admit_put(location).await?;
+        self.check_online(location)?;
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -209,7 +186,7 @@ impl ObjectStore for NodeStore {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.admit_put(location).await?;
+        self.check_online(location)?;
         self.inner.put_multipart_opts(location, opts).await
     }
 
@@ -767,85 +744,6 @@ async fn retired_file_evicted_at_next_reconcile() {
         1,
         "the evicted file is read from the location"
     );
-}
-
-/// More rows than a write may leave for its index to finish in the background,
-/// so a load of them uploads its index before it commits.
-const INDEXED_LOAD_ROWS: i64 = 1_200_000;
-
-/// A load into a new table on `node` that has uploaded and cached its data
-/// files and is held before the commit that names them, by the upload of its
-/// index: the table and the running load.
-async fn load_held_before_its_commit(
-    node: &Node,
-    cache: &NodeCache,
-    data_url: &str,
-) -> (Arc<CayenneTableProvider>, tokio::task::JoinHandle<()>) {
-    let mut options = create_options("orders", data_url);
-    options.primary_key = vec!["id".to_string()];
-    options.on_conflict = Some(OnConflict::Upsert(ColumnReference::new(vec![
-        "id".to_string(),
-    ])));
-    let provider = node
-        .builder(data_url)
-        .with_secondary_indexes(vec![vec!["id".to_string()]])
-        .create(options)
-        .await
-        .expect("create the table");
-    let table = node.register("orders", provider);
-    node.requests.hold_index_puts.store(true, Ordering::SeqCst);
-    let loading = Arc::clone(&table);
-    let load = tokio::spawn(async move {
-        write(&loading, rows(1, INDEXED_LOAD_ROWS), InsertOp::Append).await;
-    });
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-    while node.requests.held_index_puts.load(Ordering::SeqCst) == 0 {
-        assert!(
-            !load.is_finished() && tokio::time::Instant::now() < deadline,
-            "the load uploads its index before it commits"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    cache.wait_idle().await;
-    assert!(
-        node.data_files(&table, data_url).await.is_empty(),
-        "no commit names the load's files yet"
-    );
-    assert!(cache.stats().resident_bytes > 0, "{:?}", cache.stats());
-    (table, load)
-}
-
-/// A round that runs between a load's last upload and its commit keeps the
-/// load's files, which no commit names yet, so the first query after the
-/// load finds them cached.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reconcile_before_a_load_commits_keeps_its_files() {
-    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let dir = TempDir::new().expect("cache dir");
-    let cache = open_cache(&dir, 256 << 20).await;
-    let node = Node::open(&objects, Access::Writer, Some(&cache)).await;
-    let data_url = node.data_url("orders");
-    let (table, load) = load_held_before_its_commit(&node, &cache, &data_url).await;
-
-    table.reconcile_disk_cache_now().await;
-    assert_eq!(
-        cache.stats().evicted_bytes_unreferenced,
-        0,
-        "the round evicts no file of the running load: {:?}",
-        cache.stats()
-    );
-
-    node.requests.hold_index_puts.store(false, Ordering::SeqCst);
-    load.await.expect("the load commits");
-    table.reconcile_disk_cache_now().await;
-    let files = node.data_files(&table, &data_url).await;
-    assert!(!files.is_empty(), "the load committed its files");
-    for (path, size) in &files {
-        assert!(
-            resident(&node, path, 0..*size).await,
-            "{path} is still cached after the load"
-        );
-    }
 }
 
 /// A partitioned table is one table whose files record their partition key,

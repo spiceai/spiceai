@@ -284,15 +284,18 @@ the store; readers never delete data files at all.
 
 What happens: each table periodically compares the warm tier with its committed
 state and evicts every held file its current snapshot does not name, except
-the files a write of this process has not committed yet.
+files a commit is about to make readable.
 
 The table reads its files from the object-native catalog
 (`cacheable_files`): live data files and deletion vectors. It adds the files
-its own writes still hold (`uncommitted_files.rs`): a load uploads its files
-well before the commit that names them, and evicting them then would leave the
-warm tier empty once the load commits. A failed write stops holding its files;
-a cancelled one can hold them until the process restarts, and its blocks then
-leave only when their space is needed. The crate's
+its own writes hold (`uncommitted_files.rs`) and those the catalog records for
+a snapshot that is not live yet, such as a compaction's output. Both were
+written through the warm tier before the commit that makes them readable, and
+evicting them would leave that commit's first queries to the object store. A
+write holds its files once all of them are uploaded, so a round that overlaps
+the end of its uploads can still evict some. A cancelled write or an interrupted
+commit can leave files kept with no commit to come; their blocks leave when
+their space is needed. The crate's
 `evict_unreferenced` takes the namespace, the dataset prefix and that keep
 set, walks only the objects under the prefix (resident or with reads in
 progress), and evicts the rest durably. Objects of other datasets are left
