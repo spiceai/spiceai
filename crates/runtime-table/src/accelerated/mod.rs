@@ -130,6 +130,17 @@ pub enum Error {
     #[snafu(display("{message}"))]
     RefreshNotApplied { message: String },
 
+    /// A full refresh found a source schema change the dataset's `on_schema_change`
+    /// policy evolves, and could not evolve the accelerated table to it.
+    #[snafu(display(
+        "Failed to evolve the accelerated table of dataset {dataset_name} to its source's new schema ({change}), so the refresh loaded nothing and the dataset keeps serving its previous rows. Restart Spice to evolve it when the dataset registers. Cause: {source}. See: https://spiceai.org/docs/features/data-acceleration"
+    ))]
+    SourceSchemaNotEvolved {
+        dataset_name: String,
+        change: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     /// `refresh_mode: snapshot`: no snapshot of the dataset is published at the location.
     #[snafu(display(
         "No snapshot of the dataset is published at '{location}'. Ensure the location is correct and that a dataset with `acceleration.snapshots` enabled has published one. See: https://spiceai.org/docs/features/data-acceleration/snapshots"
@@ -832,6 +843,9 @@ pub struct Builder {
     is_s3_express_acceleration: bool,
     /// The acceleration engine's own type rewrites, forwarded to the refresh sink.
     engine_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves.
+    source_schema_evolution: Option<refresh_task::SourceSchemaEvolution>,
     acceleration_layout: Option<runtime_acceleration::snapshot::AccelerationLayout>,
     cluster_role: Option<ClusterRole>,
     /// The acceleration is shared with other instances through one location;
@@ -906,6 +920,7 @@ impl Builder {
             acceleration_layout: None,
             is_s3_express_acceleration: false,
             engine_type_rewrites: &[],
+            source_schema_evolution: None,
             cluster_role: None,
             shared: None,
             accelerator_write_mutex: Arc::new(Mutex::new(())), // can be overridden
@@ -1305,6 +1320,16 @@ impl Builder {
         self
     }
 
+    /// Lets each full refresh read the source's schema again and take a change the
+    /// dataset's `on_schema_change` policy evolves, as a restart would.
+    pub fn source_schema_evolution(
+        &mut self,
+        evolution: refresh_task::SourceSchemaEvolution,
+    ) -> &mut Self {
+        self.source_schema_evolution = Some(evolution);
+        self
+    }
+
     /// Mutex to protect concurrent access to the accelerator during insert/update/delete/cache/snapshot operations
     /// Shared with `DataConnector`, `Refresher` and `CachingAccelerationScanExec`.
     pub fn accelerator_write_mutex(
@@ -1598,6 +1623,7 @@ impl Builder {
 
         refresher.with_s3_express_acceleration(self.is_s3_express_acceleration);
         refresher.with_engine_type_rewrites(self.engine_type_rewrites);
+        refresher.with_source_schema_evolution(self.source_schema_evolution);
         refresher.with_cdc_param_overrides(self.cdc_param_overrides);
         refresher.with_data_update_publisher(self.data_update_publisher);
 

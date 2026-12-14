@@ -21,6 +21,7 @@ use std::time::Duration;
 use crate::accelerated::partition_scope::{PartitionScope, scope_changes};
 use crate::accelerated::refresh::{self, RefreshOverrides};
 use crate::accelerated::refresh_completion::{RefreshCompletionOutcome, RefreshCompletionWaiter};
+use crate::accelerated::refresh_task::SourceSchemaEvolution;
 use crate::accelerated::refresh_task::changes::{CdcSchemaEvolution, install_cdc_schema_evolution};
 use crate::accelerated::refresh_task::probe_acceleration_contents;
 use crate::accelerated::snapshots::{SnapshotRefreshState, reload_on_snapshot_notifications};
@@ -47,6 +48,7 @@ use crate::dataaccelerator::{AcceleratorEngineRegistry, get_acceleration_layout}
 use crate::dataconnector::deferred::DeferredConnector;
 use crate::dataconnector::localpod::LOCALPOD_DATACONNECTOR;
 use crate::dataconnector::parameters::RuntimeConnectorContext;
+use crate::dataconnector::refresh_source::ConnectorRefreshSource;
 use crate::dataconnector::sink::SINK_DATACONNECTOR;
 use crate::dataconnector::sink::SinkConnector;
 use crate::dataconnector::{DataConnector, DataConnectorError};
@@ -4936,6 +4938,34 @@ impl DataFusion {
             // Hide the storage-only namespace column from query planning. Users
             // see the same columns they would have seen pre-isolation.
             accelerated_table_builder.user_facing_schema(Arc::clone(&refresh_schema));
+        }
+        // A full refresh re-reads every row, so under a policy that evolves the table in
+        // place it can take a source schema change as registration would, rather than
+        // reading through the provider built here until a restart. A dataset whose queries
+        // also write to its source, or read it when the acceleration has no rows, uses the
+        // provider built here for that, so it keeps the source schema it registered with
+        // until a restart.
+        if refresh_mode == RefreshMode::Full
+            && matches!(
+                dataset.on_schema_change,
+                OnSchemaChange::AppendNewColumns
+                    | OnSchemaChange::SyncAllColumns
+                    | OnSchemaChange::DropAndRecreate
+            )
+            && engine_supports_in_place_evolution(acceleration_settings.engine)
+            && !dataset.access().allows_write()
+            && !matches!(
+                acceleration_settings.on_zero_results,
+                ZeroResultsAction::UseSource
+            )
+        {
+            let dataset_arc = Arc::new(dataset.clone());
+            accelerated_table_builder.source_schema_evolution(SourceSchemaEvolution::new(
+                ConnectorRefreshSource::new_arc(Arc::clone(&source), Arc::clone(&dataset_arc)),
+                Arc::new(dataset.spec.clone()),
+                dataset_arc,
+                constraint_columns.clone(),
+            ));
         }
 
         let retention_builder = Retention::builder(dataset.name.to_string())
