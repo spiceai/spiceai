@@ -632,7 +632,10 @@ def cmd_prepare(args):
             # workflow runs finish with --prepared no.
             print(f"::warning::Could not clear the kept build output either ({e2}); building in the checkout", flush=True)
             mark_untrusted(args.root, "prepare")
-            unlink_checkout_target(os.path.abspath(args.checkout), paths(args.root)[1])
+            try:
+                unlink_checkout_target(os.path.abspath(args.checkout), paths(args.root)[1])
+            except OSError:
+                pass
             return 1
         return 0
 

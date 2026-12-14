@@ -3482,8 +3482,9 @@ cmd_remote() {
     page=$(gh run list --repo "$repo" --workflow signoff.yml --status "$st" --limit 100 \
       --json databaseId,status,displayTitle,headBranch,headSha,url) \
       && jq -e 'type == "array"' <<<"$page" >/dev/null 2>&1 \
-      || fail "could not list Remote Sign-off runs on ${repo}, so a run in flight cannot be ruled out — pass --replace only if a dispatch may cancel one"
-    listing=$(jq -c --argjson p "$page" '. + $p' <<<"$listing")
+      || fail "could not list Remote Sign-off runs on ${repo}, so a run in flight cannot be ruled out — try again, or dispatch by hand: gh workflow run signoff.yml -f branch=${branch}"
+    # On stdin, not as an argument: a page can outgrow one argument's limit.
+    listing=$(printf '%s\n%s\n' "$listing" "$page" | jq -c -s 'add')
   done
   active=$(jq -c --arg t "Remote Sign-off (${branch})" --argjson prs "$prs" \
     'unique_by(.databaseId) | [.[] | select(.displayTitle == $t or (.displayTitle as $d | $prs | any("Remote Sign-off (PR #\(.))" == $d)))]' <<<"$listing")
