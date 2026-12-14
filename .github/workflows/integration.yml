@@ -560,6 +560,17 @@ jobs:
           DATABRICKS_CLUSTER_WAIT_SECONDS: '720'
         run: bash .github/scripts/databricks_cluster.sh wait
 
+      # The s3, cayenne, results cache and pods watcher tests read the public bucket
+      # spiceai-demo-datasets. Nothing in this repository controls what that bucket serves, so
+      # the job fails here, before any test runs, unless every object under every pinned prefix is
+      # the one in .github/ci-cache/demo-datasets.json. There is no fallback. The tests read the
+      # bucket again afterwards, so this narrows the window for a changed object rather than
+      # closing it; the pins stay the one place to update (.github/ci-cache/README.md).
+      - name: Verify the demo datasets
+        if: needs.check_changes.outputs.relevant_changes == 'true'
+        timeout-minutes: 20
+        run: python3 .github/scripts/verify_demo_datasets.py verify
+
       - name: Run integration test
         if: needs.check_changes.outputs.relevant_changes == 'true'
         # 13.1 minutes at most across the three partitions (run 36019894787, part 2,

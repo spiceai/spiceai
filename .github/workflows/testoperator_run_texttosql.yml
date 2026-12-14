@@ -100,6 +100,16 @@ jobs:
           fi
           echo "Spicepod file found at ${{ github.event.inputs.spicepod_path }}"
 
+      # A Spicepod that reads the public bucket spiceai-demo-datasets (the TPC-H text-to-SQL
+      # benchmark does) runs only if the bucket serves the bytes pinned in
+      # .github/ci-cache/demo-datasets.json. There is no fallback. A Spicepod that reads
+      # nothing from the bucket passes this step untouched.
+      - name: Verify the demo datasets the spicepod reads
+        timeout-minutes: 20
+        env:
+          SPICEPOD_PATH: ${{ github.event.inputs.spicepod_path }}
+        run: python3 .github/scripts/verify_demo_datasets.py verify --spicepod "$SPICEPOD_PATH"
+
       - name: Get RustFS credentials
         id: rustfs
         uses: $/.github/actions/rustfs-credentials

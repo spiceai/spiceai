@@ -1,0 +1,134 @@
+{
+  "version": 1,
+  "bucket": "spiceai-demo-datasets",
+  "endpoint": "https://spiceai-demo-datasets.s3.amazonaws.com",
+  "datasets": {
+    "tpch/customer": {
+      "prefix": "tpch/customer/",
+      "expected_rows": 150000,
+      "expected_rows_source": "TPC-H specification, scale factor 1; also logged by spiced from this bucket on 2026-11-29 (before the deletion)",
+      "pin_source": "pre-deletion-copy",
+      "objects": [
+        {
+          "key": "tpch/customer/customer.parquet",
+          "size": 12320463,
+          "sha256": "dddda087210159b216253ce92a5bc3e9cf284d089232f7632a1cc7a1c5572eb7"
+        }
+      ],
+      "pinned_rows": 150000,
+      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+    },
+    "tpch/lineitem": {
+      "prefix": "tpch/lineitem/",
+      "expected_rows": 6001215,
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "pre-deletion-copy",
+      "objects": [
+        {
+          "key": "tpch/lineitem/lineitem.parquet",
+          "size": 206380757,
+          "sha256": "f5a2f05648fe7f76e0b19e9ea40139744c29d9a1251d7b570badb8e0653cb57a"
+        }
+      ],
+      "pinned_rows": 6001215,
+      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+    },
+    "tpch/nation": {
+      "prefix": "tpch/nation/",
+      "expected_rows": 25,
+      "expected_rows_source": "TPC-H specification, scale factor 1; also logged by spiced from this bucket on 2026-11-29 (before the deletion)",
+      "pin_source": "pre-deletion-copy",
+      "objects": [
+        {
+          "key": "tpch/nation/nation.parquet",
+          "size": 2438,
+          "sha256": "02874a9221e36b000cb896da59cdb0b48a83491be2a32b3a2d7246b06570dbf0"
+        }
+      ],
+      "pinned_rows": 25,
+      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+    },
+    "tpch/orders": {
+      "prefix": "tpch/orders/",
+      "expected_rows": 1500000,
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "pre-deletion-copy",
+      "objects": [
+        {
+          "key": "tpch/orders/orders.parquet",
+          "size": 56105262,
+          "sha256": "f189bff53a825dcc7764c9eda991e99c9ab13a783ae440be1545931f3a2870e9"
+        }
+      ],
+      "pinned_rows": 1500000,
+      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+    },
+    "tpch/part": {
+      "prefix": "tpch/part/",
+      "expected_rows": 200000,
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "pre-deletion-copy",
+      "objects": [
+        {
+          "key": "tpch/part/part.parquet",
+          "size": 6330126,
+          "sha256": "abece7d7a07dfdc99c83417cb73d7db9f1326a53d8ce24c6be2ee2827eba070a"
+        }
+      ],
+      "pinned_rows": 200000,
+      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+    },
+    "tpch/partsupp": {
+      "prefix": "tpch/partsupp/",
+      "expected_rows": 800000,
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "pre-deletion-copy",
+      "objects": [
+        {
+          "key": "tpch/partsupp/partsupp.parquet",
+          "size": 42383340,
+          "sha256": "da692b158c5d404a5e48fa323e4dbbe865d80cc93ac2c2a84d6edfb9a6ad2535"
+        }
+      ],
+      "pinned_rows": 800000,
+      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+    },
+    "tpch/region": {
+      "prefix": "tpch/region/",
+      "expected_rows": 5,
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "pre-deletion-copy",
+      "objects": [
+        {
+          "key": "tpch/region/region.parquet",
+          "size": 1058,
+          "sha256": "8da7683d576b0a4433b0ff89cf5d4d516bc6f2f7d1687896896dfa42f5aa4b2c"
+        }
+      ],
+      "pinned_rows": 5,
+      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+    },
+    "tpch/supplier": {
+      "prefix": "tpch/supplier/",
+      "expected_rows": 10000,
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "pre-deletion-copy",
+      "objects": [
+        {
+          "key": "tpch/supplier/supplier.parquet",
+          "size": 790312,
+          "sha256": "151346f9c51c87eb53d270d7eb3bb19d0b9597e61ca4c6f1fb625219af1bc550"
+        }
+      ],
+      "pinned_rows": 10000,
+      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+    },
+    "taxi_trips/2024": {
+      "prefix": "taxi_trips/2024/",
+      "expected_rows": null,
+      "expected_rows_source": "none: no copy or record from before the deletion has been found",
+      "pin_source": "unpinned",
+      "objects": []
+    }
+  }
+}
