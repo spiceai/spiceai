@@ -100,8 +100,8 @@ jobs:
           fi
           echo "Spicepod file found at ${{ github.event.inputs.spicepod_path }}"
 
-      # A Spicepod that reads the public bucket spiceai-demo-datasets (the TPC-H text-to-SQL
-      # benchmark does) runs only if the bucket serves the bytes pinned in
+      # A Spicepod that reads the pinned prefixes of the public demo datasets bucket (the TPC-H
+      # text-to-SQL benchmark does) runs only if the bucket serves the bytes pinned in
       # .github/ci-cache/demo-datasets.json. There is no fallback. A Spicepod that reads
       # nothing from the bucket passes this step untouched.
       - name: Verify the demo datasets the spicepod reads

@@ -132,8 +132,9 @@ jobs:
       - name: Check the CI cache pins
         run: python .github/scripts/check_ci_cache_pins.py
 
-      # Every reference to the demo bucket must be covered by a pinned dataset, or
-      # CI would load it unverified; see .github/ci-cache/README.md.
+      # Every reference under the demo bucket's pinned prefixes must be covered by a
+      # pinned dataset, or CI would load it unverified, and nothing may name a retired
+      # (permanently empty) bucket; see .github/ci-cache/README.md.
       - name: Check the demo dataset pins
         run: python .github/scripts/verify_demo_datasets.py lint
 

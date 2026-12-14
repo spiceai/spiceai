@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # Copyright 2024-2026 The Spice.ai OSS Authors
 #
-# Fail CI closed on the test datasets it loads from the public bucket spiceai-demo-datasets.
+# Fail CI closed on the test datasets it loads from the public demo datasets bucket.
 #
 # The bucket is public and nothing in this repository controls what it serves. Tests that
-# read it with s3://spiceai-demo-datasets/... would trust whatever answers under that name.
-# This script checks the bucket against .github/ci-cache/demo-datasets.json, the one place
-# the expected objects are pinned (key, size, SHA-256), and fails the job on any difference:
+# read it with s3://<bucket>/... would trust whatever answers under that name. This script
+# checks the bucket against .github/ci-cache/demo-datasets.json, the one place the expected
+# objects are pinned (key, size, SHA-256), and fails the job on any difference:
 # a missing, extra, resized or modified object, an unpinned dataset, or a bucket that cannot
 # be listed. It has no fallback: it never substitutes a cached or older copy.
 #
@@ -14,14 +14,14 @@
 #       List and download every object of the named datasets (all by default; --spicepod names
 #       the datasets a spicepod reads) and compare with the manifest. Exit 1 on any mismatch.
 #   verify_demo_datasets.py lint
-#       Offline. Check the manifest is well formed and that every s3://spiceai-demo-datasets/
-#       reference in the repository is covered by a pinned dataset.
-#   verify_demo_datasets.py pin --accept-source --pin-source SOURCE [--dataset tpch/nation ...]
-#                               [--suffix .parquet] [--note TEXT]
+#       Offline. Check the manifest is well formed, that every reference in the repository to
+#       a path under one of the manifest's scope prefixes is covered by a pinned dataset, and
+#       that nothing names a retired bucket (one that is permanently empty).
+#   verify_demo_datasets.py pin --accept-source [--dataset tpch/nation ...] [--suffix .parquet]
+#                               [--note TEXT]
 #       Rewrite the pins from what the endpoint serves now (DEMO_DATASETS_ENDPOINT, else the
-#       manifest's). SOURCE records how far that source is trusted (see
-#       .github/ci-cache/README.md). Refuses to pin a dataset whose Parquet row count differs
-#       from the independently sourced expected_rows.
+#       manifest's). Refuses to pin a dataset whose Parquet row count differs from the
+#       independently sourced expected_rows.
 #
 # DEMO_DATASETS_ENDPOINT overrides the manifest's endpoint (the script's own tests use it).
 
@@ -48,9 +48,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / ".github" / "ci-cache" / "demo-datasets.json"
 SHA256 = re.compile(r"[0-9a-f]{64}")
-PIN_SOURCES = {"trusted", "pre-deletion-copy", "restored-bucket", "unpinned"}
-# Pins that were taken from a copy that is not confirmed to hold the original bytes.
-UNCONFIRMED = {"pre-deletion-copy", "restored-bucket"}
+# authoritative: taken from the manifest's bucket, where the demo datasets live.
+PIN_SOURCES = {"authoritative", "unpinned"}
+BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 TRANSIENT_STATUS = {408, 429, 500, 502, 503, 504}
 ATTEMPTS = 3
 CHUNK = 1 << 20
@@ -82,8 +82,17 @@ def lint_manifest(manifest: dict) -> list[str]:
     errors = []
     if manifest.get("version") != 1:
         errors.append("version must be 1.")
-    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", manifest.get("bucket", "")):
+    if not BUCKET_NAME.fullmatch(str(manifest.get("bucket", ""))):
         errors.append("bucket is not a bucket name.")
+    retired = manifest.get("retired_buckets", [])
+    if not isinstance(retired, list) or not all(BUCKET_NAME.fullmatch(str(b)) for b in retired):
+        errors.append("retired_buckets must be a list of bucket names.")
+    elif manifest.get("bucket") in retired:
+        errors.append("bucket is also listed in retired_buckets.")
+    scope = manifest.get("scope")
+    if not isinstance(scope, list) or not scope or not all(isinstance(p, str) and p.endswith("/") and p != "/" for p in scope):
+        errors.append("scope must list at least one prefix ending in '/'.")
+        scope = []
     if not str(manifest.get("endpoint", "")).startswith("https://"):
         errors.append("endpoint must be an https:// URL.")
     datasets = manifest.get("datasets")
@@ -95,6 +104,8 @@ def lint_manifest(manifest: dict) -> list[str]:
         prefix = dataset.get("prefix", "")
         if prefix != name + "/":
             errors.append(f"{where}.prefix must be '{name}/', got '{prefix}'.")
+        if scope and not any(prefix.startswith(p) for p in scope):
+            errors.append(f"{where} is outside every scope prefix, so lint would not hold references to it.")
         if dataset.get("pin_source") not in PIN_SOURCES:
             errors.append(f"{where}.pin_source must be one of {', '.join(sorted(PIN_SOURCES))}.")
         rows = dataset.get("expected_rows")
@@ -128,6 +139,28 @@ def reference_pattern(manifest: dict) -> re.Pattern:
     )
 
 
+def retired_pattern(manifest: dict) -> re.Pattern | None:
+    """Any mention of a retired bucket's name, as a URL host, URL path or plain text."""
+    retired = manifest.get("retired_buckets", [])
+    if not retired:
+        return None
+    names = "|".join(re.escape(b) for b in retired)
+    return re.compile(rf"(?<![A-Za-z0-9.-])(?:{names})(?![A-Za-z0-9-])")
+
+
+def in_scope(manifest: dict, path: str) -> bool:
+    """Whether a path under the bucket falls under a prefix the manifest is responsible for.
+
+    A format string counts when its fixed part could reach a scope prefix (tpch/{name}/ does,
+    and so does one with no fixed part at all): lint cannot tell what it reads, so it must
+    resolve to pinned datasets or fail.
+    """
+    if "{" in path:
+        fixed = path.split("{", 1)[0]
+        return any(p.startswith(fixed) or fixed.startswith(p) for p in manifest["scope"])
+    return any((path + "/").startswith(p) for p in manifest["scope"])
+
+
 def resolve_reference(manifest: dict, path: str) -> list[str]:
     """The datasets a path under the bucket reads, or [] when no pinned dataset covers it."""
     datasets = manifest["datasets"]
@@ -135,7 +168,8 @@ def resolve_reference(manifest: dict, path: str) -> list[str]:
         # A format string such as tpch/{name}/: every dataset below the fixed part.
         fixed = path.split("{", 1)[0]
         return [n for n, d in datasets.items() if d["prefix"].startswith(fixed)] if fixed else []
-    return [n for n, d in datasets.items() if path.startswith(d["prefix"])]
+    # tpch/nation, tpch/nation/ and tpch/nation/nation.parquet all read the dataset tpch/nation.
+    return [n for n, d in datasets.items() if (path + "/").startswith(d["prefix"])]
 
 
 def tracked_files() -> list[Path]:
@@ -147,6 +181,7 @@ def tracked_files() -> list[Path]:
 
 def lint_references(manifest: dict) -> list[str]:
     errors = []
+    retired = retired_pattern(manifest)
     for path in tracked_files():
         rel = path.relative_to(ROOT).as_posix()
         # Release notes record what shipped; they are not read by a test.
@@ -156,8 +191,15 @@ def lint_references(manifest: dict) -> list[str]:
             text = path.read_text()
         except (OSError, UnicodeDecodeError):
             continue
+        for match in retired.finditer(text) if retired else ():
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line} names {match.group(0)}, a retired bucket that is permanently empty. "
+                f"Read s3://{manifest['bucket']}/ instead, through a dataset pinned in "
+                ".github/ci-cache/demo-datasets.json."
+            )
         for match in reference_pattern(manifest).finditer(text):
-            if not resolve_reference(manifest, match.group(1)):
+            if in_scope(manifest, match.group(1)) and not resolve_reference(manifest, match.group(1)):
                 line = text.count("\n", 0, match.start()) + 1
                 errors.append(
                     f"{rel}:{line} reads {match.group(0)}, which no dataset "
@@ -175,6 +217,9 @@ def spicepod_datasets(manifest: dict, spicepod: Path) -> list[str]:
     # failed job and a look, a miss reads the bucket unverified.
     if re.search(r"""(?<![\w-])["']?(?:ref|dependencies)["']?\s*:""", text):
         raise Failure(f"{spicepod} uses ref or dependencies, which this check cannot follow to the datasets they add.")
+    retired = retired_pattern(manifest)
+    if retired and (match := retired.search(text)):
+        raise Failure(f"{spicepod} names {match.group(0)}, a retired bucket that is permanently empty.")
     pattern = reference_pattern(manifest)
     found_urls = len(pattern.findall(text))
     if text.count(manifest["bucket"]) > found_urls:
@@ -184,6 +229,9 @@ def spicepod_datasets(manifest: dict, spicepod: Path) -> list[str]:
         )
     names = []
     for match in pattern.finditer(text):
+        if not in_scope(manifest, match.group(1)):
+            print(f"{spicepod} reads {match.group(0)}, outside the pinned prefixes ({', '.join(manifest['scope'])}); not verified.")
+            continue
         found = resolve_reference(manifest, match.group(1))
         if not found:
             raise Failure(
@@ -260,7 +308,7 @@ def verify_dataset(base: str, name: str, dataset: dict) -> list[str]:
     if dataset["pin_source"] == "unpinned" or not pinned:
         return [
             f"{name} is not pinned in {MANIFEST.relative_to(ROOT)}, so its content cannot be verified. "
-            "Pin it from a trusted copy of the bucket (see .github/ci-cache/README.md)."
+            "Pin it with the pin command (see .github/ci-cache/README.md)."
         ]
     try:
         listed = list_objects(base, dataset["prefix"])
@@ -334,12 +382,6 @@ def command_verify(args) -> int:
     for name in names:
         found = verify_dataset(base, name, manifest["datasets"][name])
         errors += found
-        if manifest["datasets"][name]["pin_source"] in UNCONFIRMED:
-            print(
-                f"::warning::{name} is pinned from '{manifest['datasets'][name]['pin_source']}', which is not "
-                "confirmed to hold the original bytes; see .github/ci-cache/README.md.",
-                flush=True,
-            )
         total = sum(o["size"] for o in manifest["datasets"][name].get("objects", []))
         print(f"{name}: {'FAILED' if found else 'verified'} ({total} bytes pinned)", flush=True)
     for error in errors:
@@ -363,7 +405,10 @@ def command_lint(args) -> int:
     for error in errors:
         fail(error)
     if not errors:
-        print("demo-datasets.json is well formed and covers every s3://spiceai-demo-datasets/ reference.")
+        print(
+            f"demo-datasets.json is well formed, every reference under {', '.join(manifest['scope'])} in "
+            f"s3://{manifest['bucket']} is pinned, and nothing names a retired bucket."
+        )
     return 1 if errors else 0
 
 
@@ -449,12 +494,8 @@ def command_pin(args) -> int:
     if not args.accept_source:
         fail(
             "Refusing to pin: this rewrites the manifest from whatever the endpoint serves now. Pass "
-            "--accept-source once you have decided that source may be pinned, and --pin-source to say how "
-            "far it is trusted."
+            "--accept-source once you have decided that what it serves is what the tests should read."
         )
-        return 2
-    if args.pin_source not in PIN_SOURCES - {"unpinned"}:
-        fail(f"--pin-source must be one of {', '.join(sorted(PIN_SOURCES - {'unpinned'}))}.")
         return 2
     manifest = load_manifest(MANIFEST)
     base = endpoint(manifest).rstrip("/")
@@ -481,7 +522,7 @@ def command_pin(args) -> int:
             )
             return 1
         dataset["objects"] = objects
-        dataset["pin_source"] = args.pin_source
+        dataset["pin_source"] = "authoritative"
         dataset["pinned_rows"] = rows
         if args.note:
             dataset["pin_note"] = args.note
@@ -500,7 +541,6 @@ def main() -> int:
             p.add_argument("--spicepod", action="append", default=[], metavar="FILE")
         else:
             p.add_argument("--accept-source", action="store_true")
-            p.add_argument("--pin-source", default="restored-bucket", metavar="|".join(sorted(PIN_SOURCES - {"unpinned"})))
             p.add_argument("--suffix", default="", help="pin only objects whose key ends with this, such as .parquet")
             p.add_argument("--note", default="", help="where the pin came from, recorded as pin_note")
     sub.add_parser("lint")

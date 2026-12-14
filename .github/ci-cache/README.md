@@ -87,50 +87,60 @@ prints. Drop toolchains nothing uses any more.
 
 ## Demo datasets (`demo-datasets.json`)
 
-Tests read the public bucket `spiceai-demo-datasets` (TPC-H `tpch/<table>/` and
-`taxi_trips/2024/`). Nothing in this repository controls what that bucket serves, so CI
-checks it against `demo-datasets.json` before any test reads it, and fails the job when
-anything differs. This is separate from the cache above: nothing here falls back to a cached
-or older copy.
+Tests read TPC-H (`tpch/<table>/`) and taxi trips (`taxi_trips/`) from the public demo
+datasets bucket named in `demo-datasets.json`. Nothing in this repository controls what that
+bucket serves, so CI checks it against `demo-datasets.json` before any test reads it, and
+fails the job when anything differs. This is separate from the cache above: nothing here
+falls back to a cached or older copy.
 
-`demo-datasets.json` is the one place the pins live (and the one place to change if the
-tests move to another bucket: `bucket`, `endpoint` and the datasets). Per dataset it holds:
+`demo-datasets.json` is the one place the pins live, and the one place to change if the
+tests move to another bucket. At the top level:
+
+- **`bucket`** and **`endpoint`**: where the demo datasets live.
+- **`retired_buckets`**: buckets the datasets used to live in and that are now permanently
+  empty. `lint` fails on any mention of one, in any form (`s3://`, `s3a://`, an https host
+  or path, or plain text), outside `docs/release_notes/`, which records what shipped.
+- **`scope`**: the prefixes of `bucket` this manifest is responsible for. `lint` fails a
+  reference under one of them that no pinned dataset covers. References to other prefixes
+  of the bucket are not checked here.
+
+Per dataset:
 
 - **`objects`**: every object under the prefix, with `key`, `size` and `sha256`. The
   verifier lists the prefix and fails on a missing, extra or resized object, then downloads
   each object and fails on a size or SHA-256 difference. An extra object matters because a
   dataset reads the whole prefix. Zero-byte folder placeholders are ignored.
-- **`pin_source`**: how far the pin is trusted.
-  - `trusted`: taken from a copy confirmed to hold the original bytes.
-  - `pre-deletion-copy`: taken from a copy made before the bucket's deletion on 2026-12-14.
-    Its row counts match `expected_rows`, but nothing proves it is byte-identical to the
-    original. `verify` warns on every run until someone confirms it.
-  - `restored-bucket`: taken from the re-created bucket. Same warning.
-  - `unpinned`: no pin yet. `verify` fails it, so a dataset cannot be read before it is pinned.
+- **`pin_source`**: `authoritative` (taken from `bucket`) or `unpinned` (no pin yet:
+  `verify` fails it, so a dataset cannot be read before it is pinned).
 - **`expected_rows`** and **`expected_rows_source`**: the Parquet row count from a source
-  other than the bucket. `pin` refuses to write pins whose files hold a different count.
-- **`pin_note`**: where the pin came from, written by `pin --note`.
+  other than the bucket, when there is one. `pin` refuses to write pins whose files hold a
+  different count.
+- **`pinned_rows`** and **`pin_note`**: what `pin` found, and where the pin came from.
+
+The TPC-H prefixes also serve a `.csv` beside each `.parquet`. Only the `.parquet` objects are
+pinned (`pin --suffix .parquet`), so `verify` fails on the `.csv` as an extra object. Pinning
+the `.csv` too (`pin` without `--suffix`) makes it pass.
 
 `.github/scripts/verify_demo_datasets.py` has three commands:
 
 ```sh
 # CI: list and download the datasets (all by default) and compare them with the pins.
 python3 .github/scripts/verify_demo_datasets.py verify [--dataset tpch/nation] [--spicepod spicepod.yaml]
-# CI (workflow_yaml_check.yml): offline. The manifest is well formed, and every reference to
-# the bucket in the repository is covered by a pinned dataset.
+# CI (workflow_yaml_check.yml): offline. The manifest is well formed, every reference under a
+# scope prefix is covered by a pinned dataset, and nothing names a retired bucket.
 python3 .github/scripts/verify_demo_datasets.py lint
 # By hand: pin what an endpoint serves now. DEMO_DATASETS_ENDPOINT picks the endpoint
 # (default: the manifest's).
-python3 .github/scripts/verify_demo_datasets.py pin --accept-source --pin-source trusted \
+python3 .github/scripts/verify_demo_datasets.py pin --accept-source \
   [--dataset tpch/nation] [--suffix .parquet] [--note "where this came from"]
 ```
 
 `verify` runs, before the tests read the bucket, in `integration.yml` (all datasets),
-`integration_models.yml` (`taxi_trips/2024`), the model jobs of `e2e_test_ci.yml` (what the
+`integration_models.yml` (`taxi_trips`), the model jobs of `e2e_test_ci.yml` (what the
 Spicepod reads) and `testoperator_run_texttosql.yml` (what the Spicepod reads). The tests
 read the bucket again afterwards, so the check narrows the window for a changed object rather
 than closing it.
 
-Adding a dataset or a new prefix: run `pin`, check the result against a copy you trust, and
-set `pin_source` to `trusted` once you have. `lint` fails any reference that no pinned
+Adding a dataset or a new prefix: add it under a `scope` prefix (or add the prefix to
+`scope`), run `pin`, and check the result. `lint` fails any reference in scope that no pinned
 dataset covers.

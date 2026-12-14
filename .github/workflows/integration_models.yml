@@ -174,7 +174,7 @@ jobs:
           path: ${{ runner.temp }}/spiceio*.log
           if-no-files-found: ignore
 
-  # The OpenAI and Hugging Face tests load taxi_trips from the public bucket spiceai-demo-datasets,
+  # The OpenAI and Hugging Face tests load taxi_trips from the public demo datasets bucket,
   # which nothing in this repository controls. This job fails, and the two test jobs that need it
   # are skipped, unless the bucket serves exactly the bytes pinned in
   # .github/ci-cache/demo-datasets.json. There is no fallback. It is a job of its own, not a step,
@@ -193,7 +193,7 @@ jobs:
           fetch-depth: 1
 
       - name: Verify the demo datasets
-        run: python3 .github/scripts/verify_demo_datasets.py verify --dataset taxi_trips/2024
+        run: python3 .github/scripts/verify_demo_datasets.py verify --dataset taxi_trips
 
   test-models:
     name: Test Models & AI

@@ -96,7 +96,7 @@ class VerifyDemoDatasetsTest(unittest.TestCase):
             "tpch/nation/part-0.parquet": parquet(10),
             "tpch/nation/part-1.parquet": parquet(15),
             "tpch/nation/part-2.parquet": parquet(3),
-            "taxi_trips/2024/a.parquet": parquet(7),
+            "taxi_trips/a.parquet": parquet(7),
         }
         Bucket.objects = dict(self.good)
         Bucket.cut = set()
@@ -106,11 +106,13 @@ class VerifyDemoDatasetsTest(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.manifest = {
             "version": 1,
-            "bucket": "spiceai-demo-datasets",
-            "endpoint": "https://spiceai-demo-datasets.s3.amazonaws.com",
+            "bucket": "demo-bucket",
+            "endpoint": "https://demo-bucket.s3.amazonaws.com",
+            "retired_buckets": ["spiceai-demo-datasets"],
+            "scope": ["taxi_trips/", "tpch/"],
             "datasets": {
-                "tpch/nation": self.dataset("tpch/nation", 28, "trusted"),
-                "taxi_trips/2024": self.dataset("taxi_trips/2024", None, "trusted"),
+                "tpch/nation": self.dataset("tpch/nation", 28, "authoritative"),
+                "taxi_trips": self.dataset("taxi_trips", None, "authoritative"),
             },
         }
         self.write_manifest()
@@ -180,9 +182,9 @@ class VerifyDemoDatasetsTest(unittest.TestCase):
 
     def test_missing_bucket_fails_and_does_not_pass(self):
         Bucket.objects = {}
-        result = self.run_script("verify", "--dataset", "taxi_trips/2024")
+        result = self.run_script("verify", "--dataset", "taxi_trips")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("pinned object taxi_trips/2024/a.parquet is missing", result.stdout)
+        self.assertIn("pinned object taxi_trips/a.parquet is missing", result.stdout)
 
     def test_unpinned_dataset_fails_closed(self):
         self.manifest["datasets"]["tpch/nation"].update(pin_source="unpinned", objects=[])
@@ -193,16 +195,16 @@ class VerifyDemoDatasetsTest(unittest.TestCase):
 
     def test_only_the_named_datasets_are_checked(self):
         Bucket.objects["tpch/nation/part-0.parquet"] = b"tampered"
-        result = self.run_script("verify", "--dataset", "taxi_trips/2024")
+        result = self.run_script("verify", "--dataset", "taxi_trips")
         self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_spicepod_selects_the_datasets_it_reads(self):
         Bucket.objects["tpch/nation/part-0.parquet"] = b"tampered"
-        pod = "datasets:\n  - from: s3://spiceai-demo-datasets/taxi_trips/2024/\n"
+        pod = "datasets:\n  - from: s3://demo-bucket/taxi_trips/\n"
         (self.tmp / "pod.yaml").write_text(pod)
         result = self.run_script("verify", "--spicepod", str(self.tmp / "pod.yaml"))
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("taxi_trips/2024: verified", result.stdout)
+        self.assertIn("taxi_trips: verified", result.stdout)
         self.assertNotIn("tpch/nation", result.stdout)
 
     def test_spicepod_reading_nothing_from_the_bucket_verifies_nothing(self):
@@ -214,14 +216,14 @@ class VerifyDemoDatasetsTest(unittest.TestCase):
 
     def test_spicepod_reading_the_bucket_by_https_resolves_to_its_dataset(self):
         Bucket.objects["tpch/nation/part-0.parquet"] = b"tampered"
-        pod = "from: https://spiceai-demo-datasets.s3.us-west-2.amazonaws.com/tpch/nation/\n"
+        pod = "from: https://demo-bucket.s3.us-west-2.amazonaws.com/tpch/nation/\n"
         (self.tmp / "pod.yaml").write_text(pod)
         result = self.run_script("verify", "--spicepod", str(self.tmp / "pod.yaml"))
         self.assertEqual(result.returncode, 1)
         self.assertIn("tpch/nation: FAILED", result.stdout)
 
     def test_spicepod_naming_the_bucket_in_an_unreadable_form_fails(self):
-        (self.tmp / "pod.yaml").write_text("from: s3://spiceai-demo-datasets\n")
+        (self.tmp / "pod.yaml").write_text("from: s3://demo-bucket\n")
         result = self.run_script("verify", "--spicepod", str(self.tmp / "pod.yaml"))
         self.assertEqual(result.returncode, 1)
         self.assertIn("in a form this check cannot resolve", result.stdout)
@@ -240,26 +242,26 @@ class VerifyDemoDatasetsTest(unittest.TestCase):
             self.assertIn("uses ref or dependencies", result.stdout)
 
     def test_lint_covers_https_references(self):
-        files = {"crates/t.rs": "\"https://spiceai-demo-datasets.s3.amazonaws.com/tpch/orders/\" \"https://s3.us-west-2.amazonaws.com/spiceai-demo-datasets/tpch/nation/\""}
+        files = {"crates/t.rs": "\"https://demo-bucket.s3.amazonaws.com/tpch/orders/\" \"https://s3.us-west-2.amazonaws.com/demo-bucket/tpch/nation/\""}
         result = self.run_script("lint", files=files)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("reads https://spiceai-demo-datasets.s3.amazonaws.com/tpch/orders/", result.stdout)
+        self.assertIn("reads https://demo-bucket.s3.amazonaws.com/tpch/orders/", result.stdout)
         self.assertNotIn("tpch/nation", result.stdout)
 
     def test_spicepod_reading_an_unpinned_path_fails(self):
-        (self.tmp / "pod.yaml").write_text("from: s3://spiceai-demo-datasets/tpch/orders/\n")
+        (self.tmp / "pod.yaml").write_text("from: s3://demo-bucket/tpch/orders/\n")
         result = self.run_script("verify", "--spicepod", str(self.tmp / "pod.yaml"))
         self.assertEqual(result.returncode, 1)
         self.assertIn("which no dataset", result.stdout)
 
     def test_lint_fails_on_an_uncovered_reference_and_names_the_line(self):
-        files = {"crates/t.rs": "let a = 1;\nlet b = \"s3://spiceai-demo-datasets/tpch/orders/\";\n"}
+        files = {"crates/t.rs": "let a = 1;\nlet b = \"s3://demo-bucket/tpch/orders/\";\n"}
         result = self.run_script("lint", files=files)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("crates/t.rs:2 reads s3://spiceai-demo-datasets/tpch/orders/", result.stdout)
+        self.assertIn("crates/t.rs:2 reads s3://demo-bucket/tpch/orders/", result.stdout)
 
     def test_lint_accepts_covered_and_formatted_references(self):
-        files = {"crates/t.rs": "\"s3://spiceai-demo-datasets/tpch/nation/\" format!(\"s3://spiceai-demo-datasets/tpch/{name}/\")"}
+        files = {"crates/t.rs": "\"s3://demo-bucket/tpch/nation/\" format!(\"s3://demo-bucket/tpch/{name}/\") \"s3://demo-bucket/tpch/nation\" \"s3://demo-bucket/tpch/nation/part-0.parquet\""}
         result = self.run_script("lint", files=files)
         self.assertEqual(result.returncode, 0, result.stdout)
 
@@ -270,7 +272,7 @@ class VerifyDemoDatasetsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("not a lowercase hex SHA-256", result.stdout)
 
-    def test_pin_refuses_without_the_trusted_source_flag(self):
+    def test_pin_refuses_without_the_accept_source_flag(self):
         result = self.run_script("pin")
         self.assertEqual(result.returncode, 2)
         self.assertIn("Refusing to pin", result.stdout)
@@ -288,7 +290,7 @@ class VerifyDemoDatasetsTest(unittest.TestCase):
         pinned = self.run_script("pin", "--dataset", "tpch/nation", "--accept-source")
         self.assertEqual(pinned.returncode, 0, pinned.stdout + pinned.stderr)
         written = json.loads((self.tmp / ".github/ci-cache/demo-datasets.json").read_text())
-        self.assertEqual(written["datasets"]["tpch/nation"]["pin_source"], "restored-bucket")
+        self.assertEqual(written["datasets"]["tpch/nation"]["pin_source"], "authoritative")
         self.assertEqual(written["datasets"]["tpch/nation"]["pinned_rows"], 28)
         self.assertEqual(self.run_script("verify", "--dataset", "tpch/nation").returncode, 0)
 
@@ -297,12 +299,55 @@ class VerifyDemoDatasetsTest(unittest.TestCase):
         result = self.run_script("verify", "--dataset", "tpch/nation")
         self.assertEqual(result.returncode, 0, result.stdout)
 
-    def test_unconfirmed_pins_are_flagged_in_the_log(self):
-        self.manifest["datasets"]["tpch/nation"]["pin_source"] = "pre-deletion-copy"
-        self.write_manifest()
-        result = self.run_script("verify", "--dataset", "tpch/nation")
+    def test_verify_prints_no_warning(self):
+        result = self.run_script("verify")
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("::warning::tpch/nation is pinned from 'pre-deletion-copy'", result.stdout)
+        self.assertNotIn("::warning::", result.stdout)
+
+    def test_lint_fails_on_any_mention_of_a_retired_bucket(self):
+        files = {
+            "crates/t.rs": "let a = 1;\nlet b = \"s3://spiceai-demo-datasets/tpch/nation/\";\n",
+            "test/pod.yaml": "from: https://spiceai-demo-datasets.s3.amazonaws.com/taxi_trips/2024/\n",
+            "README.md": "The data used to live in spiceai-demo-datasets.\n",
+        }
+        result = self.run_script("lint", files=files)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("crates/t.rs:2 names spiceai-demo-datasets, a retired bucket that is permanently empty", result.stdout)
+        self.assertIn("test/pod.yaml:1 names spiceai-demo-datasets", result.stdout)
+        self.assertIn("README.md:1 names spiceai-demo-datasets", result.stdout)
+        self.assertNotIn("well formed", result.stdout)
+
+    def test_lint_retired_bucket_check_ignores_longer_names_and_release_notes(self):
+        files = {
+            "crates/t.rs": "\"s3://spiceai-demo-datasets-v2/x/\" \"s3://my.spiceai-demo-datasets/x/\"",
+            "docs/release_notes/v1.md": "from: s3://spiceai-demo-datasets/taxi_trips/2024/\n",
+        }
+        result = self.run_script("lint", files=files)
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_spicepod_naming_a_retired_bucket_fails(self):
+        (self.tmp / "pod.yaml").write_text("from: s3://spiceai-demo-datasets/tpch/nation/\n")
+        result = self.run_script("verify", "--spicepod", str(self.tmp / "pod.yaml"))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("a retired bucket that is permanently empty", result.stdout)
+
+    def test_references_outside_the_scope_are_not_checked(self):
+        files = {"crates/t.rs": "\"s3://demo-bucket/clickbench/hits.parquet\" \"s3://demo-bucket/taxi_trips_2024_partitioned/\""}
+        self.assertEqual(self.run_script("lint", files=files).returncode, 0)
+        Bucket.objects = {}
+        (self.tmp / "pod.yaml").write_text("from: s3://demo-bucket/clickbench/hits.parquet\n")
+        result = self.run_script("verify", "--spicepod", str(self.tmp / "pod.yaml"))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("outside the pinned prefixes (taxi_trips/, tpch/); not verified", result.stdout)
+
+    def test_lint_rejects_a_retired_bucket_that_is_the_manifest_bucket_or_a_dataset_out_of_scope(self):
+        self.manifest["retired_buckets"].append("demo-bucket")
+        self.manifest["scope"] = ["tpch/"]
+        self.write_manifest()
+        result = self.run_script("lint")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("bucket is also listed in retired_buckets", result.stdout)
+        self.assertIn("datasets.taxi_trips is outside every scope prefix", result.stdout)
 
     def test_pin_takes_only_the_suffix_and_records_where_it_came_from(self):
         self.manifest["datasets"]["tpch/nation"].update(pin_source="unpinned", objects=[])
@@ -310,11 +355,11 @@ class VerifyDemoDatasetsTest(unittest.TestCase):
         Bucket.objects["tpch/nation/part-0.csv"] = b"1,2,3"
         pinned = self.run_script(
             "pin", "--dataset", "tpch/nation", "--accept-source", "--suffix", ".parquet",
-            "--pin-source", "pre-deletion-copy", "--note", "copy dated 2026-11-20",
+            "--note", "copy dated 2026-11-20",
         )
         self.assertEqual(pinned.returncode, 0, pinned.stdout + pinned.stderr)
         written = json.loads((self.tmp / ".github/ci-cache/demo-datasets.json").read_text())["datasets"]["tpch/nation"]
-        self.assertEqual(written["pin_source"], "pre-deletion-copy")
+        self.assertEqual(written["pin_source"], "authoritative")
         self.assertEqual(written["pin_note"], "copy dated 2026-11-20")
         self.assertEqual(sorted(o["key"] for o in written["objects"]), sorted(k for k in self.good if k.startswith("tpch/nation/")))
         # The csv was left out of the pins, so a bucket that serves it fails verification.
@@ -325,11 +370,11 @@ class VerifyDemoDatasetsTest(unittest.TestCase):
     def test_references_follow_the_bucket_the_manifest_pins(self):
         self.manifest["bucket"] = "other-bucket"
         self.write_manifest()
-        files = {"crates/t.rs": "\"s3://spiceai-demo-datasets/anything/\" \"s3://other-bucket/tpch/orders/\""}
+        files = {"crates/t.rs": "\"s3://demo-bucket/tpch/orders/\" \"s3://other-bucket/tpch/orders/\""}
         result = self.run_script("lint", files=files)
         self.assertEqual(result.returncode, 1)
         self.assertIn("crates/t.rs:1 reads s3://other-bucket/tpch/orders/", result.stdout)
-        self.assertNotIn("anything", result.stdout)
+        self.assertNotIn("demo-bucket", result.stdout)
 
     def test_parquet_rows_reads_large_counts(self):
         spec = importlib.util.spec_from_file_location("verify_demo_datasets", SCRIPT)

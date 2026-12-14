@@ -560,8 +560,8 @@ jobs:
           DATABRICKS_CLUSTER_WAIT_SECONDS: '720'
         run: bash .github/scripts/databricks_cluster.sh wait
 
-      # The s3, cayenne, results cache and pods watcher tests read the public bucket
-      # spiceai-demo-datasets. Nothing in this repository controls what that bucket serves, so
+      # The s3, cayenne, results cache and pods watcher tests read the public demo datasets
+      # bucket. Nothing in this repository controls what that bucket serves, so
       # the job fails here, before any test runs, unless every object under every pinned prefix is
       # the one in .github/ci-cache/demo-datasets.json. There is no fallback. The tests read the
       # bucket again afterwards, so this narrows the window for a changed object rather than

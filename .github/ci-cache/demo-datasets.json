@@ -1,13 +1,20 @@
 {
   "version": 1,
-  "bucket": "spiceai-demo-datasets",
-  "endpoint": "https://spiceai-demo-datasets.s3.amazonaws.com",
+  "bucket": "spice-datasets-gjezag77s0hu",
+  "endpoint": "https://spice-datasets-gjezag77s0hu.s3.amazonaws.com",
+  "retired_buckets": [
+    "spiceai-demo-datasets"
+  ],
+  "scope": [
+    "taxi_trips/",
+    "tpch/"
+  ],
   "datasets": {
     "tpch/customer": {
       "prefix": "tpch/customer/",
       "expected_rows": 150000,
-      "expected_rows_source": "TPC-H specification, scale factor 1; also logged by spiced from this bucket on 2026-11-29 (before the deletion)",
-      "pin_source": "pre-deletion-copy",
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "authoritative",
       "objects": [
         {
           "key": "tpch/customer/customer.parquet",
@@ -16,13 +23,13 @@
         }
       ],
       "pinned_rows": 150000,
-      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to. Only the .parquet object is pinned; the bucket also serves a .csv beside it (see .github/ci-cache/README.md)."
     },
     "tpch/lineitem": {
       "prefix": "tpch/lineitem/",
       "expected_rows": 6001215,
       "expected_rows_source": "TPC-H specification, scale factor 1",
-      "pin_source": "pre-deletion-copy",
+      "pin_source": "authoritative",
       "objects": [
         {
           "key": "tpch/lineitem/lineitem.parquet",
@@ -31,13 +38,13 @@
         }
       ],
       "pinned_rows": 6001215,
-      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to. Only the .parquet object is pinned; the bucket also serves a .csv beside it (see .github/ci-cache/README.md)."
     },
     "tpch/nation": {
       "prefix": "tpch/nation/",
       "expected_rows": 25,
-      "expected_rows_source": "TPC-H specification, scale factor 1; also logged by spiced from this bucket on 2026-11-29 (before the deletion)",
-      "pin_source": "pre-deletion-copy",
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "authoritative",
       "objects": [
         {
           "key": "tpch/nation/nation.parquet",
@@ -46,13 +53,13 @@
         }
       ],
       "pinned_rows": 25,
-      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to. Only the .parquet object is pinned; the bucket also serves a .csv beside it (see .github/ci-cache/README.md)."
     },
     "tpch/orders": {
       "prefix": "tpch/orders/",
       "expected_rows": 1500000,
       "expected_rows_source": "TPC-H specification, scale factor 1",
-      "pin_source": "pre-deletion-copy",
+      "pin_source": "authoritative",
       "objects": [
         {
           "key": "tpch/orders/orders.parquet",
@@ -61,13 +68,13 @@
         }
       ],
       "pinned_rows": 1500000,
-      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to. Only the .parquet object is pinned; the bucket also serves a .csv beside it (see .github/ci-cache/README.md)."
     },
     "tpch/part": {
       "prefix": "tpch/part/",
       "expected_rows": 200000,
       "expected_rows_source": "TPC-H specification, scale factor 1",
-      "pin_source": "pre-deletion-copy",
+      "pin_source": "authoritative",
       "objects": [
         {
           "key": "tpch/part/part.parquet",
@@ -76,13 +83,13 @@
         }
       ],
       "pinned_rows": 200000,
-      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to. Only the .parquet object is pinned; the bucket also serves a .csv beside it (see .github/ci-cache/README.md)."
     },
     "tpch/partsupp": {
       "prefix": "tpch/partsupp/",
       "expected_rows": 800000,
       "expected_rows_source": "TPC-H specification, scale factor 1",
-      "pin_source": "pre-deletion-copy",
+      "pin_source": "authoritative",
       "objects": [
         {
           "key": "tpch/partsupp/partsupp.parquet",
@@ -91,13 +98,13 @@
         }
       ],
       "pinned_rows": 800000,
-      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to. Only the .parquet object is pinned; the bucket also serves a .csv beside it (see .github/ci-cache/README.md)."
     },
     "tpch/region": {
       "prefix": "tpch/region/",
       "expected_rows": 5,
       "expected_rows_source": "TPC-H specification, scale factor 1",
-      "pin_source": "pre-deletion-copy",
+      "pin_source": "authoritative",
       "objects": [
         {
           "key": "tpch/region/region.parquet",
@@ -106,13 +113,13 @@
         }
       ],
       "pinned_rows": 5,
-      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to. Only the .parquet object is pinned; the bucket also serves a .csv beside it (see .github/ci-cache/README.md)."
     },
     "tpch/supplier": {
       "prefix": "tpch/supplier/",
       "expected_rows": 10000,
       "expected_rows_source": "TPC-H specification, scale factor 1",
-      "pin_source": "pre-deletion-copy",
+      "pin_source": "authoritative",
       "objects": [
         {
           "key": "tpch/supplier/supplier.parquet",
@@ -121,14 +128,21 @@
         }
       ],
       "pinned_rows": 10000,
-      "pin_note": "Objects of s3://spice-datasets-gjezag77s0hu/tpch/<table>/<table>.parquet, last modified 2026-11-20 (before the 2026-12-14 deletion), the public CI-account copy that cookbook#779 moved the older public datasets into. Row counts checked against the TPC-H spec. Not confirmed byte-identical to the objects that spiceai-demo-datasets served."
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to. Only the .parquet object is pinned; the bucket also serves a .csv beside it (see .github/ci-cache/README.md)."
     },
-    "taxi_trips/2024": {
-      "prefix": "taxi_trips/2024/",
+    "taxi_trips": {
+      "prefix": "taxi_trips/",
       "expected_rows": null,
-      "expected_rows_source": "none: no copy or record from before the deletion has been found",
-      "pin_source": "unpinned",
-      "objects": []
+      "pin_source": "authoritative",
+      "objects": [
+        {
+          "key": "taxi_trips/taxi_sample.parquet",
+          "size": 7226,
+          "sha256": "d869f0f1a5d202159aeca9d4e1dbe92194cb6f069a69098eb2bd30baacc172dc"
+        }
+      ],
+      "pinned_rows": 100,
+      "pin_note": "A 100-row sample (taxi_sample.parquet, 7,226 bytes), not the January 2024 trip data (2,964,624 rows) tests read from the retired bucket's taxi_trips/2024/. It is pinned because it is what the tests now read. The full January 2024 data is in this bucket as taxi_trips_2024_partitioned/ (35 files, 2,964,624 rows), which these tests do not read."
     }
   }
 }
