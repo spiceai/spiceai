@@ -87,8 +87,8 @@ prints. Drop toolchains nothing uses any more.
 
 ## Demo datasets (`demo-datasets.json`)
 
-Tests read TPC-H (`tpch/<table>/`) and taxi trips (`taxi_trips/`) from the public demo
-datasets bucket named in `demo-datasets.json`. Nothing in this repository controls what that
+Tests read TPC-H (`tpch/<table>/`) and the January 2024 taxi trips (`taxi_trips_2024_partitioned/`)
+from the public demo datasets bucket named in `demo-datasets.json`. Nothing in this repository controls what that
 bucket serves, so CI checks it against `demo-datasets.json` before any test reads it, and
 fails the job when anything differs. This is separate from the cache above: nothing here
 falls back to a cached or older copy.
@@ -106,10 +106,16 @@ tests move to another bucket. At the top level:
 
 Per dataset:
 
-- **`objects`**: every object under the prefix, with `key`, `size` and `sha256`. The
-  verifier lists the prefix and fails on a missing, extra or resized object, then downloads
-  each object and fails on a size or SHA-256 difference. An extra object matters because a
-  dataset reads the whole prefix. Zero-byte folder placeholders are ignored.
+- **`objects`**: every object under the prefix, with `key`, `size`, `sha256` and the S3
+  `etag`. The verifier lists the prefix and fails on a missing, extra, resized or re-uploaded
+  (different ETag) object. It then downloads the objects the tests read and fails on a size
+  or SHA-256 difference. An extra object matters because a dataset reads the whole prefix.
+  Zero-byte folder placeholders are ignored.
+- **`read_suffix`**: the extension of the files the tests read (`.parquet`). Only those are
+  downloaded and hashed on each run. Other objects under the prefix (the TPC-H `.csv` files)
+  are pinned all the same and checked on size and ETag from the listing. `verify
+  --all-objects` downloads and hashes every object. Without `read_suffix`, every object is
+  downloaded.
 - **`pin_source`**: `authoritative` (taken from `bucket`) or `unpinned` (no pin yet:
   `verify` fails it, so a dataset cannot be read before it is pinned).
 - **`expected_rows`** and **`expected_rows_source`**: the Parquet row count from a source
@@ -117,9 +123,10 @@ Per dataset:
   different count.
 - **`pinned_rows`** and **`pin_note`**: what `pin` found, and where the pin came from.
 
-The TPC-H prefixes also serve a `.csv` beside each `.parquet`. Only the `.parquet` objects are
-pinned (`pin --suffix .parquet`), so `verify` fails on the `.csv` as an extra object. Pinning
-the `.csv` too (`pin` without `--suffix`) makes it pass.
+The TPC-H prefixes also serve a `.csv` beside each `.parquet` (about 1.1 GB in all, mostly
+`lineitem.csv`). No test reads them (the datasets use `file_format: parquet`). They are pinned
+with everything else, so an unpinned or changed object still fails, but they are not downloaded
+on each run.
 
 `.github/scripts/verify_demo_datasets.py` has three commands:
 
@@ -136,7 +143,7 @@ python3 .github/scripts/verify_demo_datasets.py pin --accept-source \
 ```
 
 `verify` runs, before the tests read the bucket, in `integration.yml` (all datasets),
-`integration_models.yml` (`taxi_trips`), the model jobs of `e2e_test_ci.yml` (what the
+`integration_models.yml` (`taxi_trips_2024_partitioned`), the model jobs of `e2e_test_ci.yml` (what the
 Spicepod reads) and `testoperator_run_texttosql.yml` (what the Spicepod reads). The tests
 read the bucket again afterwards, so the check narrows the window for a changed object rather
 than closing it.

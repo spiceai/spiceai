@@ -57,7 +57,8 @@ class Bucket(http.server.BaseHTTPRequestHandler):
             if more:
                 body += f"<NextContinuationToken>{start + self.page}</NextContinuationToken>"
             for key in page:
-                body += f"<Contents><Key>{key}</Key><Size>{len(self.objects[key])}</Size></Contents>"
+                etag = hashlib.md5(self.objects[key]).hexdigest()
+                body += f"<Contents><Key>{key}</Key><ETag>&quot;{etag}&quot;</ETag><Size>{len(self.objects[key])}</Size></Contents>"
             body += "</ListBucketResult>"
             self.reply(200, body.encode())
         elif urllib.parse.unquote(url.path[1:]) in self.objects:
@@ -375,6 +376,61 @@ class VerifyDemoDatasetsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("crates/t.rs:1 reads s3://other-bucket/tpch/orders/", result.stdout)
         self.assertNotIn("demo-bucket", result.stdout)
+
+    def with_csv(self):
+        """tpch/nation also serves a csv the tests do not read: pinned by size, sha256 and ETag."""
+        csv = b"1,ALGERIA\n2,ARGENTINA\n"
+        self.good["tpch/nation/nation.csv"] = csv
+        Bucket.objects["tpch/nation/nation.csv"] = csv
+        dataset = self.manifest["datasets"]["tpch/nation"]
+        dataset["read_suffix"] = ".parquet"
+        dataset["objects"].append(
+            {"key": "tpch/nation/nation.csv", "size": len(csv), "sha256": sha(csv), "etag": hashlib.md5(csv).hexdigest()}
+        )
+        self.write_manifest()
+        return csv
+
+    def test_objects_outside_read_suffix_are_matched_on_etag_not_downloaded(self):
+        self.with_csv()
+        Bucket.cut = {"tpch/nation/nation.csv"}  # a download of it would end early and fail
+        result = self.run_script("verify", "--dataset", "tpch/nation")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("4 objects", result.stdout)
+        self.assertIn("3 objects", result.stdout)
+        result = self.run_script("verify", "--dataset", "tpch/nation", "--all-objects")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("tpch/nation/nation.csv downloaded", result.stdout)
+
+    def test_a_changed_object_outside_read_suffix_fails_on_etag(self):
+        csv = self.with_csv()
+        Bucket.objects["tpch/nation/nation.csv"] = b"X" + csv[1:]
+        result = self.run_script("verify", "--dataset", "tpch/nation")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("tpch/nation/nation.csv has ETag", result.stdout)
+        self.assertIn("The bucket serves a different object.", result.stdout)
+
+    def test_an_unpinned_object_outside_read_suffix_still_fails(self):
+        self.with_csv()
+        Bucket.objects["tpch/nation/extra.csv"] = b"9,X\n"
+        result = self.run_script("verify", "--dataset", "tpch/nation")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the bucket serves tpch/nation/extra.csv, which is not pinned", result.stdout)
+
+    def test_lint_requires_an_etag_for_objects_that_are_not_downloaded(self):
+        self.with_csv()
+        del self.manifest["datasets"]["tpch/nation"]["objects"][-1]["etag"]
+        self.write_manifest()
+        result = self.run_script("lint")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("'tpch/nation/nation.csv' is not downloaded on each run (read_suffix is '.parquet'), so it needs an etag", result.stdout)
+
+    def test_pin_records_the_etag(self):
+        self.manifest["datasets"]["tpch/nation"].update(pin_source="unpinned", objects=[])
+        self.write_manifest()
+        self.assertEqual(self.run_script("pin", "--dataset", "tpch/nation", "--accept-source").returncode, 0)
+        written = json.loads((self.tmp / ".github/ci-cache/demo-datasets.json").read_text())["datasets"]["tpch/nation"]
+        key = "tpch/nation/part-0.parquet"
+        self.assertEqual(next(o for o in written["objects"] if o["key"] == key)["etag"], hashlib.md5(self.good[key]).hexdigest())
 
     def test_parquet_rows_reads_large_counts(self):
         spec = importlib.util.spec_from_file_location("verify_demo_datasets", SCRIPT)

@@ -10,9 +10,11 @@
 # a missing, extra, resized or modified object, an unpinned dataset, or a bucket that cannot
 # be listed. It has no fallback: it never substitutes a cached or older copy.
 #
-#   verify_demo_datasets.py verify [--dataset tpch/nation ...] [--spicepod FILE ...]
-#       List and download every object of the named datasets (all by default; --spicepod names
-#       the datasets a spicepod reads) and compare with the manifest. Exit 1 on any mismatch.
+#   verify_demo_datasets.py verify [--dataset tpch/nation ...] [--spicepod FILE ...] [--all-objects]
+#       List the named datasets (all by default; --spicepod names the datasets a spicepod reads)
+#       and compare every object's size and ETag with the manifest; download the objects the
+#       tests read (read_suffix) and compare their SHA-256. --all-objects downloads every object.
+#       Exit 1 on any mismatch, including an object under the prefix that is not pinned.
 #   verify_demo_datasets.py lint
 #       Offline. Check the manifest is well formed, that every reference in the repository to
 #       a path under one of the manifest's scope prefixes is covered by a pinned dataset, and
@@ -48,6 +50,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / ".github" / "ci-cache" / "demo-datasets.json"
 SHA256 = re.compile(r"[0-9a-f]{64}")
+ETAG = re.compile(r"[0-9a-f]{32}(?:-[0-9]+)?")
 # authoritative: taken from the manifest's bucket, where the demo datasets live.
 PIN_SOURCES = {"authoritative", "unpinned"}
 BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
@@ -116,6 +119,9 @@ def lint_manifest(manifest: dict) -> list[str]:
             errors.append(f"{where} is marked pinned but lists no objects.")
         if dataset.get("pin_source") == "unpinned" and objects:
             errors.append(f"{where} lists objects but is marked unpinned.")
+        suffix = dataset.get("read_suffix")
+        if suffix is not None and not (isinstance(suffix, str) and suffix.startswith(".")):
+            errors.append(f"{where}.read_suffix must be a file extension such as '.parquet'.")
         keys = [obj.get("key") for obj in objects]
         if len(set(keys)) != len(keys):
             errors.append(f"{where} lists an object twice.")
@@ -127,6 +133,12 @@ def lint_manifest(manifest: dict) -> list[str]:
                 errors.append(f"{where}: '{key}' has no whole-number size.")
             if not SHA256.fullmatch(str(obj.get("sha256", ""))):
                 errors.append(f"{where}: '{key}' sha256 is not a lowercase hex SHA-256.")
+            if "etag" in obj and not ETAG.fullmatch(str(obj["etag"])):
+                errors.append(f"{where}: '{key}' etag is not an S3 ETag.")
+            if isinstance(suffix, str) and not str(key).endswith(suffix) and "etag" not in obj:
+                errors.append(
+                    f"{where}: '{key}' is not downloaded on each run (read_suffix is '{suffix}'), so it needs an etag."
+                )
     return errors
 
 
@@ -263,8 +275,9 @@ def get(url: str):
     raise Failure(f"GET {url} failed {ATTEMPTS} times, last error: {last}")
 
 
-def list_objects(base: str, prefix: str) -> dict[str, int]:
-    found: dict[str, int] = {}
+def list_objects(base: str, prefix: str) -> dict[str, tuple[int, str]]:
+    """Every object under prefix, as key: (size, ETag without quotes)."""
+    found: dict[str, tuple[int, str]] = {}
     token = None
     while True:
         query = {"list-type": "2", "prefix": prefix}
@@ -279,7 +292,7 @@ def list_objects(base: str, prefix: str) -> dict[str, int]:
             key, size = contents.findtext(f"{ns}Key", ""), int(contents.findtext(f"{ns}Size", "-1"))
             # A folder placeholder made by the console holds no bytes and no test can read it.
             if not (key.endswith("/") and size == 0):
-                found[key] = size
+                found[key] = (size, contents.findtext(f"{ns}ETag", "").strip('"'))
         if root.findtext(f"{ns}IsTruncated") != "true":
             return found
         token = root.findtext(f"{ns}NextContinuationToken")
@@ -302,7 +315,7 @@ def hash_object(base: str, key: str, expected_size: int, sink=None) -> tuple[int
     return total, digest.hexdigest()
 
 
-def verify_dataset(base: str, name: str, dataset: dict) -> list[str]:
+def verify_dataset(base: str, name: str, dataset: dict, all_objects: bool = False) -> list[str]:
     errors = []
     pinned = {obj["key"]: obj for obj in dataset.get("objects", [])}
     if dataset["pin_source"] == "unpinned" or not pinned:
@@ -319,10 +332,16 @@ def verify_dataset(base: str, name: str, dataset: dict) -> list[str]:
     for key in sorted(set(pinned) - set(listed)):
         errors.append(f"{name}: pinned object {key} is missing from the bucket.")
     for key in sorted(set(pinned) & set(listed)):
-        if listed[key] != pinned[key]["size"]:
-            errors.append(f"{name}: {key} is {listed[key]} bytes, pinned {pinned[key]['size']}.")
+        size, etag = listed[key]
+        if size != pinned[key]["size"]:
+            errors.append(f"{name}: {key} is {size} bytes, pinned {pinned[key]['size']}.")
+        elif "etag" in pinned[key] and etag != pinned[key]["etag"]:
+            errors.append(f"{name}: {key} has ETag {etag}, pinned {pinned[key]['etag']}. The bucket serves a different object.")
     if errors:
         return errors
+    # Download what the tests read; the rest was matched on size and ETag above.
+    suffix = dataset.get("read_suffix")
+    to_hash = [o for o in pinned.values() if all_objects or not suffix or o["key"].endswith(suffix)]
 
     def check(obj: dict) -> str | None:
         for attempt in range(ATTEMPTS):
@@ -349,7 +368,7 @@ def verify_dataset(base: str, name: str, dataset: dict) -> list[str]:
         return None
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        errors += [e for e in pool.map(check, pinned.values()) if e]
+        errors += [e for e in pool.map(check, to_hash) if e]
     return errors
 
 
@@ -380,10 +399,16 @@ def command_verify(args) -> int:
     base = endpoint(manifest).rstrip("/")
     errors = []
     for name in names:
-        found = verify_dataset(base, name, manifest["datasets"][name])
+        found = verify_dataset(base, name, manifest["datasets"][name], args.all_objects)
         errors += found
-        total = sum(o["size"] for o in manifest["datasets"][name].get("objects", []))
-        print(f"{name}: {'FAILED' if found else 'verified'} ({total} bytes pinned)", flush=True)
+        objects = manifest["datasets"][name].get("objects", [])
+        suffix = manifest["datasets"][name].get("read_suffix")
+        hashed = [o for o in objects if args.all_objects or not suffix or o["key"].endswith(suffix)]
+        print(
+            f"{name}: {'FAILED' if found else 'verified'} ({len(objects)} objects, {sum(o['size'] for o in objects)} bytes "
+            f"pinned; {len(hashed)} objects, {sum(o['size'] for o in hashed)} bytes downloaded and hashed)",
+            flush=True,
+        )
     for error in errors:
         fail(error)
     if errors:
@@ -502,18 +527,21 @@ def command_pin(args) -> int:
     names = sorted(set(args.dataset)) or sorted(manifest["datasets"])
     for name in names:
         dataset = manifest["datasets"][name]
-        listed = {k: s for k, s in list_objects(base, dataset["prefix"]).items() if k.endswith(args.suffix)}
+        listed = {k: v for k, v in list_objects(base, dataset["prefix"]).items() if k.endswith(args.suffix)}
         if not listed:
             fail(f"{name}: the bucket lists no objects under {dataset['prefix']}.")
             return 1
         objects, rows = [], 0
         for key in sorted(listed):
             with tempfile.NamedTemporaryFile(suffix=".parquet") as tmp:
-                size, sha = hash_object(base, key, listed[key], tmp)
+                size, sha = hash_object(base, key, listed[key][0], tmp)
                 tmp.flush()
                 if key.endswith(".parquet"):
                     rows += parquet_rows(Path(tmp.name))
-            objects.append({"key": key, "size": size, "sha256": sha})
+            obj = {"key": key, "size": size, "sha256": sha}
+            if listed[key][1]:
+                obj["etag"] = listed[key][1]
+            objects.append(obj)
         expected = dataset.get("expected_rows")
         if expected is not None and rows != expected:
             fail(
@@ -539,6 +567,7 @@ def main() -> int:
         p.add_argument("--dataset", action="append", default=[], metavar="NAME")
         if name == "verify":
             p.add_argument("--spicepod", action="append", default=[], metavar="FILE")
+            p.add_argument("--all-objects", action="store_true", help="download and hash every object, not only read_suffix")
         else:
             p.add_argument("--accept-source", action="store_true")
             p.add_argument("--suffix", default="", help="pin only objects whose key ends with this, such as .parquet")

@@ -193,7 +193,7 @@ jobs:
           fetch-depth: 1
 
       - name: Verify the demo datasets
-        run: python3 .github/scripts/verify_demo_datasets.py verify --dataset taxi_trips
+        run: python3 .github/scripts/verify_demo_datasets.py verify --dataset taxi_trips_2024_partitioned
 
   test-models:
     name: Test Models & AI
