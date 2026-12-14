@@ -5168,7 +5168,7 @@ mod tests {
     #[tokio::test]
     async fn create_listing_table_reads_a_declared_column_with_its_declared_type() {
         // The default `schema_infer_max_records`: inference reads only these records.
-        const SAMPLED: usize = 1000;
+        const SAMPLED: usize = datafusion::datasource::file_format::DEFAULT_SCHEMA_INFER_MAX_RECORD;
         let late = SAMPLED + 1;
         let json: Vec<String> = (1..=late)
             .map(|id| {
@@ -5179,7 +5179,8 @@ mod tests {
                 };
                 format!(
                     "{{\"id\":{id},\"domain\":{domain},\"tags\":{tags},\"empty\":[],\
-                     \"meta\":{{\"a\":{meta}}},\"part\":{{\"a\":1,\"b\":null}},\"other\":null}}"
+                     \"meta\":{{\"a\":{meta}}},\"part\":{{\"a\":1,\"b\":null}},\"loose\":{{\"a\":null,\"c\":null}},\
+                     \"other\":null}}"
                 )
             })
             .collect();
@@ -5196,7 +5197,8 @@ mod tests {
             true,
         )]));
         // Format parameters, file, lines, the names of the `id`, `domain` and `other`
-        // columns, and whether the file has the `tags` and `empty` list columns.
+        // columns, and whether the file has the nested `tags`, `empty`, `meta`, `part` and
+        // `loose` columns.
         let cases = [
             (
                 vec![("file_format", "ndjson")],
@@ -5227,7 +5229,7 @@ mod tests {
                 false,
             ),
         ];
-        for (params, file_name, lines, [id, domain, other], has_tags) in cases {
+        for (params, file_name, lines, [id, domain, other], nested) in cases {
             let label = format!("{params:?}");
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join(file_name);
@@ -5243,7 +5245,7 @@ mod tests {
                 Field::new(id, DataType::Utf8, true),
                 Field::new(domain, DataType::Utf8, true),
             ];
-            if has_tags {
+            if nested {
                 declared.push(Field::new("tags", tags_type.clone(), true));
                 declared.push(Field::new("empty", DataType::Utf8, true));
                 declared.push(Field::new("meta", meta_type.clone(), true));
@@ -5255,6 +5257,7 @@ mod tests {
                     ])),
                     true,
                 ));
+                declared.push(Field::new("loose", meta_type.clone(), true));
             }
             dataset.schema = Some(Arc::new(Schema::new(declared)));
             let url = Url::parse(&table_url).expect("url");
@@ -5300,7 +5303,7 @@ mod tests {
                 DataType::Null,
                 "{label}: an undeclared column keeps its inferred type"
             );
-            if has_tags {
+            if nested {
                 assert_eq!(
                     type_of("tags"),
                     tags_type,
@@ -5325,13 +5328,22 @@ mod tests {
                     [Some(DataType::Int64), Some(DataType::Null)],
                     "{label}: a declared struct with a child inferred from its values keeps its inferred type"
                 );
+                let DataType::Struct(loose) = type_of("loose") else {
+                    panic!("{label}: `loose` is a struct");
+                };
+                assert_eq!(
+                    ["a", "c"]
+                        .map(|name| loose.find(name).map(|(_, field)| field.data_type().clone())),
+                    [Some(DataType::Null), Some(DataType::Null)],
+                    "{label}: a struct with a child the declared struct lacks keeps its inferred type"
+                );
             }
 
             let ctx = SessionContext::new();
             ctx.register_table("list", provider)
                 .expect("register listing table");
-            let tag = if has_tags {
-                ", max(tags[1]), max(meta['a'])"
+            let tag = if nested {
+                ", max(tags[1]), max(meta['a']), count(meta['a'])"
             } else {
                 ""
             };
@@ -5367,13 +5379,13 @@ mod tests {
                     count(0),
                     count(1),
                     string(2),
-                    has_tags.then(|| (string(3), string(4)))
+                    nested.then(|| (string(3), string(4), count(5)))
                 ),
                 (
                     i64::try_from(late).expect("row count"),
                     1,
                     "d0.com".to_string(),
-                    has_tags.then(|| ("a".to_string(), "x".to_string()))
+                    nested.then(|| ("a".to_string(), "x".to_string(), 1))
                 ),
                 "{label}"
             );
