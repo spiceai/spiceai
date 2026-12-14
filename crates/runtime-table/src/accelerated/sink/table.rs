@@ -1107,6 +1107,28 @@ mod tests {
         assert_publishes_only_after_its_input_ends(layered, &schema, "cayenne").await;
     }
 
+    /// No test holds a partitioned table to publishing only at the end of its
+    /// input, so a refresh fences it from before an overwrite starts. The check
+    /// has to find the partitions under the layers and the `Poly` wrapper a
+    /// dataset stacks over them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_partitioned_table_is_fenced_from_before_an_overwrite() {
+        let table = LayeredPartitionedCayenne::new().await;
+        let source = crate::federated::FederatedTable::new_unchecked(Arc::new(
+            data_components::arrow::write::MemTable::try_new(
+                Arc::clone(&table.schema),
+                vec![vec![]],
+            )
+            .expect("mem table"),
+        ));
+        assert!(crate::accelerated::refresh_task::publishes_as_it_reads(
+            InsertOp::Overwrite,
+            &table.layered,
+            &source,
+            &[],
+        ));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_arrow_overwrite_publishes_nothing_before_its_input_ends() {
         let schema = schema(vec![Field::new("id", DataType::Int64, false)]);

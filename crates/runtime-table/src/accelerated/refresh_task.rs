@@ -238,16 +238,18 @@ pub(crate) fn collect_all_indexes(
 
 /// Whether a refresh write of `op` can make rows readable before its input ends.
 /// See its use in `write_streaming_data_update`.
-fn publishes_as_it_reads(
+pub(crate) fn publishes_as_it_reads(
     op: InsertOp,
     accelerator: &Arc<dyn datafusion::catalog::TableProvider>,
     federated: &FederatedTable,
     synchronized_tables: &[&SynchronizedTable],
 ) -> bool {
     op != InsertOp::Overwrite
-        || accelerator
-            .downcast_ref::<runtime_table_partition::provider::PartitionTableProvider>()
-            .is_some()
+        || spice_table::find_concrete::<runtime_table_partition::provider::PartitionTableProvider>(
+            accelerator.as_ref(),
+            LayerWalk::Write,
+        )
+        .is_some()
         || !collect_all_indexes(accelerator, federated).is_empty()
         || synchronized_tables
             .iter()
@@ -8356,17 +8358,23 @@ mod publication_tests {
         accelerator: Arc<dyn TableProvider>,
         update_type: UpdateType,
     ) -> bool {
+        let source = mem_table();
+        refused_while_input_open_from(accelerator, source, update_type).await
+    }
+
+    /// [`refused_while_input_open`] for a dataset whose source side is `source`.
+    async fn refused_while_input_open_from(
+        accelerator: Arc<dyn TableProvider>,
+        source: Arc<dyn TableProvider>,
+        update_type: UpdateType,
+    ) -> bool {
         let schema = accelerator.schema();
         let search =
             cache::lru_cache::build_from_config::<CachedSearchResult>(&CacheConfig::default())
                 .expect("valid search cache")
                 .as_tabled_provider();
         let caching = Arc::new(Caching::new().with_search_cache(Arc::clone(&search)));
-        let federated = Arc::new(FederatedTable::new_unchecked(Arc::new(
-            data_components::arrow::write::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
-                .expect("federated mem table should be created"),
-        )
-            as Arc<dyn TableProvider>));
+        let federated = Arc::new(FederatedTable::new_unchecked(source));
         let task = Arc::new(
             RefreshTaskBuilder::new(
                 runtime_status::RuntimeStatus::new(),
@@ -8441,5 +8449,21 @@ mod publication_tests {
             mem_table(),
         );
         assert!(refused_while_input_open(indexed, UpdateType::Overwrite).await);
+    }
+
+    /// An index on the source side (S3 Vectors and Elasticsearch attach there)
+    /// computes and stores its entries while the refresh reads, so it is fenced
+    /// from before the write as well.
+    #[tokio::test]
+    async fn an_overwrite_whose_source_has_an_index_keeps_it_out_of_the_cache_while_it_reads() {
+        let indexed_source: Arc<dyn TableProvider> = spice_table::SpiceTable::over(
+            Arc::new(spice_table::IndexLayer::with_indexes(vec![Arc::new(
+                AnyIndex,
+            )])),
+            mem_table(),
+        );
+        assert!(
+            refused_while_input_open_from(mem_table(), indexed_source, UpdateType::Overwrite).await
+        );
     }
 }
