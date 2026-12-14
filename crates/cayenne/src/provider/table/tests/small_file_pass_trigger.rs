@@ -519,8 +519,9 @@ async fn the_files_a_pass_wrote_do_not_make_the_next_pass_due() {
 
 /// The files the last pass wrote are subtracted from the catalog's count as a
 /// number, which stays behind when retention removes those files in place. The
-/// credits each write adds still owe a pass once `trigger_files` files arrive,
-/// so new files are never held off by outputs that are gone.
+/// credits each write of this instance adds still owe a pass once
+/// `trigger_files` files arrive, so its new files are not held off by outputs
+/// that are gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_files_owe_a_pass_when_the_outputs_subtracted_are_gone() {
     let table = Keyless::seeded("outputs_gone").await;
@@ -561,6 +562,13 @@ async fn new_files_owe_a_pass_when_the_outputs_subtracted_are_gone() {
 
     // The exemption as it stands once retention removed outputs it counts: more
     // files than the snapshot holds, so the catalog's count alone owes nothing.
+    // Set here rather than through retention, which this fixture does not run.
+    assert!(
+        provider
+            .committed_compaction_eligible(&provider.get_current_snapshot_id(), &cfg)
+            .is_some(),
+        "precondition: the catalog's count decides, not the credits alone"
+    );
     provider
         .small_files_owing_no_pass
         .store(outputs.len() + 2 * cfg.trigger_files, Ordering::Release);

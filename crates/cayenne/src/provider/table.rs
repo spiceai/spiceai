@@ -4095,10 +4095,12 @@ pub struct CayenneTableProvider {
     /// extra listings, never missed compactions.
     ///
     /// Where the catalog keeps no count of its committed files by size
-    /// ([`MetadataCatalog::committed_files_below`]) these alone decide; where it
-    /// does, they owe a pass beside that count ([`Self::small_file_pass_owed`]). Files the current snapshot
-    /// already held when this instance opened the table are counted by its first
-    /// compaction trigger ([`Self::count_small_files_found_at_open`]).
+    /// ([`MetadataCatalog::committed_files_below`]) these alone decide, and on a
+    /// keyless table the first compaction trigger counts in the files the
+    /// current snapshot held when this instance opened it
+    /// ([`Self::count_small_files_found_at_open`]). Where the catalog keeps a
+    /// count, they owe a pass beside it while it counts at least
+    /// `trigger_files` files a pass could merge ([`Self::small_file_pass_owed`]).
     new_files_since_last_compaction: Arc<AtomicUsize>,
     /// Whether a compaction trigger of this instance counted the small files the
     /// current snapshot held when the table opened
@@ -4116,11 +4118,11 @@ pub struct CayenneTableProvider {
     /// How many of the files the catalog counts for the current snapshot
     /// ([`Self::committed_compaction_eligible`]) owe no pass: those the last
     /// small-file pass of this instance wrote. 0 until such a pass commits and
-    /// after any other change of snapshot. A pass is owed only once
-    /// `trigger_files` files beyond these are counted
-    /// ([`Self::small_file_pass_owed`]), so a pass whose outputs stay below the
-    /// mid tier's bound does not repeat with every write. Shared across writer
-    /// clones.
+    /// after any other change of snapshot. The count owes a pass only once
+    /// `trigger_files` files beyond these are counted, and the credits only once
+    /// writes add `trigger_files` files ([`Self::small_file_pass_owed`]), so a
+    /// pass whose outputs stay below the mid tier's bound does not repeat with
+    /// every write. Shared across writer clones.
     small_files_owing_no_pass: Arc<AtomicUsize>,
     /// Set by a committed subset rewrite of a table with no primary key that
     /// merged its picked files into fewer, and taken by the pass that ran it
@@ -27820,10 +27822,12 @@ impl CayenneTableProvider {
     /// that owe no pass ([`Self::small_files_owing_no_pass`]), in a file set
     /// other than the one a pass last found nothing to merge in under the same
     /// picker settings. The credits this instance's writes add owe a pass too,
-    /// as where no count is kept: the files the last pass wrote are subtracted
-    /// as a number, which stays behind when retention removes them in place, and
-    /// the credits then still owe a pass once `trigger_files` files arrive. The
-    /// count follows every commit that changes the files, so it
+    /// while the count holds at least `trigger_files` files a pass could merge:
+    /// the files the last pass wrote are subtracted as a number, which stays
+    /// behind when retention removes them in place, and the credits then still
+    /// owe a pass once `trigger_files` files arrive. Credits count every file a
+    /// write adds, settled ones too, so without that bound a table that writes
+    /// only settled files would be listed on every write. The count follows every commit that changes the files, so it
     /// covers files this instance did not write, among them those the table held
     /// when it opened. It may count a few files at the mid bound that are above
     /// it, which costs a listing, never a missed pass.
@@ -27839,8 +27843,9 @@ impl CayenneTableProvider {
                         .at_most
                         .saturating_sub(self.small_files_owing_no_pass.load(Ordering::Acquire))
                         >= cfg.trigger_files
-                        || self.new_files_since_last_compaction.load(Ordering::Relaxed)
-                            >= cfg.trigger_files)
+                        || (eligible.at_most >= cfg.trigger_files
+                            && self.new_files_since_last_compaction.load(Ordering::Relaxed)
+                                >= cfg.trigger_files))
             }
             None => {
                 self.new_files_since_last_compaction.load(Ordering::Relaxed) >= cfg.trigger_files
