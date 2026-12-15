@@ -864,6 +864,109 @@ fn sql_tokens(expression: &str) -> Option<Vec<datafusion::sql::sqlparser::tokeni
     )
 }
 
+/// One field of a table's partition spec: an `acceleration.partition_by`
+/// entry, by its name and its SQL expression over one column.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PartitionSpecField {
+    /// The entry's name.
+    pub name: String,
+    /// The entry's SQL expression, as the Spicepod gives it.
+    pub expression: String,
+    /// The column the expression reads, which is never widened in place.
+    pub column: String,
+}
+
+/// The columns whose type a table never changes in place: its primary key's,
+/// whose typed row encodings would no longer match, and the columns its
+/// partition spec reads, whose file tags were computed at their type.
+#[must_use]
+pub fn constraint_columns(
+    primary_key: &[String],
+    partition_spec: Option<&[PartitionSpecField]>,
+) -> Vec<String> {
+    let mut columns = primary_key.to_vec();
+    for field in partition_spec.unwrap_or_default() {
+        if !columns.contains(&field.column) {
+            columns.push(field.column.clone());
+        }
+    }
+    columns
+}
+
+/// Whether two partition specs tag files alike: the same number of fields, and
+/// each reads the same column through the same expression
+/// ([`same_partition_expression`]). A field's name labels it and plays no part
+/// in a file's tags. `None` and an empty spec are both unpartitioned.
+#[must_use]
+pub fn partition_specs_match(
+    stored: Option<&[PartitionSpecField]>,
+    requested: Option<&[PartitionSpecField]>,
+) -> bool {
+    let stored = stored.unwrap_or_default();
+    let requested = requested.unwrap_or_default();
+    stored.len() == requested.len()
+        && stored.iter().zip(requested).all(|(stored, requested)| {
+            stored.column == requested.column
+                && same_partition_expression(&stored.expression, &requested.expression)
+        })
+}
+
+#[cfg(test)]
+mod partition_spec_tests {
+    use super::{PartitionSpecField, partition_specs_match};
+
+    #[test]
+    fn specs_match_by_column_and_expression_in_order() {
+        let field = |name: &str, expression: &str, column: &str| PartitionSpecField {
+            name: name.to_string(),
+            expression: expression.to_string(),
+            column: column.to_string(),
+        };
+        let spec = [
+            field("t", "tenant", "tenant"),
+            field("h", "ts / 3600", "ts"),
+        ];
+        assert!(
+            partition_specs_match(None, Some(&[])),
+            "no spec is an empty one"
+        );
+        assert!(partition_specs_match(
+            Some(&spec),
+            Some(&[
+                field("renamed", "tenant", "tenant"),
+                field("h", " ts  / 3600", "ts")
+            ])
+        ));
+        for (other, why) in [
+            (
+                vec![
+                    field("h", "ts / 3600", "ts"),
+                    field("t", "tenant", "tenant"),
+                ],
+                "order",
+            ),
+            (vec![field("t", "tenant", "tenant")], "fewer fields"),
+            (
+                vec![
+                    field("t", "tenant", "tenant"),
+                    field("h", "ts / 3600", "ts2"),
+                ],
+                "another column",
+            ),
+            (
+                vec![field("t", "tenant", "tenant"), field("h", "ts / 60", "ts")],
+                "another expression",
+            ),
+        ] {
+            assert!(!partition_specs_match(Some(&spec), Some(&other)), "{why}");
+        }
+        assert!(
+            !partition_specs_match(Some(&spec), None),
+            "a spec against none"
+        );
+    }
+}
+
 /// Configuration for Vortex encodings to optimize compression and performance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -873,6 +976,14 @@ fn sql_tokens(expression: &str) -> Option<Vec<datafusion::sql::sqlparser::tokeni
               mapped 1:1 from spicepod params; grouping them into sub-structs would obscure that mapping"
 )]
 pub struct VortexConfig {
+    /// The table's partition spec: the fields whose values each data file
+    /// records, so a scan skips the files of partitions its filters exclude.
+    /// `None` for an unpartitioned table. Only the object-native catalog keeps
+    /// one, in its own record rather than in this configuration's stored
+    /// form, so a change of settings never alters it; it is part of the
+    /// table's identity.
+    #[serde(skip)]
+    pub partition_spec: Option<std::sync::Arc<[PartitionSpecField]>>,
     /// Runtime-global footer metadata cache size in MB, when explicitly configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footer_cache_mb: Option<usize>,
@@ -1684,6 +1795,7 @@ impl VortexConfig {
 impl Default for VortexConfig {
     fn default() -> Self {
         Self {
+            partition_spec: None,
             footer_cache_mb: None,
             segment_cache_mb: 256,
             // Derive intra-file decode concurrency from target partitions and the
@@ -2268,6 +2380,19 @@ pub struct SnapshotFileStatistics {
     pub statistics_blob: Vec<u8>,
 }
 
+/// A top-level column a data file stores as dictionaries in every chunk, and
+/// the most values any one of those dictionaries holds, as its footer lists
+/// them. The count is kept rather than whether it is small
+/// enough for a scan to return the column as a dictionary, so changing that
+/// limit leaves no answer a table holds stale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictionaryColumn {
+    /// The column's name in the file.
+    pub name: String,
+    /// The most values any one of the column's dictionaries in the file holds.
+    pub max_values: u64,
+}
+
 /// One row of the authoritative per-snapshot data-file manifest
 /// (`cayenne_snapshot_file`). Unlike [`SnapshotFileStatistics`] (a best-effort
 /// pruning cache), the manifest is the COMPLETE file set for a snapshot — every
@@ -2303,6 +2428,11 @@ pub struct SnapshotFile {
     /// file written without them, or in the SQLite metastore, which keeps none.
     /// With them, `row_count` is their `rows`.
     pub recorded_statistics: Option<RecordedFileStatistics>,
+    /// The partition values every row of the file shares, one per field of
+    /// the table's partition spec, in the typed partition-key encoding. `None`
+    /// when the file's rows were not split by partition, so a scan must treat
+    /// it as holding any partition; always `None` in the SQLite metastore.
+    pub partition_values: Option<Vec<String>>,
 }
 
 /// A data file's footer statistics as the writer that wrote it computed them.
@@ -2318,6 +2448,11 @@ pub struct RecordedFileStatistics {
     /// decode by the scan's column types, and a decimal's unscaled bounds would
     /// decode at another scale.
     pub schema: u64,
+    /// The top-level columns the file stores as dictionaries in every chunk,
+    /// read from the footer the writer wrote, so a planner knows them without
+    /// the footer. `None` when the writer did not record them: a planner then
+    /// learns them from the footer once a scan has read it.
+    pub dictionary_columns: Option<Vec<DictionaryColumn>>,
 }
 
 /// One row of the cold-tier object-store manifest (`cayenne_cold_tier_file`).
@@ -2446,8 +2581,13 @@ pub struct InlinedData {
     pub table_id: String,
     /// Partition key (for partitioned tables), `None` for non-partitioned
     pub partition_key: Option<String>,
-    /// Arrow IPC serialized `RecordBatch`
+    /// The entry's rows as stored: an Arrow IPC stream in the form
+    /// [`Self::encoding`] names. Read it with
+    /// [`crate::inline_payload::ipc_stream`].
     pub data_ipc: Vec<u8>,
+    /// How `data_ipc` is encoded. The metastore records it with the entry; the
+    /// SQLite metastore holds only [`crate::inline_payload::Encoding::ArrowIpc`].
+    pub encoding: crate::inline_payload::Encoding,
     /// Number of rows in this batch
     pub record_count: i64,
     /// Sequence number when this data was inlined
@@ -2593,14 +2733,15 @@ impl InlinedData {
     pub(crate) fn pending_catalog_insert(
         table_id: String,
         partition_key: Option<String>,
-        data_ipc: Vec<u8>,
+        stored: crate::inline_payload::Stored,
         record_count: i64,
     ) -> Self {
         Self {
             inlined_id: String::new(),
             table_id,
             partition_key,
-            data_ipc,
+            data_ipc: stored.bytes,
+            encoding: stored.encoding,
             record_count,
             sequence_number: 0,
             created_at: String::new(),

@@ -5,6 +5,7 @@ use stateright::{Checker, Expectation, Model};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 mod action_compatibility;
+mod checkpoint_pages;
 mod commits;
 mod concurrent;
 mod core;
@@ -26,6 +27,7 @@ mod replicas;
 mod retention;
 mod schema;
 mod seq_order;
+mod snapshot_deltas;
 mod source_positions;
 mod standby;
 mod state_rules;
@@ -89,7 +91,13 @@ impl Kind {
 }
 
 /// Runs that remove a safeguard or an assumption and still hold.
-const RULE_NOT_REQUIRED: [&str; 14] = [
+const RULE_NOT_REQUIRED: [&str; 16] = [
+    // The sweep observes every replaced snapshot in one pass, and a snapshot
+    // that resolves through S was replaced before S, so it is due no later
+    // than S: the cascade never fires. The state keeps it so that a forget
+    // record cannot leave a delta naming a forgotten snapshot.
+    "snapshot-deltas-no-cascade",
+    "snapshot-deltas-no-cascade-revival",
     "transactions-txn-no-owner-resolve-1-exhaust",
     "dataset-byte-window-metadata-prefix-no-sealed-floor-without-readers",
     "dataset-query-expiry-no-delete-selection",
@@ -724,6 +732,30 @@ pub fn runs() -> Vec<Run> {
             failure: "no stale-generation commit accepted",
         },
         Run {
+            name: "standby-restart",
+            family: "standby",
+            mode: "standby-restart",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-restart-dup",
+            family: "standby",
+            mode: "standby-restart-dup",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-restart-dup-no-generation",
+            family: "standby",
+            mode: "standby-restart-dup-no-generation",
+            bound: 0,
+            seed: None,
+            failure: "no stale-generation commit accepted",
+        },
+        Run {
             name: "standby-early-acquire",
             family: "standby",
             mode: "standby-early",
@@ -945,6 +977,54 @@ pub fn runs() -> Vec<Run> {
             bound: 2,
             seed: None,
             failure: "I2 acknowledged logical write exactly once",
+        },
+        Run {
+            name: "checkpoint-pages",
+            family: "checkpoint-pages",
+            mode: "checkpoint-pages",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "checkpoint-pages-reuse-found-present",
+            family: "checkpoint-pages",
+            mode: "checkpoint-pages-reuse-found-present",
+            bound: 2,
+            seed: None,
+            failure: "retained checkpoints are whole",
+        },
+        Run {
+            name: "checkpoint-pages-reuse-older-floor",
+            family: "checkpoint-pages",
+            mode: "checkpoint-pages-reuse-older-floor",
+            bound: 2,
+            seed: None,
+            failure: "retained checkpoints are whole",
+        },
+        Run {
+            name: "checkpoint-pages-collect-ignores-floor",
+            family: "checkpoint-pages",
+            mode: "checkpoint-pages-collect-ignores-floor",
+            bound: 2,
+            seed: None,
+            failure: "retained checkpoints are whole",
+        },
+        Run {
+            name: "checkpoint-pages-collect-ignores-listing",
+            family: "checkpoint-pages",
+            mode: "checkpoint-pages-collect-ignores-listing",
+            bound: 2,
+            seed: None,
+            failure: "retained checkpoints are whole",
+        },
+        Run {
+            name: "checkpoint-pages-collect-trusts-recreated",
+            family: "checkpoint-pages",
+            mode: "checkpoint-pages-collect-trusts-recreated",
+            bound: 2,
+            seed: None,
+            failure: "retained checkpoints are whole",
         },
         Run {
             name: "unknown-action-refusal",
@@ -1977,6 +2057,95 @@ pub fn runs() -> Vec<Run> {
             bound: 2,
             seed: None,
             failure: "unknown commit never lands after the log resumes",
+        },
+        // A replaced snapshot kept as a delta from its successor (#17333).
+        Run {
+            name: "snapshot-deltas",
+            family: "snapshot-deltas",
+            mode: "snapshot-deltas",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-revival",
+            family: "snapshot-deltas",
+            mode: "revival",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-forget-at-departure",
+            family: "snapshot-deltas",
+            mode: "forget-at-departure",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-forget-ignores-retention",
+            family: "snapshot-deltas",
+            mode: "forget-ignores-retention",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-no-cascade",
+            family: "snapshot-deltas",
+            mode: "no-cascade",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-no-cascade-revival",
+            family: "snapshot-deltas",
+            mode: "no-cascade-revival",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "snapshot-deltas-drops-ranges",
+            family: "snapshot-deltas",
+            mode: "drops-ranges",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-drops-changed",
+            family: "snapshot-deltas",
+            mode: "drops-changed",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-no-rebase",
+            family: "snapshot-deltas",
+            mode: "no-rebase",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-carry-no-version-check",
+            family: "snapshot-deltas",
+            mode: "carry-no-version-check",
+            bound: 0,
+            seed: None,
+            failure: "a live file's range covers its commit sequences",
+        },
+        Run {
+            name: "snapshot-deltas-timer-by-id",
+            family: "snapshot-deltas",
+            mode: "timer-by-id",
+            bound: 0,
+            seed: None,
+            failure: "a query resolves its snapshot's manifest exactly within T",
         },
         Run {
             name: "concurrent-floor-aligned-6-exhaust",
@@ -4081,6 +4250,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "data-files" => v.visit(data_files::Protocol::new(r.mode, r.bound), r, None),
         "index-runs" => v.visit(index_runs::Protocol::new(r.mode), r, None),
         "action-compatibility" => v.visit(action_compatibility::Protocol::new(r.mode), r, None),
+        "checkpoint-pages" => v.visit(checkpoint_pages::Protocol::new(r.mode), r, None),
         "retention" if r.mode.contains("deadline") => {
             v.visit(retention::deadline::Protocol::new(r.mode), r, None)
         }
@@ -4102,6 +4272,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         }
         "window" => v.visit(window::Protocol::new(r.mode, r.bound), r, None),
         "floors" => v.visit(floors::Protocol::new(r.mode, r.bound), r, None),
+        "snapshot-deltas" => v.visit(snapshot_deltas::Protocol::new(r.mode), r, None),
         "unknown-outcome" => v.visit(unknown_outcome::Protocol::new(r.mode, r.bound), r, None),
         "concurrent" => v.visit(concurrent::Protocol::new(r.mode, r.bound), r, None),
         "state-rules" => v.visit(state_rules::Protocol::new(r.mode, r.bound), r, None),
@@ -4438,8 +4609,9 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 8] = [
+    const TEXT_ONLY: [&str; 9] = [
         "action-compatibility",
+        "checkpoint-pages",
         "index-runs",
         "position-deletes",
         "predicate-progress",
@@ -4545,7 +4717,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 32, "{:?}", render.families);
+        assert_eq!(render.families.len(), 34, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

@@ -77,7 +77,7 @@ openapi = ["dep:utoipa", "runtime-acceleration/openapi"]
 
 [dev-dependencies]
 accelerator-cayenne = { path = "../accelerators/accelerator-cayenne" }
-cayenne = { path = "../cayenne", features = ["partition-table-provider"] }
+cayenne = { path = "../cayenne" }
 cpu-budget = { path = "../cpu-budget" }
 ctor.workspace = true
 http-body-limit = { path = "../http-body-limit" }

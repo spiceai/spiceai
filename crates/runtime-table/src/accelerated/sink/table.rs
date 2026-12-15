@@ -276,12 +276,23 @@ impl TableSink {
             }
             Err(e) => {
                 tracing::error!("TableSink: insert_into failed to create plan: {e}");
-                // Should not retry if we are unable to create execution plan to insert data
-                return Err(RetryError::permanent(
-                    crate::accelerated::Error::FailedToWriteData {
-                        source: find_datafusion_root(e),
-                    },
-                ));
+                // A write refused while the writer lease renewal is late changed
+                // nothing and is taken once the renewal lands. Any other plan the
+                // table refuses is refused again.
+                let refused_until_renewal =
+                    crate::accelerated::write::dual_write::cayenne_refused_until_renewal(
+                        &self.table_provider,
+                        &e,
+                    )
+                    .await;
+                let error = crate::accelerated::Error::FailedToWriteData {
+                    source: find_datafusion_root(e),
+                };
+                return Err(if refused_until_renewal {
+                    RetryError::transient(error)
+                } else {
+                    RetryError::permanent(error)
+                });
             }
         };
 

@@ -321,7 +321,7 @@ impl ChunkedNonIndexVectorGeneration {
         // Process the embedding column and offsets / list elements
         let (project_cols, unnest_cols) = self.unnest_projection_and_columns();
         let mut base_lp = lp
-            .project([project_cols, vec![col(VSS_TEMP_GEN_ID_COLUMN)]].concat())?
+            .project([project_cols, vec![ident(VSS_TEMP_GEN_ID_COLUMN)]].concat())?
             // Note: `datafusion_expr::builder::unnest` does not work for complex queries
             .unnest_columns_with_options(unnest_cols, UnnestOptions::new())?;
 
@@ -348,7 +348,7 @@ impl ChunkedNonIndexVectorGeneration {
     /// the best-matching element in the same step.
     fn aggregate_score_expr(&self, pks: &[String]) -> Result<LogicalExpr, DataFusionError> {
         let partition: Vec<LogicalExpr> = pks.iter().map(ident).collect();
-        let score_arg = col(SEARCH_SCORE_COLUMN_NAME);
+        let score_arg = ident(SEARCH_SCORE_COLUMN_NAME);
 
         let aggregation = match &self.mode {
             VectorScanMode::ListMulti { aggregation } => *aggregation,
@@ -431,7 +431,7 @@ impl ChunkedNonIndexVectorGeneration {
             .project(
                 [
                     pks.iter().map(ident).collect(),
-                    vec![col(SEARCH_SCORE_COLUMN_NAME), col("offset")],
+                    vec![ident(SEARCH_SCORE_COLUMN_NAME), col("offset")],
                 ]
                 .concat(),
             )?
@@ -461,7 +461,7 @@ impl ChunkedNonIndexVectorGeneration {
         // Then apply the window function in a separate step
         let window_expr = row_number()
             .partition_by(pks.iter().map(ident).collect())
-            .order_by(vec![col(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])
+            .order_by(vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])
             .build()?
             .alias("chunk_rank");
 
@@ -506,7 +506,7 @@ impl ChunkedNonIndexVectorGeneration {
                             ),
                         )
                         .alias(SEARCH_VALUE_COLUMN_NAME),
-                        col(SEARCH_SCORE_COLUMN_NAME),
+                        ident(SEARCH_SCORE_COLUMN_NAME),
                     ],
                 ]
                 .concat(),
@@ -531,8 +531,8 @@ impl ChunkedNonIndexVectorGeneration {
                 [
                     pks.iter().map(ident).collect(),
                     vec![
-                        col(SEARCH_SCORE_COLUMN_NAME),
-                        col(LIST_MULTI_MATCH_ELEMENT_ALIAS),
+                        ident(SEARCH_SCORE_COLUMN_NAME),
+                        ident(LIST_MULTI_MATCH_ELEMENT_ALIAS),
                     ],
                 ]
                 .concat(),
@@ -563,7 +563,7 @@ impl ChunkedNonIndexVectorGeneration {
         // (`chunk_rank = 1`), one to compute the aggregated per-pk score.
         let rank_window = row_number()
             .partition_by(pks.iter().map(ident).collect())
-            .order_by(vec![col(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])
+            .order_by(vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])
             .build()?
             .alias("chunk_rank");
 
@@ -594,11 +594,11 @@ impl ChunkedNonIndexVectorGeneration {
                         .map(|pk| Column::new(Some("rank"), pk).into())
                         .collect::<Vec<LogicalExpr>>(),
                     vec![
-                        col(LIST_MULTI_MATCH_ELEMENT_ALIAS).alias(SEARCH_VALUE_COLUMN_NAME),
+                        ident(LIST_MULTI_MATCH_ELEMENT_ALIAS).alias(SEARCH_VALUE_COLUMN_NAME),
                         // Surface the aggregated score under the
                         // canonical `_score` name that downstream RRF /
                         // consumers expect.
-                        col(AGG_SCORE_COLUMN_NAME).alias(SEARCH_SCORE_COLUMN_NAME),
+                        ident(AGG_SCORE_COLUMN_NAME).alias(SEARCH_SCORE_COLUMN_NAME),
                     ],
                 ]
                 .concat(),
@@ -637,8 +637,8 @@ impl ChunkedNonIndexVectorGeneration {
                     [
                         pks.iter().map(ident).collect(),
                         vec![
-                            col(SEARCH_SCORE_COLUMN_NAME),
-                            col(LIST_MULTI_MATCH_ELEMENT_ALIAS),
+                            ident(SEARCH_SCORE_COLUMN_NAME),
+                            ident(LIST_MULTI_MATCH_ELEMENT_ALIAS),
                             lit(idx_i64).alias("q_idx"),
                         ],
                     ]
@@ -669,13 +669,13 @@ impl ChunkedNonIndexVectorGeneration {
         let per_query_best_col = "per_query_best";
         let per_query_match_col = "per_query_match";
 
-        let per_query_sort = vec![col(SEARCH_SCORE_COLUMN_NAME).sort(false, false)];
+        let per_query_sort = vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)];
         let step1 = unioned
             .aggregate(
                 step1_group,
                 vec![
-                    max(col(SEARCH_SCORE_COLUMN_NAME)).alias(per_query_best_col),
-                    first_value(col(LIST_MULTI_MATCH_ELEMENT_ALIAS), per_query_sort)
+                    max(ident(SEARCH_SCORE_COLUMN_NAME)).alias(per_query_best_col),
+                    first_value(ident(LIST_MULTI_MATCH_ELEMENT_ALIAS), per_query_sort)
                         .alias(per_query_match_col),
                 ],
             )?
@@ -684,13 +684,13 @@ impl ChunkedNonIndexVectorGeneration {
         // Step 2: per pk — SUM per-query bests (late-interaction total);
         // pick the match element from whichever query scored highest.
         let step2_group: Vec<LogicalExpr> = pks.iter().map(ident).collect();
-        let match_sort = vec![col(per_query_best_col).sort(false, false)];
+        let match_sort = vec![ident(per_query_best_col).sort(false, false)];
         let aggregated = step1
             .aggregate(
                 step2_group,
                 vec![
-                    sum(col(per_query_best_col)).alias(SEARCH_SCORE_COLUMN_NAME),
-                    first_value(col(per_query_match_col), match_sort)
+                    sum(ident(per_query_best_col)).alias(SEARCH_SCORE_COLUMN_NAME),
+                    first_value(ident(per_query_match_col), match_sort)
                         .alias(SEARCH_VALUE_COLUMN_NAME),
                 ],
             )?
@@ -713,7 +713,7 @@ impl ChunkedNonIndexVectorGeneration {
             .collect();
 
         let plan = aggregated
-            .sort(vec![col(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])?
+            .sort(vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])?
             .join(
                 additional_table,
                 JoinType::Left,
@@ -729,7 +729,10 @@ impl ChunkedNonIndexVectorGeneration {
                         .iter()
                         .map(|pk| Column::new(Some("agg"), pk).into())
                         .collect::<Vec<LogicalExpr>>(),
-                    vec![col(SEARCH_VALUE_COLUMN_NAME), col(SEARCH_SCORE_COLUMN_NAME)],
+                    vec![
+                        ident(SEARCH_VALUE_COLUMN_NAME),
+                        ident(SEARCH_SCORE_COLUMN_NAME),
+                    ],
                 ]
                 .concat(),
             )?;

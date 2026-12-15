@@ -1,0 +1,18 @@
+---
+source: crates/test-framework/src/spicetest/datasets/worker.rs
+description: "Query: tpcds_q82"
+---
++------------------+-----------------------------------------------------------------------------------------------------------------------------------+-----------------+
+| i_item_id        | i_item_desc                                                                                                                       | i_current_price |
++------------------+-----------------------------------------------------------------------------------------------------------------------------------+-----------------+
+| AAAAAAAAABHOBAAA | Far industrial exhibitions want true, strong members. Dead lives leave then just pri                                              | 85.67           |
+| AAAAAAAAAIIBDAAA | Only classical areas must not love firmly national various notes. Concerned, legal expectations shall deteriorate special farme   | 81.33           |
+| AAAAAAAABMGDAAAA | Only technical visitors shall talk also bonds.                                                                                    | 72.60           |
+| AAAAAAAABOJOCAAA | Premises take so already different rates. Interests could score as military, international sa                                     | 74.07           |
+| AAAAAAAABOODCAAA | Occasional beds embark now                                                                                                        | 97.57           |
+| AAAAAAAADCHFCAAA | Conditions shall go decisions.                                                                                                    | 69.26           |
+| AAAAAAAADNADAAAA | Fast black days fight for a publishers; most other thoughts could suit circumstances; elections learn. Hot, black figures invite  | 91.62           |
+| AAAAAAAADONOCAAA | Ugly procedur                                                                                                                     | 94.71           |
+| AAAAAAAAEEMCAAAA | Extra, annual kinds produce other lights. Successful pp. should not tell home in a husbands. Centres ho                           | 87.93           |
+| AAAAAAAAELEIBAAA | Lacking days try democratic, similar decisions. Very possible possibilities identify once more great sons; great poets will make  | 76.94           |
++------------------+-----------------------------------------------------------------------------------------------------------------------------------+-----------------+
