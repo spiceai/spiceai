@@ -3746,6 +3746,7 @@ name = "cayenne-metastore-actions"
 version = "2.5.0-unstable"
 dependencies = [
  "blake3",
+ "criterion 0.7.0",
  "imbl",
  "prost 0.14.3",
  "snafu",
