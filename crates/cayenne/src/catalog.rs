@@ -2470,6 +2470,12 @@ pub trait MetadataCatalog: Send + Sync {
     /// (instead of bumping + reading back the DB counter) keeps the inlined-row
     /// sequence strictly above every value the allocator has handed out.
     ///
+    /// `delete_files` are delete-only key deletion vectors that hide the
+    /// file-backed copies of keys the appended rows replace. They commit in the
+    /// same transaction as the rows: committed apart, a crash between the two
+    /// leaves both copies of each replaced key, and the source's replay finds
+    /// the key inline and never deletes the file's copy.
+    ///
     /// Returns `Some(assigned_sequence)` when new `data` rows were appended (so
     /// the caller can advance its published-visibility watermark), or `None` when
     /// no new data rows were appended.
@@ -2480,6 +2486,7 @@ pub trait MetadataCatalog: Send + Sync {
         deleted_inlined_ids: Vec<String>,
         data: Vec<InlinedData>,
         assigned_sequence: i64,
+        delete_files: Vec<DeleteFile>,
     ) -> CatalogResult<Option<i64>>;
 
     /// Get all inlined delete entries for a table.
