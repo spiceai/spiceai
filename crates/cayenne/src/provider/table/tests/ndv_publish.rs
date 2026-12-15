@@ -654,14 +654,14 @@ async fn a_full_rewrite_started_before_the_unsketched_sketch_keeps_its_statistic
     );
 }
 
-/// A partition's append that folds the copies of a key it repeats records
-/// statistics naming every file of the snapshot it stages, the files the fold
-/// wrote among them, so none stays unsketched once they are recorded.
+/// An overwrite whose input repeats a key folds the copies, rewriting the
+/// files that hold them, and its statistics record names every file it leaves
+/// live, the fold's rewrites among them: none stays unsketched.
 #[tokio::test]
-async fn a_staged_append_that_folds_repeated_keys_names_every_file_it_stages() {
+async fn an_overwrite_that_folds_repeated_keys_names_every_file_it_writes() {
     let ctx = SessionContext::new();
-    let (provider, _catalog, _store) = create_object_native_upsert_table(
-        "ndv_staged_fold",
+    let (provider, catalog, _store) = create_object_native_upsert_table(
+        "ndv_overwrite_fold",
         &ctx,
         VortexConfig {
             inline_max_rows: 0,
@@ -669,45 +669,41 @@ async fn a_staged_append_that_folds_repeated_keys_names_every_file_it_stages() {
         },
     )
     .await;
+    let table_id = provider.table_metadata.table_id.clone();
     let schema = provider.table_schema();
-    let batches = vec![
-        id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
-        id_value_batch(Arc::clone(&schema), &[1, 3], &[11, 30]),
-    ];
-    let stream: SendableRecordBatchStream = Box::pin(
-        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
-            Arc::clone(&schema),
-            futures::stream::iter(batches.into_iter().map(Ok)),
-        ),
-    );
-    let prepared = provider
-        .begin_deferred_snapshot_append(stream, 1)
+    let source = MemorySourceConfig::try_new_exec(
+        &[vec![
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+            id_value_batch(Arc::clone(&schema), &[1, 3], &[11, 30]),
+        ]],
+        schema,
+        None,
+    )
+    .expect("overwrite source");
+    let plan = provider
+        .insert_into(&ctx.state(), source, InsertOp::Overwrite)
         .await
-        .expect("stage the append");
+        .expect("overwrite plan");
+    collect(plan, ctx.task_ctx()).await.expect("overwrite");
+    provider.flush_pending_maintenance().await.expect("flush");
+
     assert_eq!(
-        prepared.row_count(),
-        3,
+        catalog
+            .get_table_statistics(&table_id)
+            .await
+            .expect("read the record")
+            .map(|stats| (stats.num_rows, stats.num_rows_exact)),
+        Some((3, true)),
         "precondition: the repeat of id 1 is folded"
     );
-    // The files the append's write registered in its staging snapshot: the
-    // fold's replacements, not the files it replaced.
-    let mut staged: Vec<String> = provider
-        .uncommitted_files()
-        .files(prepared.staging_snapshot_id())
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    staged.sort();
-    assert!(!staged.is_empty(), "precondition: the append stages files");
-    let named = prepared
-        .sketched_file_names()
-        .expect("the append records statistics");
-    let unnamed: Vec<&String> = staged.iter().filter(|key| !named.contains(key)).collect();
-    assert!(
-        unnamed.is_empty(),
-        "every staged file is named: {unnamed:?} of {staged:?} not in {named:?}"
+    assert_eq!(
+        catalog
+            .unsketched_files(&table_id)
+            .await
+            .expect("read the unsketched files"),
+        Vec::<String>::new(),
+        "the overwrite's record names every file it wrote"
     );
-    prepared.rollback().await.expect("roll back");
 }
 
 /// A count this instance distrusts stays distrusted through a reload that

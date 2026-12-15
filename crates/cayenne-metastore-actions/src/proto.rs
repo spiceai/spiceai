@@ -163,6 +163,29 @@ pub struct RecordedStats {
     /// The identity of that schema; a scan of another schema does not use them.
     #[prost(fixed64, tag = "2")]
     pub schema: u64,
+    /// The columns the file stores as dictionaries in every chunk, read from
+    /// the footer the writer wrote. Absent when the writer did not record them,
+    /// which a reader of an older record gets too; present and empty when the
+    /// file stores none.
+    #[prost(message, optional, tag = "3")]
+    pub dictionary_columns: Option<DictionaryColumns>,
+}
+
+/// The top-level columns a data file stores as dictionaries in every chunk.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct DictionaryColumns {
+    #[prost(message, repeated, tag = "1")]
+    pub columns: Vec<DictionaryColumn>,
+}
+
+/// A column a data file stores as dictionaries in every chunk, and the most
+/// values any one of those dictionaries holds.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct DictionaryColumn {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(uint64, tag = "2")]
+    pub max_values: u64,
 }
 
 /// One deletion vector (`cayenne_delete_file`).
@@ -226,6 +249,20 @@ pub enum Select {
     All = 1,
     /// Every row except the listed ids.
     AllExcept = 2,
+}
+
+/// How the `payload` of an inline data entry is encoded. The entry states it,
+/// so a reader never infers the encoding from the payload's bytes, and a later
+/// encoding takes the next value. A reader refuses an entry whose value it does
+/// not know; it keeps the entry's bytes and value as recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum InlineEncoding {
+    /// An Arrow IPC stream. The value of an entry that records none.
+    ArrowIpc = 0,
+    /// An Arrow IPC stream, zstd-compressed in independent frames behind a
+    /// table of their lengths.
+    ArrowIpcZstdFramed = 1,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -499,6 +536,10 @@ pub struct InlinedData {
     pub seq: i64,
     #[prost(string, tag = "7")]
     pub created_at: String,
+    /// How `payload` is encoded: an [`InlineEncoding`] value, kept as recorded
+    /// when this build does not know it.
+    #[prost(enumeration = "InlineEncoding", tag = "8")]
+    pub encoding: i32,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -514,6 +555,10 @@ pub struct UpdateInlinedData {
     /// Guard: the SQL transaction required this inline row to exist.
     #[prost(bool, tag = "5")]
     pub require_present: bool,
+    /// How `payload` is encoded: an [`InlineEncoding`] value. It replaces the
+    /// row's recorded encoding together with its payload.
+    #[prost(enumeration = "InlineEncoding", tag = "6")]
+    pub encoding: i32,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -925,5 +970,74 @@ impl Action {
                 Kind::MarkUnsketched(_) => "MarkUnsketched",
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::{DictionaryColumn, DictionaryColumns, RecordedStats};
+
+    /// [`RecordedStats`] as a build that predates its dictionary columns reads it.
+    #[derive(Clone, PartialEq, Eq, prost::Message)]
+    struct RecordedStatsWithoutDictionaryColumns {
+        #[prost(bytes = "bytes", tag = "1")]
+        blob: prost::bytes::Bytes,
+        #[prost(fixed64, tag = "2")]
+        schema: u64,
+    }
+
+    /// A file's dictionary columns survive encoding, and a recorded empty list
+    /// stays apart from none recorded. A build that predates the field reads a
+    /// record carrying it, and a record without it reads as none recorded.
+    #[test]
+    fn recorded_stats_dictionary_columns_survive_the_wire() {
+        let blob = prost::bytes::Bytes::from_static(b"stats");
+        let older = RecordedStatsWithoutDictionaryColumns {
+            blob: blob.clone(),
+            schema: 7,
+        };
+        for dictionary_columns in [
+            None,
+            Some(DictionaryColumns::default()),
+            Some(DictionaryColumns {
+                columns: vec![
+                    DictionaryColumn {
+                        name: "service".into(),
+                        max_values: 8,
+                    },
+                    DictionaryColumn {
+                        name: "url.path".into(),
+                        max_values: u64::MAX,
+                    },
+                ],
+            }),
+        ] {
+            let written = RecordedStats {
+                blob: blob.clone(),
+                schema: 7,
+                dictionary_columns,
+            };
+            let bytes = written.encode_to_vec();
+            assert_eq!(
+                RecordedStats::decode(bytes.as_slice()).expect("decode the record"),
+                written
+            );
+            assert_eq!(
+                RecordedStatsWithoutDictionaryColumns::decode(bytes.as_slice())
+                    .expect("an older build decodes the record"),
+                older
+            );
+        }
+        assert_eq!(
+            RecordedStats::decode(older.encode_to_vec().as_slice())
+                .expect("decode an older record"),
+            RecordedStats {
+                blob,
+                schema: 7,
+                dictionary_columns: None,
+            }
+        );
     }
 }

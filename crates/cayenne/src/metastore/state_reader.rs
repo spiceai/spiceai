@@ -26,9 +26,10 @@ limitations under the License.
 use crate::{
     catalog::{CatalogError, CatalogResult},
     metadata::{
-        ColdTierFile, DeleteFile, DeletionType, IndexRunRecord, InlinedData, InlinedDataStats,
-        InlinedDelete, PartitionMetadata, PartitionSpecField, RecordedFileStatistics, SnapshotFile,
-        TableMetadata, TableStatistics, TableStorageStats, VortexConfig,
+        ColdTierFile, DeleteFile, DeletionType, DictionaryColumn, IndexRunRecord, InlinedData,
+        InlinedDataStats, InlinedDelete, PartitionMetadata, PartitionSpecField,
+        RecordedFileStatistics, SnapshotFile, TableMetadata, TableStatistics, TableStorageStats,
+        VortexConfig,
     },
 };
 use cayenne_metastore_actions::{DatasetState, ObjRef, TableState, proto};
@@ -489,6 +490,7 @@ impl DatasetStateReader {
                 table_id: table_id.to_string(),
                 partition_key: r.partition_key.clone(),
                 data_ipc: r.raw_payload.to_vec(),
+                encoding: crate::inline_payload::Encoding::from_recorded(r.encoding),
                 record_count: r.count,
                 sequence_number: r.seq,
                 created_at: r.created_at.clone(),
@@ -640,6 +642,16 @@ fn snapshot_file(table_id: &str, snapshot_id: &str, f: &proto::FileEntry) -> Sna
             rows: f.rows,
             blob: recorded.blob.clone(),
             schema: recorded.schema,
+            dictionary_columns: recorded.dictionary_columns.as_ref().map(|columns| {
+                columns
+                    .columns
+                    .iter()
+                    .map(|column| DictionaryColumn {
+                        name: column.name.clone(),
+                        max_values: column.max_values,
+                    })
+                    .collect()
+            }),
         }),
         partition_values: f.partition.as_ref().map(|p| p.values.clone()),
         sketch_pending: false,

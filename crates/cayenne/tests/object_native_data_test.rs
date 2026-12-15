@@ -5798,6 +5798,94 @@ fn id_and_value_sketches(ids: std::ops::RangeInclusive<i64>) -> cayenne::hll::Nd
     sketches
 }
 
+/// An inline flush moves buffered rows into a data file and adds their
+/// distinct-value sketches to the table's statistics record: the record names
+/// the file it wrote as sketched, so the next open does not find it
+/// unsketched, stop serving the row count as exact, and read it again.
+#[tokio::test]
+async fn an_inline_flush_names_the_files_it_writes_as_sketched() {
+    let (_setup, catalog, table, ctx) = create_with_config(
+        "events",
+        VortexConfig {
+            inline_max_rows: 10_000,
+            inline_max_bytes: 64 * 1024 * 1024,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    assert_eq!(
+        table
+            .checkpoint_inlined_data()
+            .await
+            .expect("flush the inline rows"),
+        100,
+        "precondition: the rows were buffered inline and the flush wrote them"
+    );
+    table.flush_pending_maintenance().await.expect("flush");
+
+    assert_eq!(
+        count_and_sum(&ctx, "events").await,
+        (100, expected_sum(1, 100))
+    );
+    assert_eq!(
+        catalog
+            .unsketched_files(&table_id)
+            .await
+            .expect("read the unsketched files"),
+        Vec::<String>::new(),
+        "the flush's statistics record names the file it wrote"
+    );
+    assert_eq!(
+        cayenne::hll::NdvSketches::deserialize(&published_ndv(&catalog, &table_id).await)
+            .expect("the sketches read"),
+        id_and_value_sketches(1..=100),
+        "the published sketches hold the flushed rows"
+    );
+
+    // The same rows again: their flush adds nothing to the published
+    // sketches, and its record still names the file it wrote.
+    let published = published_ndv(&catalog, &table_id).await;
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    assert_eq!(
+        table
+            .checkpoint_inlined_data()
+            .await
+            .expect("flush the inline rows"),
+        100,
+        "precondition: the repeated rows were buffered inline and the flush wrote them"
+    );
+    table.flush_pending_maintenance().await.expect("flush");
+    assert_eq!(
+        published_ndv(&catalog, &table_id).await,
+        published,
+        "precondition: the repeated rows add nothing to the published sketches"
+    );
+    assert_eq!(
+        count_and_sum(&ctx, "events").await,
+        (200, 2 * expected_sum(1, 100))
+    );
+    assert_eq!(
+        catalog
+            .unsketched_files(&table_id)
+            .await
+            .expect("read the unsketched files"),
+        Vec::<String>::new(),
+        "the second flush's record names the file it wrote"
+    );
+}
+
 /// A staged append (the path a write-through dataset takes) records its rows'
 /// statistics once they are visible: the published sketches hold every row,
 /// and its files are not left unsketched.

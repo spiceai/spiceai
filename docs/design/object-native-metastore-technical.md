@@ -165,7 +165,8 @@ Internal constants, not head fields and not user settings:
 | B, K | Batch byte budget and record-count limit | 64 KiB, 64 records |
 | R | Largest record | 32 KiB; a record above 16 KiB stores its payload as an object |
 | M | Head content outside the window (fields, envelopes, the batch index at its largest, 1,024 entries) | Derived |
-| Checkpoint cadence | Batches above the floor before the writer checkpoints | 1 |
+| Checkpoint cadence | Batches above the floor before the writer checkpoints | 8 |
+| Checkpoint page uploads | Pages of one checkpoint uploaded at once | 32 to an object store, 2 to a local directory |
 | Log retention | How long log objects stay after the floor passes them | 10 minutes |
 | T | Retention of data files and deletion vectors | 1 hour |
 | S | Replica view lag: a replica query serves every commit acknowledged at least S before it started | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
@@ -307,8 +308,9 @@ lost record from one that never existed, because every number from the floor to
   [budgets](#protocol-constants). A sealer copies each record's original bytes.
 - **The floor moves only to a batch end,** so a batch is wholly retained or
   wholly reclaimable.
-- **A checkpoint bounds the batch index.** The writer checkpoints after each
-  sealed batch today, well before the index reaches its 1,024 entries.
+- **A checkpoint bounds the batch index.** The writer checkpoints once the
+  head lists eight sealed batches, or half of what it can list when that is
+  fewer, well before the index reaches its 1,024 entries.
 
 Model: `window-storage*`, `commits-commit-no-copy-2-exhaust`, `commits-commit-no-observed-2-exhaust`, `window-storage-no-exists-5-exhaust`, `window-storage-no-stable-cut-5-exhaust`, `window-storage-no-final-5-exhaust`, `window-storage-no-range-5-exhaust`.
 
@@ -623,6 +625,23 @@ beside the commits, on a blocking thread, and one checkpoint uploads at a time:
 its floor is recorded at the first commit after the upload finishes, and a
 commit waits for it only once the head lists half its batch index (at most 32
 batches) above its floor.
+
+A checkpoint uploads every page that changed since the last one, and a table's
+write buffer is state: its entries hold the rows of appends not yet in data
+files, and a flush replaces them all every few dozen commits. A checkpoint after
+each batch would therefore write most buffered rows a second time, so the writer
+checkpoints after eight batches: one upload per 512 commits at the batch record
+limit. A log that opens replays the batches above its floor: eight in the steady
+state, and up to the 32 a commit lets an upload fall behind. A writer whose head
+can list fewer than sixteen batches checkpoints at half of what it can list, so
+the batch index never fills first. Each commit still folds the records of the
+batch it sealed into the state the next checkpoint encodes, also while a
+checkpoint uploads, so a commit folds one batch (the first after an open, every
+batch the open replayed) and no record is held in memory past its batch. The
+pages upload 32 at a time to an object store and two at a time to a
+local directory, which makes each page durable with a flush the device takes
+one at a time: more at once only form a queue that the next commit's own writes
+wait behind.
 
 #### Paged checkpoints
 
@@ -1287,8 +1306,10 @@ hint (`statistics_to_inexact`).
   adds stay unsketched until the record that publishes their sketches names
   them, so a writer that stops without publishing loses nothing for good: the
   writer that opens the table next reads its unsketched files, sketches them
-  again and publishes the result. A compaction marks none of its own files; a
-  subset compaction records no statistics. A full compaction replaces the
+  again and publishes the result. An inline flush's file is a write's: the
+  record that adds the flushed rows' sketches to the published ones names it.
+  A compaction marks none of its own files; a subset compaction records no
+  statistics. A full compaction replaces the
   statistics: it sketches every row it rewrites, plus the rows of any write
   that lands during it (inline rows and file groups, read again), and
   publishes the result, which names every file it read or wrote. If it cannot

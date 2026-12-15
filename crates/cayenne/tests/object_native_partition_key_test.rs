@@ -29,6 +29,7 @@ use cayenne::MetadataCatalog;
 use cayenne::metadata::{CreateTableOptions, VortexConfig};
 use cayenne::provider::partition_key::PartitionKeyField;
 use datafusion::datasource::TableProvider;
+use datafusion::logical_expr::dml::InsertOp;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionContext, col, lit};
 
@@ -1257,5 +1258,148 @@ async fn a_key_too_large_to_record_leaves_its_files_unmerged_and_every_row_reada
         let (ids, _) = ids_and_files_where_in(&ctx, WIDE, &format!("tenant = '{tenant}'")).await?;
         assert_eq!(ids, expected, "the rows of key {residue}");
     }
+    Ok(())
+}
+
+const SMALL: &str = "small_keyed";
+
+/// A write small enough to keep in the inline tier is kept there only when the
+/// key of each of its rows can be computed. A flush writes the inline rows to
+/// files by key, so rows whose key fails on them would be acknowledged and then
+/// fail every flush, with the rows written before them. Such a write goes to
+/// files and is refused there, as an append and as a replace of the whole
+/// table; the rows already inline are still flushed, and the table still reads
+/// and writes.
+#[tokio::test]
+async fn a_small_write_whose_key_cannot_be_computed_is_refused_and_the_inline_rows_still_flush()
+-> TestResult {
+    use datafusion::scalar::ScalarValue;
+    use runtime_table_partition::creator::filename::encode_key;
+
+    let fixture = common::TestFixture::new(common::BackendType::ObjectNative).await?;
+    let catalog: Arc<dyn MetadataCatalog> = Arc::clone(&fixture.catalog) as _;
+    let ctx = SessionContext::new();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("divisor", DataType::Int64, false),
+    ]));
+    let rows = |ids: std::ops::Range<i64>, divisor: i64| {
+        let ids: Vec<i64> = ids.collect();
+        let divisors = vec![divisor; ids.len()];
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(Int64Array::from(divisors)),
+            ],
+        )
+        .expect("batch")
+    };
+    let table = Arc::new(
+        fixture
+            .data_store
+            .create_with(
+                Arc::clone(&catalog),
+                ctx.runtime_env(),
+                CreateTableOptions {
+                    table_name: SMALL.to_string(),
+                    schema: Arc::clone(&schema),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: fixture.data_store.base_path(SMALL),
+                    partition_column: None,
+                    vortex_config: config(),
+                },
+                |builder| {
+                    builder.with_partition_key(vec![PartitionKeyField {
+                        name: "share".to_string(),
+                        expression: "1000 / divisor".to_string(),
+                        expr: lit(1000_i64) / col("divisor"),
+                    }])
+                },
+            )
+            .await?,
+    );
+    ctx.register_table(SMALL, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    let share_tag =
+        |share: i64| vec![encode_key(&ScalarValue::Int64(Some(share))).expect("share tag")];
+    let sorted = |mut tags: Vec<Option<Vec<String>>>| {
+        tags.sort();
+        tags
+    };
+    let refused = |written: &Result<u64, String>| {
+        written
+            .as_ref()
+            .map_err(|error| error.contains("Divide by zero"))
+            .copied()
+    };
+
+    // Appends under the inline threshold: the table keeps them without a file.
+    common::insert_batch(&table, rows(0..10, 1)).await?;
+    common::insert_batch(&table, rows(10..20, 2)).await?;
+    assert_eq!(
+        file_tags_of(&fixture, SMALL).await?,
+        Vec::<Option<Vec<String>>>::new(),
+        "premise: the small appends are inline, in no file"
+    );
+
+    // An append of rows whose key divides by zero, then the flush of the inline
+    // rows, which holds them when the append was kept inline.
+    let appended = common::insert_batch(&table, rows(20..30, 0))
+        .await
+        .map_err(|error| error.to_string());
+    let flushed = table
+        .checkpoint_inlined_data()
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        (refused(&appended), flushed.clone()),
+        (Err(true), Ok(20)),
+        "the append is refused for its key, and the flush writes the 20 rows inline before it: \
+         append {appended:?}, flush {flushed:?}"
+    );
+    assert_eq!(
+        sorted(file_tags_of(&fixture, SMALL).await?),
+        sorted(vec![Some(share_tag(500)), Some(share_tag(1000))]),
+        "the flush wrote one file for each key of the rows it held"
+    );
+    assert_eq!(ids_of(&ctx, SMALL).await?, (0..20).collect::<Vec<_>>());
+
+    // A replace of the whole table by such rows, small enough to be kept inline
+    // too, and the flush after it.
+    let replaced = common::write_batches(&table, vec![rows(30..40, 0)], InsertOp::Overwrite)
+        .await
+        .map_err(|error| error.to_string());
+    let flushed = table
+        .checkpoint_inlined_data()
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        (refused(&replaced), flushed.clone()),
+        (Err(true), Ok(0)),
+        "the replace is refused for its key, and leaves no row inline: \
+         replace {replaced:?}, flush {flushed:?}"
+    );
+    assert_eq!(
+        ids_of(&ctx, SMALL).await?,
+        (0..20).collect::<Vec<_>>(),
+        "the refused replace left the table as it was"
+    );
+
+    // The table still takes small writes, inline, and flushes them.
+    common::insert_batch(&table, rows(40..50, 4)).await?;
+    assert_eq!(table.checkpoint_inlined_data().await?, 10);
+    assert_eq!(
+        sorted(file_tags_of(&fixture, SMALL).await?),
+        sorted(vec![
+            Some(share_tag(250)),
+            Some(share_tag(500)),
+            Some(share_tag(1000))
+        ])
+    );
+    assert_eq!(
+        ids_of(&ctx, SMALL).await?,
+        (0..20).chain(40..50).collect::<Vec<_>>()
+    );
     Ok(())
 }

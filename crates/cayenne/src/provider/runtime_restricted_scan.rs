@@ -44,6 +44,7 @@ use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
 };
 use datafusion::physical_plan::metrics::MetricsSet;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildStats, ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
@@ -311,6 +312,33 @@ impl ExecutionPlan for RuntimeRestrictedScanExec {
 
     fn cardinality_effect(&self) -> CardinalityEffect {
         CardinalityEffect::LowerEqual
+    }
+
+    /// Passes a projection to the scan beneath, so it stops decoding columns
+    /// nothing above reads, and keeps the narrowing over the result.
+    ///
+    /// The narrowing is unchanged by it: the selection comes from the file
+    /// scan's predicate, which a file source holds over the table's columns
+    /// whatever it projects, and the files it removes are the same scan's files.
+    /// The projection is re-rooted on the input first, because an input reads
+    /// the projection's input when it takes one (see
+    /// `CayenneAccelerationExec::try_swapping_with_projection`). Both nodes
+    /// output the same schema, so the expressions carry over unchanged.
+    fn try_swapping_with_projection(
+        &self,
+        projection: &ProjectionExec,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let projection = ProjectionExec::try_new_with_schema_metadata(
+            projection.expr().iter().cloned(),
+            Arc::clone(&self.input),
+            projection.schema().as_ref(),
+        )?;
+        Ok(self
+            .input
+            .try_swapping_with_projection(&projection)?
+            .map(|input| {
+                Arc::new(Self::new(input, Arc::clone(&self.provider))) as Arc<dyn ExecutionPlan>
+            }))
     }
 
     fn gather_filters_for_pushdown(

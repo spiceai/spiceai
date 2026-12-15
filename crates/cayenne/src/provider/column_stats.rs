@@ -810,6 +810,26 @@ impl ColumnStatsAccumulator {
             &self.schema,
         )
     }
+
+    /// `existing_blob` with each column's minimum and maximum widened to take
+    /// in this accumulator's rows, for rows the existing aggregate already
+    /// counts: [`Self::merged_file_statistics_blob`] would add their nulls to
+    /// counts that already hold them. See
+    /// [`crate::stats::widen_serialized_bounds`].
+    pub(crate) fn widened_bounds_blob(&self, existing_blob: &[u8]) -> Option<Vec<u8>> {
+        let Ok(state) = self.state.lock() else {
+            tracing::debug!(
+                "ColumnStatsAccumulator: mutex poisoned in widened_bounds_blob(), returning None"
+            );
+            return None;
+        };
+        crate::stats::widen_serialized_bounds(
+            existing_blob,
+            &state.columns,
+            &self.dtypes,
+            &self.schema,
+        )
+    }
 }
 
 #[cfg(test)]
