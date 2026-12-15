@@ -70,9 +70,9 @@ pub mod testing {
         Reclaimed, StoreCounters, StoredMeta,
     };
     pub use crate::node_cache::{
-        BLOCKS_DIR, Tuning, UploadCutPause, UploadCutStage, block_claims, freeing_bytes,
-        inflight_claims, open_with, path_generation, pause_upload_cut, pending_claims, ready_claim,
-        upload_lane_full, with_block_store,
+        BLOCKS_DIR, Eviction, Tuning, UploadCutPause, UploadCutStage, WritePath, block_claims,
+        freeing_bytes, inflight_claims, open_with, path_generation, pause_upload_cut,
+        pending_claims, ready_claim, take_write_path, upload_lane_full, with_block_store,
     };
     pub use crate::volume::Reserve;
 }
