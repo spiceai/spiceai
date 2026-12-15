@@ -637,15 +637,15 @@ impl PhysicalExpr for ClusterKeyExpr {
     }
 }
 
-/// Project `input`'s columns plus its clustering key over the columns at
-/// `clustering_indices`, as a trailing column. Returns the plan and the key
-/// column's name ([`cluster_key_column_name`]); sorting the plan by that column
-/// ascending clusters its rows.
+/// Return a plan with `input`'s columns first, and the name of the column whose
+/// ascending order clusters its rows over the columns at `clustering_indices`.
+/// Keep only `input`'s columns after the sort ([`without_cluster_key`]).
 ///
-/// Several columns key on the Hilbert curve ([`ClusterKeyExpr`]). A single
-/// clusterable column is its own key: a one-dimensional curve is that column's
-/// order, and the curve key would merge strings that share their first 16 bytes
-/// and clamp values outside `bounds`.
+/// Several columns key on the Hilbert curve ([`ClusterKeyExpr`]), projected as a
+/// trailing column ([`cluster_key_column_name`]). A single clusterable column is
+/// its own key, so the plan is `input` and the name is that column's: a
+/// one-dimensional curve is that column's order, and the curve key would merge
+/// strings that share their first 16 bytes and clamp values outside `bounds`.
 ///
 /// A projection runs in each of `input`'s partitions, so the key is computed in
 /// all of them concurrently. `bounds` positionally matches
@@ -661,6 +661,13 @@ pub(crate) fn with_cluster_key(
     bounds: Vec<ColumnBounds>,
 ) -> DFResult<(Arc<dyn ExecutionPlan>, String)> {
     let schema = input.schema();
+    if let &[i] = clustering_indices
+        && let Some(field) = schema.fields().get(i)
+        && is_clusterable(field.data_type())
+    {
+        let name = field.name().clone();
+        return Ok((input, name));
+    }
     let key_name = cluster_key_column_name(&schema);
     let column = |i: usize| -> DFResult<Arc<dyn PhysicalExpr>> {
         let field = schema.fields().get(i).ok_or_else(|| {
@@ -671,22 +678,13 @@ pub(crate) fn with_cluster_key(
         })?;
         Ok(Arc::new(Column::new(field.name(), i)))
     };
-    let key: Arc<dyn PhysicalExpr> = match clustering_indices {
-        &[i] if schema
-            .fields()
-            .get(i)
-            .is_some_and(|field| is_clusterable(field.data_type())) =>
-        {
-            column(i)?
-        }
-        _ => Arc::new(ClusterKeyExpr {
-            columns: clustering_indices
-                .iter()
-                .map(|&i| column(i))
-                .collect::<DFResult<_>>()?,
-            bounds: bounds.into(),
-        }),
-    };
+    let key: Arc<dyn PhysicalExpr> = Arc::new(ClusterKeyExpr {
+        columns: clustering_indices
+            .iter()
+            .map(|&i| column(i))
+            .collect::<DFResult<_>>()?,
+        bounds: bounds.into(),
+    });
     let mut exprs = (0..schema.fields().len())
         .map(|i| Ok(ProjectionExpr::new(column(i)?, schema.field(i).name())))
         .collect::<DFResult<Vec<_>>>()?;
@@ -694,8 +692,8 @@ pub(crate) fn with_cluster_key(
     Ok((Arc::new(ProjectionExec::try_new(exprs, input)?), key_name))
 }
 
-/// Project away the trailing key column [`with_cluster_key`] added, keeping
-/// the first `columns` columns.
+/// Keep the first `columns` columns of a [`with_cluster_key`] plan, dropping
+/// the key column it added, if any.
 ///
 /// # Errors
 ///
@@ -720,8 +718,8 @@ pub(crate) fn without_cluster_key(
     Ok(Arc::new(ProjectionExec::try_new(exprs, keyed)?))
 }
 
-/// Drop the trailing clustering key column, returning a batch in `original`
-/// schema.
+/// Keep a [`with_cluster_key`] batch's first columns as a batch in `original`
+/// schema, dropping the key column the plan added, if any.
 ///
 /// # Errors
 ///
