@@ -72,9 +72,7 @@ pub use planning::{
     CayenneOptimizerRules, EnginePhysicalCodec, LocalMergePlanInput, OptimizerConfigSettings,
     TableProviderPredicate,
 };
-pub use store::{
-    AcceleratedStore, EngineTransaction, StagedAppend, TransactionCommitError, WritesUnfinished,
-};
+pub use store::{AcceleratedStore, EngineTransaction, StagedAppend, TransactionCommitError};
 
 pub mod keep_first;
 pub mod pk_write_guard;

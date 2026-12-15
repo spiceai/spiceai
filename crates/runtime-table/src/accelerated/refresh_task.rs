@@ -937,16 +937,9 @@ impl RefreshTask {
         super::sink::wait_for_table_writes(self.accelerator.as_ref())
             .await
             .map_err(|source| {
-                RetryError::transient(
-                    match source.downcast_ref::<data_accelerator_api::WritesUnfinished>() {
-                        Some(unfinished) => super::Error::RefreshNotApplied {
-                            message: unfinished_write_message(unfinished.waited),
-                        },
-                        None => super::Error::FailedToRefreshDataset {
-                            source: DataFusionError::External(source),
-                        },
-                    },
-                )
+                RetryError::transient(super::Error::FailedToRefreshDataset {
+                    source: DataFusionError::External(source),
+                })
             })?;
         restore.ended = true;
         Ok(())
@@ -3882,15 +3875,6 @@ fn snapshot_schema_mismatch_detail(
     }
 }
 
-/// Why a refresh after a dropped run did not apply, when the acceleration's earlier
-/// writes did not finish within `waited`. Logged after "Failed to refresh dataset {name}: ".
-fn unfinished_write_message(waited: Duration) -> String {
-    format!(
-        "an earlier write to its acceleration did not finish within {} s, so this refresh was not applied and the previous data is still served. The next attempt waits for that write again.",
-        waited.as_secs()
-    )
-}
-
 /// Marks [`RefreshTask::owes_write_wait`] when a run, or the wait it owes, is
 /// dropped or fails before it ends.
 struct DroppedRunGuard<'a> {
@@ -6310,17 +6294,6 @@ mod tests {
     /// Only a run dropped before it ended can leave a commit running, so only the
     /// refresh after one waits for the acceleration's writes; a refresh after one
     /// that ended does not, and the wait is owed once.
-    #[test]
-    fn an_unfinished_earlier_write_names_its_wait_and_what_happens_next() {
-        assert_eq!(
-            crate::accelerated::Error::RefreshNotApplied {
-                message: unfinished_write_message(Duration::from_secs(30)),
-            }
-            .to_string(),
-            "an earlier write to its acceleration did not finish within 30 s, so this refresh was not applied and the previous data is still served. The next attempt waits for that write again."
-        );
-    }
-
     #[tokio::test]
     async fn only_a_refresh_after_a_dropped_run_waits_for_writes() {
         assert_eq!(
