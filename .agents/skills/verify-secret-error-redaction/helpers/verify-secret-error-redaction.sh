@@ -483,7 +483,7 @@ version: v1
 kind: Spicepod
 name: secret-error-redaction
 datasets:
-  - from: s3://spiceai-demo-datasets/tpch/nation/
+  - from: s3://spice-datasets-gjezag77s0hu/tpch/nation/
     name: nation
     params:
       file_format: parquet

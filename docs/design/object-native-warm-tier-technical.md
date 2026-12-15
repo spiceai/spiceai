@@ -22,10 +22,15 @@ Enhancement [#15971](https://github.com/spiceai/spiceai/issues/15971).
   `cayenne_warm_tier_path` set them ([Sizing](#sizing)).
 - Losing it costs only refetches. Results are identical with it on or off.
 
-Code: the `object-store-cache` crate is the warm tier (block store, read and
-write paths, eviction); `crates/cayenne/src/disk_cache.rs`, the table provider
-and `crates/accelerators/accelerator-cayenne/src/disk_cache.rs` decide whether
-it is on, what it may hold, and reconcile it with committed state.
+The warm tier is the tier as a whole: its directory, that directory's volume
+and its size. The blocks are one component of it, kept in `blocks/`; the lock
+in the tier's root is held for the whole tier.
+
+Code: the `object-store-cache` crate is the warm tier's block component (block
+store, read and write paths, eviction); `crates/cayenne/src/disk_cache.rs`, the
+table provider and `crates/accelerators/accelerator-cayenne/src/disk_cache.rs`
+decide whether it is on, what it may hold, and reconcile it with committed
+state.
 
 ## Where a read is served from
 
@@ -233,7 +238,7 @@ store and not resident: one refetch. Puts, uploads and copies evict their
 target, and renames their source and target, the same way.
 
 **If durable eviction fails**, the warm tier turns itself off for that namespace,
-writes and syncs `<warm tier dir>/DISCARD`, and forwards the change. The next open
+writes and syncs `<warm tier dir>/blocks/DISCARD`, and forwards the change. The next open
 finds the marker and starts empty. If the marker cannot be written either,
 the failure is counted and the change still goes ahead: the warm tier never
 blocks a delete or overwrite. It then relies on write-once names: entries left
@@ -260,7 +265,7 @@ reclaim removes them.
   removing the blocks queued and written.
 - **Crash.** Blocks written before a crash have no size on record, so they
   are not served until a read learns the object's size from the store. The
-  next reconcile removes them if the file is not in committed state; a file
+  next reconcile removes them if the catalog does not record the file; a file
   whose upload completed and committed keeps them, and its write-once name
   means they hold its bytes. An overwrite of the path followed by a crash
   mid-upload could serve stale blocks once a read learns the new size;
@@ -278,10 +283,19 @@ the store; readers never delete data files at all.
 ### Reconciliation
 
 What happens: each table periodically compares the warm tier with its committed
-state and evicts every held file its current snapshot does not name.
+state and evicts every held file its current snapshot does not name, except
+files a commit is about to make readable.
 
 The table reads its files from the object-native catalog
-(`cacheable_files`): live data files and deletion vectors. The crate's
+(`cacheable_files`): live data files and deletion vectors. It adds the files
+its own writes hold (`uncommitted_files.rs`) and those the catalog records for
+a snapshot that is not live yet, such as a compaction's output. Both were
+written through the warm tier before the commit that makes them readable, and
+evicting them would leave that commit's first queries to the object store. A
+write holds its files once all of them are uploaded, so a round that overlaps
+that moment can still evict them. A cancelled write or an interrupted
+commit can leave files kept with no commit to come; their blocks leave when
+their space is needed. The crate's
 `evict_unreferenced` takes the namespace, the dataset prefix and that keep
 set, walks only the objects under the prefix (resident or with reads in
 progress), and evicts the rest durably. Objects of other datasets are left
@@ -612,19 +626,20 @@ Under `.spice/data/warm/` by default (or `cayenne_warm_tier_path`); the
 directory is disposable:
 
 ```text
-<dir>/lock                    exclusive lock, taken before anything else
-<dir>/DISCARD                 present: the next open removes every slab
-<dir>/slabs/slab-<id>.dat     packed entries, append-only
-<dir>/slabs/slab-<id>.idx     index of a sealed slab
-<dir>/slabs/slab-<id>.del     tombstones for entries removed from the slab
+<dir>/lock                           exclusive lock for the whole tier, taken before anything else
+<dir>/blocks/DISCARD                 present: the next open removes every slab
+<dir>/blocks/slabs/slab-<id>.dat     packed entries, append-only
+<dir>/blocks/slabs/slab-<id>.idx     index of a sealed slab
+<dir>/blocks/slabs/slab-<id>.del     tombstones for entries removed from the slab
 ```
 
-An open also removes a `<dir>/staging` directory that earlier versions left.
+The root holds the tier's lock and one folder per component; besides the
+lock, the blocks touch nothing outside `blocks/`.
 
 `<id>` is a zero-padded `u32`, never reused. A slab holds up to 256 MiB, or a
 quarter of the budget when that is less. One active slab takes appends; a
-full one is sealed and never appended to again. The directory is mode `0700`
-and every file `0600`, whatever the umask.
+full one is sealed and never appended to again. The directory and its folders
+are mode `0700` and every file `0600`, whatever the umask.
 
 **Entry.** A 4 KiB header page, then the block's bytes padded to 4 KiB, so
 data is page-aligned; one positional write covers the entry.
@@ -675,8 +690,7 @@ Opening the warm tier rebuilds the in-memory index from the slabs:
 
 1. **Lock** `<dir>/lock` (non-blocking, exclusive). A second warm tier, in this
    or another process, fails with "locked". The lock dies with the process. A
-   `DISCARD` marker empties the directory first, and a legacy `staging`
-   directory is removed.
+   `blocks/DISCARD` marker empties `blocks/slabs` first.
 2. **List.** `*.tmp` files are removed, and any `.idx` or `.del` whose `.dat`
    is gone, so a later slab never inherits it.
 3. **Load each slab**, eight at once. A sealed slab reads its `.idx`. The slab

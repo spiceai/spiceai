@@ -45,8 +45,8 @@ use object_store_cache::{Cacheable, NodeCache, NodeCacheConfig, NodeCacheStats};
 use tokio::sync::Notify;
 
 use crate::support::{
-    FaultStore, MIB, TestStore, ThreadGate, all_paths, assert_same, config, dat_bytes, data,
-    find_in_slabs, flip_byte, put, slab_names, slice,
+    FaultStore, MIB, TestStore, ThreadGate, all_paths, assert_same, blocks_dir, config, dat_bytes,
+    data, find_in_slabs, flip_byte, put, slab_dir, slab_names, slice,
 };
 
 struct Rng(u64);
@@ -654,7 +654,7 @@ async fn unwritable_dir_serves_from_store() {
         Arc::clone(&store) as Arc<dyn ObjectStore>,
         all_paths(),
     );
-    let slabs = tmp.path().join("slabs");
+    let slabs = slab_dir(&blocks_dir(tmp.path()));
     std::fs::set_permissions(&slabs, std::fs::Permissions::from_mode(0o555)).expect("chmod");
 
     let p = Path::from("d/a.vortex");
@@ -677,7 +677,7 @@ async fn unwritable_dir_serves_from_store() {
 
     // Opening a cache whose directory cannot be created is an error, not a
     // panic.
-    let blocked = tmp.path().join("slabs").join("nested");
+    let blocked = slabs.join("nested");
     let err = NodeCache::open(config(&blocked))
         .await
         .expect_err("open in unwritable dir");
@@ -919,7 +919,7 @@ async fn corrupt_block_same_length_is_refetched() {
 
     // Flip one byte inside block 1's data, in place: same length.
     let block1 = &obj[1 << 20..(1 << 20) + 64];
-    let (slab, at) = find_in_slabs(tmp.path(), block1);
+    let (slab, at) = find_in_slabs(&blocks_dir(tmp.path()), block1);
     flip_byte(&slab, at + 777, 0x5A);
 
     let got = cached
@@ -969,7 +969,7 @@ async fn corrupt_requested_chunk_is_dropped_and_refetched() {
     cache.wait_idle().await;
     assert_eq!(store.gets(), 1);
 
-    let (slab, data_at) = find_in_slabs(tmp.path(), &obj[..64]);
+    let (slab, data_at) = find_in_slabs(&blocks_dir(tmp.path()), &obj[..64]);
     let corrupt_at = 5 * CHUNK + 123;
     flip_byte(&slab, data_at + corrupt_at, 0x80);
 
@@ -995,7 +995,7 @@ async fn old_format_directory_is_quarantined_and_refilled() {
         put(&store, p, obj).await;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    copy_previous_format(tmp.path());
+    copy_previous_format(&blocks_dir(tmp.path()));
 
     let tuning = Tuning {
         block_bytes: 4096,
@@ -1009,7 +1009,7 @@ async fn old_format_directory_is_quarantined_and_refilled() {
     assert_eq!(stats.quarantined_slabs, 2, "{stats:?}");
     assert_eq!(stats.entries, 0, "old entries were listed: {stats:?}");
     assert_eq!(
-        slab_names(tmp.path()),
+        slab_names(&blocks_dir(tmp.path())),
         Vec::<String>::new(),
         "the old slabs' files"
     );
@@ -1196,6 +1196,16 @@ async fn read_fill_bytes_exclude_dropped_bytes() {
     let stats = cache.stats();
     assert_eq!(stats.fetched_bytes_query, 8 * MIB, "{stats:?}");
     assert_eq!(stats.dropped_bytes_queue_full, 7 * MIB, "{stats:?}");
+    let diag = testing::take_write_path(&cache);
+    assert_eq!(
+        (
+            diag.dropped_fill_queue_bytes,
+            diag.dropped_backlog_full_bytes,
+            diag.dropped_partial_after_gap_bytes,
+        ),
+        (7 * MIB, 0, 0),
+        "the drops are the fill queue's: {diag:?}"
+    );
     assert_eq!(stats.dropped_bytes_no_room, 0, "{stats:?}");
     assert_eq!(stats.dropped_bytes_changed, 0, "{stats:?}");
     assert_eq!(stats.read_fill_bytes, stats.entries * MIB, "{stats:?}");
@@ -2256,7 +2266,7 @@ async fn failed_reclaim_keeps_disk_within_budget() {
         Arc::clone(&store) as Arc<dyn ObjectStore>,
         all_paths(),
     );
-    let slabs = tmp.path().join("slabs");
+    let slabs = slab_dir(&blocks_dir(tmp.path()));
     let read = |i: usize, r: Range<u64>| {
         let cached = Arc::clone(&cached);
         let (p, bytes) = objects[i].clone();
@@ -2293,7 +2303,7 @@ async fn failed_reclaim_keeps_disk_within_budget() {
     read(1, 0..16 * BLOCK).await;
     read(2, 0..16 * BLOCK).await;
     cache.wait_idle().await;
-    let on_disk = dat_bytes(tmp.path());
+    let on_disk = dat_bytes(&blocks_dir(tmp.path()));
     let stats = cache.stats();
     eprintln!("slab files {on_disk} bytes, budget {budget}: {stats:?}");
     assert!(

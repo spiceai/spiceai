@@ -41,8 +41,11 @@ use datafusion_common::Statistics;
 use datafusion_execution::cache::SchemaFingerprint;
 use object_store::ObjectMeta;
 use object_store::path::Path;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::OnceCell;
+
+use crate::json_shred::returned_as_dictionary;
+use crate::metadata::DictionaryColumn;
 
 /// The cell every caller of one collection waits on. `get_or_try_init` hands
 /// initialization to the next waiter when the running collection fails or is
@@ -206,6 +209,68 @@ impl ScanFileStatisticsFlights {
     #[cfg(test)]
     pub(crate) fn in_flight_len(&self) -> usize {
         self.in_flight.lock().len()
+    }
+}
+
+/// The columns each data file of a table stores as dictionaries
+/// ([`crate::json_shred::dictionary_columns`]), recorded wherever a collection
+/// takes the file's statistics — from its persisted row or from its footer — so
+/// a planner can tell whether a scan returns a string column as a dictionary
+/// without the file's footer in the runtime's cache.
+///
+/// A file's layout is fixed when it is written, so an entry does not depend on
+/// the deletions the statistics cache is cleared for. It is checked against the
+/// file's size on every lookup, and dropped when the file is retired.
+#[derive(Default)]
+pub(crate) struct FileDictionaryColumns {
+    files: RwLock<HashMap<Path, RecordedDictionaryColumns>>,
+}
+
+/// What [`FileDictionaryColumns`] holds for one file.
+struct RecordedDictionaryColumns {
+    size: u64,
+    columns: Vec<DictionaryColumn>,
+}
+
+impl FileDictionaryColumns {
+    /// Record that the file at `location`, of `size` bytes, stores `columns` as
+    /// dictionaries.
+    pub(crate) fn record(&self, location: &Path, size: u64, columns: &[DictionaryColumn]) {
+        self.files.write().insert(
+            location.clone(),
+            RecordedDictionaryColumns {
+                size,
+                columns: columns.to_vec(),
+            },
+        );
+    }
+
+    /// Whether the file at `location`, of `size` bytes, stores `column` as
+    /// dictionaries a scan returns as one ([`returned_as_dictionary`]); `None`
+    /// when nothing is recorded for the file at that size.
+    pub(crate) fn stores_dictionary(
+        &self,
+        location: &Path,
+        size: u64,
+        column: &str,
+    ) -> Option<bool> {
+        let files = self.files.read();
+        let recorded = files
+            .get(location)
+            .filter(|recorded| recorded.size == size)?;
+        Some(
+            recorded.columns.iter().any(|recorded| {
+                recorded.name == column && returned_as_dictionary(recorded.max_values)
+            }),
+        )
+    }
+
+    /// Drop what is recorded for the files at `locations`.
+    pub(crate) fn forget<'a>(&self, locations: impl IntoIterator<Item = &'a Path>) {
+        let mut files = self.files.write();
+        for location in locations {
+            files.remove(location);
+        }
     }
 }
 
@@ -388,5 +453,50 @@ mod tests {
         .expect("the waiter is not stranded by the cancelled collection")
         .expect("the waiter's own collection succeeds");
         assert!(Arc::ptr_eq(handed_over, &statistics));
+    }
+
+    /// A file's recorded dictionary columns answer only for the file at the size
+    /// they were recorded at, true only for a column whose dictionaries are small
+    /// enough for a scan to return as one, and no longer once the file is
+    /// forgotten.
+    #[test]
+    fn recorded_dictionary_columns_answer_for_their_file_and_size() {
+        let recorded = FileDictionaryColumns::default();
+        let file = Path::from("table/snapshot/file_00000.vortex");
+        let other = Path::from("table/snapshot/file_00001.vortex");
+        recorded.record(
+            &file,
+            4096,
+            &[
+                DictionaryColumn {
+                    name: "service".to_string(),
+                    max_values: 8,
+                },
+                DictionaryColumn {
+                    name: "path".to_string(),
+                    max_values: 1_000_000,
+                },
+            ],
+        );
+        assert_eq!(
+            recorded.stores_dictionary(&file, 4096, "service"),
+            Some(true)
+        );
+        assert_eq!(recorded.stores_dictionary(&file, 4096, "path"), Some(false));
+        assert_eq!(recorded.stores_dictionary(&file, 4096, "id"), Some(false));
+        assert_eq!(recorded.stores_dictionary(&file, 4097, "service"), None);
+        assert_eq!(recorded.stores_dictionary(&other, 4096, "service"), None);
+
+        recorded.record(&other, 10, &[]);
+        assert_eq!(
+            recorded.stores_dictionary(&other, 10, "service"),
+            Some(false)
+        );
+        recorded.forget([&file]);
+        assert_eq!(recorded.stores_dictionary(&file, 4096, "service"), None);
+        assert_eq!(
+            recorded.stores_dictionary(&other, 10, "service"),
+            Some(false)
+        );
     }
 }
