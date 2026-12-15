@@ -211,14 +211,50 @@ impl super::RefreshTask {
     }
 }
 
+/// The change stream's writes that do not go through its change sink: the bulk
+/// append of a first-load snapshot. Dropping the stream does not stop one, so its
+/// publication waits for each to end, as it waits for the sink to settle.
+#[derive(Default)]
+pub(super) struct OutsideWrites(parking_lot::Mutex<Vec<tokio::sync::oneshot::Receiver<()>>>);
+
+impl OutsideWrites {
+    /// Registers a write, which has ended once the returned token is dropped.
+    pub(super) fn begin(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (running, ended) = tokio::sync::oneshot::channel();
+        let mut writes = self.0.lock();
+        writes.retain_mut(|ended| {
+            matches!(
+                ended.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            )
+        });
+        writes.push(ended);
+        running
+    }
+
+    /// The writes registered so far, to wait for.
+    pub(super) fn take(&self) -> Vec<tokio::sync::oneshot::Receiver<()>> {
+        std::mem::take(&mut *self.0.lock())
+    }
+}
+
+/// Waits until each write in `writes` has ended.
+pub(super) async fn outside_writes_ended(writes: Vec<tokio::sync::oneshot::Receiver<()>>) {
+    for ended in writes {
+        // The token is only ever dropped, so the wait always ends in an error.
+        let _ = ended.await;
+    }
+}
+
 /// Ends the change stream's publication when the stream is dropped part-way.
 ///
 /// A stream that stops on its own hands its open publication to the writes still
 /// in flight, and leaves nothing here. A stream dropped part-way (its dataset
 /// dropped or reloaded, another instance now writing it, or a panic) drops the
-/// observers of the writes its sink admitted, and those writes keep running. The
-/// dataset stays out of the search cache until the sink has settled every write
-/// admitted before the drop.
+/// observers of the writes its sink admitted, and those writes keep running, as
+/// does a snapshot append whose input had ended. The dataset stays out of the
+/// search cache until the sink has settled every write admitted before the drop
+/// and each of those outside writes has ended.
 pub(super) struct ChangeStreamEnd<'a> {
     pub(super) task: &'a super::RefreshTask,
     pub(super) sink: &'a runtime_acceleration::change_sink::ChangeSink,
@@ -232,8 +268,10 @@ impl Drop for ChangeStreamEnd<'_> {
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 let settled = self.sink.settled();
+                let outside = self.task.outside_writes.take();
                 runtime.spawn(async move {
                     settled.await;
+                    outside_writes_ended(outside).await;
                     drop(publication);
                 });
             }

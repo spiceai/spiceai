@@ -7889,6 +7889,167 @@ mod tests {
         );
     }
 
+    /// A change stream dropped while its first-load snapshot publishes (its
+    /// dataset dropped or reloaded, or another instance now writing it) leaves that
+    /// publication running: Cayenne's commit of the snapshot's rows goes on after
+    /// the stream is gone. A search read before the rows publish must not be served
+    /// after they do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_stream_aborted_while_its_snapshot_publishes_keeps_the_dataset_out_of_the_search_cache()
+     {
+        use cayenne::metadata::{CreateTableOptions, VortexConfig};
+        use cayenne::{CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog};
+        use datafusion_table_providers::util::column_reference::ColumnReference;
+        use datafusion_table_providers::util::on_conflict::OnConflict;
+
+        let dataset = "aborted_snapshot";
+        let dir = tempfile::tempdir().expect("temp dir");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!(
+                "sqlite://{}",
+                dir.path().join("catalog.db").display()
+            ))
+            .expect("catalog"),
+        );
+        catalog.init().await.expect("catalog init");
+        let table = Arc::new(
+            CayenneTableProviderBuilder::new(
+                Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+                util::session_state::session_context().runtime_env(),
+            )
+            .create(CreateTableOptions {
+                table_name: dataset.to_string(),
+                schema: Arc::new(create_test_data_schema()),
+                primary_key: vec!["id".to_string()],
+                on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                    "id".to_string(),
+                ]))),
+                base_path: dir.path().join("data").to_string_lossy().to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig::default(),
+            })
+            .await
+            .expect("create table"),
+        );
+        table.init_scan_view_cache();
+        assert!(
+            table.takes_versioned_append().await,
+            "an empty keyed table takes the snapshot as one versioned append"
+        );
+        let accelerator = Arc::clone(&table) as Arc<dyn TableProvider>;
+        let task = Arc::new(make_refresh_task_named(dataset, Arc::clone(&accelerator)));
+        let search = cache::lru_cache::build_from_config::<
+            cache::result::search::CachedSearchResult,
+        >(&spicepod::component::caching::CacheConfig::default())
+        .expect("valid search cache")
+        .as_tabled_provider();
+        let caching = Arc::new(Caching::new().with_search_cache(Arc::clone(&search)));
+        let tables = std::collections::HashSet::from([datafusion::common::TableReference::bare(
+            dataset,
+        )]);
+
+        // Hold the snapshot's commit once its rows are written, before they publish.
+        let paused = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        cayenne::test_support::pause_before_commit(table.table_id(), {
+            let paused = Arc::clone(&paused);
+            let release = Arc::clone(&release);
+            Box::new(move || {
+                Box::pin(async move {
+                    paused.notify_one();
+                    release.notified().await;
+                })
+            })
+        });
+
+        // A snapshot of two rows, its boundary, then a source that stays open.
+        let log = CommitLog::new();
+        let snapshot = ChangeEnvelope::new(
+            Box::new(TrackingCommitter {
+                id: 1,
+                log: Arc::clone(&log),
+                outcome: Ok(()),
+            }),
+            create_test_change_batch(
+                vec!["r", "r"],
+                &[vec!["id"], vec!["id"]],
+                vec![1, 2],
+                vec![Some("one"), Some("two")],
+            ),
+            false,
+        )
+        .with_snapshot_rows();
+        let stream: ChangesStream = fstream::iter(vec![
+            Ok(snapshot),
+            Ok(make_tracked_envelope(3, Arc::clone(&log), false)),
+        ])
+        .chain(fstream::pending())
+        .boxed();
+        let consumer = {
+            let task = Arc::clone(&task);
+            let caching = Some(Arc::downgrade(&caching));
+            tokio::spawn(async move {
+                task.start_changes_stream_with_config(
+                    test_cdc_config(0),
+                    Arc::new(RwLock::new(crate::accelerated::refresh::Refresh::default())),
+                    stream,
+                    caching,
+                    None,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), paused.notified())
+            .await
+            .expect("the snapshot's commit should start");
+        assert!(
+            id_name_rows(Arc::clone(&accelerator)).await.is_empty(),
+            "the snapshot's rows are not published while its commit is held"
+        );
+
+        consumer.abort();
+        let aborted = consumer.await.expect_err("the consumer was aborted");
+        assert!(aborted.is_cancelled(), "the consumer was cancelled: {aborted}");
+        let read_before_publishing = std::time::Instant::now();
+        // The commit is held, so nothing may let the dataset back in meanwhile.
+        let watch_until = std::time::Instant::now() + Duration::from_millis(200);
+        while std::time::Instant::now() < watch_until {
+            assert!(
+                search.tables_changed_since(&tables, std::time::Instant::now()),
+                "the dataset came back into the search cache while the snapshot was unpublished"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        release.notify_one();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while id_name_rows(Arc::clone(&accelerator)).await.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the snapshot never published"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            id_name_rows(Arc::clone(&accelerator)).await,
+            vec![(1, "one".to_string()), (2, "two".to_string())],
+            "the snapshot's rows are the ones published"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while search.tables_changed_since(&tables, std::time::Instant::now()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dataset never came back into the search cache"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            search.tables_changed_since(&tables, read_before_publishing),
+            "a search read before the snapshot published stays refused"
+        );
+    }
+
     /// A stream wrapper that increments a counter every time `poll_next`
     /// produces a new item. This makes "items pulled from source" directly
     /// observable.

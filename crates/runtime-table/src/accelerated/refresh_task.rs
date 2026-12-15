@@ -625,6 +625,7 @@ impl RefreshTaskBuilder {
             data_update_publisher: self.data_update_publisher,
             caching: self.caching,
             change_publication: parking_lot::Mutex::new(None),
+            outside_writes: publication::OutsideWrites::default(),
             last_append_fallback: parking_lot::Mutex::new(None),
             session_state,
         }
@@ -730,6 +731,9 @@ pub struct RefreshTask {
     /// While change batches the change stream has handed to the sink are still being
     /// written, the dataset is kept out of the search cache (see `publication`).
     change_publication: parking_lot::Mutex<Option<cache::RefreshPublication>>,
+    /// The change stream's writes that bypass its change sink, which its
+    /// publication also waits for (see `publication`).
+    outside_writes: publication::OutsideWrites,
     /// The reason the last append refresh read by time instead of following its
     /// source's commits, so the warning repeats only when the reason changes.
     last_append_fallback: parking_lot::Mutex<Option<&'static str>>,

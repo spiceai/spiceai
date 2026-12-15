@@ -614,14 +614,16 @@ impl RefreshTask {
         }
         // Dropped metadata is never acknowledged. Accepted storage work still
         // belongs to the sink and does not depend on these observers. It can
-        // still publish, so the dataset stays out of the search cache until each
-        // accepted write has published or the sink has stopped.
+        // still publish, as can a snapshot append that is still running, so the
+        // dataset stays out of the search cache until each of them has ended.
         let in_flight: Vec<_> = pending.into_iter().map(PendingSource::into_write).collect();
+        let outside = self.outside_writes.take();
         let publication = self.take_change_publication();
-        if in_flight.is_empty() {
+        if in_flight.is_empty() && outside.is_empty() {
             drop(publication);
         } else if let Some(publication) = publication {
             tokio::spawn(async move {
+                super::super::publication::outside_writes_ended(outside).await;
                 for (mut submission, receipt) in in_flight {
                     let receipt = match receipt {
                         Some(receipt) => Ok(receipt),

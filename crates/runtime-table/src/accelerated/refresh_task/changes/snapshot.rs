@@ -98,21 +98,29 @@ impl RefreshTask {
                 .map_err(|error| DataFusionError::External(Box::new(error)))
         };
         // The refresh CPU runtime owns the insert when configured, matching a
-        // refresh append. Cancelling this future aborts that outer task. Without
-        // Complete the stream cannot reach publication, even if execution owns
-        // a separately spawned consumer of its input.
+        // refresh append. The insert runs on a task of its own that is never
+        // aborted: once its input has ended, Cayenne may be publishing it, and a
+        // dropped change stream must not end the dataset's search-cache publication
+        // before it lands, so that publication waits for it (`OutsideWrites`).
+        // Dropping the stream drops `feed`, so an insert whose input had not ended
+        // fails without publishing: without `Complete` the stream cannot reach
+        // publication.
+        let running = self.outside_writes.begin();
+        let context = runtime_request_context::RequestContext::current(
+            runtime_request_context::AsyncMarker::new().await,
+        );
+        let insert = self
+            .cpu_runtime
+            .clone()
+            .unwrap_or_else(tokio::runtime::Handle::current)
+            .spawn(context.scope(async move {
+                let _running = running;
+                append.await
+            }));
         let write = async {
-            match self.cpu_runtime.clone() {
-                Some(runtime) => {
-                    let context = runtime_request_context::RequestContext::current(
-                        runtime_request_context::AsyncMarker::new().await,
-                    );
-                    tokio_util::task::AbortOnDropHandle::new(runtime.spawn(context.scope(append)))
-                        .await
-                        .map_err(|error| DataFusionError::External(Box::new(error)))?
-                }
-                None => append.await,
-            }
+            insert
+                .await
+                .map_err(|error| DataFusionError::External(Box::new(error)))?
         };
         let ((), (boundary, rows)) = tokio::try_join!(write, feed)?;
         tracing::debug!(dataset = %self.dataset_name, rows,
